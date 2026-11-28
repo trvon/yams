@@ -285,6 +285,34 @@ TEST_CASE("Session watcher gives up a pass when stopped or refused", "[daemon][s
         CHECK(next.scan(indexing, &documents, tree.target(), tree.now) == Outcome::Clean);
         CHECK(lastSubmitted(indexing) == std::set<std::string>{"a.cpp"});
     }
+    SECTION("shouldCancel on AddDirectoryRequest forwards stopRequested") {
+        std::atomic<bool> stop{false};
+        auto options = tree.options();
+        options.stopRequested = [&] { return stop.load(); };
+        SessionWatcher watcher(options);
+        REQUIRE(watcher.scan(indexing, &documents, tree.target(), tree.now) == Outcome::Clean);
+        REQUIRE_FALSE(indexing.requests.empty());
+        REQUIRE(static_cast<bool>(indexing.requests.back().shouldCancel));
+        CHECK_FALSE(indexing.requests.back().shouldCancel());
+        stop.store(true);
+        CHECK(indexing.requests.back().shouldCancel());
+    }
+    SECTION("OperationCancelled from addDirectory skips deletions and returns Incomplete") {
+        writeFile(tree.root / "b.cpp", "b");
+        auto options = tree.options();
+        SessionWatcher watcher(options);
+        REQUIRE(watcher.scan(indexing, &documents, tree.target(), tree.now) == Outcome::Clean);
+
+        // Remove b.cpp and modify a.cpp, then cancel indexing.
+        fs::remove(tree.root / "b.cpp");
+        writeFile(tree.root / "a.cpp", "a modified");
+        indexing.failureCode = yams::ErrorCode::OperationCancelled;
+        indexing.failuresRemaining = 1;
+
+        CHECK(watcher.scan(indexing, &documents, tree.target(), tree.now + 10s) ==
+              Outcome::Incomplete);
+        CHECK(documents.deleteRequests.empty());
+    }
     SECTION("admission is asked again during a long walk") {
         for (int i = 0; i < 600; ++i) {
             writeFile(tree.root / ("f" + std::to_string(i) + ".txt"), "x");

@@ -340,7 +340,7 @@ TEST_CASE_METHOD(CompressedStorageFixture,
     REQUIRE(engine->compressExisting(hash, true).has_value());
     auto rawCompressed = underlying->retrieveRaw(hash);
     REQUIRE(rawCompressed.has_value());
-    CHECK(rawCompressed.value().header.has_value());
+    CHECK(CompressionHeader::parse(rawCompressed.value().data).has_value());
     CHECK(rawCompressed.value().data.size() < data.size());
 
     auto roundTrip = engine->retrieve(hash);
@@ -351,7 +351,7 @@ TEST_CASE_METHOD(CompressedStorageFixture,
     REQUIRE(engine->decompressExisting(hash).has_value());
     auto rawDecompressed = underlying->retrieveRaw(hash);
     REQUIRE(rawDecompressed.has_value());
-    CHECK_FALSE(rawDecompressed.value().header.has_value());
+    CHECK_FALSE(CompressionHeader::parse(rawDecompressed.value().data).has_value());
     CHECK(rawDecompressed.value().data == data);
 }
 
@@ -399,6 +399,47 @@ TEST_CASE_METHOD(CompressedStorageFixture, "CompressedStorageEngine remove",
     auto removeResult = engine->remove(hash);
     REQUIRE(removeResult.has_value());
     CHECK_FALSE(engine->exists(hash).value());
+}
+
+TEST_CASE_METHOD(CompressedStorageFixture,
+                 "storeBatchWithSizes returns exact stored sizes and reuses batch worker pool",
+                 "[storage][compressed][batch][catch2]") {
+    CompressedStorageEngine::Config config;
+    config.enableCompression = true;
+    config.compressionThreshold = 1024;
+    config.asyncCompression = false;
+
+    auto engine = std::make_unique<CompressedStorageEngine>(underlying, config);
+
+    // Run 3 consecutive multi-item batches to exercise persistent pool reuse.
+    for (int round = 0; round < 3; ++round) {
+        std::vector<std::pair<std::string, std::vector<std::byte>>> batch;
+        batch.reserve(8);
+        for (int i = 0; i < 8; ++i) {
+            std::string hash = std::format("{:064x}", round * 100 + i + 1);
+            // Mix small (uncompressed) and large compressible payloads.
+            auto data = (i % 2 == 0) ? generateCompressibleData(256)
+                                     : generateCompressibleData(4096 + i * 64);
+            batch.emplace_back(std::move(hash), std::move(data));
+        }
+
+        auto sizes = engine->storeBatchWithSizes(batch);
+        REQUIRE(sizes.size() == batch.size());
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            REQUIRE(sizes[i].has_value());
+            auto diskSize = engine->getBlockSize(batch[i].first);
+            REQUIRE(diskSize.has_value());
+            CHECK(sizes[i].value() == diskSize.value());
+            if (i % 2 == 0) {
+                CHECK(sizes[i].value() == batch[i].second.size());
+            } else {
+                CHECK(sizes[i].value() < batch[i].second.size());
+            }
+            auto roundTrip = engine->retrieve(batch[i].first);
+            REQUIRE(roundTrip.has_value());
+            CHECK(roundTrip.value() == batch[i].second);
+        }
+    }
 }
 
 TEST_CASE_METHOD(CompressedStorageFixture, "CompressedStorageEngine policy rules",

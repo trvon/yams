@@ -422,6 +422,13 @@ private:
     sqlite3* db_ = nullptr;
     std::string path_;
     bool inTransaction_ = false;
+    sqlite3_stmt* stmtBegin_ = nullptr;
+    sqlite3_stmt* stmtBeginImmediate_ = nullptr;
+    sqlite3_stmt* stmtCommit_ = nullptr;
+    sqlite3_stmt* stmtRollback_ = nullptr;
+
+    Result<void> executeCachedTx(sqlite3_stmt*& slot, const char* sql);
+    void finalizeTxStatements() noexcept;
 
     // Statement cache for prepared statement reuse
     // Key: SQL string, Value: prepared Statement ready for reuse

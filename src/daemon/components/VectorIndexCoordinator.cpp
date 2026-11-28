@@ -344,33 +344,44 @@ void VectorIndexCoordinator::doRebuildOnStrand(uint32_t /*reasons*/) {
     // Drain any reasons that arrived during rebuild — but only start a follow-up
     // rebuild if there are active waiters expecting a future epoch.  Without this
     // guard, concurrent same-reason callers cause spurious extra rebuilds.
-    notifyWaiters(epoch, rebuildResult);
-    bool hasNewWaiters = false;
+    // Hold waitersMutex_ across hasNewWaiters, pendingReasons_.exchange(0),
+    // telemetry/readiness publication, and rebuildInFlight_.store(startNext) so:
+    //  1) a concurrent requestRebuild() cannot register a waiter for epoch+1 after
+    //     hasNewWaiters is read and before rebuildInFlight_ is cleared (lost wakeup),
+    //  2) a concurrent requestRebuild() winning rebuildInFlight_ cannot have its
+    //     rebuilding=true telemetry overwritten by our finishing publishTelemetry(),
+    //  3) callers woken by notifyWaiters() immediately observe ready=true, pendingReasons=0.
+    bool startNext = false;
+    uint32_t nextReasons = 0;
+    const bool rebuildSucceeded = rebuildResult.has_value();
     {
         std::lock_guard<std::mutex> lk(waitersMutex_);
-        hasNewWaiters = std::any_of(waiters_.begin(), waiters_.end(),
-                                    [epoch](const Waiter& w) { return w.targetEpoch > epoch; });
-    }
-    const uint32_t nextReasons = pendingReasons_.exchange(0, std::memory_order_acq_rel);
-    const bool startNext = (nextReasons != 0 && hasNewWaiters);
-    rebuildInFlight_.store(startNext, std::memory_order_release);
+        const bool hasNewWaiters =
+            std::any_of(waiters_.begin(), waiters_.end(),
+                        [epoch](const Waiter& w) { return w.targetEpoch > epoch; });
+        nextReasons = pendingReasons_.exchange(0, std::memory_order_acq_rel);
+        startNext = (nextReasons != 0 && hasNewWaiters);
 
-    const bool rebuildSucceeded = rebuildResult.has_value();
-    VectorIndexTelemetry t{};
-    t.rebuildEpoch = epoch;
-    t.rebuilding = startNext;
-    t.ready = rebuildSucceeded && !startNext;
-    t.progressPct = rebuildSucceeded && !startNext ? 100u : 0u;
-    t.activeBulkScopes = activeBulkScopes_.load(std::memory_order_relaxed);
-    t.pendingReasons = startNext ? nextReasons : 0u;
-    publishTelemetry(t);
+        VectorIndexTelemetry t{};
+        t.rebuildEpoch = epoch;
+        t.rebuilding = startNext;
+        t.ready = rebuildSucceeded && !startNext;
+        t.progressPct = rebuildSucceeded && !startNext ? 100u : 0u;
+        t.activeBulkScopes = activeBulkScopes_.load(std::memory_order_relaxed);
+        t.pendingReasons = startNext ? nextReasons : 0u;
+        publishTelemetry(t);
 
-    if (state_) {
-        state_->readiness.vectorIndexReady.store(rebuildSucceeded && !startNext,
-                                                 std::memory_order_relaxed);
-        state_->readiness.vectorIndexProgress.store(rebuildSucceeded && !startNext ? 100u : 0u,
-                                                    std::memory_order_relaxed);
+        if (state_) {
+            state_->readiness.vectorIndexReady.store(rebuildSucceeded && !startNext,
+                                                     std::memory_order_relaxed);
+            state_->readiness.vectorIndexProgress.store(rebuildSucceeded && !startNext ? 100u : 0u,
+                                                        std::memory_order_relaxed);
+        }
+
+        rebuildInFlight_.store(startNext, std::memory_order_release);
     }
+
+    notifyWaiters(epoch, rebuildResult);
 
     if (startNext) {
         // Use post() (not co_spawn/dispatch) to keep the deferred semantics.

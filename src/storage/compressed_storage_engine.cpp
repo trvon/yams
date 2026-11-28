@@ -199,50 +199,50 @@ public:
     }
 
     // Batch operations
-    std::vector<Result<void>>
-    storeBatch(const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) {
-        if (items.empty()) {
-            return {};
-        }
+    struct PreparedBatch {
+        std::vector<std::pair<std::string, std::vector<std::byte>>> encoded;
+        bool useEncoded{false};
+    };
+
+    PreparedBatch
+    prepareBatch(const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) {
+        PreparedBatch prepared;
         if (!compressionEnabled_) {
-            return underlying_->storeBatch(items);
+            return prepared;
         }
 
         const auto compressionFloor =
             std::max(config_.compressionThreshold, policy_.rules().neverCompressBelow);
-        const bool needsEncoding = std::any_of(items.begin(), items.end(), [&](const auto& item) {
-            const auto& data = item.second;
-            return !isCompressedData(data) && data.size() >= compressionFloor;
-        });
-        if (!needsEncoding) {
-            for (const auto& [_, data] : items) {
-                if (isCompressedData(data)) {
-                    updateStats([&](compression::CompressionStats& stats) {
-                        stats.totalCompressedFiles++;
-                        stats.totalCompressedBytes += data.size();
-                    });
-                }
+        bool needsEncoding = false;
+        std::size_t precompressedFiles = 0;
+        std::size_t precompressedBytes = 0;
+        for (const auto& [_, data] : items) {
+            if (isCompressedData(data)) {
+                ++precompressedFiles;
+                precompressedBytes += data.size();
+            } else if (data.size() >= compressionFloor) {
+                needsEncoding = true;
             }
-            return underlying_->storeBatch(items);
+        }
+        if (precompressedFiles > 0) {
+            updateStats([&](compression::CompressionStats& stats) {
+                stats.totalCompressedFiles += precompressedFiles;
+                stats.totalCompressedBytes += precompressedBytes;
+            });
+        }
+        if (!needsEncoding) {
+            return prepared;
         }
 
-        std::vector<std::pair<std::string, std::vector<std::byte>>> encoded;
-        encoded.reserve(items.size());
+        prepared.useEncoded = true;
+        prepared.encoded.reserve(items.size());
         const auto level =
             config_.policyRules.defaultZstdLevel == 0 ? 3 : config_.policyRules.defaultZstdLevel;
         const auto decision = compression::CompressionDecision::compress(
             compression::CompressionAlgorithm::Zstandard, level, "eager batch compression");
         for (const auto& [hash, data] : items) {
-            if (isCompressedData(data)) {
-                updateStats([&](compression::CompressionStats& stats) {
-                    stats.totalCompressedFiles++;
-                    stats.totalCompressedBytes += data.size();
-                });
-                encoded.emplace_back(hash, data);
-                continue;
-            }
-            if (data.size() < compressionFloor) {
-                encoded.emplace_back(hash, data);
+            if (isCompressedData(data) || data.size() < compressionFloor) {
+                prepared.encoded.emplace_back(hash, data);
                 continue;
             }
 
@@ -250,12 +250,30 @@ public:
             if (!compressed) {
                 spdlog::warn("Compression failed for hash {}, storing uncompressed: {}", hash,
                              compressed.error().message);
-                encoded.emplace_back(hash, data);
+                prepared.encoded.emplace_back(hash, data);
                 continue;
             }
-            encoded.emplace_back(hash, std::move(compressed).value());
+            prepared.encoded.emplace_back(hash, std::move(compressed).value());
         }
-        return underlying_->storeBatch(encoded);
+        return prepared;
+    }
+
+    std::vector<Result<void>>
+    storeBatch(const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) {
+        if (items.empty()) {
+            return {};
+        }
+        auto prepared = prepareBatch(items);
+        return underlying_->storeBatch(prepared.useEncoded ? prepared.encoded : items);
+    }
+
+    std::vector<Result<uint64_t>>
+    storeBatchWithSizes(const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) {
+        if (items.empty()) {
+            return {};
+        }
+        auto prepared = prepareBatch(items);
+        return underlying_->storeBatchWithSizes(prepared.useEncoded ? prepared.encoded : items);
     }
 
     compression::CompressionStats getCompressionStats() const {
@@ -801,6 +819,11 @@ CompressedStorageEngine::retrieveRawAsync(std::string_view hash) const {
 std::vector<Result<void>> CompressedStorageEngine::storeBatch(
     const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) {
     return pImpl->storeBatch(items);
+}
+
+std::vector<Result<uint64_t>> CompressedStorageEngine::storeBatchWithSizes(
+    const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) {
+    return pImpl->storeBatchWithSizes(items);
 }
 
 compression::CompressionStats CompressedStorageEngine::getCompressionStats() const {

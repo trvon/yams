@@ -143,7 +143,8 @@ WriteCoordinator::WriteCoordinator(boost::asio::io_context& ioc,
                                    Config config)
     : strand_(boost::asio::make_strand(ioc)), kg_(std::move(kgStore)),
       meta_(std::move(metadataRepo)), config_(config),
-      wakeTimer_(std::make_shared<boost::asio::steady_timer>(strand_)) {
+      wakeTimer_(std::make_shared<boost::asio::steady_timer>(strand_)),
+      wakePosted_(std::make_shared<std::atomic<bool>>(false)) {
     YAMS_PRECONDITION(config_.maxBatchSize > 0, "WriteCoordinator maxBatchSize must be positive");
     YAMS_PRECONDITION(config_.channelCapacity > 0,
                       "WriteCoordinator channelCapacity must be positive");
@@ -358,8 +359,15 @@ WriteCoordinator::asyncCompleteEmbeddingDerivations(
 }
 
 void WriteCoordinator::wakeWriter() {
+    auto posted = wakePosted_;
+    if (posted && posted->exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
     auto timer = wakeTimer_;
-    boost::asio::post(strand_, [timer]() {
+    boost::asio::post(strand_, [timer = std::move(timer), posted = std::move(posted)]() {
+        if (posted) {
+            posted->store(false, std::memory_order_release);
+        }
         if (!timer) {
             return;
         }
@@ -861,14 +869,14 @@ Result<void> WriteCoordinator::applyBatches(std::vector<std::unique_ptr<WriteBat
         std::optional<Error> firstCompletionError;
         std::vector<std::pair<int64_t, std::string>> pendingCompletions;
         pendingCompletions.reserve(batches.size());
-        for (const auto& batch : batches) {
-            if (batch->knowledgeGraphToken.empty())
-                continue;
-            if (batch->knowledgeGraphCompletion) {
-                if (!batchesWithKgOps.contains(batch.get()) ||
-                    !batch->knowledgeGraphCompletion->markCommitted(
-                        batch->knowledgeGraphCompletionStage)) {
-                    continue;
+        auto recordCompletion = [&](const WriteBatch* batchPtr, int64_t docId,
+                                    const std::string& token, KnowledgeGraphCompletionStage stage,
+                                    const std::shared_ptr<KnowledgeGraphCompletion>& completion) {
+            if (token.empty())
+                return;
+            if (completion) {
+                if (!batchesWithKgOps.contains(batchPtr) || !completion->markCommitted(stage)) {
+                    return;
                 }
             }
             if (!meta_) {
@@ -876,10 +884,18 @@ Result<void> WriteCoordinator::applyBatches(std::vector<std::unique_ptr<WriteBat
                     firstCompletionError =
                         Error{ErrorCode::NotInitialized, "KG completion metadata unavailable"};
                 }
-                continue;
+                return;
             }
-            pendingCompletions.emplace_back(batch->knowledgeGraphDocumentId,
-                                            batch->knowledgeGraphToken);
+            pendingCompletions.emplace_back(docId, token);
+        };
+        for (const auto& batch : batches) {
+            recordCompletion(batch.get(), batch->knowledgeGraphDocumentId,
+                             batch->knowledgeGraphToken, batch->knowledgeGraphCompletionStage,
+                             batch->knowledgeGraphCompletion);
+            for (const auto& extra : batch->extraKnowledgeGraphCompletions) {
+                recordCompletion(batch.get(), extra.documentId, extra.token, extra.stage,
+                                 extra.completion);
+            }
         }
         if (!pendingCompletions.empty()) {
             metadata::MetadataOpScope opScope("wc_kg_batch_completion");

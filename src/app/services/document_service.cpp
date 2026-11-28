@@ -1670,15 +1670,15 @@ public:
 
         struct PendingMetadata {
             std::size_t requestIndex{0};
-            std::chrono::steady_clock::time_point insertStartedAt;
             metadata::DocumentInfo info;
             std::string snapshotId;
             std::string usePath;
             std::vector<std::pair<std::string, metadata::MetadataValue>> pathMetadata;
-            std::future<Result<metadata::DocumentInsertOutcome>> future;
         };
         std::vector<PendingMetadata> pendingMetadata;
         pendingMetadata.reserve(prepared.size());
+        std::vector<metadata::BatchDocumentInsert> insertRecords;
+        insertRecords.reserve(prepared.size());
 
         metadata::MetadataOpScope metadataScope("app_store_document_batch");
         for (std::size_t i = 0; i < prepared.size(); ++i) {
@@ -1718,21 +1718,28 @@ public:
                 buildIngestSnapshotRecord(requests[item.requestIndex], info, item.snapshotId, now);
             recordDocumentStorePhase("metadata_prepare", metadataPrepareStart);
 
-            metadata::BatchDocumentInsert insertRecord{
+            insertRecords.push_back(metadata::BatchDocumentInsert{
                 .info = info,
                 .tags = tagPairs,
                 .snapshot = std::move(snapshotRecord),
                 .updatePathTreeInTransaction = requests[item.requestIndex].combineMetadataPathTree,
-                .initializePathSeriesInTransaction = true};
-            const auto insertStartedAt = std::chrono::steady_clock::now();
-            auto future = ctx_.metadataInsertWriter->submit(std::move(insertRecord));
+                .initializePathSeriesInTransaction = true});
             pendingMetadata.push_back({.requestIndex = item.requestIndex,
-                                       .insertStartedAt = insertStartedAt,
                                        .info = std::move(info),
                                        .snapshotId = item.snapshotId,
                                        .usePath = item.usePath,
-                                       .pathMetadata = std::move(tagPairs),
-                                       .future = std::move(future)});
+                                       .pathMetadata = std::move(tagPairs)});
+        }
+
+        const auto insertStartedAt = std::chrono::steady_clock::now();
+        std::vector<Result<metadata::DocumentInsertOutcome>> insertedResults;
+        if (!insertRecords.empty()) {
+            auto futures = ctx_.metadataInsertWriter->submitBatch(std::move(insertRecords));
+            insertedResults.reserve(futures.size());
+            for (auto& fut : futures) {
+                insertedResults.push_back(fut.get());
+            }
+            recordDocumentStorePhase("metadata_insert", insertStartedAt);
         }
 
         std::vector<std::string> batchFuzzyTerms;
@@ -1749,11 +1756,12 @@ public:
         pendingPathRecords.reserve(pendingMetadata.size());
         std::vector<std::pair<const metadata::DocumentInfo*, int64_t>> pendingPathTreeRecords;
         pendingPathTreeRecords.reserve(pendingMetadata.size());
+        std::vector<std::pair<const metadata::DocumentInfo*, std::string>> pendingKgSyncs;
+        pendingKgSyncs.reserve(pendingMetadata.size());
 
         for (std::size_t idx = 0; idx < pendingMetadata.size(); ++idx) {
             auto& pending = pendingMetadata[idx];
-            auto inserted = pending.future.get();
-            recordDocumentStorePhase("metadata_insert", pending.insertStartedAt);
+            const auto& inserted = insertedResults[idx];
             if (!inserted) {
                 spdlog::warn("Batch metadata insert failed for {}: {}", pending.info.filePath,
                              inserted.error().message);
@@ -1779,8 +1787,12 @@ public:
             if (!request.combineMetadataPathTree) {
                 pendingPathTreeRecords.emplace_back(&pending.info, response.documentId);
             }
-            syncStoreKnowledgeGraph(pending.info, pending.snapshotId);
+            pendingKgSyncs.emplace_back(&pending.info, pending.snapshotId);
             pendingPathRecords.push_back({idx, response.documentId});
+        }
+
+        if (!pendingKgSyncs.empty()) {
+            syncStoreKnowledgeGraphBatch(pendingKgSyncs);
         }
 
         if (!pendingPathTreeRecords.empty()) {
@@ -2107,6 +2119,112 @@ public:
             } catch (const std::exception& ex) {
                 spdlog::warn("Exception syncing KG for {}: {}", info.filePath, ex.what());
             }
+        }
+        recordDocumentStorePhase("kg_sync", kgSyncStart);
+    }
+
+    void syncStoreKnowledgeGraphBatch(
+        const std::vector<std::pair<const metadata::DocumentInfo*, std::string>>& items) {
+        if (!ctx_.kgStore || items.empty()) {
+            return;
+        }
+        const auto kgSyncStart = std::chrono::steady_clock::now();
+        auto* writeCoord = getWriteCoordinator();
+        if (!writeCoord) {
+            for (const auto& [infoPtr, snapshotId] : items) {
+                if (infoPtr) {
+                    syncStoreKnowledgeGraph(*infoPtr, snapshotId);
+                }
+            }
+            return;
+        }
+
+        try {
+            std::vector<metadata::KGNode> allNodes;
+            allNodes.reserve(items.size() * 4);
+            std::vector<daemon::DeferredEdgeOp> allEdges;
+            allEdges.reserve(items.size() * 2);
+
+            for (const auto& [infoPtr, snapshotId] : items) {
+                if (!infoPtr) {
+                    continue;
+                }
+                const auto& info = *infoPtr;
+                const bool versionUnchanged = pathVersionUnchanged(info);
+
+                std::string blobNodeKey = std::string("blob:") + info.sha256Hash;
+                std::string docNodeKey = std::string("doc:") + info.sha256Hash;
+                std::string snapshotPathKey =
+                    std::string("path:") + snapshotId + ":" + info.filePath;
+                std::string logicalPathKey = std::string("path:logical:") + info.filePath;
+
+                metadata::KGNode blobNode;
+                blobNode.nodeKey = blobNodeKey;
+                blobNode.label = std::string(info.sha256Hash).substr(0, 16) + "...";
+                blobNode.type = "blob";
+                allNodes.push_back(std::move(blobNode));
+
+                metadata::KGNode docNode;
+                docNode.nodeKey = docNodeKey;
+                docNode.label = info.filePath;
+                docNode.type = "document";
+                allNodes.push_back(std::move(docNode));
+
+                if (!versionUnchanged) {
+                    metadata::KGNode snapshotPathNode;
+                    snapshotPathNode.nodeKey = snapshotPathKey;
+                    snapshotPathNode.label = info.filePath;
+                    snapshotPathNode.type = "path";
+                    snapshotPathNode.properties = std::string("{\"snapshot_id\":\"") + snapshotId +
+                                                  "\",\"path\":\"" + info.filePath +
+                                                  "\",\"is_directory\":false}";
+                    allNodes.push_back(std::move(snapshotPathNode));
+                }
+
+                metadata::KGNode logicalPathNode;
+                logicalPathNode.nodeKey = logicalPathKey;
+                logicalPathNode.label = info.filePath;
+                logicalPathNode.type = "path";
+                logicalPathNode.properties = std::string("{\"path\":\"") + info.filePath +
+                                             "\",\"is_directory\":false,\"logical\":true}";
+                allNodes.push_back(std::move(logicalPathNode));
+
+                if (!versionUnchanged) {
+                    daemon::DeferredEdgeOp pathVerEdge;
+                    pathVerEdge.srcNodeKey = logicalPathKey;
+                    pathVerEdge.dstNodeKey = snapshotPathKey;
+                    pathVerEdge.relation = "path_version";
+                    allEdges.push_back(std::move(pathVerEdge));
+
+                    daemon::DeferredEdgeOp hasVerEdge;
+                    hasVerEdge.srcNodeKey = snapshotPathKey;
+                    hasVerEdge.dstNodeKey = blobNodeKey;
+                    hasVerEdge.relation = "has_version";
+                    hasVerEdge.properties = "{\"diff_id\":0}";
+                    allEdges.push_back(std::move(hasVerEdge));
+                }
+            }
+
+            if (!allNodes.empty() || !allEdges.empty()) {
+                auto batch = std::make_unique<daemon::WriteBatch>();
+                batch->source = "doc_svc/kg_sync";
+                if (!allNodes.empty()) {
+                    batch->ops.emplace_back(daemon::UpsertNodesOp{std::move(allNodes)});
+                }
+                if (!allEdges.empty()) {
+                    batch->ops.emplace_back(daemon::AddDeferredEdgesOp{std::move(allEdges)});
+                }
+                if (!writeCoord->tryEnqueue(batch)) {
+                    for (const auto& [infoPtr, snapshotId] : items) {
+                        if (infoPtr) {
+                            syncStoreKnowledgeGraph(*infoPtr, snapshotId);
+                        }
+                    }
+                    return;
+                }
+            }
+        } catch (const std::exception& ex) {
+            spdlog::warn("Exception batch-syncing KG ({} docs): {}", items.size(), ex.what());
         }
         recordDocumentStorePhase("kg_sync", kgSyncStart);
     }

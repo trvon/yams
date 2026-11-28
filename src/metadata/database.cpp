@@ -428,10 +428,16 @@ Database::~Database() {
 
 Database::Database(Database&& other) noexcept
     : db_(other.db_), path_(std::move(other.path_)), inTransaction_(other.inTransaction_),
+      stmtBegin_(other.stmtBegin_), stmtBeginImmediate_(other.stmtBeginImmediate_),
+      stmtCommit_(other.stmtCommit_), stmtRollback_(other.stmtRollback_),
       statementCache_(std::move(other.statementCache_)), cacheHits_(other.cacheHits_),
       cacheMisses_(other.cacheMisses_), uncachedPrepares_(other.uncachedPrepares_) {
     other.db_ = nullptr;
     other.inTransaction_ = false;
+    other.stmtBegin_ = nullptr;
+    other.stmtBeginImmediate_ = nullptr;
+    other.stmtCommit_ = nullptr;
+    other.stmtRollback_ = nullptr;
     other.cacheHits_ = 0;
     other.cacheMisses_ = 0;
     other.uncachedPrepares_ = 0;
@@ -443,12 +449,20 @@ Database& Database::operator=(Database&& other) noexcept {
         db_ = other.db_;
         path_ = std::move(other.path_);
         inTransaction_ = other.inTransaction_;
+        stmtBegin_ = other.stmtBegin_;
+        stmtBeginImmediate_ = other.stmtBeginImmediate_;
+        stmtCommit_ = other.stmtCommit_;
+        stmtRollback_ = other.stmtRollback_;
         statementCache_ = std::move(other.statementCache_);
         cacheHits_ = other.cacheHits_;
         cacheMisses_ = other.cacheMisses_;
         uncachedPrepares_ = other.uncachedPrepares_;
         other.db_ = nullptr;
         other.inTransaction_ = false;
+        other.stmtBegin_ = nullptr;
+        other.stmtBeginImmediate_ = nullptr;
+        other.stmtCommit_ = nullptr;
+        other.stmtRollback_ = nullptr;
         other.cacheHits_ = 0;
         other.cacheMisses_ = 0;
         other.uncachedPrepares_ = 0;
@@ -500,15 +514,56 @@ Result<void> Database::open(const std::string& path, ConnectionMode mode) {
     return {};
 }
 
+void Database::finalizeTxStatements() noexcept {
+    auto finalizeSlot = [](sqlite3_stmt*& stmt) noexcept {
+        if (stmt) {
+            sqlite3_finalize(stmt);
+            stmt = nullptr;
+        }
+    };
+    finalizeSlot(stmtBegin_);
+    finalizeSlot(stmtBeginImmediate_);
+    finalizeSlot(stmtCommit_);
+    finalizeSlot(stmtRollback_);
+}
+
+Result<void> Database::executeCachedTx(sqlite3_stmt*& slot, const char* sql) {
+    if (!slot) {
+        int rc = sqlite3_prepare_v2(db_, sql, -1, &slot, nullptr);
+        if (rc != SQLITE_OK) {
+            std::string error = sqlite3_errmsg(db_);
+            slot = nullptr;
+            spdlog::error("SQL tx prepare failed ({}): {}", error, sql);
+            return make_sqlite_error(rc, "Failed to execute SQL: " + error);
+        }
+    }
+
+    int rc = sqlite3_step(slot);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        std::string error = sqlite3_errmsg(db_);
+        sqlite3_reset(slot);
+        if ((rc & 0xff) == SQLITE_INTERRUPT) {
+            spdlog::debug("SQL exec interrupted: {}", sql);
+        } else {
+            spdlog::error("SQL exec failed ({}): {}", error, sql);
+        }
+        return make_sqlite_error(rc, "Failed to execute SQL: " + error);
+    }
+    sqlite3_reset(slot);
+    return {};
+}
+
 void Database::close() {
     trace_db_lifetime("close.begin", this, path_, db_, statementCache_.size(), SQLITE_OK,
                       count_live_statements(db_));
-    // Clear statement cache before closing (statements must be finalized before db close)
-    // Lock to prevent concurrent returnToCache() calls from accessing invalidated cache
+    // Clear statement cache and tx statements before closing (statements must be finalized
+    // before db close). Lock to prevent concurrent returnToCache() calls from accessing
+    // invalidated cache.
     {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         statementCache_.clear();
     }
+    finalizeTxStatements();
     if (db_) {
         sqlite3* db = db_;
         db_ = nullptr;
@@ -652,6 +707,19 @@ Database::CacheStats Database::getStatementCacheStats() const {
 Result<void> Database::execute(const std::string& sql) {
     if (!db_) {
         return Error{ErrorCode::InvalidState, "Database not open"};
+    }
+
+    if (sql == "BEGIN") {
+        return executeCachedTx(stmtBegin_, "BEGIN");
+    }
+    if (sql == "BEGIN IMMEDIATE") {
+        return executeCachedTx(stmtBeginImmediate_, "BEGIN IMMEDIATE");
+    }
+    if (sql == "COMMIT") {
+        return executeCachedTx(stmtCommit_, "COMMIT");
+    }
+    if (sql == "ROLLBACK") {
+        return executeCachedTx(stmtRollback_, "ROLLBACK");
     }
 
     char* errMsg = nullptr;

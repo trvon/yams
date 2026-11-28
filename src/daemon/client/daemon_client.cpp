@@ -616,7 +616,7 @@ boost::asio::awaitable<Result<void>> DaemonClient::connect() {
         // This handles race conditions where daemon reports ready but is still completing async
         // init
         const int quickRetries = impl->config_.autoStart ? 1 : 3;
-        const auto retryDelay = std::chrono::milliseconds(100);
+        static constexpr std::array<int, 3> kConnectRetryDelaysMs = {10, 25, 50};
         Result<void> lastError;
 
         for (int i = 0; i < quickRetries; ++i) {
@@ -644,8 +644,10 @@ boost::asio::awaitable<Result<void>> DaemonClient::connect() {
 
             // Brief delay before retry
             if (i + 1 < quickRetries) {
+                const auto delayMs = kConnectRetryDelaysMs[static_cast<std::size_t>(
+                    std::min<int>(i, static_cast<int>(kConnectRetryDelaysMs.size()) - 1))];
                 steady_timer t(co_await boost::asio::this_coro::executor);
-                t.expires_after(retryDelay);
+                t.expires_after(std::chrono::milliseconds(delayMs));
                 co_await t.async_wait(boost::asio::use_awaitable);
             }
         }

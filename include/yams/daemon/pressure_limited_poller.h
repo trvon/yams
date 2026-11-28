@@ -23,6 +23,7 @@ template <typename... Args> inline void error(const char*, Args&&...) {}
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/redirect_error.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/experimental/channel.hpp>
 #include <boost/asio/post.hpp>
@@ -372,8 +373,10 @@ boost::asio::awaitable<void> pressureLimitedPoll(std::shared_ptr<SpscQueue<Task>
                     if (!hasPendingWork || cfg.inFlightCounter->load() >= taskBudget) {
                         // Nothing ready (or at task budget): wait without acquiring/decaying the
                         // batch limiter or falling through to drainAvailable() unguarded.
+                        const auto waitDelay = !hasPendingWork ? detail::pollerIdleWait()
+                                                               : detail::pollerMaxIdleDelay();
                         co_await detail::awaitPressureLimitedPollerWake(
-                            cfg, detail::pollerMaxIdleDelay(), "batch idle or task budget");
+                            cfg, waitDelay, "batch idle or task budget");
                         continue;
                     }
                     static std::atomic<uint64_t> sBatchSeq{0};

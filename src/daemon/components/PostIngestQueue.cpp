@@ -1948,9 +1948,13 @@ boost::asio::awaitable<void> PostIngestQueue::entityPoller() {
         entityCoordinator_ ? entityCoordinator_->getExecutor() : coordinator_->getExecutor(),
         [](const InternalEventBus::EntityExtractionJob& job) { return job.hash; }, entityWakeTimer);
     cfg.batchMode = true;
+    cfg.batchLimiterPerTask = false;
     cfg.batchSizeFn = [this]() -> std::size_t {
         const std::size_t tuned = std::max<std::size_t>(1u, TuneAdvisor::postIngestBatchSize());
         return adaptiveStageBatchSize(entityQueueDepth(), tuned, 16u);
+    };
+    cfg.batchCoalesceWindowFn = [this]() {
+        return std::chrono::milliseconds(batchCoalesceMs_.load(std::memory_order_relaxed));
     };
     cfg.batchProcessFn = [this](std::vector<InternalEventBus::EntityExtractionJob>&& jobs) {
         processEntityExtractionBatch(std::move(jobs));
@@ -2302,9 +2306,13 @@ boost::asio::awaitable<void> PostIngestQueue::titlePoller() {
         [](const InternalEventBus::TitleExtractionJob& job) { return job.hash; }, titleWakeTimer);
     cfg.isCapableFn = [this]() -> bool { return hasTitleExtractor(); };
     cfg.batchMode = true;
+    cfg.batchLimiterPerTask = false;
     cfg.batchSizeFn = [this]() -> std::size_t {
         const std::size_t tuned = std::max<std::size_t>(1u, TuneAdvisor::postIngestBatchSize());
         return adaptiveStageBatchSize(titleQueueDepth(), tuned, 32u);
+    };
+    cfg.batchCoalesceWindowFn = [this]() {
+        return std::chrono::milliseconds(batchCoalesceMs_.load(std::memory_order_relaxed));
     };
     cfg.batchProcessFn = [this](std::vector<InternalEventBus::TitleExtractionJob>&& jobs) {
         processTitleExtractionBatch(std::move(jobs));
@@ -2318,14 +2326,63 @@ void PostIngestQueue::processTitleExtractionBatch(
     if (jobs.empty()) {
         return;
     }
+    constexpr std::size_t kMaxNlKgDocsPerWriteBatch = 8;
     std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>> pendingTitleUpdates;
     pendingTitleUpdates.reserve(jobs.size());
+    auto pendingNlKgBatch = std::make_unique<WriteBatch>();
+    pendingNlKgBatch->source = "PostIngestQueue::nlEntityKg/batch";
+    std::size_t nlKgDocsInBatch = 0;
+
+    auto flushNlKgBatch = [&]() {
+        if (!pendingNlKgBatch || pendingNlKgBatch->ops.empty()) {
+            return;
+        }
+        if (!writeCoordinator_) {
+            spdlog::warn("[PostIngestQueue] WriteCoordinator unavailable; dropping {} NL KG ops",
+                         pendingNlKgBatch->ops.size());
+            pendingNlKgBatch->ops.clear();
+            pendingNlKgBatch->extraKnowledgeGraphCompletions.clear();
+            nlKgDocsInBatch = 0;
+            return;
+        }
+        try {
+            enqueueWithBackpressure(*writeCoordinator_, std::move(pendingNlKgBatch),
+                                    "NL entity KG coalesced batch", stop_);
+        } catch (const std::exception& e) {
+            std::size_t failedDeferredEntities = 0;
+            if (pendingNlKgBatch) {
+                for (const auto& op : pendingNlKgBatch->ops) {
+                    if (const auto* deferred = std::get_if<AddDeferredDocEntitiesOp>(&op)) {
+                        failedDeferredEntities += deferred->entities.size();
+                    }
+                }
+            }
+            if (failedDeferredEntities > 0) {
+                deferredDocEntityQueueFailures_.fetch_add(failedDeferredEntities,
+                                                          std::memory_order_relaxed);
+            }
+            spdlog::warn("[PostIngestQueue] Failed to queue coalesced NL entity KG batch: {}",
+                         e.what());
+        }
+        pendingNlKgBatch = std::make_unique<WriteBatch>();
+        pendingNlKgBatch->source = "PostIngestQueue::nlEntityKg/batch";
+        nlKgDocsInBatch = 0;
+    };
+
     for (auto& job : jobs) {
+        const std::size_t opsBefore = pendingNlKgBatch->ops.size();
         processTitleExtractionStage(job.hash, job.documentId, job.textSnippet, job.fallbackTitle,
                                     job.filePath, job.language, job.mimeType, job.preserveTitle,
                                     job.knowledgeGraphToken, job.knowledgeGraphCompletion,
-                                    &pendingTitleUpdates);
+                                    &pendingTitleUpdates, pendingNlKgBatch.get());
+        if (pendingNlKgBatch->ops.size() > opsBefore) {
+            ++nlKgDocsInBatch;
+            if (nlKgDocsInBatch >= kMaxNlKgDocsPerWriteBatch) {
+                flushNlKgBatch();
+            }
+        }
     }
+    flushNlKgBatch();
     if (!pendingTitleUpdates.empty() && writeCoordinator_) {
         auto wb = std::make_unique<WriteBatch>();
         wb->source = "PostIngestQueue::titleExtraction/title";
@@ -2340,7 +2397,8 @@ void PostIngestQueue::processTitleExtractionStage(
     const std::string& fallbackTitle, const std::string& filePath, const std::string& language,
     const std::string& /*mimeType*/, bool preserveTitle, const std::string& knowledgeGraphToken,
     const std::shared_ptr<KnowledgeGraphCompletion>& knowledgeGraphCompletion,
-    std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>>* pendingTitleUpdates) {
+    std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>>* pendingTitleUpdates,
+    WriteBatch* pendingBatch) {
     const auto stageStart = std::chrono::steady_clock::now();
     struct StageTimingGuard {
         PostIngestQueue* self;
@@ -2572,15 +2630,26 @@ void PostIngestQueue::processTitleExtractionStage(
 
             const auto deferredEntityCount = graph.batch->deferredDocEntities.size();
             try {
-                auto source = "PostIngestQueue::nlEntityKg/" + graph.batch->sourceFile;
-                auto writeBatch =
-                    makeWriteBatchFromDeferredKGBatch(std::move(graph.batch), std::move(source));
-                writeBatch->knowledgeGraphDocumentId = docId;
-                writeBatch->knowledgeGraphToken = knowledgeGraphToken;
-                writeBatch->knowledgeGraphCompletionStage = KnowledgeGraphCompletionStage::TitleNl;
-                writeBatch->knowledgeGraphCompletion = knowledgeGraphCompletion;
-                enqueueWithBackpressure(*writeCoordinator_, std::move(writeBatch),
-                                        "NL entity KG batch", stop_);
+                if (pendingBatch != nullptr) {
+                    appendDeferredKGBatchOps(*pendingBatch, std::move(graph.batch));
+                    if (!knowledgeGraphToken.empty()) {
+                        pendingBatch->extraKnowledgeGraphCompletions.push_back(
+                            WriteBatch::KnowledgeGraphCompletionRecord{
+                                docId, knowledgeGraphToken, KnowledgeGraphCompletionStage::TitleNl,
+                                knowledgeGraphCompletion});
+                    }
+                } else {
+                    auto source = "PostIngestQueue::nlEntityKg/" + graph.batch->sourceFile;
+                    auto writeBatch = makeWriteBatchFromDeferredKGBatch(std::move(graph.batch),
+                                                                        std::move(source));
+                    writeBatch->knowledgeGraphDocumentId = docId;
+                    writeBatch->knowledgeGraphToken = knowledgeGraphToken;
+                    writeBatch->knowledgeGraphCompletionStage =
+                        KnowledgeGraphCompletionStage::TitleNl;
+                    writeBatch->knowledgeGraphCompletion = knowledgeGraphCompletion;
+                    enqueueWithBackpressure(*writeCoordinator_, std::move(writeBatch),
+                                            "NL entity KG batch", stop_);
+                }
                 spdlog::debug("[PostIngestQueue] Queued {} NL entities for KG from {}",
                               deltas.entities, hash.substr(0, 12));
             } catch (const std::exception& e) {

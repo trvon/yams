@@ -5,6 +5,7 @@
 #include <yams/topology/topology_artifacts.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -57,6 +58,8 @@ struct TopologyExtractionConfig {
     bool requireEmbeddings{false};
     bool requireGraphNode{false};
     FeatureComposition featureComposition{};
+    // Optional cancellation hook checked between extraction batches (e.g., pressure deferral).
+    std::function<bool()> shouldCancel{};
 };
 
 struct TopologyExtractionStats {

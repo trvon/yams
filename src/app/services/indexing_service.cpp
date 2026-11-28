@@ -191,6 +191,13 @@ public:
                 publishIngestMetrics(backlog, 1);
                 std::size_t begin = 0;
                 while (begin < backlog) {
+                    if (req.shouldCancel && req.shouldCancel()) {
+                        publishIngestMetrics(0, 0);
+                        spdlog::info(
+                            "[IndexingService] addDirectory cancelled for '{}' after {}/{} files",
+                            req.directoryPath, begin, backlog);
+                        return Error{ErrorCode::OperationCancelled, "Directory indexing cancelled"};
+                    }
                     const auto remaining = backlog - begin;
                     const auto count = remaining == kMaxDirectoryBatchSize + 1
                                            ? kMaxDirectoryBatchSize - 1

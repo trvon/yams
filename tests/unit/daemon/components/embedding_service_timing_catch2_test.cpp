@@ -161,6 +161,32 @@ TEST_CASE("Monitored embed jobs remain indivisible for completion ownership",
     CHECK(job.hashes.empty());
 }
 
+TEST_CASE("Embed job prefix fast-path moves whole job when cap covers all hashes",
+          "[daemon][embedding][embed-job-cap]") {
+    InternalEventBus::EmbedJob job;
+    job.modelName = "simeon-default";
+    job.skipExisting = false;
+    job.updateSemanticGraph = false;
+    job.fromRepair = true;
+    job.hashes = {"a", "b", "c"};
+    InternalEventBus::EmbedPreparedDoc doc;
+    doc.hash = "b";
+    doc.chunks.emplace_back();
+    job.preparedDocs.push_back(std::move(doc));
+
+    auto dispatch = embed::takeJobPrefix(job, 8);
+    CHECK(dispatch.hashes == std::vector<std::string>{"a", "b", "c"});
+    CHECK(dispatch.batchSize == 3);
+    CHECK(dispatch.modelName == "simeon-default");
+    CHECK_FALSE(dispatch.skipExisting);
+    CHECK_FALSE(dispatch.updateSemanticGraph);
+    CHECK(dispatch.fromRepair);
+    REQUIRE(dispatch.preparedDocs.size() == 1);
+    CHECK(dispatch.preparedDocs.front().hash == "b");
+    CHECK(job.hashes.empty());
+    CHECK(job.preparedDocs.empty());
+}
+
 TEST_CASE("Semantic graph output capacity follows retained neighbors rather than scored pairs",
           "[daemon][embedding][semantic-candidate-policy]") {
     const embed::SemanticGraphCandidateCounts dense{1000, 1000, 999000, 8000};

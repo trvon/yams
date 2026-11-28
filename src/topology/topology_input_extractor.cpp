@@ -834,6 +834,10 @@ TopologyInputExtractor::extract(const TopologyExtractionConfig& config,
         std::vector<std::string> keyChunk;
         keyChunk.reserve(std::min(documents.size(), kBatchChunkSize));
         for (std::size_t offset = 0; offset < documents.size(); offset += kBatchChunkSize) {
+            if (config.shouldCancel && config.shouldCancel()) {
+                return Error{ErrorCode::OperationCancelled,
+                             "Topology input extraction cancelled under pressure"};
+            }
             keyChunk.clear();
             const auto end = std::min(documents.size(), offset + kBatchChunkSize);
             for (std::size_t i = offset; i < end; ++i) {
@@ -876,10 +880,16 @@ TopologyInputExtractor::extract(const TopologyExtractionConfig& config,
     if (useBulkNeighborScan) {
         bulkOutgoing.reserve(docNodeIdByHash.size());
         bulkIncoming.reserve(docNodeIdByHash.size());
+        bool edgeScanCancelled = false;
+        std::size_t scannedEdges = 0;
         auto streamRes = kgStore_->forEachEdgeByRelation(
             std::string_view{"semantic_neighbor"},
             [&](std::int64_t /*edgeId*/, std::int64_t srcNodeId, std::int64_t dstNodeId,
                 float weight) {
+                if ((++scannedEdges & 255U) == 0 && config.shouldCancel && config.shouldCancel()) {
+                    edgeScanCancelled = true;
+                    return false;
+                }
                 if (docHashByNodeId.contains(srcNodeId)) {
                     bulkOutgoing[srcNodeId].emplace_back(dstNodeId, weight);
                 }
@@ -888,6 +898,10 @@ TopologyInputExtractor::extract(const TopologyExtractionConfig& config,
                 }
                 return true;
             });
+        if (edgeScanCancelled) {
+            return Error{ErrorCode::OperationCancelled,
+                         "Topology input extraction cancelled during edge scan"};
+        }
         if (!streamRes) {
             return streamRes.error();
         }
@@ -921,6 +935,10 @@ TopologyInputExtractor::extract(const TopologyExtractionConfig& config,
             std::vector<std::int64_t> idChunk;
             idChunk.reserve(std::min(allMissing.size(), kBatchChunkSize));
             for (std::size_t offset = 0; offset < allMissing.size(); offset += kBatchChunkSize) {
+                if (config.shouldCancel && config.shouldCancel()) {
+                    return Error{ErrorCode::OperationCancelled,
+                                 "Topology input extraction cancelled resolving neighbor nodes"};
+                }
                 idChunk.assign(allMissing.begin() + static_cast<std::ptrdiff_t>(offset),
                                allMissing.begin() +
                                    static_cast<std::ptrdiff_t>(
@@ -940,7 +958,12 @@ TopologyInputExtractor::extract(const TopologyExtractionConfig& config,
 
     std::vector<TopologyDocumentInput> extracted;
     extracted.reserve(documents.size());
+    std::size_t assembledDocs = 0;
     for (const auto& document : documents) {
+        if ((assembledDocs++ & 63U) == 0 && config.shouldCancel && config.shouldCancel()) {
+            return Error{ErrorCode::OperationCancelled,
+                         "Topology input extraction cancelled during document assembly"};
+        }
         std::vector<float> embedding;
         std::string embeddingSpaceIdentity;
         if (config.includeEmbeddings && vectorDb_) {

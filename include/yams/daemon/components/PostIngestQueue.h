@@ -50,6 +50,7 @@ class ExternalEntityProviderAdapter;
 class IModelProvider;
 class WorkCoordinator;
 class GraphComponent;
+struct WriteBatch;
 class WriteCoordinator;
 
 // Simple LRU cache for metadata lookups
@@ -501,7 +502,8 @@ private:
         const std::string& mimeType, bool preserveTitle, const std::string& knowledgeGraphToken,
         const std::shared_ptr<KnowledgeGraphCompletion>& knowledgeGraphCompletion,
         std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>>*
-            pendingTitleUpdates = nullptr);
+            pendingTitleUpdates = nullptr,
+        WriteBatch* pendingBatch = nullptr);
     std::size_t resolveChannelCapacity() const;
     std::size_t boundedStageChannelCapacity(std::size_t defaultCap) const;
 
