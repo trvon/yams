@@ -143,7 +143,8 @@ WriteCoordinator::WriteCoordinator(boost::asio::io_context& ioc,
                                    Config config)
     : strand_(boost::asio::make_strand(ioc)), kg_(std::move(kgStore)),
       meta_(std::move(metadataRepo)), config_(config),
-      wakeTimer_(std::make_shared<boost::asio::steady_timer>(strand_)) {
+      wakeTimer_(std::make_shared<boost::asio::steady_timer>(strand_)),
+      wakePosted_(std::make_shared<std::atomic<bool>>(false)) {
     YAMS_PRECONDITION(config_.maxBatchSize > 0, "WriteCoordinator maxBatchSize must be positive");
     YAMS_PRECONDITION(config_.channelCapacity > 0,
                       "WriteCoordinator channelCapacity must be positive");
@@ -358,8 +359,15 @@ WriteCoordinator::asyncCompleteEmbeddingDerivations(
 }
 
 void WriteCoordinator::wakeWriter() {
+    auto posted = wakePosted_;
+    if (posted && posted->exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
     auto timer = wakeTimer_;
-    boost::asio::post(strand_, [timer]() {
+    boost::asio::post(strand_, [timer = std::move(timer), posted = std::move(posted)]() {
+        if (posted) {
+            posted->store(false, std::memory_order_release);
+        }
         if (!timer) {
             return;
         }

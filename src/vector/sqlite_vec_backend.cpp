@@ -4077,6 +4077,7 @@ private:
         // content key, ties broken by the embedding itself.
         struct TrainingCandidate {
             std::uint64_t key = 0;
+            std::size_t rowIndex = 0;
             std::vector<float> embedding;
         };
         const auto candidateLess = [](const TrainingCandidate& lhs, const TrainingCandidate& rhs) {
@@ -4096,11 +4097,13 @@ private:
                 if (!normalizeEmbeddingInPlace(embedding)) {
                     return;
                 }
+                const std::size_t rowIndex = state->rowids.size();
                 state->rowids.push_back(rowid);
                 if (trainCap == 0) {
                     return;
                 }
                 TrainingCandidate candidate{.key = stableEmbeddingSampleKey(embedding),
+                                            .rowIndex = rowIndex,
                                             .embedding = {}};
                 if (sample.size() < trainCap) {
                     candidate.embedding = std::move(embedding);
@@ -4135,9 +4138,17 @@ private:
 
         std::ranges::sort(sample, candidateLess);
         const auto trainSamples = sample.size();
+        const bool canEncodeFromTraining = (trainSamples == state->rowids.size());
+        std::vector<std::size_t> trainingRowIndices;
+        if (canEncodeFromTraining) {
+            trainingRowIndices.reserve(trainSamples);
+        }
         std::vector<float> training;
         training.reserve(trainSamples * dim);
         for (auto& candidate : sample) {
+            if (canEncodeFromTraining) {
+                trainingRowIndices.push_back(candidate.rowIndex);
+            }
             training.insert(training.end(), candidate.embedding.begin(), candidate.embedding.end());
             std::vector<float>().swap(candidate.embedding);
         }
@@ -4153,8 +4164,8 @@ private:
                              e.what());
             }
         }
-        std::vector<float>().swap(training);
         if (!trained) {
+            std::vector<float>().swap(training);
             state->exact_fallback = true;
             state->rerank_factor = std::max<std::size_t>(1, config_.simeon_pq_rerank_factor);
             auto generationCurrent = verifySourceGeneration();
@@ -4176,13 +4187,26 @@ private:
                                  std::chrono::steady_clock::now() - buildStart)
                                  .count();
 
-        // Pass 2: read the rows again and encode each one as it arrives. The rows must be the
-        // ones pass 1 saw, in the same order; anything else means the table changed underneath.
         state->codes.resize(state->rowids.size() * state->pq.m());
-        std::size_t encoded = 0;
-        bool sameRows = true;
-        auto secondPass =
-            scanVectorsForDimUnlocked(dim, [&](std::size_t rowid, std::vector<float>& embedding) {
+        if (canEncodeFromTraining) {
+            // All normalized vectors from pass 1 fit in the training buffer; encode directly in
+            // memory and avoid a second full SQLite scan + normalization pass.
+            const std::size_t codeStride = state->pq.m();
+            for (std::size_t idx = 0; idx < trainSamples; ++idx) {
+                const std::size_t rowIdx = trainingRowIndices[idx];
+                state->pq.encode(training.data() + idx * dim,
+                                 state->codes.data() + rowIdx * codeStride);
+            }
+            std::vector<float>().swap(training);
+            std::vector<std::size_t>().swap(trainingRowIndices);
+        } else {
+            std::vector<float>().swap(training);
+            // Pass 2: read the rows again and encode each one as it arrives. The rows must be the
+            // ones pass 1 saw, in the same order; anything else means the table changed underneath.
+            std::size_t encoded = 0;
+            bool sameRows = true;
+            auto secondPass = scanVectorsForDimUnlocked(dim, [&](std::size_t rowid,
+                                                                 std::vector<float>& embedding) {
                 if (!sameRows || !normalizeEmbeddingInPlace(embedding)) {
                     return;
                 }
@@ -4193,13 +4217,14 @@ private:
                 state->pq.encode(embedding.data(), state->codes.data() + encoded * state->pq.m());
                 ++encoded;
             });
-        if (!secondPass) {
-            return secondPass;
-        }
-        if (!sameRows || encoded != state->rowids.size()) {
-            markSimeonPqDimDirtyUnlocked(dim);
-            return Error{ErrorCode::InvalidState,
-                         "Vectors changed while building the Simeon PQ snapshot"};
+            if (!secondPass) {
+                return secondPass;
+            }
+            if (!sameRows || encoded != state->rowids.size()) {
+                markSimeonPqDimDirtyUnlocked(dim);
+                return Error{ErrorCode::InvalidState,
+                             "Vectors changed while building the Simeon PQ snapshot"};
+            }
         }
         if (!loadSimeonRowMetadataUnlocked(dim, state->rowids, state->tie_break_keys,
                                            state->document_indices)) {

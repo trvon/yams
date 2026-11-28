@@ -5521,6 +5521,62 @@ TEST_CASE("MetadataInsertWriter coalesces concurrent submits into correct per-do
     std::filesystem::remove(dbPath, ec);
 }
 
+TEST_CASE("MetadataInsertWriter submitBatch enqueues atomically into one batch and rejects after "
+          "shutdown",
+          "[metadata][batch][writer]") {
+    auto dbPath = tempDbPath("metadata_insert_writer_submit_batch_test_");
+    ConnectionPoolConfig config;
+    config.minConnections = 1;
+    config.maxConnections = 2;
+    auto pool = std::make_shared<ConnectionPool>(dbPath.string(), config);
+    REQUIRE(pool->initialize().has_value());
+    auto repo = std::make_shared<MetadataRepository>(
+        *pool, nullptr, MetadataRepository::SchemaBootstrapMode::AssumeReady);
+
+    constexpr int kDocs = 16;
+    {
+        // Zero maxDelay: atomic enqueue must still land all kDocs in a single batch.
+        MetadataInsertWriter writer(
+            repo, MetadataInsertWriter::Options{.maxBatchCount = kDocs,
+                                                .maxDelay = std::chrono::microseconds{0}});
+
+        std::vector<BatchDocumentInsert> batch;
+        batch.reserve(kDocs);
+        for (int i = 0; i < kDocs; ++i) {
+            batch.push_back(makeIndexedBatchInsert(i));
+        }
+
+        auto futures = writer.submitBatch(std::move(batch));
+        REQUIRE(futures.size() == static_cast<std::size_t>(kDocs));
+        for (auto& fut : futures) {
+            auto r = fut.get();
+            REQUIRE(r.has_value());
+            CHECK(r.value().documentId > 0);
+            CHECK(r.value().insertedNewDocument);
+        }
+
+        REQUIRE(writer.flush());
+        const auto metrics = writer.metricsSnapshot();
+        CHECK(metrics.submittedItems == kDocs);
+        CHECK(metrics.completedItems == kDocs);
+        CHECK(metrics.batches == 1);
+        CHECK(metrics.maxBatchSize == kDocs);
+
+        writer.shutdown();
+        std::vector<BatchDocumentInsert> afterShutdown;
+        afterShutdown.push_back(makeIndexedBatchInsert(kDocs));
+        auto rejected = writer.submitBatch(std::move(afterShutdown));
+        REQUIRE(rejected.size() == 1);
+        auto rejectedRes = rejected.front().get();
+        REQUIRE_FALSE(rejectedRes.has_value());
+        CHECK(rejectedRes.error().code == ErrorCode::InvalidState);
+    }
+
+    pool->shutdown();
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
+}
+
 TEST_CASE("ContentIndexWriter commits content-index chunks from concurrent submits",
           "[metadata][batch][writer][content]") {
     auto dbPath = tempDbPath("content_index_writer_test_");

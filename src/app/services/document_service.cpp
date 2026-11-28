@@ -1670,15 +1670,15 @@ public:
 
         struct PendingMetadata {
             std::size_t requestIndex{0};
-            std::chrono::steady_clock::time_point insertStartedAt;
             metadata::DocumentInfo info;
             std::string snapshotId;
             std::string usePath;
             std::vector<std::pair<std::string, metadata::MetadataValue>> pathMetadata;
-            std::future<Result<metadata::DocumentInsertOutcome>> future;
         };
         std::vector<PendingMetadata> pendingMetadata;
         pendingMetadata.reserve(prepared.size());
+        std::vector<metadata::BatchDocumentInsert> insertRecords;
+        insertRecords.reserve(prepared.size());
 
         metadata::MetadataOpScope metadataScope("app_store_document_batch");
         for (std::size_t i = 0; i < prepared.size(); ++i) {
@@ -1718,21 +1718,28 @@ public:
                 buildIngestSnapshotRecord(requests[item.requestIndex], info, item.snapshotId, now);
             recordDocumentStorePhase("metadata_prepare", metadataPrepareStart);
 
-            metadata::BatchDocumentInsert insertRecord{
+            insertRecords.push_back(metadata::BatchDocumentInsert{
                 .info = info,
                 .tags = tagPairs,
                 .snapshot = std::move(snapshotRecord),
                 .updatePathTreeInTransaction = requests[item.requestIndex].combineMetadataPathTree,
-                .initializePathSeriesInTransaction = true};
-            const auto insertStartedAt = std::chrono::steady_clock::now();
-            auto future = ctx_.metadataInsertWriter->submit(std::move(insertRecord));
+                .initializePathSeriesInTransaction = true});
             pendingMetadata.push_back({.requestIndex = item.requestIndex,
-                                       .insertStartedAt = insertStartedAt,
                                        .info = std::move(info),
                                        .snapshotId = item.snapshotId,
                                        .usePath = item.usePath,
-                                       .pathMetadata = std::move(tagPairs),
-                                       .future = std::move(future)});
+                                       .pathMetadata = std::move(tagPairs)});
+        }
+
+        const auto insertStartedAt = std::chrono::steady_clock::now();
+        std::vector<Result<metadata::DocumentInsertOutcome>> insertedResults;
+        if (!insertRecords.empty()) {
+            auto futures = ctx_.metadataInsertWriter->submitBatch(std::move(insertRecords));
+            insertedResults.reserve(futures.size());
+            for (auto& fut : futures) {
+                insertedResults.push_back(fut.get());
+            }
+            recordDocumentStorePhase("metadata_insert", insertStartedAt);
         }
 
         std::vector<std::string> batchFuzzyTerms;
@@ -1752,8 +1759,7 @@ public:
 
         for (std::size_t idx = 0; idx < pendingMetadata.size(); ++idx) {
             auto& pending = pendingMetadata[idx];
-            auto inserted = pending.future.get();
-            recordDocumentStorePhase("metadata_insert", pending.insertStartedAt);
+            const auto& inserted = insertedResults[idx];
             if (!inserted) {
                 spdlog::warn("Batch metadata insert failed for {}: {}", pending.info.filePath,
                              inserted.error().message);

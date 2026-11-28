@@ -525,6 +525,7 @@ private:
     std::shared_ptr<metadata::MetadataRepository> meta_;
     Config config_;
     std::shared_ptr<boost::asio::steady_timer> wakeTimer_;
+    std::shared_ptr<std::atomic<bool>> wakePosted_;
 
     mutable std::mutex queueMutex_;
     mutable std::condition_variable drainCv_;

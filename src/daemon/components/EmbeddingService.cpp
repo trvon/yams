@@ -1258,6 +1258,12 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
         }
         return false;
     }();
+    const bool allowRamp = []() {
+        if (const auto value = yams::config::getenv_optional("YAMS_EMBED_ALLOW_RAMP")) {
+            return *value == "1" || *value == "true" || *value == "yes";
+        }
+        return false;
+    }();
 
     const auto& gpuInfo = resource::detectGpu();
     const bool coremlUnifiedHardware =
@@ -1295,21 +1301,57 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
         InternalEventBus::EmbedJob job;
 
         auto channel = std::atomic_load_explicit(&embedChannel_, std::memory_order_acquire);
+        const std::size_t channelBacklog = channel ? channel->size_approx() : 0;
+        if (this->pendingJobs_.empty() && channelBacklog == 0) {
+            if (channel && channel->try_pop(job)) {
+                didWork = true;
+                this->pendingJobs_.push_back(std::move(job));
+            } else {
+                this->pendingApprox_.store(0, std::memory_order_relaxed);
+                ++semanticBackfillIdleTicks_;
+                if (TuneAdvisor::enableSemanticNeighborBackfill() &&
+                    semanticBackfillIdleTicks_ >= kSemanticBackfillIdleTickThreshold &&
+                    inFlight_.load(std::memory_order_acquire) == 0 &&
+                    pendingApprox_.load(std::memory_order_relaxed) == 0) {
+                    const auto snap = TuningSnapshotRegistry::instance().get();
+                    const bool daemonIdle = snap && snap->daemonIdle;
+                    if (semanticBackfillEligible(daemonIdle) && getPreferredModel_ &&
+                        ResourceGovernor::instance().admitDeferrable(
+                            DeferrableWork::SemanticBackfill)) {
+                        std::string model = getPreferredModel_();
+                        if (!model.empty()) {
+                            auto drained =
+                                backfillSemanticNeighborGraph(model, kSemanticBackfillBatchLimit);
+                            if (drained && drained.value() > 0) {
+                                spdlog::debug("[EmbeddingService] semantic_neighbor backfill "
+                                              "drained {} docs",
+                                              drained.value());
+                            }
+                        }
+                    }
+                    semanticBackfillIdleTicks_ = 0;
+                }
+
+                timer.expires_after(idleDelay);
+                co_await timer.async_wait(boost::asio::use_awaitable);
+                const auto maxIdle = maxIdleDelay();
+                if (idleDelay < maxIdle) {
+                    idleDelay *= 2;
+                    if (idleDelay > maxIdle) {
+                        idleDelay = maxIdle;
+                    }
+                }
+                continue;
+            }
+        }
+
         const std::size_t baseConcurrent =
             std::max<std::size_t>(1, TuneAdvisor::postEmbedConcurrent());
         const std::size_t hardConcurrentCap =
             std::max<std::size_t>(baseConcurrent, TuneAdvisor::getEmbedMaxConcurrency());
         const std::size_t maxJobDocCap = ResourceGovernor::instance().capEmbedJobDocuments(
             TuneAdvisor::resolvedEmbedJobDocCap());
-        const std::size_t channelBacklog = channel ? channel->size_approx() : 0;
         const std::size_t bufferedBacklog = channelBacklog + this->pendingJobs_.size();
-
-        const bool allowRamp = []() {
-            if (const auto value = yams::config::getenv_optional("YAMS_EMBED_ALLOW_RAMP")) {
-                return *value == "1" || *value == "true" || *value == "yes";
-            }
-            return false;
-        }();
 
         std::size_t effectiveMaxConcurrent = baseConcurrent;
         if (allowRamp && hardConcurrentCap > baseConcurrent) {
@@ -1426,8 +1468,9 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
                     deferred.push_back(std::move(pending));
                     continue;
                 }
-                bucket.hashes.insert(bucket.hashes.end(), pending.hashes.begin(),
-                                     pending.hashes.end());
+                bucket.hashes.insert(bucket.hashes.end(),
+                                     std::make_move_iterator(pending.hashes.begin()),
+                                     std::make_move_iterator(pending.hashes.end()));
                 bucket.preparedDocs.insert(bucket.preparedDocs.end(),
                                            std::make_move_iterator(pending.preparedDocs.begin()),
                                            std::make_move_iterator(pending.preparedDocs.end()));
@@ -1689,26 +1732,29 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
 
 boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus::EmbedJob job) {
     YAMS_ZONE_SYNC_N(processEmbedJobZone, "Embedding::processEmbedJob");
-    const bool timingEnabled = []() {
+    static const bool timingEnabled = []() {
         if (const auto value = yams::config::getenv_optional("YAMS_EMBED_DEBUG_TIMINGS")) {
             return *value == "1" || *value == "true" || *value == "yes";
         }
         return false;
     }();
-    const bool poolDebug = []() {
+    static const bool poolDebug = []() {
         if (const auto value = yams::config::getenv_optional("YAMS_EMBED_DEBUG_POOL")) {
             return *value == "1" || *value == "true" || *value == "yes";
         }
         return false;
     }();
-    uint64_t warnMs = 5000;
-    if (const auto value = yams::config::getenv_optional("YAMS_EMBED_TIMING_WARN_MS")) {
-        try {
-            warnMs = static_cast<uint64_t>(std::stoull(*value));
-        } catch (const std::exception& e) {
-            spdlog::debug("Ignoring invalid YAMS_EMBED_TIMING_WARN_MS: {}", e.what());
+    static const uint64_t warnMs = []() {
+        uint64_t parsed = 5000;
+        if (const auto value = yams::config::getenv_optional("YAMS_EMBED_TIMING_WARN_MS")) {
+            try {
+                parsed = static_cast<uint64_t>(std::stoull(*value));
+            } catch (const std::exception& e) {
+                spdlog::debug("Ignoring invalid YAMS_EMBED_TIMING_WARN_MS: {}", e.what());
+            }
         }
-    }
+        return parsed;
+    }();
 
     const auto jobTag = [&]() -> std::string {
         if (!job.hashes.empty()) {

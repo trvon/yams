@@ -59,6 +59,8 @@ public:
     MetadataInsertWriter& operator=(const MetadataInsertWriter&) = delete;
 
     std::future<Result<DocumentInsertOutcome>> submit(BatchDocumentInsert record);
+    std::vector<std::future<Result<DocumentInsertOutcome>>>
+    submitBatch(std::vector<BatchDocumentInsert> records);
     Result<void> flush();
     [[nodiscard]] MetricsSnapshot metricsSnapshot() const noexcept;
     void resetMetrics() noexcept;

@@ -1257,7 +1257,7 @@ public:
             if (!item) {
                 continue;
             }
-            for (const auto& chunk : item->chunks) {
+            for (auto& chunk : item->chunks) {
                 auto exists = storage_->exists(chunk.hash);
                 if (!exists) {
                     outcomes[i] = exists.error();
@@ -1268,7 +1268,7 @@ public:
                     continue;
                 }
                 chunkWriteIndex.emplace(chunk.hash, chunkWrites.size());
-                chunkWrites.emplace_back(chunk.hash, chunk.data);
+                chunkWrites.emplace_back(chunk.hash, std::move(chunk.data));
                 item->bytesStored += chunk.size;
             }
         }
@@ -1325,11 +1325,11 @@ public:
             auto [it, inserted] =
                 manifestWriteIndex.emplace(item->manifestHash, manifestWrites.size());
             if (inserted) {
-                manifestWrites.emplace_back(item->manifestHash, item->manifestData);
+                manifestWrites.emplace_back(item->manifestHash, std::move(item->manifestData));
             } else {
                 // Match sequential store semantics when identical content appears more than
                 // once: the last request owns the durable manifest metadata.
-                manifestWrites[it->second].second = item->manifestData;
+                manifestWrites[it->second].second = std::move(item->manifestData);
             }
         }
 
@@ -1351,7 +1351,8 @@ public:
                 continue;
             }
             const auto& stored = manifestWriteResults[write->second];
-            if (!stored && !reconcileAmbiguousManifestStore(item->manifestHash, item->manifestData,
+            if (!stored && !reconcileAmbiguousManifestStore(item->manifestHash,
+                                                            manifestWrites[write->second].second,
                                                             stored.error())) {
                 outcomes[i] = stored.error();
             }

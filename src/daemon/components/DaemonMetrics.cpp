@@ -992,38 +992,40 @@ boost::asio::awaitable<void> DaemonMetrics::pollingLoop() {
                 }
             }
 
-            if (updateCounts) {
-                try {
-                    auto mr = services_ ? services_->getMetadataRepo() : nullptr;
-                    auto vdb = services_ ? services_->getVectorDatabase() : nullptr;
+            // Read from component-owned atomic counters on every poll (no DB queries!)
+            try {
+                auto mr = services_ ? services_->getMetadataRepo() : nullptr;
+                auto vdb = services_ ? services_->getVectorDatabase() : nullptr;
 
-                    uint64_t total = 0, indexed = 0, extracted = 0, embedded = 0, vectorRows = 0;
-
-                    // Read from component-owned metrics (no DB queries!)
-                    if (mr) {
-                        total = mr->getCachedDocumentCount();
-                        indexed = mr->getCachedIndexedCount();
-                        extracted = mr->getCachedExtractedCount();
-                        embedded = mr->getCachedEmbeddedCount();
-                    }
-
-                    if (vdb && vdb->isInitialized()) {
-                        vectorRows = vdb->getVectorCount(); // Returns cached count (no DB query)
-                    }
-
-                    std::unique_lock lock(cacheMutex_);
-                    cachedDocumentsTotal_ = total;
-                    cachedDocumentsIndexed_ = indexed;
-                    cachedDocumentsExtracted_ = extracted;
-                    cachedDocumentsEmbedded_ = embedded;
-                    cachedVectorRows_ = vectorRows;
-                    lastDocCountsAt_ = now;
-                } catch (const std::exception& e) {
-                    spdlog::debug("DaemonMetrics: failed to update document counts: {}", e.what());
-                } catch (...) {
-                    spdlog::debug("DaemonMetrics: failed to update document counts (unknown)");
+                uint64_t total = 0, indexed = 0, extracted = 0, embedded = 0, vectorRows = 0;
+                if (mr) {
+                    total = mr->getCachedDocumentCount();
+                    indexed = mr->getCachedIndexedCount();
+                    extracted = mr->getCachedExtractedCount();
+                    embedded = mr->getCachedEmbeddedCount();
                 }
 
+                if (vdb && vdb->isInitialized()) {
+                    vectorRows = vdb->getVectorCount(); // Returns cached count (no DB query)
+                }
+
+                std::unique_lock lock(cacheMutex_);
+                cachedDocumentsTotal_ = total;
+                cachedDocumentsIndexed_ = indexed;
+                cachedDocumentsExtracted_ = extracted;
+                cachedDocumentsEmbedded_ = embedded;
+                cachedVectorRows_ = vectorRows;
+            } catch (const std::exception& e) {
+                spdlog::debug("DaemonMetrics: failed to update document counts: {}", e.what());
+            } catch (...) {
+                spdlog::debug("DaemonMetrics: failed to update document counts (unknown)");
+            }
+
+            if (updateCounts) {
+                {
+                    std::unique_lock lock(cacheMutex_);
+                    lastDocCountsAt_ = now;
+                }
                 // Check if search engine needs re-tuning based on corpus growth
                 // Delegate to SearchComponent which handles rate limiting and atomic guards
                 try {
@@ -1379,6 +1381,32 @@ std::shared_ptr<const MetricsSnapshot> DaemonMetrics::buildDecoratedSnapshot(boo
         // polling loop falls behind and inline collect would pile more work
         // onto the saturated executor.
         scheduleBackgroundRefresh(detailed);
+    }
+
+    if (services_) {
+        // Overlay zero-cost live atomic counters so idle-to-busy transitions are visible
+        // immediately without waiting for the background polling timer or touching SQLite.
+        if (auto mr = services_->getMetadataRepo()) {
+            out.documentsTotal = mr->getCachedDocumentCount();
+            out.documentsIndexed = mr->getCachedIndexedCount();
+            out.documentsContentExtracted = mr->getCachedExtractedCount();
+            out.documentsEmbedded = mr->getCachedEmbeddedCount();
+        }
+        if (auto vdb = services_->getVectorDatabase(); vdb && vdb->isInitialized()) {
+            const uint64_t vectorRows = vdb->getVectorCount();
+            out.vectorRowsPerEmbeddedDoc =
+                out.documentsEmbedded > 0
+                    ? static_cast<double>(vectorRows) / static_cast<double>(out.documentsEmbedded)
+                    : 0.0;
+        }
+        if (auto pq = services_->getPostIngestQueue()) {
+            out.postIngestQueued = pq->size();
+            out.postIngestInflight = pq->totalInFlight();
+        }
+        auto searchLoad = services_->getSearchLoadMetrics();
+        out.searchActive = searchLoad.active;
+        out.searchQueued = searchLoad.queued;
+        out.searchExecuted = searchLoad.executed;
     }
 
     applySnapshotFreshness(out, freshness);
