@@ -344,7 +344,9 @@ void VectorIndexCoordinator::doRebuildOnStrand(uint32_t /*reasons*/) {
     // Drain any reasons that arrived during rebuild — but only start a follow-up
     // rebuild if there are active waiters expecting a future epoch.  Without this
     // guard, concurrent same-reason callers cause spurious extra rebuilds.
-    notifyWaiters(epoch, rebuildResult);
+    // Publish completed telemetry and readiness BEFORE notifying waiters so callers
+    // resuming from requestRebuild() immediately observe ready=true, pendingReasons=0,
+    // and rebuildEpoch>=epoch.
     bool hasNewWaiters = false;
     {
         std::lock_guard<std::mutex> lk(waitersMutex_);
@@ -371,6 +373,8 @@ void VectorIndexCoordinator::doRebuildOnStrand(uint32_t /*reasons*/) {
         state_->readiness.vectorIndexProgress.store(rebuildSucceeded && !startNext ? 100u : 0u,
                                                     std::memory_order_relaxed);
     }
+
+    notifyWaiters(epoch, rebuildResult);
 
     if (startNext) {
         // Use post() (not co_spawn/dispatch) to keep the deferred semantics.

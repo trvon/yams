@@ -30,6 +30,7 @@ namespace yamsfmt = fmt;
 #include <shared_mutex>
 #include <span>
 #include <system_error>
+#include <unordered_set>
 #include <yams/compat/unistd.h>
 #ifdef _WIN32
 #include <windows.h> // CreateFileW / FlushFileBuffers (NOMINMAX/WIN32_LEAN_AND_MEAN set project-wide)
@@ -203,7 +204,35 @@ constexpr size_t TEMP_NAME_LENGTH = 16;
 struct StorageEngine::Impl {
     StorageConfig config;
     mutable std::shared_mutex globalMutex;
+    mutable std::shared_mutex dirCacheMutex;
+    mutable std::unordered_set<std::string> knownDirs;
     mutable StorageStats stats;
+
+    bool ensureDirCached(const std::filesystem::path& dir, std::error_code& ec) const {
+        const std::string key = dir.string();
+        {
+            std::shared_lock<std::shared_mutex> lock(dirCacheMutex);
+            if (knownDirs.contains(key)) {
+                return true;
+            }
+        }
+        if (!yams::common::ensureDirectories(dir, ec)) {
+            return false;
+        }
+        std::unique_lock<std::shared_mutex> lock(dirCacheMutex);
+        knownDirs.insert(key);
+        return true;
+    }
+
+    void invalidateDir(const std::filesystem::path& dir) const {
+        std::unique_lock<std::shared_mutex> lock(dirCacheMutex);
+        knownDirs.erase(dir.string());
+    }
+
+    void invalidateDirCache() const {
+        std::unique_lock<std::shared_mutex> lock(dirCacheMutex);
+        knownDirs.clear();
+    }
 
     // Mutex pool for per-hash write synchronization
     struct MutexPool {
@@ -283,10 +312,10 @@ std::filesystem::path StorageEngine::getObjectPath(std::string_view hash) const 
 
 std::filesystem::path StorageEngine::getTempPath() const {
     // Temp directories can disappear under external cleanup of ephemeral stores (for example
-    // /tmp cleanup between construction and a later write). Recreate it here instead of treating
-    // that as a process-fatal invariant.
+    // /tmp cleanup between construction and a later write). Cache known dirs on the hot path and
+    // retry with cache invalidation if open() later reports ENOENT.
     std::error_code ec;
-    if (!yams::common::ensureDirectories(pImpl->config.basePath / "temp", ec)) {
+    if (!pImpl->ensureDirCached(pImpl->config.basePath / "temp", ec)) {
         throw std::runtime_error(
             yamsfmt::format("Failed to create temp directory: {}", ec.message()));
     }
@@ -311,7 +340,7 @@ std::filesystem::path StorageEngine::getTempPath() const {
 
 Result<void> StorageEngine::ensureDirectoryExists(const std::filesystem::path& path) const {
     std::error_code ec;
-    if (!yams::common::ensureDirectories(path.parent_path(), ec)) {
+    if (!pImpl->ensureDirCached(path.parent_path(), ec)) {
         spdlog::error("Failed to create directory {}: {}", path.parent_path().string(),
                       ec.message());
         return Result<void>(ErrorCode::PermissionDenied);
@@ -337,8 +366,17 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
     }
 #endif
 
+#ifdef _WIN32
     {
         std::ofstream file(tempPath, std::ios::binary);
+        if (!file) {
+            pImpl->invalidateDir(tempPath.parent_path());
+            std::error_code dirEc;
+            if (pImpl->ensureDirCached(tempPath.parent_path(), dirEc)) {
+                file.clear();
+                file.open(tempPath, std::ios::binary);
+            }
+        }
         if (!file) {
             spdlog::error("Failed to create temp file: {}", tempPath.string());
             return Result<void>(ErrorCode::PermissionDenied);
@@ -364,14 +402,7 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
         }
     }
 
-    // fsync temp file before rename: guarantees written data is durable
-    // before the atomic rename commits. Without this, a crash between rename
-    // and OS writeback loses data. SquirrelFS (2024) validates that
-    // write→fsync→rename is crash-consistent on modern filesystems.
     if (pImpl->config.fsyncBeforeRename) {
-#ifdef _WIN32
-        // Windows has no fsync(); open the temp file and FlushFileBuffers to
-        // force its contents to stable storage before the rename commits.
         HANDLE h = ::CreateFileW(tempPath.wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -387,39 +418,93 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
             return Result<void>(ErrorCode::IOError);
         }
         ::CloseHandle(h);
+    }
 #else
-        int fd = ::open(tempPath.c_str(), O_RDONLY);
-        if (fd < 0) {
-            spdlog::warn("Failed to open temp file for fsync: {} ({})", tempPath.string(),
-                         errnoMessage(errno));
-            std::filesystem::remove(tempPath);
-            return Result<void>(ErrorCode::PermissionDenied);
+    // Single-fd POSIX write + sync avoids double open/close and std::ofstream overhead.
+    int fd = ::open(tempPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0 && errno == ENOENT) {
+        pImpl->invalidateDir(tempPath.parent_path());
+        std::error_code dirEc;
+        if (pImpl->ensureDirCached(tempPath.parent_path(), dirEc)) {
+            fd = ::open(tempPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         }
-#if __APPLE__
-        // F_FULLFSYNC is required on macOS for durable writes —
-        // fsync() alone only flushes to the drive cache, not to
-        // physical media. See Apple TN2250 and man fcntl.
-        if (::fcntl(fd, F_FULLFSYNC) != 0) {
-            spdlog::warn("F_FULLFSYNC failed on {}: {}", tempPath.string(), errnoMessage(errno));
-            // Fall through to fsync as best-effort.
-            if (::fsync(fd) != 0) {
-                spdlog::warn("fsync failed on {}: {}", tempPath.string(), errnoMessage(errno));
-                ::close(fd);
-                std::filesystem::remove(tempPath);
-                return Result<void>(ErrorCode::IOError);
+    }
+    if (fd < 0) {
+        spdlog::error("Failed to create temp file: {} ({})", tempPath.string(),
+                      errnoMessage(errno));
+        return Result<void>(ErrorCode::PermissionDenied);
+    }
+
+    const auto writeAll = [](int targetFd, const std::byte* ptr, size_t len) -> bool {
+        size_t written = 0;
+        while (written < len) {
+            const ssize_t n = ::write(targetFd, ptr + written, len - written);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return false;
             }
+            if (n == 0) {
+                return false;
+            }
+            written += static_cast<size_t>(n);
+        }
+        return true;
+    };
+
+#ifdef YAMS_TESTING
+    const auto failAfter = gAtomicWriteFailureAfterBytes.load(std::memory_order_relaxed);
+    if (failAfter != std::numeric_limits<size_t>::max() && failAfter < data.size()) {
+        (void)writeAll(fd, data.data(), failAfter);
+        ::close(fd);
+        std::filesystem::remove(tempPath);
+        return Error{ErrorCode::WriteError, "Injected partial atomic write failure"};
+    }
+#endif
+
+    if (!writeAll(fd, data.data(), data.size())) {
+        ::close(fd);
+        std::filesystem::remove(tempPath);
+        return Result<void>(ErrorCode::Unknown);
+    }
+
+    // Sync temp file before rename: guarantees written data is ordered before the atomic rename
+    // commits so a crash cannot expose a zero-byte or partial object.
+    if (pImpl->config.fsyncBeforeRename) {
+        bool synced = false;
+#if defined(__APPLE__) && defined(F_BARRIERFSYNC)
+        // F_BARRIERFSYNC enforces write-before-rename barrier ordering on APFS without flushing the
+        // entire NVMe drive cache on every single chunk/manifest write. Fall back to F_FULLFSYNC /
+        // fsync on filesystems that do not support barrier sync.
+        if (::fcntl(fd, F_BARRIERFSYNC) == 0) {
+            synced = true;
+        } else if (::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0) {
+            synced = true;
+        }
+#elif defined(__APPLE__)
+        if (::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0) {
+            synced = true;
         }
 #else
-        if (::fsync(fd) != 0) {
+        if (::fsync(fd) == 0) {
+            synced = true;
+        }
+#endif
+        if (!synced) {
             spdlog::warn("fsync failed on {}: {}", tempPath.string(), errnoMessage(errno));
             ::close(fd);
             std::filesystem::remove(tempPath);
             return Result<void>(ErrorCode::IOError);
         }
-#endif
-        ::close(fd);
-#endif
     }
+
+    if (::close(fd) != 0) {
+        spdlog::warn("close failed on {}: {}", tempPath.string(), errnoMessage(errno));
+        std::filesystem::remove(tempPath);
+        return Result<void>(ErrorCode::IOError);
+    }
+#endif
 
     // Temp file must exist and contain data before rename.
     YAMS_DCHECK(std::filesystem::exists(tempPath), "Temp file must exist after successful write");
@@ -431,9 +516,25 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
         ec = std::make_error_code(std::errc::permission_denied);
     } else {
         std::filesystem::rename(tempPath, path, ec);
+        if (ec == std::errc::no_such_file_or_directory) {
+            pImpl->invalidateDir(path.parent_path());
+            std::error_code dirEc;
+            if (pImpl->ensureDirCached(path.parent_path(), dirEc)) {
+                ec.clear();
+                std::filesystem::rename(tempPath, path, ec);
+            }
+        }
     }
 #else
     std::filesystem::rename(tempPath, path, ec);
+    if (ec == std::errc::no_such_file_or_directory) {
+        pImpl->invalidateDir(path.parent_path());
+        std::error_code dirEc;
+        if (pImpl->ensureDirCached(path.parent_path(), dirEc)) {
+            ec.clear();
+            std::filesystem::rename(tempPath, path, ec);
+        }
+    }
 #endif
 
     if (ec) {
@@ -989,6 +1090,9 @@ Result<void> StorageEngine::compact() {
             return pruned.error();
         }
         prunedDirectories += pruned.value();
+    }
+    if (prunedDirectories > 0) {
+        pImpl->invalidateDirCache();
     }
 
     spdlog::debug(

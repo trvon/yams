@@ -961,6 +961,9 @@ struct AddDirectoryRequest {
     std::string sessionId;     // session to associate documents with
     bool bypassSession{false}; // skip session tagging even if session is active
 
+    // Optional cooperative cancellation predicate checked between directory batches.
+    std::function<bool()> shouldCancel;
+
     // Embedding control
     bool noEmbeddings{false}; // disable embedding generation
 

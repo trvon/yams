@@ -423,18 +423,21 @@ SessionWatcher::ScanOutcome SessionWatcher::scan(app::services::IIndexingService
     bool active = false;
     if (!changed.empty()) {
         active = true;
-        auto indexed =
-            indexing.addDirectory(makeRequest(target.session, target.directory, changed));
+        auto req = makeRequest(target.session, target.directory, changed);
+        req.shouldCancel = [this]() { return stopRequested(); };
+        auto indexed = indexing.addDirectory(req);
         if (!indexed) {
             for (const auto& relative : changed) {
                 holdBack(relative);
             }
             allSucceeded = false;
-            static yams::common::LogRateLimiter indexFailureLog{kWarnInterval};
-            if (auto held = indexFailureLog.admit()) {
-                spdlog::warn("[SessionWatcher] indexing failed for '{}': {}{}",
-                             target.directory.string(), indexed.error().message,
-                             yams::common::LogRateLimiter::suppressedSuffix(*held));
+            if (indexed.error().code != ErrorCode::OperationCancelled) {
+                static yams::common::LogRateLimiter indexFailureLog{kWarnInterval};
+                if (auto held = indexFailureLog.admit()) {
+                    spdlog::warn("[SessionWatcher] indexing failed for '{}': {}{}",
+                                 target.directory.string(), indexed.error().message,
+                                 yams::common::LogRateLimiter::suppressedSuffix(*held));
+                }
             }
         } else {
             std::unordered_set<std::string> failed;

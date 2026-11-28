@@ -565,14 +565,18 @@ public:
     Result<std::optional<std::string>> latestPathVersionBlobKey(std::string_view path) override {
         return readPool()->withConnection([&](Database& db) -> Result<std::optional<std::string>> {
             // Snapshot path node ids grow with ingest order, so the largest is the newest.
-            auto prepared = db.prepare("SELECT blob.node_key FROM kg_nodes AS logical "
-                                       "JOIN kg_edges AS pv ON pv.src_node_id = logical.id "
-                                       "AND pv.relation = 'path_version' "
-                                       "JOIN kg_edges AS hv ON hv.src_node_id = pv.dst_node_id "
-                                       "AND hv.relation = 'has_version' "
-                                       "JOIN kg_nodes AS blob ON blob.id = hv.dst_node_id "
-                                       "WHERE logical.node_key = ? "
-                                       "ORDER BY pv.dst_node_id DESC, hv.id DESC LIMIT 1");
+            // Use CROSS JOIN to pin nested-loop order logical -> pv -> hv -> blob; otherwise
+            // SQLite can choose idx_kg_edges_relation(relation='has_version') and scan millions
+            // of edges per file when sqlite_stat1 is stale or absent.
+            auto prepared =
+                db.prepare("SELECT blob.node_key FROM kg_nodes AS logical "
+                           "CROSS JOIN kg_edges AS pv ON pv.src_node_id = logical.id "
+                           "AND pv.relation = 'path_version' "
+                           "CROSS JOIN kg_edges AS hv ON hv.src_node_id = pv.dst_node_id "
+                           "AND hv.relation = 'has_version' "
+                           "CROSS JOIN kg_nodes AS blob ON blob.id = hv.dst_node_id "
+                           "WHERE logical.node_key = ? "
+                           "ORDER BY pv.dst_node_id DESC, hv.id DESC LIMIT 1");
             if (!prepared) {
                 return prepared.error();
             }

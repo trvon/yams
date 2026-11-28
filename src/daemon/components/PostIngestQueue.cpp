@@ -2320,18 +2320,20 @@ void PostIngestQueue::processTitleExtractionBatch(
     }
     std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>> pendingTitleUpdates;
     pendingTitleUpdates.reserve(jobs.size());
+    auto coalescedBatch = std::make_unique<WriteBatch>();
+    coalescedBatch->source = "PostIngestQueue::titleExtraction/batch";
     for (auto& job : jobs) {
         processTitleExtractionStage(job.hash, job.documentId, job.textSnippet, job.fallbackTitle,
                                     job.filePath, job.language, job.mimeType, job.preserveTitle,
                                     job.knowledgeGraphToken, job.knowledgeGraphCompletion,
-                                    &pendingTitleUpdates);
+                                    &pendingTitleUpdates, coalescedBatch.get());
     }
-    if (!pendingTitleUpdates.empty() && writeCoordinator_) {
-        auto wb = std::make_unique<WriteBatch>();
-        wb->source = "PostIngestQueue::titleExtraction/title";
-        wb->ops.emplace_back(SetMetadataBatchOp{std::move(pendingTitleUpdates)});
-        enqueueWithBackpressure(*writeCoordinator_, std::move(wb), "title extraction batch update",
-                                stop_);
+    if (!pendingTitleUpdates.empty()) {
+        coalescedBatch->ops.emplace_back(SetMetadataBatchOp{std::move(pendingTitleUpdates)});
+    }
+    if (!coalescedBatch->ops.empty() && writeCoordinator_) {
+        enqueueWithBackpressure(*writeCoordinator_, std::move(coalescedBatch),
+                                "title+NL coalesced batch", stop_);
     }
 }
 
@@ -2340,7 +2342,8 @@ void PostIngestQueue::processTitleExtractionStage(
     const std::string& fallbackTitle, const std::string& filePath, const std::string& language,
     const std::string& /*mimeType*/, bool preserveTitle, const std::string& knowledgeGraphToken,
     const std::shared_ptr<KnowledgeGraphCompletion>& knowledgeGraphCompletion,
-    std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>>* pendingTitleUpdates) {
+    std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>>* pendingTitleUpdates,
+    WriteBatch* pendingBatch) {
     const auto stageStart = std::chrono::steady_clock::now();
     struct StageTimingGuard {
         PostIngestQueue* self;
@@ -2361,6 +2364,11 @@ void PostIngestQueue::processTitleExtractionStage(
 
     auto acknowledgeSuccessfulNoop = [&]() {
         if (knowledgeGraphToken.empty() || !knowledgeGraphCompletion) {
+            return;
+        }
+        if (pendingBatch != nullptr) {
+            pendingBatch->ops.emplace_back(
+                AcknowledgeKnowledgeGraphOp{docId, knowledgeGraphToken, knowledgeGraphCompletion});
             return;
         }
         if (!writeCoordinator_) {
@@ -2572,15 +2580,24 @@ void PostIngestQueue::processTitleExtractionStage(
 
             const auto deferredEntityCount = graph.batch->deferredDocEntities.size();
             try {
-                auto source = "PostIngestQueue::nlEntityKg/" + graph.batch->sourceFile;
-                auto writeBatch =
-                    makeWriteBatchFromDeferredKGBatch(std::move(graph.batch), std::move(source));
-                writeBatch->knowledgeGraphDocumentId = docId;
-                writeBatch->knowledgeGraphToken = knowledgeGraphToken;
-                writeBatch->knowledgeGraphCompletionStage = KnowledgeGraphCompletionStage::TitleNl;
-                writeBatch->knowledgeGraphCompletion = knowledgeGraphCompletion;
-                enqueueWithBackpressure(*writeCoordinator_, std::move(writeBatch),
-                                        "NL entity KG batch", stop_);
+                if (pendingBatch != nullptr) {
+                    appendDeferredKGBatchOps(*pendingBatch, std::move(graph.batch));
+                    if (!knowledgeGraphToken.empty() && knowledgeGraphCompletion) {
+                        pendingBatch->ops.emplace_back(AcknowledgeKnowledgeGraphOp{
+                            docId, knowledgeGraphToken, knowledgeGraphCompletion});
+                    }
+                } else {
+                    auto source = "PostIngestQueue::nlEntityKg/" + graph.batch->sourceFile;
+                    auto writeBatch = makeWriteBatchFromDeferredKGBatch(std::move(graph.batch),
+                                                                        std::move(source));
+                    writeBatch->knowledgeGraphDocumentId = docId;
+                    writeBatch->knowledgeGraphToken = knowledgeGraphToken;
+                    writeBatch->knowledgeGraphCompletionStage =
+                        KnowledgeGraphCompletionStage::TitleNl;
+                    writeBatch->knowledgeGraphCompletion = knowledgeGraphCompletion;
+                    enqueueWithBackpressure(*writeCoordinator_, std::move(writeBatch),
+                                            "NL entity KG batch", stop_);
+                }
                 spdlog::debug("[PostIngestQueue] Queued {} NL entities for KG from {}",
                               deltas.entities, hash.substr(0, 12));
             } catch (const std::exception& e) {

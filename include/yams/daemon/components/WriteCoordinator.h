@@ -294,28 +294,34 @@ struct WriteBatch {
     WriteBatch& operator=(const WriteBatch&) = delete;
 };
 
+inline void appendDeferredKGBatchOps(WriteBatch& wb, std::unique_ptr<DeferredKGBatch> batch) {
+    if (!batch)
+        return;
+    if (!batch->nodes.empty())
+        wb.ops.emplace_back(UpsertNodesOp{std::move(batch->nodes)});
+    if (!batch->deferredEdges.empty())
+        wb.ops.emplace_back(AddDeferredEdgesOp{std::move(batch->deferredEdges)});
+    if (!batch->edges.empty())
+        wb.ops.emplace_back(AddEdgesOp{std::move(batch->edges), true});
+    if (!batch->aliases.empty())
+        wb.ops.emplace_back(AddAliasesOp{std::move(batch->aliases)});
+    if (!batch->deferredDocEntities.empty())
+        wb.ops.emplace_back(AddDeferredDocEntitiesOp{std::move(batch->deferredDocEntities)});
+    if (!batch->docEntities.empty())
+        wb.ops.emplace_back(AddDocEntitiesOp{std::move(batch->docEntities)});
+    if (batch->documentIdToDelete.has_value())
+        wb.ops.emplace_back(DeleteDocEntitiesForDocumentOp{*batch->documentIdToDelete});
+    if (batch->sourceFileToDelete.has_value())
+        wb.ops.emplace_back(DeleteEdgesForSourceFileOp{std::move(*batch->sourceFileToDelete)});
+}
+
 inline std::unique_ptr<WriteBatch>
 makeWriteBatchFromDeferredKGBatch(std::unique_ptr<DeferredKGBatch> batch, std::string source) {
     if (!batch)
         return nullptr;
     auto wb = std::make_unique<WriteBatch>();
     wb->source = source.empty() ? ("DeferredKGBatch/" + batch->sourceFile) : std::move(source);
-    if (!batch->nodes.empty())
-        wb->ops.emplace_back(UpsertNodesOp{std::move(batch->nodes)});
-    if (!batch->deferredEdges.empty())
-        wb->ops.emplace_back(AddDeferredEdgesOp{std::move(batch->deferredEdges)});
-    if (!batch->edges.empty())
-        wb->ops.emplace_back(AddEdgesOp{std::move(batch->edges), true});
-    if (!batch->aliases.empty())
-        wb->ops.emplace_back(AddAliasesOp{std::move(batch->aliases)});
-    if (!batch->deferredDocEntities.empty())
-        wb->ops.emplace_back(AddDeferredDocEntitiesOp{std::move(batch->deferredDocEntities)});
-    if (!batch->docEntities.empty())
-        wb->ops.emplace_back(AddDocEntitiesOp{std::move(batch->docEntities)});
-    if (batch->documentIdToDelete.has_value())
-        wb->ops.emplace_back(DeleteDocEntitiesForDocumentOp{*batch->documentIdToDelete});
-    if (batch->sourceFileToDelete.has_value())
-        wb->ops.emplace_back(DeleteEdgesForSourceFileOp{std::move(*batch->sourceFileToDelete)});
+    appendDeferredKGBatchOps(*wb, std::move(batch));
     return wb;
 }
 
