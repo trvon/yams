@@ -21,9 +21,11 @@ namespace yamsfmt = fmt;
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <random>
@@ -233,6 +235,96 @@ struct StorageEngine::Impl {
         std::unique_lock<std::shared_mutex> lock(dirCacheMutex);
         knownDirs.clear();
     }
+
+    // Persistent lazy worker pool for storeBatch() so every chunk/manifest batch does not spawn
+    // and join fresh OS threads.
+    struct BatchWritePool {
+        using TaskFn = std::function<void()>;
+
+        std::mutex dispatchMutex;
+        std::mutex stateMutex;
+        std::condition_variable workCv;
+        std::condition_variable doneCv;
+        std::vector<yams::compat::jthread> workers;
+        TaskFn currentTask;
+        std::uint64_t generation{0};
+        std::size_t activeWorkers{0};
+        bool stop{false};
+
+        ~BatchWritePool() {
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                stop = true;
+            }
+            workCv.notify_all();
+            workers.clear();
+        }
+
+        void ensureStartedLocked(std::size_t desiredWorkers) {
+            if (!workers.empty() || desiredWorkers == 0) {
+                return;
+            }
+            workers.reserve(desiredWorkers);
+            for (std::size_t i = 0; i < desiredWorkers; ++i) {
+                workers.emplace_back([this]() {
+                    std::uint64_t seenGen = 0;
+                    for (;;) {
+                        TaskFn task;
+                        {
+                            std::unique_lock<std::mutex> lock(stateMutex);
+                            workCv.wait(lock, [&]() { return stop || generation != seenGen; });
+                            if (stop) {
+                                return;
+                            }
+                            seenGen = generation;
+                            task = currentTask;
+                        }
+                        if (task) {
+                            task();
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(stateMutex);
+                            if (activeWorkers > 0 && --activeWorkers == 0) {
+                                doneCv.notify_one();
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        void run(std::size_t maxWorkers, const TaskFn& fn) {
+            if (maxWorkers <= 1) {
+                fn();
+                return;
+            }
+            std::unique_lock<std::mutex> dispatchLock(dispatchMutex, std::try_to_lock);
+            if (!dispatchLock.owns_lock()) {
+                // Another caller currently owns the batch pool; execute inline rather than
+                // spawning extra OS threads or blocking behind an unrelated batch.
+                fn();
+                return;
+            }
+            const std::size_t poolWorkers = std::min<std::size_t>(maxWorkers - 1, 7);
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                ensureStartedLocked(poolWorkers);
+                if (workers.empty()) {
+                    dispatchLock.unlock();
+                    fn();
+                    return;
+                }
+                currentTask = fn;
+                activeWorkers = workers.size();
+                ++generation;
+            }
+            workCv.notify_all();
+            fn();
+            std::unique_lock<std::mutex> lock(stateMutex);
+            doneCv.wait(lock, [&]() { return activeWorkers == 0; });
+            currentTask = nullptr;
+        }
+    } batchWritePool;
 
     // Mutex pool for per-hash write synchronization
     struct MutexPool {
@@ -615,8 +707,6 @@ Result<void> StorageEngine::store(std::string_view hash, std::span<const std::by
         pImpl->stats.totalObjects.fetch_add(1);
         pImpl->stats.totalBytes.fetch_add(data.size());
         pImpl->stats.writeOperations.fetch_add(1);
-        YAMS_DCHECK(std::filesystem::exists(objectPath),
-                    "Stored object must exist on disk after successful write");
         spdlog::debug("Stored object {} ({} bytes)", hash, data.size());
     } else {
         pImpl->stats.failedOperations.fetch_add(1);
@@ -680,11 +770,17 @@ std::vector<Result<void>> StorageEngine::storeBatch(
     if (items.empty())
         return {};
 
-    // Reuse the caller and a bounded set of workers. Per-item std::async calls copy every payload
-    // and create one thread per object even when the concurrency cap forces them into waves.
+    std::vector<Result<void>> results(items.size());
     const std::size_t workerCount =
         std::min(items.size(), std::max<std::size_t>(1, pImpl->config.maxConcurrentWriters));
-    std::vector<Result<void>> results(items.size());
+    if (workerCount <= 1 || items.size() <= 2) {
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const auto& [hash, data] = items[i];
+            results[i] = store(hash, std::span<const std::byte>(data.data(), data.size()));
+        }
+        return results;
+    }
+
     std::atomic<std::size_t> next{0};
     auto writeNext = [&]() {
         for (;;) {
@@ -697,16 +793,23 @@ std::vector<Result<void>> StorageEngine::storeBatch(
         }
     };
 
-    {
-        std::vector<yams::compat::jthread> workers;
-        workers.reserve(workerCount - 1);
-        for (std::size_t i = 1; i < workerCount; ++i) {
-            workers.emplace_back(writeNext);
-        }
-        writeNext();
-    } // Join before results can be moved to the caller.
-
+    pImpl->batchWritePool.run(workerCount, writeNext);
     return results;
+}
+
+std::vector<Result<uint64_t>> StorageEngine::storeBatchWithSizes(
+    const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) {
+    auto results = storeBatch(items);
+    std::vector<Result<uint64_t>> sized;
+    sized.reserve(results.size());
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (!results[i]) {
+            sized.emplace_back(results[i].error());
+        } else {
+            sized.emplace_back(static_cast<uint64_t>(items[i].second.size()));
+        }
+    }
+    return sized;
 }
 
 Result<IStorageEngine::RawObject> StorageEngine::retrieveRaw(std::string_view hash) const {

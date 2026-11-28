@@ -71,6 +71,8 @@ public:
     // Batch operations
     std::vector<Result<void>>
     storeBatch(const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) override;
+    std::vector<Result<uint64_t>> storeBatchWithSizes(
+        const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) override;
 
     // Statistics and maintenance
     StorageStats getStats() const noexcept override;

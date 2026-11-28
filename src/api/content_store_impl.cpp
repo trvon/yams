@@ -1273,10 +1273,10 @@ public:
             }
         }
 
-        std::vector<Result<void>> chunkWriteResults;
+        std::vector<Result<uint64_t>> chunkWriteResults;
         const auto batchChunkStoreStart = std::chrono::steady_clock::now();
         if (!chunkWrites.empty()) {
-            chunkWriteResults = storage_->storeBatch(chunkWrites);
+            chunkWriteResults = storage_->storeBatchWithSizes(chunkWrites);
             if (chunkWriteResults.size() != chunkWrites.size()) {
                 const Error error{ErrorCode::InternalError,
                                   "storage batch returned an invalid result count"};
@@ -1295,19 +1295,25 @@ public:
                 continue;
             }
             for (const auto& chunk : item->chunks) {
+                std::size_t compressedSize = chunk.size;
                 const auto write = chunkWriteIndex.find(chunk.hash);
-                if (write != chunkWriteIndex.end() && (write->second >= chunkWriteResults.size() ||
-                                                       !chunkWriteResults[write->second])) {
-                    outcomes[i] =
-                        write->second < chunkWriteResults.size()
-                            ? chunkWriteResults[write->second].error()
-                            : Error{ErrorCode::InternalError, "missing storage batch result"};
-                    break;
+                if (write != chunkWriteIndex.end()) {
+                    if (write->second >= chunkWriteResults.size() ||
+                        !chunkWriteResults[write->second]) {
+                        outcomes[i] =
+                            write->second < chunkWriteResults.size()
+                                ? chunkWriteResults[write->second].error()
+                                : Error{ErrorCode::InternalError, "missing storage batch result"};
+                        break;
+                    }
+                    compressedSize =
+                        static_cast<std::size_t>(chunkWriteResults[write->second].value());
+                } else {
+                    auto blockSize = storage_->getBlockSize(chunk.hash);
+                    if (blockSize) {
+                        compressedSize = static_cast<std::size_t>(blockSize.value());
+                    }
                 }
-
-                auto blockSize = storage_->getBlockSize(chunk.hash);
-                const auto compressedSize =
-                    blockSize ? static_cast<std::size_t>(blockSize.value()) : chunk.size;
                 item->refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
                                                      .blockHash = chunk.hash,
                                                      .compressedSize = compressedSize,
@@ -1769,6 +1775,10 @@ private:
         ContentMetadata metadata;
         std::string fileHash;
         std::uint64_t fileSize{0};
+        // Single-read fast path for small files (0 < fileSize <= minChunkSize) with RabinChunker:
+        // avoids reading and SHA-256 hashing the same file twice across prepareBatchStore and
+        // prepareBatchLayout.
+        std::vector<std::byte> inlineBytes;
         std::vector<chunking::Chunk> chunks;
         std::string manifestHash;
         std::vector<std::byte> manifestData;
@@ -1836,8 +1846,25 @@ private:
             }
         }
         if (prepared.fileHash.empty()) {
-            auto fileHasher = crypto::createSHA256Hasher();
-            prepared.fileHash = fileHasher->hashFile(path);
+            const auto* rabinChunker = dynamic_cast<const chunking::RabinChunker*>(chunker_.get());
+            if (rabinChunker && prepared.fileSize > 0 &&
+                prepared.fileSize <= rabinChunker->getConfig().minChunkSize) {
+                std::ifstream file(path, std::ios::binary);
+                if (!file) {
+                    return Error{ErrorCode::IOError, "failed to open file: " + path.string()};
+                }
+                std::vector<std::byte> bytes(static_cast<std::size_t>(prepared.fileSize));
+                file.read(reinterpret_cast<char*>(bytes.data()),
+                          static_cast<std::streamsize>(bytes.size()));
+                if (!file || static_cast<std::size_t>(file.gcount()) != bytes.size()) {
+                    return Error{ErrorCode::IOError, "failed to read file: " + path.string()};
+                }
+                prepared.fileHash = crypto::SHA256Hasher::hash(bytes);
+                prepared.inlineBytes = std::move(bytes);
+            } else {
+                auto fileHasher = crypto::createSHA256Hasher();
+                prepared.fileHash = fileHasher->hashFile(path);
+            }
         }
 
         return prepared;
@@ -1881,13 +1908,21 @@ private:
             return {};
         }
 
-        try {
-            prepared.chunks = chunker_->chunkFile(path);
-        } catch (const std::exception& e) {
-            return Error{ErrorCode::InternalError,
-                         "failed to chunk file: " + std::string(e.what())};
-        } catch (...) {
-            return Error{ErrorCode::InternalError, "failed to chunk file: unknown error"};
+        if (!prepared.inlineBytes.empty()) {
+            prepared.chunks.reserve(1);
+            prepared.chunks.push_back(chunking::Chunk{.data = std::move(prepared.inlineBytes),
+                                                      .hash = prepared.fileHash,
+                                                      .offset = 0,
+                                                      .size = prepared.fileSize});
+        } else {
+            try {
+                prepared.chunks = chunker_->chunkFile(path);
+            } catch (const std::exception& e) {
+                return Error{ErrorCode::InternalError,
+                             "failed to chunk file: " + std::string(e.what())};
+            } catch (...) {
+                return Error{ErrorCode::InternalError, "failed to chunk file: unknown error"};
+            }
         }
 
         FileInfo fileInfo{.hash = prepared.fileHash,

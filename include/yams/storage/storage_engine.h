@@ -112,6 +112,21 @@ public:
     // Batch operations
     virtual std::vector<Result<void>>
     storeBatch(const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) = 0;
+    virtual std::vector<Result<uint64_t>>
+    storeBatchWithSizes(const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) {
+        auto results = storeBatch(items);
+        std::vector<Result<uint64_t>> sized;
+        sized.reserve(results.size());
+        for (std::size_t i = 0; i < results.size(); ++i) {
+            if (!results[i]) {
+                sized.emplace_back(results[i].error());
+            } else {
+                auto sz = getBlockSize(items[i].first);
+                sized.emplace_back(sz ? sz.value() : static_cast<uint64_t>(items[i].second.size()));
+            }
+        }
+        return sized;
+    }
 
     // Statistics
     virtual StorageStats getStats() const noexcept = 0;
@@ -147,9 +162,11 @@ public:
     std::future<Result<std::vector<std::byte>>> retrieveAsync(std::string_view hash) const override;
     std::future<Result<RawObject>> retrieveRawAsync(std::string_view hash) const override;
 
-    // Batch operations implementation — parallelized via storeAsync
+    // Batch operations implementation — parallelized via bounded persistent worker pool
     std::vector<Result<void>>
     storeBatch(const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) override;
+    std::vector<Result<uint64_t>> storeBatchWithSizes(
+        const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) override;
     // Expose base storage path (useful for wrappers to log the true root)
     std::filesystem::path getBasePath() const;
 
