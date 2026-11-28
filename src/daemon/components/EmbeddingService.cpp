@@ -1302,386 +1302,368 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
 
         auto channel = std::atomic_load_explicit(&embedChannel_, std::memory_order_acquire);
         const std::size_t channelBacklog = channel ? channel->size_approx() : 0;
-        if (this->pendingJobs_.empty() && channelBacklog == 0) {
+        bool hasWorkToInspect = !this->pendingJobs_.empty() || channelBacklog > 0;
+        if (!hasWorkToInspect) {
             if (channel && channel->try_pop(job)) {
                 didWork = true;
                 this->pendingJobs_.push_back(std::move(job));
+                hasWorkToInspect = true;
             } else {
                 this->pendingApprox_.store(0, std::memory_order_relaxed);
-                ++semanticBackfillIdleTicks_;
-                if (TuneAdvisor::enableSemanticNeighborBackfill() &&
-                    semanticBackfillIdleTicks_ >= kSemanticBackfillIdleTickThreshold &&
-                    inFlight_.load(std::memory_order_acquire) == 0 &&
-                    pendingApprox_.load(std::memory_order_relaxed) == 0) {
-                    const auto snap = TuningSnapshotRegistry::instance().get();
-                    const bool daemonIdle = snap && snap->daemonIdle;
-                    if (semanticBackfillEligible(daemonIdle) && getPreferredModel_ &&
-                        ResourceGovernor::instance().admitDeferrable(
-                            DeferrableWork::SemanticBackfill)) {
-                        std::string model = getPreferredModel_();
-                        if (!model.empty()) {
-                            auto drained =
-                                backfillSemanticNeighborGraph(model, kSemanticBackfillBatchLimit);
-                            if (drained && drained.value() > 0) {
-                                spdlog::debug("[EmbeddingService] semantic_neighbor backfill "
-                                              "drained {} docs",
-                                              drained.value());
-                            }
-                        }
-                    }
-                    semanticBackfillIdleTicks_ = 0;
-                }
-
-                timer.expires_after(idleDelay);
-                co_await timer.async_wait(boost::asio::use_awaitable);
-                const auto maxIdle = maxIdleDelay();
-                if (idleDelay < maxIdle) {
-                    idleDelay *= 2;
-                    if (idleDelay > maxIdle) {
-                        idleDelay = maxIdle;
-                    }
-                }
-                continue;
             }
         }
 
-        const std::size_t baseConcurrent =
-            std::max<std::size_t>(1, TuneAdvisor::postEmbedConcurrent());
-        const std::size_t hardConcurrentCap =
-            std::max<std::size_t>(baseConcurrent, TuneAdvisor::getEmbedMaxConcurrency());
-        const std::size_t maxJobDocCap = ResourceGovernor::instance().capEmbedJobDocuments(
-            TuneAdvisor::resolvedEmbedJobDocCap());
-        const std::size_t bufferedBacklog = channelBacklog + this->pendingJobs_.size();
+        if (hasWorkToInspect) {
+            const std::size_t baseConcurrent =
+                std::max<std::size_t>(1, TuneAdvisor::postEmbedConcurrent());
+            const std::size_t hardConcurrentCap =
+                std::max<std::size_t>(baseConcurrent, TuneAdvisor::getEmbedMaxConcurrency());
+            const std::size_t maxJobDocCap = ResourceGovernor::instance().capEmbedJobDocuments(
+                TuneAdvisor::resolvedEmbedJobDocCap());
+            const std::size_t bufferedBacklog = channelBacklog + this->pendingJobs_.size();
 
-        std::size_t effectiveMaxConcurrent = baseConcurrent;
-        if (allowRamp && hardConcurrentCap > baseConcurrent) {
-            const std::size_t rampThreshold =
-                std::max<std::size_t>(baseConcurrent * maxJobDocCap, 32u);
-            const std::size_t rampStep = std::max<std::size_t>(maxJobDocCap, 16u);
-            if (bufferedBacklog > rampThreshold) {
-                const std::size_t extra =
-                    (bufferedBacklog - rampThreshold + (rampStep - 1)) / rampStep;
-                effectiveMaxConcurrent =
-                    std::min<std::size_t>(hardConcurrentCap, baseConcurrent + extra);
-            }
-        }
-
-        try {
-            auto snap = OnnxConcurrencyRegistry::instance().snapshot();
-            const std::size_t embedLane = static_cast<std::size_t>(OnnxLane::Embedding);
-            const std::size_t embedReserved = snap.lanes[embedLane].reserved;
-            const std::size_t sharedAvailable = snap.availableSlots;
-            const std::size_t onnxBudget =
-                std::max<std::size_t>(1u, embedReserved + sharedAvailable);
-            effectiveMaxConcurrent = std::min(effectiveMaxConcurrent, onnxBudget);
-        } catch (const std::exception& e) {
-            spdlog::debug("EmbeddingService ONNX concurrency snapshot failed: {}", e.what());
-        } catch (...) {
-            spdlog::debug("EmbeddingService ONNX concurrency snapshot failed");
-        }
-        const bool applyCoremlUnifiedCap = coremlUnifiedHardware && !usesSimeonPreferredModel();
-        if (applyCoremlUnifiedCap) {
-            const auto lastInferMs = inferSubBatchLastDurationMs_.load(std::memory_order_relaxed);
-            const auto oldestInferMs = inferOldestActiveMs();
-            const auto warnCount = inferSubBatchWarnCount_.load(std::memory_order_relaxed);
-
-            // Downshift aggressively on signs of pressure/stalls.
-            if (warnCount > lastWarnCountObserved || oldestInferMs > 20000 || lastInferMs > 12000) {
-                coremlDynamicCap = 1;
-            } else {
-                // Gradually recover toward configured cap when latency is healthy and backlog
-                // exists.
+            std::size_t effectiveMaxConcurrent = baseConcurrent;
+            if (allowRamp && hardConcurrentCap > baseConcurrent) {
                 const std::size_t rampThreshold =
-                    std::max<std::size_t>(maxJobDocCap * coremlUnifiedCap, 64u);
-                if (bufferedBacklog > rampThreshold && lastInferMs > 0 && lastInferMs < 6000 &&
-                    oldestInferMs < 8000 && coremlDynamicCap < coremlUnifiedCap) {
-                    coremlDynamicCap++;
-                }
-
-                // Reduce cap when work is nearly drained to minimize unified-memory pressure.
-                if (bufferedBacklog < maxJobDocCap && coremlDynamicCap > 1) {
-                    coremlDynamicCap--;
+                    std::max<std::size_t>(baseConcurrent * maxJobDocCap, 32u);
+                const std::size_t rampStep = std::max<std::size_t>(maxJobDocCap, 16u);
+                if (bufferedBacklog > rampThreshold) {
+                    const std::size_t extra =
+                        (bufferedBacklog - rampThreshold + (rampStep - 1)) / rampStep;
+                    effectiveMaxConcurrent =
+                        std::min<std::size_t>(hardConcurrentCap, baseConcurrent + extra);
                 }
             }
 
-            lastWarnCountObserved = warnCount;
-            effectiveMaxConcurrent = std::min(effectiveMaxConcurrent, coremlDynamicCap);
-        }
-        const std::size_t maxPendingJobs =
-            std::max<std::size_t>(maxJobDocCap, effectiveMaxConcurrent * 2);
-        if (effectiveMaxConcurrent != lastEffectiveConcurrent) {
-            spdlog::debug(
-                "[EmbeddingService] adaptive concurrency: base={} effective={} hard_cap={} "
-                "allow_ramp={} backlog={} channel={} pending={}",
-                baseConcurrent, effectiveMaxConcurrent, hardConcurrentCap, allowRamp ? 1 : 0,
-                bufferedBacklog, channelBacklog, this->pendingJobs_.size());
-            lastEffectiveConcurrent = effectiveMaxConcurrent;
-        }
-
-        // Pull jobs into pending buffer to allow model-based grouping
-        while (channel && channel->try_pop(job)) {
-            didWork = true;
-            this->pendingJobs_.push_back(std::move(job));
-            if (this->pendingJobs_.size() >= maxPendingJobs) {
-                break;
+            try {
+                auto snap = OnnxConcurrencyRegistry::instance().snapshot();
+                const std::size_t embedLane = static_cast<std::size_t>(OnnxLane::Embedding);
+                const std::size_t embedReserved = snap.lanes[embedLane].reserved;
+                const std::size_t sharedAvailable = snap.availableSlots;
+                const std::size_t onnxBudget =
+                    std::max<std::size_t>(1u, embedReserved + sharedAvailable);
+                effectiveMaxConcurrent = std::min(effectiveMaxConcurrent, onnxBudget);
+            } catch (const std::exception& e) {
+                spdlog::debug("EmbeddingService ONNX concurrency snapshot failed: {}", e.what());
+            } catch (...) {
+                spdlog::debug("EmbeddingService ONNX concurrency snapshot failed");
             }
-        }
+            const bool applyCoremlUnifiedCap = coremlUnifiedHardware && !usesSimeonPreferredModel();
+            if (applyCoremlUnifiedCap) {
+                const auto lastInferMs =
+                    inferSubBatchLastDurationMs_.load(std::memory_order_relaxed);
+                const auto oldestInferMs = inferOldestActiveMs();
+                const auto warnCount = inferSubBatchWarnCount_.load(std::memory_order_relaxed);
 
-        // Keep an approximate pending backlog for status/benchmarks.
-        this->pendingApprox_.store(this->pendingJobs_.size(), std::memory_order_relaxed);
+                // Downshift aggressively on signs of pressure/stalls.
+                if (warnCount > lastWarnCountObserved || oldestInferMs > 20000 ||
+                    lastInferMs > 12000) {
+                    coremlDynamicCap = 1;
+                } else {
+                    // Gradually recover toward configured cap when latency is healthy and backlog
+                    // exists.
+                    const std::size_t rampThreshold =
+                        std::max<std::size_t>(maxJobDocCap * coremlUnifiedCap, 64u);
+                    if (bufferedBacklog > rampThreshold && lastInferMs > 0 && lastInferMs < 6000 &&
+                        oldestInferMs < 8000 && coremlDynamicCap < coremlUnifiedCap) {
+                        coremlDynamicCap++;
+                    }
 
-        if (inFlight_.load() < effectiveMaxConcurrent && !this->pendingJobs_.empty()) {
-            std::string defaultModel;
-            if (getPreferredModel_) {
-                defaultModel = getPreferredModel_();
+                    // Reduce cap when work is nearly drained to minimize unified-memory pressure.
+                    if (bufferedBacklog < maxJobDocCap && coremlDynamicCap > 1) {
+                        coremlDynamicCap--;
+                    }
+                }
+
+                lastWarnCountObserved = warnCount;
+                effectiveMaxConcurrent = std::min(effectiveMaxConcurrent, coremlDynamicCap);
             }
-            // Group pending jobs by model name to reduce model switching
-            std::unordered_map<std::string, InternalEventBus::EmbedJob> grouped;
-            grouped.reserve(this->pendingJobs_.size());
-
-            std::vector<InternalEventBus::EmbedJob> deferred;
-            deferred.reserve(this->pendingJobs_.size());
-            std::vector<InternalEventBus::EmbedJob> passthrough;
-            passthrough.reserve(this->pendingJobs_.size());
-
-            for (auto& pending : this->pendingJobs_) {
-                if (pending.hashes.empty()) {
-                    continue;
-                }
-                if (pending.monitor) {
-                    passthrough.push_back(std::move(pending));
-                    continue;
-                }
-                if (pending.modelName.empty() && !defaultModel.empty()) {
-                    pending.modelName.append(defaultModel);
-                }
-                auto& bucket = grouped[pending.modelName];
-                if (bucket.hashes.empty()) {
-                    bucket.modelName = pending.modelName;
-                    bucket.skipExisting = pending.skipExisting;
-                    bucket.updateSemanticGraph = pending.updateSemanticGraph;
-                    bucket.fromRepair = pending.fromRepair;
-                }
-                if (bucket.skipExisting != pending.skipExisting ||
-                    bucket.updateSemanticGraph != pending.updateSemanticGraph ||
-                    bucket.fromRepair != pending.fromRepair) {
-                    deferred.push_back(std::move(pending));
-                    continue;
-                }
-                bucket.hashes.insert(bucket.hashes.end(),
-                                     std::make_move_iterator(pending.hashes.begin()),
-                                     std::make_move_iterator(pending.hashes.end()));
-                bucket.preparedDocs.insert(bucket.preparedDocs.end(),
-                                           std::make_move_iterator(pending.preparedDocs.begin()),
-                                           std::make_move_iterator(pending.preparedDocs.end()));
+            const std::size_t maxPendingJobs =
+                std::max<std::size_t>(maxJobDocCap, effectiveMaxConcurrent * 2);
+            if (effectiveMaxConcurrent != lastEffectiveConcurrent) {
+                spdlog::debug(
+                    "[EmbeddingService] adaptive concurrency: base={} effective={} hard_cap={} "
+                    "allow_ramp={} backlog={} channel={} pending={}",
+                    baseConcurrent, effectiveMaxConcurrent, hardConcurrentCap, allowRamp ? 1 : 0,
+                    bufferedBacklog, channelBacklog, this->pendingJobs_.size());
+                lastEffectiveConcurrent = effectiveMaxConcurrent;
             }
 
-            this->pendingJobs_.clear();
-            if (!deferred.empty()) {
-                this->pendingJobs_.insert(this->pendingJobs_.end(),
-                                          std::make_move_iterator(deferred.begin()),
-                                          std::make_move_iterator(deferred.end()));
+            // Pull jobs into pending buffer to allow model-based grouping
+            while (channel && channel->try_pop(job)) {
+                didWork = true;
+                this->pendingJobs_.push_back(std::move(job));
+                if (this->pendingJobs_.size() >= maxPendingJobs) {
+                    break;
+                }
             }
 
+            // Keep an approximate pending backlog for status/benchmarks.
             this->pendingApprox_.store(this->pendingJobs_.size(), std::memory_order_relaxed);
 
-            auto dispatchJob = [this, poolDebug](InternalEventBus::EmbedJob&& dispatch) {
-                if (dispatch.hashes.empty()) {
-                    return;
+            if (inFlight_.load() < effectiveMaxConcurrent && !this->pendingJobs_.empty()) {
+                std::string defaultModel;
+                if (getPreferredModel_) {
+                    defaultModel = getPreferredModel_();
                 }
+                // Group pending jobs by model name to reduce model switching
+                std::unordered_map<std::string, InternalEventBus::EmbedJob> grouped;
+                grouped.reserve(this->pendingJobs_.size());
 
-                if (stop_.load(std::memory_order_acquire)) {
-                    failed_.fetch_add(dispatch.hashes.size(), std::memory_order_relaxed);
-                    if (poolDebug) {
-                        spdlog::info("[EmbeddingService] drop dispatch during shutdown model='{}' "
-                                     "hashes={}",
-                                     dispatch.modelName.empty() ? "<default>" : dispatch.modelName,
-                                     dispatch.hashes.size());
+                std::vector<InternalEventBus::EmbedJob> deferred;
+                deferred.reserve(this->pendingJobs_.size());
+                std::vector<InternalEventBus::EmbedJob> passthrough;
+                passthrough.reserve(this->pendingJobs_.size());
+
+                for (auto& pending : this->pendingJobs_) {
+                    if (pending.hashes.empty()) {
+                        continue;
                     }
-                    return;
-                }
-
-                dispatch.batchSize = static_cast<uint32_t>(dispatch.hashes.size());
-                inFlight_.fetch_add(1, std::memory_order_acq_rel);
-                InternalEventBus::instance().incEmbedConsumed(dispatch.batchSize);
-
-                if (poolDebug) {
-                    spdlog::info("[EmbeddingService] dispatch model='{}' hashes={} in_flight={}",
-                                 dispatch.modelName.empty() ? "<default>" : dispatch.modelName,
-                                 dispatch.hashes.size(), inFlight_.load(std::memory_order_relaxed));
-                }
-
-                if (!dispatch.modelName.empty()) {
-                    std::lock_guard<std::mutex> lock(lifecycleMutex_);
-                    lastDispatchedModel_ = dispatch.modelName;
-                }
-
-                try {
-                    boost::asio::co_spawn(
-                        coordinator_->getExecutor(),
-                        [this, job = std::move(dispatch),
-                         poolDebug]() mutable -> boost::asio::awaitable<void> {
-                            const std::size_t jobSize = job.hashes.size();
-                            const std::string jobModel = job.modelName.empty()
-                                                             ? std::string{"<default>"}
-                                                             : std::move(job.modelName);
-                            const auto started = std::chrono::steady_clock::now();
-
-                            struct ScopeGuard {
-                                EmbeddingService* self;
-                                bool poolDebug;
-                                std::size_t jobSize;
-                                std::string jobModel;
-                                std::chrono::steady_clock::time_point started;
-                                ~ScopeGuard() {
-                                    auto previous =
-                                        self->inFlight_.fetch_sub(1, std::memory_order_acq_rel);
-                                    std::size_t remaining = (previous > 0) ? (previous - 1) : 0;
-                                    self->lifecycleCv_.notify_all();
-                                    TuningManager::notifyWakeup();
-                                    if (poolDebug) {
-                                        const auto durMs =
-                                            std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                std::chrono::steady_clock::now() - started)
-                                                .count();
-                                        spdlog::info("[EmbeddingService] complete model='{}' "
-                                                     "hashes={} dur_ms={} in_flight={}",
-                                                     jobModel, jobSize, durMs, remaining);
-                                    }
-                                }
-                            } guard{this, poolDebug, jobSize, std::move(jobModel), started};
-
-                            try {
-                                co_await processEmbedJob(std::move(job));
-                            } catch (const std::exception& e) {
-                                spdlog::error("[EmbeddingService] Uncaught exception in embed job: "
-                                              "{}",
-                                              e.what());
-                            } catch (...) {
-                                spdlog::error("[EmbeddingService] Unknown exception in embed job");
-                            }
-                        },
-                        boost::asio::detached);
-                } catch (const std::exception& e) {
-                    inFlight_.fetch_sub(1, std::memory_order_acq_rel);
-                    failed_.fetch_add(dispatch.batchSize, std::memory_order_relaxed);
-                    lifecycleCv_.notify_all();
-                    spdlog::error("[EmbeddingService] Failed to post embed job to executor: {}",
-                                  e.what());
-                } catch (...) {
-                    inFlight_.fetch_sub(1, std::memory_order_acq_rel);
-                    failed_.fetch_add(dispatch.batchSize, std::memory_order_relaxed);
-                    lifecycleCv_.notify_all();
-                    spdlog::error("[EmbeddingService] Failed to post embed job to executor");
-                }
-            };
-
-            std::string lastModel;
-            {
-                std::lock_guard<std::mutex> lock(lifecycleMutex_);
-                lastModel = lastDispatchedModel_;
-            }
-
-            struct BucketRef {
-                std::string key;
-                InternalEventBus::EmbedJob* bucket;
-            };
-            std::vector<BucketRef> orderedBuckets;
-            orderedBuckets.reserve(grouped.size());
-            for (auto& [key, bucket] : grouped) {
-                orderedBuckets.push_back(BucketRef{key, &bucket});
-            }
-
-            std::sort(orderedBuckets.begin(), orderedBuckets.end(),
-                      [&](const BucketRef& a, const BucketRef& b) {
-                          const bool aNamed = !a.key.empty();
-                          const bool bNamed = !b.key.empty();
-                          if (aNamed != bNamed) {
-                              return aNamed; // Named models first
-                          }
-                          const bool aSticky = !lastModel.empty() && a.key == lastModel;
-                          const bool bSticky = !lastModel.empty() && b.key == lastModel;
-                          if (aSticky != bSticky) {
-                              return aSticky; // Keep model affinity when possible
-                          }
-                          return a.bucket->hashes.size() > b.bucket->hashes.size();
-                      });
-
-            if (poolDebug && !orderedBuckets.empty()) {
-                std::string order;
-                for (const auto& item : orderedBuckets) {
-                    if (!order.empty()) {
-                        order += ",";
+                    if (pending.monitor) {
+                        passthrough.push_back(std::move(pending));
+                        continue;
                     }
-                    order += (item.key.empty() ? std::string{"<default>"} : item.key);
-                    order += ":" + std::to_string(item.bucket->hashes.size());
+                    if (pending.modelName.empty() && !defaultModel.empty()) {
+                        pending.modelName.append(defaultModel);
+                    }
+                    auto& bucket = grouped[pending.modelName];
+                    if (bucket.hashes.empty()) {
+                        bucket.modelName = pending.modelName;
+                        bucket.skipExisting = pending.skipExisting;
+                        bucket.updateSemanticGraph = pending.updateSemanticGraph;
+                        bucket.fromRepair = pending.fromRepair;
+                    }
+                    if (bucket.skipExisting != pending.skipExisting ||
+                        bucket.updateSemanticGraph != pending.updateSemanticGraph ||
+                        bucket.fromRepair != pending.fromRepair) {
+                        deferred.push_back(std::move(pending));
+                        continue;
+                    }
+                    bucket.hashes.insert(bucket.hashes.end(),
+                                         std::make_move_iterator(pending.hashes.begin()),
+                                         std::make_move_iterator(pending.hashes.end()));
+                    bucket.preparedDocs.insert(
+                        bucket.preparedDocs.end(),
+                        std::make_move_iterator(pending.preparedDocs.begin()),
+                        std::make_move_iterator(pending.preparedDocs.end()));
                 }
-                spdlog::info("[EmbeddingService] dispatch order [{}]", order);
-            }
 
-            // Monitored jobs retain the concurrency-bounded, indivisible path: the
-            // processor resets counters and publishes done per job, not per split.
-            for (auto& job : passthrough) {
-                if (stop_.load(std::memory_order_acquire)) {
-                    break;
+                this->pendingJobs_.clear();
+                if (!deferred.empty()) {
+                    this->pendingJobs_.insert(this->pendingJobs_.end(),
+                                              std::make_move_iterator(deferred.begin()),
+                                              std::make_move_iterator(deferred.end()));
                 }
-                if (inFlight_.load() >= effectiveMaxConcurrent) {
-                    this->pendingJobs_.push_back(std::move(job));
-                    continue;
-                }
-                dispatchJob(std::move(job));
-            }
 
-            for (auto& entry : orderedBuckets) {
-                auto& bucket = *entry.bucket;
-                if (stop_.load(std::memory_order_acquire)) {
-                    break;
-                }
-                const auto preparedIndex = embed::preparedPayloadIndex(bucket);
-                const std::size_t preparedByteBudget = config_.maxPreparedPayloadBytes > 0
-                                                           ? config_.maxPreparedPayloadBytes
-                                                           : kDefaultPreparedPayloadBytes;
-                while (!bucket.hashes.empty() && inFlight_.load() < effectiveMaxConcurrent) {
-                    const std::size_t bucketDocuments = bucket.hashes.size();
-                    auto dispatch = embed::takeJobPrefix(bucket, maxJobDocCap, preparedByteBudget,
-                                                         preparedIndex);
-                    if (poolDebug) {
-                        const std::size_t preparedBytes =
-                            embed::preparedPayloadBytes(dispatch.preparedDocs);
-                        std::unordered_set<std::string_view> preparedHashes;
-                        preparedHashes.reserve(dispatch.preparedDocs.size());
-                        for (const auto& prepared : dispatch.preparedDocs) {
-                            preparedHashes.emplace(prepared.hash);
+                this->pendingApprox_.store(this->pendingJobs_.size(), std::memory_order_relaxed);
+
+                auto dispatchJob = [this, poolDebug](InternalEventBus::EmbedJob&& dispatch) {
+                    if (dispatch.hashes.empty()) {
+                        return;
+                    }
+
+                    if (stop_.load(std::memory_order_acquire)) {
+                        failed_.fetch_add(dispatch.hashes.size(), std::memory_order_relaxed);
+                        if (poolDebug) {
+                            spdlog::info(
+                                "[EmbeddingService] drop dispatch during shutdown model='{}' "
+                                "hashes={}",
+                                dispatch.modelName.empty() ? "<default>" : dispatch.modelName,
+                                dispatch.hashes.size());
                         }
-                        const auto missingPrepared = static_cast<std::size_t>(
-                            std::count_if(dispatch.hashes.begin(), dispatch.hashes.end(),
-                                          [&](const std::string& hash) {
-                                              return !preparedHashes.contains(hash);
-                                          }));
-                        const auto countLimit = std::min(maxJobDocCap, bucketDocuments);
-                        const bool byteLimited =
-                            !bucket.hashes.empty() && dispatch.hashes.size() < countLimit;
+                        return;
+                    }
+
+                    dispatch.batchSize = static_cast<uint32_t>(dispatch.hashes.size());
+                    inFlight_.fetch_add(1, std::memory_order_acq_rel);
+                    InternalEventBus::instance().incEmbedConsumed(dispatch.batchSize);
+
+                    if (poolDebug) {
                         spdlog::info(
-                            "[EmbeddingService] prepared_dispatch model='{}' dispatched_docs={} "
-                            "prepared_docs={} prepared_unique_hashes={} missing_prepared_hashes={} "
-                            "prepared_bytes={} remaining_docs={} budget_bytes={} byte_limited={}",
-                            entry.key.empty() ? "<default>" : entry.key, dispatch.hashes.size(),
-                            dispatch.preparedDocs.size(), preparedHashes.size(), missingPrepared,
-                            preparedBytes, bucket.hashes.size(), preparedByteBudget,
-                            byteLimited ? 1 : 0);
-                        for (const auto hash : preparedHashes) {
-                            spdlog::info("[EmbeddingService] prepared_dispatch_hash hash={}", hash);
-                        }
+                            "[EmbeddingService] dispatch model='{}' hashes={} in_flight={}",
+                            dispatch.modelName.empty() ? "<default>" : dispatch.modelName,
+                            dispatch.hashes.size(), inFlight_.load(std::memory_order_relaxed));
                     }
-                    dispatchJob(std::move(dispatch));
+
+                    if (!dispatch.modelName.empty()) {
+                        std::lock_guard<std::mutex> lock(lifecycleMutex_);
+                        lastDispatchedModel_ = dispatch.modelName;
+                    }
+
+                    try {
+                        boost::asio::co_spawn(
+                            coordinator_->getExecutor(),
+                            [this, job = std::move(dispatch),
+                             poolDebug]() mutable -> boost::asio::awaitable<void> {
+                                const std::size_t jobSize = job.hashes.size();
+                                const std::string jobModel = job.modelName.empty()
+                                                                 ? std::string{"<default>"}
+                                                                 : std::move(job.modelName);
+                                const auto started = std::chrono::steady_clock::now();
+
+                                struct ScopeGuard {
+                                    EmbeddingService* self;
+                                    bool poolDebug;
+                                    std::size_t jobSize;
+                                    std::string jobModel;
+                                    std::chrono::steady_clock::time_point started;
+                                    ~ScopeGuard() {
+                                        auto previous =
+                                            self->inFlight_.fetch_sub(1, std::memory_order_acq_rel);
+                                        std::size_t remaining = (previous > 0) ? (previous - 1) : 0;
+                                        self->lifecycleCv_.notify_all();
+                                        TuningManager::notifyWakeup();
+                                        if (poolDebug) {
+                                            const auto durMs =
+                                                std::chrono::duration_cast<
+                                                    std::chrono::milliseconds>(
+                                                    std::chrono::steady_clock::now() - started)
+                                                    .count();
+                                            spdlog::info("[EmbeddingService] complete model='{}' "
+                                                         "hashes={} dur_ms={} in_flight={}",
+                                                         jobModel, jobSize, durMs, remaining);
+                                        }
+                                    }
+                                } guard{this, poolDebug, jobSize, std::move(jobModel), started};
+
+                                try {
+                                    co_await processEmbedJob(std::move(job));
+                                } catch (const std::exception& e) {
+                                    spdlog::error(
+                                        "[EmbeddingService] Uncaught exception in embed job: "
+                                        "{}",
+                                        e.what());
+                                } catch (...) {
+                                    spdlog::error(
+                                        "[EmbeddingService] Unknown exception in embed job");
+                                }
+                            },
+                            boost::asio::detached);
+                    } catch (const std::exception& e) {
+                        inFlight_.fetch_sub(1, std::memory_order_acq_rel);
+                        failed_.fetch_add(dispatch.batchSize, std::memory_order_relaxed);
+                        lifecycleCv_.notify_all();
+                        spdlog::error("[EmbeddingService] Failed to post embed job to executor: {}",
+                                      e.what());
+                    } catch (...) {
+                        inFlight_.fetch_sub(1, std::memory_order_acq_rel);
+                        failed_.fetch_add(dispatch.batchSize, std::memory_order_relaxed);
+                        lifecycleCv_.notify_all();
+                        spdlog::error("[EmbeddingService] Failed to post embed job to executor");
+                    }
+                };
+
+                std::string lastModel;
+                {
+                    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+                    lastModel = lastDispatchedModel_;
                 }
 
-                if (!bucket.hashes.empty()) {
-                    this->pendingJobs_.push_back(std::move(bucket));
+                struct BucketRef {
+                    std::string key;
+                    InternalEventBus::EmbedJob* bucket;
+                };
+                std::vector<BucketRef> orderedBuckets;
+                orderedBuckets.reserve(grouped.size());
+                for (auto& [key, bucket] : grouped) {
+                    orderedBuckets.push_back(BucketRef{key, &bucket});
                 }
+
+                std::sort(orderedBuckets.begin(), orderedBuckets.end(),
+                          [&](const BucketRef& a, const BucketRef& b) {
+                              const bool aNamed = !a.key.empty();
+                              const bool bNamed = !b.key.empty();
+                              if (aNamed != bNamed) {
+                                  return aNamed; // Named models first
+                              }
+                              const bool aSticky = !lastModel.empty() && a.key == lastModel;
+                              const bool bSticky = !lastModel.empty() && b.key == lastModel;
+                              if (aSticky != bSticky) {
+                                  return aSticky; // Keep model affinity when possible
+                              }
+                              return a.bucket->hashes.size() > b.bucket->hashes.size();
+                          });
+
+                if (poolDebug && !orderedBuckets.empty()) {
+                    std::string order;
+                    for (const auto& item : orderedBuckets) {
+                        if (!order.empty()) {
+                            order += ",";
+                        }
+                        order += (item.key.empty() ? std::string{"<default>"} : item.key);
+                        order += ":" + std::to_string(item.bucket->hashes.size());
+                    }
+                    spdlog::info("[EmbeddingService] dispatch order [{}]", order);
+                }
+
+                // Monitored jobs retain the concurrency-bounded, indivisible path: the
+                // processor resets counters and publishes done per job, not per split.
+                for (auto& job : passthrough) {
+                    if (stop_.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    if (inFlight_.load() >= effectiveMaxConcurrent) {
+                        this->pendingJobs_.push_back(std::move(job));
+                        continue;
+                    }
+                    dispatchJob(std::move(job));
+                }
+
+                for (auto& entry : orderedBuckets) {
+                    auto& bucket = *entry.bucket;
+                    if (stop_.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    const auto preparedIndex = embed::preparedPayloadIndex(bucket);
+                    const std::size_t preparedByteBudget = config_.maxPreparedPayloadBytes > 0
+                                                               ? config_.maxPreparedPayloadBytes
+                                                               : kDefaultPreparedPayloadBytes;
+                    while (!bucket.hashes.empty() && inFlight_.load() < effectiveMaxConcurrent) {
+                        const std::size_t bucketDocuments = bucket.hashes.size();
+                        auto dispatch = embed::takeJobPrefix(bucket, maxJobDocCap,
+                                                             preparedByteBudget, preparedIndex);
+                        if (poolDebug) {
+                            const std::size_t preparedBytes =
+                                embed::preparedPayloadBytes(dispatch.preparedDocs);
+                            std::unordered_set<std::string_view> preparedHashes;
+                            preparedHashes.reserve(dispatch.preparedDocs.size());
+                            for (const auto& prepared : dispatch.preparedDocs) {
+                                preparedHashes.emplace(prepared.hash);
+                            }
+                            const auto missingPrepared = static_cast<std::size_t>(
+                                std::count_if(dispatch.hashes.begin(), dispatch.hashes.end(),
+                                              [&](const std::string& hash) {
+                                                  return !preparedHashes.contains(hash);
+                                              }));
+                            const auto countLimit = std::min(maxJobDocCap, bucketDocuments);
+                            const bool byteLimited =
+                                !bucket.hashes.empty() && dispatch.hashes.size() < countLimit;
+                            spdlog::info("[EmbeddingService] prepared_dispatch model='{}' "
+                                         "dispatched_docs={} "
+                                         "prepared_docs={} prepared_unique_hashes={} "
+                                         "missing_prepared_hashes={} "
+                                         "prepared_bytes={} remaining_docs={} budget_bytes={} "
+                                         "byte_limited={}",
+                                         entry.key.empty() ? "<default>" : entry.key,
+                                         dispatch.hashes.size(), dispatch.preparedDocs.size(),
+                                         preparedHashes.size(), missingPrepared, preparedBytes,
+                                         bucket.hashes.size(), preparedByteBudget,
+                                         byteLimited ? 1 : 0);
+                            for (const auto hash : preparedHashes) {
+                                spdlog::info("[EmbeddingService] prepared_dispatch_hash hash={}",
+                                             hash);
+                            }
+                        }
+                        dispatchJob(std::move(dispatch));
+                    }
+
+                    if (!bucket.hashes.empty()) {
+                        this->pendingJobs_.push_back(std::move(bucket));
+                    }
+                }
+
+                this->pendingApprox_.store(this->pendingJobs_.size(), std::memory_order_relaxed);
             }
-
-            this->pendingApprox_.store(this->pendingJobs_.size(), std::memory_order_relaxed);
         }
 
         if (didWork) {

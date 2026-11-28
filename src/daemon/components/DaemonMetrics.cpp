@@ -1386,27 +1386,32 @@ std::shared_ptr<const MetricsSnapshot> DaemonMetrics::buildDecoratedSnapshot(boo
     if (services_) {
         // Overlay zero-cost live atomic counters so idle-to-busy transitions are visible
         // immediately without waiting for the background polling timer or touching SQLite.
-        if (auto mr = services_->getMetadataRepo()) {
-            out.documentsTotal = mr->getCachedDocumentCount();
-            out.documentsIndexed = mr->getCachedIndexedCount();
-            out.documentsContentExtracted = mr->getCachedExtractedCount();
-            out.documentsEmbedded = mr->getCachedEmbeddedCount();
+        try {
+            if (auto mr = services_->getMetadataRepo()) {
+                out.documentsTotal = mr->getCachedDocumentCount();
+                out.documentsIndexed = mr->getCachedIndexedCount();
+                out.documentsContentExtracted = mr->getCachedExtractedCount();
+                out.documentsEmbedded = mr->getCachedEmbeddedCount();
+            }
+            if (auto vdb = services_->getVectorDatabase(); vdb && vdb->isInitialized()) {
+                const uint64_t vectorRows = vdb->getVectorCount();
+                out.vectorRowsPerEmbeddedDoc = out.documentsEmbedded > 0
+                                                   ? static_cast<double>(vectorRows) /
+                                                         static_cast<double>(out.documentsEmbedded)
+                                                   : 0.0;
+            }
+            if (auto pq = services_->getPostIngestQueue()) {
+                out.postIngestQueued = pq->size();
+                out.postIngestInflight = pq->totalInFlight();
+            }
+            auto searchLoad = services_->getSearchLoadMetrics();
+            out.searchActive = searchLoad.active;
+            out.searchQueued = searchLoad.queued;
+            out.searchExecuted = searchLoad.executed;
+        } catch (...) {
+            spdlog::debug(
+                "[DaemonMetrics] best-effort live atomic overlay failed with unknown exception");
         }
-        if (auto vdb = services_->getVectorDatabase(); vdb && vdb->isInitialized()) {
-            const uint64_t vectorRows = vdb->getVectorCount();
-            out.vectorRowsPerEmbeddedDoc =
-                out.documentsEmbedded > 0
-                    ? static_cast<double>(vectorRows) / static_cast<double>(out.documentsEmbedded)
-                    : 0.0;
-        }
-        if (auto pq = services_->getPostIngestQueue()) {
-            out.postIngestQueued = pq->size();
-            out.postIngestInflight = pq->totalInFlight();
-        }
-        auto searchLoad = services_->getSearchLoadMetrics();
-        out.searchActive = searchLoad.active;
-        out.searchQueued = searchLoad.queued;
-        out.searchExecuted = searchLoad.executed;
     }
 
     applySnapshotFreshness(out, freshness);
