@@ -506,7 +506,19 @@ GraphComponent::repairGraph(bool dryRun, RepairProgressFn progress,
             wb->ops.emplace_back(DeleteOrphanedEdgesOp{});
             wb->ops.emplace_back(DeleteOrphanedDocEntitiesOp{});
             coord->enqueue(std::move(wb));
-            auto cleanupRes = runWithHeartbeat([&] { return coord->flush(); });
+            Result<void> cleanupRes{};
+            while (true) {
+                if (canceled()) {
+                    cleanupRes = Error{ErrorCode::OperationCancelled, "graph repair canceled"};
+                    break;
+                }
+                cleanupRes =
+                    runWithHeartbeat([&] { return coord->flush(std::chrono::seconds(30)); });
+                if (cleanupRes || cleanupRes.error().code != ErrorCode::Timeout) {
+                    break;
+                }
+                emit(processed);
+            }
             if (!cleanupRes) {
                 ++stats.errors;
                 stats.issues.push_back("orphan cleanup flush failed: " +

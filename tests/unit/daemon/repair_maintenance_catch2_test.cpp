@@ -6,10 +6,12 @@
 #include "../../common/test_helpers_catch2.h"
 
 #include <yams/app/services/session_service.hpp>
+#include <yams/compression/framed_payload.h>
 #include <yams/daemon/components/RepairService.h>
 #include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/components/sqlite_vacuum.h>
 #include <yams/daemon/components/StateComponent.h>
+#include <yams/manifest/manifest_manager.h>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/vector/vector_database.h>
@@ -595,4 +597,118 @@ TEST_CASE("RepairService maintenance restores missing path-tree nodes in batches
     repo.reset();
     pool->shutdown();
     yams::test::remove_sqlite_artifacts(dbPath);
+}
+
+TEST_CASE("RepairService: cleanOrphanedChunks decodes CNRK-compressed manifests and refuses on "
+          "corrupt manifests",
+          "[daemon][repair][chunks][invariants][catch2]") {
+    const auto dir = yams::test::make_temp_dir("yams_repair_chunks_cnrk_");
+    struct DirGuard {
+        fs::path path;
+        ~DirGuard() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } guard{dir};
+
+    const fs::path storageRoot = dir / "storage";
+    const fs::path objectsRoot = storageRoot / "objects";
+    const fs::path manifestsRoot = storageRoot / "manifests";
+    fs::create_directories(objectsRoot / "aa");
+    fs::create_directories(objectsRoot / "bb");
+    fs::create_directories(objectsRoot / "cc");
+    fs::create_directories(manifestsRoot / "11");
+    fs::create_directories(manifestsRoot / "22");
+
+    // Empty refs.db with valid schema (simulating refs.db drift so manifests are sole root).
+    {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open_v2((storageRoot / "refs.db").string().c_str(), &db,
+                                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+        execOrFail(db, "CREATE TABLE block_references ("
+                       "block_hash TEXT PRIMARY KEY, ref_count INTEGER NOT NULL)");
+        sqlite3_close_v2(db);
+    }
+
+    const std::string plainChunkHash = "aa" + std::string(62, '1');
+    const std::string cnrkChunkHash = "bb" + std::string(62, '2');
+    const std::string orphanChunkHash = "cc" + std::string(62, '3');
+    const std::string plainFileHash = "11" + std::string(62, 'a');
+    const std::string cnrkFileHash = "22" + std::string(62, 'b');
+
+    auto writeBytes = [](const fs::path& p, std::span<const std::byte> data) {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+        REQUIRE(out.good());
+    };
+    auto writeText = [](const fs::path& p, std::string_view text) {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        REQUIRE(out.good());
+    };
+
+    const fs::path plainChunkPath = objectsRoot / "aa" / plainChunkHash.substr(2);
+    const fs::path cnrkChunkPath = objectsRoot / "bb" / cnrkChunkHash.substr(2);
+    const fs::path orphanChunkPath = objectsRoot / "cc" / orphanChunkHash.substr(2);
+    writeText(plainChunkPath, "plain-chunk-data");
+    writeText(cnrkChunkPath, "cnrk-chunk-data");
+    writeText(orphanChunkPath, "orphan-chunk-data");
+
+    yams::manifest::ManifestManager manifests(yams::manifest::ManifestManager::Config{});
+    auto buildManifestBytes = [&](const std::string& fileHash, const std::string& chunkHash) {
+        yams::manifest::Manifest m;
+        m.version = yams::manifest::Manifest::CURRENT_VERSION;
+        m.fileHash = fileHash;
+        m.fileSize = 16;
+        m.originalName = "sample.bin";
+        m.mimeType = "application/octet-stream";
+        m.chunks.push_back(yams::manifest::ChunkRef{.hash = chunkHash, .offset = 0, .size = 16});
+        auto ser = manifests.serialize(m);
+        REQUIRE(ser.has_value());
+        return std::move(ser).value();
+    };
+
+    const auto plainManifestBytes = buildManifestBytes(plainFileHash, plainChunkHash);
+    const auto cnrkRawManifestBytes = buildManifestBytes(cnrkFileHash, cnrkChunkHash);
+    auto cnrkFramed = yams::compression::encodeFramedPayload(cnrkRawManifestBytes);
+    REQUIRE(cnrkFramed.has_value());
+
+    const fs::path plainManifestPath =
+        manifestsRoot / "11" / (plainFileHash.substr(2) + ".manifest");
+    const fs::path cnrkManifestPath = manifestsRoot / "22" / (cnrkFileHash.substr(2) + ".manifest");
+    writeBytes(plainManifestPath, plainManifestBytes);
+    writeBytes(cnrkManifestPath, cnrkFramed.value());
+
+    StateComponent state;
+    RepairServiceContext ctx{};
+    RepairService::Config cfg{};
+    cfg.dataDir = dir;
+    RepairService service(ctx, &state, []() -> std::size_t { return 0; }, cfg);
+
+    SECTION("decodes CNRK-compressed manifests, preserves referenced chunks, and deletes orphans") {
+        auto res = service.testing_cleanOrphanedChunks(false);
+        CHECK(res.failed == 0);
+        CHECK(res.succeeded == 1);
+        CHECK(fs::exists(plainChunkPath));
+        CHECK(fs::exists(cnrkChunkPath));
+        CHECK_FALSE(fs::exists(orphanChunkPath));
+    }
+
+    SECTION("refuses to delete any chunks when a CNRK manifest fails CRC verification") {
+        auto corrupted = cnrkFramed.value();
+        REQUIRE(!corrupted.empty());
+        corrupted.back() ^= std::byte{0xFF};
+        writeBytes(cnrkManifestPath, corrupted);
+
+        auto res = service.testing_cleanOrphanedChunks(false);
+        CHECK(res.failed == 1);
+        CHECK(res.succeeded == 0);
+        CHECK(res.message.find("Refused:") != std::string::npos);
+        CHECK(fs::exists(plainChunkPath));
+        CHECK(fs::exists(cnrkChunkPath));
+        CHECK(fs::exists(orphanChunkPath));
+    }
 }
