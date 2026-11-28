@@ -1881,6 +1881,7 @@ private:
             return existing.error();
         }
         if (existing.value()) {
+            std::vector<std::byte>().swap(prepared.inlineBytes);
             const auto readRange = fileRangeReader(path);
             prepared.chunks.reserve(existing.value()->manifest.chunks.size());
             for (const auto& ref : existing.value()->manifest.chunks) {

@@ -240,6 +240,9 @@ struct StorageEngine::Impl {
     // and join fresh OS threads.
     struct BatchWritePool {
         using TaskFn = std::function<void()>;
+        // Cap persistent pool helpers at 7 (8 total concurrent writers including the caller thread)
+        // to bound idle thread footprint even when StorageConfig::maxConcurrentWriters is larger.
+        static constexpr std::size_t kMaxBatchPoolWorkers = 7;
 
         std::mutex dispatchMutex;
         std::mutex stateMutex;
@@ -265,9 +268,10 @@ struct StorageEngine::Impl {
                 return;
             }
             workers.reserve(desiredWorkers);
+            const std::uint64_t startGen = generation;
             for (std::size_t i = 0; i < desiredWorkers; ++i) {
-                workers.emplace_back([this]() {
-                    std::uint64_t seenGen = 0;
+                workers.emplace_back([this, startGen]() {
+                    std::uint64_t seenGen = startGen;
                     for (;;) {
                         TaskFn task;
                         {
@@ -279,13 +283,24 @@ struct StorageEngine::Impl {
                             seenGen = generation;
                             task = currentTask;
                         }
+                        struct ActiveGuard {
+                            BatchWritePool* pool;
+                            ~ActiveGuard() {
+                                std::lock_guard<std::mutex> lock(pool->stateMutex);
+                                if (pool->activeWorkers > 0 && --pool->activeWorkers == 0) {
+                                    pool->doneCv.notify_one();
+                                }
+                            }
+                        } guard{this};
                         if (task) {
-                            task();
-                        }
-                        {
-                            std::lock_guard<std::mutex> lock(stateMutex);
-                            if (activeWorkers > 0 && --activeWorkers == 0) {
-                                doneCv.notify_one();
+                            try {
+                                task();
+                            } catch (const std::exception& e) {
+                                spdlog::error("StorageEngine::BatchWritePool worker threw: {}",
+                                              e.what());
+                            } catch (...) {
+                                spdlog::error(
+                                    "StorageEngine::BatchWritePool worker threw unknown exception");
                             }
                         }
                     }
@@ -293,8 +308,8 @@ struct StorageEngine::Impl {
             }
         }
 
-        void run(std::size_t maxWorkers, const TaskFn& fn) {
-            if (maxWorkers <= 1) {
+        void run(std::size_t maxConfiguredWriters, const TaskFn& fn) {
+            if (maxConfiguredWriters <= 1) {
                 fn();
                 return;
             }
@@ -305,7 +320,8 @@ struct StorageEngine::Impl {
                 fn();
                 return;
             }
-            const std::size_t poolWorkers = std::min<std::size_t>(maxWorkers - 1, 7);
+            const std::size_t poolWorkers =
+                std::min<std::size_t>(maxConfiguredWriters - 1, kMaxBatchPoolWorkers);
             {
                 std::lock_guard<std::mutex> lock(stateMutex);
                 ensureStartedLocked(poolWorkers);
@@ -318,11 +334,16 @@ struct StorageEngine::Impl {
                 activeWorkers = workers.size();
                 ++generation;
             }
+            struct DrainGuard {
+                BatchWritePool* pool;
+                ~DrainGuard() {
+                    std::unique_lock<std::mutex> lock(pool->stateMutex);
+                    pool->doneCv.wait(lock, [&]() { return pool->activeWorkers == 0; });
+                    pool->currentTask = nullptr;
+                }
+            } drainGuard{this};
             workCv.notify_all();
             fn();
-            std::unique_lock<std::mutex> lock(stateMutex);
-            doneCv.wait(lock, [&]() { return activeWorkers == 0; });
-            currentTask = nullptr;
         }
     } batchWritePool;
 
@@ -771,9 +792,9 @@ std::vector<Result<void>> StorageEngine::storeBatch(
         return {};
 
     std::vector<Result<void>> results(items.size());
-    const std::size_t workerCount =
-        std::min(items.size(), std::max<std::size_t>(1, pImpl->config.maxConcurrentWriters));
-    if (workerCount <= 1 || items.size() <= 2) {
+    const std::size_t maxConfiguredWriters =
+        std::max<std::size_t>(1, pImpl->config.maxConcurrentWriters);
+    if (maxConfiguredWriters <= 1 || items.size() <= 2) {
         for (std::size_t i = 0; i < items.size(); ++i) {
             const auto& [hash, data] = items[i];
             results[i] = store(hash, std::span<const std::byte>(data.data(), data.size()));
@@ -793,7 +814,7 @@ std::vector<Result<void>> StorageEngine::storeBatch(
         }
     };
 
-    pImpl->batchWritePool.run(workerCount, writeNext);
+    pImpl->batchWritePool.run(maxConfiguredWriters, writeNext);
     return results;
 }
 
