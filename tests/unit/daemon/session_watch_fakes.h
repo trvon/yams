@@ -88,7 +88,6 @@ public:
     }
 
     std::size_t failuresRemaining{0};
-    ErrorCode failureCode{ErrorCode::IOError};
     std::vector<app::services::DeleteByNameRequest> deleteRequests;
 };
 

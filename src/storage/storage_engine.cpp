@@ -366,6 +366,11 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
     }
 #endif
 
+    auto removeTempQuiet = [&tempPath]() {
+        std::error_code rmEc;
+        std::filesystem::remove(tempPath, rmEc);
+    };
+
 #ifdef _WIN32
     {
         std::ofstream file(tempPath, std::ios::binary);
@@ -389,7 +394,7 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
                        static_cast<std::streamsize>(failAfter));
             file.flush();
             file.close();
-            std::filesystem::remove(tempPath);
+            removeTempQuiet();
             return Error{ErrorCode::WriteError, "Injected partial atomic write failure"};
         }
 #endif
@@ -397,7 +402,7 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
         file.write(reinterpret_cast<const char*>(data.data()),
                    static_cast<std::streamsize>(data.size()));
         if (!file) {
-            std::filesystem::remove(tempPath);
+            removeTempQuiet();
             return Result<void>(ErrorCode::Unknown);
         }
     }
@@ -408,23 +413,19 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             spdlog::warn("Failed to open temp file for fsync: {}", tempPath.string());
-            std::filesystem::remove(tempPath);
+            removeTempQuiet();
             return Result<void>(ErrorCode::PermissionDenied);
         }
         if (!::FlushFileBuffers(h)) {
             spdlog::warn("FlushFileBuffers failed on {}", tempPath.string());
             ::CloseHandle(h);
-            std::filesystem::remove(tempPath);
+            removeTempQuiet();
             return Result<void>(ErrorCode::IOError);
         }
         ::CloseHandle(h);
     }
 #else
     // Single-fd POSIX write + sync avoids double open/close and std::ofstream overhead.
-    auto removeTempQuiet = [&tempPath]() {
-        std::error_code rmEc;
-        std::filesystem::remove(tempPath, rmEc);
-    };
     constexpr int kOpenFlags = O_WRONLY | O_CREAT | O_TRUNC
 #ifdef O_CLOEXEC
                                | O_CLOEXEC
@@ -554,7 +555,7 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
 
     if (ec) {
         // Clean up temp file
-        std::filesystem::remove(tempPath);
+        removeTempQuiet();
 
         // Check if file already exists (not an error for insert-only content-addressed store,
         // but must remain an error for replace() overwrites).
@@ -1100,9 +1101,7 @@ Result<void> StorageEngine::compact() {
          {pImpl->config.basePath / "objects", pImpl->config.basePath / "manifests"}) {
         auto pruned = pruneEmptyDirectories(root);
         if (!pruned) {
-            if (prunedDirectories > 0) {
-                pImpl->invalidateDirCache();
-            }
+            pImpl->invalidateDirCache();
             spdlog::error("Storage compaction directory pruning failed for {}: {}", root.string(),
                           pruned.error().message);
             return pruned.error();

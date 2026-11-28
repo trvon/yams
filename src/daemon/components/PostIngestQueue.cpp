@@ -2349,6 +2349,18 @@ void PostIngestQueue::processTitleExtractionBatch(
             enqueueWithBackpressure(*writeCoordinator_, std::move(pendingNlKgBatch),
                                     "NL entity KG coalesced batch", stop_);
         } catch (const std::exception& e) {
+            std::size_t failedDeferredEntities = 0;
+            if (pendingNlKgBatch) {
+                for (const auto& op : pendingNlKgBatch->ops) {
+                    if (const auto* deferred = std::get_if<AddDeferredDocEntitiesOp>(&op)) {
+                        failedDeferredEntities += deferred->entities.size();
+                    }
+                }
+            }
+            if (failedDeferredEntities > 0) {
+                deferredDocEntityQueueFailures_.fetch_add(failedDeferredEntities,
+                                                          std::memory_order_relaxed);
+            }
             spdlog::warn("[PostIngestQueue] Failed to queue coalesced NL entity KG batch: {}",
                          e.what());
         }
@@ -2619,11 +2631,7 @@ void PostIngestQueue::processTitleExtractionStage(
             const auto deferredEntityCount = graph.batch->deferredDocEntities.size();
             try {
                 if (pendingBatch != nullptr) {
-                    WriteBatch staged;
-                    appendDeferredKGBatchOps(staged, std::move(graph.batch));
-                    for (auto& op : staged.ops) {
-                        pendingBatch->ops.push_back(std::move(op));
-                    }
+                    appendDeferredKGBatchOps(*pendingBatch, std::move(graph.batch));
                     if (!knowledgeGraphToken.empty()) {
                         pendingBatch->extraKnowledgeGraphCompletions.push_back(
                             WriteBatch::KnowledgeGraphCompletionRecord{
