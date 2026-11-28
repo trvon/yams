@@ -59,6 +59,7 @@ enum class ErrorCode {
     DataCorruption,
     RateLimited,
     Unauthorized,
+    Conflict,
     Unknown
 };
 
@@ -137,6 +138,8 @@ constexpr const char* errorToString(ErrorCode error) {
             return "Rate limited";
         case ErrorCode::Unauthorized:
             return "Unauthorized";
+        case ErrorCode::Conflict:
+            return "Conflict";
         case ErrorCode::Unknown:
             return "Unknown error";
     }

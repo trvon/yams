@@ -188,6 +188,12 @@ yams::daemon::AddDocumentRequest DocumentIngestionService::buildRequest(const Ad
     dreq.tags = opts.tags;
     dreq.waitForProcessing = opts.waitForProcessing;
     dreq.waitTimeoutSeconds = opts.waitTimeoutSeconds;
+    if (opts.ttlSeconds && *opts.ttlSeconds > 0) {
+        dreq.ttlSeconds = *opts.ttlSeconds;
+    }
+    if (opts.expectHash && !opts.expectHash->empty()) {
+        dreq.expectHash = *opts.expectHash;
+    }
     for (const auto& [k, v] : opts.metadata) {
         dreq.metadata[k] = v;
     }
@@ -262,6 +268,10 @@ addViaDaemonWithClient(std::shared_ptr<yams::daemon::DaemonClient> client, AddOp
                     }
                 }
                 co_return res;
+            }
+            if (res.error().code == ErrorCode::Conflict ||
+                res.error().code == ErrorCode::InvalidArgument) {
+                co_return res.error();
             }
             lastError = res.error().message;
         } catch (const std::exception& e) {
@@ -397,6 +407,7 @@ DocumentIngestionService::updateDocument(const UpdateOptions& opts) const {
     dreq.addTags = opts.addTags;
     dreq.removeTags = opts.removeTags;
     dreq.metadata = opts.setMetadata;
+    dreq.expectMetadata = opts.expectMetadata;
 
     auto client = getOrCreateClient(opts);
     return yams::daemon::detail::awaitResultSync<yams::daemon::UpdateDocumentResponse>(

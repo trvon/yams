@@ -1,5 +1,6 @@
 #include <spdlog/spdlog.h>
 #include <algorithm>
+#include <chrono>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/path_utils.h>
 
@@ -42,9 +43,18 @@ std::string metadataPredicate(bool locations, std::string_view documentId) {
 }
 
 void appendCommonDocumentFilters(const DocumentQueryOptions& options, bool joinFtsForContains,
-                                 bool hasPathIndexing, std::vector<std::string>& conditions,
+                                 bool hasPathIndexing, bool hasExpiresAt,
+                                 std::vector<std::string>& conditions,
                                  std::vector<BindParam>& params,
                                  const CommonFilterSqlFlavor& flavor) {
+    if (!options.includeExpired && hasExpiresAt) {
+        const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
+        conditions.emplace_back("(" + qcol(flavor, "expires_at") + " IS NULL OR " +
+                                qcol(flavor, "expires_at") + " > ?)");
+        addIntParam(params, nowEpoch);
+    }
     if (options.exactPath) {
         auto derived = computePathDerivedValues(*options.exactPath);
         const bool pathsDiffer = derived.normalizedPath != *options.exactPath;
@@ -297,8 +307,10 @@ void addIntParam(std::vector<BindParam>& params, int64_t value) {
 
 void appendDocumentQueryFilters(const DocumentQueryOptions& options, bool joinFtsForContains,
                                 bool hasPathIndexing, std::vector<std::string>& conditions,
-                                std::vector<BindParam>& params, bool logExactPath) {
-    appendCommonDocumentFilters(options, joinFtsForContains, hasPathIndexing, conditions, params,
+                                std::vector<BindParam>& params, bool logExactPath,
+                                bool hasExpiresAt) {
+    appendCommonDocumentFilters(options, joinFtsForContains, hasPathIndexing, hasExpiresAt,
+                                conditions, params,
                                 {.docPrefix = "",
                                  .outerDocumentIdExpr = "documents.id",
                                  .tagMetadataAlias = "m",
@@ -413,8 +425,9 @@ void appendDocumentQueryFilters(const DocumentQueryOptions& options, bool joinFt
 void appendMetadataValueCountDocumentFilters(const DocumentQueryOptions& options,
                                              bool joinFtsForContains, bool hasPathIndexing,
                                              std::vector<std::string>& conditions,
-                                             std::vector<BindParam>& params) {
-    appendCommonDocumentFilters(options, joinFtsForContains, hasPathIndexing, conditions, params,
+                                             std::vector<BindParam>& params, bool hasExpiresAt) {
+    appendCommonDocumentFilters(options, joinFtsForContains, hasPathIndexing, hasExpiresAt,
+                                conditions, params,
                                 {.docPrefix = "d.",
                                  .outerDocumentIdExpr = "d.id",
                                  .tagMetadataAlias = "tm",

@@ -1,11 +1,28 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
+#include <yams/core/types.h>
+#include <yams/metadata/document_metadata.h>
+#include <yams/metadata/path_utils.h>
 
-namespace yams::metadata::repository {
+namespace yams::metadata {
+class Database;
+
+namespace repository {
 
 // A read projection, not a second content store. Explicit local path heads
 // override canonical document paths; legacy rows remain readable until indexed.
-std::string documentPathQueryCte(bool currentOnly);
+std::string documentPathQueryCte(bool currentOnly, bool includeExpired = false,
+                                 bool hasExpiresAt = true);
 
-} // namespace yams::metadata::repository
+// Upsert a single document_path_heads row inside an already-active write transaction.
+Result<void> upsertDocumentPathHeadInTransaction(
+    Database& db, const DocumentInfo& info, int64_t documentId,
+    const std::vector<std::pair<std::string, MetadataValue>>* metadata,
+    const PathDerivedValues& derived);
+
+} // namespace repository
+} // namespace yams::metadata

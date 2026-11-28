@@ -719,6 +719,7 @@ template <> struct ProtoBinding<ListRequest> {
         // Metadata key-value filters
         to_kv_pairs(r.metadataFilters, o->mutable_metadata_filters());
         o->set_match_all_metadata(r.matchAllMetadata);
+        o->set_latest_per_name(r.latestPerName);
         if (!r.sessionId.empty()) {
             o->set_session_id(yams::common::sanitizeUtf8(r.sessionId));
         }
@@ -767,6 +768,7 @@ template <> struct ProtoBinding<ListRequest> {
         // Metadata key-value filters
         r.metadataFilters = from_kv_pairs(i.metadata_filters());
         r.matchAllMetadata = i.match_all_metadata();
+        r.latestPerName = i.latest_per_name();
         r.sessionId = i.session_id();
         r.instanceId = i.instance_id();
         return r;
@@ -933,6 +935,10 @@ template <> struct ProtoBinding<AddDocumentRequest> {
         o->set_no_embeddings(r.noEmbeddings);
         o->set_wait_for_processing(r.waitForProcessing);
         o->set_wait_timeout_seconds(r.waitTimeoutSeconds);
+        o->set_ttl_seconds(r.ttlSeconds);
+        if (!r.expectHash.empty()) {
+            o->set_expect_hash(yams::common::sanitizeUtf8(r.expectHash));
+        }
         if (!r.sessionId.empty()) {
             o->set_session_id(yams::common::sanitizeUtf8(r.sessionId));
         }
@@ -960,6 +966,8 @@ template <> struct ProtoBinding<AddDocumentRequest> {
         r.noEmbeddings = i.no_embeddings();
         r.waitForProcessing = i.wait_for_processing();
         r.waitTimeoutSeconds = i.wait_timeout_seconds();
+        r.ttlSeconds = i.ttl_seconds();
+        r.expectHash = i.expect_hash();
         r.sessionId = i.session_id();
         r.instanceId = i.instance_id();
         return r;
@@ -1056,6 +1064,11 @@ template <> struct ProtoBinding<UpdateDocumentRequest> {
         o->set_atomic(r.atomic);
         o->set_create_backup(r.createBackup);
         o->set_verbose(r.verbose);
+        for (const auto& [key, value] : r.expectMetadata) {
+            auto* kv = o->add_expect_metadata();
+            kv->set_key(yams::common::sanitizeUtf8(key));
+            kv->set_value(yams::common::sanitizeUtf8(value));
+        }
     }
     static UpdateDocumentRequest get(const Envelope& env) {
         const auto& i = env.update_document_request();
@@ -1069,6 +1082,10 @@ template <> struct ProtoBinding<UpdateDocumentRequest> {
         r.atomic = i.atomic();
         r.createBackup = i.create_backup();
         r.verbose = i.verbose();
+        r.expectMetadata.reserve(static_cast<std::size_t>(i.expect_metadata_size()));
+        for (const auto& kv : i.expect_metadata()) {
+            r.expectMetadata.emplace_back(kv.key(), kv.value());
+        }
         return r;
     }
 };

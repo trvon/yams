@@ -235,6 +235,74 @@ Result<void> MetadataRepository::setMetadataBatch(
     return {};
 }
 
+Result<void> MetadataRepository::setMetadataBatchCas(
+    int64_t documentId, const std::vector<std::pair<std::string, MetadataValue>>& updates,
+    const std::vector<std::pair<std::string, std::string>>& expectMetadata) {
+    YAMS_ZONE_SCOPED_N("MetadataRepo::setMetadataBatchCas");
+
+    std::vector<repository::MetadataWriteEntry> entries;
+    entries.reserve(updates.size());
+    for (const auto& [key, value] : updates) {
+        entries.emplace_back(documentId, key, value);
+    }
+    const auto dedupedEntries = repository::deduplicateMetadataWrites(entries);
+    const auto pendingTagKeysByDoc = repository::collectPendingTagKeysByDoc(dedupedEntries);
+
+    auto result = executeQuery<MetadataTagDelta>([&](Database& db) -> Result<MetadataTagDelta> {
+        YAMS_TRY(repository::beginTransaction(db));
+        bool committed = false;
+        auto rollback = scope_exit([&] {
+            if (!committed) {
+                repository::rollbackIgnoringErrors(db);
+            }
+        });
+
+        YAMS_TRY_UNWRAP(checkStmt, db.prepareCached("SELECT value FROM metadata WHERE "
+                                                    "document_id = ? AND key = ? LIMIT 1"));
+        for (const auto& [key, expectedVal] : expectMetadata) {
+            YAMS_TRY(checkStmt->reset());
+            YAMS_TRY(checkStmt->clearBindings());
+            YAMS_TRY(checkStmt->bind(1, documentId));
+            YAMS_TRY(checkStmt->bind(2, key));
+            YAMS_TRY_UNWRAP(hasRow, checkStmt->step());
+            if (!hasRow || checkStmt->isNull(0)) {
+                return Error{ErrorCode::Conflict, "conflict: metadata key '" + key +
+                                                      "' is missing (expected '" + expectedVal +
+                                                      "')"};
+            }
+            const std::string actualVal = checkStmt->getString(0);
+            if (actualVal != expectedVal) {
+                return Error{ErrorCode::Conflict, "conflict: metadata key '" + key +
+                                                      "' has value '" + actualVal +
+                                                      "' (expected '" + expectedVal + "')"};
+            }
+        }
+
+        MetadataTagDelta delta{};
+        if (!dedupedEntries.empty()) {
+            YAMS_TRY_UNWRAP(d, repository::upsertMetadataWritesWithTagDelta(db, dedupedEntries,
+                                                                            pendingTagKeysByDoc));
+            delta = d;
+        }
+
+        YAMS_TRY(repository::commitOrRollback(db));
+        committed = true;
+        return delta;
+    });
+
+    if (!result) {
+        return result.error();
+    }
+
+    if (!dedupedEntries.empty()) {
+        signalCorpusStatsStale();
+        applyMetadataTagDelta(cachedTagCount_, cachedDocsWithTags_, cachedDocumentCount_,
+                              result.value());
+        metadataChangeCounter_.fetch_add(dedupedEntries.size(), std::memory_order_release);
+    }
+    return {};
+}
+
 Result<std::optional<MetadataValue>> MetadataRepository::getMetadata(int64_t documentId,
                                                                      const std::string& key) {
     return executeReadQuery<std::optional<MetadataValue>>(

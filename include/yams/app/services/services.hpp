@@ -517,6 +517,10 @@ struct StoreDocumentRequest {
     bool recursive{false};                    // recursively add files from directories
     std::vector<std::string> includePatterns; // glob patterns to include
     std::vector<std::string> excludePatterns; // glob patterns to exclude
+
+    // Scratchpad / TTL / CAS options
+    std::optional<int64_t> ttlSeconds;     // optional expiration duration in seconds
+    std::optional<std::string> expectHash; // CAS precondition: "none" or expected head sha256
 };
 
 struct StoreDocumentResponse {
@@ -694,6 +698,7 @@ struct ListDocumentsRequest {
         "indexed"}; // "name" | "size" | "created" | "modified" | "indexed" | "date" | "hash"
     std::string sortOrder{"desc"}; // "asc" | "desc"
     bool reverse{false};           // reverse sort order (alternative to sortOrder)
+    bool latestPerName{false};     // collapse versions per path to current live head
 };
 
 struct DocumentEntry {
@@ -773,6 +778,7 @@ struct UpdateMetadataRequest {
     std::vector<std::string> removeTags; // Tags to remove
     bool atomic{true};                   // All-or-nothing transaction
     bool createBackup{false};            // Create backup before updating
+    std::vector<std::pair<std::string, std::string>> expectMetadata; // CAS preconditions
 
     bool verbose{false};
 };

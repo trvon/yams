@@ -149,6 +149,7 @@ static yams::daemon::ListRequest makeListRequest(const ListOptions& req_opts) {
     req.matchAllTags = req_opts.matchAllTags;
     req.metadataFilters = req_opts.metadataFilters;
     req.matchAllMetadata = req_opts.matchAllMetadata;
+    req.latestPerName = req_opts.latestPerName;
     return req;
 }
 
