@@ -861,14 +861,14 @@ Result<void> WriteCoordinator::applyBatches(std::vector<std::unique_ptr<WriteBat
         std::optional<Error> firstCompletionError;
         std::vector<std::pair<int64_t, std::string>> pendingCompletions;
         pendingCompletions.reserve(batches.size());
-        for (const auto& batch : batches) {
-            if (batch->knowledgeGraphToken.empty())
-                continue;
-            if (batch->knowledgeGraphCompletion) {
-                if (!batchesWithKgOps.contains(batch.get()) ||
-                    !batch->knowledgeGraphCompletion->markCommitted(
-                        batch->knowledgeGraphCompletionStage)) {
-                    continue;
+        auto recordCompletion = [&](const WriteBatch* batchPtr, int64_t docId,
+                                    const std::string& token, KnowledgeGraphCompletionStage stage,
+                                    const std::shared_ptr<KnowledgeGraphCompletion>& completion) {
+            if (token.empty())
+                return;
+            if (completion) {
+                if (!batchesWithKgOps.contains(batchPtr) || !completion->markCommitted(stage)) {
+                    return;
                 }
             }
             if (!meta_) {
@@ -876,10 +876,18 @@ Result<void> WriteCoordinator::applyBatches(std::vector<std::unique_ptr<WriteBat
                     firstCompletionError =
                         Error{ErrorCode::NotInitialized, "KG completion metadata unavailable"};
                 }
-                continue;
+                return;
             }
-            pendingCompletions.emplace_back(batch->knowledgeGraphDocumentId,
-                                            batch->knowledgeGraphToken);
+            pendingCompletions.emplace_back(docId, token);
+        };
+        for (const auto& batch : batches) {
+            recordCompletion(batch.get(), batch->knowledgeGraphDocumentId,
+                             batch->knowledgeGraphToken, batch->knowledgeGraphCompletionStage,
+                             batch->knowledgeGraphCompletion);
+            for (const auto& extra : batch->extraKnowledgeGraphCompletions) {
+                recordCompletion(batch.get(), extra.documentId, extra.token, extra.stage,
+                                 extra.completion);
+            }
         }
         if (!pendingCompletions.empty()) {
             metadata::MetadataOpScope opScope("wc_kg_batch_completion");

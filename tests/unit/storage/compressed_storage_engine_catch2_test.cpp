@@ -340,7 +340,7 @@ TEST_CASE_METHOD(CompressedStorageFixture,
     REQUIRE(engine->compressExisting(hash, true).has_value());
     auto rawCompressed = underlying->retrieveRaw(hash);
     REQUIRE(rawCompressed.has_value());
-    CHECK(rawCompressed.value().header.has_value());
+    CHECK(CompressionHeader::parse(rawCompressed.value().data).has_value());
     CHECK(rawCompressed.value().data.size() < data.size());
 
     auto roundTrip = engine->retrieve(hash);
@@ -351,7 +351,7 @@ TEST_CASE_METHOD(CompressedStorageFixture,
     REQUIRE(engine->decompressExisting(hash).has_value());
     auto rawDecompressed = underlying->retrieveRaw(hash);
     REQUIRE(rawDecompressed.has_value());
-    CHECK_FALSE(rawDecompressed.value().header.has_value());
+    CHECK_FALSE(CompressionHeader::parse(rawDecompressed.value().data).has_value());
     CHECK(rawDecompressed.value().data == data);
 }
 

@@ -277,6 +277,13 @@ using WriteOp =
                  AcknowledgeKnowledgeGraphOp, IngestGraphOp, DeleteGraphNamespaceOp>;
 
 struct WriteBatch {
+    struct KnowledgeGraphCompletionRecord {
+        int64_t documentId = 0;
+        std::string token;
+        KnowledgeGraphCompletionStage stage{KnowledgeGraphCompletionStage::Graph};
+        std::shared_ptr<KnowledgeGraphCompletion> completion;
+    };
+
     std::string source;
     std::vector<WriteOp> ops;
     // Acknowledge this admission only after KG operations have committed successfully.
@@ -286,6 +293,7 @@ struct WriteBatch {
     KnowledgeGraphCompletionStage knowledgeGraphCompletionStage{
         KnowledgeGraphCompletionStage::Graph};
     std::shared_ptr<KnowledgeGraphCompletion> knowledgeGraphCompletion;
+    std::vector<KnowledgeGraphCompletionRecord> extraKnowledgeGraphCompletions;
 
     WriteBatch() = default;
     WriteBatch(WriteBatch&&) = default;

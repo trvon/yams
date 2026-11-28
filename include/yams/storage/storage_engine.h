@@ -32,10 +32,11 @@ struct StorageConfig {
     bool enableCompression = false;
     size_t maxConcurrentReaders = 1000;
     size_t maxConcurrentWriters = 16;
-    /// When true (default), fsync the temp file before atomic rename() in
-    /// store(). Guarantees written data survives a crash. Disable only when
-    /// the caller accepts best-effort durability (e.g., test fixtures).
-    /// On macOS this uses F_FULLFSYNC via fcntl (see Apple TN2250).
+    /// When true (default), sync the temp file before atomic rename() in
+    /// store(). Guarantees write-before-rename crash consistency (no zero-byte
+    /// or torn files after rename). Disable only when the caller accepts
+    /// best-effort durability (e.g., test fixtures).
+    /// On macOS APFS this uses F_BARRIERFSYNC with fallback to F_FULLFSYNC/fsync.
     bool fsyncBeforeRename = true;
     /// When true, verify SHA-256(content) matches the requested hash key on
     /// every retrieve() call. Catches bit-rot in long-lived archives.

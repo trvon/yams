@@ -19,7 +19,7 @@ public:
         requests.push_back(request);
         if (failuresRemaining > 0) {
             --failuresRemaining;
-            return Error{ErrorCode::IOError, "simulated indexing failure"};
+            return Error{failureCode, "simulated indexing failure"};
         }
         app::services::AddDirectoryResponse response;
         response.filesProcessed = request.explicitFiles.size();
@@ -39,6 +39,7 @@ public:
     }
 
     std::size_t failuresRemaining{0};
+    ErrorCode failureCode{ErrorCode::IOError};
     std::set<std::string> failingFiles;
     std::vector<app::services::AddDirectoryRequest> requests;
 };
@@ -87,6 +88,7 @@ public:
     }
 
     std::size_t failuresRemaining{0};
+    ErrorCode failureCode{ErrorCode::IOError};
     std::vector<app::services::DeleteByNameRequest> deleteRequests;
 };
 

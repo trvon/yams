@@ -205,11 +205,11 @@ struct StorageEngine::Impl {
     StorageConfig config;
     mutable std::shared_mutex globalMutex;
     mutable std::shared_mutex dirCacheMutex;
-    mutable std::unordered_set<std::string> knownDirs;
+    mutable std::unordered_set<std::filesystem::path::string_type> knownDirs;
     mutable StorageStats stats;
 
     bool ensureDirCached(const std::filesystem::path& dir, std::error_code& ec) const {
-        const std::string key = dir.string();
+        const auto& key = dir.native();
         {
             std::shared_lock<std::shared_mutex> lock(dirCacheMutex);
             if (knownDirs.contains(key)) {
@@ -226,7 +226,7 @@ struct StorageEngine::Impl {
 
     void invalidateDir(const std::filesystem::path& dir) const {
         std::unique_lock<std::shared_mutex> lock(dirCacheMutex);
-        knownDirs.erase(dir.string());
+        knownDirs.erase(dir.native());
     }
 
     void invalidateDirCache() const {
@@ -421,12 +421,26 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
     }
 #else
     // Single-fd POSIX write + sync avoids double open/close and std::ofstream overhead.
-    int fd = ::open(tempPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    auto removeTempQuiet = [&tempPath]() {
+        std::error_code rmEc;
+        std::filesystem::remove(tempPath, rmEc);
+    };
+    constexpr int kOpenFlags = O_WRONLY | O_CREAT | O_TRUNC
+#ifdef O_CLOEXEC
+                               | O_CLOEXEC
+#endif
+        ;
+    int fd = ::open(tempPath.c_str(), kOpenFlags, 0644);
     if (fd < 0 && errno == ENOENT) {
+        const int origErr = errno;
         pImpl->invalidateDir(tempPath.parent_path());
         std::error_code dirEc;
         if (pImpl->ensureDirCached(tempPath.parent_path(), dirEc)) {
-            fd = ::open(tempPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            fd = ::open(tempPath.c_str(), kOpenFlags, 0644);
+        } else {
+            spdlog::error("Failed to recreate temp directory {}: {}",
+                          tempPath.parent_path().string(), dirEc.message());
+            errno = origErr;
         }
     }
     if (fd < 0) {
@@ -446,6 +460,7 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
                 return false;
             }
             if (n == 0) {
+                errno = EIO;
                 return false;
             }
             written += static_cast<size_t>(n);
@@ -458,15 +473,18 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
     if (failAfter != std::numeric_limits<size_t>::max() && failAfter < data.size()) {
         (void)writeAll(fd, data.data(), failAfter);
         ::close(fd);
-        std::filesystem::remove(tempPath);
+        removeTempQuiet();
         return Error{ErrorCode::WriteError, "Injected partial atomic write failure"};
     }
 #endif
 
     if (!writeAll(fd, data.data(), data.size())) {
+        const int writeErr = errno;
+        spdlog::error("Failed to write temp file {}: {}", tempPath.string(),
+                      errnoMessage(writeErr));
         ::close(fd);
-        std::filesystem::remove(tempPath);
-        return Result<void>(ErrorCode::Unknown);
+        removeTempQuiet();
+        return Result<void>(ErrorCode::IOError);
     }
 
     // Sync temp file before rename: guarantees written data is ordered before the atomic rename
@@ -492,16 +510,18 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
         }
 #endif
         if (!synced) {
-            spdlog::warn("fsync failed on {}: {}", tempPath.string(), errnoMessage(errno));
+            const int syncErr = errno;
+            spdlog::warn("fsync failed on {}: {}", tempPath.string(), errnoMessage(syncErr));
             ::close(fd);
-            std::filesystem::remove(tempPath);
+            removeTempQuiet();
             return Result<void>(ErrorCode::IOError);
         }
     }
 
     if (::close(fd) != 0) {
-        spdlog::warn("close failed on {}: {}", tempPath.string(), errnoMessage(errno));
-        std::filesystem::remove(tempPath);
+        const int closeErr = errno;
+        spdlog::warn("close failed on {}: {}", tempPath.string(), errnoMessage(closeErr));
+        removeTempQuiet();
         return Result<void>(ErrorCode::IOError);
     }
 #endif
@@ -511,10 +531,7 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
 
     // Atomic rename
     std::error_code ec;
-#ifdef YAMS_TESTING
-    if (gRenameFailure.load(std::memory_order_relaxed)) {
-        ec = std::make_error_code(std::errc::permission_denied);
-    } else {
+    auto doRename = [&]() {
         std::filesystem::rename(tempPath, path, ec);
         if (ec == std::errc::no_such_file_or_directory) {
             pImpl->invalidateDir(path.parent_path());
@@ -524,17 +541,15 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
                 std::filesystem::rename(tempPath, path, ec);
             }
         }
+    };
+#ifdef YAMS_TESTING
+    if (gRenameFailure.load(std::memory_order_relaxed)) {
+        ec = std::make_error_code(std::errc::permission_denied);
+    } else {
+        doRename();
     }
 #else
-    std::filesystem::rename(tempPath, path, ec);
-    if (ec == std::errc::no_such_file_or_directory) {
-        pImpl->invalidateDir(path.parent_path());
-        std::error_code dirEc;
-        if (pImpl->ensureDirCached(path.parent_path(), dirEc)) {
-            ec.clear();
-            std::filesystem::rename(tempPath, path, ec);
-        }
-    }
+    doRename();
 #endif
 
     if (ec) {
@@ -1085,6 +1100,9 @@ Result<void> StorageEngine::compact() {
          {pImpl->config.basePath / "objects", pImpl->config.basePath / "manifests"}) {
         auto pruned = pruneEmptyDirectories(root);
         if (!pruned) {
+            if (prunedDirectories > 0) {
+                pImpl->invalidateDirCache();
+            }
             spdlog::error("Storage compaction directory pruning failed for {}: {}", root.string(),
                           pruned.error().message);
             return pruned.error();
