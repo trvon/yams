@@ -1419,6 +1419,8 @@ private:
     DocumentEntry buildHydratedListEntry(const ListDocumentsRequest& req,
                                          const metadata::DocumentInfo& doc,
                                          const MetadataCache& metadataCache,
+                                         const std::optional<MetadataMap>* prefetchedPathMetadata,
+                                         bool pathMetadataFetchFailed,
                                          const SnippetPreviewCache& snippetPreviewCache,
                                          bool snippetFetchFailed) {
         DocumentEntry entry = makeBaseListEntry(doc);
@@ -1428,18 +1430,26 @@ private:
         }
         MetadataMap locationMetadata;
         if (req.showMetadata || req.showTags) {
-            auto location = ctx_.metadataRepo->getDocumentPathMetadata(doc.filePath, doc.id);
-            if (location) {
-                auto& pathMetadata = location.value();
-                if (pathMetadata) {
-                    locationMetadata = std::move(*pathMetadata);
-                    cachedMetadata = &locationMetadata;
-                }
-            } else {
+            if (pathMetadataFetchFailed) {
                 // Never leak a sibling location's metadata after a failed lookup.
                 cachedMetadata = nullptr;
-                spdlog::debug("Failed to hydrate path metadata for {}: {}", doc.filePath,
-                              location.error().message);
+            } else if (prefetchedPathMetadata) {
+                if (*prefetchedPathMetadata) {
+                    cachedMetadata = &(**prefetchedPathMetadata);
+                }
+            } else {
+                auto location = ctx_.metadataRepo->getDocumentPathMetadata(doc.filePath, doc.id);
+                if (location) {
+                    auto& pathMetadata = location.value();
+                    if (pathMetadata) {
+                        locationMetadata = std::move(*pathMetadata);
+                        cachedMetadata = &locationMetadata;
+                    }
+                } else {
+                    cachedMetadata = nullptr;
+                    spdlog::debug("Failed to hydrate path metadata for {}: {}", doc.filePath,
+                                  location.error().message);
+                }
             }
         }
 
@@ -3120,10 +3130,29 @@ public:
         }
         const std::vector<int64_t> docIds = collectDocumentIds(page);
         MetadataCache metadataCache;
+        std::vector<std::optional<MetadataMap>> pathMetadataCache;
+        bool hasPrefetchedPathMetadata = false;
+        bool pathMetadataFetchFailed = false;
         if (wantsMetadata) {
             metadataCache = hydrateListMetadata(docIds);
             if (listCanceled()) {
                 return canceledError();
+            }
+            if (ctx_.metadataRepo && !page.empty()) {
+                std::vector<std::pair<std::string, int64_t>> pathKeys;
+                pathKeys.reserve(page.size());
+                for (const auto& doc : page) {
+                    pathKeys.emplace_back(doc.filePath, doc.id);
+                }
+                auto batchLoc = ctx_.metadataRepo->getDocumentPathMetadataBatch(pathKeys);
+                if (batchLoc) {
+                    pathMetadataCache = std::move(batchLoc).value();
+                    hasPrefetchedPathMetadata = (pathMetadataCache.size() == page.size());
+                } else {
+                    pathMetadataFetchFailed = true;
+                    spdlog::debug("Failed to batch-hydrate path metadata ({} docs): {}",
+                                  page.size(), batchLoc.error().message);
+                }
             }
         }
 
@@ -3138,8 +3167,10 @@ public:
             }
         }
 
-        auto buildEntryForDoc = [&](const metadata::DocumentInfo& doc) -> DocumentEntry {
-            return buildHydratedListEntry(req, doc, metadataCache, snippetPreviewCache,
+        auto buildEntryAt = [&](size_t idx) -> DocumentEntry {
+            const auto* pathMetaPtr = hasPrefetchedPathMetadata ? &pathMetadataCache[idx] : nullptr;
+            return buildHydratedListEntry(req, page[idx], metadataCache, pathMetaPtr,
+                                          pathMetadataFetchFailed, snippetPreviewCache,
                                           snippetFetchFailed);
         };
 
@@ -3152,7 +3183,7 @@ public:
             size_t workers = concurrencyOverride.value_or(
                 std::max<size_t>(1, std::thread::hardware_concurrency()));
             workers = std::min(workers, page.size() > 0 ? page.size() : size_t{1});
-            auto buildOne = [&](size_t i) { tmp[i] = buildEntryForDoc(page[i]); };
+            auto buildOne = [&](size_t i) { tmp[i] = buildEntryAt(i); };
             std::vector<std::thread> ths;
             ths.reserve(workers);
             for (size_t t = 0; t < workers; ++t) {
@@ -3174,11 +3205,11 @@ public:
                 out.documents.push_back(std::move(tmp[i]));
             }
         } else {
-            for (const auto& d : page) {
+            for (size_t i = 0; i < page.size(); ++i) {
                 if (listCanceled()) {
                     return canceledError();
                 }
-                out.documents.push_back(buildEntryForDoc(d));
+                out.documents.push_back(buildEntryAt(i));
             }
         }
 

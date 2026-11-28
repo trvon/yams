@@ -418,7 +418,8 @@ std::vector<Migration> YamsMetadataMigrations::getAllMigrations() {
             resetGrepTrigramIndex(),
             rebuildUnguardedGraphCleanupIndexes(),
             createGraphNamespaceIndexes(),
-            addDocumentExpiresAtColumn()};
+            addDocumentExpiresAtColumn(),
+            addDocumentPathHeadsSortIndexes()};
 }
 
 Migration YamsMetadataMigrations::createInitialSchema() {
@@ -3811,6 +3812,24 @@ Migration YamsMetadataMigrations::addDocumentExpiresAtColumn() {
     };
     m.downSQL = R"(
         DROP INDEX IF EXISTS idx_documents_expires_at;
+    )";
+    return m;
+}
+
+Migration YamsMetadataMigrations::addDocumentPathHeadsSortIndexes() {
+    Migration m;
+    m.version = 50;
+    m.name = "Add sort indexes on document_path_heads for top-K list queries";
+    m.created = std::chrono::system_clock::now();
+    m.upSQL = R"(
+        CREATE INDEX IF NOT EXISTS idx_document_path_heads_indexed
+            ON document_path_heads(deleted, indexed_time DESC, document_id DESC);
+        CREATE INDEX IF NOT EXISTS idx_document_path_heads_file_name
+            ON document_path_heads(deleted, file_name ASC, document_id DESC);
+    )";
+    m.downSQL = R"(
+        DROP INDEX IF EXISTS idx_document_path_heads_indexed;
+        DROP INDEX IF EXISTS idx_document_path_heads_file_name;
     )";
     return m;
 }

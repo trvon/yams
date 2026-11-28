@@ -311,6 +311,8 @@ private:
     static Migration createGraphNamespaceIndexes();
     // Version 49: Add optional expires_at TTL column to documents.
     static Migration addDocumentExpiresAtColumn();
+    // Version 50: Add sort indexes on document_path_heads for top-K list pushdown.
+    static Migration addDocumentPathHeadsSortIndexes();
 };
 
 /**
