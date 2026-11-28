@@ -48,6 +48,8 @@ void UpdateCommand::registerCommand(CLI::App& app, YamsCLI* cli) {
 
     // Metadata options
     cmd->add_option("-m,--metadata", metadata_, "Metadata key=value pairs (repeatable)");
+    cmd->add_option("--expect-meta", expect_metadata_,
+                    "CAS precondition: require metadata key=value to match (repeatable)");
     // Tag operations
     cmd->add_option("--tags", add_tags_, "Comma-separated tags to add (or repeatable)");
     cmd->add_option("--remove-tags", remove_tags_,
@@ -90,6 +92,14 @@ Result<void> UpdateCommand::execute() {
                     std::string value = kv.substr(pos + 1);
                     dreq.metadata[key] = value;
                 }
+            }
+            for (const auto& kv : expect_metadata_) {
+                auto pos = kv.find('=');
+                if (pos == std::string::npos || pos == 0) {
+                    return Error{ErrorCode::InvalidArgument,
+                                 "--expect-meta entries must be formatted as key=value: " + kv};
+                }
+                dreq.expectMetadata.emplace_back(kv.substr(0, pos), kv.substr(pos + 1));
             }
 
             auto split_csv = [](const std::string& s) {
@@ -205,7 +215,8 @@ Result<void> UpdateCommand::execute() {
                     }
                     break; // timeout or non-transient
                 }
-                if (yams::cli::is_transport_failure(last_err)) {
+                if (last_err.code == ErrorCode::Conflict ||
+                    yams::cli::is_transport_failure(last_err)) {
                     return last_err;
                 }
             } catch (const std::exception& e) {
@@ -247,6 +258,14 @@ boost::asio::awaitable<Result<void>> UpdateCommand::executeAsync() {
                     std::string value = kv.substr(pos + 1);
                     dreq.metadata[key] = value;
                 }
+            }
+            for (const auto& kv : expect_metadata_) {
+                auto pos = kv.find('=');
+                if (pos == std::string::npos || pos == 0) {
+                    co_return Error{ErrorCode::InvalidArgument,
+                                    "--expect-meta entries must be formatted as key=value: " + kv};
+                }
+                dreq.expectMetadata.emplace_back(kv.substr(0, pos), kv.substr(pos + 1));
             }
 
             auto render = [&](const yams::daemon::UpdateDocumentResponse& resp) -> Result<void> {
@@ -291,7 +310,8 @@ boost::asio::awaitable<Result<void>> UpdateCommand::executeAsync() {
                     co_return r.error();
                 co_return Result<void>();
             }
-            if (yams::cli::is_transport_failure(result.error())) {
+            if (result.error().code == ErrorCode::Conflict ||
+                yams::cli::is_transport_failure(result.error())) {
                 co_return result.error();
             }
             spdlog::warn("Update: daemon unavailable or failed ({}); using local path.",
@@ -440,7 +460,30 @@ Result<void> UpdateCommand::executeLocal() {
         }
     };
 
-    if (parsedUpdates.size() > 1) {
+    if (!expect_metadata_.empty()) {
+        std::vector<std::pair<std::string, std::string>> parsedExpect;
+        parsedExpect.reserve(expect_metadata_.size());
+        for (const auto& kv : expect_metadata_) {
+            auto pos = kv.find('=');
+            if (pos == std::string::npos || pos == 0) {
+                return Error{ErrorCode::InvalidArgument,
+                             "--expect-meta entries must be formatted as key=value: " + kv};
+            }
+            parsedExpect.emplace_back(kv.substr(0, pos), kv.substr(pos + 1));
+        }
+        std::vector<std::pair<std::string, metadata::MetadataValue>> casUpdates;
+        casUpdates.reserve(parsedUpdates.size());
+        for (const auto& update : parsedUpdates) {
+            casUpdates.emplace_back(update.key, metadata::MetadataValue(update.value));
+        }
+        auto casResult = metadataRepo->setMetadataBatchCas(docId, casUpdates, parsedExpect);
+        if (!casResult) {
+            return casResult.error();
+        }
+        for (const auto& update : parsedUpdates) {
+            recordSuccess(update);
+        }
+    } else if (parsedUpdates.size() > 1) {
         std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>> entries;
         entries.reserve(parsedUpdates.size());
         for (const auto& update : parsedUpdates) {

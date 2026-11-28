@@ -417,7 +417,8 @@ std::vector<Migration> YamsMetadataMigrations::getAllMigrations() {
             createGrepTrigramIndex(),
             resetGrepTrigramIndex(),
             rebuildUnguardedGraphCleanupIndexes(),
-            createGraphNamespaceIndexes()};
+            createGraphNamespaceIndexes(),
+            addDocumentExpiresAtColumn()};
 }
 
 Migration YamsMetadataMigrations::createInitialSchema() {
@@ -3769,6 +3770,48 @@ Migration YamsMetadataMigrations::createGraphNamespaceIndexes() {
         return db.execute("DROP INDEX IF EXISTS idx_kg_nodes_ns; "
                           "DROP INDEX IF EXISTS idx_kg_edges_ns;");
     };
+    return m;
+}
+
+Migration YamsMetadataMigrations::addDocumentExpiresAtColumn() {
+    Migration m;
+    m.version = 49;
+    m.name = "Add optional expires_at TTL column to documents";
+    m.created = std::chrono::system_clock::now();
+    m.upFunc = [](Database& db) -> Result<void> {
+        std::unordered_set<std::string> cols;
+        if (auto ti = db.prepare("PRAGMA table_info(documents)"); ti) {
+            auto stmt = std::move(ti).value();
+            while (true) {
+                auto s = stmt.step();
+                if (!s)
+                    return s.error();
+                if (!s.value())
+                    break;
+                cols.insert(stmt.getString(1));
+            }
+        } else {
+            return ti.error();
+        }
+
+        if (!cols.count("expires_at")) {
+            if (auto r = db.execute("ALTER TABLE documents ADD COLUMN expires_at INTEGER"); !r) {
+                return r;
+            }
+        }
+
+        if (auto r = db.execute("CREATE INDEX IF NOT EXISTS idx_documents_expires_at "
+                                "ON documents(expires_at) WHERE expires_at IS NOT NULL");
+            !r) {
+            return r;
+        }
+
+        spdlog::info("v49: Added expires_at TTL column and partial index to documents table");
+        return Result<void>();
+    };
+    m.downSQL = R"(
+        DROP INDEX IF EXISTS idx_documents_expires_at;
+    )";
     return m;
 }
 

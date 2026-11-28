@@ -732,9 +732,10 @@ ReadySingleFileAddPlan selectReadySingleFileAddPlan(const AddDocumentRequest& re
     ReadySingleFileAddPlan plan;
     plan.synchronous = envRequestsSyncSingleFileAdd();
 
-    // Respect callers that explicitly request processing completion before returning. The async
-    // queue path acknowledges ingestion early and cannot satisfy that contract.
-    if (req.waitForProcessing) {
+    // Respect callers that explicitly request processing completion before returning or rely on
+    // CAS conflict detection. The async queue path acknowledges ingestion early and cannot
+    // return ErrorCode::Conflict to the caller.
+    if (req.waitForProcessing || !req.expectHash.empty()) {
         plan.synchronous = true;
     }
     return plan;
@@ -1249,6 +1250,7 @@ boost::asio::awaitable<Response> RequestDispatcher::handleListRequest(const List
         // Map metadata key-value filters
         serviceReq.metadataFilters = req.metadataFilters;
         serviceReq.matchAllMetadata = req.matchAllMetadata;
+        serviceReq.latestPerName = req.latestPerName;
 
         // Session filtering
         if (!req.sessionId.empty()) {
@@ -1569,7 +1571,7 @@ RequestDispatcher::handleAddDocumentRequest(const AddDocumentRequest& req) {
             }
             const bool isDir = (!req.path.empty() && std::filesystem::is_directory(req.path));
             const bool synchronousRequested =
-                req.waitForProcessing ||
+                req.waitForProcessing || !req.expectHash.empty() ||
                 (!isDir && !req.recursive && envRequestsSyncSingleFileAdd());
             if (!ResourceGovernor::instance().canAdmitWork()) {
                 if (synchronousRequested) {
@@ -1640,6 +1642,12 @@ RequestDispatcher::handleAddDocumentRequest(const AddDocumentRequest& req) {
             serviceReq.snapshotLabel = req.snapshotLabel;
             serviceReq.sessionId = req.sessionId;
             serviceReq.noEmbeddings = req.noEmbeddings;
+            if (req.ttlSeconds > 0) {
+                serviceReq.ttlSeconds = req.ttlSeconds;
+            }
+            if (!req.expectHash.empty()) {
+                serviceReq.expectHash = req.expectHash;
+            }
 
             auto result = docService->store(serviceReq);
             if (!result) {
@@ -1681,6 +1689,7 @@ RequestDispatcher::handleUpdateDocumentRequest(const UpdateDocumentRequest& req)
             serviceReq.atomic = req.atomic;
             serviceReq.createBackup = req.createBackup;
             serviceReq.verbose = req.verbose;
+            serviceReq.expectMetadata = req.expectMetadata;
             auto result = co_await yams::daemon::dispatch::offload_to_worker(
                 serviceManager_, "documents.update",
                 [documentService, serviceReq = std::move(serviceReq)]() mutable {

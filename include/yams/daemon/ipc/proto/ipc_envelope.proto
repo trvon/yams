@@ -165,6 +165,7 @@ message ListRequest {
   // Metadata key-value filters (e.g., pbi=PBI-080, task=hook-export)
   repeated KvPair metadata_filters = 36;
   bool match_all_metadata = 37;
+  bool latest_per_name = 38;
   string session_id = 99;
   string instance_id = 100;
 }
@@ -227,6 +228,8 @@ message AddDocumentRequest {
   bool no_embeddings = 15;
   bool wait_for_processing = 16;
   int32 wait_timeout_seconds = 17;
+  int64 ttl_seconds = 18;
+  string expect_hash = 19;
   string session_id = 99;
   string instance_id = 100;
 }
@@ -304,6 +307,7 @@ message UpdateDocumentRequest {
   bool atomic = 7;
   bool create_backup = 8;
   bool verbose = 9;
+  repeated KvPair expect_metadata = 10;
   string session_id = 99;
 }
 

@@ -21,11 +21,13 @@ void addIntParam(std::vector<BindParam>& params, int64_t value);
 
 void appendDocumentQueryFilters(const DocumentQueryOptions& options, bool joinFtsForContains,
                                 bool hasPathIndexing, std::vector<std::string>& conditions,
-                                std::vector<BindParam>& params, bool logExactPath);
+                                std::vector<BindParam>& params, bool logExactPath,
+                                bool hasExpiresAt = true);
 void appendMetadataValueCountDocumentFilters(const DocumentQueryOptions& options,
                                              bool joinFtsForContains, bool hasPathIndexing,
                                              std::vector<std::string>& conditions,
-                                             std::vector<BindParam>& params);
+                                             std::vector<BindParam>& params,
+                                             bool hasExpiresAt = true);
 
 } // namespace repository
 } // namespace yams::metadata

@@ -257,6 +257,56 @@ sanitizeMetadata(const std::vector<std::string>& metadataRaw) {
     return out;
 }
 
+Result<int64_t> parseTtlDurationSeconds(std::string_view raw) {
+    std::string s = yams::common::trimCopy(raw);
+    if (s.empty()) {
+        return Error{ErrorCode::InvalidArgument, "TTL duration cannot be empty"};
+    }
+    int64_t multiplier = 1;
+    const char tail = s.back();
+    if (!std::isdigit(static_cast<unsigned char>(tail))) {
+        switch (std::tolower(static_cast<unsigned char>(tail))) {
+            case 's':
+                multiplier = 1;
+                break;
+            case 'm':
+                multiplier = 60;
+                break;
+            case 'h':
+                multiplier = 3600;
+                break;
+            case 'd':
+                multiplier = 86400;
+                break;
+            default:
+                return Error{ErrorCode::InvalidArgument,
+                             "Invalid TTL unit in '" + s + "' (use s, m, h, d, or raw seconds)"};
+        }
+        s.pop_back();
+    }
+    if (s.empty()) {
+        return Error{ErrorCode::InvalidArgument, "Missing numeric value in TTL duration"};
+    }
+    for (unsigned char ch : s) {
+        if (!std::isdigit(ch)) {
+            return Error{ErrorCode::InvalidArgument,
+                         "Invalid TTL duration '" + std::string(raw) + "'"};
+        }
+    }
+    int64_t value = 0;
+    try {
+        value = std::stoll(s);
+    } catch (const std::exception&) {
+        return Error{ErrorCode::InvalidArgument,
+                     "TTL duration out of range: '" + std::string(raw) + "'"};
+    }
+    if (value <= 0 || value > std::numeric_limits<int64_t>::max() / multiplier) {
+        return Error{ErrorCode::InvalidArgument,
+                     "TTL duration must be a positive duration: '" + std::string(raw) + "'"};
+    }
+    return value * multiplier;
+}
+
 // Helper to get active session ID (returns empty string if no active session or bypassed)
 // Note: initContext=false avoids triggering expensive storage initialization in daemon path
 std::string getActiveSessionId(YamsCLI* cli, bool bypass, bool initContext = true) {
@@ -375,6 +425,15 @@ public:
         cmd->add_flag("--global,--no-session", bypassSession_,
                       "Add to global memory (bypass active session)");
 
+        // Scratchpad / TTL / CAS options
+        cmd->add_option("--ttl", ttlRaw_,
+                        "Time-to-live duration (seconds or suffix s/m/h/d, e.g., 600, 10m, 1h)");
+        cmd->add_option("--expect-hash", expectHash_,
+                        "CAS precondition: require current path head to match hash (or 'none')");
+        cmd->add_flag("--if-not-exists", ifNotExists_,
+                      "CAS precondition: fail with conflict if live document already exists at "
+                      "path (alias for --expect-hash none)");
+
         cmd->callback([this]() { cli_->setPendingCommand(this); });
     }
 
@@ -387,6 +446,21 @@ public:
         try {
             if (changedOption_ && changedOption_->count() > 0)
                 co_return co_await executeChanged();
+
+            if (ifNotExists_ && !expectHash_.empty()) {
+                co_return Error{ErrorCode::InvalidArgument,
+                                "--if-not-exists and --expect-hash are mutually exclusive"};
+            }
+            std::optional<int64_t> parsedTtlSeconds;
+            if (!ttlRaw_.empty()) {
+                auto ttlRes = parseTtlDurationSeconds(ttlRaw_);
+                if (!ttlRes) {
+                    co_return ttlRes.error();
+                }
+                parsedTtlSeconds = ttlRes.value();
+            }
+            const std::string effectiveExpectHash =
+                ifNotExists_ ? std::string("none") : yams::common::trimCopy(expectHash_);
             // Attempt daemon-first add; fall back to service-based local execution
             {
                 // Determine effective paths list (prefer multi-path if provided)
@@ -659,6 +733,10 @@ public:
                     aopts.backoffMs = daemonBackoffMs_;
                     aopts.verify = verify_;
                     aopts.noGitignore = noGitignore_;
+                    aopts.ttlSeconds = parsedTtlSeconds;
+                    if (!effectiveExpectHash.empty()) {
+                        aopts.expectHash = effectiveExpectHash;
+                    }
                     return aopts;
                 };
 
@@ -738,10 +816,13 @@ public:
                             totalSkipped += result.value().documentsSkipped;
                             render(result.value(), std::filesystem::path("-"));
                             successfulRequests++;
-                        } else if (auto appContext = cli_->getAppContext()) {
+                        } else if (result.error().code != ErrorCode::Conflict &&
+                                   result.error().code != ErrorCode::InvalidArgument &&
+                                   cli_->getAppContext()) {
                             // Socket-only client builds cannot fall back to embedded daemon mode.
                             // Stdin is already buffered here, so preserve `yams add -` usability by
                             // storing through local services when daemon IPC is unavailable.
+                            auto appContext = cli_->getAppContext();
                             app::services::StoreDocumentRequest req;
                             req.content = aopts.content;
                             req.name = aopts.name.empty() ? "stdin" : aopts.name;
@@ -753,6 +834,10 @@ public:
                             req.sessionId = getActiveSessionId(cli_, bypassSession_);
                             req.mimeType = mimeType_;
                             req.disableAutoMime = disableAutoMime_;
+                            req.ttlSeconds = parsedTtlSeconds;
+                            if (!effectiveExpectHash.empty()) {
+                                req.expectHash = effectiveExpectHash;
+                            }
                             for (const auto& [key, value] : aopts.metadata) {
                                 req.metadata[key] = value;
                             }
@@ -1319,6 +1404,22 @@ private:
             req.mimeType = mimeType_;
         }
         req.disableAutoMime = disableAutoMime_;
+        if (!ttlRaw_.empty()) {
+            auto ttlRes = parseTtlDurationSeconds(ttlRaw_);
+            if (!ttlRes) {
+                return ttlRes.error();
+            }
+            req.ttlSeconds = ttlRes.value();
+        }
+        if (ifNotExists_ && !expectHash_.empty()) {
+            return Error{ErrorCode::InvalidArgument,
+                         "--if-not-exists and --expect-hash are mutually exclusive"};
+        }
+        if (ifNotExists_) {
+            req.expectHash = "none";
+        } else if (!expectHash_.empty()) {
+            req.expectHash = yams::common::trimCopy(expectHash_);
+        }
 
         return documentService->store(req);
     }
@@ -1370,6 +1471,22 @@ private:
             req.mimeType = mimeType_;
         }
         req.disableAutoMime = disableAutoMime_;
+        if (!ttlRaw_.empty()) {
+            auto ttlRes = parseTtlDurationSeconds(ttlRaw_);
+            if (!ttlRes) {
+                return ttlRes.error();
+            }
+            req.ttlSeconds = ttlRes.value();
+        }
+        if (ifNotExists_ && !expectHash_.empty()) {
+            return Error{ErrorCode::InvalidArgument,
+                         "--if-not-exists and --expect-hash are mutually exclusive"};
+        }
+        if (ifNotExists_) {
+            req.expectHash = "none";
+        } else if (!expectHash_.empty()) {
+            req.expectHash = yams::common::trimCopy(expectHash_);
+        }
 
         return documentService->store(req);
     }
@@ -1516,6 +1633,11 @@ private:
 
     // Session isolation options (PBI-082)
     bool bypassSession_ = false;
+
+    // Scratchpad / TTL / CAS options
+    std::string ttlRaw_;
+    std::string expectHash_;
+    bool ifNotExists_ = false;
 
     // Daemon interaction controls
     int daemonTimeoutMs_ = 5000; // Raised automatically for --sync / wait-for-processing paths

@@ -182,3 +182,72 @@ TEST_CASE("DocumentService non-atomic metadata updates use batch-compatible sema
     REQUIRE((removedTag.value().has_value()));
     CHECK((removedTag.value()->asString().empty()));
 }
+
+TEST_CASE("DocumentService CAS store, TTL, expectMetadata, and latestPerName",
+          "[document][service][cas][ttl][latest-per-name]") {
+    UpdateMetadataFixture fixture;
+
+    // 1. Store with expectHash="none" and ttlSeconds succeeds on fresh name
+    StoreDocumentRequest createReq;
+    createReq.content = "lease payload v1";
+    createReq.name = "scratch/lease.md";
+    createReq.metadata = {{"owner", "worker-1"}, {"state", "active"}};
+    createReq.ttlSeconds = 600;
+    createReq.expectHash = "none";
+
+    auto v1 = fixture.documentService->store(createReq);
+    REQUIRE(v1.has_value());
+    REQUIRE_FALSE(v1.value().hash.empty());
+
+    // 2. Second store with expectHash="none" conflicts with ErrorCode::Conflict
+    StoreDocumentRequest dupReq = createReq;
+    dupReq.content = "lease payload v1"; // same content (deduped)
+    dupReq.metadata = {{"owner", "worker-2"}};
+    auto dupRes = fixture.documentService->store(dupReq);
+    REQUIRE_FALSE(dupRes.has_value());
+    CHECK(dupRes.error().code == ErrorCode::Conflict);
+    CHECK(dupRes.error().message.find(v1.value().hash) != std::string::npos);
+    CHECK(dupRes.error().message.find("owner=worker-1") != std::string::npos);
+
+    // Content must still exist in content store after deduped CAS conflict
+    auto existsRes = fixture.contentStore->exists(v1.value().hash);
+    REQUIRE(existsRes.has_value());
+    CHECK(existsRes.value());
+
+    // 3. Matching expectHash advances head to v2
+    StoreDocumentRequest v2Req;
+    v2Req.content = "lease payload v2";
+    v2Req.name = "scratch/lease.md";
+    v2Req.metadata = {{"owner", "worker-2"}, {"state", "claimed"}};
+    v2Req.ttlSeconds = 600;
+    v2Req.expectHash = v1.value().hash;
+
+    auto v2 = fixture.documentService->store(v2Req);
+    REQUIRE(v2.has_value());
+    CHECK(v2.value().hash != v1.value().hash);
+
+    // 4. list with latestPerName collapses versions at scratch/lease.md to 1 row (v2)
+    ListDocumentsRequest listReq;
+    listReq.pattern = "scratch/lease.md";
+    listReq.latestPerName = true;
+    auto listed = fixture.documentService->list(listReq);
+    REQUIRE(listed.has_value());
+    REQUIRE(listed.value().documents.size() == 1);
+    CHECK(listed.value().documents[0].hash == v2.value().hash);
+
+    // 5. updateMetadata with expectMetadata succeeds on match and conflicts on mismatch
+    UpdateMetadataRequest casUpdateOk;
+    casUpdateOk.hash = v2.value().hash;
+    casUpdateOk.keyValues = {{"state", "done"}};
+    casUpdateOk.expectMetadata = {{"state", "claimed"}, {"owner", "worker-2"}};
+    auto updOk = fixture.documentService->updateMetadata(casUpdateOk);
+    REQUIRE(updOk.has_value());
+
+    UpdateMetadataRequest casUpdateConflict;
+    casUpdateConflict.hash = v2.value().hash;
+    casUpdateConflict.keyValues = {{"state", "reopened"}};
+    casUpdateConflict.expectMetadata = {{"state", "claimed"}};
+    auto updConflict = fixture.documentService->updateMetadata(casUpdateConflict);
+    REQUIRE_FALSE(updConflict.has_value());
+    CHECK(updConflict.error().code == ErrorCode::Conflict);
+}

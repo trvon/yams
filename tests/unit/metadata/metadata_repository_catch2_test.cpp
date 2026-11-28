@@ -5855,3 +5855,182 @@ TEST_CASE("MetadataRepository reconcile keeps an open derivation unembedded",
     REQUIRE(completed.has_value());
     CHECK(completed.value());
 }
+
+TEST_CASE("MetadataRepository: v49 expires_at TTL hides expired documents by default",
+          "[unit][metadata][ttl]") {
+    MetadataRepositoryFixture fix;
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+
+    auto expiredDoc = makeDocumentWithPath("/tmp/ttl/expired.md", "hash-ttl-expired");
+    expiredDoc.expiresAt = now - std::chrono::seconds(30);
+    auto expiredId = fix.repository_->insertDocumentWithMetadata(expiredDoc, {}, nullptr);
+    REQUIRE(expiredId.has_value());
+    REQUIRE(fix.repository_->recordDocumentPath(expiredDoc, expiredId.value(), {}).has_value());
+
+    auto liveDoc = makeDocumentWithPath("/tmp/ttl/live.md", "hash-ttl-live");
+    liveDoc.expiresAt = now + std::chrono::seconds(3600);
+    auto liveId = fix.repository_->insertDocumentWithMetadata(liveDoc, {}, nullptr);
+    REQUIRE(liveId.has_value());
+    REQUIRE(fix.repository_->recordDocumentPath(liveDoc, liveId.value(), {}).has_value());
+
+    auto foreverDoc = makeDocumentWithPath("/tmp/ttl/forever.md", "hash-ttl-forever");
+    auto foreverId = fix.repository_->insertDocumentWithMetadata(foreverDoc, {}, nullptr);
+    REQUIRE(foreverId.has_value());
+    REQUIRE(fix.repository_->recordDocumentPath(foreverDoc, foreverId.value(), {}).has_value());
+
+    // findDocumentByExactPath hides expired, returns live and forever
+    auto foundExpiredPath = fix.repository_->findDocumentByExactPath("/tmp/ttl/expired.md");
+    REQUIRE(foundExpiredPath.has_value());
+    CHECK_FALSE(foundExpiredPath.value().has_value());
+
+    auto foundLivePath = fix.repository_->findDocumentByExactPath("/tmp/ttl/live.md");
+    REQUIRE(foundLivePath.has_value());
+    REQUIRE(foundLivePath.value().has_value());
+    CHECK(foundLivePath.value()->sha256Hash == "hash-ttl-live");
+    REQUIRE(foundLivePath.value()->expiresAt.has_value());
+
+    auto foundForeverPath = fix.repository_->findDocumentByExactPath("/tmp/ttl/forever.md");
+    REQUIRE(foundForeverPath.has_value());
+    REQUIRE(foundForeverPath.value().has_value());
+    CHECK_FALSE(foundForeverPath.value()->expiresAt.has_value());
+
+    // getDocumentByHash hides expired, returns live
+    auto foundExpiredHash = fix.repository_->getDocumentByHash("hash-ttl-expired");
+    REQUIRE(foundExpiredHash.has_value());
+    CHECK_FALSE(foundExpiredHash.value().has_value());
+
+    auto foundLiveHash = fix.repository_->getDocumentByHash("hash-ttl-live");
+    REQUIRE(foundLiveHash.has_value());
+    REQUIRE(foundLiveHash.value().has_value());
+    CHECK(foundLiveHash.value()->id == liveId.value());
+
+    // queryDocuments hides expired by default (both raw and path-location modes)
+    for (bool usePaths : {false, true}) {
+        DocumentQueryOptions opts;
+        opts.pathPrefix = "/tmp/ttl/";
+        opts.usePathLocations = usePaths;
+        auto docs = fix.repository_->queryDocuments(opts);
+        REQUIRE(docs.has_value());
+        CHECK(docs.value().size() == 2);
+
+        opts.includeExpired = true;
+        auto allDocs = fix.repository_->queryDocuments(opts);
+        REQUIRE(allDocs.has_value());
+        CHECK(allDocs.value().size() == 3);
+    }
+}
+
+TEST_CASE("MetadataRepository: insertDocumentWithMetadataCas enforces if-not-exists and head hash",
+          "[unit][metadata][cas]") {
+    MetadataRepositoryFixture fix;
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+
+    // 1. --if-not-exists ("none") succeeds on empty path
+    auto doc1 = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-v1");
+    doc1.expiresAt = now + std::chrono::seconds(600);
+    auto id1 = fix.repository_->insertDocumentWithMetadataCas(
+        doc1, {{"owner", MetadataValue("agent-a")}}, "none");
+    REQUIRE(id1.has_value());
+
+    // 2. Second --if-not-exists conflicts and reports current hash + owner
+    auto docConflict = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-v1b");
+    auto resConflict = fix.repository_->insertDocumentWithMetadataCas(
+        docConflict, {{"owner", MetadataValue("agent-b")}}, "none");
+    REQUIRE_FALSE(resConflict.has_value());
+    CHECK(resConflict.error().code == ErrorCode::Conflict);
+    CHECK(resConflict.error().message.find("hash-cas-v1") != std::string::npos);
+    CHECK(resConflict.error().message.find("owner=agent-a") != std::string::npos);
+
+    // 3. Stale --expect-hash conflicts
+    auto docStale = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-stale");
+    auto resStale = fix.repository_->insertDocumentWithMetadataCas(
+        docStale, {{"owner", MetadataValue("agent-b")}}, "wrong-hash");
+    REQUIRE_FALSE(resStale.has_value());
+    CHECK(resStale.error().code == ErrorCode::Conflict);
+
+    // 4. Matching --expect-hash advances head
+    auto doc2 = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-v2");
+    doc2.expiresAt = now - std::chrono::seconds(5); // immediately expired
+    auto id2 = fix.repository_->insertDocumentWithMetadataCas(
+        doc2, {{"owner", MetadataValue("agent-b")}}, "hash-cas-v1");
+    REQUIRE(id2.has_value());
+
+    // 5. After head expires, --if-not-exists ("none") succeeds and reclaims the path
+    auto doc3 = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-v3");
+    doc3.expiresAt = now + std::chrono::seconds(600);
+    auto id3 = fix.repository_->insertDocumentWithMetadataCas(
+        doc3, {{"owner", MetadataValue("agent-c")}}, "none");
+    REQUIRE(id3.has_value());
+
+    auto head = fix.repository_->findDocumentByExactPath("/tmp/cas/lease.md");
+    REQUIRE(head.has_value());
+    REQUIRE(head.value().has_value());
+    CHECK(head.value()->sha256Hash == "hash-cas-v3");
+}
+
+TEST_CASE("MetadataRepository: setMetadataBatchCas enforces expected metadata atomically",
+          "[unit][metadata][cas]") {
+    MetadataRepositoryFixture fix;
+    auto doc = makeDocumentWithPath("/tmp/cas/task.md", "hash-meta-cas-1");
+    auto id = fix.repository_->insertDocumentWithMetadata(
+        doc, {{"status", MetadataValue("open")}, {"owner", MetadataValue("agent-a")}}, nullptr);
+    REQUIRE(id.has_value());
+
+    // Matching expectations succeed
+    auto ok = fix.repository_->setMetadataBatchCas(
+        id.value(), {{"status", MetadataValue("claimed")}, {"owner", MetadataValue("agent-b")}},
+        {{"status", "open"}, {"owner", "agent-a"}});
+    REQUIRE(ok.has_value());
+
+    auto status1 = fix.repository_->getMetadata(id.value(), "status");
+    REQUIRE(status1.has_value());
+    REQUIRE(status1.value().has_value());
+    CHECK(status1.value()->asString() == "claimed");
+
+    // Mismatched expectation fails with Conflict and leaves metadata unchanged
+    auto conflict = fix.repository_->setMetadataBatchCas(
+        id.value(), {{"status", MetadataValue("done")}, {"owner", MetadataValue("agent-c")}},
+        {{"status", "open"}});
+    REQUIRE_FALSE(conflict.has_value());
+    CHECK(conflict.error().code == ErrorCode::Conflict);
+
+    auto statusAfter = fix.repository_->getMetadata(id.value(), "status");
+    REQUIRE(statusAfter.has_value());
+    REQUIRE(statusAfter.value().has_value());
+    CHECK(statusAfter.value()->asString() == "claimed");
+
+    auto ownerAfter = fix.repository_->getMetadata(id.value(), "owner");
+    REQUIRE(ownerAfter.has_value());
+    REQUIRE(ownerAfter.value().has_value());
+    CHECK(ownerAfter.value()->asString() == "agent-b");
+}
+
+TEST_CASE(
+    "MetadataRepository: currentPathsOnly collapses multiple versions per path to one live row",
+    "[unit][metadata][latest-per-name]") {
+    MetadataRepositoryFixture fix;
+    auto v1 = makeDocumentWithPath("/tmp/versions/note.md", "hash-ver-1");
+    auto id1 = fix.repository_->insertDocumentWithMetadata(v1, {}, nullptr);
+    REQUIRE(id1.has_value());
+    REQUIRE(fix.repository_->recordDocumentPath(v1, id1.value(), {}).has_value());
+
+    auto v2 = makeDocumentWithPath("/tmp/versions/note.md", "hash-ver-2");
+    auto id2 = fix.repository_->insertDocumentWithMetadata(v2, {}, nullptr);
+    REQUIRE(id2.has_value());
+    REQUIRE(fix.repository_->recordDocumentPath(v2, id2.value(), {}).has_value());
+
+    DocumentQueryOptions historyOpts;
+    historyOpts.pathPrefix = "/tmp/versions/";
+    historyOpts.usePathLocations = true;
+    historyOpts.currentPathsOnly = false;
+    auto allVersions = fix.repository_->queryDocuments(historyOpts);
+    REQUIRE(allVersions.has_value());
+    CHECK(allVersions.value().size() == 2);
+
+    DocumentQueryOptions latestOpts = historyOpts;
+    latestOpts.currentPathsOnly = true;
+    auto latestOnly = fix.repository_->queryDocuments(latestOpts);
+    REQUIRE(latestOnly.has_value());
+    REQUIRE(latestOnly.value().size() == 1);
+    CHECK(latestOnly.value()[0].sha256Hash == "hash-ver-2");
+}

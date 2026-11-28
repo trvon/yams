@@ -309,6 +309,8 @@ private:
     // Version 47: Rebuild v37 graph cleanup indexes left on the unguarded expression.
     static Migration rebuildUnguardedGraphCleanupIndexes();
     static Migration createGraphNamespaceIndexes();
+    // Version 49: Add optional expires_at TTL column to documents.
+    static Migration addDocumentExpiresAtColumn();
 };
 
 /**

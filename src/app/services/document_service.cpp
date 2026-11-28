@@ -783,6 +783,9 @@ buildDocumentInfo(const StoreDocumentRequest& req, const std::string& usePath,
     info.createdTime = now_s;
     info.modifiedTime = now_s;
     info.indexedTime = now_s;
+    if (req.ttlSeconds.has_value() && *req.ttlSeconds > 0) {
+        info.expiresAt = now_s + seconds{*req.ttlSeconds};
+    }
     info.contentExtracted = isTextMime(info.mimeType) && !req.skipInlineContentIndexing;
     info.extractionStatus = info.contentExtracted ? metadata::ExtractionStatus::Success
                                                   : metadata::ExtractionStatus::Pending;
@@ -1546,41 +1549,67 @@ public:
             // deadlock-free even when store() runs on the daemon io_context.
             metadata::MetadataOpScope metadataScope("app_store_document");
             const auto repoInsertStart = std::chrono::steady_clock::now();
-            if (!ctx_.metadataInsertWriter) {
-                (void)ctx_.store->remove(out.hash);
-                return Error{ErrorCode::InternalError,
-                             "metadata insert writer unavailable in AppContext"};
-            }
-            metadata::BatchDocumentInsert insertRecord{.info = info,
-                                                       .tags = tagPairs,
-                                                       .snapshot = std::move(snapshotRecord),
-                                                       .updatePathTreeInTransaction =
-                                                           req.combineMetadataPathTree,
-                                                       .initializePathSeriesInTransaction = true};
-            auto ins = ctx_.metadataInsertWriter->submit(std::move(insertRecord)).get();
-            recordDocumentStorePhase("metadata_insert", repoInsertStart);
-            if (!ins) {
-                (void)ctx_.store->remove(out.hash);
-                return ins.error();
-            }
-            if (ins) {
-                const int64_t docId = ins.value().documentId;
-                out.documentId = docId;
-
-                if (!ins.value().pathSeriesInitialized) {
-                    applyStoreVersioning(info, docId);
-                }
-                applyStorePathTree(req, info, docId);
-                syncStoreKnowledgeGraph(info, snapshotId);
-                auto pathStored = ctx_.metadataRepo->recordDocumentPath(info, docId, tagPairs);
-                if (!pathStored) {
-                    if (auto deleted = ctx_.metadataRepo->deleteDocument(docId); deleted) {
+            const bool useCas = req.expectHash.has_value() && !req.expectHash->empty();
+            if (useCas) {
+                auto casIns = ctx_.metadataRepo->insertDocumentWithMetadataCas(
+                    info, tagPairs, *req.expectHash, &snapshotRecord, req.combineMetadataPathTree,
+                    /*initializePathSeriesInTransaction=*/true);
+                recordDocumentStorePhase("metadata_insert", repoInsertStart);
+                if (!casIns) {
+                    if (out.bytesStored > 0 && out.bytesDeduped == 0) {
                         (void)ctx_.store->remove(out.hash);
                     }
-                    return pathStored.error();
+                    return casIns.error();
                 }
+                const int64_t docId = casIns.value();
+                out.documentId = docId;
+                applyStorePathTree(req, info, docId);
+                syncStoreKnowledgeGraph(info, snapshotId);
                 enqueueStoreFuzzyTerms(info);
                 applyStoreInlineContentIndex(req, info, docId, usePath);
+            } else {
+                if (!ctx_.metadataInsertWriter) {
+                    if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                        (void)ctx_.store->remove(out.hash);
+                    }
+                    return Error{ErrorCode::InternalError,
+                                 "metadata insert writer unavailable in AppContext"};
+                }
+                metadata::BatchDocumentInsert insertRecord{
+                    .info = info,
+                    .tags = tagPairs,
+                    .snapshot = std::move(snapshotRecord),
+                    .updatePathTreeInTransaction = req.combineMetadataPathTree,
+                    .initializePathSeriesInTransaction = true};
+                auto ins = ctx_.metadataInsertWriter->submit(std::move(insertRecord)).get();
+                recordDocumentStorePhase("metadata_insert", repoInsertStart);
+                if (!ins) {
+                    if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                        (void)ctx_.store->remove(out.hash);
+                    }
+                    return ins.error();
+                }
+                if (ins) {
+                    const int64_t docId = ins.value().documentId;
+                    out.documentId = docId;
+
+                    if (!ins.value().pathSeriesInitialized) {
+                        applyStoreVersioning(info, docId);
+                    }
+                    applyStorePathTree(req, info, docId);
+                    syncStoreKnowledgeGraph(info, snapshotId);
+                    auto pathStored = ctx_.metadataRepo->recordDocumentPath(info, docId, tagPairs);
+                    if (!pathStored) {
+                        if (auto deleted = ctx_.metadataRepo->deleteDocument(docId); deleted) {
+                            if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                                (void)ctx_.store->remove(out.hash);
+                            }
+                        }
+                        return pathStored.error();
+                    }
+                    enqueueStoreFuzzyTerms(info);
+                    applyStoreInlineContentIndex(req, info, docId, usePath);
+                }
             }
         }
 
@@ -2886,6 +2915,7 @@ public:
 
         metadata::DocumentQueryOptions queryOpts;
         queryOpts.usePathLocations = true;
+        queryOpts.currentPathsOnly = req.latestPerName;
         queryOpts.limit = req.limit > 0 ? req.limit : 0;
         if (req.recent && *req.recent > 0)
             queryOpts.limit =
@@ -3252,7 +3282,7 @@ public:
             }
         }
 
-        if (req.atomic) {
+        if (req.atomic || !req.expectMetadata.empty()) {
             std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>> metadataEntries;
             metadataEntries.reserve(static_cast<std::size_t>(
                 req.keyValues.size() + req.pairs.size() + req.addTags.size() +
@@ -3286,7 +3316,24 @@ public:
                 resp.tagsRemoved++;
             }
 
-            if (!metadataEntries.empty()) {
+            if (!req.expectMetadata.empty()) {
+                metadata::MetadataOpScope metadataScope("app_document_update_metadata_cas");
+                std::vector<std::pair<std::string, metadata::MetadataValue>> casUpdates;
+                casUpdates.reserve(metadataEntries.size());
+                for (auto& [docId, key, val] : metadataEntries) {
+                    (void)docId;
+                    casUpdates.emplace_back(std::move(key), std::move(val));
+                }
+                auto metadataResult = ctx_.metadataRepo->setMetadataBatchCas(target.id, casUpdates,
+                                                                             req.expectMetadata);
+                if (!metadataResult) {
+                    if (metadataResult.error().code == ErrorCode::Conflict) {
+                        return metadataResult.error();
+                    }
+                    return Error{ErrorCode::InternalError, "Failed to apply metadata batch: " +
+                                                               metadataResult.error().message};
+                }
+            } else if (!metadataEntries.empty()) {
                 metadata::MetadataOpScope metadataScope("app_document_update_metadata");
                 auto metadataResult = ctx_.metadataRepo->setMetadataBatch(metadataEntries);
                 if (!metadataResult) {

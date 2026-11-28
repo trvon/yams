@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <yams/core/assert.hpp>
@@ -21,6 +22,7 @@
 #include <yams/profiling.h>
 
 #include "corpus_stats_ops.hpp"
+#include "document_paths.h"
 #include "metadata_write_helpers.hpp"
 #include "path_tree_write.hpp"
 #include "result_helpers.hpp"
@@ -262,7 +264,8 @@ struct DeleteDocumentsBatchResult {
 };
 
 Result<std::pair<int64_t, bool>> insertOrLookupDocumentRow(Database& db, const DocumentInfo& info,
-                                                           bool hasPathIndexing) {
+                                                           bool hasPathIndexing,
+                                                           bool hasExpiresAt) {
     std::string sql = "INSERT OR IGNORE INTO documents (file_path, file_name, file_extension, "
                       "file_size, sha256_hash, mime_type, created_time, modified_time, "
                       "indexed_time, content_extracted, extraction_status, extraction_error, "
@@ -270,14 +273,22 @@ Result<std::pair<int64_t, bool>> insertOrLookupDocumentRow(Database& db, const D
     if (hasPathIndexing) {
         sql += ", path_prefix, reverse_path, path_hash, parent_hash, path_depth";
     }
+    if (hasExpiresAt) {
+        sql += ", expires_at";
+    }
     sql += ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?";
     if (hasPathIndexing) {
         sql += ", ?, ?, ?, ?, ?";
+    }
+    if (hasExpiresAt) {
+        sql += ", ?";
     }
     sql += ")";
 
     YAMS_TRY_UNWRAP(stmtResult, db.prepareCached(sql));
     auto& stmt = *stmtResult;
+    YAMS_TRY(stmt.reset());
+    YAMS_TRY(stmt.clearBindings());
 
     if (hasPathIndexing) {
         YAMS_TRY(stmt.bindAll(info.filePath, info.fileName, info.fileExtension, info.fileSize,
@@ -294,6 +305,14 @@ Result<std::pair<int64_t, bool>> insertOrLookupDocumentRow(Database& db, const D
                               ExtractionStatusUtils::toString(info.extractionStatus),
                               info.extractionError, RepairStatusUtils::toString(info.repairStatus),
                               info.repairAttemptedAt, info.repairAttempts));
+    }
+    if (hasExpiresAt) {
+        const int expiresIdx = hasPathIndexing ? 21 : 16;
+        if (info.expiresAt.has_value()) {
+            YAMS_TRY(stmt.bind(expiresIdx, info.expiresAt->time_since_epoch().count()));
+        } else {
+            YAMS_TRY(stmt.bind(expiresIdx, nullptr));
+        }
     }
 
     YAMS_TRY(stmt.execute());
@@ -471,11 +490,17 @@ Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
         if (hasPathIndexing_) {
             sql += ", path_prefix, reverse_path, path_hash, parent_hash, path_depth";
         }
+        if (hasExpiresAt_) {
+            sql += ", expires_at";
+        }
 
         sql += ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?";
 
         if (hasPathIndexing_) {
             sql += ", ?, ?, ?, ?, ?";
+        }
+        if (hasExpiresAt_) {
+            sql += ", ?";
         }
 
         sql += ")";
@@ -508,6 +533,14 @@ Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
 
             if (!bindResult)
                 return bindResult.error();
+        }
+        if (hasExpiresAt_) {
+            const int expiresIdx = hasPathIndexing_ ? 18 : 13;
+            auto bindExp = info.expiresAt.has_value()
+                               ? stmt.bind(expiresIdx, info.expiresAt->time_since_epoch().count())
+                               : stmt.bind(expiresIdx, nullptr);
+            if (!bindExp)
+                return bindExp.error();
         }
 
         auto execResult = stmt.execute();
@@ -597,7 +630,8 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadata(
             });
 
             const auto insertLookupStart = std::chrono::steady_clock::now();
-            YAMS_TRY_UNWRAP(inserted, insertOrLookupDocumentRow(db, info, hasPathIndexing_));
+            YAMS_TRY_UNWRAP(inserted,
+                            insertOrLookupDocumentRow(db, info, hasPathIndexing_, hasExpiresAt_));
             recordMetadataInsertPhase("insert_lookup_document", insertLookupStart);
             const auto [docId, insertedNewDocument] = inserted;
 
@@ -708,6 +742,251 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadata(
     return update.docId;
 }
 
+Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
+    const DocumentInfo& info, const std::vector<std::pair<std::string, MetadataValue>>& tags,
+    const std::string& expectHash, TreeSnapshotRecord* snapshot, bool updatePathTreeInTransaction,
+    bool initializePathSeriesInTransaction) {
+    YAMS_ZONE_SCOPED_N("MetadataRepo::insertDocumentWithMetadataCas");
+
+    if (info.filePath.empty()) {
+        return Error{ErrorCode::InvalidArgument, "CAS document insert requires a non-empty path"};
+    }
+    if (expectHash.empty()) {
+        return Error{ErrorCode::InvalidArgument, "CAS document insert requires expectHash"};
+    }
+
+    const auto derived = computePathDerivedValues(info.filePath);
+    std::vector<repository::MetadataWriteEntry> metadataWrites;
+    metadataWrites.reserve(tags.size() + 3);
+    for (const auto& [key, value] : tags) {
+        metadataWrites.emplace_back(0, key, value);
+    }
+
+    auto result = executeQuery<InsertDocumentWithMetadataResult>(
+        [&](Database& db) -> Result<InsertDocumentWithMetadataResult> {
+            YAMS_TRY(beginTransaction(db));
+            bool committed = false;
+            auto rollback = scope_exit([&] {
+                if (!committed) {
+                    rollbackIgnoringErrors(db);
+                }
+            });
+
+            const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
+
+            std::optional<int64_t> liveDocId;
+            std::string liveHash;
+            std::optional<std::string> headMetadataJson;
+            bool hadPathHeadRow = false;
+
+            if (hasDocumentPaths_) {
+                const char* headSql =
+                    hasExpiresAt_
+                        ? "SELECT d.id, d.sha256_hash, d.expires_at, h.deleted, h.metadata_json "
+                          "FROM document_path_heads h "
+                          "LEFT JOIN main.documents d ON d.id = h.document_id "
+                          "WHERE h.file_path = ? LIMIT 1"
+                        : "SELECT d.id, d.sha256_hash, NULL, h.deleted, h.metadata_json "
+                          "FROM document_path_heads h "
+                          "LEFT JOIN main.documents d ON d.id = h.document_id "
+                          "WHERE h.file_path = ? LIMIT 1";
+                YAMS_TRY_UNWRAP(headStmt, db.prepareCached(headSql));
+                YAMS_TRY(headStmt->reset());
+                YAMS_TRY(headStmt->clearBindings());
+                YAMS_TRY(headStmt->bind(1, derived.normalizedPath));
+                YAMS_TRY_UNWRAP(foundHead, headStmt->step());
+                if (foundHead) {
+                    hadPathHeadRow = true;
+                    const bool deleted = headStmt->getInt(3) != 0;
+                    const bool hasDoc = !headStmt->isNull(0);
+                    const bool expired =
+                        hasExpiresAt_ && !headStmt->isNull(2) && headStmt->getInt64(2) <= nowEpoch;
+                    if (!deleted && hasDoc && !expired) {
+                        liveDocId = headStmt->getInt64(0);
+                        liveHash = headStmt->getString(1);
+                        if (!headStmt->isNull(4)) {
+                            headMetadataJson = headStmt->getString(4);
+                        }
+                    }
+                }
+            }
+
+            if (!hadPathHeadRow) {
+                std::string legacySql = std::string("SELECT id, sha256_hash FROM ") +
+                                        (hasDocumentPaths_ ? "main.documents" : "documents") +
+                                        " WHERE path_hash = ? AND file_path = ?";
+                if (hasExpiresAt_) {
+                    legacySql += " AND (expires_at IS NULL OR expires_at > ?)";
+                }
+                legacySql += " ORDER BY COALESCE((SELECT value FROM metadata WHERE document_id = "
+                             "documents.id AND key = 'is_latest'), '0') IN ('1', 'true') DESC, "
+                             "COALESCE((SELECT CAST(value AS INTEGER) FROM metadata "
+                             "WHERE document_id = documents.id AND key = 'version'), 0) DESC, "
+                             "indexed_time DESC, id DESC LIMIT 1";
+                YAMS_TRY_UNWRAP(legacyStmt, db.prepareCached(legacySql));
+                YAMS_TRY(legacyStmt->reset());
+                YAMS_TRY(legacyStmt->clearBindings());
+                if (hasExpiresAt_) {
+                    YAMS_TRY(
+                        legacyStmt->bindAll(derived.pathHash, derived.normalizedPath, nowEpoch));
+                } else {
+                    YAMS_TRY(legacyStmt->bindAll(derived.pathHash, derived.normalizedPath));
+                }
+                YAMS_TRY_UNWRAP(foundLegacy, legacyStmt->step());
+                if (foundLegacy) {
+                    liveDocId = legacyStmt->getInt64(0);
+                    liveHash = legacyStmt->getString(1);
+                }
+            }
+
+            const bool wantNone = (expectHash == "none");
+            const bool conflict = wantNone ? liveDocId.has_value()
+                                           : (!liveDocId.has_value() || liveHash != expectHash);
+            if (conflict) {
+                std::optional<std::string> owner;
+                if (headMetadataJson && !headMetadataJson->empty()) {
+                    const auto parsed = nlohmann::json::parse(*headMetadataJson, nullptr, false);
+                    if (parsed.is_object()) {
+                        if (auto it = parsed.find("owner"); it != parsed.end() && it->is_string() &&
+                                                            !it->get<std::string>().empty()) {
+                            owner = it->get<std::string>();
+                        }
+                    }
+                }
+                if (!owner && liveDocId.has_value()) {
+                    YAMS_TRY_UNWRAP(ownerStmt,
+                                    db.prepareCached("SELECT value FROM metadata WHERE "
+                                                     "document_id = ? AND key = 'owner' LIMIT 1"));
+                    YAMS_TRY(ownerStmt->reset());
+                    YAMS_TRY(ownerStmt->clearBindings());
+                    YAMS_TRY(ownerStmt->bind(1, *liveDocId));
+                    YAMS_TRY_UNWRAP(hasOwner, ownerStmt->step());
+                    if (hasOwner && !ownerStmt->isNull(0)) {
+                        auto val = ownerStmt->getString(0);
+                        if (!val.empty()) {
+                            owner = std::move(val);
+                        }
+                    }
+                }
+
+                std::string msg = "conflict: current_hash=" +
+                                  (liveDocId.has_value() ? liveHash : std::string("none"));
+                if (owner) {
+                    msg += " owner=" + *owner;
+                }
+                return Error{ErrorCode::Conflict, std::move(msg)};
+            }
+
+            YAMS_TRY_UNWRAP(inserted,
+                            insertOrLookupDocumentRow(db, info, hasPathIndexing_, hasExpiresAt_));
+            const auto [docId, insertedNewDocument] = inserted;
+
+            if (!insertedNewDocument && hasExpiresAt_) {
+                YAMS_TRY_UNWRAP(
+                    expStmt, db.prepareCached("UPDATE documents SET expires_at = ? WHERE id = ?"));
+                YAMS_TRY(expStmt->reset());
+                YAMS_TRY(expStmt->clearBindings());
+                if (info.expiresAt.has_value()) {
+                    YAMS_TRY(expStmt->bind(1, info.expiresAt->time_since_epoch().count()));
+                } else {
+                    YAMS_TRY(expStmt->bind(1, nullptr));
+                }
+                YAMS_TRY(expStmt->bind(2, docId));
+                YAMS_TRY(expStmt->execute());
+            }
+
+            bool pathSeriesInitialized = false;
+            if (insertedNewDocument && initializePathSeriesInTransaction) {
+                YAMS_TRY_UNWRAP(hasPriorPath, hasOtherDocumentAtPath(db, info.filePath, docId));
+                pathSeriesInitialized = !hasPriorPath;
+            }
+            if (pathSeriesInitialized) {
+                metadataWrites.emplace_back(0, "version", MetadataValue(int64_t{1}));
+                metadataWrites.emplace_back(0, "is_latest", MetadataValue(true));
+                metadataWrites.emplace_back(0, "series_key", MetadataValue(info.filePath));
+            }
+            const auto dedupedMetadataWrites =
+                repository::deduplicateMetadataWrites(metadataWrites);
+
+            YAMS_TRY_UNWRAP(metadataTagDelta, applyDocumentMetadataWrites(db, dedupedMetadataWrites,
+                                                                          docId, info.filePath));
+            const uint64_t metadataWriteCount = dedupedMetadataWrites.size();
+
+            if (snapshot) {
+                snapshot->ingestDocumentId = docId;
+                YAMS_TRY(upsertTreeSnapshotRow(db, *snapshot));
+                YAMS_TRY(recordDocumentSnapshotRow(db, docId, *snapshot, dedupedMetadataWrites));
+            }
+
+            if (updatePathTreeInTransaction) {
+                YAMS_TRY(db.execute("SAVEPOINT yams_inline_path_tree"));
+                auto pathTreeResult = upsertPathTreeForDocumentInTransaction(db, info, docId);
+                if (pathTreeResult) {
+                    YAMS_TRY(db.execute("RELEASE SAVEPOINT yams_inline_path_tree"));
+                } else {
+                    (void)db.execute("ROLLBACK TO SAVEPOINT yams_inline_path_tree");
+                    (void)db.execute("RELEASE SAVEPOINT yams_inline_path_tree");
+                    spdlog::debug("Failed to update path tree for {}: {}", info.filePath,
+                                  pathTreeResult.error().message);
+                }
+            }
+
+            if (hasDocumentPaths_) {
+                YAMS_TRY(repository::upsertDocumentPathHeadInTransaction(db, info, docId, &tags,
+                                                                         derived));
+            }
+
+            YAMS_TRY(commitOrRollback(db));
+            committed = true;
+
+            return InsertDocumentWithMetadataResult{docId, insertedNewDocument,
+                                                    pathSeriesInitialized, metadataTagDelta,
+                                                    metadataWriteCount};
+        });
+
+    if (!result) {
+        return result.error();
+    }
+
+    const auto& update = result.value();
+    if (update.insertedNewDocument) {
+        cachedDocumentCount_.fetch_add(1, std::memory_order_relaxed);
+        cachedTotalSizeBytes_.fetch_add(static_cast<uint64_t>(std::max<int64_t>(info.fileSize, 0)),
+                                        std::memory_order_relaxed);
+        applyExtensionStatsDelta(cachedCodeDocCount_, cachedProseDocCount_, cachedBinaryDocCount_,
+                                 info.fileExtension, 1);
+        cachedPathDepthSum_.fetch_add(static_cast<uint64_t>(std::max(info.pathDepth, 0)),
+                                      std::memory_order_relaxed);
+        updateCachedPathDepthMax(cachedPathDepthMax_,
+                                 static_cast<uint64_t>(std::max(info.pathDepth, 0)));
+        {
+            std::lock_guard<std::mutex> lock(extensionStatsMutex_);
+            updateExtensionCountMap(cachedExtensionCounts_, info.fileExtension, 1);
+        }
+        if (info.contentExtracted) {
+            cachedExtractedCount_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (update.metadataWriteCount > 0 || hasDocumentPaths_) {
+        signalCorpusStatsStale();
+        if (update.metadataTagDelta.tagCountDelta > 0) {
+            cachedTagCount_.fetch_add(static_cast<uint64_t>(update.metadataTagDelta.tagCountDelta),
+                                      std::memory_order_relaxed);
+        }
+        if (update.metadataTagDelta.docsWithTagsDelta > 0) {
+            cachedDocsWithTags_.fetch_add(
+                static_cast<uint64_t>(update.metadataTagDelta.docsWithTagsDelta),
+                std::memory_order_relaxed);
+        }
+        metadataChangeCounter_.fetch_add(std::max<uint64_t>(update.metadataWriteCount, 1),
+                                         std::memory_order_release);
+    }
+    invalidatePathCache(derived.normalizedPath);
+    return update.docId;
+}
+
 Result<std::vector<DocumentInsertOutcome>>
 MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentInsert>& items) {
     YAMS_ZONE_SCOPED_N("MetadataRepo::batchInsertDocumentsWithMetadata");
@@ -740,8 +1019,8 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                     metadataWrites.emplace_back(0, key, value);
                 }
 
-                YAMS_TRY_UNWRAP(inserted,
-                                insertOrLookupDocumentRow(db, item.info, hasPathIndexing_));
+                YAMS_TRY_UNWRAP(inserted, insertOrLookupDocumentRow(db, item.info, hasPathIndexing_,
+                                                                    hasExpiresAt_));
                 const auto [docId, insertedNewDocument] = inserted;
 
                 bool pathSeriesInitialized = false;

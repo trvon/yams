@@ -222,6 +222,7 @@ struct DocumentQueryOptions {
     // Local path identity is separate from deduplicated content identity.
     bool usePathLocations{false};
     bool currentPathsOnly{false};
+    bool includeExpired{false};
     bool prefixIsDirectory{false};
     bool includeSubdirectories{true};
     bool containsUsesFts{false};
@@ -701,6 +702,21 @@ public:
         bool initializePathSeriesInTransaction = false);
 
     /**
+     * @brief Atomic compare-and-swap document + metadata + path-head insert in ONE transaction.
+     *
+     * Checks the current live (unexpired) head for @p info.filePath inside BEGIN IMMEDIATE:
+     * - If @p expectHash == "none", fails with ErrorCode::Conflict when a live head exists.
+     * - Otherwise fails with ErrorCode::Conflict when no live head exists or its sha256_hash
+     *   differs from @p expectHash.
+     * On match, inserts/updates the document row (refreshing expires_at even on content dedup),
+     * writes metadata, and updates document_path_heads atomically before committing.
+     */
+    Result<int64_t> insertDocumentWithMetadataCas(
+        const DocumentInfo& info, const std::vector<std::pair<std::string, MetadataValue>>& tags,
+        const std::string& expectHash, TreeSnapshotRecord* snapshot = nullptr,
+        bool updatePathTreeInTransaction = false, bool initializePathSeriesInTransaction = false);
+
+    /**
      * @brief Insert multiple documents (+metadata/+snapshot/+path-tree) in ONE transaction.
      *
      * Coalesces N insertDocumentWithMetadata operations into a single BEGIN IMMEDIATE
@@ -750,6 +766,17 @@ public:
                              const MetadataValue& value) override;
     Result<void> setMetadataBatch(
         const std::vector<std::tuple<int64_t, std::string, MetadataValue>>& entries) override;
+    /**
+     * @brief Atomic compare-and-swap metadata batch update inside BEGIN IMMEDIATE.
+     *
+     * Verifies every (key, expectedValue) pair in @p expectMetadata matches the current
+     * metadata table rows for @p documentId before upserting @p updates. Fails with
+     * ErrorCode::Conflict and rolls back if any expectation fails.
+     */
+    Result<void>
+    setMetadataBatchCas(int64_t documentId,
+                        const std::vector<std::pair<std::string, MetadataValue>>& updates,
+                        const std::vector<std::pair<std::string, std::string>>& expectMetadata);
     Result<std::optional<MetadataValue>> getMetadata(int64_t documentId,
                                                      const std::string& key) override;
     Result<std::unordered_map<std::string, MetadataValue>>
@@ -1185,6 +1212,7 @@ private:
     ConnectionPool* readPool_{nullptr};
     bool hasPathIndexing_{false};
     bool hasDocumentPaths_{false};
+    bool hasExpiresAt_{false};
     bool pathFtsAvailable_{false};
     std::shared_ptr<KnowledgeGraphStore> kgStore_;    // PBI-043: tree diff KG integration
     TreeDiffAppliedCallback treeDiffAppliedCallback_; // PBI-009: centralized graph ops hook

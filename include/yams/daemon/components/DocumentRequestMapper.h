@@ -25,6 +25,12 @@ inline app::services::StoreDocumentRequest mapStoreDocumentRequest(const AddDocu
     serviceReq.recursive = req.recursive;
     serviceReq.includePatterns = req.includePatterns;
     serviceReq.excludePatterns = req.excludePatterns;
+    if (req.ttlSeconds > 0) {
+        serviceReq.ttlSeconds = req.ttlSeconds;
+    }
+    if (!req.expectHash.empty()) {
+        serviceReq.expectHash = req.expectHash;
+    }
     return serviceReq;
 }
 

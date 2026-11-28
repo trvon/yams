@@ -105,6 +105,8 @@ public:
         cmd->add_flag("-v,--verbose", verbose_, "Show detailed information");
         cmd->add_flag("--paths-only", pathsOnly_,
                       "Output only file paths, one per line (useful for scripting)");
+        cmd->add_flag("--latest-per-name", latestPerName_,
+                      "Show only the latest live version per document path/name");
 
         // New options for enhanced metadata display
         cmd->add_flag("--show-snippets", showSnippets_, "Show content previews (default: true)")
@@ -333,6 +335,7 @@ public:
 
             dreq.metadataFilters = std::move(metadataFilters);
             dreq.matchAllMetadata = !matchAnyMetadata_;
+            dreq.latestPerName = latestPerName_;
 
             // Session filtering
             if (!sessionFilter_.empty()) {
@@ -933,6 +936,7 @@ private:
                 serviceReq.metadataFilters = std::move(metadataFilters);
                 serviceReq.matchAllMetadata = !matchAnyMetadata_;
             }
+            serviceReq.latestPerName = latestPerName_;
 
             // Sorting
             serviceReq.sortBy = sortBy_;
@@ -1938,6 +1942,7 @@ private:
     bool allMetadataValues_ = false;
     std::vector<std::string> metadataFiltersRaw_;
     bool matchAnyMetadata_ = false;
+    bool latestPerName_ = false;
 
     // File type filters
     std::string fileType_;

@@ -174,14 +174,20 @@ constexpr const char* kDocumentColumnListNew =
     "id, file_path, file_name, file_extension, file_size, sha256_hash, mime_type, "
     "created_time, modified_time, indexed_time, content_extracted, extraction_status, "
     "extraction_error, path_prefix, reverse_path, path_hash, parent_hash, path_depth, "
-    "repair_status, repair_attempted_at, repair_attempts";
+    "repair_status, repair_attempted_at, repair_attempts, expires_at";
+
+constexpr const char* kDocumentColumnListNewNoExpires =
+    "id, file_path, file_name, file_extension, file_size, sha256_hash, mime_type, "
+    "created_time, modified_time, indexed_time, content_extracted, extraction_status, "
+    "extraction_error, path_prefix, reverse_path, path_hash, parent_hash, path_depth, "
+    "repair_status, repair_attempted_at, repair_attempts, NULL as expires_at";
 
 constexpr const char* kDocumentColumnListCompat =
     "id, file_path, file_name, file_extension, file_size, sha256_hash, mime_type, "
     "created_time, modified_time, indexed_time, content_extracted, extraction_status, "
     "extraction_error, NULL as path_prefix, '' as reverse_path, '' as path_hash, '' as "
     "parent_hash, 0 as path_depth, 'pending' as repair_status, NULL as repair_attempted_at, "
-    "0 as repair_attempts";
+    "0 as repair_attempts, NULL as expires_at";
 
 constexpr const char* kDocumentColumnListNewQualified =
     "documents.id, documents.file_path, documents.file_name, documents.file_extension, "
@@ -189,7 +195,17 @@ constexpr const char* kDocumentColumnListNewQualified =
     "documents.modified_time, documents.indexed_time, documents.content_extracted, "
     "documents.extraction_status, documents.extraction_error, documents.path_prefix, "
     "documents.reverse_path, documents.path_hash, documents.parent_hash, documents.path_depth, "
-    "documents.repair_status, documents.repair_attempted_at, documents.repair_attempts";
+    "documents.repair_status, documents.repair_attempted_at, documents.repair_attempts, "
+    "documents.expires_at";
+
+constexpr const char* kDocumentColumnListNewQualifiedNoExpires =
+    "documents.id, documents.file_path, documents.file_name, documents.file_extension, "
+    "documents.file_size, documents.sha256_hash, documents.mime_type, documents.created_time, "
+    "documents.modified_time, documents.indexed_time, documents.content_extracted, "
+    "documents.extraction_status, documents.extraction_error, documents.path_prefix, "
+    "documents.reverse_path, documents.path_hash, documents.parent_hash, documents.path_depth, "
+    "documents.repair_status, documents.repair_attempted_at, documents.repair_attempts, "
+    "NULL as expires_at";
 
 constexpr const char* kDocumentColumnListCompatQualified =
     "documents.id, documents.file_path, documents.file_name, documents.file_extension, "
@@ -197,14 +213,15 @@ constexpr const char* kDocumentColumnListCompatQualified =
     "documents.modified_time, documents.indexed_time, documents.content_extracted, "
     "documents.extraction_status, documents.extraction_error, NULL as path_prefix, '' as "
     "reverse_path, '' as path_hash, '' as parent_hash, 0 as path_depth, 'pending' as "
-    "repair_status, NULL as repair_attempted_at, 0 as repair_attempts";
+    "repair_status, NULL as repair_attempted_at, 0 as repair_attempts, NULL as expires_at";
 
 // Qualified with alias "d" for JOIN queries that alias documents as d
 constexpr const char* kDocumentColumnListAliasD =
     "d.id, d.file_path, d.file_name, d.file_extension, d.file_size, d.sha256_hash, "
     "d.mime_type, d.created_time, d.modified_time, d.indexed_time, d.content_extracted, "
     "d.extraction_status, d.extraction_error, d.path_prefix, d.reverse_path, d.path_hash, "
-    "d.parent_hash, d.path_depth, d.repair_status, d.repair_attempted_at, d.repair_attempts";
+    "d.parent_hash, d.path_depth, d.repair_status, d.repair_attempted_at, d.repair_attempts, "
+    "d.expires_at";
 
 std::string buildInList(size_t count) {
     std::string list;
@@ -382,10 +399,16 @@ void logBestEffortWriteTrace(bool acquireFailed, long long totalMs, bool ok,
 
 const char* MetadataRepository::documentColumnList(bool qualified) const {
     if (qualified) {
-        return hasPathIndexing_ ? kDocumentColumnListNewQualified
-                                : kDocumentColumnListCompatQualified;
+        if (!hasPathIndexing_) {
+            return kDocumentColumnListCompatQualified;
+        }
+        return hasExpiresAt_ ? kDocumentColumnListNewQualified
+                             : kDocumentColumnListNewQualifiedNoExpires;
     }
-    return hasPathIndexing_ ? kDocumentColumnListNew : kDocumentColumnListCompat;
+    if (!hasPathIndexing_) {
+        return kDocumentColumnListCompat;
+    }
+    return hasExpiresAt_ ? kDocumentColumnListNew : kDocumentColumnListNewNoExpires;
 }
 
 Result<std::optional<DocumentInfo>> MetadataRepository::getDocumentByCondition(
@@ -396,6 +419,10 @@ Result<std::optional<DocumentInfo>> MetadataRepository::getDocumentByCondition(
     spec.table = "documents";
     spec.columns = {documentColumnList(false)};
     spec.conditions = {std::string(condition)};
+    if (hasExpiresAt_) {
+        spec.conditions.emplace_back(
+            "(expires_at IS NULL OR expires_at > CAST(strftime('%s', 'now') AS INTEGER))");
+    }
 
     YAMS_TRY_UNWRAP(cachedStmt, db.prepareCached(yams::metadata::sql::buildSelect(spec)));
     auto& stmt = *cachedStmt;
@@ -445,6 +472,13 @@ MetadataRepository::lookupPathCache(const std::string& normalizedPath) const {
     if (!snap)
         return std::nullopt;
     if (auto it = snap->data.find(normalizedPath); it != snap->data.end()) {
+        if (it->second.doc.expiresAt.has_value()) {
+            const auto now = std::chrono::time_point_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now());
+            if (*it->second.doc.expiresAt <= now) {
+                return std::nullopt;
+            }
+        }
         // Record a hit approximately (lock-free ring), then return copy of doc
         recordPathHit(normalizedPath);
         return it->second.doc;
@@ -739,6 +773,7 @@ MetadataRepository::MetadataRepository(ConnectionPool& pool, ConnectionPool* rea
         const bool hasParent = columns.count("parent_hash") > 0;
         const bool hasDepth = columns.count("path_depth") > 0;
         hasPathIndexing_ = hasPrefix && hasReverse && hasHash && hasParent && hasDepth;
+        hasExpiresAt_ = columns.count("expires_at") > 0;
         if (auto paths = db.tableExists("document_path_heads"); paths)
             hasDocumentPaths_ = paths.value();
 
@@ -1663,23 +1698,41 @@ MetadataRepository::findDocumentByExactPath(const std::string& path) {
     // to an older content hash without changing that document's path/timestamp.
     return executeReadQuery<std::optional<DocumentInfo>>(
         [&](Database& db) -> Result<std::optional<DocumentInfo>> {
+            const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
             if (hasDocumentPaths_ && hasPathIndexing_) {
                 // Fast O(log N) primary-key lookup on document_path_heads avoids materializing
                 // documentPathQueryCte(true), which SQLite cannot push path predicates through.
-                static constexpr const char* kPathHeadSql =
-                    "SELECT d.id, h.file_path, h.file_name, h.file_extension, d.file_size, "
-                    "d.sha256_hash, d.mime_type, d.created_time, h.modified_time, h.indexed_time, "
-                    "d.content_extracted, d.extraction_status, d.extraction_error, "
-                    "h.path_prefix, h.reverse_path, h.path_hash, h.parent_hash, h.path_depth, "
-                    "d.repair_status, d.repair_attempted_at, d.repair_attempts, h.deleted "
-                    "FROM document_path_heads h "
-                    "LEFT JOIN main.documents d ON d.id = h.document_id "
-                    "WHERE h.file_path = ? LIMIT 1";
-                YAMS_TRY_UNWRAP(headStmt, db.prepareCached(kPathHeadSql));
+                const char* pathHeadSql =
+                    hasExpiresAt_
+                        ? "SELECT d.id, h.file_path, h.file_name, h.file_extension, d.file_size, "
+                          "d.sha256_hash, d.mime_type, d.created_time, h.modified_time, "
+                          "h.indexed_time, d.content_extracted, d.extraction_status, "
+                          "d.extraction_error, h.path_prefix, h.reverse_path, h.path_hash, "
+                          "h.parent_hash, h.path_depth, d.repair_status, d.repair_attempted_at, "
+                          "d.repair_attempts, d.expires_at, h.deleted "
+                          "FROM document_path_heads h "
+                          "LEFT JOIN main.documents d ON d.id = h.document_id "
+                          "WHERE h.file_path = ? LIMIT 1"
+                        : "SELECT d.id, h.file_path, h.file_name, h.file_extension, d.file_size, "
+                          "d.sha256_hash, d.mime_type, d.created_time, h.modified_time, "
+                          "h.indexed_time, d.content_extracted, d.extraction_status, "
+                          "d.extraction_error, h.path_prefix, h.reverse_path, h.path_hash, "
+                          "h.parent_hash, h.path_depth, d.repair_status, d.repair_attempted_at, "
+                          "d.repair_attempts, NULL as expires_at, h.deleted "
+                          "FROM document_path_heads h "
+                          "LEFT JOIN main.documents d ON d.id = h.document_id "
+                          "WHERE h.file_path = ? LIMIT 1";
+                YAMS_TRY_UNWRAP(headStmt, db.prepareCached(pathHeadSql));
                 YAMS_TRY(headStmt->bind(1, derived.normalizedPath));
                 YAMS_TRY_UNWRAP(hasHead, headStmt->step());
                 if (hasHead) {
-                    if (headStmt->getInt(21) != 0 || headStmt->isNull(0)) {
+                    if (headStmt->getInt(22) != 0 || headStmt->isNull(0)) {
+                        return std::optional<DocumentInfo>{};
+                    }
+                    if (hasExpiresAt_ && !headStmt->isNull(21) &&
+                        headStmt->getInt64(21) <= nowEpoch) {
                         return std::optional<DocumentInfo>{};
                     }
                     auto doc = mapDocumentRow(*headStmt);
@@ -1693,6 +1746,9 @@ MetadataRepository::findDocumentByExactPath(const std::string& path) {
             spec.table = hasDocumentPaths_ ? "main.documents" : "documents";
             spec.columns = {documentColumnList(false)};
             spec.conditions = {"path_hash = ?", "file_path = ?"};
+            if (hasExpiresAt_) {
+                spec.conditions.emplace_back("(expires_at IS NULL OR expires_at > ?)");
+            }
             spec.orderBy = "COALESCE((SELECT value FROM metadata WHERE document_id = documents.id "
                            "AND key = 'is_latest'), '0') IN ('1', 'true') DESC, "
                            "COALESCE((SELECT CAST(value AS INTEGER) FROM metadata "
@@ -1704,8 +1760,14 @@ MetadataRepository::findDocumentByExactPath(const std::string& path) {
             spec.offset = std::nullopt;
             YAMS_TRY_UNWRAP(cachedStmt, db.prepareCached(yams::metadata::sql::buildSelect(spec)));
             auto& stmt = *cachedStmt;
-            if (auto bind = stmt.bindAll(derived.pathHash, derived.normalizedPath); !bind)
-                return bind.error();
+            if (hasExpiresAt_) {
+                if (auto bind = stmt.bindAll(derived.pathHash, derived.normalizedPath, nowEpoch);
+                    !bind)
+                    return bind.error();
+            } else {
+                if (auto bind = stmt.bindAll(derived.pathHash, derived.normalizedPath); !bind)
+                    return bind.error();
+            }
 
             auto stepResult = stmt.step();
             if (!stepResult)
@@ -1746,7 +1808,7 @@ MetadataRepository::queryDocuments(const DocumentQueryOptions& requested) {
             std::vector<std::string> conditions;
             std::vector<BindParam> params;
             appendDocumentQueryFilters(opts, joinFtsForContains, hasPathIndexing_, conditions,
-                                       params, true);
+                                       params, true, hasExpiresAt_);
 
             if (!conditions.empty()) {
                 sql += " WHERE ";
@@ -1775,7 +1837,8 @@ MetadataRepository::queryDocuments(const DocumentQueryOptions& requested) {
             }
 
             if (opts.usePathLocations)
-                sql.insert(0, repository::documentPathQueryCte(opts.currentPathsOnly));
+                sql.insert(0, repository::documentPathQueryCte(opts.currentPathsOnly,
+                                                               opts.includeExpired, hasExpiresAt_));
             auto execResult = executePreparedVectorQuery<DocumentInfo>(
                 db, sql, params, [&](const Statement& stmt) { return mapDocumentRow(stmt); },
                 [&](const DocumentInfo& doc) { storePathCache(doc); });
@@ -2298,7 +2361,7 @@ MetadataRepository::queryDocumentsForListProjection(const DocumentQueryOptions& 
                 std::vector<std::string> conditions;
                 std::vector<BindParam> params;
                 appendDocumentQueryFilters(opts, joinFtsForContains, hasPathIndexing_, conditions,
-                                           params, false);
+                                           params, false, hasExpiresAt_);
 
                 if (!conditions.empty()) {
                     sql += " WHERE ";
@@ -2325,7 +2388,8 @@ MetadataRepository::queryDocumentsForListProjection(const DocumentQueryOptions& 
                 }
 
                 if (opts.usePathLocations)
-                    sql.insert(0, repository::documentPathQueryCte(opts.currentPathsOnly));
+                    sql.insert(0, repository::documentPathQueryCte(
+                                      opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_));
                 return executePreparedVectorQuery<ListDocumentProjection>(
                     db, sql, params,
                     [&](const Statement& stmt) { return mapListProjectionRow(stmt); });
@@ -2376,7 +2440,7 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
                 std::vector<std::string> conditions;
                 std::vector<BindParam> params;
                 appendDocumentQueryFilters(opts, joinFtsForContains, hasPathIndexing_, conditions,
-                                           params, false);
+                                           params, false, hasExpiresAt_);
 
                 if (!conditions.empty()) {
                     sql += " WHERE ";
@@ -2401,7 +2465,8 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
                 }
 
                 if (opts.usePathLocations)
-                    sql.insert(0, repository::documentPathQueryCte(opts.currentPathsOnly));
+                    sql.insert(0, repository::documentPathQueryCte(
+                                      opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_));
                 return executePreparedVectorQuery<GrepCandidateProjection>(
                     db, sql, params, [&](const Statement& stmt) {
                         GrepCandidateProjection p;
@@ -3690,6 +3755,9 @@ DocumentInfo MetadataRepository::mapDocumentRow(const Statement& stmt) const {
         info.repairAttemptedAt = std::chrono::sys_seconds{std::chrono::seconds{stmt.getInt64(19)}};
     }
     info.repairAttempts = stmt.getInt(20);
+    if (stmt.columnCount() > 21 && !stmt.isNull(21)) {
+        info.expiresAt = std::chrono::sys_seconds{std::chrono::seconds{stmt.getInt64(21)}};
+    }
     return info;
 }
 
