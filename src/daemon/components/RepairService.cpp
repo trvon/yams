@@ -10,6 +10,8 @@
 #include <yams/metadata/document_metadata.h>
 
 #include <yams/compat/thread_stop_compat.h>
+#include <yams/compression/compression_header.h>
+#include <yams/compression/framed_payload.h>
 #include <yams/config/config_helpers.h>
 #include <yams/daemon/components/GraphComponent.h>
 #include <yams/daemon/components/InternalEventBus.h>
@@ -3267,8 +3269,33 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
                 std::ifstream in(it->path(), std::ios::binary);
                 std::vector<char> raw((std::istreambuf_iterator<char>(in)),
                                       std::istreambuf_iterator<char>());
-                auto parsed = in.bad() ? Result<manifest::Manifest>(ErrorCode::IOError)
-                                       : manifests.deserialize(std::as_bytes(std::span(raw)));
+                Result<manifest::Manifest> parsed = Error{ErrorCode::IOError, "read failed"};
+                if (!in.bad()) {
+                    const auto rawBytes = std::as_bytes(std::span(raw));
+                    std::vector<std::byte> decodedPayload;
+                    auto manifestBytes = rawBytes;
+                    bool decodeOk = true;
+                    // CompressedStorageEngine wraps manifests larger than compressionThreshold in
+                    // a 64-byte CNRK CompressionHeader envelope; decode and CRC-verify it before
+                    // deserializing so compressed manifests are recognized while corrupt ones
+                    // still refuse chunk deletion.
+                    if (rawBytes.size() >= compression::CompressionHeader::SIZE &&
+                        compression::CompressionHeader::parse(
+                            rawBytes.first(compression::CompressionHeader::SIZE))
+                            .has_value()) {
+                        auto decoded = compression::decodeFramedPayload(rawBytes);
+                        if (!decoded) {
+                            parsed = decoded.error();
+                            decodeOk = false;
+                        } else {
+                            decodedPayload = std::move(decoded).value();
+                            manifestBytes = decodedPayload;
+                        }
+                    }
+                    if (decodeOk) {
+                        parsed = manifests.deserialize(manifestBytes);
+                    }
+                }
                 if (!parsed) {
                     ++manifestFailures;
                     spdlog::warn("[RepairService] chunks: cannot read manifest {}: {}",
