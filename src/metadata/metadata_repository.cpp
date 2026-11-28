@@ -2387,9 +2387,24 @@ MetadataRepository::queryDocumentsForListProjection(const DocumentQueryOptions& 
                     addIntParam(params, opts.offset);
                 }
 
-                if (opts.usePathLocations)
+                if (opts.usePathLocations) {
+                    const std::size_t baseConditions =
+                        (!opts.includeExpired && hasExpiresAt_) ? 1U : 0U;
+                    const bool unfilteredForTopK =
+                        (conditions.size() == baseConditions) && !joinFtsForContains;
+                    int topKLimit = 0;
+                    if (unfilteredForTopK && opts.limit > 0 &&
+                        (opts.orderByIndexedDesc || opts.orderByNameAsc)) {
+                        const int64_t combined = static_cast<int64_t>(opts.limit) +
+                                                 static_cast<int64_t>(std::max(0, opts.offset));
+                        if (combined > 0 && combined <= std::numeric_limits<int>::max()) {
+                            topKLimit = static_cast<int>(combined);
+                        }
+                    }
                     sql.insert(0, repository::documentPathQueryCte(
-                                      opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_));
+                                      opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_,
+                                      topKLimit, opts.orderByIndexedDesc, opts.orderByNameAsc));
+                }
                 return executePreparedVectorQuery<ListDocumentProjection>(
                     db, sql, params,
                     [&](const Statement& stmt) { return mapListProjectionRow(stmt); });
@@ -2464,9 +2479,24 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
                     addIntParam(params, opts.offset);
                 }
 
-                if (opts.usePathLocations)
+                if (opts.usePathLocations) {
+                    const std::size_t baseConditions =
+                        (!opts.includeExpired && hasExpiresAt_) ? 1U : 0U;
+                    const bool unfilteredForTopK =
+                        (conditions.size() == baseConditions) && !joinFtsForContains;
+                    int topKLimit = 0;
+                    if (unfilteredForTopK && opts.limit > 0 &&
+                        (opts.orderByIndexedDesc || opts.orderByNameAsc)) {
+                        const int64_t combined = static_cast<int64_t>(opts.limit) +
+                                                 static_cast<int64_t>(std::max(0, opts.offset));
+                        if (combined > 0 && combined <= std::numeric_limits<int>::max()) {
+                            topKLimit = static_cast<int>(combined);
+                        }
+                    }
                     sql.insert(0, repository::documentPathQueryCte(
-                                      opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_));
+                                      opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_,
+                                      topKLimit, opts.orderByIndexedDesc, opts.orderByNameAsc));
+                }
                 return executePreparedVectorQuery<GrepCandidateProjection>(
                     db, sql, params, [&](const Statement& stmt) {
                         GrepCandidateProjection p;

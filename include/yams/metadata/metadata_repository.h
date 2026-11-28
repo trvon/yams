@@ -1189,6 +1189,8 @@ public:
     Result<std::vector<DocumentInfo>> getDocumentPathReferences(int64_t documentId);
     Result<std::optional<std::unordered_map<std::string, MetadataValue>>>
     getDocumentPathMetadata(const std::string& path, int64_t documentId);
+    Result<std::vector<std::optional<std::unordered_map<std::string, MetadataValue>>>>
+    getDocumentPathMetadataBatch(const std::vector<std::pair<std::string, int64_t>>& items);
     /// Apply metadata changes to every live location of a document. A location's metadata is
     /// authoritative for path-aware tag and metadata filters, so updates written only to the
     /// metadata table stay invisible there. A value sets the key; nullopt removes it.

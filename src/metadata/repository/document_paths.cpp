@@ -11,12 +11,30 @@
 namespace yams::metadata {
 namespace repository {
 
-std::string documentPathQueryCte(bool currentOnly, bool includeExpired, bool hasExpiresAt) {
+std::string documentPathQueryCte(bool currentOnly, bool includeExpired, bool hasExpiresAt,
+                                 int topKLimit, bool orderByIndexedDesc, bool orderByNameAsc) {
     // The leading columns intentionally shadow the content row's canonical path
     // columns. Consumers select explicit column names, never SELECT *.
     const bool filterExpired = hasExpiresAt && !includeExpired;
-    std::string sql = R"(
-        WITH documents AS (
+    const bool pushTopK = topKLimit > 0 && (orderByIndexedDesc || orderByNameAsc);
+    const std::string limitStr = pushTopK ? (" LIMIT " + std::to_string(topKLimit)) : std::string{};
+    const std::string headOrder =
+        !pushTopK ? std::string{}
+                  : (orderByNameAsc ? " ORDER BY h.file_name ASC, h.document_id DESC"
+                                    : " ORDER BY h.indexed_time DESC, h.document_id DESC");
+    const std::string docOrder =
+        !pushTopK ? std::string{}
+                  : (orderByNameAsc ? " ORDER BY d.file_name ASC, d.id DESC"
+                                    : " ORDER BY d.indexed_time DESC, d.id DESC");
+
+    auto wrapBranch = [&](std::string branchSql, const std::string& orderClause) {
+        if (!pushTopK) {
+            return branchSql;
+        }
+        return "SELECT * FROM (" + std::move(branchSql) + orderClause + limitStr + ")";
+    };
+
+    std::string branch1 = R"(
             SELECT h.file_path AS file_path, h.file_name AS file_name,
                    h.file_extension AS file_extension, h.modified_time AS modified_time,
                    h.indexed_time AS indexed_time, h.path_prefix AS path_prefix,
@@ -27,11 +45,11 @@ std::string documentPathQueryCte(bool currentOnly, bool includeExpired, bool has
             WHERE h.deleted = 0
     )";
     if (filterExpired) {
-        sql +=
+        branch1 +=
             " AND (d.expires_at IS NULL OR d.expires_at > CAST(strftime('%s', 'now') AS INTEGER))";
     }
-    sql += R"(
-            UNION ALL
+
+    std::string branch2 = R"(
             SELECT d.file_path, d.file_name, d.file_extension, d.modified_time,
                    d.indexed_time, d.path_prefix, d.reverse_path, d.path_hash,
                    d.parent_hash, d.path_depth, NULL, 1, d.*
@@ -39,30 +57,34 @@ std::string documentPathQueryCte(bool currentOnly, bool includeExpired, bool has
             WHERE NOT EXISTS (SELECT 1 FROM document_path_heads h WHERE h.file_path = d.file_path)
     )";
     if (filterExpired) {
-        sql +=
+        branch2 +=
             " AND (d.expires_at IS NULL OR d.expires_at > CAST(strftime('%s', 'now') AS INTEGER))";
     }
     if (currentOnly) {
-        sql += R"(
+        branch2 += R"(
             AND d.id = (SELECT candidate.id FROM main.documents candidate
                         WHERE candidate.path_hash = d.path_hash AND candidate.file_path = d.file_path
         )";
         if (filterExpired) {
-            sql += " AND (candidate.expires_at IS NULL OR candidate.expires_at > "
-                   "CAST(strftime('%s', 'now') AS INTEGER))";
+            branch2 += " AND (candidate.expires_at IS NULL OR candidate.expires_at > "
+                       "CAST(strftime('%s', 'now') AS INTEGER))";
         }
-        sql += R"(
+        branch2 += R"(
                         ORDER BY COALESCE((SELECT value FROM metadata WHERE document_id = candidate.id
                                            AND key = 'is_latest'), '0') IN ('1', 'true') DESC,
                                  COALESCE((SELECT CAST(value AS INTEGER) FROM metadata
                                            WHERE document_id = candidate.id AND key = 'version'), 0) DESC,
                                  candidate.indexed_time DESC, candidate.id DESC LIMIT 1)
         )";
-    } else {
+    }
+
+    std::string sql = "WITH documents AS (" + wrapBranch(std::move(branch1), headOrder) +
+                      " UNION ALL " + wrapBranch(std::move(branch2), docOrder);
+
+    if (!currentOnly) {
         // Preserve the legacy list/history view for canonical historical rows.
         // Retired paths stay retired; immutable snapshot graph history is kept.
-        sql += R"(
-            UNION ALL
+        std::string branch3 = R"(
             SELECT d.file_path, d.file_name, d.file_extension, d.modified_time,
                    d.indexed_time, d.path_prefix, d.reverse_path, d.path_hash,
                    d.parent_hash, d.path_depth, NULL, 0, d.*
@@ -70,9 +92,10 @@ std::string documentPathQueryCte(bool currentOnly, bool includeExpired, bool has
             WHERE h.deleted = 0 AND h.document_id <> d.id
         )";
         if (filterExpired) {
-            sql += " AND (d.expires_at IS NULL OR d.expires_at > CAST(strftime('%s', 'now') AS "
-                   "INTEGER))";
+            branch3 += " AND (d.expires_at IS NULL OR d.expires_at > CAST(strftime('%s', 'now') AS "
+                       "INTEGER))";
         }
+        sql += " UNION ALL " + wrapBranch(std::move(branch3), docOrder);
     }
     sql += ") ";
     return sql;
@@ -269,16 +292,15 @@ MetadataRepository::getDocumentPathMetadata(const std::string& path, int64_t doc
         return std::optional<Metadata>{};
     return executeReadQuery<std::optional<Metadata>>([&](Database& db)
                                                          -> Result<std::optional<Metadata>> {
-        auto statement = db.prepare("SELECT metadata_json FROM document_path_heads WHERE file_path "
-                                    "= ? AND document_id = ? AND deleted = 0");
-        if (!statement)
-            return statement.error();
-        YAMS_TRY(
-            statement.value().bindAll(computePathDerivedValues(path).normalizedPath, documentId));
-        YAMS_TRY_UNWRAP(row, statement.value().step());
+        static constexpr const char* kSql =
+            "SELECT metadata_json FROM document_path_heads WHERE file_path = ? AND document_id = ? "
+            "AND deleted = 0";
+        YAMS_TRY_UNWRAP(statement, db.prepareCached(kSql));
+        YAMS_TRY(statement->bindAll(computePathDerivedValues(path).normalizedPath, documentId));
+        YAMS_TRY_UNWRAP(row, statement->step());
         if (!row)
             return std::optional<Metadata>{};
-        const auto values = nlohmann::json::parse(statement.value().getString(0), nullptr, false);
+        const auto values = nlohmann::json::parse(statement->getString(0), nullptr, false);
         if (!values.is_object())
             return Error{ErrorCode::InvalidData, "Invalid per-path metadata for " + path};
         Metadata result;
@@ -289,6 +311,48 @@ MetadataRepository::getDocumentPathMetadata(const std::string& path, int64_t doc
         }
         return std::optional<Metadata>{std::move(result)};
     });
+}
+
+Result<std::vector<std::optional<std::unordered_map<std::string, MetadataValue>>>>
+MetadataRepository::getDocumentPathMetadataBatch(
+    const std::vector<std::pair<std::string, int64_t>>& items) {
+    using Metadata = std::unordered_map<std::string, MetadataValue>;
+    std::vector<std::optional<Metadata>> results(items.size());
+    if (!hasDocumentPaths_ || items.empty()) {
+        return results;
+    }
+    return executeReadQuery<std::vector<std::optional<Metadata>>>(
+        [&](Database& db) -> Result<std::vector<std::optional<Metadata>>> {
+            static constexpr const char* kSql =
+                "SELECT metadata_json FROM document_path_heads WHERE file_path = ? AND "
+                "document_id = ? AND deleted = 0";
+            YAMS_TRY_UNWRAP(statement, db.prepareCached(kSql));
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                const auto& [path, documentId] = items[i];
+                YAMS_TRY(statement->reset());
+                YAMS_TRY(statement->clearBindings());
+                YAMS_TRY(
+                    statement->bindAll(computePathDerivedValues(path).normalizedPath, documentId));
+                YAMS_TRY_UNWRAP(row, statement->step());
+                if (!row) {
+                    continue;
+                }
+                const auto values = nlohmann::json::parse(statement->getString(0), nullptr, false);
+                if (!values.is_object()) {
+                    return Error{ErrorCode::InvalidData, "Invalid per-path metadata for " + path};
+                }
+                Metadata parsed;
+                for (const auto& [key, value] : values.items()) {
+                    if (!value.is_string()) {
+                        return Error{ErrorCode::InvalidData,
+                                     "Invalid per-path metadata value for " + path};
+                    }
+                    parsed.emplace(key, MetadataValue(value.get<std::string>()));
+                }
+                results[i] = std::move(parsed);
+            }
+            return results;
+        });
 }
 
 Result<void> MetadataRepository::applyDocumentPathMetadata(

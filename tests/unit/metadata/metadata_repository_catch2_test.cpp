@@ -6034,3 +6034,64 @@ TEST_CASE(
     REQUIRE(latestOnly.value().size() == 1);
     CHECK(latestOnly.value()[0].sha256Hash == "hash-ver-2");
 }
+
+TEST_CASE("MetadataRepository: top-K list projection matches full ordering across path heads and "
+          "legacy rows and batches path metadata",
+          "[unit][metadata][list][topk]") {
+    MetadataRepositoryFixture fix;
+    const auto base = std::chrono::sys_seconds{std::chrono::seconds{1700000000}};
+
+    // Mix legacy rows (no document_path_heads) and path-head rows with explicit metadata.
+    for (int i = 0; i < 6; ++i) {
+        auto doc = makeDocumentWithPath("/tmp/topk/doc_" + std::to_string(i) + ".txt",
+                                        "topk-hash-" + std::to_string(i));
+        doc.indexedTime = base + std::chrono::seconds{i * 10};
+        doc.modifiedTime = doc.indexedTime;
+        auto id = fix.repository_->insertDocumentWithMetadata(doc, {}, nullptr);
+        REQUIRE(id.has_value());
+        if (i % 2 == 0) {
+            std::vector<std::pair<std::string, MetadataValue>> meta = {
+                {"slot", MetadataValue("even-" + std::to_string(i))}};
+            REQUIRE(fix.repository_->recordDocumentPath(doc, id.value(), meta).has_value());
+        }
+    }
+
+    DocumentQueryOptions opts;
+    opts.usePathLocations = true;
+    opts.orderByIndexedDesc = true;
+    opts.limit = 3;
+    opts.offset = 1;
+    auto paged = fix.repository_->queryDocumentsForListProjection(opts);
+    REQUIRE(paged.has_value());
+    REQUIRE(paged.value().size() == 3);
+    CHECK(paged.value()[0].sha256Hash == "topk-hash-4");
+    CHECK(paged.value()[1].sha256Hash == "topk-hash-3");
+    CHECK(paged.value()[2].sha256Hash == "topk-hash-2");
+
+    DocumentQueryOptions nameOpts;
+    nameOpts.usePathLocations = true;
+    nameOpts.orderByIndexedDesc = false;
+    nameOpts.orderByNameAsc = true;
+    nameOpts.limit = 2;
+    nameOpts.offset = 1;
+    auto byName = fix.repository_->queryDocumentsForListProjection(nameOpts);
+    REQUIRE(byName.has_value());
+    REQUIRE(byName.value().size() == 2);
+    CHECK(byName.value()[0].fileName == "doc_1.txt");
+    CHECK(byName.value()[1].fileName == "doc_2.txt");
+
+    // Verify batched path metadata hydration returns per-path metadata for path-head rows
+    // and std::nullopt for legacy rows.
+    std::vector<std::pair<std::string, int64_t>> keys;
+    for (const auto& row : paged.value()) {
+        keys.emplace_back(row.filePath, row.id);
+    }
+    auto batchMeta = fix.repository_->getDocumentPathMetadataBatch(keys);
+    REQUIRE(batchMeta.has_value());
+    REQUIRE(batchMeta.value().size() == 3);
+    REQUIRE(batchMeta.value()[0].has_value());
+    CHECK(batchMeta.value()[0]->at("slot").asString() == "even-4");
+    CHECK_FALSE(batchMeta.value()[1].has_value());
+    REQUIRE(batchMeta.value()[2].has_value());
+    CHECK(batchMeta.value()[2]->at("slot").asString() == "even-2");
+}
