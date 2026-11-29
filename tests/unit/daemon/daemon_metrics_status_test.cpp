@@ -350,7 +350,10 @@ makeReadyMetadataRepo(const std::shared_ptr<metadata::ConnectionPool>& pool) {
 
 class StubPruneMetadataRepository : public metadata::MetadataRepository {
 public:
-    StubPruneMetadataRepository() : metadata::MetadataRepository(*getPruneTestPool()) {}
+    StubPruneMetadataRepository()
+        : metadata::MetadataRepository(
+              *getPruneTestPool(), nullptr,
+              metadata::MetadataRepository::SchemaBootstrapMode::AssumeReady) {}
 
     void addDocument(const metadata::DocumentInfo& doc) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -2617,7 +2620,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         CHECK(deleteResp.successCount == 1);
         CHECK(deleteResp.failureCount == 1);
         REQUIRE(deleteResp.results.size() == 2);
-        CHECK(lifecycle.removedHashes().size() == 1);
+        REQUIRE(lifecycle.removedHashes().size() == 1);
         CHECK(lifecycle.removedHashes().front() == successDoc.sha256Hash);
     }
 

@@ -3477,30 +3477,34 @@ MetadataRepository::getTermIDFBatch(const std::vector<std::string>& terms) {
 }
 
 Result<void> MetadataRepository::checkpointWal() {
-    return executeQuery<void>([](Database& db) -> Result<void> {
-        // Use PASSIVE checkpoint — non-blocking, only checkpoints pages not
-        // held by active readers. When readers hold pages open, PASSIVE silently
-        // checkpoints zero frames; we read the return counts and log a warning
-        // so the periodic CheckpointManager can escalate to TRUNCATE.
-        int nLog = 0;
-        int nCkpt = 0;
-        int rc = sqlite3_wal_checkpoint_v2(db.rawHandle(), nullptr, SQLITE_CHECKPOINT_PASSIVE,
-                                           &nLog, &nCkpt);
-        if (rc != SQLITE_OK) {
-            return Error{ErrorCode::DatabaseError, std::string("wal_checkpoint(PASSIVE) failed: ") +
-                                                       sqlite3_errmsg(db.rawHandle())};
-        }
+    auto connRes = pool_.acquire(std::chrono::milliseconds(500));
+    if (!connRes) {
+        return connRes.error();
+    }
+    auto& db = **connRes.value();
 
-        if (nCkpt == 0 && nLog > 0) {
-            spdlog::warn("[MetadataRepo] PASSIVE checkpoint checked 0 of {} WAL frames "
-                         "(readers holding locks — TRUNCATE needed)",
-                         nLog);
-        } else if (nCkpt > 0) {
-            spdlog::debug("[MetadataRepo] PASSIVE checkpoint: {}/{} frames", nCkpt, nLog);
-        }
+    // Use PASSIVE checkpoint — non-blocking, only checkpoints pages not
+    // held by active readers. When readers hold pages open, PASSIVE silently
+    // checkpoints zero frames; we read the return counts and log a warning
+    // so the periodic CheckpointManager can escalate to TRUNCATE.
+    int nLog = 0;
+    int nCkpt = 0;
+    int rc = sqlite3_wal_checkpoint_v2(db.rawHandle(), nullptr, SQLITE_CHECKPOINT_PASSIVE, &nLog,
+                                       &nCkpt);
+    if (rc != SQLITE_OK) {
+        return Error{ErrorCode::DatabaseError, std::string("wal_checkpoint(PASSIVE) failed: ") +
+                                                   sqlite3_errmsg(db.rawHandle())};
+    }
 
-        return db.execute("PRAGMA optimize");
-    });
+    if (nCkpt == 0 && nLog > 0) {
+        spdlog::warn("[MetadataRepo] PASSIVE checkpoint checked 0 of {} WAL frames "
+                     "(readers holding locks — TRUNCATE needed)",
+                     nLog);
+    } else if (nCkpt > 0) {
+        spdlog::debug("[MetadataRepo] PASSIVE checkpoint: {}/{} frames", nCkpt, nLog);
+    }
+
+    return db.execute("PRAGMA optimize");
 }
 
 // Path 1b: TRUNCATE-mode checkpoint for watermark-triggered or shutdown flushes.
@@ -3509,14 +3513,20 @@ Result<void> MetadataRepository::checkpointWal() {
 // Call sparingly: (a) when WAL size exceeds a watermark (unbounded growth
 // stalls query latency anyway, so a brief block is better than the alternative),
 // (b) at shutdown when no readers are expected.
+// Uses a bounded pool acquire timeout so shutdown never blocks waiting on a
+// saturated write pool.
 Result<void> MetadataRepository::checkpointWalTruncate() {
-    return executeQuery<void>([](Database& db) -> Result<void> {
-        auto result = db.execute("PRAGMA wal_checkpoint(TRUNCATE)");
-        if (!result) {
-            return result;
-        }
-        return db.execute("PRAGMA optimize");
-    });
+    auto connRes = pool_.acquire(std::chrono::milliseconds(500));
+    if (!connRes) {
+        return connRes.error();
+    }
+    auto& db = **connRes.value();
+
+    auto result = db.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+    if (!result) {
+        return result;
+    }
+    return db.execute("PRAGMA optimize");
 }
 
 // -----------------------------------------------------------------------------
