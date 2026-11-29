@@ -130,6 +130,8 @@ struct ReferenceCounter::Impl {
     };
     // Only a reconciled returned snapshot is cached; all access is under dbMutex.
     std::optional<CachedStats> statsCache;
+    std::atomic<int64_t> nextLocalTxnId_{1};
+    std::atomic<uint64_t> dbGeneration_{1};
 
     std::optional<StatsGeneration> readStatsGeneration() const {
         if (!db) {
@@ -546,6 +548,7 @@ constexpr auto kReferenceSchemaTriggersAndBackfillSql = R"(
 )";
 
 void configureReferenceDatabase(Database& db, const ReferenceCounter::Config& config) {
+    db.execute("PRAGMA auto_vacuum = INCREMENTAL");
     if (config.enableWAL) {
         db.execute("PRAGMA journal_mode = WAL");
     }
@@ -944,22 +947,26 @@ std::unique_ptr<IReferenceCounter::ITransaction> ReferenceCounter::beginTransact
 
 // Transaction implementation
 ReferenceCounter::Transaction::Transaction(ReferenceCounter* counter, int64_t id)
-    : counter_(counter), transactionId_(id), active_(true), committed_(false) {
+    : counter_(counter), transactionId_(id),
+      dbGeneration_(counter->pImpl->dbGeneration_.load(std::memory_order_acquire)), active_(true),
+      committed_(false) {
     try {
-        // Record transaction start - let database assign ID via AUTOINCREMENT
         // Don't start SQLite transaction yet - operations will be batched and applied during commit
-        {
+        if (counter_->pImpl->config.enableAuditLog) {
             std::unique_lock lock(counter_->pImpl->dbMutex);
+            dbGeneration_ = counter_->pImpl->dbGeneration_.load(std::memory_order_acquire);
             auto stmt = counter_->pImpl->stmtCache->get(
                 ReferenceCounter::Impl::INSERT_TRANSACTION_STMT, "");
             stmt.execute();
 
             // Get the assigned transaction ID
             transactionId_ = counter_->pImpl->db->lastInsertRowId();
+        } else {
+            transactionId_ =
+                counter_->pImpl->nextLocalTxnId_.fetch_add(1, std::memory_order_relaxed);
         }
 
-        YAMS_DCHECK(transactionId_ > 0,
-                    "Transaction ID must be assigned by database AUTOINCREMENT");
+        YAMS_DCHECK(transactionId_ > 0, "Transaction ID must be positive");
         spdlog::debug("Started reference counting transaction {}", transactionId_);
     } catch (const std::exception& e) {
         active_ = false;
@@ -977,10 +984,11 @@ ReferenceCounter::Transaction::~Transaction() {
 
 // Move constructor
 ReferenceCounter::Transaction::Transaction(Transaction&& other) noexcept
-    : counter_(nullptr), transactionId_(0), active_(false), committed_(false) {
+    : counter_(nullptr), transactionId_(0), dbGeneration_(0), active_(false), committed_(false) {
     std::lock_guard<std::mutex> lock(other.stateMutex_);
     counter_ = other.counter_;
     transactionId_ = other.transactionId_;
+    dbGeneration_ = other.dbGeneration_;
     active_ = other.active_;
     committed_ = other.committed_;
     operations_ = std::move(other.operations_);
@@ -1002,6 +1010,7 @@ ReferenceCounter::Transaction::operator=(Transaction&& other) noexcept {
         std::scoped_lock lock(stateMutex_, other.stateMutex_);
         counter_ = other.counter_;
         transactionId_ = other.transactionId_;
+        dbGeneration_ = other.dbGeneration_;
         active_ = other.active_;
         committed_ = other.committed_;
         operations_ = std::move(other.operations_);
@@ -1071,6 +1080,13 @@ Result<void> ReferenceCounter::Transaction::commit() {
         std::unique_lock lock(counter_->pImpl->dbMutex);
         recordRefCounterCommitPhase("db_mutex_wait", dbMutexWaitStart);
 
+        if (counter_->pImpl->dbGeneration_.load(std::memory_order_acquire) != dbGeneration_) {
+            active_ = false;
+            return Result<void>(ErrorCode::TransactionFailed);
+        }
+
+        const bool auditEnabled = counter_->pImpl->config.enableAuditLog;
+
         // Start SQLite transaction for atomic operation application
         const auto beginStart = std::chrono::steady_clock::now();
         counter_->pImpl->db->beginTransaction();
@@ -1109,34 +1125,36 @@ Result<void> ReferenceCounter::Transaction::commit() {
             }
             recordRefCounterCommitPhase("prune_refs", pruneRefsStart);
 
-            // Record all operations in audit log during commit
-            const auto auditRowsStart = std::chrono::steady_clock::now();
-            if (!operations_.empty()) {
-                auto stmt =
-                    counter_->pImpl->stmtCache->get(ReferenceCounter::Impl::INSERT_OP_STMT, "");
-                for (const auto& op : operations_) {
-                    stmt.reset();
-                    stmt.bind(1, transactionId_);
-                    stmt.bind(2, op.blockHash);
-                    stmt.bind(3, op.type == Operation::Type::Increment
-                                     ? std::string_view{"INCREMENT"}
-                                     : std::string_view{"DECREMENT"});
-                    // Schema requires positive delta; operation type indicates direction.
-                    stmt.bind(4, 1);
-                    stmt.bind(5, static_cast<int64_t>(op.compressedSize));
-                    stmt.execute();
+            if (auditEnabled) {
+                // Record all operations in audit log during commit
+                const auto auditRowsStart = std::chrono::steady_clock::now();
+                if (!operations_.empty()) {
+                    auto stmt =
+                        counter_->pImpl->stmtCache->get(ReferenceCounter::Impl::INSERT_OP_STMT, "");
+                    for (const auto& op : operations_) {
+                        stmt.reset();
+                        stmt.bind(1, transactionId_);
+                        stmt.bind(2, op.blockHash);
+                        stmt.bind(3, op.type == Operation::Type::Increment
+                                         ? std::string_view{"INCREMENT"}
+                                         : std::string_view{"DECREMENT"});
+                        // Schema requires positive delta; operation type indicates direction.
+                        stmt.bind(4, 1);
+                        stmt.bind(5, static_cast<int64_t>(op.compressedSize));
+                        stmt.execute();
+                    }
                 }
-            }
-            recordRefCounterCommitPhase("audit_rows", auditRowsStart);
+                recordRefCounterCommitPhase("audit_rows", auditRowsStart);
 
-            // Update transaction state
-            const auto updateStateStart = std::chrono::steady_clock::now();
-            auto stmt = counter_->pImpl->stmtCache->get(
-                ReferenceCounter::Impl::UPDATE_TRANSACTION_STMT, "");
-            stmt.bind(1, std::string_view{"COMMITTED"});
-            stmt.bind(2, transactionId_);
-            stmt.execute();
-            recordRefCounterCommitPhase("update_state", updateStateStart);
+                // Update transaction state
+                const auto updateStateStart = std::chrono::steady_clock::now();
+                auto stmt = counter_->pImpl->stmtCache->get(
+                    ReferenceCounter::Impl::UPDATE_TRANSACTION_STMT, "");
+                stmt.bind(1, std::string_view{"COMMITTED"});
+                stmt.bind(2, transactionId_);
+                stmt.execute();
+                recordRefCounterCommitPhase("update_state", updateStateStart);
+            }
 
             // Update statistics
             const auto updateStatsStart = std::chrono::steady_clock::now();
@@ -1182,12 +1200,22 @@ void ReferenceCounter::Transaction::rollback() {
     try {
         std::unique_lock lock(counter_->pImpl->dbMutex);
 
-        // Update transaction state (no SQLite transaction to rollback since operations were queued)
-        auto stmt =
-            counter_->pImpl->stmtCache->get(ReferenceCounter::Impl::UPDATE_TRANSACTION_STMT, "");
-        stmt.bind(1, std::string_view{"ROLLED_BACK"});
-        stmt.bind(2, transactionId_);
-        stmt.execute();
+        if (counter_->pImpl->dbGeneration_.load(std::memory_order_acquire) != dbGeneration_) {
+            operations_.clear();
+            prunedHashes_.clear();
+            active_ = false;
+            return;
+        }
+
+        if (counter_->pImpl->config.enableAuditLog) {
+            // Update transaction state (no SQLite transaction to rollback since operations were
+            // queued)
+            auto stmt = counter_->pImpl->stmtCache->get(
+                ReferenceCounter::Impl::UPDATE_TRANSACTION_STMT, "");
+            stmt.bind(1, std::string_view{"ROLLED_BACK"});
+            stmt.bind(2, transactionId_);
+            stmt.execute();
+        }
 
         // Update statistics
         counter_->updateStatisticsLocked("transactions_rolled_back", 1);
@@ -1256,18 +1284,27 @@ ReferenceCounter::commitTransactionBatches(std::span<const RefTransactionBatch> 
         detail::recordRefCounterWriterTiming("batch_begin", beginStart);
 
         try {
-            auto insertTxnStmt = pImpl->stmtCache->get(Impl::INSERT_TRANSACTION_STMT, "");
+            const bool auditEnabled = pImpl->config.enableAuditLog;
+            std::optional<Statement> insertTxnStmt;
+            std::optional<Statement> insertOpStmt;
+            std::optional<Statement> updateTxnStmt;
+            if (auditEnabled) {
+                insertTxnStmt.emplace(pImpl->stmtCache->get(Impl::INSERT_TRANSACTION_STMT, ""));
+                insertOpStmt.emplace(pImpl->stmtCache->get(Impl::INSERT_OP_STMT, ""));
+                updateTxnStmt.emplace(pImpl->stmtCache->get(Impl::UPDATE_TRANSACTION_STMT, ""));
+            }
             auto incrementStmt = pImpl->stmtCache->get(Impl::INCREMENT_STMT, "");
             auto decrementStmt = pImpl->stmtCache->get(Impl::DECREMENT_STMT, "");
             auto pruneStmt = pImpl->stmtCache->get(Impl::PRUNE_REF_STMT, "");
-            auto insertOpStmt = pImpl->stmtCache->get(Impl::INSERT_OP_STMT, "");
-            auto updateTxnStmt = pImpl->stmtCache->get(Impl::UPDATE_TRANSACTION_STMT, "");
             auto updateStatsStmt = pImpl->stmtCache->get(Impl::UPDATE_STATS_STMT, "");
 
             for (const auto& batch : batches) {
-                insertTxnStmt.reset();
-                insertTxnStmt.execute();
-                const auto transactionId = pImpl->db->lastInsertRowId();
+                int64_t transactionId = 0;
+                if (auditEnabled) {
+                    insertTxnStmt->reset();
+                    insertTxnStmt->execute();
+                    transactionId = pImpl->db->lastInsertRowId();
+                }
 
                 const auto applyOpsStart = std::chrono::steady_clock::now();
                 for (const auto& op : batch.operations) {
@@ -1294,40 +1331,43 @@ ReferenceCounter::commitTransactionBatches(std::span<const RefTransactionBatch> 
                 }
                 detail::recordRefCounterWriterTiming("batch_apply_ops", applyOpsStart);
 
-                const auto auditRowsStart = std::chrono::steady_clock::now();
-                for (const auto& op : batch.operations) {
-                    // ref_transaction_ops enforces CHECK (operation IN ('INCREMENT', 'DECREMENT')).
-                    // Match Transaction::commit() by omitting Prune from the audit table.
-                    if (op.type == RefDelta::Type::Prune) {
-                        continue;
+                if (auditEnabled) {
+                    const auto auditRowsStart = std::chrono::steady_clock::now();
+                    for (const auto& op : batch.operations) {
+                        // ref_transaction_ops enforces CHECK (operation IN ('INCREMENT',
+                        // 'DECREMENT')). Match Transaction::commit() by omitting Prune from the
+                        // audit table.
+                        if (op.type == RefDelta::Type::Prune) {
+                            continue;
+                        }
+                        insertOpStmt->reset();
+                        insertOpStmt->bind(1, transactionId);
+                        insertOpStmt->bind(2, op.blockHash);
+                        switch (op.type) {
+                            case RefDelta::Type::Increment:
+                                insertOpStmt->bind(3, std::string_view{"INCREMENT"});
+                                insertOpStmt->bind(4, 1);
+                                insertOpStmt->bind(5, static_cast<int64_t>(op.compressedSize));
+                                break;
+                            case RefDelta::Type::Decrement:
+                                insertOpStmt->bind(3, std::string_view{"DECREMENT"});
+                                insertOpStmt->bind(4, 1);
+                                insertOpStmt->bind(5, static_cast<int64_t>(op.compressedSize));
+                                break;
+                            case RefDelta::Type::Prune:
+                                break;
+                        }
+                        insertOpStmt->execute();
                     }
-                    insertOpStmt.reset();
-                    insertOpStmt.bind(1, transactionId);
-                    insertOpStmt.bind(2, op.blockHash);
-                    switch (op.type) {
-                        case RefDelta::Type::Increment:
-                            insertOpStmt.bind(3, std::string_view{"INCREMENT"});
-                            insertOpStmt.bind(4, 1);
-                            insertOpStmt.bind(5, static_cast<int64_t>(op.compressedSize));
-                            break;
-                        case RefDelta::Type::Decrement:
-                            insertOpStmt.bind(3, std::string_view{"DECREMENT"});
-                            insertOpStmt.bind(4, 1);
-                            insertOpStmt.bind(5, static_cast<int64_t>(op.compressedSize));
-                            break;
-                        case RefDelta::Type::Prune:
-                            break;
-                    }
-                    insertOpStmt.execute();
-                }
-                detail::recordRefCounterWriterTiming("batch_audit_rows", auditRowsStart);
+                    detail::recordRefCounterWriterTiming("batch_audit_rows", auditRowsStart);
 
-                const auto updateStateStart = std::chrono::steady_clock::now();
-                updateTxnStmt.reset();
-                updateTxnStmt.bind(1, std::string_view{"COMMITTED"});
-                updateTxnStmt.bind(2, transactionId);
-                updateTxnStmt.execute();
-                detail::recordRefCounterWriterTiming("batch_update_state", updateStateStart);
+                    const auto updateStateStart = std::chrono::steady_clock::now();
+                    updateTxnStmt->reset();
+                    updateTxnStmt->bind(1, std::string_view{"COMMITTED"});
+                    updateTxnStmt->bind(2, transactionId);
+                    updateTxnStmt->execute();
+                    detail::recordRefCounterWriterTiming("batch_update_state", updateStateStart);
+                }
 
                 const auto updateStatsStart = std::chrono::steady_clock::now();
                 updateStatsStmt.reset();
@@ -1389,6 +1429,140 @@ Result<void> ReferenceCounter::analyze() {
     }
 }
 
+Result<uint64_t> ReferenceCounter::pruneAuditHistory() {
+    if (!pImpl) {
+        return Result<uint64_t>(ErrorCode::NotInitialized);
+    }
+
+    try {
+        std::unique_lock lock(pImpl->dbMutex);
+        if (!pImpl->db) {
+            return Result<uint64_t>(ErrorCode::NotInitialized);
+        }
+
+        const auto hasAnyRow = [&](const char* sql) -> bool {
+            auto stmt = pImpl->db->prepare(sql);
+            return stmt.step();
+        };
+
+        const auto queryCount = [&](const char* sql) -> uint64_t {
+            auto stmt = pImpl->db->prepare(sql);
+            if (!stmt.step() || stmt.columnCount() < 1 || stmt.isNull(0)) {
+                return 0;
+            }
+            const auto raw = stmt.getInt64(0);
+            return raw > 0 ? static_cast<uint64_t>(raw) : 0;
+        };
+
+        const bool fkWasOn = queryCount("PRAGMA foreign_keys") != 0;
+
+        // O(1) existence pre-check before toggling foreign_keys or taking an immediate write lock.
+        const bool preHasAudit = hasAnyRow("SELECT 1 FROM ref_audit_log LIMIT 1");
+        const bool preHasTxns = hasAnyRow("SELECT 1 FROM ref_transactions LIMIT 1");
+        const bool preHasOps = hasAnyRow("SELECT 1 FROM ref_transaction_ops LIMIT 1");
+        const bool preHasPending =
+            preHasTxns &&
+            hasAnyRow("SELECT 1 FROM ref_transactions WHERE state = 'PENDING' LIMIT 1");
+        if (!preHasAudit && (preHasPending || (!preHasTxns && !preHasOps))) {
+            return uint64_t{0};
+        }
+
+        // PRAGMA foreign_keys is a no-op inside a transaction; toggle outside BEGIN/COMMIT and
+        // always restore on scope exit after the transaction has ended.
+        struct ForeignKeysGuard {
+            Database* db;
+            bool restore;
+            ~ForeignKeysGuard() {
+                if (restore && db) {
+                    try {
+                        db->execute("PRAGMA foreign_keys = ON");
+                    } catch (const std::exception& e) {
+                        spdlog::warn("Failed to restore PRAGMA foreign_keys = ON: {}", e.what());
+                    }
+                }
+            }
+        } fkGuard{pImpl->db.get(), fkWasOn};
+
+        if (fkWasOn) {
+            pImpl->db->execute("PRAGMA foreign_keys = OFF");
+        }
+
+        uint64_t totalPruned = 0;
+        pImpl->db->beginTransaction();
+        try {
+            if (hasAnyRow("SELECT 1 FROM ref_audit_log LIMIT 1")) {
+                const uint64_t auditRows = queryCount("SELECT COUNT(*) FROM ref_audit_log");
+                pImpl->db->execute(R"(
+                    DROP TABLE IF EXISTS ref_audit_log;
+                    CREATE TABLE ref_audit_log (
+                        log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        timestamp INTEGER NOT NULL,
+                        operation TEXT NOT NULL,
+                        block_hash TEXT,
+                        old_value INTEGER,
+                        new_value INTEGER,
+                        transaction_id INTEGER,
+                        details TEXT
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON ref_audit_log(timestamp);
+                    CREATE INDEX IF NOT EXISTS idx_audit_block ON ref_audit_log(block_hash);
+                )");
+                totalPruned += auditRows;
+            }
+
+            const bool hasTxns = hasAnyRow("SELECT 1 FROM ref_transactions LIMIT 1");
+            const bool hasOps = hasAnyRow("SELECT 1 FROM ref_transaction_ops LIMIT 1");
+            const bool hasPending =
+                hasTxns &&
+                hasAnyRow("SELECT 1 FROM ref_transactions WHERE state = 'PENDING' LIMIT 1");
+            if (!hasPending && (hasTxns || hasOps)) {
+                const uint64_t txnRows =
+                    hasTxns ? queryCount("SELECT COUNT(*) FROM ref_transactions") : 0;
+                const uint64_t opRows =
+                    hasOps ? queryCount("SELECT COUNT(*) FROM ref_transaction_ops") : 0;
+                pImpl->db->execute(R"(
+                    DROP TABLE IF EXISTS ref_transaction_ops;
+                    DROP TABLE IF EXISTS ref_transactions;
+                    CREATE TABLE ref_transactions (
+                        transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        start_timestamp INTEGER NOT NULL,
+                        commit_timestamp INTEGER,
+                        state TEXT NOT NULL DEFAULT 'PENDING',
+                        description TEXT,
+                        CHECK (state IN ('PENDING', 'COMMITTED', 'ROLLED_BACK'))
+                    );
+                    CREATE TABLE ref_transaction_ops (
+                        op_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        transaction_id INTEGER NOT NULL,
+                        block_hash TEXT NOT NULL,
+                        operation TEXT NOT NULL,
+                        delta INTEGER NOT NULL DEFAULT 1,
+                        block_size INTEGER,
+                        timestamp INTEGER NOT NULL,
+                        FOREIGN KEY (transaction_id) REFERENCES ref_transactions(transaction_id),
+                        CHECK (operation IN ('INCREMENT', 'DECREMENT')),
+                        CHECK (delta > 0)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_transaction_ops
+                        ON ref_transaction_ops(transaction_id);
+                )");
+                totalPruned += txnRows + opRows;
+            }
+
+            pImpl->db->commit();
+        } catch (const std::exception&) {
+            pImpl->db->rollback();
+            throw;
+        }
+
+        spdlog::info("Pruned {} audit/transaction rows from reference database", totalPruned);
+        return totalPruned;
+    } catch (const std::exception& e) {
+        spdlog::error("Failed to prune reference database audit history: {}", e.what());
+        return Result<uint64_t>(ErrorCode::DatabaseError);
+    }
+}
+
 // Backup and restore
 Result<void> ReferenceCounter::backup(const std::filesystem::path& destPath) {
     try {
@@ -1408,6 +1582,7 @@ Result<void> ReferenceCounter::restore(const std::filesystem::path& srcPath) {
         std::unique_lock lock(pImpl->dbMutex);
 
         // Invalidate before close/copy, including the copy_file failure path.
+        pImpl->dbGeneration_.fetch_add(1, std::memory_order_release);
         pImpl->statsCache.reset();
         // Close current database
         pImpl->stmtCache.reset();
