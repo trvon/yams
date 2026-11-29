@@ -327,6 +327,14 @@ TEST_CASE("repairMissingPathTree is idempotent across relative and absolute path
           "[unit][metadata][path-tree][repair]") {
     PathTreeRepairFixture fix;
     auto relDoc = fix.insertWithoutTree("src/foo.cpp");
+    // populatePathDerivedFields canonicalizes relative paths against cwd; set the raw relative
+    // file_path directly in SQL so this test exercises a legacy relative row alongside an
+    // absolute row sharing the same root segment.
+    auto setRelative = fix.pool->withConnection([&](Database& db) -> yams::Result<void> {
+        return db.execute("UPDATE documents SET file_path = 'src/foo.cpp' WHERE id = " +
+                          std::to_string(relDoc.id));
+    });
+    REQUIRE(setRelative.has_value());
     auto absDoc = fix.insertWithoutTree("/src/foo.cpp");
     REQUIRE(fix.missing() == 2);
 

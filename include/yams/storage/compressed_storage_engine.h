@@ -78,6 +78,8 @@ public:
     StorageStats getStats() const noexcept override;
     Result<uint64_t> getStorageSize() const override;
     Result<std::vector<std::string>> list(std::string_view prefix = "") const override;
+    [[nodiscard]] Result<void> verify() const override;
+    [[nodiscard]] Result<void> compact() override;
 
     // Compression-specific methods
 

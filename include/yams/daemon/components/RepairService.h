@@ -600,7 +600,8 @@ private:
     boost::asio::awaitable<RepairOperationResult>
     generateMissingEmbeddingsAsync(const RepairRequest& req, const ProgressFn& progress,
                                    std::atomic<bool>* cancelRequested = nullptr);
-    RepairOperationResult optimizeDatabase(bool dryRun, bool verbose, ProgressFn progress);
+    RepairOperationResult optimizeDatabase(bool dryRun, bool verbose, ProgressFn progress,
+                                           std::atomic<bool>* cancelRequested = nullptr);
 
     // ── NEW: stuck document recovery ──
     RepairOperationResult recoverStuckDocuments(const RepairRequest& req,

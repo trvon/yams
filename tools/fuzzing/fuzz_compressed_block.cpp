@@ -4,11 +4,15 @@
 // Compressed storage blocks read back from disk or object storage (possibly corrupt).
 // Mode 0: parse a stored CompressionHeader and decompress its payload with the header's
 // (unchecksummed) uncompressed size; must not crash or exceed -rss_limit_mb, and a success
-// must not produce more than that many bytes (the block CRC is checked by the caller). Mode 1:
-// every available compressor round-trips the input exactly.
+// must not produce more than that many bytes (the block CRC is checked by the caller).
+// Mode 1: every available compressor round-trips the input exactly.
+// Mode 2: decodeFramedPayload() on arbitrary framed bytes (strict size, CRC, and decode checks).
+// Mode 3: ManifestManager::deserialize() on arbitrary manifest bytes.
 
 #include <yams/compression/compression_header.h>
 #include <yams/compression/compressor_interface.h>
+#include <yams/compression/framed_payload.h>
+#include <yams/manifest/manifest_manager.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -24,6 +28,15 @@ void fuzzRequire(bool condition) {
     }
 }
 
+const yams::manifest::ManifestManager& fuzzManifestManager() {
+    static const yams::manifest::ManifestManager manager([] {
+        yams::manifest::ManifestManager::Config cfg;
+        cfg.enableCaching = false;
+        return cfg;
+    }());
+    return manager;
+}
+
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
@@ -35,7 +48,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         std::span<const std::byte>(reinterpret_cast<const std::byte*>(data + 1), size - 1);
     auto& registry = CompressionRegistry::instance();
 
-    if ((data[0] & 1U) == 0) {
+    const std::uint8_t mode = data[0] & 3U;
+
+    if (mode == 0) {
         auto header = CompressionHeader::parse(body);
         if (!header) {
             return 0;
@@ -53,6 +68,24 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         auto decompressed = compressor->decompress(payload, expected);
         if (decompressed) {
             fuzzRequire(decompressed.value().size() <= expected);
+        }
+        return 0;
+    }
+
+    if (mode == 2) {
+        if (auto header = CompressionHeader::parse(body);
+            header && header.value().uncompressedSize > (64ULL * 1024 * 1024)) {
+            return 0;
+        }
+        auto decoded = decodeFramedPayload(body);
+        (void)decoded;
+        return 0;
+    }
+
+    if (mode == 3) {
+        auto manifest = fuzzManifestManager().deserialize(body);
+        if (manifest) {
+            (void)manifest.value().isValid();
         }
         return 0;
     }

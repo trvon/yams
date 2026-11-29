@@ -298,11 +298,18 @@ public:
             addUnique(docs);
         }
 
-        // Try exact path
+        // Try exact path. An exact path selector identifies one concrete location and must not
+        // fall through to basename/suffix pattern matching that pulls in sibling paths.
         const auto exactRes = repo_.findDocumentByExactPath(query);
         if (exactRes && exactRes.value().has_value()) {
+            const bool hadFileNameMatches = !results.empty();
             std::vector<metadata::DocumentInfo> v = {exactRes.value().value()};
             addUnique(v);
+            const bool isPathSelector =
+                query.find('/') != std::string::npos || query.find('\\') != std::string::npos;
+            if (!hadFileNameMatches || isPathSelector) {
+                return results;
+            }
         }
 
         // Try path patterns
@@ -2531,24 +2538,71 @@ public:
         // Retrieve actual content from CAS (compressed storage) - the source of truth
         if (req.includeContent) {
             if (req.acceptCompressed) {
-                auto bytesResult = ctx_.store->retrieveBytes(resolvedHash);
-                if (!bytesResult) {
-                    if (doc.size == 0) {
-                        doc.content.emplace();
-                        markUncompressed(doc, 0);
+                bool handled = false;
+                if (auto rawResult = ctx_.store->retrieveRaw(resolvedHash); rawResult) {
+                    auto raw = std::move(rawResult.value());
+                    std::optional<compression::CompressionHeader> header = raw.header;
+                    if (!header && raw.data.size() >= compression::CompressionHeader::SIZE) {
+                        if (auto parsed = compression::CompressionHeader::parse(
+                                std::span<const std::byte>(raw.data.data(), raw.data.size()));
+                            parsed) {
+                            header = parsed.value();
+                        }
+                    }
+
+                    if (header) {
+                        const auto& hdr = *header;
+                        const bool exactFrameSize =
+                            hdr.compressedSize <= std::numeric_limits<std::size_t>::max() -
+                                                      compression::CompressionHeader::SIZE &&
+                            compression::CompressionHeader::SIZE +
+                                    static_cast<std::size_t>(hdr.compressedSize) ==
+                                raw.data.size();
+                        const bool isPassthroughZstd =
+                            hdr.validate() && hdr.flags == 0 &&
+                            static_cast<compression::CompressionAlgorithm>(hdr.algorithm) ==
+                                compression::CompressionAlgorithm::Zstandard &&
+                            exactFrameSize;
+                        if (isPassthroughZstd) {
+                            doc.content.emplace(reinterpret_cast<const char*>(raw.data.data()),
+                                                raw.data.size());
+                            applyCompressionMetadata(doc, hdr);
+                            handled = true;
+                        }
                     } else {
-                        return Error{bytesResult.error().code, "Document content not found"};
+                        // Direct single-chunk uncompressed object: encode once without re-reading.
+                        auto payloadResult = makeCompressedPayload(
+                            std::span<const std::byte>(raw.data.data(), raw.data.size()));
+                        if (!payloadResult) {
+                            return payloadResult.error();
+                        }
+                        auto payload = std::move(payloadResult.value());
+                        doc.content.emplace(std::move(payload.blob));
+                        applyCompressionMetadata(doc, payload.header);
+                        handled = true;
                     }
-                } else {
-                    auto data = std::move(bytesResult.value());
-                    auto payloadResult =
-                        makeCompressedPayload(std::span<const std::byte>(data.data(), data.size()));
-                    if (!payloadResult) {
-                        return payloadResult.error();
+                }
+
+                if (!handled) {
+                    auto bytesResult = ctx_.store->retrieveBytes(resolvedHash);
+                    if (!bytesResult) {
+                        if (doc.size == 0) {
+                            doc.content.emplace();
+                            markUncompressed(doc, 0);
+                        } else {
+                            return Error{bytesResult.error().code, "Document content not found"};
+                        }
+                    } else {
+                        auto data = std::move(bytesResult.value());
+                        auto payloadResult = makeCompressedPayload(
+                            std::span<const std::byte>(data.data(), data.size()));
+                        if (!payloadResult) {
+                            return payloadResult.error();
+                        }
+                        auto payload = std::move(payloadResult.value());
+                        doc.content.emplace(std::move(payload.blob));
+                        applyCompressionMetadata(doc, payload.header);
                     }
-                    auto payload = std::move(payloadResult.value());
-                    doc.content.emplace(std::move(payload.blob));
-                    applyCompressionMetadata(doc, payload.header);
                 }
             } else {
                 auto bytesResult = ctx_.store->retrieveBytes(resolvedHash);

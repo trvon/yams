@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -236,8 +237,15 @@ std::optional<int64_t> uncompressedSizeOf(const fs::path& path, int64_t diskSize
         }
         auto header = compression::CompressionHeader::parse(buffer);
         if (header && header.value().validate()) {
-            result.compressedBlocks++;
-            return static_cast<int64_t>(header.value().uncompressedSize);
+            const auto& h = header.value();
+            if (h.compressedSize <=
+                    std::numeric_limits<uint64_t>::max() - compression::CompressionHeader::SIZE &&
+                static_cast<uint64_t>(diskSize) ==
+                    compression::CompressionHeader::SIZE + h.compressedSize &&
+                h.uncompressedSize <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                result.compressedBlocks++;
+                return static_cast<int64_t>(h.uncompressedSize);
+            }
         }
     }
     result.uncompressedBlocks++;

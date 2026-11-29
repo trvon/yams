@@ -1846,6 +1846,17 @@ if catch2_dep.found()
     install: false,
   )
 
+  compressed_corpus_invariants_catch2_test = executable('compressed_corpus_invariants_catch2_test',
+    files(
+      'unit/storage/compressed_corpus_invariants_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
 #Search submodule tests
 #Migrated from GTest as part of yams - 3s4 / yams - 1yq
   catch2_test_table += [{
@@ -3681,6 +3692,12 @@ if catch2_dep.found()
     args: ['~[slow]'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 300
+  )
+
+  test('compressed_corpus_invariants', compressed_corpus_invariants_catch2_test,
+    suite: ['catch2', 'unit', 'storage', 'concurrency'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 180
   )
 
   test('storage_submodule_slow', catch2_storage_submodule_exe,

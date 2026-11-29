@@ -1850,7 +1850,7 @@ RepairOperationResult RepairService::runRepairOperation(OnDemandRepairOperation 
         case OnDemandRepairOperation::Topology:
             return rebuildTopologyArtifacts(request, progress);
         case OnDemandRepairOperation::Optimize:
-            return optimizeDatabase(request.dryRun, request.verbose, progress);
+            return optimizeDatabase(request.dryRun, request.verbose, progress, cancelRequested);
     }
     RepairOperationResult result;
     result.operation = "unknown";
@@ -4229,18 +4229,23 @@ RepairOperationResult RepairService::generateMissingEmbeddings(const RepairReque
 }
 
 RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
-                                                      ProgressFn progress) {
+                                                      ProgressFn progress,
+                                                      std::atomic<bool>* cancelRequested) {
+    (void)verbose;
     RepairOperationResult result;
     result.operation = "optimize";
 
     namespace fs = std::filesystem;
     fs::path dbPath = cfg_.dataDir / "yams.db";
     fs::path vecDbPath = cfg_.dataDir / "vectors.db";
+    fs::path refsDbPath = cfg_.dataDir / "storage" / "refs.db";
 
     int dbCount = 0;
     if (fs::exists(dbPath))
         dbCount++;
     if (fs::exists(vecDbPath))
+        dbCount++;
+    if (fs::exists(refsDbPath))
         dbCount++;
 
     if (dbCount == 0) {
@@ -4317,10 +4322,324 @@ RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
         return ok;
     };
 
+    auto optimizeRefsDb = [&](const fs::path& path) {
+        constexpr const char* label = "storage/refs.db";
+        sqlite3* db = nullptr;
+        if (sqlite3_open_v2(path.string().c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) !=
+            SQLITE_OK) {
+            failMsg += std::string(label) + ": failed to open; ";
+            if (db)
+                sqlite3_close(db);
+            return false;
+        }
+        struct DbGuard {
+            sqlite3* handle;
+            ~DbGuard() {
+                if (handle) {
+                    sqlite3_progress_handler(handle, 0, nullptr, nullptr);
+                    sqlite3_close_v2(handle);
+                }
+            }
+        } dbGuard{db};
+        sqlite3_busy_timeout(db, 5000);
+
+        auto emit = [&](std::string phase, std::string message) {
+            if (!progress)
+                return;
+            RepairEvent ev;
+            ev.operation = "optimize";
+            ev.phase = std::move(phase);
+            ev.processed = result.processed;
+            ev.succeeded = succeeded;
+            ev.failed = result.failed;
+            ev.message = std::string(label) + ": " + message;
+            progress(ev);
+        };
+
+        auto queryInt64 = [&](const char* sql) -> std::optional<std::int64_t> {
+            sqlite3_stmt* stmt = nullptr;
+            if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+                return std::nullopt;
+            }
+            std::optional<std::int64_t> out;
+            if (sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) != SQLITE_NULL) {
+                out = sqlite3_column_int64(stmt, 0);
+            }
+            sqlite3_finalize(stmt);
+            return out;
+        };
+
+        auto tableExists = [&](const char* name) -> bool {
+            sqlite3_stmt* stmt = nullptr;
+            if (sqlite3_prepare_v2(
+                    db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", -1,
+                    &stmt, nullptr) != SQLITE_OK) {
+                return false;
+            }
+            sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC);
+            const bool exists = (sqlite3_step(stmt) == SQLITE_ROW);
+            sqlite3_finalize(stmt);
+            return exists;
+        };
+
+        auto hasAnyRow = [&](const char* sql) -> bool {
+            sqlite3_stmt* stmt = nullptr;
+            if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+                return false;
+            }
+            const bool found = (sqlite3_step(stmt) == SQLITE_ROW);
+            sqlite3_finalize(stmt);
+            return found;
+        };
+
+        auto execSql = [&](const char* sql, bool recordFailure = true,
+                           const char* errLabel = nullptr) -> bool {
+            char* errMsg = nullptr;
+            const int rc = sqlite3_exec(db, sql, nullptr, nullptr, &errMsg);
+            if (rc == SQLITE_OK) {
+                return true;
+            }
+            std::string error = errMsg ? errMsg : sqlite3_errmsg(db);
+            sqlite3_free(errMsg);
+            if (recordFailure) {
+                failMsg += std::string(label) + ": " + (errLabel ? errLabel : sql) +
+                           " failed: " + error + "; ";
+            }
+            return false;
+        };
+
+        // 1. Prune bloated ref_audit_log and committed ref_transaction_ops/ref_transactions
+        //    via DROP+CREATE inside a transaction (never DELETE over millions of rows).
+        const bool hasAuditLog = tableExists("ref_audit_log");
+        const bool hasTxns = tableExists("ref_transactions");
+        const bool hasTxnOps = tableExists("ref_transaction_ops");
+
+        const bool preHasAudit = hasAuditLog && hasAnyRow("SELECT 1 FROM ref_audit_log LIMIT 1");
+        const bool preHasTxns = hasTxns && hasAnyRow("SELECT 1 FROM ref_transactions LIMIT 1");
+        const bool preHasOps = hasTxnOps && hasAnyRow("SELECT 1 FROM ref_transaction_ops LIMIT 1");
+        const bool preHasPending =
+            preHasTxns &&
+            hasAnyRow("SELECT 1 FROM ref_transactions WHERE state = 'PENDING' LIMIT 1");
+
+        bool pruneOk = true;
+        if (preHasAudit || (!preHasPending && (preHasTxns || preHasOps))) {
+            emit("repairing", "pruning audit and transaction logs");
+            const bool fkWasOn = queryInt64("PRAGMA foreign_keys").value_or(1) != 0;
+            struct ForeignKeysRestore {
+                sqlite3* handle;
+                bool restore;
+                ~ForeignKeysRestore() {
+                    if (restore && handle) {
+                        sqlite3_exec(handle, "PRAGMA foreign_keys = ON", nullptr, nullptr, nullptr);
+                    }
+                }
+            } fkRestore{db, fkWasOn};
+
+            if (fkWasOn) {
+                execSql("PRAGMA foreign_keys = OFF", false);
+            }
+
+            if (execSql("BEGIN IMMEDIATE", true, "begin prune transaction")) {
+                bool prunedAudit = false;
+                bool prunedTxns = false;
+
+                if (hasAuditLog && hasAnyRow("SELECT 1 FROM ref_audit_log LIMIT 1")) {
+                    pruneOk = execSql(
+                        R"(
+                            DROP TABLE IF EXISTS ref_audit_log;
+                            CREATE TABLE ref_audit_log (
+                                log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                timestamp INTEGER NOT NULL,
+                                operation TEXT NOT NULL,
+                                block_hash TEXT,
+                                old_value INTEGER,
+                                new_value INTEGER,
+                                transaction_id INTEGER,
+                                details TEXT
+                            );
+                            CREATE INDEX IF NOT EXISTS idx_audit_timestamp
+                                ON ref_audit_log(timestamp);
+                            CREATE INDEX IF NOT EXISTS idx_audit_block
+                                ON ref_audit_log(block_hash);
+                        )",
+                        true, "prune ref_audit_log");
+                    prunedAudit = pruneOk;
+                }
+
+                if (pruneOk && (hasTxns || hasTxnOps)) {
+                    const bool txnNonEmpty =
+                        hasTxns && hasAnyRow("SELECT 1 FROM ref_transactions LIMIT 1");
+                    const bool opsNonEmpty =
+                        hasTxnOps && hasAnyRow("SELECT 1 FROM ref_transaction_ops LIMIT 1");
+                    const bool hasPending =
+                        txnNonEmpty &&
+                        hasAnyRow("SELECT 1 FROM ref_transactions WHERE state = 'PENDING' LIMIT 1");
+                    if (!hasPending && (txnNonEmpty || opsNonEmpty)) {
+                        pruneOk = execSql(
+                            R"(
+                                DROP TABLE IF EXISTS ref_transaction_ops;
+                                DROP TABLE IF EXISTS ref_transactions;
+                                CREATE TABLE ref_transactions (
+                                    transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                    start_timestamp INTEGER NOT NULL,
+                                    commit_timestamp INTEGER,
+                                    state TEXT NOT NULL DEFAULT 'PENDING',
+                                    description TEXT,
+                                    CHECK (state IN ('PENDING', 'COMMITTED', 'ROLLED_BACK'))
+                                );
+                                CREATE TABLE ref_transaction_ops (
+                                    op_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                    transaction_id INTEGER NOT NULL,
+                                    block_hash TEXT NOT NULL,
+                                    operation TEXT NOT NULL,
+                                    delta INTEGER NOT NULL DEFAULT 1,
+                                    block_size INTEGER,
+                                    timestamp INTEGER NOT NULL,
+                                    FOREIGN KEY (transaction_id)
+                                        REFERENCES ref_transactions(transaction_id),
+                                    CHECK (operation IN ('INCREMENT', 'DECREMENT')),
+                                    CHECK (delta > 0)
+                                );
+                                CREATE INDEX IF NOT EXISTS idx_transaction_ops
+                                    ON ref_transaction_ops(transaction_id);
+                            )",
+                            true, "prune ref_transactions/ref_transaction_ops");
+                        prunedTxns = pruneOk;
+                    }
+                }
+
+                if (pruneOk) {
+                    if (execSql("COMMIT", true, "commit prune transaction")) {
+                        spdlog::info("[Optimize] {} pruned audit_log={} transaction_logs={}", label,
+                                     prunedAudit, prunedTxns);
+                    } else {
+                        if (sqlite3_get_autocommit(db) == 0) {
+                            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+                        }
+                        pruneOk = false;
+                    }
+                } else if (sqlite3_get_autocommit(db) == 0) {
+                    sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+                }
+            } else {
+                pruneOk = false;
+            }
+        }
+
+        // 2. Reclaim freed space: incremental_vacuum when auto_vacuum == INCREMENTAL (2);
+        //    otherwise upgrade to INCREMENTAL + VACUUM when shouldVacuumSqlite & space checks pass.
+        const auto autoVacuum = queryInt64("PRAGMA auto_vacuum").value_or(0);
+        if (autoVacuum == 2) {
+            emit("repairing", "reclaiming free pages (incremental_vacuum)");
+            execSql("PRAGMA incremental_vacuum(4096)", false);
+            execSql("PRAGMA wal_checkpoint(TRUNCATE)", false);
+            spdlog::info("[Optimize] {} incremental_vacuum + WAL truncate completed", label);
+        } else {
+            std::error_code sizeEc;
+            const auto fileBytes = static_cast<std::uint64_t>(fs::file_size(path, sizeEc));
+            const auto pageCount = queryInt64("PRAGMA page_count");
+            const auto freePageCount = queryInt64("PRAGMA freelist_count");
+            const auto pageSize = queryInt64("PRAGMA page_size");
+            const bool canCheckVacuum = !sizeEc && pageCount && freePageCount && pageSize &&
+                                        *pageCount > 0 && *freePageCount >= 0 && *pageSize > 0;
+            bool vacuumed = false;
+            if (canCheckVacuum &&
+                shouldVacuumSqlite(fileBytes, static_cast<std::uint64_t>(*pageCount),
+                                   static_cast<std::uint64_t>(*freePageCount),
+                                   static_cast<std::uint64_t>(*pageSize))) {
+                std::error_code spaceEc;
+                const auto dirSpace = fs::space(path.parent_path(), spaceEc);
+                const std::uint64_t availableBytes =
+                    spaceEc ? 0 : static_cast<std::uint64_t>(dirSpace.available);
+                const std::uint64_t liveBytes =
+                    static_cast<std::uint64_t>(*pageCount - *freePageCount) *
+                    static_cast<std::uint64_t>(*pageSize);
+                std::error_code tempEc;
+                const auto tempDir = fs::temp_directory_path(tempEc);
+                const auto tempSpace = tempEc ? dirSpace : fs::space(tempDir, tempEc);
+                const std::uint64_t tempAvailable =
+                    tempEc ? availableBytes : static_cast<std::uint64_t>(tempSpace.available);
+
+                if (hasSpaceForSqliteVacuum(fileBytes, availableBytes) &&
+                    tempAvailable > liveBytes) {
+                    emit("repairing", "enabling incremental auto_vacuum and compacting");
+                    execSql("PRAGMA temp_store = FILE", false);
+                    execSql("PRAGMA auto_vacuum = INCREMENTAL", false);
+
+                    bool aborted = false;
+                    const auto shouldAbort = [this, cancelRequested]() {
+                        return (cancelRequested &&
+                                cancelRequested->load(std::memory_order_relaxed)) ||
+                               (shutdownState_ &&
+                                !shutdownState_->running.load(std::memory_order_acquire));
+                    };
+                    struct AbortContext {
+                        const decltype(shouldAbort)* shouldAbortFn;
+                        bool* abortedFlag;
+                    } abortCtx{&shouldAbort, &aborted};
+
+                    sqlite3_progress_handler(
+                        db, 1000,
+                        [](void* raw) -> int {
+                            auto* ctx = static_cast<AbortContext*>(raw);
+                            if ((*ctx->shouldAbortFn)()) {
+                                *ctx->abortedFlag = true;
+                                return 1;
+                            }
+                            return 0;
+                        },
+                        &abortCtx);
+
+                    char* errMsg = nullptr;
+                    const int rc = sqlite3_exec(db, "VACUUM", nullptr, nullptr, &errMsg);
+                    sqlite3_progress_handler(db, 0, nullptr, nullptr);
+                    if (rc == SQLITE_OK) {
+                        vacuumed = true;
+                        execSql("PRAGMA wal_checkpoint(TRUNCATE)", false);
+                        spdlog::info("[Optimize] {} upgraded to auto_vacuum=INCREMENTAL and "
+                                     "compacted",
+                                     label);
+                    } else {
+                        std::string error = errMsg ? errMsg : sqlite3_errmsg(db);
+                        sqlite3_free(errMsg);
+                        if (aborted || rc == SQLITE_INTERRUPT) {
+                            spdlog::info("[Optimize] {} VACUUM interrupted by cancellation", label);
+                        } else {
+                            spdlog::warn("[Optimize] {} VACUUM skipped/failed: {}", label, error);
+                        }
+                    }
+                } else {
+                    spdlog::info("[Optimize] {} skipping VACUUM: insufficient free disk space",
+                                 label);
+                }
+            }
+            if (!vacuumed) {
+                emit("repairing", "checkpointing WAL");
+                int walLog = 0, walCkpt = 0;
+                sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_PASSIVE, &walLog,
+                                          &walCkpt);
+                spdlog::info("[Optimize] {} WAL checkpoint: log={} checkpointed={}", label, walLog,
+                             walCkpt);
+            }
+        }
+
+        emit("repairing", "running PRAGMA optimize");
+        const bool ok =
+            pruneOk && execSql("PRAGMA analysis_limit=1000") && execSql("PRAGMA optimize");
+        if (ok) {
+            spdlog::info("[Optimize] {} PRAGMA optimize completed", label);
+            emit("repairing", "optimized");
+        }
+        return ok;
+    };
+
     if (fs::exists(dbPath) && optimizeOne(dbPath, "yams.db")) {
         succeeded++;
     }
     if (fs::exists(vecDbPath) && optimizeOne(vecDbPath, "vectors.db")) {
+        succeeded++;
+    }
+    if (fs::exists(refsDbPath) && optimizeRefsDb(refsDbPath)) {
         succeeded++;
     }
 

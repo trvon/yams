@@ -44,9 +44,12 @@ yams graph ingest --file g.json --json      # Upsert external nodes/edges (prope
 yams graph remove --ns <ns> [--relation r] [--include-foreign-edges]  # Remove one caller namespace
 # graph owns path/tree/topology inspection; retired tree is not top-level
 
-# Agent storage
-yams list --format json        # Scriptable list output
-yams list --show-metadata      # Include metadata for work item
+# Agent storage & scratchpad state (CAS + TTL)
+yams list --format json --latest-per-name        # 1 live head row per key (excludes expired TTL rows)
+yams list --show-metadata --metadata "status=open" # Filter active work items
+yams add - --name "slice:auth" --if-not-exists --ttl 15m --global --metadata "owner=agent-1"  # Atomic lease
+yams add - --name "board/r16" --expect-hash <prev|none> --global                              # Optimistic CAS ref
+yams update --hash <h> --expect-meta status=open --metadata "status=corroborated"             # Atomic state flip
 ```
 
 ## Agent Memory Workflow
@@ -230,6 +233,59 @@ yams list --format json --show-metadata \
 For CLI workflows, `cat` is the inspection/hydration hop and `get -o` is the
 export hop. For MCP workflows, chain `search` to `get` with
 `include_content: true`, as shown below.
+
+## Multi-Agent Scratchpad State (CAS + TTL)
+
+Keep YAMS's CAS blob store immutable for evidence while using SQLite `BEGIN IMMEDIATE` preconditions for race-free multi-agent coordination:
+
+### 1. Atomic Slice Leases (Prevent Cold-Start Herds)
+```bash
+# Fails with Conflict (returning current_hash + owner) if another agent holds an unexpired lease.
+# Expired leases (expires_at <= now) are atomically superseded.
+printf 'owner=agent-1 slice=auth-csrf\n' | yams add - \
+  --name "slice:auth-csrf" --if-not-exists --ttl 15m --global \
+  --metadata "project=app,task=audit-r1,phase=start,owner=agent-1,source=note,status=open"
+```
+On `Conflict`, do not overwrite — immediately claim an unclaimed slice. Note: `--if-not-exists` is an alias for `--expect-hash none` and is mutually exclusive with `--expect-hash`.
+
+### 2. Optimistic CAS Mutable Refs (Single-Page Finding Board)
+```bash
+# 1) Read current board head (latest live version)
+HEAD=$(yams list --latest-per-name --format json --show-metadata \
+  --metadata "task=audit-r1" | jq -r '.documents[] | select(.name=="board/audit-r1") | .hash')
+
+# 2) Update atomically (use --expect-hash none when creating the first board)
+printf '%s\n' "$UPDATED_BOARD" | yams add - \
+  --name "board/audit-r1" --expect-hash "${HEAD:-none}" --global \
+  --metadata "project=app,task=audit-r1,phase=checkpoint,owner=agent-1,source=note,status=open"
+```
+Every prior board version remains immutable in CAS. On `Conflict`, re-read the new head hash, merge your row, and retry.
+
+### 3. Atomic Metadata State Transitions (Stop Pile-Ons)
+```bash
+# Flip a finding from open -> corroborated atomically (fails with Conflict if already flipped)
+yams update --hash <finding-hash> \
+  --expect-meta status=open \
+  --metadata "status=corroborated" \
+  --metadata "corroborators=2" \
+  --metadata "corroborated_by=agent-2"
+
+# Peers list only open findings instead of re-probing already-confirmed ones
+yams list --latest-per-name --format json --show-metadata \
+  --metadata "task=audit-r1" --metadata "status=open"
+```
+Rule of thumb: enforce a **2-agent corroboration cap** (1 discoverer + 1 corroborator -> flip to `status=corroborated` and move on).
+
+### 4. Ephemeral Heartbeats & Outage Notes (`--ttl` + `--latest-per-name`)
+```bash
+# Transient status expires automatically and never pollutes long-term lists
+printf 'target=28787 state=recovering\n' | yams add - \
+  --name "status:target-28787" --ttl 15m --global \
+  --metadata "task=audit-r1,phase=checkpoint,owner=agent-1,source=note"
+
+# Collapse repeated checkpoints to 1 live head row per key (expired rows auto-excluded)
+yams list --latest-per-name --format json --show-metadata --metadata "task=audit-r1"
+```
 
 ## Session Management
 
