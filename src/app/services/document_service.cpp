@@ -298,11 +298,18 @@ public:
             addUnique(docs);
         }
 
-        // Try exact path
+        // Try exact path. An exact path selector identifies one concrete location and must not
+        // fall through to basename/suffix pattern matching that pulls in sibling paths.
         const auto exactRes = repo_.findDocumentByExactPath(query);
         if (exactRes && exactRes.value().has_value()) {
+            const bool hadFileNameMatches = !results.empty();
             std::vector<metadata::DocumentInfo> v = {exactRes.value().value()};
             addUnique(v);
+            const bool isPathSelector =
+                query.find('/') != std::string::npos || query.find('\\') != std::string::npos;
+            if (!hadFileNameMatches || isPathSelector) {
+                return results;
+            }
         }
 
         // Try path patterns
