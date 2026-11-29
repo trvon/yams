@@ -1842,6 +1842,7 @@ struct ErrorResponse {
     ErrorCode code;
     std::string message;
     std::optional<RetryInfo> retry;
+    std::optional<std::string> detailsJson;
 
     template <typename Serializer>
     requires IsSerializer<Serializer>
@@ -1851,6 +1852,11 @@ struct ErrorResponse {
         ser << hasRetry;
         if (hasRetry) {
             retry->serialize(ser);
+        }
+        const bool hasDetails = detailsJson.has_value() && !detailsJson->empty();
+        ser << hasDetails;
+        if (hasDetails) {
+            ser << *detailsJson;
         }
     }
 
@@ -1877,6 +1883,16 @@ struct ErrorResponse {
             if (!retryResult)
                 return retryResult.error();
             res.retry = std::move(retryResult.value());
+        }
+
+        if (auto hasDetailsResult = deser.readBool();
+            hasDetailsResult && hasDetailsResult.value()) {
+            auto detailsResult = deser.readString();
+            if (!detailsResult)
+                return detailsResult.error();
+            if (!detailsResult.value().empty()) {
+                res.detailsJson = std::move(detailsResult.value());
+            }
         }
 
         return res;

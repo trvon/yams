@@ -116,6 +116,7 @@ private:
     bool noSession_{false};
     std::vector<std::string> sessionPatterns_;
     bool jsonOutput_ = false;
+    std::string format_ = "text";
     bool scopeToCwd_{false};
     std::string cwdOverride_;
     std::string extension_;
@@ -278,6 +279,9 @@ public:
         cmd->add_option("--session", sessionOverride_, "Use this session for scoping");
         cmd->add_flag("--no-session", noSession_, "Bypass session scoping");
         cmd->add_flag("--json", jsonOutput_, "Output results as JSON");
+        cmd->add_option("--format", format_, "Output format: text, json")
+            ->default_val("text")
+            ->check(CLI::IsMember({"text", "json"}));
         cmd->add_option("--cwd", cwdOverride_,
                         "Scope grep to a directory (default: current working directory)")
             ->expected(0, 1);
@@ -302,6 +306,9 @@ public:
             "Disable automatic live fallback when a scoped repo index is stale");
 
         cmd->callback([this, cmd]() {
+            if (format_ == "json") {
+                jsonOutput_ = true;
+            }
             if (pattern_.empty() && !paths_.empty()) {
                 pattern_ = paths_.front();
                 paths_.erase(paths_.begin());

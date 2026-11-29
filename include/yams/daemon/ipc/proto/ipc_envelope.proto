@@ -367,6 +367,7 @@ message ErrorResponse {
   uint32 code = 1;
   string message = 2;
   RetryInfo retry = 3;
+  string details_json = 4;
 }
 message PongResponse { uint64 server_time_ns = 1; int64 round_trip_ms = 2; }
 

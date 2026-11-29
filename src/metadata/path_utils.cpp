@@ -11,18 +11,22 @@ namespace {
 std::string normalizeSlashes(const std::string& path) {
     std::string result = path;
     std::replace(result.begin(), result.end(), '\\', '/');
-    // Remove redundant './' segments and resolve symlinks using weakly_canonical.
-    // This ensures paths under symlinked directories (e.g., /var -> /private/var on macOS)
-    // are stored consistently in canonical form.
+    // Remove redundant './' segments and resolve symlinks for absolute paths using
+    // weakly_canonical. Relative paths (including logical --name values such as "r19/swarm12/x")
+    // must not be passed to weakly_canonical, which prepends the process working directory.
     try {
         std::filesystem::path p(result);
         auto norm = p.lexically_normal();
         if (!norm.empty()) {
-            // Try to canonicalize (resolve symlinks)
-            std::error_code ec;
-            auto canonical = std::filesystem::weakly_canonical(norm, ec);
-            if (!ec && !canonical.empty()) {
-                result = canonical.generic_string();
+            if (norm.is_absolute()) {
+                // Try to canonicalize (resolve symlinks, e.g., /var -> /private/var on macOS)
+                std::error_code ec;
+                auto canonical = std::filesystem::weakly_canonical(norm, ec);
+                if (!ec && !canonical.empty()) {
+                    result = canonical.generic_string();
+                } else {
+                    result = norm.generic_string();
+                }
             } else {
                 result = norm.generic_string();
             }

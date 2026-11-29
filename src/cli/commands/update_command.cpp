@@ -5,6 +5,7 @@
 #include <sstream>
 #include <tuple>
 #include <yams/cli/commands/update_command.h>
+#include <yams/cli/metadata_arg_parser.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
 #include <yams/metadata/query_helpers.h>
@@ -27,82 +28,9 @@ namespace yams::cli {
 
 using json = nlohmann::json;
 
-namespace {
-
-bool isValidMetadataKeyChar(char ch) {
-    const bool isAlpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
-    const bool isDigit = (ch >= '0' && ch <= '9');
-    return isAlpha || isDigit || ch == '_' || ch == '.' || ch == ':' || ch == '/' || ch == '-';
-}
-
-// If `raw` starting at `pos` (after skipping optional leading ASCII spaces/tabs) begins with a
-// valid non-empty metadata key (`[A-Za-z0-9_.:/-]+`) immediately followed by `=`, writes the key
-// bounds `[keyStart, eqPos)` and returns true.
-bool matchMetadataKeyPrefix(std::string_view raw, size_t pos, size_t& keyStart, size_t& eqPos) {
-    while (pos < raw.size() && (raw[pos] == ' ' || raw[pos] == '\t')) {
-        ++pos;
-    }
-    const size_t start = pos;
-    while (pos < raw.size() && isValidMetadataKeyChar(raw[pos])) {
-        ++pos;
-    }
-    if (pos == start || pos >= raw.size() || raw[pos] != '=') {
-        return false;
-    }
-    keyStart = start;
-    eqPos = pos;
-    return true;
-}
-
-} // namespace
-
 Result<std::vector<std::pair<std::string, std::string>>>
 parseUpdateMetadataArgs(const std::vector<std::string>& rawArgs, std::string_view flagName) {
-    std::vector<std::pair<std::string, std::string>> parsed;
-    parsed.reserve(rawArgs.size());
-
-    for (const auto& raw : rawArgs) {
-        std::string_view view(raw);
-        size_t keyStart = 0;
-        size_t eqPos = 0;
-        if (!matchMetadataKeyPrefix(view, 0, keyStart, eqPos)) {
-            return Error{ErrorCode::InvalidArgument,
-                         std::string(flagName) + " entries must be formatted as key=value: " + raw};
-        }
-
-        while (true) {
-            const std::string key(view.substr(keyStart, eqPos - keyStart));
-            const size_t valueStart = eqPos + 1;
-
-            size_t scan = valueStart;
-            size_t nextKeyStart = 0;
-            size_t nextEqPos = 0;
-            size_t valueEnd = view.size();
-            bool hasNext = false;
-
-            while (scan < view.size()) {
-                const size_t commaPos = view.find(',', scan);
-                if (commaPos == std::string_view::npos) {
-                    break;
-                }
-                if (matchMetadataKeyPrefix(view, commaPos + 1, nextKeyStart, nextEqPos)) {
-                    valueEnd = commaPos;
-                    hasNext = true;
-                    break;
-                }
-                scan = commaPos + 1;
-            }
-
-            parsed.emplace_back(key, std::string(view.substr(valueStart, valueEnd - valueStart)));
-            if (!hasNext) {
-                break;
-            }
-            keyStart = nextKeyStart;
-            eqPos = nextEqPos;
-        }
-    }
-
-    return parsed;
+    return parseMetadataArgs(rawArgs, flagName);
 }
 
 std::string UpdateCommand::getName() const {
@@ -138,6 +66,9 @@ void UpdateCommand::registerCommand(CLI::App& app, YamsCLI* cli) {
 
     // Flags
     cmd->add_flag("-v,--verbose", verbose_, "Enable verbose output");
+    cmd->add_option("--format", format_, "Output format: text, json")
+        ->default_val("text")
+        ->check(CLI::IsMember({"text", "json"}));
     cmd->add_flag("--latest", latest_, "When multiple matches, pick the latest");
     cmd->add_flag("--oldest", oldest_, "When multiple matches, pick the oldest");
     cmd->add_flag("--no-session", noSession_, "Bypass session scoping for name resolution");
@@ -146,6 +77,9 @@ void UpdateCommand::registerCommand(CLI::App& app, YamsCLI* cli) {
     cmd->callback([this]() {
         if (latest_ && oldest_) {
             throw CLI::ValidationError("update", "--latest and --oldest are mutually exclusive");
+        }
+        if (format_ == "json" && cli_) {
+            cli_->setJsonOutput(true);
         }
         cli_->setPendingCommand(this);
     });
@@ -297,8 +231,11 @@ Result<void> UpdateCommand::execute() {
                     }
                     break; // timeout or non-transient
                 }
-                if (last_err.code == ErrorCode::Conflict ||
-                    yams::cli::is_transport_failure(last_err)) {
+                if (last_err.code == ErrorCode::Conflict) {
+                    emitConflictJsonIfNeeded(last_err);
+                    return last_err;
+                }
+                if (yams::cli::is_transport_failure(last_err)) {
                     return last_err;
                 }
             } catch (const std::exception& e) {
@@ -393,8 +330,11 @@ boost::asio::awaitable<Result<void>> UpdateCommand::executeAsync() {
                     co_return r.error();
                 co_return Result<void>();
             }
-            if (result.error().code == ErrorCode::Conflict ||
-                yams::cli::is_transport_failure(result.error())) {
+            if (result.error().code == ErrorCode::Conflict) {
+                emitConflictJsonIfNeeded(result.error());
+                co_return result.error();
+            }
+            if (yams::cli::is_transport_failure(result.error())) {
                 co_return result.error();
             }
             spdlog::warn("Update: daemon unavailable or failed ({}); using local path.",
@@ -406,6 +346,28 @@ boost::asio::awaitable<Result<void>> UpdateCommand::executeAsync() {
     } catch (const std::exception& e) {
         co_return Error{ErrorCode::Unknown, std::string("Unexpected error: ") + e.what()};
     }
+}
+
+void UpdateCommand::emitConflictJsonIfNeeded(const Error& err) const {
+    if (!cli_ || !cli_->getJsonOutput() || err.code != ErrorCode::Conflict) {
+        return;
+    }
+    json output{{"success", false}, {"code", "conflict"}, {"error", err.message}};
+    if (err.detailsJson.has_value() && !err.detailsJson->empty()) {
+        const auto parsed = json::parse(*err.detailsJson, nullptr, false);
+        if (parsed.is_object()) {
+            if (parsed.contains("current_hash")) {
+                output["current_hash"] = parsed["current_hash"];
+            }
+            if (parsed.contains("current_version")) {
+                output["current_version"] = parsed["current_version"];
+            }
+            if (parsed.contains("current_metadata")) {
+                output["current_metadata"] = parsed["current_metadata"];
+            }
+        }
+    }
+    std::cout << output.dump(2) << std::endl;
 }
 
 Result<void> UpdateCommand::executeLocal() {
@@ -558,6 +520,7 @@ Result<void> UpdateCommand::executeLocal() {
         }
         auto casResult = metadataRepo->setMetadataBatchCas(docId, casUpdates, parsedExpect);
         if (!casResult) {
+            emitConflictJsonIfNeeded(casResult.error());
             return casResult.error();
         }
         for (const auto& update : parsedUpdates) {

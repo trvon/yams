@@ -123,6 +123,7 @@ private:
     bool showHash_ = false;
     bool verbose_ = false;
     bool jsonOutput_ = false;
+    std::string format_ = "text";
     bool symbolRank_ = true; // Accepted for script compatibility; ignored since v0.20
     std::string hashQuery_;
 
@@ -1023,6 +1024,9 @@ public:
         cmd->add_flag("--show-hash", showHash_, "Show document hashes in results");
         cmd->add_flag("-v,--verbose", verbose_, "Show detailed information including full hashes");
         cmd->add_flag("--json", jsonOutput_, "Output results in JSON format");
+        cmd->add_option("--format", format_, "Output format: text, json")
+            ->default_val("text")
+            ->check(CLI::IsMember({"text", "json"}));
         // Symbol ranking was removed in v0.20; the flags stay accepted (hidden) so existing
         // scripts keep working.
         cmd->add_flag("--symbol-rank,--no-symbol-rank", symbolRank_)->group("");
@@ -1117,7 +1121,7 @@ public:
 
         try {
             invocationCwd_ = invocationCwdForCli();
-            jsonOutput_ = jsonOutput_ || (cli_ && cli_->getJsonOutput());
+            jsonOutput_ = jsonOutput_ || format_ == "json" || (cli_ && cli_->getJsonOutput());
             // Resolve base query from flags/stdin/file
             if (query_.empty()) {
                 if (!queryFile_.empty() && queryFile_ != "-") {
@@ -1410,7 +1414,7 @@ public:
 
     boost::asio::awaitable<Result<void>> executeAsync() override {
         OutputBudget outputBudget(std::cout, cli_ ? cli_->outputBudgetChars() : 0);
-        jsonOutput_ = jsonOutput_ || (cli_ && cli_->getJsonOutput());
+        jsonOutput_ = jsonOutput_ || format_ == "json" || (cli_ && cli_->getJsonOutput());
         const bool cliOneShot = yams::cli::cli_one_shot_enabled();
 
         // Build normalized arguments (copy of execute() preamble)

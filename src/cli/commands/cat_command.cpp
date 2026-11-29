@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 #include <cctype>
 #include <filesystem>
@@ -37,6 +38,7 @@ public:
         selector->require_option(1, 1);
         selector->add_option("target", target_, "Document hash or path to display")
             ->type_name("HASH|PATH");
+        selector->add_option("--name", name_, "Document name or path to display");
         selector->add_option("--hash", hash_, "Document hash or unambiguous hash prefix")
             ->check(CLI::Validator(
                 [](const std::string& value) {
@@ -55,6 +57,10 @@ public:
 
         // Add flag for raw content output
         cmd->add_flag("--raw", raw_, "Output raw content without text extraction");
+        cmd->add_flag("--json", jsonOutput_, "Output document content and metadata as JSON");
+        cmd->add_option("--format", format_, "Output format: raw, text, json")
+            ->default_val("raw")
+            ->check(CLI::IsMember({"raw", "text", "json"}));
         cmd->add_option("--max-bytes", maxBytes_, "Maximum content bytes to output (0: unlimited)")
             ->check(CLI::NonNegativeNumber);
         registerContentSliceOptions(*cmd, slice_);
@@ -72,7 +78,8 @@ public:
     }
 
     Result<void> execute() override {
-        OutputBudget outputBudget(std::cout, cli_ ? cli_->outputBudgetChars() : 0);
+        const bool jsonMode = jsonOutput_ || format_ == "json" || (cli_ && cli_->getJsonOutput());
+        OutputBudget outputBudget(std::cout, cli_ && !jsonMode ? cli_->outputBudgetChars() : 0);
         YAMS_ZONE_SCOPED_N("CatCommand::execute");
 
         try {
@@ -123,7 +130,17 @@ public:
                 } else {
                     content.assign(std::istreambuf_iterator<char>(file), {});
                 }
-                std::cout << sliceContent(content, slice_, maxBytes_);
+                const auto sliced = sliceContent(content, slice_, maxBytes_);
+                if (jsonMode) {
+                    nlohmann::json out{{"hash", ""},
+                                       {"name", name_},
+                                       {"content", sliced},
+                                       {"size", sliced.size()}};
+                    std::cout << out.dump(2, ' ', false, nlohmann::json::error_handler_t::replace)
+                              << '\n';
+                } else {
+                    std::cout << sliced;
+                }
                 return Result<void>();
             };
 
@@ -132,8 +149,17 @@ public:
                     return Error{ErrorCode::NotFound, "Document content not found"};
                 }
                 const auto content = sliceContent(resp.content, slice_, maxBytes_);
-                std::cout.write(content.data(), static_cast<std::streamsize>(content.size()));
-                noteOutputResult(std::cout);
+                if (jsonMode) {
+                    nlohmann::json out{{"hash", resp.hash},
+                                       {"name", resp.name.empty() ? name_ : resp.name},
+                                       {"content", content},
+                                       {"size", content.size()}};
+                    std::cout << out.dump(2, ' ', false, nlohmann::json::error_handler_t::replace)
+                              << '\n';
+                } else {
+                    std::cout.write(content.data(), static_cast<std::streamsize>(content.size()));
+                    noteOutputResult(std::cout);
+                }
                 return Result<void>();
             };
 
@@ -203,7 +229,9 @@ private:
     std::string target_;
     ContentSliceOptions slice_;
     std::uint64_t maxBytes_{0};
-    bool raw_ = false;       // Flag to output raw content without text extraction
+    bool raw_ = false; // Flag to output raw content without text extraction
+    bool jsonOutput_ = false;
+    std::string format_ = "raw";
     bool getLatest_ = false; // When ambiguous, select newest
     bool getOldest_ = false; // When ambiguous, select oldest
 };

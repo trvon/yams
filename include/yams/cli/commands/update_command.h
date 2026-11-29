@@ -55,6 +55,7 @@ public:
 
 private:
     Result<void> executeLocal();
+    void emitConflictJsonIfNeeded(const Error& err) const;
     YamsCLI* cli_ = nullptr;
     std::string hash_;
     std::string name_;
@@ -66,6 +67,7 @@ private:
     bool latest_ = false;
     bool oldest_ = false;
     bool noSession_ = false;
+    std::string format_ = "text";
 
     // Dependencies for testing
     std::shared_ptr<metadata::MetadataRepository> metadataRepo_;

@@ -5934,7 +5934,7 @@ TEST_CASE("MetadataRepository: insertDocumentWithMetadataCas enforces if-not-exi
         doc1, {{"owner", MetadataValue("agent-a")}}, "none");
     REQUIRE(id1.has_value());
 
-    // 2. Second --if-not-exists conflicts and reports current hash + owner
+    // 2. Second --if-not-exists conflicts and reports current hash + owner + structured head state
     auto docConflict = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-v1b");
     auto resConflict = fix.repository_->insertDocumentWithMetadataCas(
         docConflict, {{"owner", MetadataValue("agent-b")}}, "none");
@@ -5942,6 +5942,13 @@ TEST_CASE("MetadataRepository: insertDocumentWithMetadataCas enforces if-not-exi
     CHECK(resConflict.error().code == ErrorCode::Conflict);
     CHECK(resConflict.error().message.find("hash-cas-v1") != std::string::npos);
     CHECK(resConflict.error().message.find("owner=agent-a") != std::string::npos);
+    REQUIRE(resConflict.error().detailsJson.has_value());
+    {
+        const auto details = nlohmann::json::parse(*resConflict.error().detailsJson);
+        CHECK(details.at("current_hash").get<std::string>() == "hash-cas-v1");
+        CHECK(details.at("current_version").get<int64_t>() >= 1);
+        CHECK(details.at("current_metadata").at("owner").get<std::string>() == "agent-a");
+    }
 
     // 3. Stale --expect-hash conflicts
     auto docStale = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-stale");
@@ -5949,6 +5956,12 @@ TEST_CASE("MetadataRepository: insertDocumentWithMetadataCas enforces if-not-exi
         docStale, {{"owner", MetadataValue("agent-b")}}, "wrong-hash");
     REQUIRE_FALSE(resStale.has_value());
     CHECK(resStale.error().code == ErrorCode::Conflict);
+    REQUIRE(resStale.error().detailsJson.has_value());
+    {
+        const auto details = nlohmann::json::parse(*resStale.error().detailsJson);
+        CHECK(details.at("current_hash").get<std::string>() == "hash-cas-v1");
+        CHECK(details.at("current_metadata").at("owner").get<std::string>() == "agent-a");
+    }
 
     // 4. Matching --expect-hash advances head
     auto doc2 = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-v2");
@@ -5989,12 +6002,21 @@ TEST_CASE("MetadataRepository: setMetadataBatchCas enforces expected metadata at
     REQUIRE(status1.value().has_value());
     CHECK(status1.value()->asString() == "claimed");
 
-    // Mismatched expectation fails with Conflict and leaves metadata unchanged
+    // Mismatched expectation fails with Conflict, returns current head state, and leaves metadata
+    // unchanged
     auto conflict = fix.repository_->setMetadataBatchCas(
         id.value(), {{"status", MetadataValue("done")}, {"owner", MetadataValue("agent-c")}},
         {{"status", "open"}});
     REQUIRE_FALSE(conflict.has_value());
     CHECK(conflict.error().code == ErrorCode::Conflict);
+    REQUIRE(conflict.error().detailsJson.has_value());
+    {
+        const auto details = nlohmann::json::parse(*conflict.error().detailsJson);
+        CHECK(details.at("current_hash").get<std::string>() == "hash-meta-cas-1");
+        CHECK(details.contains("current_version"));
+        CHECK(details.at("current_metadata").at("status").get<std::string>() == "claimed");
+        CHECK(details.at("current_metadata").at("owner").get<std::string>() == "agent-b");
+    }
 
     auto statusAfter = fix.repository_->getMetadata(id.value(), "status");
     REQUIRE(statusAfter.has_value());
@@ -6890,5 +6912,119 @@ TEST_CASE("MetadataRepository shared-hash expires_at never expires permanent doc
         REQUIRE(afterShorter.value().has_value());
         REQUIRE(afterShorter.value()->expiresAt.has_value());
         CHECK(*afterShorter.value()->expiresAt == longExpiry);
+    }
+}
+
+TEST_CASE("MetadataRepository::countDocuments matches filtered queryDocuments",
+          "[metadata][repository][count][catch2]") {
+    MetadataRepositoryFixture fix;
+
+    auto makeDoc = [](const std::string& path, const std::string& name, const std::string& mime,
+                      const std::string& hash) {
+        DocumentInfo doc;
+        doc.filePath = path;
+        doc.fileName = name;
+        doc.fileExtension = ".txt";
+        doc.fileSize = 42;
+        doc.sha256Hash = hash;
+        doc.mimeType = mime;
+        const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+        doc.createdTime = now;
+        doc.modifiedTime = now;
+        doc.indexedTime = now;
+        populatePathDerivedFields(doc);
+        return doc;
+    };
+
+    auto id1 = fix.repository_->insertDocumentWithMetadata(
+        makeDoc("/docs/alpha.txt", "alpha.txt", "text/plain", std::string(64, '1')),
+        {{"tag:work", MetadataValue("work")},
+         {"tag:urgent", MetadataValue("urgent")},
+         {"owner", MetadataValue("alice")}});
+    REQUIRE(id1.has_value());
+
+    auto id2 = fix.repository_->insertDocumentWithMetadata(
+        makeDoc("/docs/beta.md", "beta.md", "text/markdown", std::string(64, '2')),
+        {{"tag:work", MetadataValue("work")}, {"owner", MetadataValue("bob")}});
+    REQUIRE(id2.has_value());
+
+    auto id3 = fix.repository_->insertDocumentWithMetadata(
+        makeDoc("/notes/gamma.txt", "gamma.txt", "text/plain", std::string(64, '3')),
+        {{"tag:personal", MetadataValue("personal")}, {"owner", MetadataValue("alice")}});
+    REQUIRE(id3.has_value());
+
+    // Add a second version at the same path /docs/alpha.txt to test currentPathsOnly
+    auto id4 = fix.repository_->insertDocumentWithMetadata(
+        makeDoc("/docs/alpha.txt", "alpha.txt", "text/plain", std::string(64, '4')),
+        {{"tag:work", MetadataValue("work")}, {"owner", MetadataValue("alice")}});
+    REQUIRE(id4.has_value());
+
+    auto checkMatchesQuery = [&](const DocumentQueryOptions& opts) {
+        auto fullOpts = opts;
+        fullOpts.limit = 0;
+        fullOpts.offset = 0;
+        auto docsRes = fix.repository_->queryDocuments(fullOpts);
+        REQUIRE(docsRes.has_value());
+
+        auto pagedOpts = opts;
+        pagedOpts.limit = 1;
+        pagedOpts.offset = 1;
+        auto countRes = fix.repository_->countDocuments(pagedOpts);
+        REQUIRE(countRes.has_value());
+        CHECK(countRes.value() == static_cast<int64_t>(docsRes.value().size()));
+        return countRes.value();
+    };
+
+    SECTION("Unfiltered and path prefix") {
+        DocumentQueryOptions all;
+        CHECK(checkMatchesQuery(all) >= 4);
+
+        DocumentQueryOptions prefix;
+        prefix.pathPrefix = "/docs";
+        prefix.prefixIsDirectory = true;
+        CHECK(checkMatchesQuery(prefix) == 3);
+    }
+
+    SECTION("MIME filter") {
+        DocumentQueryOptions mimeOpts;
+        mimeOpts.mimeType = "text/markdown";
+        CHECK(checkMatchesQuery(mimeOpts) == 1);
+    }
+
+    SECTION("Tag filters") {
+        DocumentQueryOptions oneTag;
+        oneTag.tags = {"work"};
+        CHECK(checkMatchesQuery(oneTag) == 3);
+
+        DocumentQueryOptions allTags;
+        allTags.tags = {"work", "urgent"};
+        CHECK(checkMatchesQuery(allTags) == 1);
+    }
+
+    SECTION("Metadata filters") {
+        DocumentQueryOptions metaOpts;
+        metaOpts.metadataFilters = {{"owner", "alice"}};
+        CHECK(checkMatchesQuery(metaOpts) == 3);
+    }
+
+    SECTION("Latest-per-name (currentPathsOnly)") {
+        DocumentQueryOptions latest;
+        latest.usePathLocations = true;
+        latest.currentPathsOnly = true;
+        latest.pathPrefix = "/docs";
+        latest.prefixIsDirectory = true;
+        CHECK(checkMatchesQuery(latest) == 2);
+    }
+
+    SECTION("Chunked documentIds (>350) deduplicates and sums across chunks") {
+        DocumentQueryOptions chunked;
+        chunked.usePathLocations = true;
+        chunked.documentIds.push_back(id1.value());
+        chunked.documentIds.push_back(id2.value());
+        chunked.documentIds.push_back(id1.value()); // duplicate
+        for (int64_t fakeId = 100000; fakeId < 100360; ++fakeId) {
+            chunked.documentIds.push_back(fakeId);
+        }
+        CHECK(checkMatchesQuery(chunked) == 2);
     }
 }

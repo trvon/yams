@@ -155,6 +155,9 @@ template <> struct ProtoBinding<ErrorResponse> {
             retry->set_retry_after_ms(er.retry->retryAfterMs);
             retry->set_reason(yams::common::sanitizeUtf8(er.retry->reason));
         }
+        if (er.detailsJson.has_value() && !er.detailsJson->empty()) {
+            pe->set_details_json(yams::common::sanitizeUtf8(*er.detailsJson));
+        }
     }
     static ErrorResponse get(const Envelope& env) {
         ErrorResponse er{};
@@ -163,6 +166,9 @@ template <> struct ProtoBinding<ErrorResponse> {
         if (env.error().has_retry()) {
             er.retry = ErrorResponse::RetryInfo{env.error().retry().retry_after_ms(),
                                                 env.error().retry().reason()};
+        }
+        if (!env.error().details_json().empty()) {
+            er.detailsJson = env.error().details_json();
         }
         return er;
     }

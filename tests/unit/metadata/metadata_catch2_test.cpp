@@ -137,6 +137,14 @@ TEST_CASE("Query helpers fall back to LIKE when contains pattern has no basename
     CHECK_FALSE((opts.containsUsesFts));
 }
 
+TEST_CASE("Query helpers preserve multi-segment suffix patterns", "[metadata][query_helpers]") {
+    auto opts = buildQueryOptionsForSqlLikePattern("%/a/b/c");
+    REQUIRE((opts.containsFragment.has_value()));
+    CHECK((*opts.containsFragment == "/a/b/c"));
+    CHECK((opts.containsUsesFts));
+    CHECK_FALSE((opts.likePattern.has_value()));
+}
+
 // ============================================================================
 // SqlBuildSelectTest - buildSelect function
 // ============================================================================

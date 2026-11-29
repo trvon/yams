@@ -137,6 +137,11 @@ public:
      */
     bool getJsonOutput() const { return jsonOutput_; }
 
+    /**
+     * Set JSON output flag (e.g. when a subcommand receives --format json)
+     */
+    void setJsonOutput(bool enabled) { jsonOutput_ = enabled; }
+
     void registerReadOptions(CLI::App& command);
     std::size_t outputBudgetChars() const { return retrievalOutputConfig_.budgetChars; }
     bool getQuiet() const { return quiet_; }

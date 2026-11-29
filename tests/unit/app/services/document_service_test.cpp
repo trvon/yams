@@ -2222,3 +2222,149 @@ TEST_CASE("DocumentService - Integration", "[document][service][integration]") {
                           largeDecoded.value().size()) == largePayload);
     }
 }
+
+TEST_CASE("DocumentService - Slash-qualified logical --name round-trip",
+          "[document][service][name-resolution]") {
+    DocumentFixture fixture;
+
+    // Store two inline documents with slash-qualified logical names that share a basename.
+    StoreDocumentRequest reqA;
+    reqA.name = "r19/swarm12/x";
+    reqA.content = "alpha slash-qualified payload";
+    auto storedA = fixture.documentService_->store(reqA);
+    REQUIRE(storedA);
+
+    StoreDocumentRequest reqB;
+    reqB.name = "r19/other/x";
+    reqB.content = "beta sibling payload";
+    auto storedB = fixture.documentService_->store(reqB);
+    REQUIRE(storedB);
+
+    // Inline logical names must NOT have process CWD prepended.
+    auto docA = fixture.metadataRepo_->getDocumentByHash(storedA.value().hash);
+    REQUIRE(docA);
+    REQUIRE(docA.value().has_value());
+    CHECK(docA.value()->fileName == "r19/swarm12/x");
+    CHECK(docA.value()->filePath == "r19/swarm12/x");
+
+    // Exact path lookup finds the logical name directly.
+    auto exactA = fixture.metadataRepo_->findDocumentByExactPath("r19/swarm12/x");
+    REQUIRE(exactA);
+    REQUIRE(exactA.value().has_value());
+    CHECK(exactA.value()->sha256Hash == storedA.value().hash);
+
+    // resolveNameToHash resolves the slash-qualified name unambiguously.
+    auto resolvedA = fixture.documentService_->resolveNameToHash("r19/swarm12/x");
+    REQUIRE(resolvedA);
+    CHECK(resolvedA.value() == storedA.value().hash);
+
+    // updateMetadata by slash-qualified name succeeds on the exact document.
+    UpdateMetadataRequest updateReq;
+    updateReq.name = "r19/swarm12/x";
+    updateReq.keyValues["owner"] = "swarm12";
+    auto updated = fixture.documentService_->updateMetadata(updateReq);
+    REQUIRE(updated);
+    CHECK(updated.value().success);
+    CHECK(updated.value().hash == storedA.value().hash);
+
+    // deleteByName deletes ONLY r19/swarm12/x and leaves sibling r19/other/x intact.
+    DeleteByNameRequest delReq;
+    delReq.name = "r19/swarm12/x";
+    auto deleted = fixture.documentService_->deleteByName(delReq);
+    REQUIRE(deleted);
+    CHECK(deleted.value().count == 1);
+    REQUIRE(deleted.value().deleted.size() == 1);
+    CHECK(deleted.value().deleted.front().hash == storedA.value().hash);
+
+    auto afterDeleteA = fixture.documentService_->resolveNameToHash("r19/swarm12/x");
+    CHECK_FALSE(afterDeleteA.has_value());
+
+    auto stillPresentB = fixture.documentService_->resolveNameToHash("r19/other/x");
+    REQUIRE(stillPresentB);
+    CHECK(stillPresentB.value() == storedB.value().hash);
+
+    // SQL LIKE '_' in a missing slash-qualified selector must never over-match a sibling via
+    // suffix fallback (e.g. deleting "r19/swarm_12/x" must not delete "/legacy/r19/swarmX12/x").
+    StoreDocumentRequest reqWildcardSibling;
+    reqWildcardSibling.name = "/legacy/r19/swarmX12/x";
+    reqWildcardSibling.content = "underscore wildcard sibling payload";
+    auto storedSibling = fixture.documentService_->store(reqWildcardSibling);
+    REQUIRE(storedSibling);
+
+    DeleteByNameRequest delWildcard;
+    delWildcard.name = "r19/swarm_12/x";
+    auto delWildcardRes = fixture.documentService_->deleteByName(delWildcard);
+    if (delWildcardRes) {
+        CHECK(delWildcardRes.value().count == 0);
+    }
+
+    auto siblingStillPresent =
+        fixture.documentService_->resolveNameToHash("/legacy/r19/swarmX12/x");
+    REQUIRE(siblingStillPresent);
+    CHECK(siblingStillPresent.value() == storedSibling.value().hash);
+}
+
+TEST_CASE("DocumentService::list returns true totalFound and hasMore across pages",
+          "[app][document_service][list][pagination][catch2]") {
+    DocumentFixture fixture;
+
+    for (int i = 0; i < 5; ++i) {
+        StoreDocumentRequest req;
+        req.name = "page_doc_" + std::to_string(i) + ".txt";
+        req.content = "pagination content payload number " + std::to_string(i);
+        auto stored = fixture.documentService_->store(req);
+        REQUIRE(stored.has_value());
+    }
+
+    {
+        ListDocumentsRequest req;
+        req.pattern = "page_doc_*.txt";
+        req.limit = 2;
+        req.offset = 0;
+        auto res = fixture.documentService_->list(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().documents.size() == 2);
+        CHECK(res.value().count == 2);
+        CHECK(res.value().totalFound == 5);
+        CHECK(res.value().hasMore);
+    }
+
+    {
+        ListDocumentsRequest req;
+        req.pattern = "page_doc_*.txt";
+        req.limit = 2;
+        req.offset = 2;
+        auto res = fixture.documentService_->list(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().documents.size() == 2);
+        CHECK(res.value().count == 2);
+        CHECK(res.value().totalFound == 5);
+        CHECK(res.value().hasMore);
+    }
+
+    {
+        ListDocumentsRequest req;
+        req.pattern = "page_doc_*.txt";
+        req.limit = 2;
+        req.offset = 4;
+        auto res = fixture.documentService_->list(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().documents.size() == 1);
+        CHECK(res.value().count == 1);
+        CHECK(res.value().totalFound == 5);
+        CHECK_FALSE(res.value().hasMore);
+    }
+
+    {
+        ListDocumentsRequest req;
+        req.pattern = "page_doc_*.txt";
+        req.limit = 0;
+        req.offset = 0;
+        auto res = fixture.documentService_->list(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().documents.size() == 5);
+        CHECK(res.value().count == 5);
+        CHECK(res.value().totalFound == 5);
+        CHECK_FALSE(res.value().hasMore);
+    }
+}

@@ -229,8 +229,9 @@ public:
     Result<std::string> resolveToHash(const std::string& query, const ResolveOptions& opts = {}) {
         spdlog::info("[RESOLVE] Starting resolution for: '{}'", query);
 
-        // Strategy 1: FileName exact match (highest priority for --name documents)
-        if (auto hash = tryFileName(query)) {
+        // Strategy 1: FileName exact match (highest priority for --name documents, including
+        // slash-qualified logical names like "r19/swarm12/x")
+        if (auto hash = tryFileName(query, opts)) {
             spdlog::info("[RESOLVE] ✓ Resolved via fileName exact match");
             return *hash;
         }
@@ -296,15 +297,14 @@ public:
         const bool isPathSelector =
             query.find('/') != std::string::npos || query.find('\\') != std::string::npos;
 
-        // Try fileName match (skip for path selectors since a path is not a bare fileName)
-        if (!isPathSelector) {
-            if (auto docs = tryFileNameAll(query); !docs.empty()) {
-                addUnique(docs);
-            }
+        // Try exact fileName match even when query contains '/' so slash-qualified logical
+        // --name documents (e.g. "r19/swarm12/x") resolve symmetrically across read/update/delete.
+        if (auto docs = tryFileNameAll(query); !docs.empty()) {
+            addUnique(docs);
         }
 
         // Try exact path. An exact path selector identifies one concrete location and must not
-        // fall through to basename/suffix pattern matching that pulls in sibling paths.
+        // fall through to basename pattern matching that pulls in sibling paths.
         const auto exactRes = repo_.findDocumentByExactPath(query);
         if (exactRes && exactRes.value().has_value()) {
             const bool hadFileNameMatches = !results.empty();
@@ -315,13 +315,44 @@ public:
             }
         }
 
-        // A non-glob path selector (contains '/' or '\') that missed exact lookup must not fall
-        // back to basename/suffix pattern matching and hit an unrelated sibling with the same name.
         const bool hasGlobWildcard =
             query.find('*') != std::string::npos || query.find('?') != std::string::npos;
+        if (!results.empty() && isPathSelector && !hasGlobWildcard) {
+            return results;
+        }
+
+        // A non-glob path selector (contains '/' or '\') that missed exact lookup must not fall
+        // back to basename-only matching and hit an unrelated sibling with the same basename.
+        // Allow relative suffix matching ("%/<query>") to still locate legacy CWD-prefixed rows.
         if (!isPathSelector || hasGlobWildcard) {
-            // Try path patterns
             addUnique(tryPathPatterns(query));
+        } else {
+            std::string normalizedQuery = query;
+            std::replace(normalizedQuery.begin(), normalizedQuery.end(), '\\', '/');
+            if (!normalizedQuery.empty() && normalizedQuery.front() != '/') {
+                if (auto suffixRes =
+                        metadata::queryDocumentsByPattern(repo_, "%/" + normalizedQuery);
+                    suffixRes && !suffixRes.value().empty()) {
+                    const std::string requiredSuffix = "/" + normalizedQuery;
+                    std::vector<metadata::DocumentInfo> exactSuffixMatches;
+                    exactSuffixMatches.reserve(suffixRes.value().size());
+                    for (const auto& doc : suffixRes.value()) {
+                        std::string docPath = doc.filePath;
+                        std::replace(docPath.begin(), docPath.end(), '\\', '/');
+                        const bool matchesPath =
+                            doc.fileName == query || docPath == normalizedQuery ||
+                            (docPath.size() >= requiredSuffix.size() &&
+                             docPath.compare(docPath.size() - requiredSuffix.size(),
+                                             requiredSuffix.size(), requiredSuffix) == 0);
+                        if (matchesPath) {
+                            exactSuffixMatches.push_back(doc);
+                        }
+                    }
+                    if (!exactSuffixMatches.empty()) {
+                        addUnique(exactSuffixMatches);
+                    }
+                }
+            }
         }
 
         // Try hash prefix if requested
@@ -340,12 +371,25 @@ public:
 private:
     // Strategy implementations
 
-    std::optional<std::string> tryFileName(const std::string& name) {
-        metadata::DocumentQueryOptions opts;
-        opts.fileName = name;
-        opts.limit = 1;
-        auto res = repo_.queryDocuments(opts);
+    std::optional<std::string> tryFileName(const std::string& name, const ResolveOptions& opts) {
+        metadata::DocumentQueryOptions qopts;
+        qopts.fileName = name;
+        qopts.currentPathsOnly = true;
+        qopts.orderByIndexedDesc = !opts.oldest;
+        auto res = repo_.queryDocuments(qopts);
+        if (!res || res.value().empty()) {
+            qopts.currentPathsOnly = false;
+            res = repo_.queryDocuments(qopts);
+        }
         if (res && !res.value().empty()) {
+            if (res.value().size() == 1) {
+                return res.value()[0].sha256Hash;
+            }
+            auto matches = res.value();
+            auto selected = selectFromMultiple(matches, opts);
+            if (selected) {
+                return selected.value();
+            }
             return res.value()[0].sha256Hash;
         }
         return std::nullopt;
@@ -354,7 +398,13 @@ private:
     std::vector<metadata::DocumentInfo> tryFileNameAll(const std::string& name) {
         metadata::DocumentQueryOptions opts;
         opts.fileName = name;
+        opts.currentPathsOnly = true;
         auto res = repo_.queryDocuments(opts);
+        if (res && !res.value().empty()) {
+            return res.value();
+        }
+        opts.currentPathsOnly = false;
+        res = repo_.queryDocuments(opts);
         if (res) {
             return res.value();
         }
@@ -401,23 +451,29 @@ private:
         }
 
         std::vector<std::string> patterns;
-        std::filesystem::path inputPath(name);
+        const bool isPathSelector =
+            name.find('/') != std::string::npos || name.find('\\') != std::string::npos;
+        std::string normalizedName = name;
+        std::replace(normalizedName.begin(), normalizedName.end(), '\\', '/');
+        std::filesystem::path inputPath(normalizedName);
         std::string basename = inputPath.filename().string();
 
-        // Basename with path prefix (for filename-only queries)
-        if (!basename.empty() && name.find('/') == std::string::npos &&
-            name.find('\\') == std::string::npos) {
+        // Basename patterns strictly for queries without path separators so sibling paths
+        // (e.g. a/x vs b/x) are never accidentally matched or deleted.
+        if (!isPathSelector && !basename.empty()) {
             patterns.push_back("%/" + basename);
+            if (basename != name) {
+                patterns.push_back(basename);
+            }
         }
 
-        // Just basename if different from input
-        if (!basename.empty() && basename != name) {
-            patterns.push_back(basename);
-        }
-
-        // Full path as suffix
-        if (name.find('/') != std::string::npos || name.find('\\') != std::string::npos) {
-            patterns.push_back("%" + name);
+        // Full path as suffix (for legacy CWD-prefixed rows like "<old_cwd>/r19/swarm12/x")
+        if (isPathSelector && !normalizedName.empty()) {
+            if (normalizedName.front() == '/') {
+                patterns.push_back("%" + normalizedName);
+            } else {
+                patterns.push_back("%/" + normalizedName);
+            }
         }
 
         // For absolute paths, try progressive suffix patterns
@@ -441,6 +497,22 @@ private:
             auto res = metadata::queryDocumentsByPattern(repo_, pattern);
             if (res) {
                 for (auto& doc : res.value()) {
+                    if (isPathSelector) {
+                        std::string docPath = doc.filePath;
+                        std::replace(docPath.begin(), docPath.end(), '\\', '/');
+                        const std::string requiredSuffix =
+                            (!normalizedName.empty() && normalizedName.front() == '/')
+                                ? normalizedName
+                                : ("/" + normalizedName);
+                        const bool matchesPath =
+                            doc.fileName == name || docPath == normalizedName ||
+                            (docPath.size() >= requiredSuffix.size() &&
+                             docPath.compare(docPath.size() - requiredSuffix.size(),
+                                             requiredSuffix.size(), requiredSuffix) == 0);
+                        if (!matchesPath) {
+                            continue;
+                        }
+                    }
                     if (seenHashes.insert(doc.sha256Hash).second) {
                         allMatches.push_back(std::move(doc));
                     }
@@ -704,6 +776,13 @@ buildDocumentInfo(const StoreDocumentRequest& req, const std::string& usePath,
     // When content is provided directly, use the logical name as the canonical path so
     // tree indexing and session diffs work for raw-text documents too.
     if (!req.path.empty()) {
+        std::error_code canonEc;
+        if (!p.is_absolute() && std::filesystem::exists(p, canonEc) && !canonEc) {
+            auto canonical = std::filesystem::weakly_canonical(p, canonEc);
+            if (!canonEc && !canonical.empty()) {
+                p = std::move(canonical);
+            }
+        }
         info.filePath = p.string();
         // Use explicit name if provided, otherwise derive from path
         if (!req.name.empty()) {
@@ -986,6 +1065,9 @@ private:
         }
 
         if (ctx_.kgStore) {
+            // documents_fts is a contentless_delete=1 FTS5 virtual table and does not cascade
+            // when deleteDocumentGraphData runs DELETE FROM documents WHERE id = ?.
+            (void)ctx_.metadataRepo->removeFromIndex(doc.id);
             auto cleanupResult =
                 ctx_.kgStore->deleteDocumentGraphData({{.documentHash = doc.sha256Hash,
                                                         .sourceFile = doc.filePath,
@@ -3156,7 +3238,24 @@ public:
                        docs.end());
         }
 
-        const auto totalFound = usedQuery ? totalFoundApprox : docs.size();
+        std::size_t totalFound = usedQuery ? totalFoundApprox : docs.size();
+        if (usedQuery) {
+            if (queryOpts.limit > 0 || queryOpts.offset > 0) {
+                auto countOpts = queryOpts;
+                countOpts.limit = 0;
+                countOpts.offset = 0;
+                countOpts.orderByIndexedDesc = false;
+                countOpts.orderByNameAsc = false;
+                countOpts.orderByIdAsc = false;
+                if (auto countRes = ctx_.metadataRepo->countDocuments(countOpts); countRes) {
+                    totalFound = static_cast<std::size_t>(std::max<int64_t>(0, countRes.value()));
+                } else {
+                    totalFound = static_cast<std::size_t>(std::max(0, req.offset)) + docs.size();
+                }
+            } else {
+                totalFound = docs.size();
+            }
+        }
 
         // Pagination: offset, limit
         std::vector<metadata::DocumentInfo> page;
@@ -3180,6 +3279,8 @@ public:
         ListDocumentsResponse out;
         out.totalFound = totalFound;
         out.count = page.size();
+        out.hasMore =
+            (static_cast<std::size_t>(std::max(0, req.offset)) + page.size()) < out.totalFound;
         out.sortBy = req.sortBy;
         out.sortOrder = req.sortOrder;
         if (!req.pattern.empty())

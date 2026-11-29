@@ -16,10 +16,10 @@
 #include <yams/cli/command.h>
 #include <yams/cli/content_slice_options.h>
 #include <yams/cli/daemon_helpers.h>
+#include <yams/cli/result_helpers.h>
 #include <yams/cli/time_filters.h>
 #include <yams/cli/time_parser.h>
 #include <yams/cli/ui_helpers.hpp>
-#include <yams/cli/result_helpers.h>
 #include <yams/cli/yams_cli.h>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/compressor_interface.h>
@@ -100,6 +100,9 @@ public:
             ->default_val(262144)
             ->check(CLI::PositiveNumber);
         cmd->add_flag("-v,--verbose", verbose_, "Enable verbose output");
+        cmd->add_option("--format", format_, "Output format: text, json")
+            ->default_val("text")
+            ->check(CLI::IsMember({"text", "json"}));
         cmd->add_flag("--latest", getLatest_,
                       "Get the most recently indexed matching document (default when multiple "
                       "matches exist)");
@@ -118,6 +121,9 @@ public:
             ->check(CLI::Range(1, 5));
 
         cmd->callback([this]() {
+            if (format_ == "json" && cli_) {
+                cli_->setJsonOutput(true);
+            }
             auto result = execute();
             if (!result)
                 failCommand(result.error());
@@ -138,10 +144,13 @@ public:
                 } else {
                     name_ = target_;
                     if (!name_.empty() && name_[0] != '/' && !isValidHashPrefix(name_)) {
-                        try {
-                            name_ = std::filesystem::weakly_canonical(name_).string();
-                        } catch (const std::filesystem::filesystem_error& e) {
-                            spdlog::debug("get: treating selector as a name: {}", e.what());
+                        std::error_code ec;
+                        if (std::filesystem::exists(name_, ec) && !ec) {
+                            try {
+                                name_ = std::filesystem::weakly_canonical(name_).string();
+                            } catch (const std::filesystem::filesystem_error& e) {
+                                spdlog::debug("get: treating selector as a name: {}", e.what());
+                            }
                         }
                     }
                 }
@@ -1109,6 +1118,7 @@ private:
     std::string name_;
     std::string target_;
     std::filesystem::path outputPath_;
+    std::string format_ = "text";
     bool verbose_ = false;
     bool getLatest_ = false;
     bool getOldest_ = false;

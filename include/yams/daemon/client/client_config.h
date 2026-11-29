@@ -38,6 +38,7 @@ struct ClientConfig {
     std::chrono::milliseconds requestTimeout{5000};
     size_t maxRetries = 3;
     std::chrono::milliseconds retryBaseDelay{75};
+    std::chrono::milliseconds initializingRetryBudgetMs{3000};
     bool autoStart = true;
     bool enableChunkedResponses = true;
     size_t maxChunkSize = static_cast<size_t>(512) * static_cast<size_t>(1024);

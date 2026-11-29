@@ -53,6 +53,9 @@ public:
         cmd->alias("stats");
 
         cmd->add_flag("--json", jsonOutput_, "Output in JSON format");
+        cmd->add_option("--format", format_, "Output format: text, json")
+            ->default_val("text")
+            ->check(CLI::IsMember({"text", "json"}));
         cmd->add_flag("-v,--verbose", verbose_, "Show detailed information");
         cmd->add_flag("--no-physical", noPhysical_,
                       "Skip physical size fallback scan; use daemon stats only");
@@ -63,6 +66,9 @@ public:
         cmd->add_option("--repo", repoPath_,
                         "Check tracked repo files against the index (exit 0: fresh, 3: stale)");
         cmd->callback([this]() {
+            if (format_ == "json") {
+                jsonOutput_ = true;
+            }
             if (!repoPath_.empty()) {
                 const auto files = readRepoFiles(repoPath_);
                 auto result = cli_->repoFreshness(files);
@@ -1368,6 +1374,7 @@ public:
 private:
     YamsCLI* cli_ = nullptr;
     bool jsonOutput_ = false;
+    std::string format_ = "text";
     bool verbose_ = false;
     bool corpusStats_ = false;
     // Default to using daemon-reported physical sizes only; do not local-scan unless opted in
