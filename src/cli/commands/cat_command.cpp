@@ -37,6 +37,7 @@ public:
         selector->require_option(1, 1);
         selector->add_option("target", target_, "Document hash or path to display")
             ->type_name("HASH|PATH");
+        selector->add_option("--name", name_, "Document name or path to display");
         selector->add_option("--hash", hash_, "Document hash or unambiguous hash prefix")
             ->check(CLI::Validator(
                 [](const std::string& value) {

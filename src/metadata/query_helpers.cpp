@@ -147,7 +147,7 @@ DocumentQueryOptions buildQueryOptionsForSqlLikePattern(const std::string& patte
     if (pattern.size() >= 3 && pattern[0] == '%' && pattern[1] == '/') {
         auto pos = pattern.find_last_of('/');
         if (pos != std::string::npos && pos + 1 < pattern.size()) {
-            opts.containsFragment = pattern.substr(pos + 1);
+            opts.containsFragment = (pos > 1) ? pattern.substr(1) : pattern.substr(pos + 1);
             opts.containsUsesFts = true;
             return opts;
         }

@@ -724,7 +724,8 @@ public:
                     // teardown can clear PostIngestQueue before the queued task reaches indexing.
                     // Force the dispatcher's synchronous single-file path so the command returns
                     // only after the document is stored.
-                    aopts.waitForProcessing = waitForProcessing_ || forceSyncForInProcess;
+                    aopts.waitForProcessing =
+                        waitForProcessing_ || forceSyncForInProcess || verify_;
                     aopts.waitTimeoutSeconds = waitTimeoutSeconds_;
                     if (cli_->hasExplicitDataDir())
                         aopts.explicitDataDir = cli_->getDataPath();

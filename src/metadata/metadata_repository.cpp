@@ -1758,6 +1758,25 @@ Result<std::optional<DocumentInfo>>
 MetadataRepository::findDocumentByExactPath(const std::string& path) {
     YAMS_ZONE_SCOPED_N("MetadataRepo::findDocumentByExactPath");
     auto derived = computePathDerivedValues(path);
+    std::vector<std::string> candidatePaths;
+    candidatePaths.reserve(4);
+    auto addCandidate = [&](std::string candidate) {
+        if (candidate.empty()) {
+            return;
+        }
+        if (std::find(candidatePaths.begin(), candidatePaths.end(), candidate) ==
+            candidatePaths.end()) {
+            candidatePaths.push_back(std::move(candidate));
+        }
+    };
+    addCandidate(derived.normalizedPath);
+    addCandidate(path);
+    if (!derived.normalizedPath.empty() && derived.normalizedPath.front() != '/') {
+        addCandidate("/" + derived.normalizedPath);
+    }
+    if (!path.empty() && path.front() != '/') {
+        addCandidate("/" + path);
+    }
     // This lookup is authoritative for a path's version head. A cached document
     // is not a cached head: metadata writes or another process can move the head
     // to an older content hash without changing that document's path/timestamp.
@@ -1789,60 +1808,96 @@ MetadataRepository::findDocumentByExactPath(const std::string& path) {
                           "FROM document_path_heads h "
                           "LEFT JOIN main.documents d ON d.id = h.document_id "
                           "WHERE h.file_path = ? LIMIT 1";
-                YAMS_TRY_UNWRAP(headStmt, db.prepareCached(pathHeadSql));
-                YAMS_TRY(headStmt->bind(1, derived.normalizedPath));
-                YAMS_TRY_UNWRAP(hasHead, headStmt->step());
-                if (hasHead) {
-                    if (headStmt->getInt(22) != 0 || headStmt->isNull(0)) {
-                        return std::optional<DocumentInfo>{};
+                for (const auto& candidate : candidatePaths) {
+                    YAMS_TRY_UNWRAP(headStmt, db.prepareCached(pathHeadSql));
+                    YAMS_TRY(headStmt->bind(1, candidate));
+                    YAMS_TRY_UNWRAP(hasHead, headStmt->step());
+                    if (hasHead) {
+                        if (headStmt->getInt(22) != 0 || headStmt->isNull(0)) {
+                            return std::optional<DocumentInfo>{};
+                        }
+                        if (hasExpiresAt_ && !headStmt->isNull(21) &&
+                            headStmt->getInt64(21) <= nowEpoch) {
+                            return std::optional<DocumentInfo>{};
+                        }
+                        auto doc = mapDocumentRow(*headStmt);
+                        storePathCache(doc);
+                        return std::optional<DocumentInfo>{std::move(doc)};
                     }
-                    if (hasExpiresAt_ && !headStmt->isNull(21) &&
-                        headStmt->getInt64(21) <= nowEpoch) {
-                        return std::optional<DocumentInfo>{};
-                    }
-                    auto doc = mapDocumentRow(*headStmt);
-                    storePathCache(doc);
-                    return std::optional<DocumentInfo>{std::move(doc)};
                 }
             }
 
             using yams::metadata::sql::QuerySpec;
-            QuerySpec spec{};
-            spec.table = hasDocumentPaths_ ? "main.documents" : "documents";
-            spec.columns = {documentColumnList(false)};
-            spec.conditions = {"path_hash = ?", "file_path = ?"};
-            if (hasExpiresAt_) {
-                spec.conditions.emplace_back("(expires_at IS NULL OR expires_at > ?)");
-            }
-            spec.orderBy = "COALESCE((SELECT value FROM metadata WHERE document_id = documents.id "
-                           "AND key = 'is_latest'), '0') IN ('1', 'true') DESC, "
-                           "COALESCE((SELECT CAST(value AS INTEGER) FROM metadata "
-                           "WHERE document_id = documents.id AND key = 'version'), 0) DESC, "
-                           "indexed_time DESC, id DESC";
-            spec.groupBy = std::nullopt;
-            spec.having = std::nullopt;
-            spec.limit = 1;
-            spec.offset = std::nullopt;
-            YAMS_TRY_UNWRAP(cachedStmt, db.prepareCached(yams::metadata::sql::buildSelect(spec)));
-            auto& stmt = *cachedStmt;
-            if (hasExpiresAt_) {
-                if (auto bind = stmt.bindAll(derived.pathHash, derived.normalizedPath, nowEpoch);
-                    !bind)
-                    return bind.error();
-            } else {
-                if (auto bind = stmt.bindAll(derived.pathHash, derived.normalizedPath); !bind)
-                    return bind.error();
-            }
+            const auto lookupInDocuments = [&](const std::string& candidate,
+                                               const std::optional<std::string>& pathHash)
+                -> Result<std::optional<DocumentInfo>> {
+                QuerySpec spec{};
+                spec.table = hasDocumentPaths_ ? "main.documents" : "documents";
+                spec.columns = {documentColumnList(false)};
+                if (pathHash) {
+                    spec.conditions = {"path_hash = ?", "file_path = ?"};
+                } else {
+                    spec.conditions = {"file_path = ?"};
+                }
+                if (hasExpiresAt_) {
+                    spec.conditions.emplace_back("(expires_at IS NULL OR expires_at > ?)");
+                }
+                spec.orderBy =
+                    "COALESCE((SELECT value FROM metadata WHERE document_id = documents.id "
+                    "AND key = 'is_latest'), '0') IN ('1', 'true') DESC, "
+                    "COALESCE((SELECT CAST(value AS INTEGER) FROM metadata "
+                    "WHERE document_id = documents.id AND key = 'version'), 0) DESC, "
+                    "indexed_time DESC, id DESC";
+                spec.groupBy = std::nullopt;
+                spec.having = std::nullopt;
+                spec.limit = 1;
+                spec.offset = std::nullopt;
+                YAMS_TRY_UNWRAP(cachedStmt,
+                                db.prepareCached(yams::metadata::sql::buildSelect(spec)));
+                auto& stmt = *cachedStmt;
+                if (pathHash) {
+                    if (hasExpiresAt_) {
+                        if (auto bind = stmt.bindAll(*pathHash, candidate, nowEpoch); !bind)
+                            return bind.error();
+                    } else {
+                        if (auto bind = stmt.bindAll(*pathHash, candidate); !bind)
+                            return bind.error();
+                    }
+                } else {
+                    if (hasExpiresAt_) {
+                        if (auto bind = stmt.bindAll(candidate, nowEpoch); !bind)
+                            return bind.error();
+                    } else {
+                        if (auto bind = stmt.bindAll(candidate); !bind)
+                            return bind.error();
+                    }
+                }
 
-            auto stepResult = stmt.step();
-            if (!stepResult)
-                return stepResult.error();
-            if (!stepResult.value())
-                return std::optional<DocumentInfo>{};
+                auto stepResult = stmt.step();
+                if (!stepResult)
+                    return stepResult.error();
+                if (!stepResult.value())
+                    return std::optional<DocumentInfo>{};
 
-            auto doc = mapDocumentRow(stmt);
-            storePathCache(doc);
-            return std::optional<DocumentInfo>{std::move(doc)};
+                auto doc = mapDocumentRow(stmt);
+                storePathCache(doc);
+                return std::optional<DocumentInfo>{std::move(doc)};
+            };
+
+            for (const auto& candidate : candidatePaths) {
+                const std::optional<std::string> pathHash =
+                    (candidate == derived.normalizedPath)
+                        ? std::optional<std::string>{derived.pathHash}
+                        : std::nullopt;
+                auto found = lookupInDocuments(candidate, pathHash);
+                if (!found) {
+                    return found.error();
+                }
+                if (found.value().has_value()) {
+                    return found;
+                }
+            }
+            return std::optional<DocumentInfo>{};
         });
 }
 

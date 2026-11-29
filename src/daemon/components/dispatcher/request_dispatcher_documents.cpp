@@ -728,14 +728,29 @@ bool envRequestsSyncSingleFileAdd() {
     return value == "1" || value == "true" || value == "yes" || value == "on";
 }
 
+constexpr std::uint64_t kDefaultSyncSingleFileMaxBytes = 64 * 1024;
+
+bool isSmallRegularFileForDefaultSync(const std::string& path) {
+    if (path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        return false;
+    }
+    const auto fileSize = std::filesystem::file_size(path, ec);
+    return !ec && fileSize <= kDefaultSyncSingleFileMaxBytes;
+}
+
 ReadySingleFileAddPlan selectReadySingleFileAddPlan(const AddDocumentRequest& req) {
     ReadySingleFileAddPlan plan;
     plan.synchronous = envRequestsSyncSingleFileAdd();
 
-    // Respect callers that explicitly request processing completion before returning or rely on
-    // CAS conflict detection. The async queue path acknowledges ingestion early and cannot
-    // return ErrorCode::Conflict to the caller.
-    if (req.waitForProcessing || !req.expectHash.empty()) {
+    // Make single-document adds synchronous by default for inline/stdin payloads, TTL-scoped
+    // writes, explicit --sync / CAS requests, and small regular files (<= 64 KiB) so immediate
+    // read-your-own-writes (add -> get/cat/update/delete) never race the async ingest queue.
+    if (!req.content.empty() || req.ttlSeconds > 0 || req.waitForProcessing ||
+        !req.expectHash.empty() || isSmallRegularFileForDefaultSync(req.path)) {
         plan.synchronous = true;
     }
     return plan;

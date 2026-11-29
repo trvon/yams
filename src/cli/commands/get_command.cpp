@@ -16,10 +16,10 @@
 #include <yams/cli/command.h>
 #include <yams/cli/content_slice_options.h>
 #include <yams/cli/daemon_helpers.h>
+#include <yams/cli/result_helpers.h>
 #include <yams/cli/time_filters.h>
 #include <yams/cli/time_parser.h>
 #include <yams/cli/ui_helpers.hpp>
-#include <yams/cli/result_helpers.h>
 #include <yams/cli/yams_cli.h>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/compressor_interface.h>
@@ -138,10 +138,13 @@ public:
                 } else {
                     name_ = target_;
                     if (!name_.empty() && name_[0] != '/' && !isValidHashPrefix(name_)) {
-                        try {
-                            name_ = std::filesystem::weakly_canonical(name_).string();
-                        } catch (const std::filesystem::filesystem_error& e) {
-                            spdlog::debug("get: treating selector as a name: {}", e.what());
+                        std::error_code ec;
+                        if (std::filesystem::exists(name_, ec) && !ec) {
+                            try {
+                                name_ = std::filesystem::weakly_canonical(name_).string();
+                            } catch (const std::filesystem::filesystem_error& e) {
+                                spdlog::debug("get: treating selector as a name: {}", e.what());
+                            }
                         }
                     }
                 }
