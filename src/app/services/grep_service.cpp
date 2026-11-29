@@ -463,6 +463,77 @@ public:
         };
 
         bool usedFtsForInitialCandidates = false;
+        bool trigramPreFiltered = false;
+        std::vector<std::string> trigramRequiredLiterals;
+        if (!req.invert && !req.filesWithoutMatch) {
+            if (req.literalText) {
+                trigramRequiredLiterals.push_back(req.pattern);
+            } else {
+                trigramRequiredLiterals = literalExtraction.literals;
+            }
+        }
+        // Trigram-first candidate discovery: query grep_trigram_fts and bounded uncovered IDs
+        // before enumerating all documents in MetadataRepository. Falls back cleanly to full
+        // enumeration when the index is unavailable, cold (>10K uncovered), hit set is huge,
+        // or the query cannot be narrowed by required literals.
+        constexpr std::size_t kTrigramFastPathMaxCandidates = 10000;
+        constexpr std::size_t kUncoveredFallbackLimit = 10000;
+        auto tryTrigramCandidateDiscovery = [&]() -> bool {
+            if (req.invert || req.filesWithoutMatch || !req.tags.empty() ||
+                trigramRequiredLiterals.empty() ||
+                !ctx_.metadataRepo->grepTrigramIndexAvailable()) {
+                return false;
+            }
+            auto matchesRes = retryMetadataOp(
+                [&]() { return ctx_.metadataRepo->grepTrigramMatches(trigramRequiredLiterals); }, 4,
+                std::chrono::milliseconds(25), &metadataTelemetry);
+            if (!matchesRes || !matchesRes.value().has_value()) {
+                return false;
+            }
+            const auto& hits = *matchesRes.value();
+            if (hits.size() > kTrigramFastPathMaxCandidates) {
+                return false;
+            }
+            auto uncoveredRes = retryMetadataOp(
+                [&]() {
+                    return ctx_.metadataRepo->grepTrigramUncoveredIds(kUncoveredFallbackLimit + 1);
+                },
+                4, std::chrono::milliseconds(25), &metadataTelemetry);
+            if (!uncoveredRes || uncoveredRes.value().size() > kUncoveredFallbackLimit) {
+                return false;
+            }
+            std::vector<int64_t> candidateIds;
+            candidateIds.reserve(hits.size() + uncoveredRes.value().size());
+            candidateIds.insert(candidateIds.end(), hits.begin(), hits.end());
+            candidateIds.insert(candidateIds.end(), uncoveredRes.value().begin(),
+                                uncoveredRes.value().end());
+            std::sort(candidateIds.begin(), candidateIds.end());
+            candidateIds.erase(std::unique(candidateIds.begin(), candidateIds.end()),
+                               candidateIds.end());
+            if (candidateIds.empty()) {
+                trigramPreFiltered = true;
+                spdlog::debug("[GrepService] Trigram-first candidate discovery: 0 hits + 0 "
+                              "uncovered -> short-circuit empty");
+                return true;
+            }
+            metadata::DocumentQueryOptions opts;
+            opts.usePathLocations = true;
+            opts.currentPathsOnly = true;
+            opts.excludeBinaryMimeTypes = true;
+            opts.documentIds = std::move(candidateIds);
+            auto candidatesRes = retryMetadataOp(
+                [&]() { return ctx_.metadataRepo->queryDocumentsForGrepCandidates(opts); }, 4,
+                std::chrono::milliseconds(25), &metadataTelemetry);
+            if (!candidatesRes) {
+                return false;
+            }
+            addDocs(std::move(candidatesRes.value()));
+            trigramPreFiltered = true;
+            spdlog::debug("[GrepService] Trigram-first candidate discovery: {} hits + {} uncovered "
+                          "-> {} candidate docs",
+                          hits.size(), uncoveredRes.value().size(), docs.size());
+            return true;
+        };
         const auto candidateDiscoveryStart = GrepClock::now();
         {
             YAMS_ZONE_SCOPED_N("grep_service::candidate_discovery");
@@ -548,7 +619,7 @@ public:
                     if (patternDocsRes) {
                         addDocs(std::move(patternDocsRes.value()));
                     }
-                } else {
+                } else if (!tryTrigramCandidateDiscovery()) {
                     auto allDocsRes = retryMetadataOp(
                         [&]() {
                             return metadata::queryGrepCandidatesByPattern(*ctx_.metadataRepo, "%");
@@ -572,7 +643,7 @@ public:
                                   "docs",
                                   req.includePatterns.size(), docs.size());
                 }
-            } else {
+            } else if (!tryTrigramCandidateDiscovery()) {
                 auto allDocsRes = retryMetadataOp(
                     [&]() {
                         return metadata::queryGrepCandidatesByPattern(*ctx_.metadataRepo, "%");
@@ -671,8 +742,8 @@ public:
                               docs.size());
             }
 
-            if (docs.empty() && pathTreeEnabled_ && !req.paths.empty() && req.tags.empty() &&
-                req.includePatterns.empty()) {
+            if (docs.empty() && !trigramPreFiltered && pathTreeEnabled_ && !req.paths.empty() &&
+                req.tags.empty() && req.includePatterns.empty()) {
                 collectDocsFromPathTree(req, addDocs, metadataTelemetry);
                 if (!docs.empty()) {
                     spdlog::debug("[GrepService] Path-tree traversal supplied {} candidate docs",
@@ -779,15 +850,11 @@ public:
         // documents without a match, so it never uses the index.
         std::optional<std::size_t> trigramSkipped;
         const auto trigramStart = GrepClock::now();
-        if (ctx_.metadataRepo && !req.invert && !req.filesWithoutMatch && !docs.empty()) {
-            std::vector<std::string> required;
-            if (req.literalText) {
-                required.push_back(req.pattern);
-            } else {
-                required = literalExtraction.literals;
-            }
-            if (!required.empty() && ctx_.metadataRepo->grepTrigramIndexAvailable()) {
-                auto matches = ctx_.metadataRepo->grepTrigramMatches(required);
+        if (ctx_.metadataRepo && !trigramPreFiltered && !req.invert && !req.filesWithoutMatch &&
+            !docs.empty()) {
+            if (!trigramRequiredLiterals.empty() &&
+                ctx_.metadataRepo->grepTrigramIndexAvailable()) {
+                auto matches = ctx_.metadataRepo->grepTrigramMatches(trigramRequiredLiterals);
                 if (matches && matches.value()) {
                     auto coverage = ctx_.metadataRepo->grepTrigramCoverage();
                     if (coverage) {
@@ -809,6 +876,9 @@ public:
                           trigramStart);
 
         GrepResponse response;
+        if (trigramPreFiltered) {
+            response.searchStats["trigram_candidate_discovery"] = "true";
+        }
         if (trigramSkipped) {
             response.searchStats["trigram_skipped"] = std::to_string(*trigramSkipped);
         }

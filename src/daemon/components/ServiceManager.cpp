@@ -657,14 +657,24 @@ ServiceManager::ServiceManager(const DaemonConfig& config, StateComponent& state
             checkpointDeps.vectorSystemManager = vectorSystemManager_.get();
             checkpointDeps.vectorIndexCoordinator = vectorIndexCoordinator_.get();
             checkpointDeps.state = &state_;
-            if (auto metadataRepository = getMetadataRepo()) {
-                checkpointDeps.checkpointWal = [metadataRepository]() {
-                    return metadataRepository->checkpointWal();
-                };
-                checkpointDeps.checkpointWalTruncate = [metadataRepository]() {
-                    return metadataRepository->checkpointWalTruncate();
-                };
-            }
+            // Resolve MetadataRepository dynamically on each checkpoint tick/shutdown because
+            // initializeMetadataDatabaseAt() populates databaseManager_ after construction.
+            // Lifetime: ServiceManager::shutdown() stops CheckpointManager (Phase 3.6) before
+            // tearing down databaseManager_.
+            checkpointDeps.checkpointWal = [this]() -> Result<void> {
+                auto metadataRepository = getMetadataRepo();
+                if (!metadataRepository) {
+                    return {};
+                }
+                return metadataRepository->checkpointWal();
+            };
+            checkpointDeps.checkpointWalTruncate = [this]() -> Result<void> {
+                auto metadataRepository = getMetadataRepo();
+                if (!metadataRepository) {
+                    return {};
+                }
+                return metadataRepository->checkpointWalTruncate();
+            };
             checkpointDeps.executor = workCoordinator_->getExecutor();
             checkpointDeps.stopRequested = std::make_shared<std::atomic<bool>>(false);
 

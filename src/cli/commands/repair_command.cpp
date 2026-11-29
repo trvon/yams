@@ -96,24 +96,25 @@ public:
         });
     }
 
-    Result<void> execute() override {
+    yams::daemon::RepairRequest buildRequest() const {
         using namespace yams::daemon;
 
+        bool repairOrphans = repairOrphans_;
         // If no specific repair requested, default to orphans
-        if (!repairOrphans_ && !repairMime_ && !repairChunks_ && !repairEmbeddings_ &&
+        if (!repairOrphans && !repairMime_ && !repairChunks_ && !repairEmbeddings_ &&
             !repairFts5_ && !optimizeDb_ && !repairDownloads_ && !repairPathTree_ &&
             !repairBlockRefs_ && !repairStuckDocs_ && !repairGraph_ && !repairTopology_ &&
             !repairDedupe_ && !repairAll_) {
-            repairOrphans_ = true;
+            repairOrphans = true;
         }
 
         // Build the RPC request
-        // NOTE: --all intentionally excludes block_refs, topology, and optimize for now because
-        // they can be slow or disruptive on large live stores. Use --refs / --topology /
-        // --optimize explicitly when you want those operations.
+        // NOTE: --all includes --optimize (checkpoint + PRAGMA optimize + refs maintenance)
+        // while intentionally keeping --refs and --topology explicit because they can be
+        // slow or disruptive on large live stores.
         const bool effectiveAll = repairAll_;
         RepairRequest req;
-        req.repairOrphans = repairOrphans_ || effectiveAll;
+        req.repairOrphans = repairOrphans || effectiveAll;
         req.repairMime = repairMime_ || effectiveAll;
         req.repairDownloads = repairDownloads_ || effectiveAll;
         req.repairPathTree = repairPathTree_ || effectiveAll;
@@ -125,7 +126,7 @@ public:
         req.repairGraph = repairGraph_ || effectiveAll;
         req.repairTopology = repairTopology_;
         req.repairDedupe = repairDedupe_ || effectiveAll;
-        req.optimizeDb = optimizeDb_;
+        req.optimizeDb = optimizeDb_ || effectiveAll;
         req.repairAll = false;
         req.dryRun = dryRun_;
         req.verbose = verbose_;
@@ -135,6 +136,13 @@ public:
         req.embeddingModel = embeddingModel_;
         req.includeMime = includeMime_;
         req.maxRetries = maxRetries_;
+        return req;
+    }
+
+    Result<void> execute() override {
+        using namespace yams::daemon;
+
+        RepairRequest req = buildRequest();
 
         // Banner
         std::cout << ui::title_banner("YAMS Storage Repair") << "\n\n";
@@ -459,6 +467,17 @@ private:
 // Factory function
 std::unique_ptr<ICommand> createRepairCommand() {
     return std::make_unique<RepairCommand>();
+}
+
+yams::daemon::RepairRequest buildRepairRequestFromCli(const std::vector<const char*>& argv) {
+    CLI::App app{"yams"};
+    RepairCommand cmd;
+    cmd.registerCommand(app, /*cli*/ nullptr);
+    if (auto* sub = app.get_subcommand("repair")) {
+        sub->callback([]() {});
+    }
+    app.parse(static_cast<int>(argv.size()), const_cast<char**>(argv.data()));
+    return cmd.buildRequest();
 }
 
 } // namespace yams::cli

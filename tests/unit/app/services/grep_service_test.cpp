@@ -1097,9 +1097,23 @@ TEST_CASE("GrepService skips indexed documents the trigram index rules out",
         files.insert(std::filesystem::path(file).filename().string());
     }
     CHECK(files == std::set<std::string>{"has.cpp", "unindexed.cpp", "stale.cpp"});
-    // Only lacks.cpp is indexed at its current content without the literal.
-    REQUIRE(result.value().searchStats.contains("trigram_skipped"));
-    CHECK(result.value().searchStats.at("trigram_skipped") == "1");
+    // Unscoped query uses trigram-first candidate discovery and never searches lacks.cpp.
+    CHECK(result.value().filesSearched == 3);
+    REQUIRE(result.value().searchStats.contains("trigram_candidate_discovery"));
+    CHECK(result.value().searchStats.at("trigram_candidate_discovery") == "true");
+
+    SECTION("scoped includePatterns uses trigram post-filter and reports trigram_skipped") {
+        request.includePatterns = {"*.cpp"};
+        auto scoped = fixture.grep(request);
+        REQUIRE(scoped.has_value());
+        std::set<std::string> scopedFiles;
+        for (const auto& file : scoped.value().filesWith) {
+            scopedFiles.insert(std::filesystem::path(file).filename().string());
+        }
+        CHECK(scopedFiles == std::set<std::string>{"has.cpp", "unindexed.cpp", "stale.cpp"});
+        REQUIRE(scoped.value().searchStats.contains("trigram_skipped"));
+        CHECK(scoped.value().searchStats.at("trigram_skipped") == "1");
+    }
 
     SECTION("an inverted match never uses the index") {
         request.invert = true;
@@ -1107,14 +1121,132 @@ TEST_CASE("GrepService skips indexed documents the trigram index rules out",
         auto inverted = fixture.grep(request);
         REQUIRE(inverted.has_value());
         CHECK_FALSE(inverted.value().searchStats.contains("trigram_skipped"));
+        CHECK_FALSE(inverted.value().searchStats.contains("trigram_candidate_discovery"));
     }
     SECTION("a pattern with no required literal never uses the index") {
         request.pattern = "admit|nothing";
         auto alternation = fixture.grep(request);
         REQUIRE(alternation.has_value());
         CHECK_FALSE(alternation.value().searchStats.contains("trigram_skipped"));
+        CHECK_FALSE(alternation.value().searchStats.contains("trigram_candidate_discovery"));
         CHECK(alternation.value().filesWith.size() == 4);
     }
+}
+
+TEST_CASE("GrepService trigram-first candidate discovery avoids loading grepTrigramCoverage",
+          "[grep][service][trigram]") {
+    SKIP_GREP_ON_WINDOWS();
+
+    class CountingTrigramRepository final : public MetadataRepository {
+    public:
+        explicit CountingTrigramRepository(ConnectionPool& pool) : MetadataRepository(pool) {}
+
+        Result<std::unordered_map<int64_t, std::string>> grepTrigramCoverage() override {
+            ++coverageCalls_;
+            return MetadataRepository::grepTrigramCoverage();
+        }
+
+        Result<std::vector<int64_t>> grepTrigramUncoveredIds(std::size_t limit) override {
+            ++uncoveredCalls_;
+            return MetadataRepository::grepTrigramUncoveredIds(limit);
+        }
+
+        Result<std::vector<GrepCandidateProjection>>
+        queryDocumentsForGrepCandidates(const DocumentQueryOptions& options) override {
+            ++queryCandidatesCalls_;
+            lastQueryUsedDocumentIds_ = !options.documentIds.empty();
+            return MetadataRepository::queryDocumentsForGrepCandidates(options);
+        }
+
+        void resetCounters() {
+            coverageCalls_ = 0;
+            uncoveredCalls_ = 0;
+            queryCandidatesCalls_ = 0;
+            lastQueryUsedDocumentIds_ = false;
+        }
+
+        std::size_t coverageCalls_{0};
+        std::size_t uncoveredCalls_{0};
+        std::size_t queryCandidatesCalls_{0};
+        bool lastQueryUsedDocumentIds_{false};
+    };
+
+    GrepFixture fixture;
+    auto countingRepo = std::make_shared<CountingTrigramRepository>(*fixture.pool_);
+    REQUIRE(countingRepo->grepTrigramIndexAvailable());
+
+    fixture.addDocument("hit.cpp", "void uniqueTrigramToken() {}\n");
+    fixture.addDocument("miss.cpp", "void unrelatedSymbol() {}\n");
+    fixture.addDocument("stale.cpp", "void uniqueTrigramToken() { /* updated */ }\n");
+    // Large uncovered text document (> 1 MiB) that background indexing might skip.
+    std::string largeBody(1024 * 1024 + 64, 'a');
+    largeBody += "\nuniqueTrigramToken();\n";
+    fixture.addDocument("large_uncovered.txt", largeBody);
+
+    const auto docFor = [&](const char* name) {
+        auto doc = countingRepo->findDocumentByExactPath((fixture.tmpDir_ / name).string());
+        REQUIRE(doc.has_value());
+        REQUIRE(doc.value().has_value());
+        return *doc.value();
+    };
+    for (const char* name : {"hit.cpp", "miss.cpp"}) {
+        const auto doc = docFor(name);
+        auto bytes = fixture.store_->retrieveBytes(doc.sha256Hash);
+        REQUIRE(bytes.has_value());
+        const std::string text(reinterpret_cast<const char*>(bytes.value().data()),
+                               bytes.value().size());
+        REQUIRE(countingRepo->indexGrepTrigrams(doc.id, doc.sha256Hash, text).has_value());
+    }
+    const auto stale = docFor("stale.cpp");
+    REQUIRE(countingRepo->indexGrepTrigrams(stale.id, "older-sha256", "no match here").has_value());
+
+    AppContext ctx;
+    ctx.store = fixture.store_;
+    ctx.metadataRepo = countingRepo;
+    auto service = makeGrepService(ctx);
+
+    GrepRequest req;
+    req.pattern = "uniqueTrigramToken";
+    req.regexOnly = true;
+    req.filesWithMatches = true;
+    auto res = service->grep(req);
+    REQUIRE(res.has_value());
+    std::set<std::string> matched;
+    for (const auto& f : res.value().filesWith) {
+        matched.insert(std::filesystem::path(f).filename().string());
+    }
+    CHECK(matched == std::set<std::string>{"hit.cpp", "stale.cpp", "large_uncovered.txt"});
+    CHECK(res.value().filesSearched == 3);
+    CHECK(countingRepo->coverageCalls_ == 0);
+    CHECK(countingRepo->uncoveredCalls_ == 1);
+    CHECK(countingRepo->queryCandidatesCalls_ == 1);
+    CHECK(countingRepo->lastQueryUsedDocumentIds_);
+
+    // Now cover the remaining documents and query a literal with 0 hits + 0 uncovered:
+    // GrepService should short-circuit without calling queryDocumentsForGrepCandidates or
+    // grepTrigramCoverage.
+    for (const char* name : {"stale.cpp", "large_uncovered.txt"}) {
+        const auto doc = docFor(name);
+        auto bytes = fixture.store_->retrieveBytes(doc.sha256Hash);
+        REQUIRE(bytes.has_value());
+        const std::string text(reinterpret_cast<const char*>(bytes.value().data()),
+                               bytes.value().size());
+        REQUIRE(countingRepo->indexGrepTrigrams(doc.id, doc.sha256Hash, text).has_value());
+    }
+    countingRepo->resetCounters();
+
+    GrepRequest emptyReq;
+    emptyReq.pattern = "definitelyAbsentTrigramNeedle";
+    emptyReq.regexOnly = true;
+    emptyReq.filesWithMatches = true;
+    auto emptyRes = service->grep(emptyReq);
+    REQUIRE(emptyRes.has_value());
+    CHECK(emptyRes.value().filesWith.empty());
+    CHECK(emptyRes.value().totalMatches == 0);
+    CHECK(emptyRes.value().filesSearched == 0);
+    CHECK(countingRepo->coverageCalls_ == 0);
+    CHECK(countingRepo->uncoveredCalls_ == 1);
+    CHECK(countingRepo->queryCandidatesCalls_ == 0);
 }
 
 #endif // _WIN32
