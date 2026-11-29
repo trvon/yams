@@ -2,6 +2,8 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 #include <yams/cli/command.h>
 #include <yams/core/types.h>
@@ -16,6 +18,14 @@ class IContentStore; // Forward declaration
 namespace yams::cli {
 
 using yams::Result;
+
+// Parse one or more `--metadata` / `--expect-meta` arguments into ordered (key, value) pairs.
+// Supports repeatable flags (`-m k1=v1 -m k2=v2`) and comma-separated pairs (`-m "k1=v1,k2=v2"`),
+// splitting on `,` only when the following segment starts with a valid non-empty key
+// (`[A-Za-z0-9_.:/-]+`) followed by `=`. Commas inside free-text values are preserved.
+Result<std::vector<std::pair<std::string, std::string>>>
+parseUpdateMetadataArgs(const std::vector<std::string>& rawArgs,
+                        std::string_view flagName = "--metadata");
 
 class UpdateCommand : public ICommand {
 public:

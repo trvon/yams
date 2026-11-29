@@ -1,5 +1,6 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+#include <cctype>
 #include <iostream>
 #include <sstream>
 #include <tuple>
@@ -26,6 +27,84 @@ namespace yams::cli {
 
 using json = nlohmann::json;
 
+namespace {
+
+bool isValidMetadataKeyChar(char ch) {
+    const bool isAlpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+    const bool isDigit = (ch >= '0' && ch <= '9');
+    return isAlpha || isDigit || ch == '_' || ch == '.' || ch == ':' || ch == '/' || ch == '-';
+}
+
+// If `raw` starting at `pos` (after skipping optional leading ASCII spaces/tabs) begins with a
+// valid non-empty metadata key (`[A-Za-z0-9_.:/-]+`) immediately followed by `=`, writes the key
+// bounds `[keyStart, eqPos)` and returns true.
+bool matchMetadataKeyPrefix(std::string_view raw, size_t pos, size_t& keyStart, size_t& eqPos) {
+    while (pos < raw.size() && (raw[pos] == ' ' || raw[pos] == '\t')) {
+        ++pos;
+    }
+    const size_t start = pos;
+    while (pos < raw.size() && isValidMetadataKeyChar(raw[pos])) {
+        ++pos;
+    }
+    if (pos == start || pos >= raw.size() || raw[pos] != '=') {
+        return false;
+    }
+    keyStart = start;
+    eqPos = pos;
+    return true;
+}
+
+} // namespace
+
+Result<std::vector<std::pair<std::string, std::string>>>
+parseUpdateMetadataArgs(const std::vector<std::string>& rawArgs, std::string_view flagName) {
+    std::vector<std::pair<std::string, std::string>> parsed;
+    parsed.reserve(rawArgs.size());
+
+    for (const auto& raw : rawArgs) {
+        std::string_view view(raw);
+        size_t keyStart = 0;
+        size_t eqPos = 0;
+        if (!matchMetadataKeyPrefix(view, 0, keyStart, eqPos)) {
+            return Error{ErrorCode::InvalidArgument,
+                         std::string(flagName) + " entries must be formatted as key=value: " + raw};
+        }
+
+        while (true) {
+            const std::string key(view.substr(keyStart, eqPos - keyStart));
+            const size_t valueStart = eqPos + 1;
+
+            size_t scan = valueStart;
+            size_t nextKeyStart = 0;
+            size_t nextEqPos = 0;
+            size_t valueEnd = view.size();
+            bool hasNext = false;
+
+            while (scan < view.size()) {
+                const size_t commaPos = view.find(',', scan);
+                if (commaPos == std::string_view::npos) {
+                    break;
+                }
+                if (matchMetadataKeyPrefix(view, commaPos + 1, nextKeyStart, nextEqPos)) {
+                    valueEnd = commaPos;
+                    hasNext = true;
+                    break;
+                }
+                scan = commaPos + 1;
+            }
+
+            parsed.emplace_back(key, std::string(view.substr(valueStart, valueEnd - valueStart)));
+            if (!hasNext) {
+                break;
+            }
+            keyStart = nextKeyStart;
+            eqPos = nextEqPos;
+        }
+    }
+
+    return parsed;
+}
+
 std::string UpdateCommand::getName() const {
     return "update";
 }
@@ -47,9 +126,11 @@ void UpdateCommand::registerCommand(CLI::App& app, YamsCLI* cli) {
     group->require_option(1);
 
     // Metadata options
-    cmd->add_option("-m,--metadata", metadata_, "Metadata key=value pairs (repeatable)");
-    cmd->add_option("--expect-meta", expect_metadata_,
-                    "CAS precondition: require metadata key=value to match (repeatable)");
+    cmd->add_option("-m,--metadata", metadata_,
+                    "Metadata key=value pairs (comma-separated or repeatable)");
+    cmd->add_option(
+        "--expect-meta", expect_metadata_,
+        "CAS precondition: require metadata key=value to match (comma-separated or repeatable)");
     // Tag operations
     cmd->add_option("--tags", add_tags_, "Comma-separated tags to add (or repeatable)");
     cmd->add_option("--remove-tags", remove_tags_,
@@ -84,22 +165,23 @@ Result<void> UpdateCommand::execute() {
             yams::daemon::UpdateDocumentRequest dreq;
             dreq.hash = hash_;
 
-            // Parse metadata key=value pairs
+            // Parse metadata key=value pairs (supports comma-separated and repeatable flags)
             for (const auto& kv : metadata_) {
-                auto pos = kv.find('=');
-                if (pos != std::string::npos) {
-                    std::string key = kv.substr(0, pos);
-                    std::string value = kv.substr(pos + 1);
-                    dreq.metadata[key] = value;
+                auto parsed = parseUpdateMetadataArgs({kv}, "--metadata");
+                if (!parsed) {
+                    spdlog::warn("Invalid metadata format: {} (expected key=value)", kv);
+                    continue;
+                }
+                for (auto& [key, value] : parsed.value()) {
+                    dreq.metadata[std::move(key)] = std::move(value);
                 }
             }
-            for (const auto& kv : expect_metadata_) {
-                auto pos = kv.find('=');
-                if (pos == std::string::npos || pos == 0) {
-                    return Error{ErrorCode::InvalidArgument,
-                                 "--expect-meta entries must be formatted as key=value: " + kv};
+            if (!expect_metadata_.empty()) {
+                auto parsedExpect = parseUpdateMetadataArgs(expect_metadata_, "--expect-meta");
+                if (!parsedExpect) {
+                    return parsedExpect.error();
                 }
-                dreq.expectMetadata.emplace_back(kv.substr(0, pos), kv.substr(pos + 1));
+                dreq.expectMetadata = std::move(parsedExpect.value());
             }
 
             auto split_csv = [](const std::string& s) {
@@ -252,20 +334,21 @@ boost::asio::awaitable<Result<void>> UpdateCommand::executeAsync() {
             dreq.hash = hash_;
 
             for (const auto& kv : metadata_) {
-                auto pos = kv.find('=');
-                if (pos != std::string::npos) {
-                    std::string key = kv.substr(0, pos);
-                    std::string value = kv.substr(pos + 1);
-                    dreq.metadata[key] = value;
+                auto parsed = parseUpdateMetadataArgs({kv}, "--metadata");
+                if (!parsed) {
+                    spdlog::warn("Invalid metadata format: {} (expected key=value)", kv);
+                    continue;
+                }
+                for (auto& [key, value] : parsed.value()) {
+                    dreq.metadata[std::move(key)] = std::move(value);
                 }
             }
-            for (const auto& kv : expect_metadata_) {
-                auto pos = kv.find('=');
-                if (pos == std::string::npos || pos == 0) {
-                    co_return Error{ErrorCode::InvalidArgument,
-                                    "--expect-meta entries must be formatted as key=value: " + kv};
+            if (!expect_metadata_.empty()) {
+                auto parsedExpect = parseUpdateMetadataArgs(expect_metadata_, "--expect-meta");
+                if (!parsedExpect) {
+                    co_return parsedExpect.error();
                 }
-                dreq.expectMetadata.emplace_back(kv.substr(0, pos), kv.substr(pos + 1));
+                dreq.expectMetadata = std::move(parsedExpect.value());
             }
 
             auto render = [&](const yams::daemon::UpdateDocumentResponse& resp) -> Result<void> {
@@ -391,10 +474,12 @@ Result<void> UpdateCommand::executeLocal() {
     parsedUpdates.reserve(metadata_.size() + 1);
 
     for (const auto& kv : metadata_) {
-        auto pos = kv.find('=');
-        if (pos != std::string::npos) {
-            parsedUpdates.push_back(
-                ParsedMetadataUpdate{kv.substr(0, pos), kv.substr(pos + 1), true});
+        auto parsed = parseUpdateMetadataArgs({kv}, "--metadata");
+        if (parsed) {
+            for (auto& [key, value] : parsed.value()) {
+                parsedUpdates.push_back(
+                    ParsedMetadataUpdate{std::move(key), std::move(value), true});
+            }
         } else {
             spdlog::warn("Invalid metadata format: {} (expected key=value)", kv);
             failureCount++;
@@ -461,16 +546,11 @@ Result<void> UpdateCommand::executeLocal() {
     };
 
     if (!expect_metadata_.empty()) {
-        std::vector<std::pair<std::string, std::string>> parsedExpect;
-        parsedExpect.reserve(expect_metadata_.size());
-        for (const auto& kv : expect_metadata_) {
-            auto pos = kv.find('=');
-            if (pos == std::string::npos || pos == 0) {
-                return Error{ErrorCode::InvalidArgument,
-                             "--expect-meta entries must be formatted as key=value: " + kv};
-            }
-            parsedExpect.emplace_back(kv.substr(0, pos), kv.substr(pos + 1));
+        auto parsedExpectRes = parseUpdateMetadataArgs(expect_metadata_, "--expect-meta");
+        if (!parsedExpectRes) {
+            return parsedExpectRes.error();
         }
+        auto parsedExpect = std::move(parsedExpectRes.value());
         std::vector<std::pair<std::string, metadata::MetadataValue>> casUpdates;
         casUpdates.reserve(parsedUpdates.size());
         for (const auto& update : parsedUpdates) {
@@ -533,6 +613,8 @@ void UpdateCommand::parseArguments(const std::vector<std::string>& args) {
             name_ = args[++i];
         } else if ((args[i] == "--metadata" || args[i] == "-m") && i + 1 < args.size()) {
             metadata_.push_back(args[++i]);
+        } else if (args[i] == "--expect-meta" && i + 1 < args.size()) {
+            expect_metadata_.push_back(args[++i]);
         } else if (args[i] == "--tags" && i + 1 < args.size()) {
             add_tags_.push_back(args[++i]);
         } else if (args[i] == "--remove-tags" && i + 1 < args.size()) {

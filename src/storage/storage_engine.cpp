@@ -21,6 +21,7 @@ namespace yamsfmt = fmt;
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
@@ -32,6 +33,7 @@ namespace yamsfmt = fmt;
 #include <shared_mutex>
 #include <span>
 #include <system_error>
+#include <thread>
 #include <unordered_set>
 #include <yams/compat/unistd.h>
 #ifdef _WIN32
@@ -646,15 +648,54 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
     // Atomic rename
     std::error_code ec;
     auto doRename = [&]() {
-        std::filesystem::rename(tempPath, path, ec);
-        if (ec == std::errc::no_such_file_or_directory) {
-            pImpl->invalidateDir(path.parent_path());
-            std::error_code dirEc;
-            if (pImpl->ensureDirCached(path.parent_path(), dirEc)) {
-                ec.clear();
-                std::filesystem::rename(tempPath, path, ec);
+        auto attemptRename = [&]() {
+            ec.clear();
+            std::filesystem::rename(tempPath, path, ec);
+            if (ec == std::errc::no_such_file_or_directory) {
+                pImpl->invalidateDir(path.parent_path());
+                std::error_code dirEc;
+                if (pImpl->ensureDirCached(path.parent_path(), dirEc)) {
+                    ec.clear();
+                    std::filesystem::rename(tempPath, path, ec);
+                }
             }
+        };
+
+        attemptRename();
+#ifdef _WIN32
+        // On Windows, MoveFileExW (used by std::filesystem::rename) can fail with
+        // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION while a concurrent reader has the
+        // target open. Retry briefly with bounded backoff so concurrent retrieve() + replace()
+        // converges cleanly.
+        constexpr int kMaxWinRenameRetries = 16;
+        auto isTransientWinShareError = [](const std::error_code& err) {
+            if (!err) {
+                return false;
+            }
+            if (err == std::errc::permission_denied || err == std::errc::device_or_resource_busy) {
+                return true;
+            }
+            if (err.category() == std::system_category()) {
+                const int val = err.value();
+                return val == ERROR_ACCESS_DENIED || val == ERROR_SHARING_VIOLATION ||
+                       val == ERROR_LOCK_VIOLATION;
+            }
+            return false;
+        };
+        std::chrono::milliseconds backoff{1};
+        for (int attempt = 0; attempt < kMaxWinRenameRetries && isTransientWinShareError(ec);
+             ++attempt) {
+            if (treatExistingAsSuccess) {
+                std::error_code existsEc;
+                if (std::filesystem::exists(path, existsEc) && !existsEc) {
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(backoff);
+            backoff = std::min(backoff * 2, std::chrono::milliseconds{5});
+            attemptRename();
         }
+#endif
     };
 #ifdef YAMS_TESTING
     if (gRenameFailure.load(std::memory_order_relaxed)) {
@@ -847,10 +888,43 @@ Result<IStorageEngine::RawObject> StorageEngine::retrieveRaw(std::string_view ha
 
     // Open directly without a separate stat() call on the hot path; distinguish NotFound
     // vs PermissionDenied only when opening fails.
+#ifdef _WIN32
+    errno = 0;
+    ::SetLastError(ERROR_SUCCESS);
+#endif
     std::ifstream file(objectPath, std::ios::binary | std::ios::ate);
+#ifdef _WIN32
+    if (!file) {
+        // Retry briefly on Windows in case an atomic replace (MoveFileExW) is in flight and
+        // caused a transient sharing/access violation. Only retry when the file exists so
+        // missing-chunk lookups stay fast.
+        constexpr int kMaxWinOpenRetries = 10;
+        std::chrono::milliseconds backoff{1};
+        for (int attempt = 0; attempt < kMaxWinOpenRetries && !file; ++attempt) {
+            const int openErr = errno;
+            const DWORD winErr = ::GetLastError();
+            const bool transientShare = openErr == EACCES || winErr == ERROR_SHARING_VIOLATION ||
+                                        winErr == ERROR_ACCESS_DENIED ||
+                                        winErr == ERROR_LOCK_VIOLATION;
+            if (!transientShare) {
+                break;
+            }
+            std::error_code existsEc;
+            if (!std::filesystem::exists(objectPath, existsEc) && !existsEc) {
+                break;
+            }
+            std::this_thread::sleep_for(backoff);
+            backoff = std::min(backoff * 2, std::chrono::milliseconds{5});
+            file.clear();
+            errno = 0;
+            ::SetLastError(ERROR_SUCCESS);
+            file.open(objectPath, std::ios::binary | std::ios::ate);
+        }
+    }
+#endif
     if (!file) {
         std::error_code ec;
-        if (!std::filesystem::exists(objectPath, ec)) {
+        if (!std::filesystem::exists(objectPath, ec) && !ec) {
             return Result<IStorageEngine::RawObject>(ErrorCode::ChunkNotFound);
         }
         pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
