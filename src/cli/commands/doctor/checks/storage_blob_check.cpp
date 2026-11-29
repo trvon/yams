@@ -4,12 +4,16 @@
 #include <yams/cli/yams_cli.h>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/framed_payload.h>
+#include <yams/crypto/hasher.h>
 #include <yams/manifest/manifest_manager.h>
 #include <yams/metadata/database.h>
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstddef>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -122,11 +126,74 @@ ManifestLoadResult loadManifestChunkHashes(const std::filesystem::path& manifest
     return {ManifestLoadResult::Status::Loaded, std::move(chunkHashes)};
 }
 
+bool isHexSha256(std::string_view hash) noexcept {
+    return hash.size() == 64 &&
+           std::ranges::all_of(hash, [](unsigned char c) { return std::isxdigit(c) != 0; });
+}
+
+std::optional<std::string> verifyBlobContent(const std::filesystem::path& objectPath,
+                                             const std::string& expectedHash) {
+    std::ifstream file(objectPath, std::ios::binary | std::ios::ate);
+    if (!file) {
+        return std::string("failed to open object file");
+    }
+    const auto fileSize = file.tellg();
+    if (fileSize < 0) {
+        return std::string("failed to determine object file size");
+    }
+    file.seekg(0, std::ios::beg);
+
+    std::vector<std::byte> rawBytes(static_cast<size_t>(fileSize));
+    if (fileSize > 0) {
+        file.read(reinterpret_cast<char*>(rawBytes.data()), fileSize);
+        if (!file) {
+            return std::string("failed to read object file");
+        }
+    }
+
+    std::vector<std::byte> decodedPayload;
+    std::span<const std::byte> contentSpan(rawBytes.data(), rawBytes.size());
+
+    std::string expectedLower = expectedHash;
+    std::transform(expectedLower.begin(), expectedLower.end(), expectedLower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    // Any blob starting with the CNRK magic should decode cleanly via decodeFramedPayload()
+    // (which validates header fields, compressed/uncompressed sizes, and both CRC32 checksums).
+    // If decode fails, check whether the raw bytes themselves match expectedHash so an
+    // uncompressed blob whose literal content begins with "CNRK" does not false-positive.
+    bool hasCnrkMagic = false;
+    if (rawBytes.size() >= sizeof(uint32_t)) {
+        uint32_t magic = 0;
+        std::memcpy(&magic, rawBytes.data(), sizeof(magic));
+        hasCnrkMagic = (magic == yams::compression::CompressionHeader::MAGIC);
+    }
+    if (hasCnrkMagic) {
+        auto decoded = yams::compression::decodeFramedPayload(contentSpan);
+        if (!decoded) {
+            const std::string rawHash = yams::crypto::SHA256Hasher::hash(contentSpan);
+            if (rawHash == expectedLower) {
+                return std::nullopt;
+            }
+            return "CNRK decode failed: " + decoded.error().message;
+        }
+        decodedPayload = std::move(decoded).value();
+        contentSpan = std::span<const std::byte>(decodedPayload.data(), decodedPayload.size());
+    }
+
+    const std::string actualHash = yams::crypto::SHA256Hasher::hash(contentSpan);
+    if (actualHash != expectedLower) {
+        return "SHA-256 mismatch (got " + actualHash.substr(0, 16) + "...)";
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
-StorageBlobCheck::Result StorageBlobCheck::execute(const DoctorContext& ctx) {
+StorageBlobCheck::Result StorageBlobCheck::execute(const DoctorContext& ctx, bool verifyHashes) {
     Result r;
     namespace fs = std::filesystem;
+    const bool doVerify = verifyHashes || ctx.deep();
     auto dataDir = ctx.dataDir();
     auto objectsDir = dataDir / "storage" / "objects";
     auto manifestsDir = dataDir / "storage" / "manifests";
@@ -144,7 +211,18 @@ StorageBlobCheck::Result StorageBlobCheck::execute(const DoctorContext& ctx) {
                 auto sz = entry.file_size(sizeEc);
                 if (!sizeEc)
                     r.storageBytes += sz;
-                objectHashes.insert(reconstructObjectHash(objectsDir, entry.path()));
+                const std::string objHash = reconstructObjectHash(objectsDir, entry.path());
+                objectHashes.insert(objHash);
+                if (doVerify && isHexSha256(objHash)) {
+                    if (auto err = verifyBlobContent(entry.path(), objHash)) {
+                        r.corruptedBlobs++;
+                        if (r.corruptedBlobDetails.size() < 50) {
+                            r.corruptedBlobDetails.push_back({objHash, *err});
+                        }
+                    } else {
+                        r.verifiedBlobs++;
+                    }
+                }
             }
         }
     }
@@ -273,7 +351,7 @@ StorageBlobCheck::Result StorageBlobCheck::execute(const DoctorContext& ctx) {
         }
     }
 
-    r.ok = (r.missingBlobs == 0 && r.orphanedBlobs == 0);
+    r.ok = (r.missingBlobs == 0 && r.orphanedBlobs == 0 && r.corruptedBlobs == 0);
     return r;
 }
 
@@ -297,6 +375,21 @@ void StorageBlobCheck::render(std::ostream& os, const Result& r) {
     if (r.metadataDocuments > 0)
         os << "  " << status_ok("Metadata documents: ") << format_number(r.metadataDocuments)
            << "\n";
+
+    if (r.verifiedBlobs > 0) {
+        os << "  " << status_ok("Deep-verified blobs: ") << format_number(r.verifiedBlobs) << "\n";
+    }
+
+    if (r.corruptedBlobs > 0) {
+        os << "  " << status_error("Corrupted blobs (CRC/SHA-256 mismatch): ")
+           << format_number(r.corruptedBlobs) << "\n";
+        size_t show = std::min(r.corruptedBlobDetails.size(), size_t(5));
+        for (size_t i = 0; i < show; ++i) {
+            const auto& d = r.corruptedBlobDetails[i];
+            os << "    " << colorize(d.sha256Hash.substr(0, 16) + "...", Ansi::DIM) << "  "
+               << d.reason << "\n";
+        }
+    }
 
     if (r.missingBlobs > 0) {
         os << "  " << status_error("Missing blobs (metadata ref without CAS object): ")

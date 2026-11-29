@@ -677,6 +677,7 @@ private:
 
     void checkStorageBlob(std::optional<yams::daemon::StatusResponse>&) {
         doctor::DoctorContext ctx(cli_);
+        ctx.setDeep(deep_);
         doctor::StorageBlobCheck check;
         auto result = check.execute(ctx);
         doctor::StorageBlobCheck::render(std::cout, result);
@@ -708,6 +709,7 @@ private:
     std::optional<size_t> recreateDim_;
     bool stopDaemon_{false};
     bool vectorsFix_{false}; // --vectors flag: detect and fix dimension mismatch
+    bool deep_{false};       // --deep flag: verify CAS blob CRCs and SHA-256 hashes
     bool subcommandInvoked_{false};
     bool immediateSubcommandHandled_{false};
     // Dedupe state
@@ -822,6 +824,8 @@ void DoctorCommand::registerCommand(CLI::App& app, YamsCLI* cli) {
     doctor->add_flag("--stop-daemon", stopDaemon_, "Attempt to stop daemon before DB operations");
     doctor->add_flag("--vectors", vectorsFix_,
                      "Detect and fix embedding dimension mismatch (updates config to match DB)");
+    doctor->add_flag("--deep", deep_,
+                     "Verify on-disk CAS blob checksums and SHA-256 hashes (slower)");
 
     doctor->callback([this]() {
         if (!immediateSubcommandHandled_) {

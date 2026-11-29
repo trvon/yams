@@ -321,6 +321,13 @@ public:
     Result<void> checkIntegrity(const std::function<bool()>& shouldCancel);
 
     /**
+     * @brief Run full PRAGMA integrity_check (including index-to-table consistency).
+     * Same error classification and cancellation semantics as checkIntegrity().
+     */
+    Result<void> checkFullIntegrity();
+    Result<void> checkFullIntegrity(const std::function<bool()>& shouldCancel);
+
+    /**
      * @brief Begin transaction
      */
     Result<void> beginTransaction();

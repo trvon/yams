@@ -3550,27 +3550,39 @@ RepairOperationResult RepairService::repairBlockReferences(bool dryRun, bool ver
     fs::path objectsPath = cfg_.dataDir / "storage" / "objects";
     fs::path refsDbPath = cfg_.dataDir / "storage" / "refs.db";
 
-    if (!fs::exists(objectsPath) || !fs::exists(refsDbPath)) {
-        result.message = "No objects directory or refs.db";
+    if (!fs::exists(objectsPath)) {
+        result.message = "No objects directory";
         return result;
     }
 
-    auto repairResult = yams::storage::repairBlockReferences(
-        objectsPath, refsDbPath, dryRun,
-        [&progress](uint64_t processed, uint64_t total) {
-            if (!progress)
-                return;
-            RepairEvent ev;
-            ev.phase = "repairing";
-            ev.operation = "block_refs";
-            ev.processed = processed;
-            ev.total = total;
-            ev.message = "Scanning block references";
-            progress(ev);
-        },
-        [cancelRequested]() {
-            return !(cancelRequested && cancelRequested->load(std::memory_order_relaxed));
-        });
+    const bool refsMissing = !fs::exists(refsDbPath);
+    if (refsMissing && dryRun) {
+        result.skipped = 1;
+        result.message = "refs.db missing; would rebuild from manifests and CAS objects";
+        return result;
+    }
+
+    yams::storage::BlockRefsRepairOptions options;
+    options.dryRun = dryRun;
+    options.rebuildIfMissing = true;
+    options.manifestsPath = cfg_.dataDir / "storage" / "manifests";
+    options.metadataDbPath = cfg_.dataDir / "yams.db";
+    options.progress = [&progress](uint64_t processed, uint64_t total) {
+        if (!progress)
+            return;
+        RepairEvent ev;
+        ev.phase = "repairing";
+        ev.operation = "block_refs";
+        ev.processed = processed;
+        ev.total = total;
+        ev.message = "Scanning block references";
+        progress(ev);
+    };
+    options.shouldContinue = [cancelRequested]() {
+        return !(cancelRequested && cancelRequested->load(std::memory_order_relaxed));
+    };
+
+    auto repairResult = yams::storage::repairBlockReferences(objectsPath, refsDbPath, options);
     if (!repairResult && repairResult.error().code == ErrorCode::OperationCancelled) {
         result.message = repairResult.error().message;
         return result;
@@ -3586,8 +3598,13 @@ RepairOperationResult RepairService::repairBlockReferences(bool dryRun, bool ver
     result.succeeded = stats.blocksUpdated;
     result.skipped = stats.blocksSkipped;
     result.failed = stats.errors;
-    result.message = "Scanned " + std::to_string(stats.blocksScanned) + ", updated " +
-                     std::to_string(stats.blocksUpdated);
+    if (stats.rebuilt) {
+        result.message = "Rebuilt refs.db; scanned " + std::to_string(stats.blocksScanned) +
+                         ", updated " + std::to_string(stats.blocksUpdated);
+    } else {
+        result.message = "Scanned " + std::to_string(stats.blocksScanned) + ", updated " +
+                         std::to_string(stats.blocksUpdated);
+    }
     return result;
 }
 

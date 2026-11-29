@@ -370,6 +370,8 @@ std::unique_ptr<GarbageCollector> createGarbageCollector(ReferenceCounter& refCo
 
 // Utility functions
 Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
-                                      const std::filesystem::path& storagePath);
+                                      const std::filesystem::path& storagePath,
+                                      const std::filesystem::path& manifestsPath = {},
+                                      const std::filesystem::path& metadataDbPath = {});
 
 } // namespace yams::storage

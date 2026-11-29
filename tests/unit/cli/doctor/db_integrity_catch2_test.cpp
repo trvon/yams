@@ -7,6 +7,7 @@
 #include <yams/cli/doctor/doctor_context.h>
 #include <yams/cli/yams_cli.h>
 
+#include <sqlite3.h>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -165,6 +166,45 @@ TEST_CASE("DbIntegrityCheck - render produces output", "[doctor][db_integrity]")
     CHECK_FALSE(output.empty());
     CHECK(output.find("yams.db-wal") != std::string::npos);
     CHECK(output.find("vectors.db-wal") != std::string::npos);
+}
+
+TEST_CASE("DbIntegrityCheck - checks storage/refs.db integrity and catches corruption",
+          "[doctor][db_integrity][refs]") {
+    DoctorTestEnv env;
+    const fs::path storageDir = env.dataDir / "storage";
+    fs::create_directories(storageDir);
+    const fs::path refsDb = storageDir / "refs.db";
+
+    // Create a healthy SQLite DB at storage/refs.db
+    {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open(refsDb.string().c_str(), &db) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(db, "CREATE TABLE block_references(block_hash TEXT PRIMARY KEY);",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(db, "INSERT INTO block_references VALUES('abc');", nullptr, nullptr,
+                             nullptr) == SQLITE_OK);
+        sqlite3_close(db);
+    }
+
+    auto cli = env.makeCli();
+    DoctorContext ctx(cli.get());
+    DbIntegrityCheck check;
+    auto healthy = check.execute(ctx);
+    CHECK(healthy.integrityCheckRan);
+    CHECK(healthy.refsIntegrityOk);
+    CHECK(healthy.ok);
+
+    // Corrupt storage/refs.db with garbage bytes
+    {
+        std::ofstream out(refsDb, std::ios::binary | std::ios::trunc);
+        out << "not-a-valid-sqlite-database-file-corrupted-bytes";
+    }
+
+    auto corrupt = check.execute(ctx);
+    CHECK(corrupt.integrityCheckRan);
+    CHECK_FALSE(corrupt.refsIntegrityOk);
+    CHECK_FALSE(corrupt.refsIntegrityDetail.empty());
+    CHECK_FALSE(corrupt.ok);
 }
 
 // NOLINTEND(bugprone-chained-comparison)
