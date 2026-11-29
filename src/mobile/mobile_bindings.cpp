@@ -751,8 +751,77 @@ struct MobileState {
     TelemetrySinkType telemetry_sink = TelemetrySinkType::None;
     std::ofstream telemetry_stream;
     std::mutex telemetry_mutex;
-    std::list<std::string> string_pool; // owns strings returned via string_view
 };
+
+struct OwnedStringViewRegistry {
+    struct Entry {
+        std::unique_ptr<char[]> buffer;
+        const void* owner = nullptr;
+    };
+
+    std::mutex mutex;
+    std::unordered_map<const char*, Entry> entries;
+
+    yams_mobile_string_view allocate(const void* owner, const std::string& value) {
+        auto buf = std::make_unique<char[]>(value.size() + 1);
+        if (!value.empty()) {
+            std::memcpy(buf.get(), value.data(), value.size());
+        }
+        buf[value.size()] = '\0';
+        const char* ptr = buf.get();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            entries.emplace(ptr, Entry{std::move(buf), owner});
+        }
+        return yams_mobile_string_view{ptr, value.size()};
+    }
+
+    void release(const char* ptr) {
+        if (!ptr) {
+            return;
+        }
+        std::unique_ptr<char[]> to_free;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto it = entries.find(ptr);
+            if (it != entries.end()) {
+                to_free = std::move(it->second.buffer);
+                entries.erase(it);
+            }
+        }
+    }
+
+    void releaseAllForOwner(const void* owner) {
+        std::vector<std::unique_ptr<char[]>> to_free;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto it = entries.begin(); it != entries.end();) {
+                if (it->second.owner == owner) {
+                    to_free.push_back(std::move(it->second.buffer));
+                    it = entries.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+
+    std::size_t countForOwner(const void* owner) {
+        std::lock_guard<std::mutex> lock(mutex);
+        std::size_t count = 0;
+        for (const auto& [_, entry] : entries) {
+            if (entry.owner == owner) {
+                ++count;
+            }
+        }
+        return count;
+    }
+};
+
+OwnedStringViewRegistry& owned_string_views() {
+    static OwnedStringViewRegistry registry;
+    return registry;
+}
 
 template <typename Req>
 Result<yams::daemon::ResponseOfT<Req>> daemon_call(MobileState& state, Req req) {
@@ -1042,6 +1111,9 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_context_create(
             poolCfg.minConnections = 1;
             poolCfg.maxConnections = 2;
             poolCfg.idleTimeout = std::chrono::seconds{60};
+            poolCfg.cacheSizeKb = 2000;
+            poolCfg.walAutocheckpointPages = 250;
+            poolCfg.journalSizeLimitBytes = 1048576;
             ctx->state.connection_pool = std::make_unique<ConnectionPool>(dbPath.string(), poolCfg);
             ctx->state.metadata_repo =
                 std::make_shared<MetadataRepository>(*ctx->state.connection_pool);
@@ -1112,6 +1184,9 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_context_create(
                     vdbCfg.embedding_dim = embGen->getEmbeddingDimension();
                     vdbCfg.create_if_missing = true;
                     vdbCfg.search_engine = yams::vector::VectorSearchEngine::SimeonPqAdc;
+                    vdbCfg.sqlite_cache_size_kb = 2000;
+                    vdbCfg.sqlite_wal_autocheckpoint_pages = 250;
+                    vdbCfg.sqlite_journal_size_limit_bytes = 1048576;
                     auto vdb = std::make_shared<yams::vector::VectorDatabase>(vdbCfg);
                     if (vdb->initialize()) {
                         ctx->state.embedding_generator = std::move(embGen);
@@ -1227,6 +1302,7 @@ YAMS_MOBILE_API void yams_mobile_context_destroy(yams_mobile_context_t* ctx) {
     if (ctx->state.worker_pool) {
         ctx->state.worker_pool->join();
     }
+    owned_string_views().releaseAllForOwner(&ctx->state);
     delete ctx;
 }
 
@@ -3298,9 +3374,7 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_diff(yams_mobile_context_t* ctx,
             ++lineno;
         }
 
-        auto& stored = ctx->state.string_pool.emplace_back(diff.str());
-        out_diff->data = stored.c_str();
-        out_diff->length = stored.size();
+        *out_diff = owned_string_views().allocate(&ctx->state, diff.str());
     } catch (const std::exception& e) {
         set_last_error(e.what());
         return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
@@ -3328,9 +3402,7 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_cat(yams_mobile_context_t* ctx,
             set_last_error(result.error().message);
             return map_error_code(result.error().code);
         }
-        auto& stored = ctx->state.string_pool.emplace_back(std::move(result.value()));
-        out_content->data = stored.c_str();
-        out_content->length = stored.size();
+        *out_content = owned_string_views().allocate(&ctx->state, result.value());
     } catch (const std::exception& e) {
         set_last_error(e.what());
         return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
@@ -3351,9 +3423,7 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_restore(yams_mobile_context_t* ct
     try {
         std::ostringstream summary;
         summary << "{\"status\":\"ok\",\"restored\":[],\"skipped\":[],\"errors\":[]}";
-        auto& stored = ctx->state.string_pool.emplace_back(summary.str());
-        out_summary->data = stored.c_str();
-        out_summary->length = stored.size();
+        *out_summary = owned_string_views().allocate(&ctx->state, summary.str());
     } catch (const std::exception& e) {
         set_last_error(e.what());
         return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
@@ -3440,18 +3510,63 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_doctor(yams_mobile_context_t* ctx
     doctor["backend"] =
         ctx->state.config.backend_mode == YAMS_MOBILE_BACKEND_DAEMON ? "daemon" : "embedded";
     doctor["status"] = "ok";
+    doctor["activeStringViews"] = owned_string_views().countForOwner(&ctx->state);
+
+    if (ctx->state.connection_pool) {
+        nlohmann::json sqliteInfo = nlohmann::json::object();
+        auto queryPragmaInt64 = [](Database& db, const char* sql) -> std::optional<int64_t> {
+            auto stmtRes = db.prepare(sql);
+            if (!stmtRes) {
+                return std::nullopt;
+            }
+            auto stmt = std::move(stmtRes).value();
+            auto stepRes = stmt.step();
+            if (!stepRes || !stepRes.value()) {
+                return std::nullopt;
+            }
+            return stmt.getInt64(0);
+        };
+        (void)ctx->state.connection_pool->withConnection([&](Database& db) -> Result<void> {
+            if (auto v = queryPragmaInt64(db, "PRAGMA cache_size")) {
+                sqliteInfo["cacheSize"] = *v;
+            }
+            if (auto v = queryPragmaInt64(db, "PRAGMA wal_autocheckpoint")) {
+                sqliteInfo["walAutocheckpoint"] = *v;
+            }
+            if (auto v = queryPragmaInt64(db, "PRAGMA journal_size_limit")) {
+                sqliteInfo["journalSizeLimit"] = *v;
+            }
+            return {};
+        });
+        doctor["sqlite"] = std::move(sqliteInfo);
+    }
+
+    if (ctx->state.app_context.vectorDatabase) {
+        const auto& vcfg = ctx->state.app_context.vectorDatabase->getConfig();
+        nlohmann::json vecInfo = nlohmann::json::object();
+        if (vcfg.sqlite_cache_size_kb) {
+            vecInfo["sqliteCacheSizeKb"] = *vcfg.sqlite_cache_size_kb;
+        }
+        if (vcfg.sqlite_wal_autocheckpoint_pages) {
+            vecInfo["sqliteWalAutocheckpointPages"] = *vcfg.sqlite_wal_autocheckpoint_pages;
+        }
+        if (vcfg.sqlite_journal_size_limit_bytes) {
+            vecInfo["sqliteJournalSizeLimitBytes"] = *vcfg.sqlite_journal_size_limit_bytes;
+        }
+        doctor["vectorDb"] = std::move(vecInfo);
+    }
+
     const std::string report = doctor.dump();
-    auto& stored = ctx->state.string_pool.emplace_back(report);
-    out_report->data = stored.c_str();
-    out_report->length = stored.size();
+    *out_report = owned_string_views().allocate(&ctx->state, report);
     return YAMS_MOBILE_STATUS_OK;
 }
 
-// Views returned by diff/cat/restore/doctor point into the context's string pool,
-// which the context owns and frees on yams_mobile_context_destroy. Destroying a
-// view only clears it so a host cannot read it again by mistake.
+// Views returned by diff/cat/restore/doctor are tracked in a mutex-protected registry
+// so yams_mobile_string_view_destroy immediately frees each payload, while any
+// un-destroyed views are cleaned up on yams_mobile_context_destroy.
 YAMS_MOBILE_API void yams_mobile_string_view_destroy(yams_mobile_string_view* sv) {
     if (sv) {
+        owned_string_views().release(sv->data);
         sv->data = nullptr;
         sv->length = 0;
     }

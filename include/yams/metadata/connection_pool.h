@@ -16,6 +16,7 @@
 #endif
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <source_location>
 #include <type_traits>
@@ -40,6 +41,14 @@ struct ConnectionPoolConfig {
     bool enableForeignKeys = true;
     bool readOnly =
         false; ///< When true, applies read-optimized PRAGMAs (no mmap, read_uncommitted)
+    /// Optional SQLite page cache size in KiB (applied as PRAGMA cache_size = -N).
+    /// When unset, desktop defaults (32 MiB readOnly / 256 MiB read-write + env overrides) apply.
+    std::optional<int> cacheSizeKb;
+    /// Optional SQLite WAL auto-checkpoint threshold in pages.
+    /// When unset, defaults to 10000 pages.
+    std::optional<int> walAutocheckpointPages;
+    /// Optional SQLite journal_size_limit in bytes.
+    std::optional<int64_t> journalSizeLimitBytes;
 };
 
 /**

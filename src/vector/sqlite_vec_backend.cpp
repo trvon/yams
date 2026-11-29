@@ -820,7 +820,25 @@ public:
         // Enable WAL mode for better concurrency
         sqlite3_exec(db_, "PRAGMA journal_mode=WAL", nullptr, nullptr, nullptr);
         sqlite3_exec(db_, "PRAGMA synchronous=NORMAL", nullptr, nullptr, nullptr);
-        sqlite3_exec(db_, "PRAGMA cache_size=-16384", nullptr, nullptr, nullptr);
+        const int cacheSizeKb =
+            (config_.sqlite_cache_size_kb.has_value() && *config_.sqlite_cache_size_kb > 0)
+                ? *config_.sqlite_cache_size_kb
+                : 16384;
+        const std::string cachePragma = "PRAGMA cache_size=-" + std::to_string(cacheSizeKb);
+        sqlite3_exec(db_, cachePragma.c_str(), nullptr, nullptr, nullptr);
+        if (config_.sqlite_wal_autocheckpoint_pages.has_value() &&
+            *config_.sqlite_wal_autocheckpoint_pages >= 0) {
+            const std::string walPragma = "PRAGMA wal_autocheckpoint=" +
+                                          std::to_string(*config_.sqlite_wal_autocheckpoint_pages);
+            sqlite3_exec(db_, walPragma.c_str(), nullptr, nullptr, nullptr);
+        }
+        if (config_.sqlite_journal_size_limit_bytes.has_value() &&
+            *config_.sqlite_journal_size_limit_bytes >= 0) {
+            const std::string journalPragma =
+                "PRAGMA journal_size_limit=" +
+                std::to_string(*config_.sqlite_journal_size_limit_bytes);
+            sqlite3_exec(db_, journalPragma.c_str(), nullptr, nullptr, nullptr);
+        }
         sqlite3_exec(db_, "PRAGMA temp_store=MEMORY", nullptr, nullptr, nullptr);
 #ifndef _WIN32
         sqlite3_exec(db_, "PRAGMA mmap_size=268435456", nullptr, nullptr, nullptr); // 256MB
