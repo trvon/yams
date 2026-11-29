@@ -1852,6 +1852,56 @@ MetadataRepository::queryDocuments(const DocumentQueryOptions& requested) {
     auto options = requested;
     options.usePathLocations = requested.usePathLocations && hasDocumentPaths_;
     options.containsUsesFts = requested.containsUsesFts && !options.usePathLocations;
+    constexpr std::size_t kMaxDocumentIdChunkSize = 300;
+    if (options.documentIds.size() > kMaxDocumentIdChunkSize) {
+        std::vector<int64_t> uniqueIds = options.documentIds;
+        std::sort(uniqueIds.begin(), uniqueIds.end());
+        uniqueIds.erase(std::unique(uniqueIds.begin(), uniqueIds.end()), uniqueIds.end());
+        if (uniqueIds.size() <= kMaxDocumentIdChunkSize) {
+            options.documentIds = std::move(uniqueIds);
+        } else {
+            std::vector<DocumentInfo> merged;
+            merged.reserve(uniqueIds.size());
+            for (std::size_t start = 0; start < uniqueIds.size();
+                 start += kMaxDocumentIdChunkSize) {
+                const std::size_t end = std::min(uniqueIds.size(), start + kMaxDocumentIdChunkSize);
+                auto chunkOpts = options;
+                chunkOpts.limit = 0;
+                chunkOpts.offset = 0;
+                chunkOpts.documentIds.assign(uniqueIds.begin() + static_cast<std::ptrdiff_t>(start),
+                                             uniqueIds.begin() + static_cast<std::ptrdiff_t>(end));
+                auto chunkRes = queryDocuments(chunkOpts);
+                if (!chunkRes) {
+                    return chunkRes.error();
+                }
+                merged.insert(merged.end(), std::make_move_iterator(chunkRes.value().begin()),
+                              std::make_move_iterator(chunkRes.value().end()));
+            }
+            if (options.orderByIdAsc) {
+                std::sort(merged.begin(), merged.end(),
+                          [](const DocumentInfo& a, const DocumentInfo& b) { return a.id < b.id; });
+            } else if (options.orderByNameAsc) {
+                std::sort(merged.begin(), merged.end(),
+                          [](const DocumentInfo& a, const DocumentInfo& b) {
+                              return a.fileName < b.fileName;
+                          });
+            } else if (options.orderByIndexedDesc) {
+                std::sort(merged.begin(), merged.end(),
+                          [](const DocumentInfo& a, const DocumentInfo& b) {
+                              return a.indexedTime > b.indexedTime;
+                          });
+            }
+            if (options.offset > 0) {
+                const auto skip =
+                    std::min<std::size_t>(merged.size(), static_cast<std::size_t>(options.offset));
+                merged.erase(merged.begin(), merged.begin() + static_cast<std::ptrdiff_t>(skip));
+            }
+            if (options.limit > 0 && merged.size() > static_cast<std::size_t>(options.limit)) {
+                merged.resize(static_cast<std::size_t>(options.limit));
+            }
+            return merged;
+        }
+    }
     return executeReadQuery<std::vector<DocumentInfo>>([&](Database& db)
                                                            -> Result<std::vector<DocumentInfo>> {
         const auto runOnce = [&](bool useFts) -> Result<std::vector<DocumentInfo>> {
@@ -1870,6 +1920,11 @@ MetadataRepository::queryDocuments(const DocumentQueryOptions& requested) {
 
             auto opts = options;
             opts.containsUsesFts = useFts;
+            std::vector<int64_t> pushedDocumentIds;
+            if (opts.usePathLocations && !opts.documentIds.empty()) {
+                pushedDocumentIds = std::move(opts.documentIds);
+                opts.documentIds.clear();
+            }
             std::vector<std::string> conditions;
             std::vector<BindParam> params;
             appendDocumentQueryFilters(opts, joinFtsForContains, hasPathIndexing_, conditions,
@@ -1901,9 +1956,19 @@ MetadataRepository::queryDocuments(const DocumentQueryOptions& requested) {
                 addIntParam(params, opts.offset);
             }
 
-            if (opts.usePathLocations)
-                sql.insert(0, repository::documentPathQueryCte(opts.currentPathsOnly,
-                                                               opts.includeExpired, hasExpiresAt_));
+            if (opts.usePathLocations) {
+                std::vector<BindParam> cteParams;
+                sql.insert(0,
+                           repository::documentPathQueryCte(
+                               opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_, 0, false,
+                               false, nullptr, pushedDocumentIds.empty() ? nullptr : &cteParams,
+                               pushedDocumentIds));
+                if (!cteParams.empty()) {
+                    cteParams.insert(cteParams.end(), std::make_move_iterator(params.begin()),
+                                     std::make_move_iterator(params.end()));
+                    params = std::move(cteParams);
+                }
+            }
             auto execResult = executePreparedVectorQuery<DocumentInfo>(
                 db, sql, params, [&](const Statement& stmt) { return mapDocumentRow(stmt); },
                 [&](const DocumentInfo& doc) { storePathCache(doc); });
@@ -2513,6 +2578,53 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
     options.containsUsesFts = requested.containsUsesFts && !options.usePathLocations;
     YAMS_PLOT("metadata_repo::grep_candidates_limit", static_cast<int64_t>(options.limit));
     YAMS_PLOT("metadata_repo::grep_candidates_offset", static_cast<int64_t>(options.offset));
+
+    constexpr std::size_t kMaxDocumentIdChunkSize = 300;
+    if (options.documentIds.size() > kMaxDocumentIdChunkSize) {
+        std::vector<int64_t> uniqueIds = options.documentIds;
+        std::sort(uniqueIds.begin(), uniqueIds.end());
+        uniqueIds.erase(std::unique(uniqueIds.begin(), uniqueIds.end()), uniqueIds.end());
+        if (uniqueIds.size() <= kMaxDocumentIdChunkSize) {
+            options.documentIds = std::move(uniqueIds);
+        } else {
+            std::vector<GrepCandidateProjection> merged;
+            merged.reserve(uniqueIds.size());
+            for (std::size_t start = 0; start < uniqueIds.size();
+                 start += kMaxDocumentIdChunkSize) {
+                const std::size_t end = std::min(uniqueIds.size(), start + kMaxDocumentIdChunkSize);
+                auto chunkOpts = options;
+                chunkOpts.limit = 0;
+                chunkOpts.offset = 0;
+                chunkOpts.documentIds.assign(uniqueIds.begin() + static_cast<std::ptrdiff_t>(start),
+                                             uniqueIds.begin() + static_cast<std::ptrdiff_t>(end));
+                auto chunkRes = queryDocumentsForGrepCandidates(chunkOpts);
+                if (!chunkRes) {
+                    return chunkRes.error();
+                }
+                merged.insert(merged.end(), std::make_move_iterator(chunkRes.value().begin()),
+                              std::make_move_iterator(chunkRes.value().end()));
+            }
+            std::sort(merged.begin(), merged.end(),
+                      [](const GrepCandidateProjection& a, const GrepCandidateProjection& b) {
+                          if (a.indexedTime != b.indexedTime) {
+                              return a.indexedTime > b.indexedTime;
+                          }
+                          return a.id > b.id;
+                      });
+            if (options.offset > 0) {
+                const auto skip =
+                    std::min<std::size_t>(merged.size(), static_cast<std::size_t>(options.offset));
+                merged.erase(merged.begin(), merged.begin() + static_cast<std::ptrdiff_t>(skip));
+            }
+            if (options.limit > 0 && merged.size() > static_cast<std::size_t>(options.limit)) {
+                merged.resize(static_cast<std::size_t>(options.limit));
+            }
+            YAMS_PLOT("metadata_repo::grep_candidates_results",
+                      static_cast<int64_t>(merged.size()));
+            return merged;
+        }
+    }
+
     auto result = executeReadQuery<std::vector<GrepCandidateProjection>>(
         [&](Database& db) -> Result<std::vector<GrepCandidateProjection>> {
             const auto runOnce = [&](bool useFts) -> Result<std::vector<GrepCandidateProjection>> {
@@ -2532,6 +2644,11 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
 
                 auto opts = options;
                 opts.containsUsesFts = useFts;
+                std::vector<int64_t> pushedDocumentIds;
+                if (opts.usePathLocations && !opts.documentIds.empty()) {
+                    pushedDocumentIds = std::move(opts.documentIds);
+                    opts.documentIds.clear();
+                }
                 std::vector<std::string> conditions;
                 std::vector<BindParam> params;
                 appendDocumentQueryFilters(opts, joinFtsForContains, hasPathIndexing_, conditions,
@@ -2562,8 +2679,8 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
                 if (opts.usePathLocations) {
                     const std::size_t baseConditions =
                         (!opts.includeExpired && hasExpiresAt_) ? 1U : 0U;
-                    const bool unfilteredForTopK =
-                        (conditions.size() == baseConditions) && !joinFtsForContains;
+                    const bool unfilteredForTopK = (conditions.size() == baseConditions) &&
+                                                   !joinFtsForContains && pushedDocumentIds.empty();
                     int topKLimit = 0;
                     if (unfilteredForTopK && opts.limit > 0 &&
                         (opts.orderByIndexedDesc || opts.orderByNameAsc)) {
@@ -2573,9 +2690,17 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
                             topKLimit = static_cast<int>(combined);
                         }
                     }
+                    std::vector<BindParam> cteParams;
                     sql.insert(0, repository::documentPathQueryCte(
                                       opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_,
-                                      topKLimit, opts.orderByIndexedDesc, opts.orderByNameAsc));
+                                      topKLimit, opts.orderByIndexedDesc, opts.orderByNameAsc,
+                                      nullptr, pushedDocumentIds.empty() ? nullptr : &cteParams,
+                                      pushedDocumentIds));
+                    if (!cteParams.empty()) {
+                        cteParams.insert(cteParams.end(), std::make_move_iterator(params.begin()),
+                                         std::make_move_iterator(params.end()));
+                        params = std::move(cteParams);
+                    }
                 }
                 return executePreparedVectorQuery<GrepCandidateProjection>(
                     db, sql, params, [&](const Statement& stmt) {

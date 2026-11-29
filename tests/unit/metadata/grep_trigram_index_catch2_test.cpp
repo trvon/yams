@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using namespace yams::metadata;
@@ -180,4 +181,165 @@ TEST_CASE("Grep trigram index reads past NUL bytes", "[metadata][grep][trigram][
     withNul.push_back('\0');
     withNul += "TOD";
     CHECK(f.matches({withNul}) == std::vector<int64_t>{doc});
+}
+
+TEST_CASE("grepTrigramUncoveredIds returns uncovered and stale docs while respecting mime, "
+          "expiry, and limit",
+          "[metadata][grep][trigram][uncovered]") {
+    TrigramFixture f;
+    REQUIRE(f.repo->grepTrigramIndexAvailable());
+
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+    auto addCustomDoc = [&](const std::string& name, const std::string& hash,
+                            const std::string& mime, int64_t fileSize,
+                            std::optional<std::chrono::sys_seconds> expiresAt = std::nullopt) {
+        DocumentInfo d;
+        d.filePath = "/corpus/" + name;
+        const auto derived = computePathDerivedValues(d.filePath);
+        d.fileName = name;
+        d.fileExtension = ".txt";
+        d.sha256Hash = hash;
+        d.mimeType = mime;
+        d.fileSize = fileSize;
+        d.pathPrefix = derived.pathPrefix;
+        d.reversePath = derived.reversePath;
+        d.pathHash = derived.pathHash;
+        d.parentHash = derived.parentHash;
+        d.pathDepth = derived.pathDepth;
+        d.createdTime = d.modifiedTime = d.indexedTime = now;
+        d.expiresAt = expiresAt;
+        auto id = f.repo->insertDocument(d);
+        REQUIRE(id.has_value());
+        return id.value();
+    };
+
+    const auto covered = addCustomDoc("covered.txt", "hash-covered", "text/plain", 128);
+    const auto uncovered = addCustomDoc("uncovered.txt", "hash-uncovered", "text/plain", 128);
+    const auto stale = addCustomDoc("stale.txt", "hash-stale-v2", "text/plain", 128);
+    // Large text file that grepTrigramPending(limit, maxBytes) would skip must still appear here.
+    const auto largeText =
+        addCustomDoc("large.txt", "hash-large", "text/plain", 50LL * 1024LL * 1024LL);
+    (void)addCustomDoc("photo.png", "hash-png", "image/png", 1024);
+    (void)addCustomDoc("archive.zip", "hash-zip", "application/zip", 1024);
+    (void)addCustomDoc("expired.txt", "hash-expired", "text/plain", 128,
+                       now - std::chrono::seconds(60));
+
+    REQUIRE(f.repo->indexGrepTrigrams(covered, "hash-covered", "covered content").has_value());
+    REQUIRE(f.repo->indexGrepTrigrams(stale, "hash-stale-v1", "old stale content").has_value());
+
+    auto allUncovered = f.repo->grepTrigramUncoveredIds(100);
+    REQUIRE(allUncovered.has_value());
+    auto ids = allUncovered.value();
+    std::ranges::sort(ids);
+    std::vector<int64_t> expected{uncovered, stale, largeText};
+    std::ranges::sort(expected);
+    CHECK(ids == expected);
+
+    auto limited = f.repo->grepTrigramUncoveredIds(2);
+    REQUIRE(limited.has_value());
+    CHECK(limited.value().size() == 2);
+    for (int64_t id : limited.value()) {
+        CHECK(std::ranges::find(expected, id) != expected.end());
+    }
+
+    auto zero = f.repo->grepTrigramUncoveredIds(0);
+    REQUIRE(zero.has_value());
+    CHECK(zero.value().empty());
+}
+
+TEST_CASE("queryDocumentsForGrepCandidates filters by documentIds including chunking over 500 IDs",
+          "[metadata][grep][documentIds]") {
+    TrigramFixture f;
+    const auto baseTime =
+        std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()) -
+        std::chrono::seconds(1000);
+
+    std::vector<int64_t> allTextIds;
+    allTextIds.reserve(620);
+    for (int i = 0; i < 620; ++i) {
+        DocumentInfo d;
+        d.filePath = "/corpus/file_" + std::to_string(i) + ".txt";
+        const auto derived = computePathDerivedValues(d.filePath);
+        d.fileName = "file_" + std::to_string(i) + ".txt";
+        d.fileExtension = ".txt";
+        d.sha256Hash = "hash-" + std::to_string(i);
+        d.mimeType = (i % 20 == 0) ? "image/png" : "text/plain";
+        d.fileSize = 64;
+        d.pathPrefix = derived.pathPrefix;
+        d.reversePath = derived.reversePath;
+        d.pathHash = derived.pathHash;
+        d.parentHash = derived.parentHash;
+        d.pathDepth = derived.pathDepth;
+        d.createdTime = d.modifiedTime = d.indexedTime = baseTime + std::chrono::seconds(i);
+        auto id = f.repo->insertDocument(d);
+        REQUIRE(id.has_value());
+        if (i % 20 != 0) {
+            allTextIds.push_back(id.value());
+        }
+    }
+
+    DocumentQueryOptions unfilteredOpts;
+    unfilteredOpts.usePathLocations = true;
+    unfilteredOpts.currentPathsOnly = true;
+    unfilteredOpts.excludeBinaryMimeTypes = true;
+    auto unfilteredRes = f.repo->queryDocumentsForGrepCandidates(unfilteredOpts);
+    REQUIRE(unfilteredRes.has_value());
+
+    // Build a >500 ID subset with duplicates and a non-existent ID to verify chunking + dedup.
+    std::vector<int64_t> subset;
+    subset.reserve(560);
+    for (std::size_t i = 0; i < allTextIds.size() && subset.size() < 550; ++i) {
+        subset.push_back(allTextIds[i]);
+    }
+    subset.push_back(allTextIds[0]);
+    subset.push_back(allTextIds[1]);
+    subset.push_back(9999999);
+
+    std::unordered_set<int64_t> subsetSet(subset.begin(), subset.end());
+    std::vector<int64_t> expectedIds;
+    std::vector<std::string> expectedPaths;
+    for (const auto& cand : unfilteredRes.value()) {
+        if (subsetSet.contains(cand.id)) {
+            expectedIds.push_back(cand.id);
+            expectedPaths.push_back(cand.filePath);
+        }
+    }
+    REQUIRE(expectedIds.size() == 550);
+
+    DocumentQueryOptions filteredOpts = unfilteredOpts;
+    filteredOpts.documentIds = subset;
+    auto filteredRes = f.repo->queryDocumentsForGrepCandidates(filteredOpts);
+    REQUIRE(filteredRes.has_value());
+
+    std::vector<int64_t> actualIds;
+    std::vector<std::string> actualPaths;
+    actualIds.reserve(filteredRes.value().size());
+    actualPaths.reserve(filteredRes.value().size());
+    for (const auto& cand : filteredRes.value()) {
+        actualIds.push_back(cand.id);
+        actualPaths.push_back(cand.filePath);
+    }
+    CHECK(actualIds == expectedIds);
+    CHECK(actualPaths == expectedPaths);
+
+    // Verify limit + offset on chunked path.
+    DocumentQueryOptions pagedOpts = filteredOpts;
+    pagedOpts.offset = 10;
+    pagedOpts.limit = 25;
+    auto pagedRes = f.repo->queryDocumentsForGrepCandidates(pagedOpts);
+    REQUIRE(pagedRes.has_value());
+    REQUIRE(pagedRes.value().size() == 25);
+    for (std::size_t i = 0; i < 25; ++i) {
+        CHECK(pagedRes.value()[i].id == expectedIds[10 + i]);
+    }
+
+    // Verify small single-query path.
+    DocumentQueryOptions smallOpts = unfilteredOpts;
+    smallOpts.documentIds = {allTextIds[5], allTextIds[15], allTextIds[25]};
+    auto smallRes = f.repo->queryDocumentsForGrepCandidates(smallOpts);
+    REQUIRE(smallRes.has_value());
+    REQUIRE(smallRes.value().size() == 3);
+    CHECK(smallRes.value()[0].id == allTextIds[25]);
+    CHECK(smallRes.value()[1].id == allTextIds[15]);
+    CHECK(smallRes.value()[2].id == allTextIds[5]);
 }

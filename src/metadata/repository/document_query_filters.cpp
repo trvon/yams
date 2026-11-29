@@ -441,6 +441,18 @@ void appendDocumentQueryFilters(const DocumentQueryOptions& options, bool joinFt
         addIntParam(params, *options.idGreaterThan);
     }
 
+    if (!options.documentIds.empty()) {
+        std::string clause = "documents.id IN (";
+        for (std::size_t i = 0; i < options.documentIds.size(); ++i) {
+            if (i > 0)
+                clause += ',';
+            clause += '?';
+            addIntParam(params, options.documentIds[i]);
+        }
+        clause += ')';
+        conditions.emplace_back(std::move(clause));
+    }
+
     if (options.excludeBinaryMimeTypes) {
         // Exclude obviously-ungrepable MIME types at the SQL level.
         // This reduces the candidate set before C++ processing.

@@ -239,4 +239,43 @@ MetadataRepository::grepTrigramMatches(std::span<const std::string> literals) {
         });
 }
 
+Result<std::vector<int64_t>> MetadataRepository::grepTrigramUncoveredIds(std::size_t limit) {
+    if (!grepTrigramIndexAvailable() || limit == 0)
+        return std::vector<int64_t>{};
+    return executeReadQuery<std::vector<int64_t>>(
+        [&](Database& db) -> Result<std::vector<int64_t>> {
+            std::string sql = R"(
+                SELECT d.id FROM documents d
+                LEFT JOIN grep_trigram_coverage c ON c.document_id = d.id
+                WHERE (c.document_id IS NULL OR c.sha256_hash != d.sha256_hash)
+                  AND d.mime_type NOT LIKE 'image/%' AND d.mime_type NOT LIKE 'video/%'
+                  AND d.mime_type NOT LIKE 'audio/%'
+                  AND d.mime_type NOT IN ('application/pdf', 'application/zip',
+                                          'application/x-tar', 'application/x-gzip',
+                                          'application/x-bzip2', 'application/octet-stream')
+            )";
+            if (hasExpiresAt_) {
+                sql += " AND (d.expires_at IS NULL OR d.expires_at > ?)";
+            }
+            sql += " LIMIT ?";
+            YAMS_TRY_UNWRAP(stmt, db.prepare(sql));
+            int paramIdx = 1;
+            if (hasExpiresAt_) {
+                const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                                          std::chrono::system_clock::now().time_since_epoch())
+                                          .count();
+                YAMS_TRY(stmt.bind(paramIdx++, static_cast<int64_t>(nowEpoch)));
+            }
+            YAMS_TRY(stmt.bind(paramIdx, static_cast<int64_t>(limit)));
+            std::vector<int64_t> ids;
+            while (true) {
+                YAMS_TRY_UNWRAP(row, stmt.step());
+                if (!row)
+                    break;
+                ids.push_back(stmt.getInt64(0));
+            }
+            return ids;
+        });
+}
+
 } // namespace yams::metadata

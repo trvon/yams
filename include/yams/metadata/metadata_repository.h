@@ -254,6 +254,10 @@ struct DocumentQueryOptions {
     /// Exclude obviously-ungrepable MIME types (image/*, video/*, audio/*, archives, PDF, etc.)
     /// at the SQL level to reduce candidate set before C++ processing.
     bool excludeBinaryMimeTypes{false};
+
+    /// Restrict results to documents whose `documents.id` is in this set.
+    /// Empty means no ID filter (default).
+    std::vector<int64_t> documentIds{};
 };
 
 struct ListDocumentProjection {
@@ -424,6 +428,11 @@ public:
     virtual Result<std::optional<std::vector<int64_t>>>
     grepTrigramMatches(std::span<const std::string> /*literals*/) {
         return std::optional<std::vector<int64_t>>{};
+    }
+    /// Up to `limit` non-binary, non-expired document IDs not covered in `grep_trigram_coverage`
+    /// at their current `sha256_hash` (including large text files skipped by `grepTrigramPending`).
+    virtual Result<std::vector<int64_t>> grepTrigramUncoveredIds(std::size_t /*limit*/) {
+        return Error{ErrorCode::NotSupported, "grep trigram uncovered query unavailable"};
     }
     virtual Result<size_t> removeFromIndexByHashBatch(const std::vector<std::string>& hashes) = 0;
     virtual Result<bool> hasFtsEntry(int64_t documentId) = 0;
@@ -853,6 +862,7 @@ public:
     Result<std::unordered_map<int64_t, std::string>> grepTrigramCoverage() override;
     Result<std::optional<std::vector<int64_t>>>
     grepTrigramMatches(std::span<const std::string> literals) override;
+    Result<std::vector<int64_t>> grepTrigramUncoveredIds(std::size_t limit) override;
     Result<size_t> removeFromIndexByHashBatch(const std::vector<std::string>& hashes) override;
     Result<bool> hasFtsEntry(int64_t documentId) override;
     Result<std::unordered_set<int64_t>> getFts5IndexedRowIdSet() override;

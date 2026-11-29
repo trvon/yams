@@ -62,13 +62,27 @@ std::string
 documentPathQueryCte(bool currentOnly, bool includeExpired, bool hasExpiresAt, int topKLimit,
                      bool orderByIndexedDesc, bool orderByNameAsc,
                      const std::vector<std::pair<std::string, std::string>>* metadataFilters,
-                     std::vector<BindParam>* cteParams) {
+                     std::vector<BindParam>* cteParams, std::span<const int64_t> documentIds) {
     // The leading columns intentionally shadow the content row's canonical path
     // columns. Consumers select explicit column names, never SELECT *.
     const bool filterExpired = hasExpiresAt && !includeExpired;
     const bool pushTopK = topKLimit > 0 && (orderByIndexedDesc || orderByNameAsc);
     const bool pushMeta =
         metadataFilters != nullptr && !metadataFilters->empty() && cteParams != nullptr;
+    const bool pushDocIds = !documentIds.empty() && cteParams != nullptr;
+    const auto appendDocIdFilter = [&](std::string& targetSql, std::string_view colExpr) {
+        targetSql += " AND ";
+        targetSql += colExpr;
+        targetSql += " IN (";
+        for (std::size_t i = 0; i < documentIds.size(); ++i) {
+            if (i > 0) {
+                targetSql += ',';
+            }
+            targetSql += '?';
+            addIntParam(*cteParams, documentIds[i]);
+        }
+        targetSql += ')';
+    };
     const std::string limitStr = pushTopK ? (" LIMIT " + std::to_string(topKLimit)) : std::string{};
     const std::string headOrder =
         !pushTopK ? std::string{}
@@ -105,6 +119,9 @@ documentPathQueryCte(bool currentOnly, bool includeExpired, bool hasExpiresAt, i
             appendJsonMetadataFilter(branch1, *cteParams, "h.metadata_json", key, value);
         }
     }
+    if (pushDocIds) {
+        appendDocIdFilter(branch1, "h.document_id");
+    }
 
     std::string branch2 = R"(
             SELECT d.file_path, d.file_name, d.file_extension, d.modified_time,
@@ -121,6 +138,9 @@ documentPathQueryCte(bool currentOnly, bool includeExpired, bool hasExpiresAt, i
         for (const auto& [key, value] : *metadataFilters) {
             appendTableMetadataFilter(branch2, *cteParams, "d.id", key, value);
         }
+    }
+    if (pushDocIds) {
+        appendDocIdFilter(branch2, "d.id");
     }
     if (currentOnly) {
         branch2 += R"(
@@ -161,6 +181,9 @@ documentPathQueryCte(bool currentOnly, bool includeExpired, bool hasExpiresAt, i
             for (const auto& [key, value] : *metadataFilters) {
                 appendTableMetadataFilter(branch3, *cteParams, "d.id", key, value);
             }
+        }
+        if (pushDocIds) {
+            appendDocIdFilter(branch3, "d.id");
         }
         sql += " UNION ALL " + wrapBranch(std::move(branch3), docOrder);
     }
