@@ -55,6 +55,7 @@ public:
 
 private:
     Result<void> executeLocal();
+    void emitConflictJsonIfNeeded(const Error& err) const;
     YamsCLI* cli_ = nullptr;
     std::string hash_;
     std::string name_;

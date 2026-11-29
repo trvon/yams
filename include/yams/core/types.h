@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <new>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -150,9 +151,12 @@ constexpr const char* errorToString(ErrorCode error) {
 struct Error {
     ErrorCode code;
     std::string message;
+    std::optional<std::string> detailsJson;
 
     Error() : code(ErrorCode::Success) {}
     Error(ErrorCode c, std::string msg) : code(c), message(std::move(msg)) {}
+    Error(ErrorCode c, std::string msg, std::string details)
+        : code(c), message(std::move(msg)), detailsJson(std::move(details)) {}
     Error(ErrorCode c) : code(c), message(errorToString(c)) {}
     // Convenience constructor for message-only errors; defaults to Unknown code
     Error(std::string msg) : code(ErrorCode::Unknown), message(std::move(msg)) {}

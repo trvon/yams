@@ -231,8 +231,11 @@ Result<void> UpdateCommand::execute() {
                     }
                     break; // timeout or non-transient
                 }
-                if (last_err.code == ErrorCode::Conflict ||
-                    yams::cli::is_transport_failure(last_err)) {
+                if (last_err.code == ErrorCode::Conflict) {
+                    emitConflictJsonIfNeeded(last_err);
+                    return last_err;
+                }
+                if (yams::cli::is_transport_failure(last_err)) {
                     return last_err;
                 }
             } catch (const std::exception& e) {
@@ -327,8 +330,11 @@ boost::asio::awaitable<Result<void>> UpdateCommand::executeAsync() {
                     co_return r.error();
                 co_return Result<void>();
             }
-            if (result.error().code == ErrorCode::Conflict ||
-                yams::cli::is_transport_failure(result.error())) {
+            if (result.error().code == ErrorCode::Conflict) {
+                emitConflictJsonIfNeeded(result.error());
+                co_return result.error();
+            }
+            if (yams::cli::is_transport_failure(result.error())) {
                 co_return result.error();
             }
             spdlog::warn("Update: daemon unavailable or failed ({}); using local path.",
@@ -340,6 +346,28 @@ boost::asio::awaitable<Result<void>> UpdateCommand::executeAsync() {
     } catch (const std::exception& e) {
         co_return Error{ErrorCode::Unknown, std::string("Unexpected error: ") + e.what()};
     }
+}
+
+void UpdateCommand::emitConflictJsonIfNeeded(const Error& err) const {
+    if (!cli_ || !cli_->getJsonOutput() || err.code != ErrorCode::Conflict) {
+        return;
+    }
+    json output{{"success", false}, {"code", "conflict"}, {"error", err.message}};
+    if (err.detailsJson.has_value() && !err.detailsJson->empty()) {
+        const auto parsed = json::parse(*err.detailsJson, nullptr, false);
+        if (parsed.is_object()) {
+            if (parsed.contains("current_hash")) {
+                output["current_hash"] = parsed["current_hash"];
+            }
+            if (parsed.contains("current_version")) {
+                output["current_version"] = parsed["current_version"];
+            }
+            if (parsed.contains("current_metadata")) {
+                output["current_metadata"] = parsed["current_metadata"];
+            }
+        }
+    }
+    std::cout << output.dump(2) << std::endl;
 }
 
 Result<void> UpdateCommand::executeLocal() {
@@ -492,6 +520,7 @@ Result<void> UpdateCommand::executeLocal() {
         }
         auto casResult = metadataRepo->setMetadataBatchCas(docId, casUpdates, parsedExpect);
         if (!casResult) {
+            emitConflictJsonIfNeeded(casResult.error());
             return casResult.error();
         }
         for (const auto& update : parsedUpdates) {

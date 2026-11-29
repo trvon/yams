@@ -443,6 +443,7 @@ TEST_CASE("DaemonClient list returns friendly retry error on StatusResponse",
     cfg.requestTimeout = 3s;
     cfg.headerTimeout = 3s;
     cfg.bodyTimeout = 3s;
+    cfg.initializingRetryBudgetMs = 0ms;
     cfg.autoStart = false;
 
     DaemonClient client(cfg);
@@ -508,6 +509,7 @@ TEST_CASE("DaemonClient get reports a starting daemon instead of missing content
     cfg.requestTimeout = 3s;
     cfg.headerTimeout = 3s;
     cfg.bodyTimeout = 3s;
+    cfg.initializingRetryBudgetMs = 0ms;
     cfg.autoStart = false;
 
     DaemonClient client(cfg);
@@ -561,6 +563,7 @@ TEST_CASE("DaemonClient list rewrites repeated EOF to retry guidance",
     cfg.requestTimeout = 3s;
     cfg.headerTimeout = 3s;
     cfg.bodyTimeout = 3s;
+    cfg.initializingRetryBudgetMs = 0ms;
     cfg.autoStart = false;
 
     DaemonClient client(cfg);
@@ -791,4 +794,133 @@ TEST_CASE("DaemonClient routes status to proxy and list to main socket",
     fs::remove(socketPath, ec);
     fs::remove(proxyPath, ec);
     AsioConnectionPool::shutdown_all(100ms);
+}
+
+TEST_CASE("DaemonClient auto-retries transient initializing responses within budget",
+          "[daemon][client][initializing][retry]") {
+    class ScriptedInitializingTransport final : public IClientTransport {
+    public:
+        explicit ScriptedInitializingTransport(int failCount) : failCount_(failCount) {}
+
+        boost::asio::awaitable<Result<Response>, boost::asio::any_io_executor>
+        send_request(Request) override {
+            const int attempt = ++unaryAttempts;
+            if (attempt <= failCount_) {
+                ErrorResponse err{};
+                err.code = ErrorCode::InvalidState;
+                err.message = "Daemon not ready yet (status=initializing)";
+                err.retry = ErrorResponse::RetryInfo{25, "initializing"};
+                co_return Response{err};
+            }
+            UpdateDocumentResponse ok{};
+            ok.hash = "abc123";
+            ok.metadataUpdated = true;
+            co_return Response{ok};
+        }
+
+        boost::asio::awaitable<Result<void>, boost::asio::any_io_executor>
+        send_request_streaming(Request, const HeaderCallback& onHeader, const ChunkCallback&,
+                               const ErrorCallback&, const CompleteCallback& onComplete) override {
+            const int attempt = ++streamingAttempts;
+            if (attempt <= failCount_) {
+                ErrorResponse err{};
+                err.code = ErrorCode::InvalidState;
+                err.message = "Daemon not ready yet (status=initializing)";
+                err.retry = ErrorResponse::RetryInfo{25, "initializing"};
+                if (onHeader) {
+                    onHeader(Response{err});
+                }
+                if (onComplete) {
+                    onComplete();
+                }
+                co_return Result<void>();
+            }
+            if (onHeader) {
+                onHeader(ListResponse{.totalCount = 7, .queryInfo = "ready-after-retry"});
+            }
+            if (onComplete) {
+                onComplete();
+            }
+            co_return Result<void>();
+        }
+
+        std::atomic<int> unaryAttempts{0};
+        std::atomic<int> streamingAttempts{0};
+
+    private:
+        int failCount_{0};
+    };
+
+    SECTION("unary call succeeds after transient initializing responses") {
+        auto transport = std::make_shared<ScriptedInitializingTransport>(2);
+        ClientConfig cfg;
+        cfg.transport = transport;
+        cfg.autoStart = false;
+        cfg.initializingRetryBudgetMs = 500ms;
+        DaemonClient client(cfg);
+
+        UpdateDocumentRequest req;
+        req.hash = "abc123";
+        auto res = yams::cli::run_sync(client.call(req), 3s);
+        REQUIRE(res.has_value());
+        CHECK(res.value().hash == "abc123");
+        CHECK(transport->unaryAttempts.load() == 3);
+    }
+
+    SECTION("streaming call succeeds after transient initializing responses") {
+        auto transport = std::make_shared<ScriptedInitializingTransport>(2);
+        ClientConfig cfg;
+        cfg.transport = transport;
+        cfg.autoStart = false;
+        cfg.initializingRetryBudgetMs = 500ms;
+        DaemonClient client(cfg);
+
+        ListRequest req;
+        req.limit = 5;
+        auto res = yams::cli::run_sync(client.list(req), 3s);
+        REQUIRE(res.has_value());
+        CHECK(res.value().totalCount == 7);
+        CHECK(transport->streamingAttempts.load() == 3);
+    }
+
+    SECTION("fails cleanly once initializing retry budget expires") {
+        auto transport = std::make_shared<ScriptedInitializingTransport>(100);
+        ClientConfig cfg;
+        cfg.transport = transport;
+        cfg.autoStart = false;
+        cfg.initializingRetryBudgetMs = 200ms;
+        DaemonClient client(cfg);
+
+        ListRequest req;
+        req.limit = 5;
+        auto res = yams::cli::run_sync(client.list(req), 3s);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::InvalidState);
+        CHECK(res.error().message.find("Daemon not ready yet") != std::string::npos);
+        CHECK(transport->streamingAttempts.load() >= 2);
+    }
+}
+
+TEST_CASE("DaemonClient::call preserves structured conflict detailsJson on ErrorResponse",
+          "[daemon][client][conflict]") {
+    ErrorResponse conflict{};
+    conflict.code = ErrorCode::Conflict;
+    conflict.message = "conflict: metadata key 'status' has value 'claimed' (expected 'open')";
+    conflict.detailsJson =
+        R"({"current_hash":"deadbeef","current_version":3,"current_metadata":{"status":"claimed"}})";
+
+    ClientConfig cfg;
+    cfg.transport = std::make_shared<FixedResponseTransport>(Response{conflict});
+    cfg.autoStart = false;
+    cfg.initializingRetryBudgetMs = 0ms;
+    DaemonClient client(cfg);
+
+    UpdateDocumentRequest req;
+    req.hash = "deadbeef";
+    auto res = yams::cli::run_sync(client.call(req), 3s);
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == ErrorCode::Conflict);
+    CHECK(res.error().message == conflict.message);
+    REQUIRE(res.error().detailsJson.has_value());
+    CHECK(*res.error().detailsJson == *conflict.detailsJson);
 }

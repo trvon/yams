@@ -5934,7 +5934,7 @@ TEST_CASE("MetadataRepository: insertDocumentWithMetadataCas enforces if-not-exi
         doc1, {{"owner", MetadataValue("agent-a")}}, "none");
     REQUIRE(id1.has_value());
 
-    // 2. Second --if-not-exists conflicts and reports current hash + owner
+    // 2. Second --if-not-exists conflicts and reports current hash + owner + structured head state
     auto docConflict = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-v1b");
     auto resConflict = fix.repository_->insertDocumentWithMetadataCas(
         docConflict, {{"owner", MetadataValue("agent-b")}}, "none");
@@ -5942,6 +5942,13 @@ TEST_CASE("MetadataRepository: insertDocumentWithMetadataCas enforces if-not-exi
     CHECK(resConflict.error().code == ErrorCode::Conflict);
     CHECK(resConflict.error().message.find("hash-cas-v1") != std::string::npos);
     CHECK(resConflict.error().message.find("owner=agent-a") != std::string::npos);
+    REQUIRE(resConflict.error().detailsJson.has_value());
+    {
+        const auto details = nlohmann::json::parse(*resConflict.error().detailsJson);
+        CHECK(details.at("current_hash").get<std::string>() == "hash-cas-v1");
+        CHECK(details.at("current_version").get<int64_t>() >= 1);
+        CHECK(details.at("current_metadata").at("owner").get<std::string>() == "agent-a");
+    }
 
     // 3. Stale --expect-hash conflicts
     auto docStale = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-stale");
@@ -5949,6 +5956,12 @@ TEST_CASE("MetadataRepository: insertDocumentWithMetadataCas enforces if-not-exi
         docStale, {{"owner", MetadataValue("agent-b")}}, "wrong-hash");
     REQUIRE_FALSE(resStale.has_value());
     CHECK(resStale.error().code == ErrorCode::Conflict);
+    REQUIRE(resStale.error().detailsJson.has_value());
+    {
+        const auto details = nlohmann::json::parse(*resStale.error().detailsJson);
+        CHECK(details.at("current_hash").get<std::string>() == "hash-cas-v1");
+        CHECK(details.at("current_metadata").at("owner").get<std::string>() == "agent-a");
+    }
 
     // 4. Matching --expect-hash advances head
     auto doc2 = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-v2");
@@ -5989,12 +6002,21 @@ TEST_CASE("MetadataRepository: setMetadataBatchCas enforces expected metadata at
     REQUIRE(status1.value().has_value());
     CHECK(status1.value()->asString() == "claimed");
 
-    // Mismatched expectation fails with Conflict and leaves metadata unchanged
+    // Mismatched expectation fails with Conflict, returns current head state, and leaves metadata
+    // unchanged
     auto conflict = fix.repository_->setMetadataBatchCas(
         id.value(), {{"status", MetadataValue("done")}, {"owner", MetadataValue("agent-c")}},
         {{"status", "open"}});
     REQUIRE_FALSE(conflict.has_value());
     CHECK(conflict.error().code == ErrorCode::Conflict);
+    REQUIRE(conflict.error().detailsJson.has_value());
+    {
+        const auto details = nlohmann::json::parse(*conflict.error().detailsJson);
+        CHECK(details.at("current_hash").get<std::string>() == "hash-meta-cas-1");
+        CHECK(details.contains("current_version"));
+        CHECK(details.at("current_metadata").at("status").get<std::string>() == "claimed");
+        CHECK(details.at("current_metadata").at("owner").get<std::string>() == "agent-b");
+    }
 
     auto statusAfter = fix.repository_->getMetadata(id.value(), "status");
     REQUIRE(statusAfter.has_value());

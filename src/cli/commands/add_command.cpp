@@ -259,11 +259,21 @@ sanitizeMetadata(const std::vector<std::string>& metadataRaw) {
 
 void emitAddJsonOutput(json jsonResults, json summary) {
     json output;
-    if (jsonResults.size() == 1 && jsonResults[0].value("success", false) &&
-        jsonResults[0].contains("hash") && jsonResults[0]["hash"].is_string()) {
-        const auto hash = jsonResults[0]["hash"].get<std::string>();
-        if (!hash.empty()) {
-            output["hash"] = hash;
+    if (jsonResults.size() == 1 && jsonResults[0].is_object()) {
+        if (jsonResults[0].value("success", false) && jsonResults[0].contains("hash") &&
+            jsonResults[0]["hash"].is_string()) {
+            const auto hash = jsonResults[0]["hash"].get<std::string>();
+            if (!hash.empty()) {
+                output["hash"] = hash;
+            }
+        } else if (jsonResults[0].contains("current_hash")) {
+            output["current_hash"] = jsonResults[0]["current_hash"];
+            if (jsonResults[0].contains("current_version")) {
+                output["current_version"] = jsonResults[0]["current_version"];
+            }
+            if (jsonResults[0].contains("current_metadata")) {
+                output["current_metadata"] = jsonResults[0]["current_metadata"];
+            }
         }
     }
     output["results"] = std::move(jsonResults);
@@ -669,10 +679,7 @@ public:
                 };
                 auto recordJsonFailure = [&](const std::filesystem::path& path,
                                              const yams::Error& err) {
-                    jsonResults.push_back(json{{"path", path.string()},
-                                               {"success", false},
-                                               {"error", err.message},
-                                               {"code", static_cast<int>(err.code)}});
+                    jsonResults.push_back(makeAddFailureJson(path.string(), err));
                 };
 
                 auto render = [&](const yams::daemon::AddDocumentResponse& resp,
@@ -813,7 +820,8 @@ public:
                             spdlog::warn("Daemon add failed for file '{}': {}",
                                          singleFiles[i].string(), msg);
                             resumeProgress();
-                            const auto renderedErr = Error{err.code, msg};
+                            auto renderedErr = Error{err.code, msg};
+                            renderedErr.detailsJson = err.detailsJson;
                             daemonFailures.emplace_back(singleFiles[i], renderedErr);
                             if (cli_->getJsonOutput()) {
                                 recordJsonFailure(singleFiles[i], renderedErr);
@@ -906,7 +914,8 @@ public:
                         } else {
                             const auto err = result.error();
                             const auto msg = scrubDaemonLoadMessage(err.message);
-                            const auto renderedErr = Error{err.code, msg};
+                            auto renderedErr = Error{err.code, msg};
+                            renderedErr.detailsJson = err.detailsJson;
                             daemonFailures.emplace_back(std::filesystem::path("-"), renderedErr);
                             if (cli_->getJsonOutput()) {
                                 recordJsonFailure(std::filesystem::path("-"), renderedErr);
@@ -942,7 +951,8 @@ public:
                             spdlog::warn("Daemon add failed for directory '{}': {}",
                                          dirPaths[i].string(), msg);
                             resumeProgress();
-                            const auto renderedErr = Error{err.code, msg};
+                            auto renderedErr = Error{err.code, msg};
+                            renderedErr.detailsJson = err.detailsJson;
                             daemonFailures.emplace_back(dirPaths[i], renderedErr);
                             if (cli_->getJsonOutput()) {
                                 recordJsonFailure(dirPaths[i], renderedErr);
@@ -987,7 +997,9 @@ public:
                     const auto& [failedPath, failure] = daemonFailures.front();
                     std::ostringstream oss;
                     oss << "Failed to add '" << failedPath.string() << "': " << failure.message;
-                    co_return Error{failure.code, oss.str()};
+                    Error outErr{failure.code, oss.str()};
+                    outErr.detailsJson = failure.detailsJson;
+                    co_return outErr;
                 }
 
                 if (daemonRequestsAttempted > 0) {
@@ -1004,6 +1016,29 @@ public:
     }
 
 private:
+    static json makeAddFailureJson(const std::string& pathStr, const yams::Error& err) {
+        json item{{"path", pathStr},
+                  {"success", false},
+                  {"error", err.message},
+                  {"code", static_cast<int>(err.code)}};
+        if (err.code == ErrorCode::Conflict && err.detailsJson.has_value() &&
+            !err.detailsJson->empty()) {
+            const auto parsed = json::parse(*err.detailsJson, nullptr, false);
+            if (parsed.is_object()) {
+                if (parsed.contains("current_hash")) {
+                    item["current_hash"] = parsed["current_hash"];
+                }
+                if (parsed.contains("current_version")) {
+                    item["current_version"] = parsed["current_version"];
+                }
+                if (parsed.contains("current_metadata")) {
+                    item["current_metadata"] = parsed["current_metadata"];
+                }
+            }
+        }
+        return item;
+    }
+
     boost::asio::awaitable<Result<void>> executeChanged() {
         if (!targetPaths_.empty() || !legacyTargetPath_.empty() || !documentName_.empty())
             co_return Error{
@@ -1165,10 +1200,7 @@ private:
                                                    {"hash", r.value().hash}});
                     } else {
                         ++failed;
-                        jsonResults.push_back(json{{"path", "-"},
-                                                   {"success", false},
-                                                   {"error", r.error().message},
-                                                   {"code", static_cast<int>(r.error().code)}});
+                        jsonResults.push_back(makeAddFailureJson("-", r.error()));
                     }
                     continue;
                 }
@@ -1209,10 +1241,7 @@ private:
                                  {"filesFailed", r.value().filesFailed + indexFailures}});
                     } else {
                         ++failed;
-                        jsonResults.push_back(json{{"path", p.string()},
-                                                   {"success", false},
-                                                   {"error", r.error().message},
-                                                   {"code", static_cast<int>(r.error().code)}});
+                        jsonResults.push_back(makeAddFailureJson(p.string(), r.error()));
                     }
                     continue;
                 }
@@ -1222,11 +1251,7 @@ private:
                     auto indexResult = lightIndexForLocalSearch(*appContext, r.value().hash);
                     if (!indexResult) {
                         ++failed;
-                        jsonResults.push_back(
-                            json{{"path", p.string()},
-                                 {"success", false},
-                                 {"error", indexResult.error().message},
-                                 {"code", static_cast<int>(indexResult.error().code)}});
+                        jsonResults.push_back(makeAddFailureJson(p.string(), indexResult.error()));
                         continue;
                     }
                     ++added;
@@ -1238,10 +1263,7 @@ private:
                                                {"hash", r.value().hash}});
                 } else {
                     ++failed;
-                    jsonResults.push_back(json{{"path", p.string()},
-                                               {"success", false},
-                                               {"error", r.error().message},
-                                               {"code", static_cast<int>(r.error().code)}});
+                    jsonResults.push_back(makeAddFailureJson(p.string(), r.error()));
                 }
             }
 

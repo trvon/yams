@@ -167,6 +167,12 @@ public:
                           "Path to yams-daemon executable (override)");
         start->add_flag("--foreground", startForeground_, "Run daemon in foreground (don't fork)");
         start->add_flag("-r,--restart", startRestart_, "If already running, restart the daemon");
+        start->add_flag("--no-wait", startNoWait_,
+                        "Return immediately after starting without waiting for daemon readiness");
+        start
+            ->add_option("--ready-timeout", startReadyTimeoutSec_,
+                         "Seconds to wait for daemon readiness after start (default: 15)")
+            ->check(CLI::NonNegativeNumber);
 
         start->callback([this]() { startDaemon(); });
 
@@ -195,6 +201,12 @@ public:
         restart->add_option("--socket", socketPath_, "Socket path for daemon communication");
         restart->add_option("--pid-file", pidFileOption_, "PID file path");
         restart->add_flag("--force", force_, "Force stop (kill -9)");
+        restart->add_flag("--no-wait", startNoWait_,
+                          "Return immediately after starting without waiting for daemon readiness");
+        restart
+            ->add_option("--ready-timeout", startReadyTimeoutSec_,
+                         "Seconds to wait for daemon readiness after start (default: 15)")
+            ->check(CLI::NonNegativeNumber);
 
         restart->callback([this]() { restartDaemon(); });
 
@@ -1159,6 +1171,18 @@ private:
                 std::cerr << "  📋 Try: yams daemon stop && yams daemon start\n";
                 // NOLINTNEXTLINE(concurrency-mt-unsafe): CLI exit path
                 std::exit(1);
+            }
+
+            if (!startNoWait_ && startReadyTimeoutSec_ > 0) {
+                if (waitForDaemonCoreReady(effectiveSocket,
+                                           std::chrono::seconds(startReadyTimeoutSec_))) {
+                    std::cout << "[OK] YAMS daemon is ready.\n";
+                } else {
+                    std::cout << "[WARN] Daemon started but did not reach ready state within "
+                              << startReadyTimeoutSec_
+                              << "s. Run 'yams daemon status -d' to monitor readiness.\n";
+                }
+                return;
             }
 
             // No-wait fast exit with a concise tip
@@ -2149,15 +2173,18 @@ private:
         auto result = daemon::DaemonClient::startDaemon(config);
         exitOnError(result, "Failed to start daemon");
 
-        bool running = false;
-        for (int i = 0; i < 20; ++i) {
-            if (daemon::DaemonClient::isDaemonRunning(effectiveSocket)) {
-                running = true;
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        if (startNoWait_) {
+            std::cout << "Run 'yams daemon status -d' to monitor readiness.\n";
+            return;
         }
-        if (running) {
+        bool ready = false;
+        if (startReadyTimeoutSec_ > 0) {
+            ready = waitForDaemonCoreReady(effectiveSocket,
+                                           std::chrono::seconds(startReadyTimeoutSec_));
+        } else {
+            ready = daemon::DaemonClient::isDaemonRunning(effectiveSocket);
+        }
+        if (ready) {
             std::cout << "[OK] YAMS daemon restarted successfully\n";
         } else {
             std::cout << "[WARN] Daemon started but not responding yet. "
@@ -2601,6 +2628,55 @@ private:
         }
     }
 
+    static bool isDaemonCoreReady(const daemon::StatusResponse& status) {
+        if (status.ready || status.overallStatus == "ready" || status.overallStatus == "degraded") {
+            return true;
+        }
+        auto csIt = status.readinessStates.find("content_store");
+        auto mrIt = status.readinessStates.find("metadata_repo");
+        return csIt != status.readinessStates.end() && csIt->second &&
+               mrIt != status.readinessStates.end() && mrIt->second;
+    }
+
+    bool waitForDaemonCoreReady(const std::string& socketPath,
+                                std::chrono::milliseconds timeout) const {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        daemon::ClientConfig pollCfg;
+        pollCfg.socketPath = socketPath;
+        pollCfg.autoStart = false;
+        pollCfg.requestTimeout = std::chrono::milliseconds(2000);
+        pollCfg.headerTimeout = std::chrono::milliseconds(2000);
+        pollCfg.bodyTimeout = std::chrono::milliseconds(2000);
+        pollCfg.initializingRetryBudgetMs = std::chrono::milliseconds(0);
+
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                auto client = std::make_shared<daemon::DaemonClient>(pollCfg);
+                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now());
+                const auto callTimeout =
+                    std::min(std::chrono::milliseconds(2000),
+                             std::max(remaining, std::chrono::milliseconds(100)));
+                auto statusRes = yams::daemon::detail::awaitResultSync<daemon::StatusResponse>(
+                    yams::daemon::GlobalIOContext::global_executor(),
+                    [client]() { return client->status(); }, callTimeout, "daemon_start.status");
+                if (statusRes && isDaemonCoreReady(statusRes.value())) {
+                    return true;
+                }
+            } catch (...) {
+                // Retry until deadline
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                break;
+            }
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+            std::this_thread::sleep_for(std::min(std::chrono::milliseconds(100), remaining));
+        }
+        return false;
+    }
+
     // Options (empty = auto-resolve based on environment)
     std::string socketPath_;
     std::string pidFileOption_; // --pid-file as given; never a resolved default
@@ -2613,8 +2689,9 @@ private:
     // Start-subcommand-only options
     bool startForeground_ = false;
     bool startRestart_ = false;
+    bool startNoWait_ = false;
+    int startReadyTimeoutSec_ = 15;
     bool installUserScope_ = false; // yams daemon install/uninstall --user
-    // --wait removed: start command no longer waits for readiness
     std::string startLogLevel_;
     std::string startConfigPath_;
     std::string startDaemonBinary_;

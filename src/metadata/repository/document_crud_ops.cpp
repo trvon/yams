@@ -885,38 +885,59 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
             const bool conflict = wantNone ? liveDocId.has_value()
                                            : (!liveDocId.has_value() || liveHash != expectHash);
             if (conflict) {
+                nlohmann::json currentMetadata = nlohmann::json::object();
                 std::optional<std::string> owner;
                 if (headMetadataJson && !headMetadataJson->empty()) {
                     const auto parsed = nlohmann::json::parse(*headMetadataJson, nullptr, false);
                     if (parsed.is_object()) {
-                        if (auto it = parsed.find("owner"); it != parsed.end() && it->is_string() &&
-                                                            !it->get<std::string>().empty()) {
-                            owner = it->get<std::string>();
+                        for (const auto& [k, v] : parsed.items()) {
+                            if (v.is_string()) {
+                                const auto strVal = v.get<std::string>();
+                                currentMetadata[k] = strVal;
+                                if (k == "owner" && !strVal.empty()) {
+                                    owner = strVal;
+                                }
+                            } else if (!v.is_null()) {
+                                currentMetadata[k] = v.dump();
+                            }
                         }
                     }
                 }
-                if (!owner && liveDocId.has_value()) {
-                    YAMS_TRY_UNWRAP(ownerStmt,
-                                    db.prepareCached("SELECT value FROM metadata WHERE "
-                                                     "document_id = ? AND key = 'owner' LIMIT 1"));
-                    YAMS_TRY(ownerStmt->reset());
-                    YAMS_TRY(ownerStmt->clearBindings());
-                    YAMS_TRY(ownerStmt->bind(1, *liveDocId));
-                    YAMS_TRY_UNWRAP(hasOwner, ownerStmt->step());
-                    if (hasOwner && !ownerStmt->isNull(0)) {
-                        auto val = ownerStmt->getString(0);
-                        if (!val.empty()) {
-                            owner = std::move(val);
+                if (currentMetadata.empty() && liveDocId.has_value()) {
+                    YAMS_TRY_UNWRAP(metaStmt,
+                                    db.prepareCached("SELECT key, value FROM metadata WHERE "
+                                                     "document_id = ?"));
+                    YAMS_TRY(metaStmt->reset());
+                    YAMS_TRY(metaStmt->clearBindings());
+                    YAMS_TRY(metaStmt->bind(1, *liveDocId));
+                    while (true) {
+                        YAMS_TRY_UNWRAP(hasMeta, metaStmt->step());
+                        if (!hasMeta) {
+                            break;
+                        }
+                        if (!metaStmt->isNull(0)) {
+                            const auto k = metaStmt->getString(0);
+                            const auto v =
+                                metaStmt->isNull(1) ? std::string{} : metaStmt->getString(1);
+                            currentMetadata[k] = v;
+                            if (!owner && k == "owner" && !v.empty()) {
+                                owner = v;
+                            }
                         }
                     }
                 }
+
+                const std::string currentHash = liveDocId.has_value() ? liveHash : std::string{};
+                nlohmann::json details{{"current_hash", currentHash},
+                                       {"current_version", knownHead.revision},
+                                       {"current_metadata", std::move(currentMetadata)}};
 
                 std::string msg = "conflict: current_hash=" +
                                   (liveDocId.has_value() ? liveHash : std::string("none"));
                 if (owner) {
                     msg += " owner=" + *owner;
                 }
-                return Error{ErrorCode::Conflict, std::move(msg)};
+                return Error{ErrorCode::Conflict, std::move(msg), details.dump()};
             }
 
             YAMS_TRY_UNWRAP(inserted,

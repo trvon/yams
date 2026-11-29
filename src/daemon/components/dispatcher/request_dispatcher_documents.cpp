@@ -1666,8 +1666,7 @@ RequestDispatcher::handleAddDocumentRequest(const AddDocumentRequest& req) {
 
             auto result = docService->store(serviceReq);
             if (!result) {
-                co_return yams::daemon::dispatch::makeErrorResponse(result.error().code,
-                                                                    result.error().message);
+                co_return yams::daemon::dispatch::makeErrorResponse(result.error());
             }
 
             const auto& serviceResp = result.value();
@@ -1711,8 +1710,7 @@ RequestDispatcher::handleUpdateDocumentRequest(const UpdateDocumentRequest& req)
                     return documentService->updateMetadata(serviceReq);
                 });
             if (!result) {
-                co_return yams::daemon::dispatch::makeErrorResponse(result.error().code,
-                                                                    result.error().message);
+                co_return yams::daemon::dispatch::makeErrorResponse(result.error());
             }
             const auto& serviceResp = result.value();
             UpdateDocumentResponse response;
