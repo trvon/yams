@@ -629,21 +629,16 @@ std::optional<std::vector<int64_t>> MetadataRepository::getCachedFtsIndexedIds()
     }
 
     std::shared_lock<std::shared_mutex> lock(ftsIndexedIdsCacheMutex_);
-    std::vector<int64_t> ids;
-    ids.reserve(ftsIndexedIdsCache_.size());
-    for (int64_t id : ftsIndexedIdsCache_) {
-        ids.push_back(id);
-    }
-    return ids;
+    return ftsIndexedIdsCache_;
 }
 
 void MetadataRepository::setCachedFtsIndexedIds(const std::vector<int64_t>& docIds) const {
     std::unique_lock<std::shared_mutex> lock(ftsIndexedIdsCacheMutex_);
-    ftsIndexedIdsCache_.clear();
-    ftsIndexedIdsCache_.reserve(docIds.size());
-    for (int64_t id : docIds) {
-        ftsIndexedIdsCache_.insert(id);
-    }
+    ftsIndexedIdsCache_ = docIds;
+    std::sort(ftsIndexedIdsCache_.begin(), ftsIndexedIdsCache_.end());
+    ftsIndexedIdsCache_.erase(std::unique(ftsIndexedIdsCache_.begin(), ftsIndexedIdsCache_.end()),
+                              ftsIndexedIdsCache_.end());
+    ftsIndexedIdsCache_.shrink_to_fit();
     ftsIndexedIdsCacheReady_.store(true, std::memory_order_release);
 }
 
@@ -652,7 +647,34 @@ void MetadataRepository::noteFtsIndexedId(int64_t docId) const {
         return;
     }
     std::unique_lock<std::shared_mutex> lock(ftsIndexedIdsCacheMutex_);
-    ftsIndexedIdsCache_.insert(docId);
+    auto it = std::lower_bound(ftsIndexedIdsCache_.begin(), ftsIndexedIdsCache_.end(), docId);
+    if (it == ftsIndexedIdsCache_.end() || *it != docId) {
+        ftsIndexedIdsCache_.insert(it, docId);
+    }
+}
+
+void MetadataRepository::noteFtsIndexedIds(std::span<const int64_t> docIds) const {
+    if (docIds.empty() || !ftsIndexedIdsCacheReady_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::vector<int64_t> sorted(docIds.begin(), docIds.end());
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+
+    std::unique_lock<std::shared_mutex> lock(ftsIndexedIdsCacheMutex_);
+    if (ftsIndexedIdsCache_.empty()) {
+        ftsIndexedIdsCache_ = std::move(sorted);
+        return;
+    }
+    if (sorted.front() > ftsIndexedIdsCache_.back()) {
+        ftsIndexedIdsCache_.insert(ftsIndexedIdsCache_.end(), sorted.begin(), sorted.end());
+        return;
+    }
+    std::vector<int64_t> merged;
+    merged.reserve(ftsIndexedIdsCache_.size() + sorted.size());
+    std::set_union(ftsIndexedIdsCache_.begin(), ftsIndexedIdsCache_.end(), sorted.begin(),
+                   sorted.end(), std::back_inserter(merged));
+    ftsIndexedIdsCache_.swap(merged);
 }
 
 void MetadataRepository::eraseFtsIndexedId(int64_t docId) const {
@@ -660,7 +682,52 @@ void MetadataRepository::eraseFtsIndexedId(int64_t docId) const {
         return;
     }
     std::unique_lock<std::shared_mutex> lock(ftsIndexedIdsCacheMutex_);
-    ftsIndexedIdsCache_.erase(docId);
+    auto it = std::lower_bound(ftsIndexedIdsCache_.begin(), ftsIndexedIdsCache_.end(), docId);
+    if (it != ftsIndexedIdsCache_.end() && *it == docId) {
+        ftsIndexedIdsCache_.erase(it);
+    }
+}
+
+void MetadataRepository::eraseFtsIndexedIds(std::span<const int64_t> docIds) const {
+    if (docIds.empty() || !ftsIndexedIdsCacheReady_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::vector<int64_t> sorted(docIds.begin(), docIds.end());
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+
+    std::unique_lock<std::shared_mutex> lock(ftsIndexedIdsCacheMutex_);
+    std::size_t write = 0;
+    std::size_t dropIdx = 0;
+    for (std::size_t read = 0; read < ftsIndexedIdsCache_.size(); ++read) {
+        const int64_t id = ftsIndexedIdsCache_[read];
+        while (dropIdx < sorted.size() && sorted[dropIdx] < id) {
+            ++dropIdx;
+        }
+        if (dropIdx < sorted.size() && sorted[dropIdx] == id) {
+            continue;
+        }
+        ftsIndexedIdsCache_[write++] = id;
+    }
+    ftsIndexedIdsCache_.resize(write);
+}
+
+std::size_t MetadataRepository::releaseIdleMemory() {
+    std::size_t released = pool_.releaseIdleMemory();
+    if (readPool_ != nullptr && readPool_ != &pool_) {
+        released += readPool_->releaseIdleMemory();
+    }
+    if (symspellInitialized_.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lock(symspellInitMutex_, std::try_to_lock);
+        if (lock.owns_lock() && symspellDb_) {
+            if (sqlite3* raw = symspellDb_->rawHandle()) {
+                if (sqlite3_db_release_memory(raw) == SQLITE_OK) {
+                    ++released;
+                }
+            }
+        }
+    }
+    return released;
 }
 
 void MetadataRepository::updateQueryCache(const std::string& key,
@@ -1622,9 +1689,7 @@ MetadataRepository::removeFromIndexByHashBatch(const std::vector<std::string>& h
     });
 
     if (result) {
-        for (int64_t docId : removedDocIds) {
-            eraseFtsIndexedId(docId);
-        }
+        eraseFtsIndexedIds(removedDocIds);
         invalidateQueryCache();
     }
     return result;

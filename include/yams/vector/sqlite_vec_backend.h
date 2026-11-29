@@ -227,6 +227,9 @@ public:
     /// Checkpoint vectors.db WAL to reclaim disk space
     Result<void> checkpointWal();
 
+    /// Release idle SQLite page cache memory (best-effort, non-blocking).
+    bool releaseIdleMemory();
+
     /// Defer index load/build/checkpoint work during bulk vector regeneration.
     Result<void> beginBulkLoad();
 

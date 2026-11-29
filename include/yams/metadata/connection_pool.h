@@ -266,6 +266,16 @@ public:
     void pruneIdleConnections();
 
     /**
+     * @brief Release cached SQLite page memory on idle (non-leased) connections.
+     *
+     * Calls sqlite3_db_release_memory() on currently available connections without
+     * touching or blocking active leased queries.
+     *
+     * @return number of idle connections whose SQLite cache was released
+     */
+    std::size_t releaseIdleMemory();
+
+    /**
      * @brief Refresh all available connections (discard all idle connections)
      */
     void refreshAll();

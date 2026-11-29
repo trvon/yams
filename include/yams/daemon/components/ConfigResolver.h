@@ -290,6 +290,7 @@ public:
         std::optional<bool> routerEnabled;
         std::optional<std::string> routerPreset;
         std::optional<bool> strategyRouterEnabled;
+        std::optional<bool> conceptMiningEnabled;
     };
 
     struct RerankerBackendPolicy {

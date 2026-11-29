@@ -1,3 +1,4 @@
+#include <sqlite3.h>
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <atomic>
@@ -702,6 +703,34 @@ void ConnectionPool::pruneIdleConnections() {
     }
 }
 
+std::size_t ConnectionPool::releaseIdleMemory() {
+    if (shutdown_.load(std::memory_order_acquire)) {
+        return 0;
+    }
+
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || shutdown_.load(std::memory_order_relaxed) || available_.empty()) {
+        return 0;
+    }
+
+    std::queue<std::unique_ptr<PooledConnection>> kept;
+    std::size_t released = 0;
+    while (!available_.empty()) {
+        auto conn = std::move(available_.front());
+        available_.pop();
+        if (conn && conn->isValid()) {
+            if (sqlite3* raw = (*conn)->rawHandle()) {
+                if (sqlite3_db_release_memory(raw) == SQLITE_OK) {
+                    ++released;
+                }
+            }
+        }
+        kept.push(std::move(conn));
+    }
+    available_ = std::move(kept);
+    return released;
+}
+
 Result<std::unique_ptr<Database>>
 ConnectionPool::createConnectionOutsideLock(std::unique_lock<std::mutex>& lock) {
     ++pendingCreations_;
@@ -778,11 +807,15 @@ Result<void> ConnectionPool::configureConnection(Database& db) {
     }
 
     // Additional pragmas for performance (more relaxed when running tests)
+#ifdef YAMS_TESTING
     if (!yams::config::getenv_copy("YAMS_TEST_TMPDIR").empty()) {
         db.execute("PRAGMA synchronous = OFF");
     } else {
         db.execute("PRAGMA synchronous = NORMAL");
     }
+#else
+    db.execute("PRAGMA synchronous = NORMAL");
+#endif
     db.execute("PRAGMA temp_store = MEMORY");
 
     // mmap_size: both read and write connections use mmap to leverage the OS page cache.

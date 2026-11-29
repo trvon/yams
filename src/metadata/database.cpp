@@ -737,12 +737,11 @@ Result<void> Database::execute(const std::string& sql) {
     return {};
 }
 
-Result<void> Database::checkIntegrity() {
-    return checkIntegrity({});
-}
+namespace {
 
-Result<void> Database::checkIntegrity(const std::function<bool()>& shouldCancel) {
-    if (!db_) {
+Result<void> runIntegrityCheckPragma(sqlite3* db, const char* pragmaSql, std::string_view label,
+                                     const std::function<bool()>& shouldCancel) {
+    if (!db) {
         return Error{ErrorCode::InvalidState, "Database not open"};
     }
 
@@ -765,29 +764,30 @@ Result<void> Database::checkIntegrity(const std::function<bool()>& shouldCancel)
                 sqlite3_progress_handler(db, 0, nullptr, nullptr);
             }
         }
-    } progress{db_, shouldCancel};
+    } progress{db, shouldCancel};
     if (shouldCancel) {
         if (ProgressGuard::poll(&progress)) {
             return Error{ErrorCode::OperationCancelled, "integrity check cancelled before scan"};
         }
-        sqlite3_progress_handler(db_, 1000, &ProgressGuard::poll, &progress);
+        sqlite3_progress_handler(db, 1000, &ProgressGuard::poll, &progress);
         progress.installed = true;
     }
 
-    sqlite3_busy_timeout(db_, 10000);
+    sqlite3_busy_timeout(db, 10000);
 
     sqlite3_stmt* stmt = nullptr;
-    int rc = sqlite3_prepare_v2(db_, "PRAGMA quick_check", -1, &stmt, nullptr);
+    int rc = sqlite3_prepare_v2(db, pragmaSql, -1, &stmt, nullptr);
     std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(stmt, sqlite3_finalize);
     if (rc != SQLITE_OK) {
-        std::string err = sqlite3_errmsg(db_);
+        std::string err = sqlite3_errmsg(db);
+        const std::string prefix = std::string(label) + " prepare ";
         if ((rc & 0xff) == SQLITE_INTERRUPT) {
-            return Error{ErrorCode::OperationCancelled, "quick_check prepare interrupted: " + err};
+            return Error{ErrorCode::OperationCancelled, prefix + "interrupted: " + err};
         }
         if (is_sqlite_busy_or_locked(rc) || is_transient_integrity_check_message(err)) {
-            return Error{ErrorCode::ResourceBusy, "quick_check prepare failed: " + err};
+            return Error{ErrorCode::ResourceBusy, prefix + "failed: " + err};
         }
-        return make_sqlite_error(rc, "quick_check prepare failed: " + err);
+        return make_sqlite_error(rc, prefix + "failed: " + err);
     }
 
     std::string firstLine;
@@ -815,29 +815,48 @@ Result<void> Database::checkIntegrity(const std::function<bool()>& shouldCancel)
     statement.reset();
 
     if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
-        std::string err = sqlite3_errmsg(db_);
+        std::string err = sqlite3_errmsg(db);
+        const std::string prefix = std::string(label) + " step ";
         if ((rc & 0xff) == SQLITE_INTERRUPT) {
-            return Error{ErrorCode::OperationCancelled, "quick_check step interrupted: " + err};
+            return Error{ErrorCode::OperationCancelled, prefix + "interrupted: " + err};
         }
         if (is_sqlite_busy_or_locked(rc) || is_transient_integrity_check_message(err)) {
-            return Error{ErrorCode::ResourceBusy, "quick_check step failed: " + err};
+            return Error{ErrorCode::ResourceBusy, prefix + "failed: " + err};
         }
-        return make_sqlite_error(rc, "quick_check step failed: " + err);
+        return make_sqlite_error(rc, prefix + "failed: " + err);
     }
 
     if (rowCount == 1 && firstLine == "ok") {
         return {};
     }
     // FTS5 inverted-index validation requires write access; on a read-only
-    // connection quick_check reports it as unable-to-validate. The structural
-    // btree check still ran, so validation-only rows are not corruption.
+    // connection quick_check/integrity_check reports it as unable-to-validate.
+    // The structural btree check still ran, so validation-only rows are not corruption.
     if (rowCount > 0 && readOnlyValidationRows == rowCount) {
         return {};
     }
     if (is_transient_integrity_check_message(allLines)) {
-        return Error{ErrorCode::ResourceBusy, "quick_check reported: " + allLines};
+        return Error{ErrorCode::ResourceBusy, std::string(label) + " reported: " + allLines};
     }
-    return Error{ErrorCode::CorruptedData, "quick_check reported: " + allLines};
+    return Error{ErrorCode::CorruptedData, std::string(label) + " reported: " + allLines};
+}
+
+} // namespace
+
+Result<void> Database::checkIntegrity() {
+    return checkIntegrity({});
+}
+
+Result<void> Database::checkIntegrity(const std::function<bool()>& shouldCancel) {
+    return runIntegrityCheckPragma(db_, "PRAGMA quick_check", "quick_check", shouldCancel);
+}
+
+Result<void> Database::checkFullIntegrity() {
+    return checkFullIntegrity({});
+}
+
+Result<void> Database::checkFullIntegrity(const std::function<bool()>& shouldCancel) {
+    return runIntegrityCheckPragma(db_, "PRAGMA integrity_check", "integrity_check", shouldCancel);
 }
 
 Result<void> Database::beginTransaction() {

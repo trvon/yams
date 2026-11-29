@@ -405,7 +405,18 @@ SearchEngineManager::buildEngine(std::shared_ptr<yams::metadata::MetadataReposit
             lexicalCfg.strategy_router_enabled = bm25Policy.strategyRouterEnabled.value_or(false);
 
             // Concept mining blends corpus bigram concepts into BM25 scores at query time.
-            lexicalCfg.concept_mining_enabled = true;
+            // Default enabled under normal memory pressure; automatically skipped when
+            // ResourceGovernor pressure is Warning or higher unless explicitly configured.
+            const auto pressure = ResourceGovernor::instance().getPressureLevel();
+            const bool allowByPressure = pressure < ResourcePressureLevel::Warning;
+            lexicalCfg.concept_mining_enabled =
+                bm25Policy.conceptMiningEnabled.value_or(allowByPressure);
+            const auto lexicalBudget = ResourceGovernor::instance().recommendLexicalIndexBytes();
+            if (lexicalBudget <= 256ULL * 1024ULL * 1024ULL) {
+                lexicalCfg.concept_max_concepts = 50'000;
+            } else if (lexicalBudget <= 512ULL * 1024ULL * 1024ULL) {
+                lexicalCfg.concept_max_concepts = 100'000;
+            }
 
             opts.simeonLexicalConfig = lexicalCfg;
         }

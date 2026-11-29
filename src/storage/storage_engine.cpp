@@ -48,27 +48,108 @@ std::string errnoMessage(int err) {
     return std::error_code(err, std::generic_category()).message();
 }
 
-std::optional<compression::CompressionHeader>
+#ifndef _WIN32
+bool writeAllFd(int targetFd, const std::byte* ptr, size_t len) noexcept {
+    size_t written = 0;
+    while (written < len) {
+        const ssize_t n = ::write(targetFd, ptr + written, len - written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            errno = EIO;
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool syncFileDescriptor(int fd) noexcept {
+#if defined(__APPLE__) && defined(F_BARRIERFSYNC)
+    // F_BARRIERFSYNC enforces write-before-rename barrier ordering on APFS without flushing the
+    // entire NVMe drive cache on every single chunk/manifest write. Fall back to F_FULLFSYNC /
+    // fsync on filesystems that do not support barrier sync.
+    if (::fcntl(fd, F_BARRIERFSYNC) == 0) {
+        return true;
+    }
+    return ::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0;
+#elif defined(__APPLE__)
+    return ::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0;
+#else
+    return ::fsync(fd) == 0;
+#endif
+}
+
+bool fsyncDirectory(const std::filesystem::path& dir) {
+    const std::filesystem::path targetDir = dir.empty() ? std::filesystem::path(".") : dir;
+    int flags = O_RDONLY;
+#ifdef O_DIRECTORY
+    flags |= O_DIRECTORY;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const int dirFd = ::open(targetDir.c_str(), flags);
+    if (dirFd < 0) {
+        const int err = errno;
+        if (err == EINVAL || err == EROFS || err == ENOSYS || err == EOPNOTSUPP) {
+            return true;
+        }
+        spdlog::warn("Failed to open directory {} for fsync: {}", targetDir.string(),
+                     errnoMessage(err));
+        return false;
+    }
+
+    const int rc = ::fsync(dirFd);
+    const int syncErr = rc == 0 ? 0 : errno;
+    ::close(dirFd);
+
+    if (rc != 0 && syncErr != EINVAL && syncErr != EROFS && syncErr != ENOSYS &&
+        syncErr != EOPNOTSUPP) {
+        spdlog::warn("Directory fsync failed on {}: {}", targetDir.string(), errnoMessage(syncErr));
+        return false;
+    }
+    return true;
+}
+#else
+bool fsyncDirectory(const std::filesystem::path&) {
+    return true;
+}
+#endif
+
+Result<std::optional<compression::CompressionHeader>>
 parseExactCompressionHeader(std::span<const std::byte> data) {
     auto parsed = compression::CompressionHeader::parse(data);
     if (!parsed) {
-        return std::nullopt;
+        return std::optional<compression::CompressionHeader>{std::nullopt};
     }
     const auto& header = parsed.value();
+    if (header.version != compression::CompressionHeader::VERSION ||
+        header.algorithm == static_cast<uint8_t>(compression::CompressionAlgorithm::None)) {
+        return std::optional<compression::CompressionHeader>{std::nullopt};
+    }
     if (header.compressedSize >
         std::numeric_limits<size_t>::max() - compression::CompressionHeader::SIZE) {
-        return std::nullopt;
+        return Error{ErrorCode::CorruptedData, "Truncated or malformed compressed object"};
     }
     const auto expectedSize =
         compression::CompressionHeader::SIZE + static_cast<size_t>(header.compressedSize);
     if (data.size() != expectedSize) {
-        return std::nullopt;
+        return Error{ErrorCode::CorruptedData, "Truncated or malformed compressed object"};
     }
-    return header;
+    return std::optional<compression::CompressionHeader>{header};
 }
 
 Result<std::vector<std::byte>> bytesForContentHash(std::span<const std::byte> storedBytes) {
-    auto header = parseExactCompressionHeader(storedBytes);
+    auto headerResult = parseExactCompressionHeader(storedBytes);
+    if (!headerResult) {
+        return headerResult.error();
+    }
+    const auto& header = headerResult.value();
     if (!header) {
         return std::vector<std::byte>(storedBytes.begin(), storedBytes.end());
     }
@@ -565,36 +646,17 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
         return Result<void>(ErrorCode::PermissionDenied);
     }
 
-    const auto writeAll = [](int targetFd, const std::byte* ptr, size_t len) -> bool {
-        size_t written = 0;
-        while (written < len) {
-            const ssize_t n = ::write(targetFd, ptr + written, len - written);
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                return false;
-            }
-            if (n == 0) {
-                errno = EIO;
-                return false;
-            }
-            written += static_cast<size_t>(n);
-        }
-        return true;
-    };
-
 #ifdef YAMS_TESTING
     const auto failAfter = gAtomicWriteFailureAfterBytes.load(std::memory_order_relaxed);
     if (failAfter != std::numeric_limits<size_t>::max() && failAfter < data.size()) {
-        (void)writeAll(fd, data.data(), failAfter);
+        (void)writeAllFd(fd, data.data(), failAfter);
         ::close(fd);
         removeTempQuiet();
         return Error{ErrorCode::WriteError, "Injected partial atomic write failure"};
     }
 #endif
 
-    if (!writeAll(fd, data.data(), data.size())) {
+    if (!writeAllFd(fd, data.data(), data.size())) {
         const int writeErr = errno;
         spdlog::error("Failed to write temp file {}: {}", tempPath.string(),
                       errnoMessage(writeErr));
@@ -606,26 +668,7 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
     // Sync temp file before rename: guarantees written data is ordered before the atomic rename
     // commits so a crash cannot expose a zero-byte or partial object.
     if (pImpl->config.fsyncBeforeRename) {
-        bool synced = false;
-#if defined(__APPLE__) && defined(F_BARRIERFSYNC)
-        // F_BARRIERFSYNC enforces write-before-rename barrier ordering on APFS without flushing the
-        // entire NVMe drive cache on every single chunk/manifest write. Fall back to F_FULLFSYNC /
-        // fsync on filesystems that do not support barrier sync.
-        if (::fcntl(fd, F_BARRIERFSYNC) == 0) {
-            synced = true;
-        } else if (::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0) {
-            synced = true;
-        }
-#elif defined(__APPLE__)
-        if (::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0) {
-            synced = true;
-        }
-#else
-        if (::fsync(fd) == 0) {
-            synced = true;
-        }
-#endif
-        if (!synced) {
+        if (!syncFileDescriptor(fd)) {
             const int syncErr = errno;
             spdlog::warn("fsync failed on {}: {}", tempPath.string(), errnoMessage(syncErr));
             ::close(fd);
@@ -722,6 +765,10 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
         return Result<void>(ErrorCode::Unknown);
     }
 
+    if (pImpl->config.fsyncBeforeRename) {
+        (void)fsyncDirectory(path.parent_path());
+    }
+
     YAMS_DCHECK(std::filesystem::exists(path),
                 "Target file must exist after successful atomic rename");
     return {};
@@ -742,12 +789,6 @@ Result<void> StorageEngine::store(std::string_view hash, std::span<const std::by
     }
 
     auto objectPath = getObjectPath(hash);
-
-    // Quick existence check without locking
-    if (std::filesystem::exists(objectPath)) {
-        spdlog::debug("Object {} already exists", hash);
-        return {};
-    }
 
     // Block compaction from pruning shard directories while a write is in flight.
     std::shared_lock<std::shared_mutex> storageLock(pImpl->globalMutex);
@@ -1367,7 +1408,8 @@ auto AtomicFileWriter::writeImpl(const std::filesystem::path& path, std::span<co
         }
     } guard{.path = tempPath};
 
-    // Write to temp file
+    // Write and sync temp file before rename
+#ifdef _WIN32
     {
         std::ofstream file(tempPath, std::ios::binary);
         if (!file) {
@@ -1377,10 +1419,51 @@ auto AtomicFileWriter::writeImpl(const std::filesystem::path& path, std::span<co
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): Required by ofstream::write
         file.write(reinterpret_cast<const char*>(data.data()),
                    static_cast<std::streamsize>(data.size()));
+        file.flush();
         if (!file) {
-            return {ErrorCode::Unknown};
+            return {ErrorCode::IOError};
         }
     }
+    {
+        HANDLE h = ::CreateFileW(tempPath.wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            return Result<void>(ErrorCode::PermissionDenied);
+        }
+        const bool flushed = ::FlushFileBuffers(h) != 0;
+        ::CloseHandle(h);
+        if (!flushed) {
+            return {ErrorCode::IOError};
+        }
+    }
+#else
+    constexpr int kOpenFlags = O_WRONLY | O_CREAT | O_TRUNC
+#ifdef O_CLOEXEC
+                               | O_CLOEXEC
+#endif
+        ;
+    const int fd = ::open(tempPath.c_str(), kOpenFlags, 0644);
+    if (fd < 0) {
+        return Result<void>(ErrorCode::PermissionDenied);
+    }
+
+    if (!writeAllFd(fd, data.data(), data.size())) {
+        ::close(fd);
+        return {ErrorCode::IOError};
+    }
+
+    if (!syncFileDescriptor(fd)) {
+        const int syncErr = errno;
+        spdlog::warn("fsync failed on {}: {}", tempPath.string(), errnoMessage(syncErr));
+        ::close(fd);
+        return {ErrorCode::IOError};
+    }
+
+    if (::close(fd) != 0) {
+        return {ErrorCode::IOError};
+    }
+#endif
 
     // Atomic rename
     std::error_code renameError;
@@ -1389,6 +1472,8 @@ auto AtomicFileWriter::writeImpl(const std::filesystem::path& path, std::span<co
     if (renameError) {
         return {ErrorCode::Unknown};
     }
+
+    (void)fsyncDirectory(path.parent_path());
 
     guard.success = true;
     return {};

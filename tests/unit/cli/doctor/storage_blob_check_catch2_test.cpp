@@ -323,3 +323,68 @@ TEST_CASE("StorageBlobCheck - corrupted manifest fails closed and suppresses fal
     CHECK(result.orphanedBlobDetails.empty());
     CHECK(result.ok == false);
 }
+
+TEST_CASE("StorageBlobCheck - deep verification catches bit-flipped plain and CNRK blobs",
+          "[doctor][storage][deep]") {
+    DoctorTestEnv env;
+    const auto objectsDir = env.dataDir / "storage" / "objects";
+
+    const auto plainPayload = bytesOf(std::string(2048, 'p'));
+    const auto plainHash = yams::crypto::SHA256Hasher::hash(plainPayload);
+    writeShardedObject(objectsDir, plainHash, plainPayload);
+
+    const auto cnrkPayload = bytesOf(std::string(4096, 'z'));
+    const auto cnrkHash = yams::crypto::SHA256Hasher::hash(cnrkPayload);
+    auto framed = yams::compression::encodeFramedPayload(cnrkPayload);
+    REQUIRE(framed.has_value());
+    writeShardedObject(objectsDir, cnrkHash, framed.value());
+
+    // Uncompressed blob whose literal content starts with "CNRK" must not false-positive
+    const auto literalCnrk = bytesOf("CNRK_uncompressed_literal_blob_content");
+    const auto literalCnrkHash = yams::crypto::SHA256Hasher::hash(literalCnrk);
+    writeShardedObject(objectsDir, literalCnrkHash, literalCnrk);
+
+    createDocumentsDb(env.dataDir / "yams.db", {{"/tmp/plain.bin", plainHash},
+                                                {"/tmp/cnrk.bin", cnrkHash},
+                                                {"/tmp/literal_cnrk.bin", literalCnrkHash}});
+
+    auto cli = env.makeCli();
+    REQUIRE(cli->ensureMetadataInitialized().has_value());
+    DoctorContext ctx(cli.get());
+    StorageBlobCheck check;
+
+    // Healthy deep check passes via explicit verifyHashes=true
+    auto clean = check.execute(ctx, /*verifyHashes=*/true);
+    CHECK(clean.verifiedBlobs == 3);
+    CHECK(clean.corruptedBlobs == 0);
+    CHECK(clean.ok == true);
+
+    // Bit-flip one byte in the plain blob and one byte in the CNRK blob
+    auto flipLastByte = [&](const std::string& hash) {
+        auto p = objectsDir / hash.substr(0, 2) / hash.substr(2);
+        std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+        REQUIRE(f.good());
+        f.seekg(-1, std::ios::end);
+        char b = 0;
+        f.get(b);
+        b ^= static_cast<char>(0xFF);
+        f.seekp(-1, std::ios::end);
+        f.put(b);
+        f.close();
+    };
+    flipLastByte(plainHash);
+    flipLastByte(cnrkHash);
+
+    // Shallow check does not detect bit-flips
+    auto shallow = check.execute(ctx, /*verifyHashes=*/false);
+    CHECK(shallow.corruptedBlobs == 0);
+    CHECK(shallow.ok == true);
+
+    // Deep check via DoctorContext::setDeep(true) catches both corrupted blobs
+    ctx.setDeep(true);
+    auto deep = check.execute(ctx);
+    CHECK(deep.verifiedBlobs == 1);
+    CHECK(deep.corruptedBlobs == 2);
+    CHECK(deep.corruptedBlobDetails.size() == 2);
+    CHECK(deep.ok == false);
+}

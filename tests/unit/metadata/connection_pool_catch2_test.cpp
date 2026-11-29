@@ -1006,3 +1006,61 @@ TEST_CASE("Connection pool destruction does not wait out the maintenance sleep",
     std::error_code ec;
     fs::remove(dbPath, ec);
 }
+
+TEST_CASE("Connection pool releaseIdleMemory releases idle caches without breaking queries",
+          "[metadata][connection_pool][idle_memory]") {
+    const auto dbPath = make_db_path("pool_release_idle_");
+    ConnectionPoolConfig cfg;
+    cfg.minConnections = 2;
+    cfg.maxConnections = 3;
+    cfg.enableWAL = false;
+
+    ConnectionPool pool(dbPath.string(), cfg);
+    REQUIRE(pool.initialize().has_value());
+
+    // Populate and warm a connection, then return it to the idle queue.
+    {
+        auto conn = pool.acquire();
+        REQUIRE(conn.has_value());
+        REQUIRE((*conn.value())
+                    ->execute("CREATE TABLE IF NOT EXISTS idle_mem(id INTEGER PRIMARY KEY, v TEXT)")
+                    .has_value());
+        REQUIRE((*conn.value())->execute("INSERT INTO idle_mem VALUES (1, 'hello')").has_value());
+    }
+
+    // Hold one connection active while releasing idle memory: only idle connections are touched.
+    {
+        auto active = pool.acquire();
+        REQUIRE(active.has_value());
+        const auto releasedWhileOneActive = pool.releaseIdleMemory();
+        CHECK(releasedWhileOneActive >= 1u);
+        // Active connection continues serving queries normally.
+        auto stmt = (*active.value())->prepare("SELECT v FROM idle_mem WHERE id = 1");
+        REQUIRE(stmt.has_value());
+        auto stepRes = stmt.value().step();
+        REQUIRE(stepRes.has_value());
+        REQUIRE(stepRes.value());
+        CHECK(stmt.value().getString(0) == "hello");
+    }
+
+    // With all connections idle, releaseIdleMemory() releases all available connections and
+    // subsequent queries still succeed cleanly.
+    const auto releasedAllIdle = pool.releaseIdleMemory();
+    CHECK(releasedAllIdle >= cfg.minConnections);
+
+    auto after = pool.acquire();
+    REQUIRE(after.has_value());
+    auto stmt = (*after.value())->prepare("SELECT COUNT(*) FROM idle_mem");
+    REQUIRE(stmt.has_value());
+    auto stepRes = stmt.value().step();
+    REQUIRE(stepRes.has_value());
+    REQUIRE(stepRes.value());
+    CHECK(stmt.value().getInt(0) == 1);
+    after = {};
+
+    pool.shutdown();
+    CHECK(pool.releaseIdleMemory() == 0u);
+
+    std::error_code ec;
+    fs::remove(dbPath, ec);
+}

@@ -146,6 +146,7 @@ public:
     virtual Result<void> verify(ProgressCallback progress = nullptr) = 0;
     virtual Result<void> compact(ProgressCallback progress = nullptr) = 0;
     virtual Result<void> garbageCollect(ProgressCallback progress = nullptr) = 0;
+    virtual void releaseIdleMemory() {}
 };
 
 // Configuration for content store

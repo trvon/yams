@@ -84,6 +84,8 @@ public:
     const std::filesystem::path& dataDir() const;
     const std::filesystem::path& configPath() const;
     bool jsonOutput() const;
+    bool deep() const { return deep_; }
+    void setDeep(bool deep) { deep_ = deep; }
 
     // ── Daemon interaction ──────────────────────────────────────────────────
 
@@ -123,6 +125,7 @@ private:
     mutable std::optional<std::filesystem::path> cachedConfigPath_;
     mutable std::optional<CachedDaemonState> cachedState_;
     mutable std::optional<bool> cachedJsonOutput_;
+    bool deep_{false};
 };
 
 } // namespace yams::cli::doctor

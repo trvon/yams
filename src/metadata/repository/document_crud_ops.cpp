@@ -339,6 +339,30 @@ Result<std::pair<int64_t, bool>> insertOrLookupDocumentRow(Database& db, const D
     return std::pair<int64_t, bool>{docId, false};
 }
 
+Result<void> mergeExistingDocumentExpiresAt(Database& db, int64_t docId, const DocumentInfo& info) {
+    if (!info.expiresAt.has_value()) {
+        // Incoming alias is permanent: clear any TTL on the shared row so a permanent document
+        // cannot be expired by an earlier TTL alias.
+        YAMS_TRY_UNWRAP(expStmt, db.prepareCached("UPDATE documents SET expires_at = NULL "
+                                                  "WHERE id = ? AND expires_at IS NOT NULL"));
+        YAMS_TRY(expStmt->reset());
+        YAMS_TRY(expStmt->clearBindings());
+        YAMS_TRY(expStmt->bind(1, docId));
+        return expStmt->execute();
+    }
+
+    // Incoming alias has a TTL: only extend an existing non-NULL TTL; never overwrite a
+    // permanent (expires_at IS NULL) document or shorten a longer TTL.
+    YAMS_TRY_UNWRAP(expStmt,
+                    db.prepareCached("UPDATE documents SET expires_at = MAX(expires_at, ?) "
+                                     "WHERE id = ? AND expires_at IS NOT NULL"));
+    YAMS_TRY(expStmt->reset());
+    YAMS_TRY(expStmt->clearBindings());
+    YAMS_TRY(expStmt->bind(1, info.expiresAt->time_since_epoch().count()));
+    YAMS_TRY(expStmt->bind(2, docId));
+    return expStmt->execute();
+}
+
 Result<bool> hasOtherDocumentAtPath(Database& db, std::string_view filePath, int64_t documentId) {
     YAMS_TRY_UNWRAP(stmtHolder, db.prepareCached("SELECT 1 FROM documents "
                                                  "WHERE file_path = ? AND id <> ? LIMIT 1"));
@@ -594,6 +618,10 @@ Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
                              "Document insert was ignored but could not find existing document"};
 
             docId = stmt2.getInt64(0);
+            YAMS_TRY(stmt2.reset());
+            if (hasExpiresAt_) {
+                YAMS_TRY(mergeExistingDocumentExpiresAt(db, docId, info));
+            }
             spdlog::debug("Document with hash {} already exists (id={}), using existing",
                           info.sha256Hash, docId);
         }
@@ -634,6 +662,10 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadata(
                             insertOrLookupDocumentRow(db, info, hasPathIndexing_, hasExpiresAt_));
             recordMetadataInsertPhase("insert_lookup_document", insertLookupStart);
             const auto [docId, insertedNewDocument] = inserted;
+
+            if (!insertedNewDocument && hasExpiresAt_) {
+                YAMS_TRY(mergeExistingDocumentExpiresAt(db, docId, info));
+            }
 
             bool pathSeriesInitialized = false;
             if (insertedNewDocument && initializePathSeriesInTransaction) {
@@ -892,17 +924,7 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
             const auto [docId, insertedNewDocument] = inserted;
 
             if (!insertedNewDocument && hasExpiresAt_) {
-                YAMS_TRY_UNWRAP(
-                    expStmt, db.prepareCached("UPDATE documents SET expires_at = ? WHERE id = ?"));
-                YAMS_TRY(expStmt->reset());
-                YAMS_TRY(expStmt->clearBindings());
-                if (info.expiresAt.has_value()) {
-                    YAMS_TRY(expStmt->bind(1, info.expiresAt->time_since_epoch().count()));
-                } else {
-                    YAMS_TRY(expStmt->bind(1, nullptr));
-                }
-                YAMS_TRY(expStmt->bind(2, docId));
-                YAMS_TRY(expStmt->execute());
+                YAMS_TRY(mergeExistingDocumentExpiresAt(db, docId, info));
             }
 
             bool pathSeriesInitialized = false;
@@ -1035,6 +1057,10 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                 YAMS_TRY_UNWRAP(inserted, insertOrLookupDocumentRow(db, item.info, hasPathIndexing_,
                                                                     hasExpiresAt_));
                 const auto [docId, insertedNewDocument] = inserted;
+
+                if (!insertedNewDocument && hasExpiresAt_) {
+                    YAMS_TRY(mergeExistingDocumentExpiresAt(db, docId, item.info));
+                }
 
                 bool pathSeriesInitialized = false;
                 if (insertedNewDocument && item.initializePathSeriesInTransaction) {

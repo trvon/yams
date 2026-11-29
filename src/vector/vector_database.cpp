@@ -1139,6 +1139,18 @@ public:
         return sqliteBackend->checkpointWal();
     }
 
+    bool releaseIdleMemory() {
+        std::shared_lock<std::shared_mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock() || !initialized_) {
+            return false;
+        }
+        auto* sqliteBackend = dynamic_cast<SqliteVecBackend*>(backend_.get());
+        if (!sqliteBackend) {
+            return false;
+        }
+        return sqliteBackend->releaseIdleMemory();
+    }
+
     VectorDatabase::DatabaseStats getStats() const {
         VectorDatabase::DatabaseStats stats;
         size_t embeddingDim = 0;
@@ -1588,6 +1600,10 @@ Result<void> VectorDatabase::finalizeBulkLoadChecked() {
 
 Result<void> VectorDatabase::checkpointWal() {
     return pImpl->checkpointWal();
+}
+
+bool VectorDatabase::releaseIdleMemory() {
+    return pImpl->releaseIdleMemory();
 }
 
 VectorDatabase::DatabaseStats VectorDatabase::getStats() const {

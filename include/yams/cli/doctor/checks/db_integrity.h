@@ -21,12 +21,15 @@ public:
     struct Result {
         uint64_t metadataWalBytes{0};
         uint64_t vectorWalBytes{0};
+        uint64_t refsWalBytes{0};
         std::vector<std::string> corruptArtifacts;
         bool integrityCheckRan{false};
         bool metadataIntegrityOk{true};
         bool vectorIntegrityOk{true};
+        bool refsIntegrityOk{true};
         std::string metadataIntegrityDetail;
         std::string vectorIntegrityDetail;
+        std::string refsIntegrityDetail;
         bool ok{true};
     };
 

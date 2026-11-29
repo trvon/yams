@@ -1000,6 +1000,10 @@ public:
     /// Warm the metadata value counts cache for common keys (best-effort, non-critical path)
     void warmValueCountsCache();
 
+    /// Release idle SQLite page caches across write/read connection pools and SymSpell DB.
+    /// Returns the number of SQLite handles whose page cache was released.
+    std::size_t releaseIdleMemory();
+
     // Batch operations for search/grep performance (eliminates N queries → 1 query)
     Result<std::unordered_map<std::string, DocumentInfo>>
     batchGetDocumentsByHash(const std::vector<std::string>& hashes) override;
@@ -1399,10 +1403,12 @@ private:
     std::optional<std::vector<int64_t>> getCachedFtsIndexedIds() const;
     void setCachedFtsIndexedIds(const std::vector<int64_t>& docIds) const;
     void noteFtsIndexedId(int64_t docId) const;
+    void noteFtsIndexedIds(std::span<const int64_t> docIds) const;
     void eraseFtsIndexedId(int64_t docId) const;
+    void eraseFtsIndexedIds(std::span<const int64_t> docIds) const;
 
     mutable std::shared_mutex ftsIndexedIdsCacheMutex_;
-    mutable std::unordered_set<int64_t> ftsIndexedIdsCache_;
+    mutable std::vector<int64_t> ftsIndexedIdsCache_;
     mutable std::atomic<bool> ftsIndexedIdsCacheReady_{false};
 
     // Helper method to execute queries on a pool with retry for lock errors.

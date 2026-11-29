@@ -557,7 +557,7 @@ void configureReferenceDatabase(Database& db, const ReferenceCounter::Config& co
                                config.cacheSize)); // nosemgrep: yams.cpp.dynamic-sql-execute
     db.execute(yamsfmt::format("PRAGMA busy_timeout = {}",
                                config.busyTimeout)); // nosemgrep: yams.cpp.dynamic-sql-execute
-    db.execute("PRAGMA synchronous = NORMAL");
+    db.execute("PRAGMA synchronous = FULL");
     db.execute("PRAGMA temp_store = MEMORY");
 }
 
@@ -807,6 +807,47 @@ Result<bool> ReferenceCounter::hasReferences(std::string_view blockHash) const {
         return Result<bool>(result.error());
     }
     return result.value() > 0;
+}
+
+Result<bool>
+ReferenceCounter::collectIfUnreferenced(std::string_view blockHash,
+                                        const std::function<Result<void>()>& removeBlock) {
+    try {
+        std::unique_lock lock(pImpl->dbMutex);
+
+        auto stmt = pImpl->stmtCache->get(Impl::GET_REF_COUNT_STMT, "");
+        stmt.bind(1, blockHash);
+        if (!stmt.step()) {
+            return false;
+        }
+        const auto refCount = stmt.getInt64(0);
+        stmt.reset();
+        if (refCount > 0) {
+            return false;
+        }
+
+        auto removeRes = removeBlock();
+        if (!removeRes) {
+            if (removeRes.error().code == ErrorCode::ChunkNotFound) {
+                // File already absent on disk; still prune the zero-ref row to prevent GC
+                // starvation, while returning the missing-block error to the caller.
+                auto pruneStmt = pImpl->stmtCache->get(Impl::PRUNE_REF_STMT, "");
+                pruneStmt.bind(1, blockHash);
+                pruneStmt.execute();
+                pImpl->statsCache.reset();
+            }
+            return Result<bool>(removeRes.error());
+        }
+
+        auto pruneStmt = pImpl->stmtCache->get(Impl::PRUNE_REF_STMT, "");
+        pruneStmt.bind(1, blockHash);
+        pruneStmt.execute();
+        pImpl->statsCache.reset();
+        return true;
+    } catch (const std::exception& e) {
+        spdlog::error("Failed to collect unreferenced block {}: {}", blockHash, e.what());
+        return Result<bool>(ErrorCode::DatabaseError);
+    }
 }
 
 // Get statistics
@@ -1417,6 +1458,17 @@ Result<void> ReferenceCounter::checkpoint() {
     }
 }
 
+bool ReferenceCounter::releaseIdleMemory() {
+    if (!pImpl) {
+        return false;
+    }
+    std::unique_lock lock(pImpl->dbMutex, std::try_to_lock);
+    if (!lock.owns_lock() || !pImpl->db) {
+        return false;
+    }
+    return pImpl->db->releaseMemory();
+}
+
 Result<void> ReferenceCounter::analyze() {
     try {
         std::unique_lock lock(pImpl->dbMutex);
@@ -1620,6 +1672,22 @@ Result<bool> ReferenceCounter::verifyIntegrity() const {
         return Result<bool>(ErrorCode::DatabaseError);
     }
 }
+
+#ifdef YAMS_TESTING
+Result<int> ReferenceCounter::testing_querySynchronousMode() const {
+    try {
+        std::unique_lock lock(pImpl->dbMutex);
+        auto stmt = pImpl->db->prepare("PRAGMA synchronous");
+        if (!stmt.step()) {
+            return Result<int>(ErrorCode::DatabaseError);
+        }
+        return static_cast<int>(stmt.getInt64(0));
+    } catch (const std::exception& e) {
+        spdlog::error("Failed to query PRAGMA synchronous: {}", e.what());
+        return Result<int>(ErrorCode::DatabaseError);
+    }
+}
+#endif
 
 // Factory function
 std::unique_ptr<IReferenceCounter> createReferenceCounter(ReferenceCounter::Config config) {

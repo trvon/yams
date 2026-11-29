@@ -6801,3 +6801,94 @@ TEST_CASE("Migration v52: transparent Zstd document_content compression, preview
         yams::test::remove_sqlite_artifacts(dbPath);
     }
 }
+
+TEST_CASE("MetadataRepository shared-hash expires_at never expires permanent documents",
+          "[metadata][repository][ttl][catch2]") {
+    MetadataRepositoryFixture fix;
+
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+    const auto shortExpiry = now + std::chrono::seconds(60);
+    const auto longExpiry = now + std::chrono::seconds(3600);
+
+    auto makeDoc = [&](const std::string& path, const std::string& hash,
+                       std::optional<std::chrono::sys_seconds> expiresAt) {
+        DocumentInfo doc;
+        doc.filePath = path;
+        doc.fileName = std::filesystem::path(path).filename().string();
+        doc.fileExtension = ".txt";
+        doc.fileSize = 32;
+        doc.sha256Hash = hash;
+        doc.mimeType = "text/plain";
+        doc.createdTime = now;
+        doc.modifiedTime = now;
+        doc.indexedTime = now;
+        doc.expiresAt = expiresAt;
+        return doc;
+    };
+
+    SECTION("permanent document + TTL CAS alias preserves expires_at IS NULL") {
+        const std::string hash(64, 'a');
+        auto permanent = makeDoc("/perm/doc.txt", hash, std::nullopt);
+        auto permId = fix.repository_->insertDocumentWithMetadata(permanent, {});
+        REQUIRE(permId.has_value());
+
+        auto ttlAlias = makeDoc("/ttl/cas_alias.txt", hash, shortExpiry);
+        auto casId = fix.repository_->insertDocumentWithMetadataCas(ttlAlias, {}, "none");
+        REQUIRE(casId.has_value());
+        CHECK(casId.value() == permId.value());
+
+        auto loaded = fix.repository_->getDocument(permId.value());
+        REQUIRE(loaded.has_value());
+        REQUIRE(loaded.value().has_value());
+        CHECK_FALSE(loaded.value()->expiresAt.has_value());
+    }
+
+    SECTION("TTL document + permanent alias upgrades expires_at to NULL") {
+        const std::string hash(64, 'b');
+        auto ttlDoc = makeDoc("/ttl/first.txt", hash, shortExpiry);
+        auto ttlId = fix.repository_->insertDocumentWithMetadata(ttlDoc, {});
+        REQUIRE(ttlId.has_value());
+
+        auto before = fix.repository_->getDocument(ttlId.value());
+        REQUIRE(before.has_value());
+        REQUIRE(before.value().has_value());
+        REQUIRE(before.value()->expiresAt.has_value());
+
+        auto permanentAlias = makeDoc("/perm/second.txt", hash, std::nullopt);
+        auto permId = fix.repository_->insertDocumentWithMetadata(permanentAlias, {});
+        REQUIRE(permId.has_value());
+        CHECK(permId.value() == ttlId.value());
+
+        auto after = fix.repository_->getDocument(ttlId.value());
+        REQUIRE(after.has_value());
+        REQUIRE(after.value().has_value());
+        CHECK_FALSE(after.value()->expiresAt.has_value());
+    }
+
+    SECTION("TTL document + another TTL alias takes MAX(expires_at)") {
+        const std::string hash(64, 'c');
+        auto first = makeDoc("/ttl/short.txt", hash, shortExpiry);
+        auto id = fix.repository_->insertDocumentWithMetadata(first, {});
+        REQUIRE(id.has_value());
+
+        // Extending to longer TTL works.
+        auto extended = makeDoc("/ttl/long.txt", hash, longExpiry);
+        auto extId = fix.repository_->insertDocumentWithMetadataCas(extended, {}, "none");
+        REQUIRE(extId.has_value());
+        auto afterExtend = fix.repository_->getDocument(id.value());
+        REQUIRE(afterExtend.has_value());
+        REQUIRE(afterExtend.value().has_value());
+        REQUIRE(afterExtend.value()->expiresAt.has_value());
+        CHECK(*afterExtend.value()->expiresAt == longExpiry);
+
+        // Shorter TTL alias must not shorten the existing longer TTL.
+        auto shorter = makeDoc("/ttl/shorter.txt", hash, shortExpiry);
+        auto shortId = fix.repository_->insertDocumentWithMetadata(shorter, {});
+        REQUIRE(shortId.has_value());
+        auto afterShorter = fix.repository_->getDocument(id.value());
+        REQUIRE(afterShorter.has_value());
+        REQUIRE(afterShorter.value().has_value());
+        REQUIRE(afterShorter.value()->expiresAt.has_value());
+        CHECK(*afterShorter.value()->expiresAt == longExpiry);
+    }
+}

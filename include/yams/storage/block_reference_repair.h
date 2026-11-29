@@ -23,10 +23,15 @@ struct BlockRefsRepairResult {
     uint64_t totalDiskBytes{0};         ///< Sum of on-disk file sizes
     uint64_t totalUncompressedBytes{0}; ///< Sum of uncompressed sizes
     uint64_t entriesIgnored{0}; ///< Non-object names, and shards/files that vanished mid-scan
+    bool rebuilt{false}; ///< True when refs.db was missing and rebuilt (or would be on dryRun)
 };
 
 struct BlockRefsRepairOptions {
-    bool dryRun{false}; ///< Only report what would be updated
+    bool dryRun{false};           ///< Only report what would be updated
+    bool rebuildIfMissing{false}; ///< Rebuild refs.db from manifests + CAS when missing
+    std::filesystem::path
+        manifestsPath; ///< Optional manifests directory (auto-discovered if empty)
+    std::filesystem::path metadataDbPath; ///< Optional yams.db path (auto-discovered if empty)
     std::chrono::milliseconds busyTimeout{kBlockRefsRepairBusyTimeout};
     /// Scanned objects per batch. Each batch is one write transaction, and shouldContinue is
     /// checked between batches.

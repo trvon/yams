@@ -488,3 +488,62 @@ TEST_CASE_METHOD(SpqIncrementalFixture,
     CHECK((stats.full_builds == 1));
     CHECK((stats.appended_vectors == kInserts));
 }
+
+TEST_CASE_METHOD(SpqIncrementalFixture,
+                 "SPQ: flat document index candidate-hash filtering parity across build, append, "
+                 "and idle release",
+                 "[unit][vector][spq][incremental][flat_doc_index][catch2]") {
+    skipIfNeeded();
+
+    SqliteVecBackend backend(smallPqConfig());
+    REQUIRE((backend.initialize(":memory:").has_value()));
+    REQUIRE((backend.createTables(kDim).has_value()));
+
+    // Insert base corpus with multiple chunks sharing document hashes.
+    auto base = corpus(280);
+    // Add a second chunk to doc_10 and doc_20 to exercise multi-row CSR postings.
+    auto extraChunk10 = record("10_b", embedding(10.05f));
+    extraChunk10.document_hash = "doc_10";
+    auto extraChunk20 = record("20_b", embedding(20.05f));
+    extraChunk20.document_hash = "doc_20";
+    base.push_back(extraChunk10);
+    base.push_back(extraChunk20);
+    REQUIRE((backend.insertVectorsBatch(base).has_value()));
+
+    // Trigger full PQ build, then filter to a subset of candidate hashes including a missing hash.
+    const std::unordered_set<std::string> baseCandidates = {"doc_10", "doc_20", "doc_nonexistent"};
+    VectorSearchDiagnostics diag;
+    auto filtered = backend.searchSimilarWithDiagnostics(embedding(10.0f), 5, -1.0f, std::nullopt,
+                                                         baseCandidates, {}, diag);
+    REQUIRE(filtered.has_value());
+    REQUIRE_FALSE(filtered.value().empty());
+    CHECK(diag.usedCandidateIndexCache);
+    CHECK(diag.candidateIndexPayloadBytes > 0u);
+    for (const auto& rec : filtered.value()) {
+        CHECK((rec.document_hash == "doc_10" || rec.document_hash == "doc_20"));
+    }
+
+    // Incrementally append new rows (both an existing document hash and a brand-new document hash).
+    std::vector<VectorRecord> appended;
+    auto appendExisting = record("10_c", embedding(10.01f));
+    appendExisting.document_hash = "doc_10";
+    appended.push_back(appendExisting);
+    appended.push_back(record("9001", embedding(9001.0f)));
+    REQUIRE((backend.insertVectorsBatch(appended).has_value()));
+
+    const std::unordered_set<std::string> appendedCandidates = {"doc_9001", "doc_missing"};
+    auto afterAppend =
+        backend.searchSimilar(embedding(9001.0f), 3, -1.0f, std::nullopt, appendedCandidates);
+    REQUIRE(afterAppend.has_value());
+    REQUIRE(afterAppend.value().size() == 1u);
+    CHECK(afterAppend.value().front().document_hash == "doc_9001");
+    CHECK(afterAppend.value().front().chunk_id == "chunk_9001");
+
+    // Verify releaseIdleMemory() succeeds and does not disrupt subsequent searches.
+    CHECK(backend.releaseIdleMemory());
+    auto afterRelease =
+        backend.searchSimilar(embedding(9001.0f), 3, -1.0f, std::nullopt, appendedCandidates);
+    REQUIRE(afterRelease.has_value());
+    REQUIRE(afterRelease.value().size() == 1u);
+    CHECK(afterRelease.value().front().chunk_id == "chunk_9001");
+}

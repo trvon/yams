@@ -2,6 +2,7 @@
 
 #include <yams/compression/compression_header.h>
 #include <yams/storage/block_reference_repair.h>
+#include <yams/storage/reference_counter.h>
 
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
@@ -266,7 +267,19 @@ Result<BlockRefsRepairResult> repairBlockReferences(const fs::path& objectsPath,
         return Error{ErrorCode::NotFound, "Objects directory not found: " + objectsPath.string()};
     }
     if (!fs::exists(refsDbPath, ec)) {
-        return Error{ErrorCode::NotFound, "refs.db not found: " + refsDbPath.string()};
+        if (!options.rebuildIfMissing) {
+            return Error{ErrorCode::NotFound, "refs.db not found: " + refsDbPath.string()};
+        }
+        if (dryRun) {
+            result.rebuilt = true;
+            return result;
+        }
+        auto rebuildRes = rebuildReferenceDatabase(refsDbPath, objectsPath, options.manifestsPath,
+                                                   options.metadataDbPath);
+        if (!rebuildRes) {
+            return rebuildRes.error();
+        }
+        result.rebuilt = true;
     }
 
     sqlite3* rawDb = nullptr;
@@ -431,8 +444,14 @@ Result<BlockRefsRepairResult> repairBlockReferences(const fs::path& objectsPath,
                 result.totalDiskBytes += static_cast<uint64_t>(diskSize);
                 result.totalUncompressedBytes += static_cast<uint64_t>(uncompressedSize);
 
-                auto outcome = reconcileRow(db.get(), select, updateStmt.get(), blockHash, diskSize,
-                                            uncompressedSize, delta);
+                // Match rebuildReferenceDatabase()'s 1-byte sentinel for 0-byte objects so
+                // CHECK (block_size > 0) does not trigger SQLITE_CONSTRAINT.
+                const int64_t trackedDisk = std::max<int64_t>(1, diskSize);
+                const int64_t trackedUncompressed =
+                    std::max<int64_t>(trackedDisk, uncompressedSize);
+
+                auto outcome = reconcileRow(db.get(), select, updateStmt.get(), blockHash,
+                                            trackedDisk, trackedUncompressed, delta);
                 if (!outcome) {
                     return failBatch(outcome.error());
                 }

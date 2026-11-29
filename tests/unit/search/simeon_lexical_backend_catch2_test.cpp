@@ -785,3 +785,54 @@ TEST_CASE("SimeonLexicalBackend score timing counters accumulate",
     CHECK(backend.scoreCalls() == 3);
     CHECK(backend.scoreMicrosTotal() > 0);
 }
+
+TEST_CASE("SimeonLexicalBackend flat doc_id_to_index_ lookup parity",
+          "[search][simeon][catch2][flat_index]") {
+    auto corpus = makeCorpus({
+        {"hash_1", "alpha beta gamma"},
+        {"hash_2", "beta gamma delta"},
+        {"hash_3", "gamma delta epsilon"},
+        {"hash_4", "epsilon zeta eta"},
+    });
+
+    SimeonLexicalBackend::Config cfg;
+    cfg.score_cache_entries = 4;
+    SimeonLexicalBackend backend(cfg);
+    REQUIRE(backend.buildAsync(corpus.repo).has_value());
+    REQUIRE(waitReady(backend, std::chrono::seconds(5)));
+
+    // Query in reverse order, with duplicates and nonexistent doc IDs interspersed.
+    const std::int64_t missingLow = -42;
+    const std::int64_t missingHigh = 999999;
+    std::vector<std::int64_t> mixed = {
+        corpus.docIds[3], missingHigh,      corpus.docIds[0], corpus.docIds[2],
+        missingLow,       corpus.docIds[0], corpus.docIds[1],
+    };
+
+    const auto baseline = backend.score("alpha beta", corpus.docIds);
+    REQUIRE(baseline.has_value());
+    REQUIRE(baseline.value().size() == 4);
+
+    // First call (cache miss) and second call (cache hit) must match baseline exactly.
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto scores = backend.score("alpha beta", mixed);
+        REQUIRE(scores.has_value());
+        REQUIRE(scores.value().size() == mixed.size());
+        CHECK(scores.value()[0] == Catch::Approx(baseline.value()[3]));
+        CHECK(scores.value()[1] == Catch::Approx(0.0f));
+        CHECK(scores.value()[2] == Catch::Approx(baseline.value()[0]));
+        CHECK(scores.value()[3] == Catch::Approx(baseline.value()[2]));
+        CHECK(scores.value()[4] == Catch::Approx(0.0f));
+        CHECK(scores.value()[5] == Catch::Approx(baseline.value()[0]));
+        CHECK(scores.value()[6] == Catch::Approx(baseline.value()[1]));
+    }
+
+    // QuerySession::score and scoreRouted must also agree on mixed/missing IDs.
+    SimeonLexicalBackend::QuerySession session(backend, "alpha beta");
+    const auto sessionRes = session.score(mixed);
+    REQUIRE(sessionRes.has_value());
+    REQUIRE(sessionRes.value().scores.size() == mixed.size());
+    CHECK(sessionRes.value().scores[1] == Catch::Approx(0.0f));
+    CHECK(sessionRes.value().scores[2] == Catch::Approx(baseline.value()[0]));
+    CHECK(sessionRes.value().scores[4] == Catch::Approx(0.0f));
+}

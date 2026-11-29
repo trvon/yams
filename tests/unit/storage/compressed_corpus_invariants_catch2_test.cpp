@@ -506,12 +506,58 @@ TEST_CASE("StorageEngine retrieve with verifyReads=true validates CNRK blocks",
     auto corruptedRes = engine.retrieve(hash);
     CHECK_FALSE(corruptedRes.has_value());
 
-    // Truncated CNRK block fails under verifyReads=true.
+    // Truncated CNRK block fails under verifyReads=true with CorruptedData.
     auto truncatedBlob = cnrkBlob;
     truncatedBlob.pop_back();
     writeFileBytes(objectPathFor(tmp.path, hash), truncatedBlob);
     auto truncatedRes = engine.retrieve(hash);
-    CHECK_FALSE(truncatedRes.has_value());
+    REQUIRE_FALSE(truncatedRes.has_value());
+    CHECK(truncatedRes.error().code == ErrorCode::CorruptedData);
+}
+
+TEST_CASE("CompressedStorageEngine::retrieve rejects truncated and extended CNRK blobs",
+          "[storage][integrity][compression][catch2]") {
+    TempDirGuard tmp("yams_truncated_cnrk_");
+    StorageConfig cfg{.basePath = tmp.path, .shardDepth = 2, .mutexPoolSize = 16};
+    std::shared_ptr<IStorageEngine> underlying = std::make_shared<StorageEngine>(std::move(cfg));
+
+    CompressedStorageEngine::Config compCfg{};
+    compCfg.enableCompression = true;
+    compCfg.asyncCompression = false;
+    compCfg.compressionThreshold = 1024;
+    compCfg.policyRules.neverCompressBelow = 1024;
+    compCfg.policyRules.enforceCpuUsageLimit = false;
+    compCfg.policyRules.enforceConcurrentCompressionLimit = false;
+    compCfg.policyRules.enforceFreeSpaceLimit = false;
+
+    CompressedStorageEngine compressed(underlying, compCfg);
+    const auto payload = makeCompressible(16 * 1024, 29);
+    const auto hash = crypto::SHA256Hasher::hash(payload);
+    REQUIRE(compressed.store(hash, payload).has_value());
+
+    const auto objPath = objectPathFor(tmp.path, hash);
+    const auto intactBlob = readFileBytes(objPath);
+    REQUIRE(intactBlob.size() > CompressionHeader::SIZE);
+
+    SECTION("truncated CNRK blob returns CorruptedData instead of raw bytes") {
+        auto truncated = intactBlob;
+        truncated.resize(intactBlob.size() - 3);
+        writeFileBytes(objPath, truncated);
+
+        auto res = compressed.retrieve(hash);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::CorruptedData);
+    }
+
+    SECTION("extended CNRK blob returns CorruptedData instead of raw bytes") {
+        auto extended = intactBlob;
+        extended.push_back(std::byte{0xAB});
+        writeFileBytes(objPath, extended);
+
+        auto res = compressed.retrieve(hash);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::CorruptedData);
+    }
 }
 
 TEST_CASE("decodeFramedPayload and ManifestManager::deserialize reject malformed inputs cleanly",

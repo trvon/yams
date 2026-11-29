@@ -308,3 +308,45 @@ TEST_CASE("DocumentService deleteByName exactPathOnly returns NotFound without t
     REQUIRE(afterB.has_value());
     CHECK(afterB.value().has_value());
 }
+
+TEST_CASE("DocumentService deleteByName missing path selector with slash does not delete "
+          "unrelated sibling basename",
+          "[document][service][delete][safety]") {
+    UpdateMetadataFixture fixture;
+
+    const auto dirA = fixture.testDir / "dirA";
+    const auto dirB = fixture.testDir / "dirB";
+    std::filesystem::create_directories(dirA);
+    std::filesystem::create_directories(dirB);
+    const auto fileA = dirA / "notes.md";
+    const auto fileB = dirB / "notes.md";
+    std::ofstream(fileA) << "notes A";
+    std::ofstream(fileB) << "notes B";
+
+    StoreDocumentRequest reqA;
+    reqA.path = fileA.string();
+    REQUIRE(fixture.documentService->store(reqA).has_value());
+
+    StoreDocumentRequest reqB;
+    reqB.path = fileB.string();
+    REQUIRE(fixture.documentService->store(reqB).has_value());
+
+    // Even with exactPathOnly=false (default), a missing path containing '/' must NOT fall back
+    // to basename/suffix matching and delete dirA/notes.md or dirB/notes.md.
+    DeleteByNameRequest missingReq;
+    missingReq.name = (fixture.testDir / "nonexistent" / "notes.md").string();
+    missingReq.force = true;
+    auto res = fixture.documentService->deleteByName(missingReq);
+    if (res.has_value()) {
+        CHECK(res.value().deleted.empty());
+    } else {
+        CHECK(res.error().code == ErrorCode::NotFound);
+    }
+
+    auto checkA = fixture.metadataRepo->findDocumentByExactPath(fileA.string());
+    REQUIRE(checkA.has_value());
+    CHECK(checkA.value().has_value());
+    auto checkB = fixture.metadataRepo->findDocumentByExactPath(fileB.string());
+    REQUIRE(checkB.has_value());
+    CHECK(checkB.value().has_value());
+}

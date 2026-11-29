@@ -131,6 +131,9 @@ public:
     };
 
     virtual std::unique_ptr<ITransaction> beginTransaction() = 0;
+
+    // Release idle SQLite page cache memory if backed by SQLite (best-effort, non-blocking).
+    virtual bool releaseIdleMemory() { return false; }
 };
 
 // Main reference counter implementation
@@ -289,10 +292,17 @@ public:
     // Apply multiple logical reference transactions under one SQLite transaction.
     Result<void> commitTransactionBatches(std::span<const RefTransactionBatch> batches);
 
+    // Atomically verify ref_count == 0 under dbMutex, invoke removeBlock(), and prune the
+    // zero-ref row so a concurrent 0->1 resurrection cannot have its on-disk blob deleted.
+    // Returns true if the block was collected, false if skipped (referenced or absent).
+    Result<bool> collectIfUnreferenced(std::string_view blockHash,
+                                       const std::function<Result<void>()>& removeBlock);
+
     // Maintenance operations
     Result<void> vacuum();                // Optimize database
     Result<void> checkpoint();            // Checkpoint WAL
     Result<void> analyze();               // Update statistics
+    bool releaseIdleMemory() override;    // Release idle SQLite page cache memory
     Result<uint64_t> pruneAuditHistory(); // Drop/recreate bloated audit and committed txn logs
 
     // Database backup
@@ -301,6 +311,11 @@ public:
 
     // Integrity check
     Result<bool> verifyIntegrity() const;
+
+#ifdef YAMS_TESTING
+    // Query PRAGMA synchronous on the live connection (0=OFF, 1=NORMAL, 2=FULL, 3=EXTRA)
+    Result<int> testing_querySynchronousMode() const;
+#endif
 
 public:
     // Statistics update (for garbage collector)
@@ -359,6 +374,8 @@ std::unique_ptr<GarbageCollector> createGarbageCollector(ReferenceCounter& refCo
 
 // Utility functions
 Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
-                                      const std::filesystem::path& storagePath);
+                                      const std::filesystem::path& storagePath,
+                                      const std::filesystem::path& manifestsPath = {},
+                                      const std::filesystem::path& metadataDbPath = {});
 
 } // namespace yams::storage
