@@ -13,6 +13,8 @@
 #include <yams/metadata/migration.h>
 #include <yams/metadata/path_utils.h>
 
+#include "repository/content_codec.hpp"
+
 namespace yams::metadata {
 
 // MigrationManager implementation
@@ -423,7 +425,8 @@ std::vector<Migration> YamsMetadataMigrations::getAllMigrations() {
             createGraphNamespaceIndexes(),
             addDocumentExpiresAtColumn(),
             addDocumentPathHeadsSortIndexes(),
-            convertDocumentsFtsToContentless()};
+            convertDocumentsFtsToContentless(),
+            addCompressedDocumentContentColumns()};
 }
 
 Migration YamsMetadataMigrations::createInitialSchema() {
@@ -4128,6 +4131,210 @@ Migration YamsMetadataMigrations::convertDocumentsFtsToContentless() {
         }
         if (auto rc = db.execute("COMMIT;"); !rc) {
             (void)db.execute("ROLLBACK;");
+            return rc;
+        }
+
+        db.clearStatementCache();
+        return {};
+    };
+
+    return m;
+}
+
+Migration YamsMetadataMigrations::addCompressedDocumentContentColumns() {
+    Migration m;
+    m.version = 52;
+    m.name = "Add Zstd compressed content storage to document_content";
+    m.created = std::chrono::system_clock::now();
+    m.wrapInTransaction = true;
+
+    m.upFunc = [](Database& db) -> Result<void> {
+        bool hasContentBlob = false;
+        bool hasContentEncoding = false;
+        {
+            auto infoStmtRes = db.prepare("PRAGMA table_info(document_content);");
+            if (!infoStmtRes) {
+                return infoStmtRes.error();
+            }
+            auto infoStmt = std::move(infoStmtRes).value();
+            while (true) {
+                auto step = infoStmt.step();
+                if (!step) {
+                    return step.error();
+                }
+                if (!step.value()) {
+                    break;
+                }
+                const std::string colName = infoStmt.getString(1);
+                if (colName == "content_blob") {
+                    hasContentBlob = true;
+                } else if (colName == "content_encoding") {
+                    hasContentEncoding = true;
+                }
+            }
+        }
+
+        if (!hasContentBlob) {
+            if (auto rc = db.execute("ALTER TABLE document_content ADD COLUMN content_blob BLOB;");
+                !rc) {
+                return rc;
+            }
+        }
+        if (!hasContentEncoding) {
+            if (auto rc = db.execute("ALTER TABLE document_content ADD COLUMN content_encoding "
+                                     "INTEGER NOT NULL DEFAULT 0;");
+                !rc) {
+                return rc;
+            }
+        }
+
+        // Update embedding invalidation triggers so:
+        // 1. Edits past the 2048-byte inline preview (which change content_blob without changing
+        //    content_text) invalidate existing embeddings.
+        // 2. Format-only compression backfill (content_encoding 0 -> 1 with identical length,
+        //    preview prefix, extraction_method, language, and document_id) preserves embeddings.
+        if (auto rc = db.execute(R"(
+            DROP TRIGGER IF EXISTS embedding_derivation_content_update;
+            CREATE TRIGGER embedding_derivation_content_update AFTER UPDATE ON document_content
+            WHEN (
+                  OLD.content_text IS NOT NEW.content_text
+               OR OLD.content_blob IS NOT NEW.content_blob
+               OR OLD.content_encoding IS NOT NEW.content_encoding
+               OR OLD.extraction_method IS NOT NEW.extraction_method
+               OR OLD.language IS NOT NEW.language
+               OR OLD.document_id IS NOT NEW.document_id
+            )
+            AND NOT (
+                  OLD.content_encoding = 0
+              AND NEW.content_encoding = 1
+              AND OLD.content_length IS NEW.content_length
+              AND OLD.extraction_method IS NEW.extraction_method
+              AND OLD.language IS NEW.language
+              AND OLD.document_id IS NEW.document_id
+              AND substr(OLD.content_text, 1, length(NEW.content_text)) IS NEW.content_text
+            )
+            BEGIN
+                UPDATE document_embedding_derivations
+                SET generation = lower(hex(randomblob(16))), completed = 0
+                WHERE document_id IN (OLD.document_id, NEW.document_id);
+            END;
+
+            DROP TRIGGER IF EXISTS embedding_readiness_content_update;
+            CREATE TRIGGER embedding_readiness_content_update AFTER UPDATE ON document_content
+            WHEN (
+                  OLD.content_text IS NOT NEW.content_text
+               OR OLD.content_blob IS NOT NEW.content_blob
+               OR OLD.content_encoding IS NOT NEW.content_encoding
+               OR OLD.extraction_method IS NOT NEW.extraction_method
+               OR OLD.language IS NOT NEW.language
+               OR OLD.document_id IS NOT NEW.document_id
+            )
+            AND NOT (
+                  OLD.content_encoding = 0
+              AND NEW.content_encoding = 1
+              AND OLD.content_length IS NEW.content_length
+              AND OLD.extraction_method IS NEW.extraction_method
+              AND OLD.language IS NEW.language
+              AND OLD.document_id IS NEW.document_id
+              AND substr(OLD.content_text, 1, length(NEW.content_text)) IS NEW.content_text
+            )
+            BEGIN
+                UPDATE document_embeddings_status
+                SET has_embedding = 0, model_id = NULL, updated_at = unixepoch()
+                WHERE document_id IN (OLD.document_id, NEW.document_id) AND has_embedding = 1;
+            END;
+        )");
+            !rc) {
+            return rc;
+        }
+
+        db.clearStatementCache();
+        return {};
+    };
+
+    m.downFunc = [](Database& db) -> Result<void> {
+        // Restore v38/v39 triggers and decompress any Zstd-encoded rows back to plain text.
+        if (auto rc = db.execute(R"(
+            DROP TRIGGER IF EXISTS embedding_derivation_content_update;
+            DROP TRIGGER IF EXISTS embedding_readiness_content_update;
+        )");
+            !rc) {
+            return rc;
+        }
+
+        {
+            auto selectStmtRes =
+                db.prepare("SELECT document_id, content_text, content_blob, content_encoding "
+                           "FROM document_content WHERE content_encoding = 1");
+            if (!selectStmtRes) {
+                return selectStmtRes.error();
+            }
+            auto selectStmt = std::move(selectStmtRes).value();
+
+            auto updateStmtRes =
+                db.prepare("UPDATE document_content "
+                           "SET content_text = ?, content_blob = NULL, content_encoding = 0 "
+                           "WHERE document_id = ?");
+            if (!updateStmtRes) {
+                return updateStmtRes.error();
+            }
+            auto updateStmt = std::move(updateStmtRes).value();
+
+            while (true) {
+                auto step = selectStmt.step();
+                if (!step) {
+                    return step.error();
+                }
+                if (!step.value()) {
+                    break;
+                }
+                const int64_t docId = selectStmt.getInt64(0);
+                const std::string preview = selectStmt.getString(1);
+                const auto blob = selectStmt.getBlob(2);
+                const int encoding = selectStmt.getInt(3);
+                auto decoded = repository::decodeContentFromStorage(preview, blob, encoding);
+                if (!decoded) {
+                    return decoded.error();
+                }
+                if (auto r = updateStmt.reset(); !r) {
+                    return r;
+                }
+                if (auto r = updateStmt.clearBindings(); !r) {
+                    return r;
+                }
+                if (auto r = updateStmt.bindAll(decoded.value(), docId); !r) {
+                    return r;
+                }
+                if (auto r = updateStmt.execute(); !r) {
+                    return r;
+                }
+            }
+        }
+
+        if (auto rc = db.execute(R"(
+            CREATE TRIGGER embedding_derivation_content_update AFTER UPDATE ON document_content
+            WHEN OLD.content_text IS NOT NEW.content_text
+              OR OLD.extraction_method IS NOT NEW.extraction_method
+              OR OLD.language IS NOT NEW.language
+              OR OLD.document_id IS NOT NEW.document_id
+            BEGIN
+                UPDATE document_embedding_derivations
+                SET generation = lower(hex(randomblob(16))), completed = 0
+                WHERE document_id IN (OLD.document_id, NEW.document_id);
+            END;
+
+            CREATE TRIGGER embedding_readiness_content_update AFTER UPDATE ON document_content
+            WHEN OLD.content_text IS NOT NEW.content_text
+              OR OLD.extraction_method IS NOT NEW.extraction_method
+              OR OLD.language IS NOT NEW.language
+              OR OLD.document_id IS NOT NEW.document_id
+            BEGIN
+                UPDATE document_embeddings_status
+                SET has_embedding = 0, model_id = NULL, updated_at = unixepoch()
+                WHERE document_id IN (OLD.document_id, NEW.document_id) AND has_embedding = 1;
+            END;
+        )");
+            !rc) {
             return rc;
         }
 

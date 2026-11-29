@@ -4633,8 +4633,37 @@ RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
         return ok;
     };
 
-    if (fs::exists(dbPath) && optimizeOne(dbPath, "yams.db")) {
-        succeeded++;
+    if (fs::exists(dbPath)) {
+        if (auto metaRepo = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr) {
+            if (progress) {
+                RepairEvent ev;
+                ev.operation = "optimize";
+                ev.phase = "repairing";
+                ev.processed = result.processed;
+                ev.succeeded = succeeded;
+                ev.failed = result.failed;
+                ev.message = "yams.db: compressing legacy document_content rows";
+                progress(ev);
+            }
+            const auto shouldCancel = [this, cancelRequested]() {
+                return (cancelRequested && cancelRequested->load(std::memory_order_relaxed)) ||
+                       (shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire));
+            };
+            auto compressRes = metaRepo->compressUncompressedContent(500, shouldCancel);
+            if (!compressRes) {
+                spdlog::warn("[Optimize] yams.db content compression backfill failed: {}",
+                             compressRes.error().message);
+            } else if (compressRes.value().rowsCompressed > 0) {
+                const auto& st = compressRes.value();
+                spdlog::info("[Optimize] yams.db compressed {}/{} legacy document_content rows "
+                             "({} -> {} bytes, cancelled={})",
+                             st.rowsCompressed, st.rowsScanned, st.bytesBefore, st.bytesAfter,
+                             st.cancelled);
+            }
+        }
+        if (optimizeOne(dbPath, "yams.db")) {
+            succeeded++;
+        }
     }
     if (fs::exists(vecDbPath) && optimizeOne(vecDbPath, "vectors.db")) {
         succeeded++;

@@ -753,6 +753,20 @@ public:
     Result<void> deleteContent(int64_t documentId) override;
     Result<void> batchInsertContentAndIndex(const std::vector<BatchContentEntry>& entries) override;
 
+    struct ContentCompressionStats {
+        std::size_t rowsScanned{0};
+        std::size_t rowsCompressed{0};
+        std::uint64_t bytesBefore{0};
+        std::uint64_t bytesAfter{0};
+        bool cancelled{false};
+    };
+
+    /// Compress legacy uncompressed document_content rows (content_encoding = 0) in
+    /// keyset-paginated batches. Preserves existing embeddings via the v52 trigger guard.
+    Result<ContentCompressionStats>
+    compressUncompressedContent(std::size_t batchSize = 500,
+                                const std::function<bool()>& cancelRequested = {});
+
     /// Acknowledge actual KG completion only for the matching pending admission token.
     /// False means stale, missing, untracked, or already acknowledged; errors leave it pending.
     Result<bool> completeKnowledgeGraphEnrichment(int64_t documentId, const std::string& token);
