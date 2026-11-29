@@ -27,19 +27,53 @@ std::string qcol(const CommonFilterSqlFlavor& flavor, std::string_view name) {
     return out;
 }
 
-std::string metadataPredicate(bool locations, std::string_view documentId) {
-    if (!locations)
+bool isSafeJsonPathKey(std::string_view key) {
+    if (key.empty()) {
+        return false;
+    }
+    for (unsigned char c : key) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == ':' ||
+                        c == '/';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string appendMetadataPredicate(bool locations, std::string_view documentId,
+                                    const std::string& key, const std::string& value,
+                                    std::vector<BindParam>& params) {
+    if (!locations) {
+        addTextParam(params, key);
+        addTextParam(params, value);
         return "EXISTS (SELECT 1 FROM metadata m WHERE m.document_id = " + std::string(documentId) +
                " AND m.key = ? AND m.value = ?)";
+    }
     const auto dot = documentId.find_last_of('.');
     const auto location = std::string(documentId.substr(0, dot + 1)) + "location_metadata";
     // A location's metadata is authoritative, including absent keys. Do not
     // fall back to a sibling location's canonical metadata on a missing key.
-    return "EXISTS (SELECT 1 FROM (SELECT m.key, m.value FROM metadata m WHERE "
+    addTextParam(params, key);
+    addTextParam(params, value);
+    if (isSafeJsonPathKey(key)) {
+        addTextParam(params, "$.\"" + key + "\"");
+        addTextParam(params, value);
+        return "((" + location +
+               " IS NULL AND EXISTS (SELECT 1 FROM metadata m WHERE "
+               "m.document_id = " +
+               std::string(documentId) + " AND m.key = ? AND m.value = ?)) OR (" + location +
+               " IS NOT NULL AND json_extract(" + location + ", ?) = ?))";
+    }
+    addTextParam(params, key);
+    addTextParam(params, value);
+    return "((" + location +
+           " IS NULL AND EXISTS (SELECT 1 FROM metadata m WHERE "
            "m.document_id = " +
-           std::string(documentId) + " AND " + location +
-           " IS NULL UNION ALL SELECT key, value FROM json_each(" + location +
-           ")) effective_metadata WHERE key = ? AND value = ?)";
+           std::string(documentId) + " AND m.key = ? AND m.value = ?)) OR (" + location +
+           " IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(" + location +
+           ") je WHERE je.key = ? AND je.value = ?)))";
 }
 
 void appendCommonDocumentFilters(const DocumentQueryOptions& options, bool joinFtsForContains,
@@ -279,9 +313,8 @@ void appendCommonDocumentFilters(const DocumentQueryOptions& options, bool joinF
 
     for (const auto& tag : options.tags) {
         if (options.usePathLocations) {
-            conditions.push_back(metadataPredicate(true, flavor.outerDocumentIdExpr));
-            addTextParam(params, std::string("tag:") + tag);
-            addTextParam(params, tag);
+            conditions.push_back(appendMetadataPredicate(true, flavor.outerDocumentIdExpr,
+                                                         std::string("tag:") + tag, tag, params));
             continue;
         }
         conditions.emplace_back("EXISTS (SELECT 1 FROM metadata " +
@@ -318,9 +351,8 @@ void appendDocumentQueryFilters(const DocumentQueryOptions& options, bool joinFt
                                  .logExactPath = logExactPath});
 
     for (const auto& [key, value] : options.metadataFilters) {
-        conditions.push_back(metadataPredicate(options.usePathLocations, "documents.id"));
-        addTextParam(params, key);
-        addTextParam(params, value);
+        conditions.push_back(
+            appendMetadataPredicate(options.usePathLocations, "documents.id", key, value, params));
     }
 
     if (!options.metadataAnyFilters.empty()) {
@@ -329,9 +361,9 @@ void appendDocumentQueryFilters(const DocumentQueryOptions& options, bool joinFt
             if (i > 0) {
                 condition += " OR ";
             }
-            condition += metadataPredicate(options.usePathLocations, "documents.id");
-            addTextParam(params, options.metadataAnyFilters[i].first);
-            addTextParam(params, options.metadataAnyFilters[i].second);
+            condition += appendMetadataPredicate(options.usePathLocations, "documents.id",
+                                                 options.metadataAnyFilters[i].first,
+                                                 options.metadataAnyFilters[i].second, params);
         }
         condition += ')';
         conditions.push_back(std::move(condition));

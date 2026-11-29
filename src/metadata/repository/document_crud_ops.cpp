@@ -350,25 +350,27 @@ Result<bool> hasOtherDocumentAtPath(Database& db, std::string_view filePath, int
     return stmt.step();
 }
 
-Result<MetadataTagDelta>
-applyDocumentMetadataWrites(Database& db,
-                            const std::vector<repository::MetadataWriteEntry>& dedupedWrites,
-                            int64_t docId, const std::string& path) {
+Result<MetadataTagDelta> applyDocumentMetadataWrites(
+    Database& db, const std::vector<repository::MetadataWriteEntry>& dedupedWrites, int64_t docId,
+    const std::string& path, bool insertedNewDocument = false) {
     if (dedupedWrites.empty()) {
         return MetadataTagDelta{};
     }
-    YAMS_TRY_UNWRAP(canonical, db.prepareCached("SELECT file_path FROM documents WHERE id = ?"));
-    YAMS_TRY(canonical->reset());
-    YAMS_TRY(canonical->clearBindings());
-    YAMS_TRY(canonical->bind(1, docId));
-    YAMS_TRY_UNWRAP(found, canonical->step());
-    if (!found)
-        return Error{ErrorCode::NotFound, "Content row disappeared before metadata writes"};
-    if (computePathDerivedValues(canonical->getString(0)).normalizedPath !=
-        computePathDerivedValues(path).normalizedPath) {
-        // Reusing CAS bytes must not overwrite another location's metadata.
-        // Keep dedupedWrites intact for immutable snapshot membership recording.
-        return MetadataTagDelta{};
+    if (!insertedNewDocument) {
+        YAMS_TRY_UNWRAP(canonical,
+                        db.prepareCached("SELECT file_path FROM documents WHERE id = ?"));
+        YAMS_TRY(canonical->reset());
+        YAMS_TRY(canonical->clearBindings());
+        YAMS_TRY(canonical->bind(1, docId));
+        YAMS_TRY_UNWRAP(found, canonical->step());
+        if (!found)
+            return Error{ErrorCode::NotFound, "Content row disappeared before metadata writes"};
+        if (computePathDerivedValues(canonical->getString(0)).normalizedPath !=
+            computePathDerivedValues(path).normalizedPath) {
+            // Reusing CAS bytes must not overwrite another location's metadata.
+            // Keep dedupedWrites intact for immutable snapshot membership recording.
+            return MetadataTagDelta{};
+        }
     }
     auto writesForDoc = dedupedWrites;
     for (auto& [writeDocId, key, value] : writesForDoc) {
@@ -505,12 +507,10 @@ Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
 
         sql += ")";
 
-        auto stmtResult = db.prepare(sql);
-
-        if (!stmtResult)
-            return stmtResult.error();
-
-        Statement stmt = std::move(stmtResult).value();
+        YAMS_TRY_UNWRAP(stmtHolder, db.prepareCached(sql));
+        auto& stmt = *stmtHolder;
+        YAMS_TRY(stmt.reset());
+        YAMS_TRY(stmt.clearBindings());
 
         // Bind common columns first
         if (hasPathIndexing_) {
@@ -577,11 +577,11 @@ Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
             spdlog::debug("Inserted new document with hash {} (id={})", info.sha256Hash, docId);
         } else {
             // Document already exists (INSERT was ignored), retrieve existing ID
-            auto checkStmt = db.prepare("SELECT id FROM documents WHERE sha256_hash = ?");
-            if (!checkStmt)
-                return checkStmt.error();
-
-            auto& stmt2 = checkStmt.value();
+            YAMS_TRY_UNWRAP(checkStmt,
+                            db.prepareCached("SELECT id FROM documents WHERE sha256_hash = ?"));
+            auto& stmt2 = *checkStmt;
+            YAMS_TRY(stmt2.reset());
+            YAMS_TRY(stmt2.clearBindings());
             if (auto bindRes = stmt2.bind(1, info.sha256Hash); !bindRes)
                 return bindRes.error();
 
@@ -649,8 +649,9 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadata(
                 repository::deduplicateMetadataWrites(metadataWrites);
 
             const auto metadataWritesStart = std::chrono::steady_clock::now();
-            YAMS_TRY_UNWRAP(metadataTagDelta, applyDocumentMetadataWrites(db, dedupedMetadataWrites,
-                                                                          docId, info.filePath));
+            YAMS_TRY_UNWRAP(metadataTagDelta,
+                            applyDocumentMetadataWrites(db, dedupedMetadataWrites, docId,
+                                                        info.filePath, insertedNewDocument));
             recordMetadataInsertPhase("apply_metadata_writes", metadataWritesStart);
             const uint64_t metadataWriteCount = dedupedMetadataWrites.size();
 
@@ -780,15 +781,18 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
             std::string liveHash;
             std::optional<std::string> headMetadataJson;
             bool hadPathHeadRow = false;
+            repository::ExistingPathHead knownHead{};
 
             if (hasDocumentPaths_) {
                 const char* headSql =
                     hasExpiresAt_
-                        ? "SELECT d.id, d.sha256_hash, d.expires_at, h.deleted, h.metadata_json "
+                        ? "SELECT d.id, d.sha256_hash, d.expires_at, h.deleted, h.metadata_json, "
+                          "h.document_id, h.revision "
                           "FROM document_path_heads h "
                           "LEFT JOIN main.documents d ON d.id = h.document_id "
                           "WHERE h.file_path = ? LIMIT 1"
-                        : "SELECT d.id, d.sha256_hash, NULL, h.deleted, h.metadata_json "
+                        : "SELECT d.id, d.sha256_hash, NULL, h.deleted, h.metadata_json, "
+                          "h.document_id, h.revision "
                           "FROM document_path_heads h "
                           "LEFT JOIN main.documents d ON d.id = h.document_id "
                           "WHERE h.file_path = ? LIMIT 1";
@@ -800,6 +804,10 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
                 if (foundHead) {
                     hadPathHeadRow = true;
                     const bool deleted = headStmt->getInt(3) != 0;
+                    knownHead.exists = true;
+                    knownHead.documentId = headStmt->getInt64(5);
+                    knownHead.revision = headStmt->getInt64(6);
+                    knownHead.deleted = deleted;
                     const bool hasDoc = !headStmt->isNull(0);
                     const bool expired =
                         hasExpiresAt_ && !headStmt->isNull(2) && headStmt->getInt64(2) <= nowEpoch;
@@ -899,8 +907,12 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
 
             bool pathSeriesInitialized = false;
             if (insertedNewDocument && initializePathSeriesInTransaction) {
-                YAMS_TRY_UNWRAP(hasPriorPath, hasOtherDocumentAtPath(db, info.filePath, docId));
-                pathSeriesInitialized = !hasPriorPath;
+                if (liveDocId.has_value()) {
+                    pathSeriesInitialized = false;
+                } else {
+                    YAMS_TRY_UNWRAP(hasPriorPath, hasOtherDocumentAtPath(db, info.filePath, docId));
+                    pathSeriesInitialized = !hasPriorPath;
+                }
             }
             if (pathSeriesInitialized) {
                 metadataWrites.emplace_back(0, "version", MetadataValue(int64_t{1}));
@@ -910,8 +922,9 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
             const auto dedupedMetadataWrites =
                 repository::deduplicateMetadataWrites(metadataWrites);
 
-            YAMS_TRY_UNWRAP(metadataTagDelta, applyDocumentMetadataWrites(db, dedupedMetadataWrites,
-                                                                          docId, info.filePath));
+            YAMS_TRY_UNWRAP(metadataTagDelta,
+                            applyDocumentMetadataWrites(db, dedupedMetadataWrites, docId,
+                                                        info.filePath, insertedNewDocument));
             const uint64_t metadataWriteCount = dedupedMetadataWrites.size();
 
             if (snapshot) {
@@ -934,8 +947,8 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
             }
 
             if (hasDocumentPaths_) {
-                YAMS_TRY(repository::upsertDocumentPathHeadInTransaction(db, info, docId, &tags,
-                                                                         derived));
+                YAMS_TRY(repository::upsertDocumentPathHeadInTransaction(
+                    db, info, docId, &tags, derived, &knownHead, insertedNewDocument));
             }
 
             YAMS_TRY(commitOrRollback(db));
@@ -1037,9 +1050,9 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                 const auto dedupedMetadataWrites =
                     repository::deduplicateMetadataWrites(metadataWrites);
 
-                YAMS_TRY_UNWRAP(metadataTagDelta,
-                                applyDocumentMetadataWrites(db, dedupedMetadataWrites, docId,
-                                                            item.info.filePath));
+                YAMS_TRY_UNWRAP(metadataTagDelta, applyDocumentMetadataWrites(
+                                                      db, dedupedMetadataWrites, docId,
+                                                      item.info.filePath, insertedNewDocument));
                 const uint64_t metadataWriteCount = dedupedMetadataWrites.size();
 
                 if (item.snapshot.has_value()) {

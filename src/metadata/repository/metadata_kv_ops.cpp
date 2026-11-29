@@ -19,6 +19,7 @@
 #include <yams/profiling.h>
 
 #include "crud_ops.hpp"
+#include "document_paths.h"
 #include "metadata_write_helpers.hpp"
 #include "result_helpers.hpp"
 #include "transaction_helpers.hpp"
@@ -283,6 +284,21 @@ Result<void> MetadataRepository::setMetadataBatchCas(
             YAMS_TRY_UNWRAP(d, repository::upsertMetadataWritesWithTagDelta(db, dedupedEntries,
                                                                             pendingTagKeysByDoc));
             delta = d;
+            if (hasDocumentPaths_) {
+                std::vector<std::pair<std::string, std::optional<std::string>>> locationChanges;
+                locationChanges.reserve(dedupedEntries.size());
+                for (const auto& [entryDocId, key, val] : dedupedEntries) {
+                    (void)entryDocId;
+                    const auto strVal = val.asString();
+                    if (key.starts_with("tag:") && strVal.empty()) {
+                        locationChanges.emplace_back(key, std::nullopt);
+                    } else {
+                        locationChanges.emplace_back(key, strVal);
+                    }
+                }
+                YAMS_TRY(repository::applyDocumentPathMetadataInTransaction(db, documentId,
+                                                                            locationChanges));
+            }
         }
 
         YAMS_TRY(repository::commitOrRollback(db));
