@@ -923,10 +923,26 @@ public:
         return result;
     }
 
+    bool isDirectObjectLive(const std::string& hash) const {
+        if (auto mfExists = storage_->exists(hash + ".manifest"); mfExists && mfExists.value()) {
+            return true;
+        }
+        if (refCounter_) {
+            if (auto rc = refCounter_->getRefCount(hash); rc && rc.value() > 0) {
+                return true;
+            }
+        }
+        std::shared_lock lock(metadataMutex_);
+        return metadataStore_.contains(hash);
+    }
+
     Result<RawContent> retrieveRaw(const std::string& hash) override {
         auto storageRes = storage_->retrieveRaw(hash);
         if (!storageRes) {
             return storageRes.error();
+        }
+        if (!isDirectObjectLive(hash)) {
+            return Error{ErrorCode::NotFound, "Object not found"};
         }
         auto rawObj = std::move(storageRes).value();
         RawContent out;
@@ -964,20 +980,7 @@ public:
         if (auto dataResult = storage_->retrieve(hash); dataResult) {
             // Guard against resurrecting a zero-ref single-chunk object left on disk for GC after
             // remove() deleted its manifest.
-            bool live = false;
-            if (auto mfExists = storage_->exists(hash + ".manifest");
-                mfExists && mfExists.value()) {
-                live = true;
-            } else if (refCounter_) {
-                if (auto rc = refCounter_->getRefCount(hash); rc && rc.value() > 0) {
-                    live = true;
-                }
-            }
-            if (!live) {
-                std::shared_lock lock(metadataMutex_);
-                live = metadataStore_.contains(hash);
-            }
-            if (live) {
+            if (isDirectObjectLive(hash)) {
                 auto data = std::move(dataResult.value());
                 if (data.size() > maxBytes) {
                     data.resize(maxBytes);

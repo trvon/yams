@@ -51,6 +51,70 @@ bool isCompressedData(std::span<const std::byte> data) {
     return parseStoredCompressionHeader(data).has_value();
 }
 
+bool isLikelyIncompressible(std::span<const std::byte> data) noexcept {
+    const auto n = data.size();
+    if (n < 3) {
+        return false;
+    }
+    const auto* b = reinterpret_cast<const uint8_t*>(data.data());
+
+    // 2-3 byte magic headers: GZIP, JPEG, BZIP2
+    if (b[0] == 0x1F && b[1] == 0x8B) {
+        return true; // GZIP
+    }
+    if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) {
+        return true; // JPEG
+    }
+    if (b[0] == 'B' && b[1] == 'Z' && b[2] == 'h' && n >= 4 && b[3] >= '1' && b[3] <= '9') {
+        return true; // BZIP2
+    }
+
+    if (n < 4) {
+        return false;
+    }
+
+    // 4-byte magic headers: ZIP/JAR/APK, ZSTD, LZ4, OGG, FLAC, WOFF2, 7z, RAR, CNRK
+    if ((b[0] == 'P' && b[1] == 'K' && b[2] == 0x03 && b[3] == 0x04) ||   // ZIP/JAR/APK
+        (b[0] == 0x28 && b[1] == 0xB5 && b[2] == 0x2F && b[3] == 0xFD) || // ZSTD
+        (b[0] == 0x04 && b[1] == 0x22 && b[2] == 0x4D && b[3] == 0x18) || // LZ4
+        (b[0] == 'O' && b[1] == 'g' && b[2] == 'g' && b[3] == 'S') ||     // OGG
+        (b[0] == 'f' && b[1] == 'L' && b[2] == 'a' && b[3] == 'C') ||     // FLAC
+        (b[0] == 'w' && b[1] == 'O' && b[2] == 'F' && b[3] == '2') ||     // WOFF2
+        (b[0] == '7' && b[1] == 'z' && b[2] == 0xBC && b[3] == 0xAF) ||   // 7z
+        (b[0] == 'R' && b[1] == 'a' && b[2] == 'r' && b[3] == '!') ||     // RAR
+        (b[0] == 'C' && b[1] == 'N' && b[2] == 'R' && b[3] == 'K')) {     // YAMS CNRK
+        return true;
+    }
+
+    // 6-byte magic headers: GIF87a/GIF89a, XZ
+    if (n >= 6) {
+        if ((b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8' &&
+             (b[4] == '7' || b[4] == '9') && b[5] == 'a') ||
+            (b[0] == 0xFD && b[1] == '7' && b[2] == 'z' && b[3] == 'X' && b[4] == 'Z' &&
+             b[5] == 0x00)) {
+            return true;
+        }
+    }
+
+    // 8-byte magic headers: PNG, ISO BMFF (MP4/MOV: 4-byte BE box size + "ftyp" at offset 4)
+    if (n >= 8) {
+        if ((b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 && b[4] == 0x0D &&
+             b[5] == 0x0A && b[6] == 0x1A && b[7] == 0x0A) ||
+            (b[0] == 0x00 && b[1] == 0x00 && b[4] == 'f' && b[5] == 't' && b[6] == 'y' &&
+             b[7] == 'p')) {
+            return true;
+        }
+    }
+
+    // 12-byte magic header: WebP ("RIFF" + 4-byte size + "WEBP")
+    if (n >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' &&
+        b[9] == 'E' && b[10] == 'B' && b[11] == 'P') {
+        return true;
+    }
+
+    return false;
+}
+
 } // anonymous namespace
 
 /**
@@ -197,15 +261,13 @@ public:
             if (isCompressedData(data)) {
                 ++precompressedFiles;
                 precompressedBytes += data.size();
-            } else if (data.size() >= compressionFloor) {
+            } else if (data.size() >= compressionFloor && !isLikelyIncompressible(data)) {
                 needsEncoding = true;
             }
         }
         if (precompressedFiles > 0) {
-            updateStats([&](compression::CompressionStats& stats) {
-                stats.totalCompressedFiles += precompressedFiles;
-                stats.totalCompressedBytes += precompressedBytes;
-            });
+            totalCompressedFiles_.fetch_add(precompressedFiles, std::memory_order_relaxed);
+            totalCompressedBytes_.fetch_add(precompressedBytes, std::memory_order_relaxed);
         }
         if (!needsEncoding) {
             return prepared;
@@ -218,7 +280,8 @@ public:
         const auto decision = compression::CompressionDecision::compress(
             compression::CompressionAlgorithm::Zstandard, level, "eager batch compression");
         for (const auto& [hash, data] : items) {
-            if (isCompressedData(data) || data.size() < compressionFloor) {
+            if (isCompressedData(data) || data.size() < compressionFloor ||
+                isLikelyIncompressible(data)) {
                 prepared.encoded.emplace_back(hash, data);
                 continue;
             }
@@ -254,8 +317,66 @@ public:
     }
 
     compression::CompressionStats getCompressionStats() const {
-        std::lock_guard lock(statsMutex_);
-        return compressionStats_;
+        compression::CompressionStats snapshot;
+        snapshot.totalCompressedFiles.store(totalCompressedFiles_.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+        snapshot.totalUncompressedFiles.store(
+            totalUncompressedFiles_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        snapshot.totalCompressedBytes.store(totalCompressedBytes_.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+        snapshot.totalUncompressedBytes.store(
+            totalUncompressedBytes_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        snapshot.totalSpaceSaved.store(totalSpaceSaved_.load(std::memory_order_relaxed),
+                                       std::memory_order_relaxed);
+        snapshot.cacheHits.store(cacheHits_.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+        snapshot.cacheMisses.store(cacheMisses_.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+        snapshot.cacheEvictions.store(cacheEvictions_.load(std::memory_order_relaxed),
+                                      std::memory_order_relaxed);
+        snapshot.backgroundCompressions.store(
+            backgroundCompressions_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        snapshot.onDemandCompressions.store(onDemandCompressions_.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+        snapshot.peakMemoryUsageBytes.store(peakMemoryUsageBytes_.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+        snapshot.currentWorkerThreads.store(currentWorkerThreads_.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+        snapshot.queuedCompressions.store(queuedCompressions_.load(std::memory_order_relaxed),
+                                          std::memory_order_relaxed);
+        snapshot.startTime = statsStartTime_;
+        snapshot.lastResetTime = statsStartTime_;
+
+        auto copyAlgo = [&](compression::CompressionAlgorithm algo, const AtomicAlgoStats& src) {
+            if (!src.touched.load(std::memory_order_relaxed)) {
+                return;
+            }
+            auto& dst = snapshot.algorithmStats[algo];
+            dst.filesCompressed.store(src.filesCompressed.load(std::memory_order_relaxed),
+                                      std::memory_order_relaxed);
+            dst.filesDecompressed.store(src.filesDecompressed.load(std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
+            dst.bytesInput.store(src.bytesInput.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+            dst.bytesOutput.store(src.bytesOutput.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+            dst.compressionTimeMs.store(src.compressionTimeMs.load(std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
+            dst.decompressionTimeMs.store(src.decompressionTimeMs.load(std::memory_order_relaxed),
+                                          std::memory_order_relaxed);
+            dst.compressionErrors.store(src.compressionErrors.load(std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
+            dst.decompressionErrors.store(src.decompressionErrors.load(std::memory_order_relaxed),
+                                          std::memory_order_relaxed);
+        };
+        copyAlgo(compression::CompressionAlgorithm::Zstandard, zstdAlgoStats_);
+        copyAlgo(compression::CompressionAlgorithm::None, noneAlgoStats_);
+
+        std::lock_guard lock(otherAlgoStatsMutex_);
+        for (const auto& [algo, stats] : otherAlgoStats_) {
+            snapshot.algorithmStats[algo] = stats;
+        }
+        return snapshot;
     }
 
     Result<void> compressExisting(std::string_view hash, bool force) {
@@ -375,7 +496,8 @@ public:
 
             const auto& object = raw.value();
             std::span<const std::byte> data{object.data.data(), object.data.size()};
-            if (object.header || isCompressedData(data) || data.size() < compressionFloor) {
+            if (object.header || isCompressedData(data) || data.size() < compressionFloor ||
+                isLikelyIncompressible(data)) {
                 continue;
             }
 
@@ -394,9 +516,7 @@ public:
             }
         }
 
-        updateStats([queueDepth](compression::CompressionStats& stats) {
-            stats.queuedCompressions = queueDepth;
-        });
+        queuedCompressions_.store(queueDepth, std::memory_order_relaxed);
         if (queued > 0) {
             asyncCV_.notify_all();
         }
@@ -424,9 +544,7 @@ public:
             queuedJobs = asyncQueue_.size();
         }
 
-        updateStats([queuedJobs](compression::CompressionStats& stats) {
-            stats.queuedCompressions = queuedJobs;
-        });
+        queuedCompressions_.store(queuedJobs, std::memory_order_relaxed);
         asyncCV_.notify_one();
         return {};
     }
@@ -451,9 +569,38 @@ private:
     compression::CompressionPolicy policy_;
     std::atomic<bool> compressionEnabled_;
 
-    // Statistics
-    mutable compression::CompressionStats compressionStats_;
-    mutable std::mutex statsMutex_;
+    // Lock-free hot-path statistics (assembled on demand in getCompressionStats())
+    struct AtomicAlgoStats {
+        std::atomic<uint64_t> filesCompressed{0};
+        std::atomic<uint64_t> filesDecompressed{0};
+        std::atomic<uint64_t> bytesInput{0};
+        std::atomic<uint64_t> bytesOutput{0};
+        std::atomic<uint64_t> compressionTimeMs{0};
+        std::atomic<uint64_t> decompressionTimeMs{0};
+        std::atomic<uint64_t> compressionErrors{0};
+        std::atomic<uint64_t> decompressionErrors{0};
+        std::atomic<bool> touched{false};
+    };
+
+    mutable std::atomic<uint64_t> totalCompressedFiles_{0};
+    mutable std::atomic<uint64_t> totalUncompressedFiles_{0};
+    mutable std::atomic<uint64_t> totalCompressedBytes_{0};
+    mutable std::atomic<uint64_t> totalUncompressedBytes_{0};
+    mutable std::atomic<uint64_t> totalSpaceSaved_{0};
+    mutable std::atomic<uint64_t> cacheHits_{0};
+    mutable std::atomic<uint64_t> cacheMisses_{0};
+    mutable std::atomic<uint64_t> cacheEvictions_{0};
+    mutable std::atomic<uint64_t> backgroundCompressions_{0};
+    mutable std::atomic<uint64_t> onDemandCompressions_{0};
+    mutable std::atomic<uint64_t> peakMemoryUsageBytes_{0};
+    mutable std::atomic<uint64_t> currentWorkerThreads_{0};
+    mutable std::atomic<uint64_t> queuedCompressions_{0};
+    mutable AtomicAlgoStats zstdAlgoStats_;
+    mutable AtomicAlgoStats noneAlgoStats_;
+    mutable std::unordered_map<compression::CompressionAlgorithm, compression::AlgorithmStats>
+        otherAlgoStats_;
+    mutable std::mutex otherAlgoStatsMutex_;
+    std::chrono::system_clock::time_point statsStartTime_{std::chrono::system_clock::now()};
 
     // Async compression
     std::vector<std::thread> workers_;
@@ -473,9 +620,63 @@ private:
     mutable std::unordered_map<std::string, CachedMetadata> metadataCache_;
     mutable std::mutex cacheMutex_;
 
-    void updateStats(std::function<void(compression::CompressionStats&)> updater) const {
-        std::unique_lock lock(statsMutex_);
-        updater(compressionStats_);
+    AtomicAlgoStats* fastAlgoStats(compression::CompressionAlgorithm algo) const noexcept {
+        if (algo == compression::CompressionAlgorithm::Zstandard) {
+            return &zstdAlgoStats_;
+        }
+        if (algo == compression::CompressionAlgorithm::None) {
+            return &noneAlgoStats_;
+        }
+        return nullptr;
+    }
+
+    void recordAlgoCompression(compression::CompressionAlgorithm algo,
+                               const compression::CompressionResult& result) const {
+        if (auto* fast = fastAlgoStats(algo)) {
+            fast->touched.store(true, std::memory_order_relaxed);
+            fast->filesCompressed.fetch_add(1, std::memory_order_relaxed);
+            fast->bytesInput.fetch_add(result.originalSize, std::memory_order_relaxed);
+            fast->bytesOutput.fetch_add(result.compressedSize, std::memory_order_relaxed);
+            const auto ms =
+                static_cast<uint64_t>(result.duration.count() < 0 ? 0L : result.duration.count());
+            fast->compressionTimeMs.fetch_add(ms, std::memory_order_relaxed);
+            return;
+        }
+        std::lock_guard lock(otherAlgoStatsMutex_);
+        otherAlgoStats_[algo].recordCompression(result);
+    }
+
+    void recordAlgoCompressionError(compression::CompressionAlgorithm algo) const {
+        if (auto* fast = fastAlgoStats(algo)) {
+            fast->touched.store(true, std::memory_order_relaxed);
+            fast->compressionErrors.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        std::lock_guard lock(otherAlgoStatsMutex_);
+        otherAlgoStats_[algo].compressionErrors.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void recordAlgoDecompression(compression::CompressionAlgorithm algo, size_t inputSize,
+                                 size_t outputSize, std::chrono::milliseconds duration) const {
+        if (auto* fast = fastAlgoStats(algo)) {
+            fast->touched.store(true, std::memory_order_relaxed);
+            fast->filesDecompressed.fetch_add(1, std::memory_order_relaxed);
+            const auto ms = static_cast<uint64_t>(duration.count() < 0 ? 0L : duration.count());
+            fast->decompressionTimeMs.fetch_add(ms, std::memory_order_relaxed);
+            return;
+        }
+        std::lock_guard lock(otherAlgoStatsMutex_);
+        otherAlgoStats_[algo].recordDecompression(inputSize, outputSize, duration);
+    }
+
+    void recordAlgoDecompressionError(compression::CompressionAlgorithm algo) const {
+        if (auto* fast = fastAlgoStats(algo)) {
+            fast->touched.store(true, std::memory_order_relaxed);
+            fast->decompressionErrors.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        std::lock_guard lock(otherAlgoStatsMutex_);
+        otherAlgoStats_[algo].decompressionErrors.fetch_add(1, std::memory_order_relaxed);
     }
 
     Result<void> writeWithCompression(std::string_view hash, std::span<const std::byte> data,
@@ -490,16 +691,14 @@ private:
         }
 
         if (isCompressedData(data)) {
-            updateStats([&](compression::CompressionStats& stats) {
-                stats.totalCompressedFiles++;
-                stats.totalCompressedBytes += data.size();
-            });
+            totalCompressedFiles_.fetch_add(1, std::memory_order_relaxed);
+            totalCompressedBytes_.fetch_add(data.size(), std::memory_order_relaxed);
             return writeUnderlying(data);
         }
 
         const auto compressionFloor =
             std::max(config_.compressionThreshold, policy_.rules().neverCompressBelow);
-        if (data.size() < compressionFloor) {
+        if (data.size() < compressionFloor || isLikelyIncompressible(data)) {
             return writeUnderlying(data);
         }
 
@@ -531,13 +730,9 @@ private:
                 Error{ErrorCode::InvalidArgument, "Compressor not available"});
         }
 
-        // auto start = std::chrono::steady_clock::now(); // unused
         auto result = compressor->compress(data, decision.level);
         if (!result) {
-            updateStats([](compression::CompressionStats& stats) {
-                stats.algorithmStats[compression::CompressionAlgorithm::Zstandard]
-                    .compressionErrors++;
-            });
+            recordAlgoCompressionError(decision.algorithm);
             return result.error();
         }
 
@@ -566,7 +761,6 @@ private:
         header.flags = 0;
         header.reserved1 = 0;
         std::memset(header.reserved2, 0, sizeof(header.reserved2));
-        // padding field doesn't exist in the actual header structure
 
         // Combine header and compressed data
         std::vector<std::byte> output;
@@ -581,15 +775,13 @@ private:
             return std::vector<std::byte>(data.begin(), data.end());
         }
 
-        // Update local statistics
-        updateStats([&](compression::CompressionStats& stats) {
-            stats.totalCompressedFiles++;
-            stats.totalCompressedBytes += output.size();
-            stats.totalUncompressedBytes += data.size();
-            stats.totalSpaceSaved += data.size() - output.size();
-            stats.algorithmStats[decision.algorithm].recordCompression(compressionResult);
-            stats.onDemandCompressions++;
-        });
+        // Update local statistics (lock-free relaxed atomics)
+        totalCompressedFiles_.fetch_add(1, std::memory_order_relaxed);
+        totalCompressedBytes_.fetch_add(output.size(), std::memory_order_relaxed);
+        totalUncompressedBytes_.fetch_add(data.size(), std::memory_order_relaxed);
+        totalSpaceSaved_.fetch_add(data.size() - output.size(), std::memory_order_relaxed);
+        recordAlgoCompression(decision.algorithm, compressionResult);
+        onDemandCompressions_.fetch_add(1, std::memory_order_relaxed);
 
         return output;
     }
@@ -618,9 +810,7 @@ private:
 
         const auto compressedCRC = compression::calculateCRC32(compressedData);
         if (compressedCRC != header.compressedCRC32) {
-            updateStats([](compression::CompressionStats& stats) {
-                stats.cacheEvictions++; // Using as error counter
-            });
+            cacheEvictions_.fetch_add(1, std::memory_order_relaxed);
             return Error(ErrorCode::HashMismatch, "Compressed data CRC mismatch");
         }
 
@@ -640,9 +830,7 @@ private:
             std::chrono::steady_clock::now() - start);
 
         if (!result) {
-            updateStats([&](compression::CompressionStats& stats) {
-                stats.algorithmStats[algorithm].decompressionErrors++;
-            });
+            recordAlgoDecompressionError(algorithm);
             return result.error();
         }
 
@@ -652,11 +840,8 @@ private:
             return Error(ErrorCode::HashMismatch, "Decompressed data CRC mismatch");
         }
 
-        // Update statistics
-        updateStats([&](compression::CompressionStats& stats) {
-            stats.algorithmStats[algorithm].recordDecompression(compressedData.size(),
-                                                                result.value().size(), duration);
-        });
+        // Update statistics (lock-free relaxed atomics)
+        recordAlgoDecompression(algorithm, compressedData.size(), result.value().size(), duration);
 
         return result;
     }
@@ -676,9 +861,7 @@ private:
             workers_.emplace_back([this] { asyncWorker(); });
         }
 
-        updateStats([numWorkers](compression::CompressionStats& stats) {
-            stats.currentWorkerThreads = numWorkers;
-        });
+        currentWorkerThreads_.store(numWorkers, std::memory_order_relaxed);
     }
 
     void asyncWorker() {
@@ -697,18 +880,14 @@ private:
                 asyncQueue_.pop();
                 activeJobs_++;
 
-                updateStats([this](compression::CompressionStats& stats) {
-                    stats.queuedCompressions = asyncQueue_.size();
-                });
+                queuedCompressions_.store(asyncQueue_.size(), std::memory_order_relaxed);
             }
 
             // Process job
             if (job.type == AsyncJob::Type::Compress) {
                 auto result = compressExisting(job.key, false);
                 if (result) {
-                    updateStats([](compression::CompressionStats& stats) {
-                        stats.backgroundCompressions++;
-                    });
+                    backgroundCompressions_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
 
@@ -732,10 +911,8 @@ private:
             }
         }
 
-        updateStats([](compression::CompressionStats& stats) {
-            stats.queuedCompressions = 0;
-            stats.currentWorkerThreads = 0;
-        });
+        queuedCompressions_.store(0, std::memory_order_relaxed);
+        currentWorkerThreads_.store(0, std::memory_order_relaxed);
     }
 };
 
