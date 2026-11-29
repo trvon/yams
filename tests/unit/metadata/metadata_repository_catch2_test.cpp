@@ -6302,3 +6302,86 @@ TEST_CASE("Migration v51: documents_fts uses contentless_delete=1 without docume
         yams::test::remove_sqlite_artifacts(dbPath);
     }
 }
+
+TEST_CASE("MetadataRepository: list latest-per-name metadata filter matches legacy rows and "
+          "path-head overrides",
+          "[unit][metadata][list][latest-per-name]") {
+    MetadataRepositoryFixture fix;
+    const auto base = std::chrono::sys_seconds{std::chrono::seconds{1700000000}};
+
+    // 1. Legacy row (location_metadata IS NULL) with status=open -> MUST match
+    auto legacyOpen = makeDocumentWithPath("/tmp/meta_list/legacy_open.md", "ml-hash-legacy-open");
+    legacyOpen.indexedTime = base + std::chrono::seconds{10};
+    auto legacyOpenId = fix.repository_->insertDocumentWithMetadata(
+        legacyOpen, {{"status", MetadataValue("open")}}, nullptr);
+    REQUIRE(legacyOpenId.has_value());
+
+    // 2. Legacy row (location_metadata IS NULL) with status=corroborated -> MUST NOT match
+    auto legacyClosed =
+        makeDocumentWithPath("/tmp/meta_list/legacy_closed.md", "ml-hash-legacy-closed");
+    legacyClosed.indexedTime = base + std::chrono::seconds{20};
+    auto legacyClosedId = fix.repository_->insertDocumentWithMetadata(
+        legacyClosed, {{"status", MetadataValue("corroborated")}}, nullptr);
+    REQUIRE(legacyClosedId.has_value());
+
+    // 3. Path-head row (location_metadata IS NOT NULL) with status=open -> MUST match
+    auto headOpen = makeDocumentWithPath("/tmp/meta_list/head_open.md", "ml-hash-head-open");
+    headOpen.indexedTime = base + std::chrono::seconds{30};
+    const std::vector<std::pair<std::string, MetadataValue>> openMeta = {
+        {"status", MetadataValue("open")}};
+    auto headOpenId = fix.repository_->insertDocumentWithMetadata(headOpen, openMeta, nullptr);
+    REQUIRE(headOpenId.has_value());
+    REQUIRE(
+        fix.repository_->recordDocumentPath(headOpen, headOpenId.value(), openMeta).has_value());
+
+    // 4. Path-head override: canonical metadata has status=open, but path-head has
+    // status=corroborated -> MUST NOT match (location_metadata is authoritative)
+    auto headOverrideClosed = makeDocumentWithPath("/tmp/meta_list/head_override_closed.md",
+                                                   "ml-hash-head-override-closed");
+    headOverrideClosed.indexedTime = base + std::chrono::seconds{40};
+    auto headOverrideClosedId =
+        fix.repository_->insertDocumentWithMetadata(headOverrideClosed, openMeta, nullptr);
+    REQUIRE(headOverrideClosedId.has_value());
+    const std::vector<std::pair<std::string, MetadataValue>> closedMeta = {
+        {"status", MetadataValue("corroborated")}};
+    REQUIRE(fix.repository_
+                ->recordDocumentPath(headOverrideClosed, headOverrideClosedId.value(), closedMeta)
+                .has_value());
+
+    // 5. Path-head override: canonical metadata has status=corroborated, but path-head has
+    // status=open -> MUST match
+    auto headOverrideOpen =
+        makeDocumentWithPath("/tmp/meta_list/head_override_open.md", "ml-hash-head-override-open");
+    headOverrideOpen.indexedTime = base + std::chrono::seconds{50};
+    auto headOverrideOpenId =
+        fix.repository_->insertDocumentWithMetadata(headOverrideOpen, closedMeta, nullptr);
+    REQUIRE(headOverrideOpenId.has_value());
+    REQUIRE(
+        fix.repository_->recordDocumentPath(headOverrideOpen, headOverrideOpenId.value(), openMeta)
+            .has_value());
+
+    DocumentQueryOptions opts;
+    opts.usePathLocations = true;
+    opts.currentPathsOnly = true;
+    opts.metadataFilters = {{"status", "open"}};
+    opts.orderByIndexedDesc = true;
+    opts.limit = 20;
+
+    auto listed = fix.repository_->queryDocumentsForListProjection(opts);
+    REQUIRE(listed.has_value());
+    REQUIRE(listed.value().size() == 3);
+    CHECK(listed.value()[0].sha256Hash == "ml-hash-head-override-open");
+    CHECK(listed.value()[1].sha256Hash == "ml-hash-head-open");
+    CHECK(listed.value()[2].sha256Hash == "ml-hash-legacy-open");
+
+    // 6. setMetadataBatchCas atomically updates both metadata and document_path_heads.metadata_json
+    auto casFlip = fix.repository_->setMetadataBatchCas(
+        headOpenId.value(), {{"status", MetadataValue("corroborated")}}, {{"status", "open"}});
+    REQUIRE(casFlip.has_value());
+
+    auto listedAfterFlip = fix.repository_->queryDocumentsForListProjection(opts);
+    REQUIRE(listedAfterFlip.has_value());
+    REQUIRE(listedAfterFlip.value().size() == 2);
+    CHECK(listedAfterFlip.value()[0].sha256Hash == "ml-hash-head-override-open");
+    CHECK(listedAfterFlip.value()[1].sha256Hash == "ml-hash-legacy-open");
+}

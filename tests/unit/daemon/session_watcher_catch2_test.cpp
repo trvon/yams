@@ -151,6 +151,7 @@ TEST_CASE("Session watcher waits before removing a file that disappeared",
         REQUIRE(documents.deleteRequests.size() == 1);
         CHECK(documents.deleteRequests.front().name == (tree.root / "moved.cpp").string());
         CHECK(documents.deleteRequests.front().force);
+        CHECK(documents.deleteRequests.front().exactPathOnly);
         // Removed once, not on every later pass.
         CHECK(watcher.scan(indexing, &documents, tree.target(), tree.now + 800s) == Outcome::Clean);
         CHECK(documents.deleteRequests.size() == 1);

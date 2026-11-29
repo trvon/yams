@@ -827,6 +827,8 @@ struct DeleteByNameRequest {
     // Retire one exact current name without CAS, corpus, or immutable-history deletion.
     // Requires name only (not hash/names/pattern); keepRefs retains its separate legacy meaning.
     bool pathOnly{false};
+    // Resolve only by exact file path (skipping basename, LIKE pattern, and hash-prefix fallbacks).
+    bool exactPathOnly{false};
 };
 
 struct DeleteByNameResult {
