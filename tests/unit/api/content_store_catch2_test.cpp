@@ -75,6 +75,7 @@ public:
     bool failManifestStore{false};
     bool failManifestStoreAmbiguously{false};
     bool failManifestStoreWithMismatchedDurableBytes{false};
+    std::optional<ErrorCode> failManifestExistsError;
     size_t storeCalls{0};
     size_t storeBatchCalls{0};
     size_t removeCalls{0};
@@ -127,7 +128,11 @@ public:
     }
 
     Result<bool> exists(std::string_view hash) const noexcept override {
-        return objects_.contains(std::string(hash));
+        const std::string key(hash);
+        if (failManifestExistsError && key.ends_with(".manifest")) {
+            return Error{*failManifestExistsError, "scripted manifest exists failure"};
+        }
+        return objects_.contains(key);
     }
 
     Result<void> remove(std::string_view hash) override {
@@ -251,6 +256,10 @@ class ScriptedReferenceCounter final : public yams::storage::IReferenceCounter {
 
 public:
     bool failCommit{false};
+    bool failGetRefCount{false};
+    int failGetRefCountAfterCalls{-1};
+    mutable int getRefCountCalls{0};
+    std::unordered_map<std::string, uint64_t> refCounts;
     size_t beginCalls{0};
     size_t commitCalls{0};
     size_t rollbackCalls{0};
@@ -258,12 +267,27 @@ public:
     size_t queuedDecrements{0};
     size_t immediateDecrements{0};
 
-    Result<void> increment(std::string_view, size_t, size_t) override { return {}; }
-    Result<void> decrement(std::string_view) override {
-        ++immediateDecrements;
+    Result<void> increment(std::string_view hash, size_t, size_t) override {
+        ++refCounts[std::string(hash)];
         return {};
     }
-    Result<uint64_t> getRefCount(std::string_view) const override { return uint64_t{0}; }
+    Result<void> decrement(std::string_view hash) override {
+        ++immediateDecrements;
+        auto it = refCounts.find(std::string(hash));
+        if (it != refCounts.end() && it->second > 0) {
+            --it->second;
+        }
+        return {};
+    }
+    Result<uint64_t> getRefCount(std::string_view hash) const override {
+        const int callIdx = getRefCountCalls++;
+        if (failGetRefCount ||
+            (failGetRefCountAfterCalls >= 0 && callIdx >= failGetRefCountAfterCalls)) {
+            return Error{ErrorCode::DatabaseError, "scripted getRefCount failure"};
+        }
+        auto it = refCounts.find(std::string(hash));
+        return it == refCounts.end() ? uint64_t{0} : it->second;
+    }
     Result<bool> hasReferences(std::string_view) const override { return false; }
 
     Result<yams::storage::RefCountStats> getStats() const override {
@@ -277,18 +301,23 @@ private:
     public:
         explicit Transaction(ScriptedReferenceCounter& parent) : parent_(parent) {}
 
-        void increment(std::string_view, size_t, size_t) override {
+        void increment(std::string_view hash, size_t, size_t) override {
             if (!active_) {
                 throw std::runtime_error("scripted transaction inactive");
             }
             ++parent_.queuedIncrements;
+            ++parent_.refCounts[std::string(hash)];
         }
 
-        void decrement(std::string_view) override {
+        void decrement(std::string_view hash) override {
             if (!active_) {
                 throw std::runtime_error("scripted transaction inactive");
             }
             ++parent_.queuedDecrements;
+            auto it = parent_.refCounts.find(std::string(hash));
+            if (it != parent_.refCounts.end() && it->second > 0) {
+                --it->second;
+            }
         }
         void pruneReference(std::string_view) override {}
 
@@ -2319,6 +2348,80 @@ TEST_CASE("ContentStore: Retrieve stream with progress callback", "[api][content
         fixture.store_->retrieve(storeResult.value().contentHash, outPath, progressCallback);
     REQUIRE(retrieveResult.has_value());
     CHECK(retrieveResult.value().found);
+}
+
+TEST_CASE("ContentStore: remove() fails closed on getRefCount error and exists() propagates "
+          "manifest errors",
+          "[api][content-store][safety]") {
+    const auto tempDir = makeTempDir("yams_cs_fail_closed");
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{tempDir};
+
+    auto storage = std::make_shared<ScriptedStorageEngine>();
+    auto refCounter = std::make_shared<ScriptedReferenceCounter>();
+    auto cfg = readinessConfig(tempDir);
+
+    ContentStoreBuilder builder;
+    auto built =
+        builder.withConfig(cfg).withStorageEngine(storage).withReferenceCounter(refCounter).build();
+    REQUIRE(built.has_value());
+    auto store = std::move(built).value();
+
+    SECTION("exists() propagates non-InvalidArgument manifest storage errors") {
+        std::string payload = "manifest-error-probe";
+        std::vector<std::byte> bytes(payload.size());
+        std::transform(payload.begin(), payload.end(), bytes.begin(),
+                       [](char c) { return static_cast<std::byte>(c); });
+        auto stored = store->storeBytes(bytes, ContentMetadata{});
+        REQUIRE(stored.has_value());
+
+        storage->failManifestExistsError = ErrorCode::IOError;
+        auto ex = store->exists(stored.value().contentHash);
+        REQUIRE_FALSE(ex.has_value());
+        CHECK(ex.error().code == ErrorCode::IOError);
+    }
+
+    SECTION("remove() direct object fails closed when post-decrement getRefCount fails") {
+        std::string payload = "small-direct-object";
+        std::vector<std::byte> bytes(payload.size());
+        std::transform(payload.begin(), payload.end(), bytes.begin(),
+                       [](char c) { return static_cast<std::byte>(c); });
+        auto stored = store->storeBytes(bytes, ContentMetadata{});
+        REQUIRE(stored.has_value());
+        const auto hash = stored.value().contentHash;
+
+        // First getRefCount succeeds (sees ref_count=1); second getRefCount after decrement fails.
+        refCounter->getRefCountCalls = 0;
+        refCounter->failGetRefCountAfterCalls = 1;
+        auto removed = store->remove(hash);
+        REQUIRE_FALSE(removed.has_value());
+        CHECK(removed.error().code == ErrorCode::DatabaseError);
+        CHECK(storage->removeCalls == 0);
+        auto stillThere = storage->exists(hash);
+        REQUIRE(stillThere.has_value());
+        CHECK(stillThere.value());
+    }
+
+    SECTION("remove() chunked manifest fails closed when chunk getRefCount fails") {
+        // Exceed cfg.chunkSize so storeBytes() creates a manifest.
+        std::vector<std::byte> bytes(cfg.chunkSize + 1024, std::byte{0x42});
+        auto stored = store->storeBytes(bytes, ContentMetadata{});
+        REQUIRE(stored.has_value());
+        const auto hash = stored.value().contentHash;
+        REQUIRE(storage->exists(hash + ".manifest").value());
+
+        refCounter->failGetRefCount = true;
+        auto removed = store->remove(hash);
+        REQUIRE_FALSE(removed.has_value());
+        CHECK(removed.error().code == ErrorCode::DatabaseError);
+        CHECK(storage->removeCalls == 0);
+        CHECK(storage->exists(hash + ".manifest").value());
+    }
 }
 
 // NOLINTEND(bugprone-chained-comparison)

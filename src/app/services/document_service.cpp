@@ -293,9 +293,14 @@ public:
             }
         };
 
-        // Try fileName match
-        if (auto docs = tryFileNameAll(query); !docs.empty()) {
-            addUnique(docs);
+        const bool isPathSelector =
+            query.find('/') != std::string::npos || query.find('\\') != std::string::npos;
+
+        // Try fileName match (skip for path selectors since a path is not a bare fileName)
+        if (!isPathSelector) {
+            if (auto docs = tryFileNameAll(query); !docs.empty()) {
+                addUnique(docs);
+            }
         }
 
         // Try exact path. An exact path selector identifies one concrete location and must not
@@ -305,15 +310,19 @@ public:
             const bool hadFileNameMatches = !results.empty();
             std::vector<metadata::DocumentInfo> v = {exactRes.value().value()};
             addUnique(v);
-            const bool isPathSelector =
-                query.find('/') != std::string::npos || query.find('\\') != std::string::npos;
             if (!hadFileNameMatches || isPathSelector) {
                 return results;
             }
         }
 
-        // Try path patterns
-        addUnique(tryPathPatterns(query));
+        // A non-glob path selector (contains '/' or '\') that missed exact lookup must not fall
+        // back to basename/suffix pattern matching and hit an unrelated sibling with the same name.
+        const bool hasGlobWildcard =
+            query.find('*') != std::string::npos || query.find('?') != std::string::npos;
+        if (!isPathSelector || hasGlobWildcard) {
+            // Try path patterns
+            addUnique(tryPathPatterns(query));
+        }
 
         // Try hash prefix if requested
         if (opts.tryHashPrefix && query.size() != 64 &&
@@ -909,7 +918,10 @@ private:
 
         DocumentResolver<metadata::IMetadataRepository> resolver(*ctx_.metadataRepo);
         DocumentResolver<metadata::IMetadataRepository>::ResolveOptions resolveOpts;
-        resolveOpts.tryHashPrefix = true;
+        // Hash-prefix matching is only enabled for explicit req.hash selectors above, never for
+        // req.name / req.names (which could accidentally match a document whose hex hash starts
+        // with a short filename).
+        resolveOpts.tryHashPrefix = false;
 
         std::vector<DeleteTarget> targets;
         std::unordered_set<std::string> seenHashes;
@@ -999,7 +1011,7 @@ private:
             r.error = "Failed to verify metadata deletion: " + lingering.error().message;
             return false;
         }
-        if (lingering.value().has_value()) {
+        if (lingering.value().has_value() && lingering.value()->id == doc.id) {
             auto retryDelete = ctx_.metadataRepo->deleteDocument(lingering.value()->id);
             if (!retryDelete) {
                 r.errorCode = retryDelete.error().code;
@@ -1636,9 +1648,11 @@ public:
                     syncStoreKnowledgeGraph(info, snapshotId);
                     auto pathStored = ctx_.metadataRepo->recordDocumentPath(info, docId, tagPairs);
                     if (!pathStored) {
-                        if (auto deleted = ctx_.metadataRepo->deleteDocument(docId); deleted) {
-                            if (out.bytesStored > 0 && out.bytesDeduped == 0) {
-                                (void)ctx_.store->remove(out.hash);
+                        if (ins.value().insertedNewDocument) {
+                            if (auto deleted = ctx_.metadataRepo->deleteDocument(docId); deleted) {
+                                if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                                    (void)ctx_.store->remove(out.hash);
+                                }
                             }
                         }
                         return pathStored.error();

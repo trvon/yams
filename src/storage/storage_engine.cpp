@@ -743,12 +743,6 @@ Result<void> StorageEngine::store(std::string_view hash, std::span<const std::by
 
     auto objectPath = getObjectPath(hash);
 
-    // Quick existence check without locking
-    if (std::filesystem::exists(objectPath)) {
-        spdlog::debug("Object {} already exists", hash);
-        return {};
-    }
-
     // Block compaction from pruning shard directories while a write is in flight.
     std::shared_lock<std::shared_mutex> storageLock(pImpl->globalMutex);
 

@@ -711,6 +711,24 @@ TEST_CASE("RepairService: cleanOrphanedChunks decodes CNRK-compressed manifests 
         CHECK(fs::exists(cnrkChunkPath));
         CHECK(fs::exists(orphanChunkPath));
     }
+
+    SECTION("preserves freshly written orphan chunks within the mtime grace period") {
+        // Fresh orphan chunk should be skipped when minAge is 300s.
+        auto freshRes = service.testing_cleanOrphanedChunks(false, std::chrono::seconds{300});
+        CHECK(freshRes.failed == 0);
+        CHECK(freshRes.succeeded == 0);
+        CHECK(freshRes.skipped >= 1);
+        CHECK(fs::exists(orphanChunkPath));
+
+        // Once the orphan chunk is older than minAge, it is cleaned up.
+        fs::last_write_time(orphanChunkPath, fs::file_time_type::clock::now() - 600s);
+        auto agedRes = service.testing_cleanOrphanedChunks(false, std::chrono::seconds{300});
+        CHECK(agedRes.failed == 0);
+        CHECK(agedRes.succeeded == 1);
+        CHECK_FALSE(fs::exists(orphanChunkPath));
+        CHECK(fs::exists(plainChunkPath));
+        CHECK(fs::exists(cnrkChunkPath));
+    }
 }
 
 TEST_CASE("RepairService optimizeDatabase prunes bloated refs.db audit logs and reclaims pages",

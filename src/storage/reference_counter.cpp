@@ -809,6 +809,47 @@ Result<bool> ReferenceCounter::hasReferences(std::string_view blockHash) const {
     return result.value() > 0;
 }
 
+Result<bool>
+ReferenceCounter::collectIfUnreferenced(std::string_view blockHash,
+                                        const std::function<Result<void>()>& removeBlock) {
+    try {
+        std::unique_lock lock(pImpl->dbMutex);
+
+        auto stmt = pImpl->stmtCache->get(Impl::GET_REF_COUNT_STMT, "");
+        stmt.bind(1, blockHash);
+        if (!stmt.step()) {
+            return false;
+        }
+        const auto refCount = stmt.getInt64(0);
+        stmt.reset();
+        if (refCount > 0) {
+            return false;
+        }
+
+        auto removeRes = removeBlock();
+        if (!removeRes) {
+            if (removeRes.error().code == ErrorCode::ChunkNotFound) {
+                // File already absent on disk; still prune the zero-ref row to prevent GC
+                // starvation, while returning the missing-block error to the caller.
+                auto pruneStmt = pImpl->stmtCache->get(Impl::PRUNE_REF_STMT, "");
+                pruneStmt.bind(1, blockHash);
+                pruneStmt.execute();
+                pImpl->statsCache.reset();
+            }
+            return Result<bool>(removeRes.error());
+        }
+
+        auto pruneStmt = pImpl->stmtCache->get(Impl::PRUNE_REF_STMT, "");
+        pruneStmt.bind(1, blockHash);
+        pruneStmt.execute();
+        pImpl->statsCache.reset();
+        return true;
+    } catch (const std::exception& e) {
+        spdlog::error("Failed to collect unreferenced block {}: {}", blockHash, e.what());
+        return Result<bool>(ErrorCode::DatabaseError);
+    }
+}
+
 // Get statistics
 Result<RefCountStats> ReferenceCounter::getStats() const {
     try {

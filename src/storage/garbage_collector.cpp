@@ -80,34 +80,28 @@ struct GarbageCollector::Impl {
 namespace {
 
 void processCollectibleBlock(ReferenceCounter& refCounter, StorageEngine& storageEngine,
-                             IReferenceCounter::ITransaction* txn, const GCOptions& options,
-                             const std::string& blockHash, GCStats& stats) {
-    auto refCountResult = refCounter.getRefCount(blockHash);
-    if (!refCountResult || refCountResult.value() > 0) {
-        return;
-    }
-
+                             const GCOptions& options, const std::string& blockHash,
+                             GCStats& stats) {
     const auto blockSizeResult = storageEngine.getBlockSize(blockHash);
     if (options.dryRun) {
+        auto refCountResult = refCounter.getRefCount(blockHash);
+        if (!refCountResult || refCountResult.value() > 0) {
+            return;
+        }
         notifyCollectionProgress(options, blockHash, stats);
         return;
     }
 
-    auto deleteResult = storageEngine.remove(blockHash);
-    if (!deleteResult) {
-        if (deleteResult.error().code == ErrorCode::ChunkNotFound) {
-            // File already absent on disk; still prune the zero-ref row to prevent GC starvation,
-            // while recording the missing-block error without counting it as deleted/reclaimed.
-            if (txn) {
-                txn->pruneReference(blockHash);
-            }
-        }
+    auto collectResult = refCounter.collectIfUnreferenced(
+        blockHash, [&storageEngine, &blockHash]() { return storageEngine.remove(blockHash); });
+    if (!collectResult) {
         stats.errors.push_back(yamsfmt::format("Failed to delete block {}: {}", blockHash,
-                                               deleteResult.error().message));
+                                               collectResult.error().message));
         return;
     }
-    if (txn) {
-        txn->pruneReference(blockHash);
+    if (!collectResult.value()) {
+        // Resurrected to ref_count > 0 or already pruned before we acquired dbMutex.
+        return;
     }
     if (blockSizeResult) {
         stats.bytesReclaimed += blockSizeResult.value();
@@ -183,30 +177,13 @@ Result<GCStats> GarbageCollector::collect(const GCOptions& options) {
         const auto& blocks = blocksResult.value();
         stats.blocksScanned = blocks.size();
 
-        // Only open a write transaction when not in dry-run mode.
-        std::unique_ptr<IReferenceCounter::ITransaction> txn;
-        if (!options.dryRun) {
-            txn = pImpl->refCounter.beginTransaction();
-            if (!txn) {
-                return Result<GCStats>(ErrorCode::TransactionFailed);
-            }
-        }
-
-        // Process each block
+        // Process each block (collectIfUnreferenced serializes ref_count == 0 check,
+        // on-disk deletion, and row pruning under ReferenceCounter's dbMutex).
         {
             YAMS_ZONE_SCOPED_N("Process blocks");
             for (const auto& blockHash : blocks) {
-                processCollectibleBlock(pImpl->refCounter, pImpl->storageEngine, txn.get(), options,
-                                        blockHash, stats);
-            }
-        }
-
-        // Commit transaction
-        if (!options.dryRun && txn) {
-            auto commitResult = txn->commit();
-            if (!commitResult) {
-                commitSucceeded = false;
-                stats.errors.push_back("Failed to commit transaction");
+                processCollectibleBlock(pImpl->refCounter, pImpl->storageEngine, options, blockHash,
+                                        stats);
             }
         }
 

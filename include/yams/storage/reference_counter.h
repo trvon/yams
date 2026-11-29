@@ -289,6 +289,12 @@ public:
     // Apply multiple logical reference transactions under one SQLite transaction.
     Result<void> commitTransactionBatches(std::span<const RefTransactionBatch> batches);
 
+    // Atomically verify ref_count == 0 under dbMutex, invoke removeBlock(), and prune the
+    // zero-ref row so a concurrent 0->1 resurrection cannot have its on-disk blob deleted.
+    // Returns true if the block was collected, false if skipped (referenced or absent).
+    Result<bool> collectIfUnreferenced(std::string_view blockHash,
+                                       const std::function<Result<void>()>& removeBlock);
+
     // Maintenance operations
     Result<void> vacuum();                // Optimize database
     Result<void> checkpoint();            // Checkpoint WAL

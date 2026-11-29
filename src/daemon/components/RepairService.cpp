@@ -3193,13 +3193,15 @@ RepairService::KgCleanupStats RepairService::cleanOrphanedKgEntries(bool dryRun,
 }
 
 RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbose,
-                                                         const ProgressFn& progress) {
+                                                         const ProgressFn& progress,
+                                                         std::chrono::seconds minAge) {
     RepairOperationResult result;
     result.operation = "chunks";
 
     namespace fs = std::filesystem;
     fs::path refsDbPath = cfg_.dataDir / "storage" / "refs.db";
     fs::path objectsPath = cfg_.dataDir / "storage" / "objects";
+    const auto scanStartTime = fs::file_time_type::clock::now();
 
     if (!fs::exists(refsDbPath) || !fs::exists(objectsPath)) {
         result.message = "No refs.db or objects directory found";
@@ -3324,6 +3326,7 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
     // Find orphaned chunks
     std::vector<std::pair<std::string, fs::path>> orphanedChunks;
     size_t dirsScanned = 0;
+    const auto nowFileTime = fs::file_time_type::clock::now();
     if (fs::exists(objectsPath)) {
         for (const auto& dirEntry : fs::directory_iterator(objectsPath)) {
             if (!fs::is_directory(dirEntry))
@@ -3346,6 +3349,14 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
                     continue;
                 std::string fullHash = dirName + fn;
                 if (referencedHashes.find(fullHash) == referencedHashes.end()) {
+                    if (minAge > std::chrono::seconds{0}) {
+                        std::error_code mtimeEc;
+                        const auto mtime = fileEntry.last_write_time(mtimeEc);
+                        if (mtimeEc || mtime + minAge > nowFileTime) {
+                            result.skipped++;
+                            continue;
+                        }
+                    }
                     orphanedChunks.push_back({fullHash, fileEntry.path()});
                 }
             }
@@ -3361,41 +3372,168 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
     }
 
     if (dryRun) {
-        result.skipped = orphanedChunks.size();
+        result.skipped += orphanedChunks.size();
         result.message = "Would delete " + std::to_string(orphanedChunks.size()) + " chunks";
         sqlite3_close(db);
         return result;
     }
 
-    std::vector<std::string> removedHashes;
-    removedHashes.reserve(orphanedChunks.size());
-    for (const auto& [hash, path] : orphanedChunks) {
-        try {
-            fs::remove(path);
-            result.succeeded++;
-            removedHashes.push_back(hash);
-        } catch (...) {
-            result.failed++;
+    // Re-scan any manifest written or updated since the pass started so chunks referenced by a
+    // concurrent ingest are never deleted.
+    {
+        manifest::ManifestManager manifests(manifest::ManifestManager::Config{});
+        std::size_t refreshFailures = 0;
+        const auto refreshCutoff = scanStartTime - std::chrono::seconds{2};
+        const auto refreshRecent = [&](const fs::path& root) {
+            std::error_code ec;
+            if (!fs::exists(root, ec))
+                return;
+            for (fs::recursive_directory_iterator it(root, ec), endIt; !ec && it != endIt;
+                 it.increment(ec)) {
+                if (!it->is_regular_file(ec) || it->path().extension() != ".manifest")
+                    continue;
+                std::error_code mtimeEc;
+                const auto mtime = it->last_write_time(mtimeEc);
+                if (!mtimeEc && mtime < refreshCutoff) {
+                    continue;
+                }
+                std::ifstream in(it->path(), std::ios::binary);
+                std::vector<char> raw((std::istreambuf_iterator<char>(in)),
+                                      std::istreambuf_iterator<char>());
+                Result<manifest::Manifest> parsed = Error{ErrorCode::IOError, "read failed"};
+                if (!in.bad()) {
+                    const auto rawBytes = std::as_bytes(std::span(raw));
+                    std::vector<std::byte> decodedPayload;
+                    auto manifestBytes = rawBytes;
+                    bool decodeOk = true;
+                    if (rawBytes.size() >= compression::CompressionHeader::SIZE &&
+                        compression::CompressionHeader::parse(
+                            rawBytes.first(compression::CompressionHeader::SIZE))
+                            .has_value()) {
+                        auto decoded = compression::decodeFramedPayload(rawBytes);
+                        if (!decoded) {
+                            parsed = decoded.error();
+                            decodeOk = false;
+                        } else {
+                            decodedPayload = std::move(decoded).value();
+                            manifestBytes = decodedPayload;
+                        }
+                    }
+                    if (decodeOk) {
+                        parsed = manifests.deserialize(manifestBytes);
+                    }
+                }
+                if (!parsed) {
+                    ++refreshFailures;
+                    continue;
+                }
+                referencedHashes.insert(parsed.value().fileHash);
+                for (const auto& chunk : parsed.value().chunks)
+                    referencedHashes.insert(chunk.hash);
+            }
+            if (ec)
+                ++refreshFailures;
+        };
+        refreshRecent(cfg_.dataDir / "storage" / "manifests");
+        refreshRecent(objectsPath);
+        if (refreshFailures > 0) {
+            sqlite3_close(db);
+            result.failed = refreshFailures;
+            result.message = "Refused: " + std::to_string(refreshFailures) +
+                             " recent manifest(s) could not be read; no chunks deleted";
+            return result;
         }
     }
 
-    // Clean zero-ref entries from refs.db only for chunks that were actually deleted on disk.
-    if (!removedHashes.empty()) {
-        sqlite3_stmt* delStmt = nullptr;
-        const char* delSql = "DELETE FROM block_references WHERE block_hash = ? AND ref_count = 0";
-        if (sqlite3_prepare_v2(db, delSql, -1, &delStmt, nullptr) == SQLITE_OK) {
-            (void)sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
-            for (const auto& hash : removedHashes) {
-                sqlite3_reset(delStmt);
-                sqlite3_clear_bindings(delStmt);
-                sqlite3_bind_text(delStmt, 1, hash.c_str(), static_cast<int>(hash.size()),
-                                  SQLITE_TRANSIENT);
-                (void)sqlite3_step(delStmt);
-            }
-            (void)sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr);
-            sqlite3_finalize(delStmt);
-        }
+    sqlite3_stmt* recheckStmt = nullptr;
+    const char* recheckSql = "SELECT ref_count FROM block_references WHERE block_hash = ?";
+    if (sqlite3_prepare_v2(db, recheckSql, -1, &recheckStmt, nullptr) != SQLITE_OK) {
+        sqlite3_close(db);
+        result.failed = 1;
+        result.message = "Refused: could not prepare refs.db recheck; no chunks deleted";
+        return result;
     }
+
+    sqlite3_stmt* delStmt = nullptr;
+    const char* delSql = "DELETE FROM block_references WHERE block_hash = ? AND ref_count = 0";
+    if (sqlite3_prepare_v2(db, delSql, -1, &delStmt, nullptr) != SQLITE_OK) {
+        sqlite3_finalize(recheckStmt);
+        sqlite3_close(db);
+        result.failed = 1;
+        result.message = "Refused: could not prepare refs.db prune; no chunks deleted";
+        return result;
+    }
+
+    for (const auto& [hash, path] : orphanedChunks) {
+        if (referencedHashes.find(hash) != referencedHashes.end()) {
+            result.skipped++;
+            continue;
+        }
+        // Serialize re-check, mtime check, unlink, and row prune under BEGIN IMMEDIATE so a
+        // concurrent store() committing references on refs.db cannot resurrect this chunk
+        // between our ref_count == 0 check and fs::remove(path).
+        if (sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) {
+            result.failed++;
+            continue;
+        }
+        auto rollbackTxn = [&]() { (void)sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr); };
+
+        sqlite3_reset(recheckStmt);
+        sqlite3_clear_bindings(recheckStmt);
+        sqlite3_bind_text(recheckStmt, 1, hash.c_str(), static_cast<int>(hash.size()),
+                          SQLITE_TRANSIENT);
+        const int rc = sqlite3_step(recheckStmt);
+        const bool stillReferenced = (rc == SQLITE_ROW && sqlite3_column_int64(recheckStmt, 0) > 0);
+        sqlite3_reset(recheckStmt);
+
+        if (stillReferenced) {
+            rollbackTxn();
+            result.skipped++;
+            continue;
+        }
+        if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+            rollbackTxn();
+            result.failed++;
+            continue;
+        }
+
+        if (minAge > std::chrono::seconds{0}) {
+            std::error_code mtimeEc;
+            const auto mtime = fs::last_write_time(path, mtimeEc);
+            if (mtimeEc || mtime + minAge > fs::file_time_type::clock::now()) {
+                rollbackTxn();
+                result.skipped++;
+                continue;
+            }
+        }
+
+        bool removed = false;
+        try {
+            fs::remove(path);
+            removed = true;
+        } catch (...) {
+            removed = false;
+        }
+        if (!removed) {
+            rollbackTxn();
+            result.failed++;
+            continue;
+        }
+
+        sqlite3_reset(delStmt);
+        sqlite3_clear_bindings(delStmt);
+        sqlite3_bind_text(delStmt, 1, hash.c_str(), static_cast<int>(hash.size()),
+                          SQLITE_TRANSIENT);
+        (void)sqlite3_step(delStmt);
+        sqlite3_reset(delStmt);
+
+        if (sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
+            rollbackTxn();
+        }
+        result.succeeded++;
+    }
+    sqlite3_finalize(delStmt);
+    sqlite3_finalize(recheckStmt);
 
     sqlite3_close(db);
     result.message = "Deleted " + std::to_string(result.succeeded) + " chunks";
