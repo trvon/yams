@@ -739,7 +739,7 @@ TEST_CASE("CompressedStorageEngine rejects CRC corruption when bypass environmen
     }
 }
 
-TEST_CASE("CompressedStorageEngine keeps incomplete header-shaped raw bytes unchanged",
+TEST_CASE("CompressedStorageEngine rejects truncated or extended CNRK frames as CorruptedData",
           "[storage][compressed][backend][corrupt][catch2]") {
     auto capturing = std::make_shared<CapturingStorageEngine>();
 
@@ -755,18 +755,35 @@ TEST_CASE("CompressedStorageEngine keeps incomplete header-shaped raw bytes unch
     header.uncompressedSize = 100;
     header.compressedSize = 10;
 
-    auto raw = header.serialize();
-    raw.resize(CompressionHeader::SIZE + 5, std::byte{0x5a});
-    std::string hash(64, 'f');
-    REQUIRE(capturing->store(hash, raw).has_value());
+    SECTION("truncated CNRK payload") {
+        auto raw = header.serialize();
+        raw.resize(CompressionHeader::SIZE + 5, std::byte{0x5a});
+        std::string hash(64, 'f');
+        REQUIRE(capturing->store(hash, raw).has_value());
 
-    auto rawObject = engine.retrieveRaw(hash);
-    REQUIRE(rawObject.has_value());
-    CHECK_FALSE(rawObject.value().header.has_value());
+        auto rawObject = engine.retrieveRaw(hash);
+        REQUIRE(rawObject.has_value());
+        CHECK_FALSE(rawObject.value().header.has_value());
 
-    auto readBack = engine.retrieve(hash);
-    REQUIRE(readBack.has_value());
-    CHECK((readBack.value() == raw));
+        auto readBack = engine.retrieve(hash);
+        REQUIRE_FALSE(readBack.has_value());
+        CHECK((readBack.error().code == ErrorCode::CorruptedData));
+    }
+
+    SECTION("extended CNRK payload with trailing bytes") {
+        auto raw = header.serialize();
+        raw.resize(CompressionHeader::SIZE + 14, std::byte{0x5a});
+        std::string hash(64, 'e');
+        REQUIRE(capturing->store(hash, raw).has_value());
+
+        auto rawObject = engine.retrieveRaw(hash);
+        REQUIRE(rawObject.has_value());
+        CHECK_FALSE(rawObject.value().header.has_value());
+
+        auto readBack = engine.retrieve(hash);
+        REQUIRE_FALSE(readBack.has_value());
+        CHECK((readBack.error().code == ErrorCode::CorruptedData));
+    }
 }
 
 TEST_CASE("CompressedStorageEngine stores raw bytes when compressor is unavailable",

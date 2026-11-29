@@ -1075,6 +1075,10 @@ public:
             // remove() deleted its manifest.
             if (isDirectObjectLive(hash)) {
                 auto data = std::move(dataResult.value());
+                if (crypto::SHA256Hasher::hash(std::span<const std::byte>(data)) != hash) {
+                    return Error{ErrorCode::HashMismatch,
+                                 "direct content bytes do not match the requested hash"};
+                }
                 if (data.size() > maxBytes) {
                     data.resize(maxBytes);
                 }
@@ -1114,6 +1118,17 @@ public:
                 return chunkData.error();
             }
             const auto& bytes = chunkData.value();
+            if (bytes.size() != chunk.size) {
+                spdlog::error("Chunk {} size mismatch for hash {}: expected {}, got {}", chunk.hash,
+                              hash, chunk.size, bytes.size());
+                return Error{ErrorCode::CorruptedData,
+                             "chunk size does not match manifest expectation"};
+            }
+            if (crypto::SHA256Hasher::hash(std::span<const std::byte>(bytes)) != chunk.hash) {
+                spdlog::error("Chunk {} hash mismatch for hash {}", chunk.hash, hash);
+                return Error{ErrorCode::HashMismatch,
+                             "chunk content bytes do not match chunk hash"};
+            }
             const std::size_t remaining = maxBytes - reconstructed.size();
             const std::size_t take = std::min<std::size_t>(bytes.size(), remaining);
             reconstructed.insert(reconstructed.end(), bytes.begin(),

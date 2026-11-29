@@ -308,6 +308,11 @@ public:
     // Integrity check
     Result<bool> verifyIntegrity() const;
 
+#ifdef YAMS_TESTING
+    // Query PRAGMA synchronous on the live connection (0=OFF, 1=NORMAL, 2=FULL, 3=EXTRA)
+    Result<int> testing_querySynchronousMode() const;
+#endif
+
 public:
     // Statistics update (for garbage collector)
     Result<void> updateStatistics(const std::string& statName, int64_t delta);

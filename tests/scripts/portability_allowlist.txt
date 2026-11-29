@@ -78,7 +78,7 @@ src/daemon/components/DaemonMetrics.cpp:237:portability/env-read # reviewed raw 
 src/daemon/components/DaemonMetrics.cpp:2200:portability/env-read # reviewed raw environment read
 src/daemon/components/RequestDispatcher.cpp:614:portability/env-read # reviewed raw environment read
 src/daemon/components/RequestDispatcher.cpp:617:portability/env-read # reviewed raw environment read
-src/metadata/connection_pool.cpp:1016:portability/jthread # feature-test guarded std::jthread
+src/metadata/connection_pool.cpp:1020:portability/jthread # feature-test guarded std::jthread
 src/metadata/database.cpp:29:portability/env-read # reviewed raw environment read
 src/metadata/database.cpp:490:portability/path-cstr # std::string filename, not filesystem::path
 src/metadata/metadata_repository.cpp:309:portability/env-read # reviewed raw environment read

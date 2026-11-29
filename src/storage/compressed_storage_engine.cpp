@@ -26,25 +26,38 @@ namespace yams::storage {
 // Internal utilities
 namespace {
 
-std::optional<compression::CompressionHeader>
-parseStoredCompressionHeader(std::span<const std::byte> data) {
+Result<std::optional<compression::CompressionHeader>>
+inspectStoredCompressionHeader(std::span<const std::byte> data) {
     auto parsed = compression::CompressionHeader::parse(data);
     if (!parsed) {
-        return std::nullopt;
+        return std::optional<compression::CompressionHeader>{std::nullopt};
     }
 
     const auto& header = parsed.value();
+    if (header.version != compression::CompressionHeader::VERSION ||
+        header.algorithm == static_cast<uint8_t>(compression::CompressionAlgorithm::None)) {
+        return std::optional<compression::CompressionHeader>{std::nullopt};
+    }
     if (header.compressedSize >
         std::numeric_limits<size_t>::max() - compression::CompressionHeader::SIZE) {
-        return std::nullopt;
+        return Error{ErrorCode::CorruptedData, "Truncated or malformed compressed object"};
     }
     const auto expectedSize =
         compression::CompressionHeader::SIZE + static_cast<size_t>(header.compressedSize);
     if (data.size() != expectedSize) {
-        return std::nullopt;
+        return Error{ErrorCode::CorruptedData, "Truncated or malformed compressed object"};
     }
 
-    return header;
+    return std::optional<compression::CompressionHeader>{header};
+}
+
+std::optional<compression::CompressionHeader>
+parseStoredCompressionHeader(std::span<const std::byte> data) {
+    auto inspected = inspectStoredCompressionHeader(data);
+    if (!inspected) {
+        return std::nullopt;
+    }
+    return inspected.value();
 }
 
 bool isCompressedData(std::span<const std::byte> data) {
@@ -162,7 +175,13 @@ public:
         auto& obj = rawResult.value();
         std::span<const std::byte> data{obj.data.data(), obj.data.size()};
         if (!obj.header) {
-            return std::move(obj.data);
+            auto inspected = inspectStoredCompressionHeader(data);
+            if (!inspected) {
+                return inspected.error();
+            }
+            if (!inspected.value()) {
+                return std::move(obj.data);
+            }
         }
 
         // Decompress data
@@ -199,6 +218,15 @@ public:
         const auto& obj = rawResult.value();
         if (obj.header) {
             return obj.header->uncompressedSize;
+        }
+
+        auto inspected = inspectStoredCompressionHeader(
+            std::span<const std::byte>{obj.data.data(), obj.data.size()});
+        if (!inspected) {
+            return inspected.error();
+        }
+        if (inspected.value()) {
+            return inspected.value()->uncompressedSize;
         }
 
         return obj.data.size();

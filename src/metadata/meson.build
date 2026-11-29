@@ -7,6 +7,8 @@ yams_core = dependency('yams_core', required: false)
 yams_config_dep = dependency('yams_config', required: true)
 yams_storage_engine_dep = dependency('yams_storage_engine', required: false)
 
+metadata_testing_cpp_args = get_option('build-tests') ? ['-DYAMS_TESTING=1'] : []
+
 yams_metadata = static_library('yams_metadata',
   [
     'database.cpp',
@@ -45,7 +47,7 @@ yams_metadata = static_library('yams_metadata',
   ],
   include_directories: include_directories('../../include'),
   dependencies: [spdlog_dep, sqlite_dep, openssl_dep, json_dep, zstd_dep, yams_core, yams_config_dep, yams_storage_engine_dep] + yams_tracy_deps,
-  cpp_args: yams_tracy_args,
+  cpp_args: metadata_testing_cpp_args + yams_tracy_args,
   install: false,
 )
 

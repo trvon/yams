@@ -778,11 +778,15 @@ Result<void> ConnectionPool::configureConnection(Database& db) {
     }
 
     // Additional pragmas for performance (more relaxed when running tests)
+#ifdef YAMS_TESTING
     if (!yams::config::getenv_copy("YAMS_TEST_TMPDIR").empty()) {
         db.execute("PRAGMA synchronous = OFF");
     } else {
         db.execute("PRAGMA synchronous = NORMAL");
     }
+#else
+    db.execute("PRAGMA synchronous = NORMAL");
+#endif
     db.execute("PRAGMA temp_store = MEMORY");
 
     // mmap_size: both read and write connections use mmap to leverage the OS page cache.

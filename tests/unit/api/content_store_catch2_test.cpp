@@ -2424,6 +2424,127 @@ TEST_CASE("ContentStore: remove() fails closed on getRefCount error and exists()
     }
 }
 
+TEST_CASE("ContentStore: retrieveBytes rejects bit-flipped direct and manifest blobs",
+          "[api][content-store][integrity]") {
+    const fs::path storageDir =
+        fs::temp_directory_path() /
+        ("yams_retrieve_bytes_integrity_" + std::to_string(std::random_device{}()));
+    fs::create_directories(storageDir);
+    struct DirCleanup {
+        fs::path path;
+        ~DirCleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{storageDir};
+
+    auto built = ContentStoreBuilder()
+                     .withStoragePath(storageDir)
+                     .withChunkSize(4096)
+                     .withCompression(false)
+                     .withDeduplication(true)
+                     .build();
+    REQUIRE(built.has_value());
+    auto store = std::move(built).value();
+
+    auto objectPathFor = [&](std::string_view hash) {
+        return storageDir / "objects" / std::string(hash.substr(0, 2)) /
+               std::string(hash.substr(2));
+    };
+
+    auto flipLastByte = [](const fs::path& path) {
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        REQUIRE(in.good());
+        const auto sz = in.tellg();
+        REQUIRE(sz > 0);
+        in.seekg(0, std::ios::beg);
+        std::vector<char> buf(static_cast<size_t>(sz));
+        in.read(buf.data(), sz);
+        REQUIRE(in.good());
+        in.close();
+
+        buf.back() ^= 0x01;
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+        out.close();
+        REQUIRE(out.good());
+    };
+
+    SECTION("bit-flipped uncompressed direct blob fails with HashMismatch") {
+        std::vector<std::byte> direct(512);
+        for (size_t i = 0; i < direct.size(); ++i) {
+            direct[i] = static_cast<std::byte>((i * 31u + 7u) & 0xFFu);
+        }
+        auto stored = store->storeBytes(direct);
+        REQUIRE(stored.has_value());
+        const auto hash = stored.value().contentHash;
+
+        REQUIRE(store->retrieveBytes(hash).has_value());
+
+        const auto objPath = objectPathFor(hash);
+        REQUIRE(fs::exists(objPath));
+        flipLastByte(objPath);
+
+        auto fullRes = store->retrieveBytes(hash);
+        REQUIRE_FALSE(fullRes.has_value());
+        CHECK(fullRes.error().code == ErrorCode::HashMismatch);
+
+        auto prefixRes = store->retrieveBytesPrefix(hash, 32);
+        REQUIRE_FALSE(prefixRes.has_value());
+        CHECK(prefixRes.error().code == ErrorCode::HashMismatch);
+    }
+
+    SECTION("bit-flipped manifest chunk fails with HashMismatch") {
+        std::vector<std::byte> multiChunk(256 * 1024);
+        uint64_t state = 0x9e3779b97f4a7c15ULL;
+        for (size_t i = 0; i < multiChunk.size(); ++i) {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            multiChunk[i] = static_cast<std::byte>((state * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+        auto stored = store->storeBytes(multiChunk);
+        REQUIRE(stored.has_value());
+        const auto hash = stored.value().contentHash;
+
+        REQUIRE(store->retrieveBytes(hash).has_value());
+        REQUIRE_FALSE(fs::exists(objectPathFor(hash)));
+
+        // Read manifest to locate the first chunk object on disk.
+        const auto manifestPath =
+            storageDir / "manifests" / hash.substr(0, 2) / (hash.substr(2) + ".manifest");
+        REQUIRE(fs::exists(manifestPath));
+        std::ifstream min(manifestPath, std::ios::binary | std::ios::ate);
+        REQUIRE(min.good());
+        const auto msz = min.tellg();
+        min.seekg(0, std::ios::beg);
+        std::vector<std::byte> manifestBytes(static_cast<size_t>(msz));
+        min.read(reinterpret_cast<char*>(manifestBytes.data()), msz);
+        REQUIRE(min.good());
+
+        manifest::ManifestManager::Config mcfg{};
+        mcfg.enableCaching = false;
+        manifest::ManifestManager mm(mcfg);
+        auto parsedManifest = mm.deserialize(manifestBytes);
+        REQUIRE(parsedManifest.has_value());
+        REQUIRE(parsedManifest.value().chunks.size() >= 2);
+
+        const auto& firstChunk = parsedManifest.value().chunks.front();
+        const auto chunkPath = objectPathFor(firstChunk.hash);
+        REQUIRE(fs::exists(chunkPath));
+        flipLastByte(chunkPath);
+
+        auto fullRes = store->retrieveBytes(hash);
+        REQUIRE_FALSE(fullRes.has_value());
+        CHECK(fullRes.error().code == ErrorCode::HashMismatch);
+
+        auto prefixRes = store->retrieveBytesPrefix(hash, 64);
+        REQUIRE_FALSE(prefixRes.has_value());
+        CHECK(prefixRes.error().code == ErrorCode::HashMismatch);
+    }
+}
+
 // NOLINTEND(bugprone-chained-comparison)
 
 } // namespace yams::api::test

@@ -557,7 +557,7 @@ void configureReferenceDatabase(Database& db, const ReferenceCounter::Config& co
                                config.cacheSize)); // nosemgrep: yams.cpp.dynamic-sql-execute
     db.execute(yamsfmt::format("PRAGMA busy_timeout = {}",
                                config.busyTimeout)); // nosemgrep: yams.cpp.dynamic-sql-execute
-    db.execute("PRAGMA synchronous = NORMAL");
+    db.execute("PRAGMA synchronous = FULL");
     db.execute("PRAGMA temp_store = MEMORY");
 }
 
@@ -1661,6 +1661,22 @@ Result<bool> ReferenceCounter::verifyIntegrity() const {
         return Result<bool>(ErrorCode::DatabaseError);
     }
 }
+
+#ifdef YAMS_TESTING
+Result<int> ReferenceCounter::testing_querySynchronousMode() const {
+    try {
+        std::unique_lock lock(pImpl->dbMutex);
+        auto stmt = pImpl->db->prepare("PRAGMA synchronous");
+        if (!stmt.step()) {
+            return Result<int>(ErrorCode::DatabaseError);
+        }
+        return static_cast<int>(stmt.getInt64(0));
+    } catch (const std::exception& e) {
+        spdlog::error("Failed to query PRAGMA synchronous: {}", e.what());
+        return Result<int>(ErrorCode::DatabaseError);
+    }
+}
+#endif
 
 // Factory function
 std::unique_ptr<IReferenceCounter> createReferenceCounter(ReferenceCounter::Config config) {

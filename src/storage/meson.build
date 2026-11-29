@@ -55,7 +55,7 @@ yams_reference_counter = static_library('yams_reference_counter',
   ],
   include_directories: include_directories('../../include'),
   dependencies: [spdlog_dep, threads_dep, yams_core, yams_compression, sqlite_dep, declare_dependency(link_with: yams_storage_engine)] + yams_tracy_deps,
-  cpp_args: yams_tracy_args,
+  cpp_args: storage_testing_cpp_args + yams_tracy_args,
   install: false,
 )
 

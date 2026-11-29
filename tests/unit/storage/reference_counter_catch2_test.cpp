@@ -2800,3 +2800,11 @@ TEST_CASE("ReferenceCounter pruneAuditHistory drops/recreates audit tables safel
         pendingTxn->rollback();
     }
 }
+
+TEST_CASE("ReferenceCounter opens refs.db with PRAGMA synchronous = FULL",
+          "[storage][reference][durability][catch2]") {
+    ReferenceCounterFixture fixture;
+    auto syncMode = fixture.refCounter->testing_querySynchronousMode();
+    REQUIRE(syncMode.has_value());
+    CHECK(syncMode.value() == 2); // 2 == FULL
+}
