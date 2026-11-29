@@ -284,6 +284,53 @@ TEST_CASE_METHOD(CheckpointManagerFixture, "CheckpointManager shutdown truncates
     CHECK((recorder->truncateCalls == 1));
 }
 
+TEST_CASE_METHOD(CheckpointManagerFixture,
+                 "CheckpointManager resolves WAL callbacks dynamically after late init",
+                 "[daemon][components][checkpoint][catch2]") {
+    std::shared_ptr<WalCheckpointRecorder> repo;
+    auto cfg = makeConfig();
+    auto deps = makeDeps();
+    deps.checkpointWal = [&repo]() -> yams::Result<void> {
+        if (!repo) {
+            return {};
+        }
+        return repo->checkpointWal();
+    };
+    deps.checkpointWalTruncate = [&repo]() -> yams::Result<void> {
+        if (!repo) {
+            return {};
+        }
+        return repo->checkpointWalTruncate();
+    };
+
+    CheckpointManager mgr(cfg, deps);
+
+    // Before metadata repo initialization: checkpointNow() safely no-ops without errors.
+    CHECK(mgr.checkpointNow());
+    CHECK((mgr.checkpointErrorCount() == 0));
+
+    // Once metadata repo is populated later (matching
+    // ServiceManager::initializeMetadataDatabaseAt), passive, watermark-truncate, and shutdown
+    // checkpoints all dispatch to the live repo.
+    repo = std::make_shared<WalCheckpointRecorder>();
+
+    CHECK(mgr.checkpointNow());
+    CHECK((repo->passiveCalls == 1));
+    CHECK((repo->truncateCalls == 0));
+
+    constexpr std::uint64_t kWatermarkBytes = 256ULL * 1024ULL * 1024ULL;
+    createSparseFile(tempDir / "yams.db-wal", kWatermarkBytes + 1);
+    CHECK(mgr.checkpointNow());
+    CHECK((repo->passiveCalls == 1));
+    CHECK((repo->truncateCalls == 1));
+
+    mgr.start();
+    std::this_thread::sleep_for(50ms);
+    mgr.stop();
+    CHECK((repo->passiveCalls == 1));
+    CHECK((repo->truncateCalls == 2));
+}
+
 TEST_CASE("CheckpointManager config defaults", "[daemon][components][checkpoint][catch2]") {
     CheckpointManager::Config cfg;
 

@@ -7,6 +7,7 @@
 
 #include <yams/app/services/session_service.hpp>
 #include <yams/compression/framed_payload.h>
+#include <yams/daemon/components/repair/repair_plan_builder.h>
 #include <yams/daemon/components/RepairService.h>
 #include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/components/sqlite_vacuum.h>
@@ -867,5 +868,45 @@ TEST_CASE("RepairService optimizeDatabase prunes bloated refs.db audit logs and 
         CHECK(queryCount("SELECT COUNT(*) FROM ref_transaction_ops") == 1);
         CHECK(queryCount("SELECT COUNT(*) FROM block_references") == 1);
         CHECK(fileBytes(refsDbPath) < sizeBefore);
+    }
+}
+
+TEST_CASE("RepairPlanBuilder tiers configure optimizeDb and dedupe correctly",
+          "[daemon][repair][plan][catch2]") {
+    repair::RepairHealthSnapshot health{};
+    health.graphIntegrityOk = false;
+    health.graphDocNodeGap = 3;
+    health.semanticNeighborEdgeGap = 5;
+
+    SECTION("buildFast keeps optimizeDb and repairDedupe disabled") {
+        auto req = repair::RepairPlanBuilder::buildFast(health);
+        CHECK(req.repairGraph);
+        CHECK_FALSE(req.optimizeDb);
+        CHECK_FALSE(req.repairDedupe);
+        CHECK(repair::RepairPlanBuilder::hasWork(req));
+    }
+
+    SECTION("buildWarm keeps optimizeDb and repairDedupe disabled") {
+        auto req = repair::RepairPlanBuilder::buildWarm(health, 3);
+        CHECK(req.repairGraph);
+        CHECK(req.repairTopology);
+        CHECK(req.repairStuckDocs);
+        CHECK(req.maxRetries == 3);
+        CHECK_FALSE(req.optimizeDb);
+        CHECK_FALSE(req.repairDedupe);
+        CHECK(repair::RepairPlanBuilder::hasWork(req));
+    }
+
+    SECTION("buildCold enables optimizeDb while keeping repairDedupe disabled") {
+        auto req = repair::RepairPlanBuilder::buildCold();
+        CHECK(req.repairOrphans);
+        CHECK(req.repairMime);
+        CHECK(req.repairDownloads);
+        CHECK(req.repairPathTree);
+        CHECK(req.repairChunks);
+        CHECK(req.repairBlockRefs);
+        CHECK(req.optimizeDb);
+        CHECK_FALSE(req.repairDedupe);
+        CHECK(repair::RepairPlanBuilder::hasWork(req));
     }
 }
