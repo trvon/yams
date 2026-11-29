@@ -1931,6 +1931,12 @@ public:
         return Result<void>();
     }
 
+    void releaseIdleMemory() override {
+        if (refCounter_) {
+            (void)refCounter_->releaseIdleMemory();
+        }
+    }
+
 private:
     struct PreparedBatchStore {
         std::chrono::steady_clock::time_point startedAt;

@@ -472,7 +472,7 @@ Result<void> SimeonLexicalBackend::buildAsync(std::shared_ptr<metadata::Metadata
                      cfg_.router_enabled ? "on" : "off", build_atire ? "yes" : "no",
                      cfg_.max_corpus_docs, ids.size());
 
-        std::unordered_map<std::int64_t, std::uint32_t> mapping;
+        std::vector<std::pair<std::int64_t, std::uint32_t>> mapping;
         mapping.reserve(ids.size());
         const bool considerFragmentGeometry =
             cfg_.fragment_geometry_enabled && ids.size() >= cfg_.fragment_geometry_min_corpus_docs;
@@ -602,7 +602,7 @@ Result<void> SimeonLexicalBackend::buildAsync(std::shared_ptr<metadata::Metadata
                     abandonConcepts(e);
                 }
             }
-            mapping.emplace(docId, dense++);
+            mapping.emplace_back(docId, dense++);
             dense_doc_ids.push_back(docId);
             if (cfg_.strategy_router_enabled) {
                 docLeadTexts.push_back(std::move(leadText));
@@ -633,6 +633,7 @@ Result<void> SimeonLexicalBackend::buildAsync(std::shared_ptr<metadata::Metadata
                                                              conceptTexts.end());
                 simeon::ConceptConfig conceptConfig;
                 conceptConfig.concept_weight = cfg_.concept_weight;
+                conceptConfig.max_concepts = cfg_.concept_max_concepts;
                 conceptIdx = std::make_unique<simeon::ConceptIndex>(simeon::mine_concepts(
                     *primary, std::span<const std::string_view>(docViews), conceptConfig));
                 const auto cmMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -646,6 +647,9 @@ Result<void> SimeonLexicalBackend::buildAsync(std::shared_ptr<metadata::Metadata
             }
         }
         std::vector<std::string>().swap(conceptTexts);
+        if (mineConcepts) {
+            releaseTransientPages("post-concept-mining");
+        }
 
         // Router uses the Atire index when available (matches simeon bench
         // convention — df/idf values are BM25-variant-independent, so the
@@ -813,6 +817,9 @@ Result<void> SimeonLexicalBackend::buildAsync(std::shared_ptr<metadata::Metadata
         text_adapter_ = std::move(textAdapter);
         strategies_ = std::move(strategies);
         strategy_router_ = std::move(strategyRouter);
+        std::sort(mapping.begin(), mapping.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        mapping.shrink_to_fit();
         doc_id_to_index_ = std::move(mapping);
         index_to_doc_id_ = std::move(dense_doc_ids);
         doc_count_ = dense;
@@ -830,6 +837,16 @@ Result<void> SimeonLexicalBackend::buildAsync(std::shared_ptr<metadata::Metadata
     });
 
     return Result<void>{};
+}
+
+std::optional<std::uint32_t> SimeonLexicalBackend::findDocIndex(std::int64_t id) const noexcept {
+    const auto it = std::lower_bound(doc_id_to_index_.begin(), doc_id_to_index_.end(), id,
+                                     [](const std::pair<std::int64_t, std::uint32_t>& entry,
+                                        std::int64_t key) { return entry.first < key; });
+    if (it == doc_id_to_index_.end() || it->first != id) {
+        return std::nullopt;
+    }
+    return it->second;
 }
 
 Result<std::vector<float>>
@@ -862,13 +879,12 @@ SimeonLexicalBackend::score(std::string_view query,
                 std::vector<float> out;
                 out.reserve(candidate_doc_ids.size());
                 for (auto id : candidate_doc_ids) {
-                    auto dit = doc_id_to_index_.find(id);
-                    if (dit == doc_id_to_index_.end()) {
+                    const auto di = findDocIndex(id);
+                    if (!di) {
                         out.push_back(0.0f);
                         continue;
                     }
-                    const auto di = dit->second;
-                    out.push_back(di < cached.size() ? cached[di] : 0.0f);
+                    out.push_back(*di < cached.size() ? cached[*di] : 0.0f);
                 }
                 return out;
             }
@@ -902,12 +918,12 @@ SimeonLexicalBackend::score(std::string_view query,
     std::vector<float> out;
     out.reserve(candidate_doc_ids.size());
     for (auto id : candidate_doc_ids) {
-        auto it = doc_id_to_index_.find(id);
-        if (it == doc_id_to_index_.end()) {
+        const auto found = findDocIndex(id);
+        if (!found) {
             out.push_back(0.0f);
             continue;
         }
-        const auto di = it->second;
+        const auto di = *found;
         const float score =
             std::isfinite(full[di])
                 ? full[di]
@@ -1035,12 +1051,12 @@ SimeonLexicalBackend::scoreRouted(std::string_view query,
     }
     decision.scores.reserve(candidate_doc_ids.size());
     for (auto id : candidate_doc_ids) {
-        auto it = doc_id_to_index_.find(id);
-        if (it == doc_id_to_index_.end()) {
+        const auto found = findDocIndex(id);
+        if (!found) {
             decision.scores.push_back(0.0f);
             continue;
         }
-        const auto di = it->second;
+        const auto di = *found;
         const float score =
             std::isfinite(full[di])
                 ? full[di]
@@ -1082,12 +1098,12 @@ SimeonLexicalBackend::scoreFragmentGeometry(std::string_view query,
     decision.recipe_name = "FragmentRichCovPhssApprox";
     decision.scores.reserve(candidate_doc_ids.size());
     for (const auto id : candidate_doc_ids) {
-        const auto it = doc_id_to_index_.find(id);
-        if (it == doc_id_to_index_.end()) {
+        const auto found = findDocIndex(id);
+        if (!found) {
             decision.scores.push_back(0.0f);
             continue;
         }
-        const auto documentIndex = it->second;
+        const auto documentIndex = *found;
         const float score = documentIndex < full.size() && std::isfinite(full[documentIndex])
                                 ? full[documentIndex]
                                 : 0.0f;
@@ -1183,12 +1199,12 @@ SimeonLexicalBackend::scoreStrategyRouted(std::string_view query,
     }
     decision.scores.reserve(candidate_doc_ids.size());
     for (auto id : candidate_doc_ids) {
-        auto it = doc_id_to_index_.find(id);
-        if (it == doc_id_to_index_.end()) {
+        const auto found = findDocIndex(id);
+        if (!found) {
             decision.scores.push_back(0.0f);
             continue;
         }
-        const auto di = it->second;
+        const auto di = *found;
         const float score = std::isfinite(full[di]) ? full[di] : 0.0f;
         decision.scores.push_back(score);
     }
@@ -1268,12 +1284,12 @@ SimeonLexicalBackend::scoreBanditRouted(std::string_view query, std::string_view
     }
     decision.scores.reserve(candidate_doc_ids.size());
     for (auto id : candidate_doc_ids) {
-        auto it = doc_id_to_index_.find(id);
-        if (it == doc_id_to_index_.end()) {
+        const auto found = findDocIndex(id);
+        if (!found) {
             decision.scores.push_back(0.0f);
             continue;
         }
-        const auto di = it->second;
+        const auto di = *found;
         const float score = std::isfinite(full[di]) ? full[di] : 0.0f;
         decision.scores.push_back(score);
     }
@@ -1320,12 +1336,11 @@ SimeonLexicalBackend::QuerySession::score(std::span<const std::int64_t> document
     result.recipe_name = scores_->value().recipe_name;
     result.scores.reserve(documentIds.size());
     for (const auto id : documentIds) {
-        const auto found = backend_.doc_id_to_index_.find(id);
+        const auto found = backend_.findDocIndex(id);
         result.scores.push_back(
-            found == backend_.doc_id_to_index_.end()
-                ? 0.0F
-                // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-                : scores_->value().scores[found->second]);
+            !found ? 0.0F
+                   // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+                   : scores_->value().scores[*found]);
     }
     return result;
 }

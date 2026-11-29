@@ -155,6 +155,7 @@ public:
         // time. Training-free; enabled by default for prose corpora.
         bool concept_mining_enabled = false;
         float concept_weight = 0.5f;
+        std::uint32_t concept_max_concepts = 200'000;
 
         // Reserved for backend-owned bandit flows. Normal SearchEngine bandit
         // routing is controlled per request by SearchEngineConfig::simeonBanditArm.
@@ -337,9 +338,13 @@ private:
     std::unique_ptr<simeon::TextAdapter> text_adapter_;
     std::vector<std::unique_ptr<simeon::RetrievalStrategy>> strategies_;
     std::unique_ptr<simeon::StrategyRouter> strategy_router_;
-    std::unordered_map<std::int64_t, std::uint32_t> doc_id_to_index_;
+    // Sorted (doc_id, dense_index) pairs — single contiguous allocation instead of per-doc hash
+    // map nodes. Lookups use std::lower_bound via findDocIndex().
+    std::vector<std::pair<std::int64_t, std::uint32_t>> doc_id_to_index_;
     std::vector<std::int64_t> index_to_doc_id_;
     std::size_t doc_count_ = 0;
+
+    [[nodiscard]] std::optional<std::uint32_t> findDocIndex(std::int64_t id) const noexcept;
 
     // Hot-query score cache: memoizes full-corpus BM25 score vectors.
     // Keyed by query string and evicted LRU when full. Access is serialized

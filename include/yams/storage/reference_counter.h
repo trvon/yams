@@ -131,6 +131,9 @@ public:
     };
 
     virtual std::unique_ptr<ITransaction> beginTransaction() = 0;
+
+    // Release idle SQLite page cache memory if backed by SQLite (best-effort, non-blocking).
+    virtual bool releaseIdleMemory() { return false; }
 };
 
 // Main reference counter implementation
@@ -299,6 +302,7 @@ public:
     Result<void> vacuum();                // Optimize database
     Result<void> checkpoint();            // Checkpoint WAL
     Result<void> analyze();               // Update statistics
+    bool releaseIdleMemory() override;    // Release idle SQLite page cache memory
     Result<uint64_t> pruneAuditHistory(); // Drop/recreate bloated audit and committed txn logs
 
     // Database backup

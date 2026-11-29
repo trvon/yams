@@ -540,9 +540,7 @@ public:
 
         const auto ftsCacheStart = collectTiming ? std::chrono::steady_clock::now()
                                                  : std::chrono::steady_clock::time_point{};
-        for (const auto documentId : delta.indexedDocIds) {
-            repository.noteFtsIndexedId(documentId);
-        }
+        repository.noteFtsIndexedIds(delta.indexedDocIds);
         addElapsedUs(phaseTimings.noteFtsIndexedUs, ftsCacheStart, collectTiming);
     }
 };

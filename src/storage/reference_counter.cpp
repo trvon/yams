@@ -1458,6 +1458,17 @@ Result<void> ReferenceCounter::checkpoint() {
     }
 }
 
+bool ReferenceCounter::releaseIdleMemory() {
+    if (!pImpl) {
+        return false;
+    }
+    std::unique_lock lock(pImpl->dbMutex, std::try_to_lock);
+    if (!lock.owns_lock() || !pImpl->db) {
+        return false;
+    }
+    return pImpl->db->releaseMemory();
+}
+
 Result<void> ReferenceCounter::analyze() {
     try {
         std::unique_lock lock(pImpl->dbMutex);

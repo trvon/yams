@@ -354,6 +354,11 @@ void Database::checkpoint() {
     sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_PASSIVE, &log, &ckpt);
 }
 
+// Release idle SQLite page cache memory
+bool Database::releaseMemory() {
+    return db_ != nullptr && sqlite3_db_release_memory(db_) == SQLITE_OK;
+}
+
 // Vacuum database
 void Database::vacuum() {
     execute("VACUUM");
