@@ -1562,7 +1562,7 @@ public:
 
         if (auto* concreteStorage = dynamic_cast<storage::StorageEngine*>(storage_.get())) {
             auto storageVerify = concreteStorage->verify();
-            if (!storageVerify) {
+            if (!storageVerify && storageVerify.error().code != ErrorCode::NotSupported) {
                 fail("storage engine object verification failed: " + storageVerify.error().message);
             }
         }
@@ -1644,11 +1644,9 @@ public:
                 continue;
             }
 
-            std::vector<std::byte> reconstructed;
-            if (manifest.value().fileSize <=
-                static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-                reconstructed.reserve(static_cast<size_t>(manifest.value().fileSize));
-            }
+            crypto::SHA256Hasher reconstructedHasher;
+            reconstructedHasher.init();
+            uint64_t reconstructedSize = 0;
 
             for (const auto& chunk : manifest.value().chunks) {
                 auto exists = storage_->exists(chunk.hash);
@@ -1668,8 +1666,9 @@ public:
                     continue;
                 }
 
-                const auto actualChunkHash = crypto::SHA256Hasher::hash(std::span<const std::byte>(
-                    chunkBytes.value().data(), chunkBytes.value().size()));
+                const auto chunkSpan = std::span<const std::byte>(chunkBytes.value().data(),
+                                                                  chunkBytes.value().size());
+                const auto actualChunkHash = crypto::SHA256Hasher::hash(chunkSpan);
                 if (actualChunkHash != chunk.hash) {
                     fail("chunk hash mismatch for " + chunk.hash + ": calculated " +
                          actualChunkHash);
@@ -1682,17 +1681,16 @@ public:
                     continue;
                 }
 
-                reconstructed.insert(reconstructed.end(), chunkBytes.value().begin(),
-                                     chunkBytes.value().end());
+                reconstructedHasher.update(chunkSpan);
+                reconstructedSize += chunkSpan.size();
             }
 
-            if (reconstructed.size() != manifest.value().fileSize) {
+            if (reconstructedSize != manifest.value().fileSize) {
                 fail("reconstructed size mismatch for " + hash);
                 continue;
             }
 
-            const auto reconstructedHash = crypto::SHA256Hasher::hash(
-                std::span<const std::byte>(reconstructed.data(), reconstructed.size()));
+            const auto reconstructedHash = reconstructedHasher.finalize();
             if (reconstructedHash != hash) {
                 fail("reconstructed content hash mismatch for " + hash + ": calculated " +
                      reconstructedHash);

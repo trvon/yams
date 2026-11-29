@@ -70,40 +70,7 @@ public:
     ~Impl() { shutdown(); }
 
     Result<void> store(std::string_view hash, std::span<const std::byte> data) {
-        if (!compressionEnabled_) {
-            return underlying_->store(hash, data);
-        }
-
-        if (isCompressedData(data)) {
-            updateStats([&](compression::CompressionStats& stats) {
-                stats.totalCompressedFiles++;
-                stats.totalCompressedBytes += data.size();
-            });
-            return underlying_->store(hash, data);
-        }
-
-        const auto compressionFloor =
-            std::max(config_.compressionThreshold, policy_.rules().neverCompressBelow);
-        if (data.size() < compressionFloor) {
-            return underlying_->store(hash, data);
-        }
-
-        auto level =
-            config_.policyRules.defaultZstdLevel == 0 ? 3 : config_.policyRules.defaultZstdLevel;
-        auto decision = compression::CompressionDecision::compress(
-            compression::CompressionAlgorithm::Zstandard, level, "eager compression");
-
-        // Compress data
-        auto compressedResult = compressData(data, decision);
-        if (!compressedResult) {
-            spdlog::warn("Compression failed for hash {}, storing uncompressed: {}", hash,
-                         compressedResult.error().message);
-            return underlying_->store(hash, data);
-        }
-
-        // Store compressed data
-        const auto& compressed = compressedResult.value();
-        return underlying_->store(hash, std::span<const std::byte>(compressed));
+        return writeWithCompression(hash, data, /*replaceExisting=*/false);
     }
 
     Result<IStorageEngine::RawObject> retrieveRaw(std::string_view hash) const {
@@ -141,7 +108,17 @@ public:
     Result<bool> exists(std::string_view hash) const noexcept { return underlying_->exists(hash); }
 
     Result<void> replace(std::string_view hash, std::span<const std::byte> data) {
-        return underlying_->replace(hash, data);
+        return writeWithCompression(hash, data, /*replaceExisting=*/true);
+    }
+
+    bool hasUnderlying() const noexcept { return underlying_ != nullptr; }
+
+    const StorageEngine* underlyingStorageEngine() const noexcept {
+        return dynamic_cast<const StorageEngine*>(underlying_.get());
+    }
+
+    StorageEngine* underlyingStorageEngine() noexcept {
+        return dynamic_cast<StorageEngine*>(underlying_.get());
     }
 
     Result<void> remove(std::string_view hash) { return underlying_->remove(hash); }
@@ -501,6 +478,49 @@ private:
         updater(compressionStats_);
     }
 
+    Result<void> writeWithCompression(std::string_view hash, std::span<const std::byte> data,
+                                      bool replaceExisting) {
+        auto writeUnderlying = [&](std::span<const std::byte> payload) -> Result<void> {
+            return replaceExisting ? underlying_->replace(hash, payload)
+                                   : underlying_->store(hash, payload);
+        };
+
+        if (!compressionEnabled_) {
+            return writeUnderlying(data);
+        }
+
+        if (isCompressedData(data)) {
+            updateStats([&](compression::CompressionStats& stats) {
+                stats.totalCompressedFiles++;
+                stats.totalCompressedBytes += data.size();
+            });
+            return writeUnderlying(data);
+        }
+
+        const auto compressionFloor =
+            std::max(config_.compressionThreshold, policy_.rules().neverCompressBelow);
+        if (data.size() < compressionFloor) {
+            return writeUnderlying(data);
+        }
+
+        auto level =
+            config_.policyRules.defaultZstdLevel == 0 ? 3 : config_.policyRules.defaultZstdLevel;
+        auto decision = compression::CompressionDecision::compress(
+            compression::CompressionAlgorithm::Zstandard, level, "eager compression");
+
+        // Compress data
+        auto compressedResult = compressData(data, decision);
+        if (!compressedResult) {
+            spdlog::warn("Compression failed for hash {}, storing uncompressed: {}", hash,
+                         compressedResult.error().message);
+            return writeUnderlying(data);
+        }
+
+        // Store compressed data
+        const auto& compressed = compressedResult.value();
+        return writeUnderlying(std::span<const std::byte>(compressed));
+    }
+
     template <typename DecisionType>
     Result<std::vector<std::byte>> compressData(std::span<const std::byte> data,
                                                 const DecisionType& decision) {
@@ -740,6 +760,13 @@ std::filesystem::path wrapperBasePath(const std::shared_ptr<StorageEngine>& unde
     return underlying ? underlying->getBasePath() : wrapperScratchPath();
 }
 
+std::filesystem::path wrapperBasePath(const std::shared_ptr<IStorageEngine>& underlying) {
+    if (const auto* concrete = dynamic_cast<const StorageEngine*>(underlying.get())) {
+        return concrete->getBasePath();
+    }
+    return wrapperScratchPath();
+}
+
 } // namespace
 
 CompressedStorageEngine::CompressedStorageEngine(std::shared_ptr<StorageEngine> underlying,
@@ -750,7 +777,7 @@ CompressedStorageEngine::CompressedStorageEngine(std::shared_ptr<StorageEngine> 
 
 CompressedStorageEngine::CompressedStorageEngine(std::shared_ptr<IStorageEngine> underlying,
                                                  Config config)
-    : StorageEngine({.basePath = wrapperScratchPath()}),
+    : StorageEngine({.basePath = wrapperBasePath(underlying)}),
       pImpl(std::make_unique<Impl>(std::move(underlying), std::move(config))) {}
 
 CompressedStorageEngine::~CompressedStorageEngine() = default;
@@ -797,6 +824,27 @@ Result<uint64_t> CompressedStorageEngine::getStorageSize() const {
 
 Result<std::vector<std::string>> CompressedStorageEngine::list(std::string_view prefix) const {
     return pImpl->list(prefix);
+}
+
+Result<void> CompressedStorageEngine::verify() const {
+    if (!pImpl || !pImpl->hasUnderlying()) {
+        return Error{ErrorCode::InvalidState, "CompressedStorageEngine has no underlying storage"};
+    }
+    if (const auto* concrete = pImpl->underlyingStorageEngine()) {
+        return concrete->verify();
+    }
+    return Error{ErrorCode::NotSupported,
+                 "Verification not supported by underlying storage engine"};
+}
+
+Result<void> CompressedStorageEngine::compact() {
+    if (!pImpl || !pImpl->hasUnderlying()) {
+        return Error{ErrorCode::InvalidState, "CompressedStorageEngine has no underlying storage"};
+    }
+    if (auto* concrete = pImpl->underlyingStorageEngine()) {
+        return concrete->compact();
+    }
+    return Error{ErrorCode::NotSupported, "Compaction not supported by underlying storage engine"};
 }
 
 // Async operations
