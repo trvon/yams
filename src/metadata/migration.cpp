@@ -1,9 +1,12 @@
+#include <sqlite3.h>
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <filesystem>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <unordered_set>
 #include <yams/metadata/database.h>
@@ -419,7 +422,8 @@ std::vector<Migration> YamsMetadataMigrations::getAllMigrations() {
             rebuildUnguardedGraphCleanupIndexes(),
             createGraphNamespaceIndexes(),
             addDocumentExpiresAtColumn(),
-            addDocumentPathHeadsSortIndexes()};
+            addDocumentPathHeadsSortIndexes(),
+            convertDocumentsFtsToContentless()};
 }
 
 Migration YamsMetadataMigrations::createInitialSchema() {
@@ -3851,6 +3855,286 @@ Migration YamsMetadataMigrations::removeLegacyGrammarArtifacts() {
         return Result<void>();
     };
     m.downFunc = [](Database&) -> Result<void> { return Result<void>(); };
+    return m;
+}
+
+Migration YamsMetadataMigrations::convertDocumentsFtsToContentless() {
+    Migration m;
+    m.version = 51;
+    m.name = "Convert documents_fts to contentless-delete FTS5";
+    m.created = std::chrono::system_clock::now();
+    m.wrapInTransaction = false;
+
+    m.upFunc = [](Database& db) -> Result<void> {
+        auto fts5Result = db.hasFTS5();
+        if (!fts5Result)
+            return fts5Result.error();
+        if (!fts5Result.value())
+            return {};
+
+        if (sqlite3_libversion_number() < 3043000) {
+            spdlog::warn("[FTS5 v51] SQLite {} < 3.43.0 does not support contentless_delete=1; "
+                         "keeping existing documents_fts schema",
+                         sqlite3_libversion());
+            return {};
+        }
+
+        // Idempotency check: skip if documents_fts does not exist or already uses
+        // contentless_delete.
+        std::string existingSql;
+        {
+            auto sqlStmtRes = db.prepare(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='documents_fts'");
+            if (!sqlStmtRes)
+                return sqlStmtRes.error();
+            auto sqlStmt = std::move(sqlStmtRes).value();
+            auto step = sqlStmt.step();
+            if (!step)
+                return step.error();
+            if (!step.value()) {
+                return {};
+            }
+            existingSql = sqlStmt.getString(0);
+        }
+        std::string lowerSql = existingSql;
+        std::transform(lowerSql.begin(), lowerSql.end(), lowerSql.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lowerSql.find("contentless_delete") != std::string::npos) {
+            return {};
+        }
+
+        // Drop any leftover temp table from a previously interrupted attempt.
+        if (auto rc = db.execute("DROP TABLE IF EXISTS documents_fts_new;"); !rc) {
+            return rc;
+        }
+
+        if (auto rc = db.execute(R"(
+            CREATE VIRTUAL TABLE documents_fts_new USING fts5(
+                content,
+                title,
+                content='',
+                contentless_delete=1,
+                tokenize='porter unicode61 tokenchars ''_-'''
+            );
+        )");
+            !rc) {
+            return rc;
+        }
+
+        // Backfill in keyset-paginated chunks directly from the existing regular documents_fts
+        // table so all previously indexed tokens, boosted content, and titles are preserved in
+        // O(N) time. Scope statements so they are finalized before the atomic table swap.
+        std::int64_t copiedRows = 0;
+        {
+            constexpr std::int64_t kChunk = 5000;
+            std::int64_t lastRowId = std::numeric_limits<std::int64_t>::min();
+            std::int64_t chunkIndex = 0;
+
+            auto insStmtRes = db.prepare(R"(
+                INSERT OR REPLACE INTO documents_fts_new (rowid, content, title)
+                SELECT rowid, COALESCE(content, ''), COALESCE(title, '')
+                FROM documents_fts
+                WHERE rowid > ? AND rowid <= ?
+                ORDER BY rowid
+            )");
+            if (!insStmtRes)
+                return insStmtRes.error();
+            auto insStmt = std::move(insStmtRes).value();
+
+            auto maxRowStmtRes = db.prepare(R"(
+                SELECT MAX(rowid) FROM (
+                    SELECT rowid FROM documents_fts
+                    WHERE rowid > ?
+                    ORDER BY rowid
+                    LIMIT ?
+                )
+            )");
+            if (!maxRowStmtRes)
+                return maxRowStmtRes.error();
+            auto maxRowStmt = std::move(maxRowStmtRes).value();
+
+            while (true) {
+                if (auto r = maxRowStmt.reset(); !r)
+                    return r;
+                if (auto b1 = maxRowStmt.bind(1, lastRowId); !b1)
+                    return b1;
+                if (auto b2 = maxRowStmt.bind(2, kChunk); !b2)
+                    return b2;
+                auto step = maxRowStmt.step();
+                if (!step)
+                    return step.error();
+                if (!step.value() || maxRowStmt.isNull(0)) {
+                    break;
+                }
+                const std::int64_t nextLastRowId = maxRowStmt.getInt64(0);
+                // Release read cursor on documents_fts before starting write transaction.
+                if (auto r = maxRowStmt.reset(); !r)
+                    return r;
+
+                auto chunkRc = db.transaction([&]() -> Result<void> {
+                    if (auto r = insStmt.reset(); !r)
+                        return r;
+                    if (auto b1 = insStmt.bind(1, lastRowId); !b1)
+                        return b1;
+                    if (auto b2 = insStmt.bind(2, nextLastRowId); !b2)
+                        return b2;
+                    return insStmt.execute();
+                });
+                if (!chunkRc) {
+                    return chunkRc;
+                }
+
+                copiedRows += db.changes();
+                lastRowId = nextLastRowId;
+                ++chunkIndex;
+                if (chunkIndex % 10 == 0) {
+                    spdlog::info("[FTS5 v51] Backfill progress: {} rows copied (last rowid={})",
+                                 copiedRows, lastRowId);
+                }
+            }
+        }
+
+        // Atomic swap inside a short IMMEDIATE transaction.
+        if (auto rc = db.execute("BEGIN IMMEDIATE;"); !rc) {
+            return rc;
+        }
+        auto dropRc = db.execute("DROP TABLE IF EXISTS documents_fts;");
+        if (!dropRc) {
+            (void)db.execute("ROLLBACK;");
+            return dropRc;
+        }
+        auto renameRc = db.execute("ALTER TABLE documents_fts_new RENAME TO documents_fts;");
+        if (!renameRc) {
+            (void)db.execute("ROLLBACK;");
+            return renameRc;
+        }
+        if (auto rc = db.execute("COMMIT;"); !rc) {
+            (void)db.execute("ROLLBACK;");
+            return rc;
+        }
+
+        db.clearStatementCache();
+        spdlog::info("[FTS5 v51] Converted documents_fts to contentless_delete=1 ({} rows)",
+                     copiedRows);
+        return {};
+    };
+
+    m.downFunc = [](Database& db) -> Result<void> {
+        auto fts5Result = db.hasFTS5();
+        if (!fts5Result)
+            return fts5Result.error();
+        if (!fts5Result.value())
+            return {};
+
+        if (auto rc = db.execute("DROP TABLE IF EXISTS documents_fts_new;"); !rc) {
+            return rc;
+        }
+
+        if (auto rc = db.execute(R"(
+            CREATE VIRTUAL TABLE documents_fts_new USING fts5(
+                content,
+                title,
+                tokenize='porter unicode61 tokenchars ''_-'''
+            );
+        )");
+            !rc) {
+            return rc;
+        }
+
+        {
+            constexpr std::int64_t kChunk = 5000;
+            std::int64_t lastDocId = std::numeric_limits<std::int64_t>::min();
+
+            auto insStmtRes = db.prepare(R"(
+                INSERT OR REPLACE INTO documents_fts_new (rowid, content, title)
+                SELECT d.id,
+                       COALESCE(dc.content_text, ''),
+                       COALESCE(d.file_name, '')
+                FROM documents d
+                JOIN document_content dc ON dc.document_id = d.id
+                WHERE d.content_extracted = 1
+                  AND dc.content_text IS NOT NULL
+                  AND length(dc.content_text) > 0
+                  AND d.id > ?
+                  AND d.id <= ?
+                ORDER BY d.id
+            )");
+            if (!insStmtRes)
+                return insStmtRes.error();
+            auto insStmt = std::move(insStmtRes).value();
+
+            auto maxIdStmtRes = db.prepare(R"(
+                SELECT MAX(id) FROM (
+                    SELECT d.id
+                    FROM documents d
+                    JOIN document_content dc ON dc.document_id = d.id
+                    WHERE d.content_extracted = 1
+                      AND dc.content_text IS NOT NULL
+                      AND length(dc.content_text) > 0
+                      AND d.id > ?
+                    ORDER BY d.id
+                    LIMIT ?
+                )
+            )");
+            if (!maxIdStmtRes)
+                return maxIdStmtRes.error();
+            auto maxIdStmt = std::move(maxIdStmtRes).value();
+
+            while (true) {
+                if (auto r = maxIdStmt.reset(); !r)
+                    return r;
+                if (auto b1 = maxIdStmt.bind(1, lastDocId); !b1)
+                    return b1;
+                if (auto b2 = maxIdStmt.bind(2, kChunk); !b2)
+                    return b2;
+                auto step = maxIdStmt.step();
+                if (!step)
+                    return step.error();
+                if (!step.value() || maxIdStmt.isNull(0)) {
+                    break;
+                }
+                const std::int64_t nextLastDocId = maxIdStmt.getInt64(0);
+                if (auto r = maxIdStmt.reset(); !r)
+                    return r;
+
+                auto chunkRc = db.transaction([&]() -> Result<void> {
+                    if (auto r = insStmt.reset(); !r)
+                        return r;
+                    if (auto b1 = insStmt.bind(1, lastDocId); !b1)
+                        return b1;
+                    if (auto b2 = insStmt.bind(2, nextLastDocId); !b2)
+                        return b2;
+                    return insStmt.execute();
+                });
+                if (!chunkRc) {
+                    return chunkRc;
+                }
+                lastDocId = nextLastDocId;
+            }
+        }
+
+        if (auto rc = db.execute("BEGIN IMMEDIATE;"); !rc) {
+            return rc;
+        }
+        auto dropRc = db.execute("DROP TABLE IF EXISTS documents_fts;");
+        if (!dropRc) {
+            (void)db.execute("ROLLBACK;");
+            return dropRc;
+        }
+        auto renameRc = db.execute("ALTER TABLE documents_fts_new RENAME TO documents_fts;");
+        if (!renameRc) {
+            (void)db.execute("ROLLBACK;");
+            return renameRc;
+        }
+        if (auto rc = db.execute("COMMIT;"); !rc) {
+            (void)db.execute("ROLLBACK;");
+            return rc;
+        }
+
+        db.clearStatementCache();
+        return {};
+    };
+
     return m;
 }
 

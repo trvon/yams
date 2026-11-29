@@ -313,6 +313,8 @@ private:
     static Migration addDocumentExpiresAtColumn();
     // Version 50: Add sort indexes on document_path_heads for top-K list pushdown.
     static Migration addDocumentPathHeadsSortIndexes();
+    // Version 51: Convert documents_fts to contentless-delete FTS5 (drops documents_fts_content).
+    static Migration convertDocumentsFtsToContentless();
 };
 
 /**
