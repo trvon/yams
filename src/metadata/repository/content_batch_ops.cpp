@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "content_codec.hpp"
 #include "metadata_write_helpers.hpp"
 #include "result_helpers.hpp"
 #include "transaction_helpers.hpp"
@@ -46,6 +47,10 @@ public:
         int64_t documentId = 0;
         std::string sanitizedTitle;
         std::string sanitizedContent;
+        std::string storedContentText;
+        std::vector<std::byte> storedContentBlob;
+        int contentEncoding{repository::kContentEncodingPlain};
+        int64_t contentLength{0};
         std::string boostedContent;
         std::string extractionMethod;
         std::string language;
@@ -174,6 +179,12 @@ public:
                                        : 0;
             prepared.boostedContent.append(prepared.sanitizedContent.substr(
                 0, std::min(bodySpace, prepared.sanitizedContent.size())));
+
+            prepared.contentLength = static_cast<int64_t>(prepared.sanitizedContent.size());
+            auto encoded = repository::encodeContentForStorage(prepared.sanitizedContent);
+            prepared.storedContentText = std::move(encoded.contentText);
+            prepared.storedContentBlob = std::move(encoded.contentBlob);
+            prepared.contentEncoding = encoded.encoding;
         }
         addElapsedUs(phaseTimings.prepareInputUs, prepareStart, collectTiming);
         return preparedEntries;
@@ -249,13 +260,15 @@ public:
         YAMS_TRY_UNWRAP(contentStmtResult, db.prepareCached(R"(
                 INSERT INTO document_content (
                     document_id, content_text, content_length,
-                    extraction_method, language
-                ) VALUES (?, ?, ?, ?, ?)
+                    extraction_method, language, content_blob, content_encoding
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(document_id) DO UPDATE SET
                     content_text = excluded.content_text,
                     content_length = excluded.content_length,
                     extraction_method = excluded.extraction_method,
-                    language = excluded.language
+                    language = excluded.language,
+                    content_blob = excluded.content_blob,
+                    content_encoding = excluded.content_encoding
             )"));
         auto& contentStmt = *contentStmtResult;
 
@@ -269,10 +282,27 @@ public:
               AND NOT EXISTS (
                 SELECT 1 FROM document_content
                 WHERE document_id = document_embeddings_status.document_id
-                  AND content_text IS ? AND extraction_method IS ? AND language IS ?
+                  AND content_text IS ?
+                  AND content_blob IS ?
+                  AND content_encoding IS ?
+                  AND extraction_method IS ?
+                  AND language IS ?
               )
         )"));
         auto& invalidateStmt = *invalidateStmtResult;
+
+        YAMS_TRY_UNWRAP(invalidateLegacyDerivationStmtResult, db.prepareCached(R"(
+            UPDATE document_embedding_derivations
+            SET generation = lower(hex(randomblob(16))), completed = 0
+            WHERE document_id = ?
+              AND EXISTS (
+                SELECT 1 FROM document_content
+                WHERE document_id = document_embedding_derivations.document_id
+                  AND content_encoding = 0
+                  AND (content_text IS NOT ? OR extraction_method IS NOT ? OR language IS NOT ?)
+              )
+        )"));
+        auto& invalidateLegacyDerivationStmt = *invalidateLegacyDerivationStmtResult;
 
         std::optional<CachedStatement> ftsStmtOpt;
         if (hasFts5) {
@@ -311,15 +341,42 @@ public:
                 const auto phaseStart = std::chrono::steady_clock::now();
                 YAMS_TRY(invalidateStmt.reset());
                 YAMS_TRY(invalidateStmt.clearBindings());
-                YAMS_TRY(invalidateStmt.bindAll(entry.documentId, entry.sanitizedContent,
-                                                entry.extractionMethod, entry.language));
+                YAMS_TRY(invalidateStmt.bind(1, entry.documentId));
+                YAMS_TRY(invalidateStmt.bind(2, entry.storedContentText));
+                if (entry.storedContentBlob.empty()) {
+                    YAMS_TRY(invalidateStmt.bind(3, nullptr));
+                } else {
+                    YAMS_TRY(invalidateStmt.bind(
+                        3, std::span<const std::byte>(entry.storedContentBlob)));
+                }
+                YAMS_TRY(invalidateStmt.bind(4, entry.contentEncoding));
+                YAMS_TRY(invalidateStmt.bind(5, entry.extractionMethod));
+                YAMS_TRY(invalidateStmt.bind(6, entry.language));
                 YAMS_TRY(invalidateStmt.execute());
                 writes.delta.invalidatedEmbeddings += static_cast<uint64_t>(db.changes());
+                if (entry.contentEncoding != repository::kContentEncodingPlain) {
+                    YAMS_TRY(invalidateLegacyDerivationStmt.reset());
+                    YAMS_TRY(invalidateLegacyDerivationStmt.clearBindings());
+                    YAMS_TRY(invalidateLegacyDerivationStmt.bind(1, entry.documentId));
+                    YAMS_TRY(invalidateLegacyDerivationStmt.bind(2, entry.sanitizedContent));
+                    YAMS_TRY(invalidateLegacyDerivationStmt.bind(3, entry.extractionMethod));
+                    YAMS_TRY(invalidateLegacyDerivationStmt.bind(4, entry.language));
+                    YAMS_TRY(invalidateLegacyDerivationStmt.execute());
+                }
                 YAMS_TRY(contentStmt.reset());
                 YAMS_TRY(contentStmt.clearBindings());
-                YAMS_TRY(contentStmt.bindAll(entry.documentId, entry.sanitizedContent,
-                                             static_cast<int64_t>(entry.sanitizedContent.length()),
-                                             entry.extractionMethod, entry.language));
+                YAMS_TRY(contentStmt.bind(1, entry.documentId));
+                YAMS_TRY(contentStmt.bind(2, entry.storedContentText));
+                YAMS_TRY(contentStmt.bind(3, entry.contentLength));
+                YAMS_TRY(contentStmt.bind(4, entry.extractionMethod));
+                YAMS_TRY(contentStmt.bind(5, entry.language));
+                if (entry.storedContentBlob.empty()) {
+                    YAMS_TRY(contentStmt.bind(6, nullptr));
+                } else {
+                    YAMS_TRY(
+                        contentStmt.bind(6, std::span<const std::byte>(entry.storedContentBlob)));
+                }
+                YAMS_TRY(contentStmt.bind(7, entry.contentEncoding));
                 YAMS_TRY(contentStmt.execute());
                 ++phaseTimings.contentUpserts;
                 addElapsedUs(phaseTimings.contentUpsertUs, phaseStart, collectTiming);
@@ -695,9 +752,9 @@ MetadataRepository::batchGetContent(const std::vector<int64_t>& documentIds) {
 
     return executeReadQuery<std::unordered_map<int64_t, DocumentContent>>(
         [&](Database& db) -> Result<std::unordered_map<int64_t, DocumentContent>> {
-            std::string sql =
-                "SELECT document_id, content_text, content_length, extraction_method, language "
-                "FROM document_content WHERE document_id IN ";
+            std::string sql = "SELECT document_id, content_text, content_length, "
+                              "extraction_method, language, content_blob, content_encoding "
+                              "FROM document_content WHERE document_id IN ";
             sql += buildPlaceholderList(documentIds.size());
 
             auto stmtResult = db.prepare(sql);
@@ -726,10 +783,19 @@ MetadataRepository::batchGetContent(const std::vector<int64_t>& documentIds) {
                 DocumentContent content;
                 int64_t docId = stmt.getInt64(0);
                 content.documentId = docId;
-                content.contentText = stmt.getString(1);
+                std::string storedText = stmt.getString(1);
                 content.contentLength = stmt.getInt64(2);
                 content.extractionMethod = stmt.getString(3);
                 content.language = stmt.getString(4);
+                const int encoding = stmt.getInt(6);
+                if (encoding != repository::kContentEncodingPlain) {
+                    const auto blob = stmt.getBlob(5);
+                    YAMS_TRY_UNWRAP(
+                        decoded, repository::decodeContentFromStorage(storedText, blob, encoding));
+                    content.contentText = std::move(decoded);
+                } else {
+                    content.contentText = std::move(storedText);
+                }
                 result[docId] = std::move(content);
             }
 
@@ -747,10 +813,56 @@ MetadataRepository::batchGetContentPreview(const std::vector<int64_t>& documentI
     const int effectiveMaxChars = std::max(1, maxChars);
     (void)maxDocs;
     const std::vector<int64_t>& effectiveIds = documentIds;
+    // Every valid UTF-8 code point is at most 4 bytes, so <= kContentInlinePreviewBytes / 4 chars
+    // is guaranteed to fit inside the inline preview without ever touching content_blob.
+    const bool useInlinePreviewFastPath =
+        static_cast<std::size_t>(effectiveMaxChars) <= (repository::kContentInlinePreviewBytes / 4);
 
     return executeReadQuery<std::unordered_map<int64_t, std::string>>(
         [&](Database& db) -> Result<std::unordered_map<int64_t, std::string>> {
-            std::string sql = "SELECT document_id, substr(content_text, 1, ?) "
+            if (useInlinePreviewFastPath) {
+                std::string sql = "SELECT document_id, substr(content_text, 1, ?) "
+                                  "FROM document_content WHERE document_id IN ";
+                sql += buildPlaceholderList(effectiveIds.size());
+
+                auto stmtResult = db.prepare(sql);
+                if (!stmtResult) {
+                    return stmtResult.error();
+                }
+
+                Statement stmt = std::move(stmtResult).value();
+
+                if (auto bindResult = stmt.bind(1, effectiveMaxChars); !bindResult) {
+                    return bindResult.error();
+                }
+
+                if (auto bindResult = bindDocumentIdList(stmt, 2, effectiveIds); !bindResult) {
+                    return bindResult.error();
+                }
+
+                std::unordered_map<int64_t, std::string> result;
+
+                while (true) {
+                    auto stepResult = stmt.step();
+                    if (!stepResult) {
+                        return stepResult.error();
+                    }
+
+                    if (!stepResult.value()) {
+                        break;
+                    }
+
+                    int64_t docId = stmt.getInt64(0);
+                    result[docId] = stmt.getString(1);
+                }
+
+                return result;
+            }
+
+            std::string sql = "SELECT document_id, substr(content_text, 1, ?), "
+                              "CASE WHEN content_encoding != 0 AND length(content_text) < ? "
+                              "     THEN content_blob ELSE NULL END, "
+                              "content_encoding "
                               "FROM document_content WHERE document_id IN ";
             sql += buildPlaceholderList(effectiveIds.size());
 
@@ -760,29 +872,37 @@ MetadataRepository::batchGetContentPreview(const std::vector<int64_t>& documentI
             }
 
             Statement stmt = std::move(stmtResult).value();
-
             if (auto bindResult = stmt.bind(1, effectiveMaxChars); !bindResult) {
                 return bindResult.error();
             }
-
-            if (auto bindResult = bindDocumentIdList(stmt, 2, effectiveIds); !bindResult) {
+            if (auto bindResult = stmt.bind(2, effectiveMaxChars); !bindResult) {
+                return bindResult.error();
+            }
+            if (auto bindResult = bindDocumentIdList(stmt, 3, effectiveIds); !bindResult) {
                 return bindResult.error();
             }
 
             std::unordered_map<int64_t, std::string> result;
-
             while (true) {
                 auto stepResult = stmt.step();
                 if (!stepResult) {
                     return stepResult.error();
                 }
-
                 if (!stepResult.value()) {
                     break;
                 }
 
-                int64_t docId = stmt.getInt64(0);
-                result[docId] = stmt.getString(1);
+                const int64_t docId = stmt.getInt64(0);
+                std::string preview = stmt.getString(1);
+                const int encoding = stmt.getInt(3);
+                if (encoding != repository::kContentEncodingPlain && !stmt.isNull(2)) {
+                    const auto blob = stmt.getBlob(2);
+                    YAMS_TRY_UNWRAP(decoded,
+                                    repository::decodeContentFromStorage(preview, blob, encoding));
+                    preview = std::string(repository::truncateUtf8Chars(
+                        decoded, static_cast<std::size_t>(effectiveMaxChars)));
+                }
+                result[docId] = std::move(preview);
             }
 
             return result;
@@ -862,6 +982,8 @@ MetadataRepository::batchGetDocumentsWithContentPreview(const std::vector<std::s
     }
 
     const int effectiveMaxChars = std::max(1, maxPreviewChars);
+    const bool useInlinePreviewFastPath =
+        static_cast<std::size_t>(effectiveMaxChars) <= (repository::kContentInlinePreviewBytes / 4);
 
     return executeReadQuery<std::unordered_map<std::string, std::pair<DocumentInfo, std::string>>>(
         [&](Database& db)
@@ -869,11 +991,19 @@ MetadataRepository::batchGetDocumentsWithContentPreview(const std::vector<std::s
             std::string sql =
                 "SELECT d.id, d.file_path, d.file_name, d.file_extension, d.file_size, "
                 "d.sha256_hash, d.mime_type, d.created_time, d.modified_time, d.indexed_time, "
-                "d.content_extracted, d.extraction_status, d.extraction_error, "
-                "COALESCE(substr(dc.content_text, 1, ?), '') "
-                "FROM documents d "
-                "LEFT JOIN document_content dc ON dc.document_id = d.id "
-                "WHERE d.sha256_hash IN ";
+                "d.content_extracted, d.extraction_status, d.extraction_error, ";
+            if (useInlinePreviewFastPath) {
+                sql += "COALESCE(substr(dc.content_text, 1, ?), '') ";
+            } else {
+                sql += "COALESCE(substr(dc.content_text, 1, ?), ''), "
+                       "CASE WHEN COALESCE(dc.content_encoding, 0) != 0 "
+                       "          AND length(COALESCE(dc.content_text, '')) < ? "
+                       "     THEN dc.content_blob ELSE NULL END, "
+                       "COALESCE(dc.content_encoding, 0) ";
+            }
+            sql += "FROM documents d "
+                   "LEFT JOIN document_content dc ON dc.document_id = d.id "
+                   "WHERE d.sha256_hash IN ";
             sql += buildPlaceholderList(hashes.size());
 
             auto stmtResult = db.prepare(sql);
@@ -886,8 +1016,16 @@ MetadataRepository::batchGetDocumentsWithContentPreview(const std::vector<std::s
             if (auto bindResult = stmt.bind(1, effectiveMaxChars); !bindResult) {
                 return bindResult.error();
             }
+            int bindOffset = 2;
+            if (!useInlinePreviewFastPath) {
+                if (auto bindResult = stmt.bind(2, effectiveMaxChars); !bindResult) {
+                    return bindResult.error();
+                }
+                bindOffset = 3;
+            }
             for (size_t i = 0; i < hashes.size(); ++i) {
-                if (auto bindResult = stmt.bind(static_cast<int>(i + 2), hashes[i]); !bindResult) {
+                if (auto bindResult = stmt.bind(static_cast<int>(i) + bindOffset, hashes[i]);
+                    !bindResult) {
                     return bindResult.error();
                 }
             }
@@ -919,6 +1057,16 @@ MetadataRepository::batchGetDocumentsWithContentPreview(const std::vector<std::s
                 info.extractionError = stmt.getString(12);
 
                 std::string preview = stmt.getString(13);
+                if (!useInlinePreviewFastPath) {
+                    const int encoding = stmt.getInt(15);
+                    if (encoding != repository::kContentEncodingPlain && !stmt.isNull(14)) {
+                        const auto blob = stmt.getBlob(14);
+                        YAMS_TRY_UNWRAP(
+                            decoded, repository::decodeContentFromStorage(preview, blob, encoding));
+                        preview = std::string(repository::truncateUtf8Chars(
+                            decoded, static_cast<std::size_t>(effectiveMaxChars)));
+                    }
+                }
                 std::string hashKey = info.sha256Hash;
                 result[hashKey] = std::make_pair(std::move(info), std::move(preview));
             }
@@ -935,6 +1083,8 @@ MetadataRepository::batchGetDocumentsWithContentPreviewByIds(
     }
 
     const int effectiveMaxChars = std::max(1, maxPreviewChars);
+    const bool useInlinePreviewFastPath =
+        static_cast<std::size_t>(effectiveMaxChars) <= (repository::kContentInlinePreviewBytes / 4);
     constexpr size_t kChunkSize = 500; // Well below SQLite's 999 bind-parameter limit.
 
     return executeReadQuery<std::unordered_map<int64_t, std::pair<DocumentInfo, std::string>>>(
@@ -948,11 +1098,19 @@ MetadataRepository::batchGetDocumentsWithContentPreviewByIds(
                 std::string sql =
                     "SELECT d.id, d.file_path, d.file_name, d.file_extension, d.file_size, "
                     "d.sha256_hash, d.mime_type, d.created_time, d.modified_time, d.indexed_time, "
-                    "d.content_extracted, d.extraction_status, d.extraction_error, "
-                    "COALESCE(substr(dc.content_text, 1, ?), '') "
-                    "FROM documents d "
-                    "LEFT JOIN document_content dc ON dc.document_id = d.id "
-                    "WHERE d.id IN ";
+                    "d.content_extracted, d.extraction_status, d.extraction_error, ";
+                if (useInlinePreviewFastPath) {
+                    sql += "COALESCE(substr(dc.content_text, 1, ?), '') ";
+                } else {
+                    sql += "COALESCE(substr(dc.content_text, 1, ?), ''), "
+                           "CASE WHEN COALESCE(dc.content_encoding, 0) != 0 "
+                           "          AND length(COALESCE(dc.content_text, '')) < ? "
+                           "     THEN dc.content_blob ELSE NULL END, "
+                           "COALESCE(dc.content_encoding, 0) ";
+                }
+                sql += "FROM documents d "
+                       "LEFT JOIN document_content dc ON dc.document_id = d.id "
+                       "WHERE d.id IN ";
                 sql += buildPlaceholderList(count);
 
                 auto stmtResult = db.prepare(sql);
@@ -964,9 +1122,16 @@ MetadataRepository::batchGetDocumentsWithContentPreviewByIds(
                 if (auto bindResult = stmt.bind(1, effectiveMaxChars); !bindResult) {
                     return bindResult.error();
                 }
+                int bindOffset = 2;
+                if (!useInlinePreviewFastPath) {
+                    if (auto bindResult = stmt.bind(2, effectiveMaxChars); !bindResult) {
+                        return bindResult.error();
+                    }
+                    bindOffset = 3;
+                }
                 for (size_t i = 0; i < count; ++i) {
                     if (auto bindResult =
-                            stmt.bind(static_cast<int>(i + 2), documentIds[offset + i]);
+                            stmt.bind(static_cast<int>(i) + bindOffset, documentIds[offset + i]);
                         !bindResult) {
                         return bindResult.error();
                     }
@@ -997,6 +1162,16 @@ MetadataRepository::batchGetDocumentsWithContentPreviewByIds(
                     info.extractionError = stmt.getString(12);
 
                     std::string preview = stmt.getString(13);
+                    if (!useInlinePreviewFastPath) {
+                        const int encoding = stmt.getInt(15);
+                        if (encoding != repository::kContentEncodingPlain && !stmt.isNull(14)) {
+                            const auto blob = stmt.getBlob(14);
+                            YAMS_TRY_UNWRAP(decoded, repository::decodeContentFromStorage(
+                                                         preview, blob, encoding));
+                            preview = std::string(repository::truncateUtf8Chars(
+                                decoded, static_cast<std::size_t>(effectiveMaxChars)));
+                        }
+                    }
                     const int64_t idKey = info.id;
                     result[idKey] = std::make_pair(std::move(info), std::move(preview));
                 }
@@ -1004,6 +1179,155 @@ MetadataRepository::batchGetDocumentsWithContentPreviewByIds(
 
             return result;
         });
+}
+
+Result<MetadataRepository::ContentCompressionStats>
+MetadataRepository::compressUncompressedContent(std::size_t batchSize,
+                                                const std::function<bool()>& cancelRequested) {
+    YAMS_ZONE_SCOPED_N("MetadataRepo::compressUncompressedContent");
+    const std::size_t effectiveBatchSize = std::max<std::size_t>(1, batchSize);
+    ContentCompressionStats stats;
+
+    struct RowCandidate {
+        int64_t documentId{0};
+        std::string contentText;
+    };
+
+    struct EncodedUpdate {
+        int64_t documentId{0};
+        std::string originalContentText;
+        std::uint64_t rawBytes{0};
+        repository::EncodedContent encoded;
+    };
+
+    struct BatchDelta {
+        std::size_t rowsCompressed{0};
+        std::uint64_t bytesBefore{0};
+        std::uint64_t bytesAfter{0};
+    };
+
+    int64_t lastDocId = std::numeric_limits<int64_t>::min();
+    while (true) {
+        if (cancelRequested && cancelRequested()) {
+            stats.cancelled = true;
+            break;
+        }
+
+        auto batchRes = executeReadQuery<std::vector<RowCandidate>>(
+            [&](Database& db) -> Result<std::vector<RowCandidate>> {
+                YAMS_TRY_UNWRAP(stmt, db.prepareCached(R"(
+                    SELECT document_id, content_text
+                    FROM document_content
+                    WHERE document_id > ?
+                      AND content_encoding = 0
+                      AND length(CAST(content_text AS BLOB)) > ?
+                    ORDER BY document_id
+                    LIMIT ?
+                )"));
+                YAMS_TRY(stmt->bind(1, lastDocId));
+                YAMS_TRY(
+                    stmt->bind(2, static_cast<int64_t>(repository::kContentInlinePreviewBytes)));
+                YAMS_TRY(stmt->bind(3, static_cast<int64_t>(effectiveBatchSize)));
+
+                std::vector<RowCandidate> rows;
+                rows.reserve(effectiveBatchSize);
+                while (true) {
+                    YAMS_TRY_UNWRAP(hasRow, stmt->step());
+                    if (!hasRow) {
+                        break;
+                    }
+                    RowCandidate row;
+                    row.documentId = stmt->getInt64(0);
+                    row.contentText = stmt->getString(1);
+                    rows.push_back(std::move(row));
+                }
+                return rows;
+            });
+        if (!batchRes) {
+            return batchRes.error();
+        }
+        auto& rows = batchRes.value();
+        if (rows.empty()) {
+            break;
+        }
+
+        lastDocId = rows.back().documentId;
+        stats.rowsScanned += rows.size();
+
+        std::vector<EncodedUpdate> updates;
+        updates.reserve(rows.size());
+        for (auto& row : rows) {
+            if (cancelRequested && cancelRequested()) {
+                stats.cancelled = true;
+                break;
+            }
+            auto encoded = repository::encodeContentForStorage(row.contentText);
+            if (encoded.encoding == repository::kContentEncodingZstd) {
+                EncodedUpdate upd;
+                upd.documentId = row.documentId;
+                upd.rawBytes = static_cast<std::uint64_t>(row.contentText.size());
+                upd.originalContentText = std::move(row.contentText);
+                upd.encoded = std::move(encoded);
+                updates.push_back(std::move(upd));
+            }
+        }
+
+        if (!updates.empty()) {
+            auto writeRes = executeWriteQuery<BatchDelta>([&](Database& db) -> Result<BatchDelta> {
+                YAMS_TRY(beginTransaction(db));
+                bool committed = false;
+                auto rollback = scope_exit([&] {
+                    if (!committed) {
+                        rollbackIgnoringErrors(db);
+                    }
+                });
+
+                YAMS_TRY_UNWRAP(stmt, db.prepareCached(R"(
+                    UPDATE document_content
+                    SET content_text = ?,
+                        content_blob = ?,
+                        content_encoding = 1
+                    WHERE document_id = ?
+                      AND content_encoding = 0
+                      AND content_text IS ?
+                )"));
+
+                BatchDelta delta;
+                for (const auto& upd : updates) {
+                    YAMS_TRY(stmt->reset());
+                    YAMS_TRY(stmt->clearBindings());
+                    YAMS_TRY(stmt->bind(1, upd.encoded.contentText));
+                    YAMS_TRY(stmt->bind(2, std::span<const std::byte>(upd.encoded.contentBlob)));
+                    YAMS_TRY(stmt->bind(3, upd.documentId));
+                    YAMS_TRY(stmt->bind(4, upd.originalContentText));
+                    YAMS_TRY(stmt->execute());
+                    if (db.changes() > 0) {
+                        ++delta.rowsCompressed;
+                        delta.bytesBefore += upd.rawBytes;
+                        delta.bytesAfter += static_cast<std::uint64_t>(
+                            upd.encoded.contentText.size() + upd.encoded.contentBlob.size());
+                    }
+                }
+
+                YAMS_TRY(ContentBatchOps::commitTransaction(db));
+                committed = true;
+                rollback.dismiss();
+                return delta;
+            });
+            if (!writeRes) {
+                return writeRes.error();
+            }
+            stats.rowsCompressed += writeRes.value().rowsCompressed;
+            stats.bytesBefore += writeRes.value().bytesBefore;
+            stats.bytesAfter += writeRes.value().bytesAfter;
+        }
+
+        if (stats.cancelled || rows.size() < effectiveBatchSize) {
+            break;
+        }
+    }
+
+    return stats;
 }
 
 } // namespace yams::metadata

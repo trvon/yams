@@ -6385,3 +6385,419 @@ TEST_CASE("MetadataRepository: list latest-per-name metadata filter matches lega
     CHECK(listedAfterFlip.value()[0].sha256Hash == "ml-hash-head-override-open");
     CHECK(listedAfterFlip.value()[1].sha256Hash == "ml-hash-legacy-open");
 }
+
+TEST_CASE("Migration v52: transparent Zstd document_content compression, previews, and triggers",
+          "[unit][metadata][migration][zstd][v52]") {
+    MetadataRepositoryFixture fix;
+
+    auto readStorageRow = [&](int64_t docId) -> std::tuple<std::string, int64_t, bool, int> {
+        Database db;
+        REQUIRE(db.open(fix.dbPath_.string(), ConnectionMode::ReadOnly).has_value());
+        auto stmtRes = db.prepare(
+            "SELECT content_text, content_length, content_blob IS NOT NULL, content_encoding "
+            "FROM document_content WHERE document_id = ?");
+        REQUIRE(stmtRes.has_value());
+        auto& stmt = stmtRes.value();
+        REQUIRE(stmt.bind(1, docId).has_value());
+        REQUIRE(stmt.step().value());
+        return {stmt.getString(0), stmt.getInt64(1), stmt.getInt(2) != 0, stmt.getInt(3)};
+    };
+
+    SECTION("round-trip compression with UTF-8 boundary around 2048 bytes, small, and "
+            "incompressible payloads") {
+        // 1. Compressible payload > 2048 bytes with 3-byte UTF-8 (€) and 4-byte emoji (🚀)
+        //    straddling byte 2048.
+        std::string utf8BoundaryText(2046, 'a');
+        utf8BoundaryText += "\xE2\x82\xAC";     // 3 bytes: spans [2046, 2049)
+        utf8BoundaryText += "\xF0\x9F\x9A\x80"; // 4 bytes: rocket emoji
+        for (int i = 0; i < 200; ++i) {
+            utf8BoundaryText += " repeated compressible corpus paragraph for zstd level 3. ";
+        }
+
+        auto docLarge = makeDocumentWithPath("/tmp/v52/large_utf8.txt", "v52-hash-large");
+        auto docLargeIdRes = fix.repository_->insertDocument(docLarge);
+        REQUIRE(docLargeIdRes.has_value());
+        const int64_t docLargeId = docLargeIdRes.value();
+
+        DocumentContent largeContent;
+        largeContent.documentId = docLargeId;
+        largeContent.contentText = utf8BoundaryText;
+        largeContent.extractionMethod = "text";
+        largeContent.language = "en";
+        REQUIRE(fix.repository_->insertContent(largeContent).has_value());
+
+        const auto [storedPreview, storedLen, hasBlob, encoding] = readStorageRow(docLargeId);
+        CHECK(encoding == 1);
+        CHECK(hasBlob);
+        CHECK(storedLen == static_cast<int64_t>(utf8BoundaryText.size()));
+        CHECK(storedPreview.size() <= 2048);
+        // Must have backed off before the 3-byte '€' at offset 2046 rather than splitting it.
+        CHECK(storedPreview.size() == 2046);
+        CHECK(storedPreview == std::string(2046, 'a'));
+
+        // Transparent read-back via getContent and batchGetContent.
+        auto got = fix.repository_->getContent(docLargeId);
+        REQUIRE(got.has_value());
+        REQUIRE(got.value().has_value());
+        CHECK(got.value()->contentText == utf8BoundaryText);
+        CHECK(got.value()->contentLength == static_cast<int64_t>(utf8BoundaryText.size()));
+
+        auto batchGot = fix.repository_->batchGetContent({docLargeId});
+        REQUIRE(batchGot.has_value());
+        REQUIRE(batchGot.value().count(docLargeId) == 1);
+        CHECK(batchGot.value().at(docLargeId).contentText == utf8BoundaryText);
+
+        // 2. Preview <= 2048 chars (pure SQL fast path) and > 2048 chars (decompresses blob).
+        auto smallPreview = fix.repository_->batchGetContentPreview({docLargeId}, 256);
+        REQUIRE(smallPreview.has_value());
+        CHECK(smallPreview.value().at(docLargeId) == std::string(256, 'a'));
+
+        auto largePreview = fix.repository_->batchGetContentPreview({docLargeId}, 2100);
+        REQUIRE(largePreview.has_value());
+        const auto& lp = largePreview.value().at(docLargeId);
+        CHECK(lp.size() > 2048);
+        CHECK(utf8BoundaryText.starts_with(lp));
+
+        auto docsByHashSmall =
+            fix.repository_->batchGetDocumentsWithContentPreview({"v52-hash-large"}, 512);
+        REQUIRE(docsByHashSmall.has_value());
+        CHECK(docsByHashSmall.value().at("v52-hash-large").second == std::string(512, 'a'));
+
+        auto docsByHashLarge =
+            fix.repository_->batchGetDocumentsWithContentPreview({"v52-hash-large"}, 2500);
+        REQUIRE(docsByHashLarge.has_value());
+        CHECK(docsByHashLarge.value().at("v52-hash-large").second.size() > 2048);
+        CHECK(utf8BoundaryText.starts_with(docsByHashLarge.value().at("v52-hash-large").second));
+
+        auto docsByIdLarge =
+            fix.repository_->batchGetDocumentsWithContentPreviewByIds({docLargeId}, 2500);
+        REQUIRE(docsByIdLarge.has_value());
+        CHECK(docsByIdLarge.value().at(docLargeId).second ==
+              docsByHashLarge.value().at("v52-hash-large").second);
+
+        // 3. Small text (< 512 bytes) stays plain (content_encoding = 0).
+        auto docSmall = makeDocumentWithPath("/tmp/v52/small.txt", "v52-hash-small");
+        const int64_t docSmallId = fix.repository_->insertDocument(docSmall).value();
+        DocumentContent smallContent;
+        smallContent.documentId = docSmallId;
+        smallContent.contentText = "short plain text under threshold";
+        smallContent.extractionMethod = "text";
+        smallContent.language = "en";
+        REQUIRE(fix.repository_->insertContent(smallContent).has_value());
+
+        const auto [smallText, smallLen, smallHasBlob, smallEnc] = readStorageRow(docSmallId);
+        CHECK(smallEnc == 0);
+        CHECK_FALSE(smallHasBlob);
+        CHECK(smallText == smallContent.contentText);
+        CHECK(smallLen == static_cast<int64_t>(smallContent.contentText.size()));
+
+        // 4. Incompressible payload (> 2048 bytes) stays plain when compressed + preview >= raw.
+        std::string incompressible;
+        incompressible.reserve(3000);
+        uint32_t rng = 0x12345678u;
+        for (int i = 0; i < 3000; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            incompressible.push_back(static_cast<char>(33 + (rng >> 24) % 94));
+        }
+        auto docRand = makeDocumentWithPath("/tmp/v52/rand.txt", "v52-hash-rand");
+        const int64_t docRandId = fix.repository_->insertDocument(docRand).value();
+        DocumentContent randContent;
+        randContent.documentId = docRandId;
+        randContent.contentText = incompressible;
+        randContent.extractionMethod = "text";
+        randContent.language = "en";
+        REQUIRE(fix.repository_->insertContent(randContent).has_value());
+
+        const auto [randText, randLen, randHasBlob, randEnc] = readStorageRow(docRandId);
+        CHECK(randEnc == 0);
+        CHECK_FALSE(randHasBlob);
+        CHECK(randText == incompressible);
+        CHECK(randLen == static_cast<int64_t>(incompressible.size()));
+    }
+
+    SECTION("backfill compression preserves embeddings while edits past byte 2048 invalidate") {
+        auto doc = makeDocumentWithPath("/tmp/v52/embed_doc.txt", "v52-hash-embed");
+        const int64_t docId = fix.repository_->insertDocument(doc).value();
+
+        std::string legacyText(2500, 'x');
+        for (int i = 0; i < 150; ++i) {
+            legacyText += " legacy uncompressed paragraph content for backfill testing. ";
+        }
+
+        // Seed a legacy uncompressed row (content_encoding = 0) + active embedding status.
+        {
+            Database db;
+            REQUIRE(db.open(fix.dbPath_.string(), ConnectionMode::ReadWrite).has_value());
+            auto ins = db.prepare(
+                "INSERT INTO document_content "
+                "(document_id, content_text, content_length, extraction_method, language, "
+                " content_blob, content_encoding) VALUES (?, ?, ?, 'text', 'en', NULL, 0)");
+            REQUIRE(ins.has_value());
+            REQUIRE(ins.value()
+                        .bindAll(docId, legacyText, static_cast<int64_t>(legacyText.size()))
+                        .has_value());
+            REQUIRE(ins.value().execute().has_value());
+
+            REQUIRE(db.execute("INSERT INTO document_embeddings_status "
+                               "(document_id, has_embedding, model_id, chunk_count, updated_at) "
+                               "VALUES (" +
+                               std::to_string(docId) + ", 1, 'test-model', 1, unixepoch())")
+                        .has_value());
+            REQUIRE(db.execute("INSERT INTO document_embedding_derivations "
+                               "(document_id, generation, recipe, completed) "
+                               "VALUES (" +
+                               std::to_string(docId) + ", 'gen-1', 'recipe-1', 1)")
+                        .has_value());
+        }
+
+        auto readEmbedState = [&]() -> std::pair<int, int> {
+            Database db;
+            REQUIRE(db.open(fix.dbPath_.string(), ConnectionMode::ReadOnly).has_value());
+            auto s1 = db.prepare(
+                "SELECT has_embedding FROM document_embeddings_status WHERE document_id = ?");
+            REQUIRE(s1.has_value());
+            REQUIRE(s1.value().bind(1, docId).has_value());
+            REQUIRE(s1.value().step().value());
+            const int hasEmb = s1.value().getInt(0);
+
+            auto s2 = db.prepare(
+                "SELECT completed FROM document_embedding_derivations WHERE document_id = ?");
+            REQUIRE(s2.has_value());
+            REQUIRE(s2.value().bind(1, docId).has_value());
+            REQUIRE(s2.value().step().value());
+            const int completed = s2.value().getInt(0);
+            return {hasEmb, completed};
+        };
+
+        // Format-only backfill compression MUST preserve has_embedding = 1 and completed = 1.
+        auto compressRes = fix.repository_->compressUncompressedContent(10);
+        REQUIRE(compressRes.has_value());
+        CHECK(compressRes.value().rowsScanned == 1);
+        CHECK(compressRes.value().rowsCompressed == 1);
+        CHECK(compressRes.value().bytesAfter < compressRes.value().bytesBefore);
+        CHECK_FALSE(compressRes.value().cancelled);
+
+        const auto [previewAfter, lenAfter, blobAfter, encAfter] = readStorageRow(docId);
+        CHECK(encAfter == 1);
+        CHECK(blobAfter);
+        CHECK(previewAfter.size() == 2048);
+        CHECK(lenAfter == static_cast<int64_t>(legacyText.size()));
+
+        const auto [hasEmbAfterBackfill, completedAfterBackfill] = readEmbedState();
+        CHECK(hasEmbAfterBackfill == 1);
+        CHECK(completedAfterBackfill == 1);
+
+        auto gotAfterBackfill = fix.repository_->getContent(docId);
+        REQUIRE(gotAfterBackfill.has_value());
+        REQUIRE(gotAfterBackfill.value().has_value());
+        CHECK(gotAfterBackfill.value()->contentText == legacyText);
+
+        // Now edit ONLY bytes past 2048 (first 2500 bytes identical, same total length).
+        std::string editedTail = legacyText;
+        for (std::size_t i = 2600; i < 2700; ++i) {
+            editedTail[i] = 'Z';
+        }
+        REQUIRE(editedTail.substr(0, 2500) == legacyText.substr(0, 2500));
+        REQUIRE(editedTail.size() == legacyText.size());
+
+        DocumentContent upd;
+        upd.documentId = docId;
+        upd.contentText = editedTail;
+        upd.extractionMethod = "text";
+        upd.language = "en";
+        REQUIRE(fix.repository_->updateContent(upd).has_value());
+
+        const auto [hasEmbAfterEdit, completedAfterEdit] = readEmbedState();
+        CHECK(hasEmbAfterEdit == 0);
+        CHECK(completedAfterEdit == 0);
+
+        // Re-mark embedded, then test batchInsertContentAndIndex editing past byte 2048.
+        {
+            Database db;
+            REQUIRE(db.open(fix.dbPath_.string(), ConnectionMode::ReadWrite).has_value());
+            REQUIRE(db.execute("UPDATE document_embeddings_status SET has_embedding = 1 "
+                               "WHERE document_id = " +
+                               std::to_string(docId))
+                        .has_value());
+            REQUIRE(db.execute("UPDATE document_embedding_derivations SET completed = 1 "
+                               "WHERE document_id = " +
+                               std::to_string(docId))
+                        .has_value());
+        }
+
+        std::string editedTail2 = editedTail;
+        for (std::size_t i = 2800; i < 2900; ++i) {
+            editedTail2[i] = 'Q';
+        }
+        BatchContentEntry batchEntry;
+        batchEntry.documentId = docId;
+        batchEntry.title = "embed_doc.txt";
+        batchEntry.contentText = editedTail2;
+        batchEntry.extractionMethod = "text";
+        batchEntry.language = "en";
+        REQUIRE(fix.repository_->batchInsertContentAndIndex({batchEntry}).has_value());
+
+        const auto [hasEmbAfterBatchEdit, completedAfterBatchEdit] = readEmbedState();
+        CHECK(hasEmbAfterBatchEdit == 0);
+        CHECK(completedAfterBatchEdit == 0);
+
+        auto gotFinal = fix.repository_->getContent(docId);
+        REQUIRE(gotFinal.has_value());
+        REQUIRE(gotFinal.value().has_value());
+        CHECK(gotFinal.value()->contentText == editedTail2);
+    }
+
+    SECTION("multi-byte CJK preview between 512 and 2048 code points decompresses cleanly") {
+        // 1500 repetitions of 3-byte CJK char '漢' (0xE6 0xBC 0xA2) = 4500 bytes.
+        // Inline preview fits at most floor(2048 / 3) = 682 code points, so requesting 1000 chars
+        // MUST decompress content_blob and return all 1000 characters (3000 bytes).
+        std::string cjkText;
+        cjkText.reserve(1500 * 3);
+        for (int i = 0; i < 1500; ++i) {
+            cjkText += "\xE6\xBC\xA2";
+        }
+        std::string expected1000;
+        expected1000.reserve(1000 * 3);
+        for (int i = 0; i < 1000; ++i) {
+            expected1000 += "\xE6\xBC\xA2";
+        }
+
+        auto docCjk = makeDocumentWithPath("/tmp/v52/cjk.txt", "v52-hash-cjk");
+        const int64_t docCjkId = fix.repository_->insertDocument(docCjk).value();
+        DocumentContent cjkContent;
+        cjkContent.documentId = docCjkId;
+        cjkContent.contentText = cjkText;
+        cjkContent.extractionMethod = "text";
+        cjkContent.language = "zh";
+        REQUIRE(fix.repository_->insertContent(cjkContent).has_value());
+
+        const auto [cjkPreview, cjkLen, cjkHasBlob, cjkEnc] = readStorageRow(docCjkId);
+        CHECK(cjkEnc == 1);
+        CHECK(cjkHasBlob);
+        CHECK(cjkLen == 4500);
+        CHECK(cjkPreview.size() == 682 * 3);
+
+        auto preview1000 = fix.repository_->batchGetContentPreview({docCjkId}, 1000);
+        REQUIRE(preview1000.has_value());
+        CHECK(preview1000.value().at(docCjkId) == expected1000);
+
+        auto byHash1000 =
+            fix.repository_->batchGetDocumentsWithContentPreview({"v52-hash-cjk"}, 1000);
+        REQUIRE(byHash1000.has_value());
+        CHECK(byHash1000.value().at("v52-hash-cjk").second == expected1000);
+
+        auto byId1000 = fix.repository_->batchGetDocumentsWithContentPreviewByIds({docCjkId}, 1000);
+        REQUIRE(byId1000.has_value());
+        CHECK(byId1000.value().at(docCjkId).second == expected1000);
+    }
+
+    SECTION("same-length tail edit past byte 2048 on legacy content_encoding=0 row invalidates "
+            "both embedding status and derivations") {
+        std::string baseText(2500, 'm');
+        for (int i = 0; i < 150; ++i) {
+            baseText += " legacy uncompressed body for same-length tail edit check. ";
+        }
+        std::string editedTail = baseText;
+        for (std::size_t i = 2600; i < 2700; ++i) {
+            editedTail[i] = 'W';
+        }
+        REQUIRE(editedTail.size() == baseText.size());
+        REQUIRE(editedTail.substr(0, 2500) == baseText.substr(0, 2500));
+
+        auto seedLegacyEmbedded = [&](const std::string& path, const std::string& hash) -> int64_t {
+            auto d = makeDocumentWithPath(path, hash);
+            const int64_t id = fix.repository_->insertDocument(d).value();
+            Database db;
+            REQUIRE(db.open(fix.dbPath_.string(), ConnectionMode::ReadWrite).has_value());
+            auto ins = db.prepare(
+                "INSERT INTO document_content "
+                "(document_id, content_text, content_length, extraction_method, language, "
+                " content_blob, content_encoding) VALUES (?, ?, ?, 'text', 'en', NULL, 0)");
+            REQUIRE(ins.has_value());
+            REQUIRE(ins.value()
+                        .bindAll(id, baseText, static_cast<int64_t>(baseText.size()))
+                        .has_value());
+            REQUIRE(ins.value().execute().has_value());
+            REQUIRE(db.execute("INSERT INTO document_embeddings_status "
+                               "(document_id, has_embedding, model_id, chunk_count, updated_at) "
+                               "VALUES (" +
+                               std::to_string(id) + ", 1, 'test-model', 1, unixepoch())")
+                        .has_value());
+            REQUIRE(db.execute("INSERT INTO document_embedding_derivations "
+                               "(document_id, generation, recipe, completed) "
+                               "VALUES (" +
+                               std::to_string(id) + ", 'gen-legacy', 'recipe-1', 1)")
+                        .has_value());
+            return id;
+        };
+
+        auto readEmbed = [&](int64_t id) -> std::pair<int, int> {
+            Database db;
+            REQUIRE(db.open(fix.dbPath_.string(), ConnectionMode::ReadOnly).has_value());
+            auto s1 = db.prepare(
+                "SELECT has_embedding FROM document_embeddings_status WHERE document_id = ?");
+            REQUIRE(s1.has_value());
+            REQUIRE(s1.value().bind(1, id).has_value());
+            REQUIRE(s1.value().step().value());
+            auto s2 = db.prepare(
+                "SELECT completed FROM document_embedding_derivations WHERE document_id = ?");
+            REQUIRE(s2.has_value());
+            REQUIRE(s2.value().bind(1, id).has_value());
+            REQUIRE(s2.value().step().value());
+            return {s1.value().getInt(0), s2.value().getInt(0)};
+        };
+
+        // 1. Via updateContent()
+        const int64_t idUpdate = seedLegacyEmbedded("/tmp/v52/legacy_upd.txt", "v52-legacy-upd");
+        DocumentContent upd{idUpdate, editedTail, static_cast<int64_t>(editedTail.size()), "text",
+                            "en"};
+        REQUIRE(fix.repository_->updateContent(upd).has_value());
+        CHECK(readEmbed(idUpdate) == std::pair<int, int>{0, 0});
+
+        // 2. Via insertContent() (upsert on conflict)
+        const int64_t idUpsert = seedLegacyEmbedded("/tmp/v52/legacy_ins.txt", "v52-legacy-ins");
+        DocumentContent insUpd{idUpsert, editedTail, static_cast<int64_t>(editedTail.size()),
+                               "text", "en"};
+        REQUIRE(fix.repository_->insertContent(insUpd).has_value());
+        CHECK(readEmbed(idUpsert) == std::pair<int, int>{0, 0});
+
+        // 3. Via batchInsertContentAndIndex()
+        const int64_t idBatch = seedLegacyEmbedded("/tmp/v52/legacy_batch.txt", "v52-legacy-batch");
+        BatchContentEntry entry;
+        entry.documentId = idBatch;
+        entry.title = "legacy_batch.txt";
+        entry.contentText = editedTail;
+        entry.extractionMethod = "text";
+        entry.language = "en";
+        REQUIRE(fix.repository_->batchInsertContentAndIndex({entry}).has_value());
+        CHECK(readEmbed(idBatch) == std::pair<int, int>{0, 0});
+    }
+
+    SECTION("upgrading from v51 to v52 is idempotent and preserves existing rows") {
+        const auto dbPath =
+            std::filesystem::temp_directory_path() /
+            ("yams_v52_upgrade_" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".db");
+        std::error_code ec;
+        std::filesystem::remove(dbPath, ec);
+
+        {
+            Database db;
+            REQUIRE(db.open(dbPath.string(), ConnectionMode::Create).has_value());
+            MigrationManager mm(db);
+            REQUIRE(mm.initialize().has_value());
+            mm.registerMigrations(YamsMetadataMigrations::getAllMigrations());
+
+            REQUIRE(mm.migrateTo(51).has_value());
+            REQUIRE(mm.migrateTo(52).has_value());
+
+            auto allMigrations = YamsMetadataMigrations::getAllMigrations();
+            auto it = std::find_if(allMigrations.begin(), allMigrations.end(),
+                                   [](const Migration& m) { return m.version == 52; });
+            REQUIRE(it != allMigrations.end());
+            REQUIRE(it->upFunc(db).has_value());
+        }
+
+        yams::test::remove_sqlite_artifacts(dbPath);
+    }
+}

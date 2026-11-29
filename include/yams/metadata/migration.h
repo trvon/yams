@@ -315,6 +315,8 @@ private:
     static Migration addDocumentPathHeadsSortIndexes();
     // Version 51: Convert documents_fts to contentless-delete FTS5 (drops documents_fts_content).
     static Migration convertDocumentsFtsToContentless();
+    // Version 52: Add transparent Zstd content_blob + content_encoding columns to document_content.
+    static Migration addCompressedDocumentContentColumns();
 };
 
 /**

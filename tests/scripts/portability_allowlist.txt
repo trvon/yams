@@ -83,7 +83,7 @@ src/metadata/database.cpp:29:portability/env-read # reviewed raw environment rea
 src/metadata/database.cpp:490:portability/path-cstr # std::string filename, not filesystem::path
 src/metadata/metadata_repository.cpp:309:portability/env-read # reviewed raw environment read
 src/metadata/metadata_repository.cpp:1643:portability/env-read # reviewed raw environment read
-src/metadata/migration.cpp:1601:portability/env-read # reviewed raw environment read
+src/metadata/migration.cpp:1604:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:115:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:129:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:146:portability/env-read # reviewed raw environment read
