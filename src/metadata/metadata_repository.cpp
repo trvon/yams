@@ -2358,6 +2358,11 @@ MetadataRepository::queryDocumentsForListProjection(const DocumentQueryOptions& 
 
                 auto opts = options;
                 opts.containsUsesFts = useFts;
+                std::vector<std::pair<std::string, std::string>> pushedMetadataFilters;
+                if (opts.usePathLocations && !opts.metadataFilters.empty()) {
+                    pushedMetadataFilters = std::move(opts.metadataFilters);
+                    opts.metadataFilters.clear();
+                }
                 std::vector<std::string> conditions;
                 std::vector<BindParam> params;
                 appendDocumentQueryFilters(opts, joinFtsForContains, hasPathIndexing_, conditions,
@@ -2390,8 +2395,9 @@ MetadataRepository::queryDocumentsForListProjection(const DocumentQueryOptions& 
                 if (opts.usePathLocations) {
                     const std::size_t baseConditions =
                         (!opts.includeExpired && hasExpiresAt_) ? 1U : 0U;
-                    const bool unfilteredForTopK =
-                        (conditions.size() == baseConditions) && !joinFtsForContains;
+                    const bool unfilteredForTopK = (conditions.size() == baseConditions) &&
+                                                   !joinFtsForContains &&
+                                                   pushedMetadataFilters.empty();
                     int topKLimit = 0;
                     if (unfilteredForTopK && opts.limit > 0 &&
                         (opts.orderByIndexedDesc || opts.orderByNameAsc)) {
@@ -2401,9 +2407,18 @@ MetadataRepository::queryDocumentsForListProjection(const DocumentQueryOptions& 
                             topKLimit = static_cast<int>(combined);
                         }
                     }
-                    sql.insert(0, repository::documentPathQueryCte(
-                                      opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_,
-                                      topKLimit, opts.orderByIndexedDesc, opts.orderByNameAsc));
+                    std::vector<BindParam> cteParams;
+                    sql.insert(0,
+                               repository::documentPathQueryCte(
+                                   opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_,
+                                   topKLimit, opts.orderByIndexedDesc, opts.orderByNameAsc,
+                                   pushedMetadataFilters.empty() ? nullptr : &pushedMetadataFilters,
+                                   pushedMetadataFilters.empty() ? nullptr : &cteParams));
+                    if (!cteParams.empty()) {
+                        cteParams.insert(cteParams.end(), std::make_move_iterator(params.begin()),
+                                         std::make_move_iterator(params.end()));
+                        params = std::move(cteParams);
+                    }
                 }
                 return executePreparedVectorQuery<ListDocumentProjection>(
                     db, sql, params,

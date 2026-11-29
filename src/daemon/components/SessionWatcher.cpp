@@ -491,6 +491,8 @@ SessionWatcher::ScanOutcome SessionWatcher::scan(app::services::IIndexingService
         // The file is gone, so every document stored at this path is stale. Without force,
         // a path indexed more than once ("Multiple documents match") could never be removed.
         request.force = true;
+        // Exact-path lookup only: avoid full-table LIKE scans and sibling-basename over-deletion.
+        request.exactPathOnly = true;
         auto deleted = documents->deleteByName(request);
         std::string failure;
         if (!deleted) {

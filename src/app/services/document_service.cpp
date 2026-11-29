@@ -888,6 +888,25 @@ private:
             return std::vector<DeleteTarget>{std::move(target)};
         }
 
+        if (req.exactPathOnly) {
+            if (req.name.empty()) {
+                return std::vector<DeleteTarget>{};
+            }
+            auto document = ctx_.metadataRepo->findDocumentByExactPath(req.name);
+            if (!document) {
+                return document.error();
+            }
+            auto& currentDocument = document.value();
+            if (!currentDocument) {
+                return Error{ErrorCode::NotFound, "Document path not indexed: " + req.name};
+            }
+            DeleteTarget target;
+            target.doc = std::move(*currentDocument);
+            target.hash = target.doc->sha256Hash;
+            target.name = target.doc->filePath;
+            return std::vector<DeleteTarget>{std::move(target)};
+        }
+
         DocumentResolver<metadata::IMetadataRepository> resolver(*ctx_.metadataRepo);
         DocumentResolver<metadata::IMetadataRepository>::ResolveOptions resolveOpts;
         resolveOpts.tryHashPrefix = true;
@@ -3358,6 +3377,7 @@ public:
 
         std::size_t count = 0;
         std::vector<std::string> errors;
+        bool pathMetadataSyncedInCas = false;
 
         std::unordered_set<std::string> currentTagSet;
         if (!req.removeTags.empty()) {
@@ -3418,6 +3438,7 @@ public:
                     return Error{ErrorCode::InternalError, "Failed to apply metadata batch: " +
                                                                metadataResult.error().message};
                 }
+                pathMetadataSyncedInCas = true;
             } else if (!metadataEntries.empty()) {
                 metadata::MetadataOpScope metadataScope("app_document_update_metadata");
                 auto metadataResult = ctx_.metadataRepo->setMetadataBatch(metadataEntries);
@@ -3538,18 +3559,28 @@ public:
 
         // Path-aware tag and metadata filters read each location's own metadata, which is
         // authoritative there; mirror the update onto every live location of the document.
+        // When setMetadataBatchCas already synced all updates atomically in-transaction, only
+        // unapplied removeTags (absent from canonical metadata) still need location mirroring.
         {
             std::vector<std::pair<std::string, std::optional<std::string>>> locationChanges;
-            for (const auto& [k, v] : req.keyValues)
-                locationChanges.emplace_back(k, v);
-            for (const auto& p : req.pairs) {
-                if (const auto pos = p.find('='); pos != std::string::npos)
-                    locationChanges.emplace_back(p.substr(0, pos), p.substr(pos + 1));
+            if (!pathMetadataSyncedInCas) {
+                for (const auto& [k, v] : req.keyValues)
+                    locationChanges.emplace_back(k, v);
+                for (const auto& p : req.pairs) {
+                    if (const auto pos = p.find('='); pos != std::string::npos)
+                        locationChanges.emplace_back(p.substr(0, pos), p.substr(pos + 1));
+                }
+                for (const auto& tag : req.addTags)
+                    locationChanges.emplace_back("tag:" + tag, tag);
+                for (const auto& tag : req.removeTags)
+                    locationChanges.emplace_back("tag:" + tag, std::nullopt);
+            } else {
+                for (const auto& tag : req.removeTags) {
+                    if (!currentTagSet.contains(tag)) {
+                        locationChanges.emplace_back("tag:" + tag, std::nullopt);
+                    }
+                }
             }
-            for (const auto& tag : req.addTags)
-                locationChanges.emplace_back("tag:" + tag, tag);
-            for (const auto& tag : req.removeTags)
-                locationChanges.emplace_back("tag:" + tag, std::nullopt);
             if (!locationChanges.empty()) {
                 if (auto mirrored =
                         ctx_.metadataRepo->applyDocumentPathMetadata(target.id, locationChanges);

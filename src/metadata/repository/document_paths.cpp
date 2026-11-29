@@ -11,12 +11,64 @@
 namespace yams::metadata {
 namespace repository {
 
-std::string documentPathQueryCte(bool currentOnly, bool includeExpired, bool hasExpiresAt,
-                                 int topKLimit, bool orderByIndexedDesc, bool orderByNameAsc) {
+namespace {
+
+bool isSafeJsonPathKey(std::string_view key) {
+    if (key.empty()) {
+        return false;
+    }
+    for (unsigned char c : key) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == ':' ||
+                        c == '/';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void appendJsonMetadataFilter(std::string& sql, std::vector<BindParam>& params,
+                              std::string_view jsonExpr, const std::string& key,
+                              const std::string& value) {
+    if (isSafeJsonPathKey(key)) {
+        sql += " AND json_extract(";
+        sql += jsonExpr;
+        sql += ", ?) = ?";
+        addTextParam(params, "$.\"" + key + "\"");
+        addTextParam(params, value);
+    } else {
+        sql += " AND EXISTS (SELECT 1 FROM json_each(";
+        sql += jsonExpr;
+        sql += ") je WHERE je.key = ? AND je.value = ?)";
+        addTextParam(params, key);
+        addTextParam(params, value);
+    }
+}
+
+void appendTableMetadataFilter(std::string& sql, std::vector<BindParam>& params,
+                               std::string_view docIdExpr, const std::string& key,
+                               const std::string& value) {
+    sql += " AND ";
+    sql += docIdExpr;
+    sql += " IN (SELECT m.document_id FROM metadata m WHERE m.key = ? AND m.value = ?)";
+    addTextParam(params, key);
+    addTextParam(params, value);
+}
+
+} // namespace
+
+std::string
+documentPathQueryCte(bool currentOnly, bool includeExpired, bool hasExpiresAt, int topKLimit,
+                     bool orderByIndexedDesc, bool orderByNameAsc,
+                     const std::vector<std::pair<std::string, std::string>>* metadataFilters,
+                     std::vector<BindParam>* cteParams) {
     // The leading columns intentionally shadow the content row's canonical path
     // columns. Consumers select explicit column names, never SELECT *.
     const bool filterExpired = hasExpiresAt && !includeExpired;
     const bool pushTopK = topKLimit > 0 && (orderByIndexedDesc || orderByNameAsc);
+    const bool pushMeta =
+        metadataFilters != nullptr && !metadataFilters->empty() && cteParams != nullptr;
     const std::string limitStr = pushTopK ? (" LIMIT " + std::to_string(topKLimit)) : std::string{};
     const std::string headOrder =
         !pushTopK ? std::string{}
@@ -48,6 +100,11 @@ std::string documentPathQueryCte(bool currentOnly, bool includeExpired, bool has
         branch1 +=
             " AND (d.expires_at IS NULL OR d.expires_at > CAST(strftime('%s', 'now') AS INTEGER))";
     }
+    if (pushMeta) {
+        for (const auto& [key, value] : *metadataFilters) {
+            appendJsonMetadataFilter(branch1, *cteParams, "h.metadata_json", key, value);
+        }
+    }
 
     std::string branch2 = R"(
             SELECT d.file_path, d.file_name, d.file_extension, d.modified_time,
@@ -59,6 +116,11 @@ std::string documentPathQueryCte(bool currentOnly, bool includeExpired, bool has
     if (filterExpired) {
         branch2 +=
             " AND (d.expires_at IS NULL OR d.expires_at > CAST(strftime('%s', 'now') AS INTEGER))";
+    }
+    if (pushMeta) {
+        for (const auto& [key, value] : *metadataFilters) {
+            appendTableMetadataFilter(branch2, *cteParams, "d.id", key, value);
+        }
     }
     if (currentOnly) {
         branch2 += R"(
@@ -95,6 +157,11 @@ std::string documentPathQueryCte(bool currentOnly, bool includeExpired, bool has
             branch3 += " AND (d.expires_at IS NULL OR d.expires_at > CAST(strftime('%s', 'now') AS "
                        "INTEGER))";
         }
+        if (pushMeta) {
+            for (const auto& [key, value] : *metadataFilters) {
+                appendTableMetadataFilter(branch3, *cteParams, "d.id", key, value);
+            }
+        }
         sql += " UNION ALL " + wrapBranch(std::move(branch3), docOrder);
     }
     sql += ") ";
@@ -104,7 +171,8 @@ std::string documentPathQueryCte(bool currentOnly, bool includeExpired, bool has
 Result<void> upsertDocumentPathHeadInTransaction(
     Database& db, const DocumentInfo& info, int64_t documentId,
     const std::vector<std::pair<std::string, MetadataValue>>* metadata,
-    const PathDerivedValues& derived) {
+    const PathDerivedValues& derived, const ExistingPathHead* knownHead,
+    bool skipLegacyVersionLookup) {
     static constexpr const char* kPrevSql =
         "SELECT document_id, revision, deleted FROM document_path_heads "
         "WHERE file_path = ?";
@@ -127,22 +195,39 @@ Result<void> upsertDocumentPathHeadInTransaction(
             metadata_json = excluded.metadata_json, deleted = 0
     )";
 
-    YAMS_TRY_UNWRAP(prevStmt, db.prepareCached(kPrevSql));
-    YAMS_TRY_UNWRAP(legacyStmt, db.prepareCached(kLegacySql));
-    YAMS_TRY_UNWRAP(upsertStmt, db.prepareCached(kUpsertSql));
-
-    prevStmt->reset();
-    prevStmt->clearBindings();
-    YAMS_TRY(prevStmt->bind(1, derived.normalizedPath));
-    YAMS_TRY_UNWRAP(found, prevStmt->step());
     int64_t revision = 1;
-    if (found) {
-        revision = prevStmt->getInt64(1);
-        if (prevStmt->getInt64(0) != documentId || prevStmt->getInt(2) != 0)
-            ++revision;
+    bool found = false;
+    int64_t prevDocId = 0;
+    int64_t prevRevision = 0;
+    bool prevDeleted = false;
+
+    if (knownHead != nullptr) {
+        found = knownHead->exists;
+        prevDocId = knownHead->documentId;
+        prevRevision = knownHead->revision;
+        prevDeleted = knownHead->deleted;
     } else {
+        YAMS_TRY_UNWRAP(prevStmt, db.prepareCached(kPrevSql));
+        prevStmt->reset();
+        prevStmt->clearBindings();
+        YAMS_TRY(prevStmt->bind(1, derived.normalizedPath));
+        YAMS_TRY_UNWRAP(hasRow, prevStmt->step());
+        if (hasRow) {
+            found = true;
+            prevDocId = prevStmt->getInt64(0);
+            prevRevision = prevStmt->getInt64(1);
+            prevDeleted = prevStmt->getInt(2) != 0;
+        }
+    }
+
+    if (found) {
+        revision = prevRevision;
+        if (prevDocId != documentId || prevDeleted)
+            ++revision;
+    } else if (!skipLegacyVersionLookup) {
         // Adopt a canonical legacy series without resetting its version.
         // An alias must not inherit another path's revision counter.
+        YAMS_TRY_UNWRAP(legacyStmt, db.prepareCached(kLegacySql));
         legacyStmt->reset();
         legacyStmt->clearBindings();
         YAMS_TRY(legacyStmt->bindAll(documentId, derived.normalizedPath));
@@ -161,6 +246,7 @@ Result<void> upsertDocumentPathHeadInTransaction(
     values["is_latest"] = "1";
     const auto encoded = values.dump();
 
+    YAMS_TRY_UNWRAP(upsertStmt, db.prepareCached(kUpsertSql));
     upsertStmt->reset();
     upsertStmt->clearBindings();
     YAMS_TRY(upsertStmt->bindAll(
@@ -172,6 +258,51 @@ Result<void> upsertDocumentPathHeadInTransaction(
         info.indexedTime.time_since_epoch().count(), info.modifiedTime.time_since_epoch().count(),
         encoded));
     return upsertStmt->execute();
+}
+
+Result<void> applyDocumentPathMetadataInTransaction(
+    Database& db, int64_t documentId,
+    const std::vector<std::pair<std::string, std::optional<std::string>>>& changes) {
+    if (changes.empty()) {
+        return {};
+    }
+    static constexpr const char* kSelectSql =
+        "SELECT file_path, metadata_json FROM document_path_heads "
+        "WHERE document_id = ? AND deleted = 0";
+    static constexpr const char* kUpdateSql =
+        "UPDATE document_path_heads SET metadata_json = ? WHERE file_path = ?";
+
+    YAMS_TRY_UNWRAP(selectStmt, db.prepareCached(kSelectSql));
+    YAMS_TRY(selectStmt->reset());
+    YAMS_TRY(selectStmt->clearBindings());
+    YAMS_TRY(selectStmt->bind(1, documentId));
+    std::vector<std::pair<std::string, std::string>> rows;
+    while (true) {
+        YAMS_TRY_UNWRAP(row, selectStmt->step());
+        if (!row)
+            break;
+        rows.emplace_back(selectStmt->getString(0), selectStmt->getString(1));
+    }
+    if (rows.empty()) {
+        return {};
+    }
+    YAMS_TRY_UNWRAP(updateStmt, db.prepareCached(kUpdateSql));
+    for (auto& [path, encoded] : rows) {
+        auto values = nlohmann::json::parse(encoded, nullptr, false);
+        if (!values.is_object())
+            return Error{ErrorCode::InvalidData, "Invalid per-path metadata for " + path};
+        for (const auto& [key, value] : changes) {
+            if (value)
+                values[key] = *value;
+            else
+                values.erase(key);
+        }
+        YAMS_TRY(updateStmt->reset());
+        YAMS_TRY(updateStmt->clearBindings());
+        YAMS_TRY(updateStmt->bindAll(values.dump(), path));
+        YAMS_TRY(updateStmt->execute());
+    }
+    return Result<void>{};
 }
 
 } // namespace repository
@@ -362,36 +493,7 @@ Result<void> MetadataRepository::applyDocumentPathMetadata(
         return {};
     auto result = executeQuery<void>([&](Database& db) -> Result<void> {
         return db.transaction([&]() -> Result<void> {
-            auto select = db.prepare("SELECT file_path, metadata_json FROM document_path_heads "
-                                     "WHERE document_id = ? AND deleted = 0");
-            if (!select)
-                return select.error();
-            YAMS_TRY(select.value().bind(1, documentId));
-            std::vector<std::pair<std::string, std::string>> rows;
-            while (true) {
-                YAMS_TRY_UNWRAP(row, select.value().step());
-                if (!row)
-                    break;
-                rows.emplace_back(select.value().getString(0), select.value().getString(1));
-            }
-            for (auto& [path, encoded] : rows) {
-                auto values = nlohmann::json::parse(encoded, nullptr, false);
-                if (!values.is_object())
-                    return Error{ErrorCode::InvalidData, "Invalid per-path metadata for " + path};
-                for (const auto& [key, value] : changes) {
-                    if (value)
-                        values[key] = *value;
-                    else
-                        values.erase(key);
-                }
-                auto update = db.prepare(
-                    "UPDATE document_path_heads SET metadata_json = ? WHERE file_path = ?");
-                if (!update)
-                    return update.error();
-                YAMS_TRY(update.value().bindAll(values.dump(), path));
-                YAMS_TRY(update.value().execute());
-            }
-            return Result<void>{};
+            return repository::applyDocumentPathMetadataInTransaction(db, documentId, changes);
         });
     });
     if (result)
