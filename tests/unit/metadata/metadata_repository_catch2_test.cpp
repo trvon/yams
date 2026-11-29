@@ -6892,3 +6892,117 @@ TEST_CASE("MetadataRepository shared-hash expires_at never expires permanent doc
         CHECK(*afterShorter.value()->expiresAt == longExpiry);
     }
 }
+
+TEST_CASE("MetadataRepository::countDocuments matches filtered queryDocuments",
+          "[metadata][repository][count][catch2]") {
+    MetadataRepositoryFixture fix;
+
+    auto makeDoc = [](const std::string& path, const std::string& name, const std::string& mime,
+                      const std::string& hash) {
+        DocumentInfo doc;
+        doc.filePath = path;
+        doc.fileName = name;
+        doc.fileExtension = ".txt";
+        doc.fileSize = 42;
+        doc.sha256Hash = hash;
+        doc.mimeType = mime;
+        const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+        doc.createdTime = now;
+        doc.modifiedTime = now;
+        doc.indexedTime = now;
+        populatePathDerivedFields(doc);
+        return doc;
+    };
+
+    auto id1 = fix.repository_->insertDocumentWithMetadata(
+        makeDoc("/docs/alpha.txt", "alpha.txt", "text/plain", std::string(64, '1')),
+        {{"tag:work", MetadataValue("work")},
+         {"tag:urgent", MetadataValue("urgent")},
+         {"owner", MetadataValue("alice")}});
+    REQUIRE(id1.has_value());
+
+    auto id2 = fix.repository_->insertDocumentWithMetadata(
+        makeDoc("/docs/beta.md", "beta.md", "text/markdown", std::string(64, '2')),
+        {{"tag:work", MetadataValue("work")}, {"owner", MetadataValue("bob")}});
+    REQUIRE(id2.has_value());
+
+    auto id3 = fix.repository_->insertDocumentWithMetadata(
+        makeDoc("/notes/gamma.txt", "gamma.txt", "text/plain", std::string(64, '3')),
+        {{"tag:personal", MetadataValue("personal")}, {"owner", MetadataValue("alice")}});
+    REQUIRE(id3.has_value());
+
+    // Add a second version at the same path /docs/alpha.txt to test currentPathsOnly
+    auto id4 = fix.repository_->insertDocumentWithMetadata(
+        makeDoc("/docs/alpha.txt", "alpha.txt", "text/plain", std::string(64, '4')),
+        {{"tag:work", MetadataValue("work")}, {"owner", MetadataValue("alice")}});
+    REQUIRE(id4.has_value());
+
+    auto checkMatchesQuery = [&](const DocumentQueryOptions& opts) {
+        auto fullOpts = opts;
+        fullOpts.limit = 0;
+        fullOpts.offset = 0;
+        auto docsRes = fix.repository_->queryDocuments(fullOpts);
+        REQUIRE(docsRes.has_value());
+
+        auto pagedOpts = opts;
+        pagedOpts.limit = 1;
+        pagedOpts.offset = 1;
+        auto countRes = fix.repository_->countDocuments(pagedOpts);
+        REQUIRE(countRes.has_value());
+        CHECK(countRes.value() == static_cast<int64_t>(docsRes.value().size()));
+        return countRes.value();
+    };
+
+    SECTION("Unfiltered and path prefix") {
+        DocumentQueryOptions all;
+        CHECK(checkMatchesQuery(all) >= 4);
+
+        DocumentQueryOptions prefix;
+        prefix.pathPrefix = "/docs";
+        prefix.prefixIsDirectory = true;
+        CHECK(checkMatchesQuery(prefix) == 3);
+    }
+
+    SECTION("MIME filter") {
+        DocumentQueryOptions mimeOpts;
+        mimeOpts.mimeType = "text/markdown";
+        CHECK(checkMatchesQuery(mimeOpts) == 1);
+    }
+
+    SECTION("Tag filters") {
+        DocumentQueryOptions oneTag;
+        oneTag.tags = {"work"};
+        CHECK(checkMatchesQuery(oneTag) == 3);
+
+        DocumentQueryOptions allTags;
+        allTags.tags = {"work", "urgent"};
+        CHECK(checkMatchesQuery(allTags) == 1);
+    }
+
+    SECTION("Metadata filters") {
+        DocumentQueryOptions metaOpts;
+        metaOpts.metadataFilters = {{"owner", "alice"}};
+        CHECK(checkMatchesQuery(metaOpts) == 3);
+    }
+
+    SECTION("Latest-per-name (currentPathsOnly)") {
+        DocumentQueryOptions latest;
+        latest.usePathLocations = true;
+        latest.currentPathsOnly = true;
+        latest.pathPrefix = "/docs";
+        latest.prefixIsDirectory = true;
+        CHECK(checkMatchesQuery(latest) == 2);
+    }
+
+    SECTION("Chunked documentIds (>350) deduplicates and sums across chunks") {
+        DocumentQueryOptions chunked;
+        chunked.usePathLocations = true;
+        chunked.documentIds.push_back(id1.value());
+        chunked.documentIds.push_back(id2.value());
+        chunked.documentIds.push_back(id1.value()); // duplicate
+        for (int64_t fakeId = 100000; fakeId < 100360; ++fakeId) {
+            chunked.documentIds.push_back(fakeId);
+        }
+        CHECK(checkMatchesQuery(chunked) == 2);
+    }
+}

@@ -3238,7 +3238,24 @@ public:
                        docs.end());
         }
 
-        const auto totalFound = usedQuery ? totalFoundApprox : docs.size();
+        std::size_t totalFound = usedQuery ? totalFoundApprox : docs.size();
+        if (usedQuery) {
+            if (queryOpts.limit > 0 || queryOpts.offset > 0) {
+                auto countOpts = queryOpts;
+                countOpts.limit = 0;
+                countOpts.offset = 0;
+                countOpts.orderByIndexedDesc = false;
+                countOpts.orderByNameAsc = false;
+                countOpts.orderByIdAsc = false;
+                if (auto countRes = ctx_.metadataRepo->countDocuments(countOpts); countRes) {
+                    totalFound = static_cast<std::size_t>(std::max<int64_t>(0, countRes.value()));
+                } else {
+                    totalFound = static_cast<std::size_t>(std::max(0, req.offset)) + docs.size();
+                }
+            } else {
+                totalFound = docs.size();
+            }
+        }
 
         // Pagination: offset, limit
         std::vector<metadata::DocumentInfo> page;
@@ -3262,6 +3279,8 @@ public:
         ListDocumentsResponse out;
         out.totalFound = totalFound;
         out.count = page.size();
+        out.hasMore =
+            (static_cast<std::size_t>(std::max(0, req.offset)) + page.size()) < out.totalFound;
         out.sortBy = req.sortBy;
         out.sortOrder = req.sortOrder;
         if (!req.pattern.empty())

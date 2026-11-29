@@ -100,6 +100,9 @@ public:
             ->default_val(262144)
             ->check(CLI::PositiveNumber);
         cmd->add_flag("-v,--verbose", verbose_, "Enable verbose output");
+        cmd->add_option("--format", format_, "Output format: text, json")
+            ->default_val("text")
+            ->check(CLI::IsMember({"text", "json"}));
         cmd->add_flag("--latest", getLatest_,
                       "Get the most recently indexed matching document (default when multiple "
                       "matches exist)");
@@ -118,6 +121,9 @@ public:
             ->check(CLI::Range(1, 5));
 
         cmd->callback([this]() {
+            if (format_ == "json" && cli_) {
+                cli_->setJsonOutput(true);
+            }
             auto result = execute();
             if (!result)
                 failCommand(result.error());
@@ -1112,6 +1118,7 @@ private:
     std::string name_;
     std::string target_;
     std::filesystem::path outputPath_;
+    std::string format_ = "text";
     bool verbose_ = false;
     bool getLatest_ = false;
     bool getOldest_ = false;

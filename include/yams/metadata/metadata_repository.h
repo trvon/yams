@@ -472,6 +472,12 @@ public:
     findDocumentByExactPath(const std::string& path) = 0;
     virtual Result<std::vector<DocumentInfo>>
     queryDocuments(const DocumentQueryOptions& options) = 0;
+    /// Count documents matching the given query options (ignoring limit/offset/order).
+    /// Defaults to NotSupported so mock implementations do not need to override.
+    virtual Result<int64_t> countDocuments(const DocumentQueryOptions& options) {
+        (void)options;
+        return Error{ErrorCode::NotSupported, "countDocuments not implemented"};
+    }
     /// Lightweight grep candidate query — returns only the 7 projected fields
     /// (id, file_path, file_size, sha256_hash, mime_type, content_extracted, indexed_time).
     /// Falls back to queryDocuments() by default for implementations that don't override.
@@ -943,6 +949,7 @@ public:
 
     Result<std::optional<DocumentInfo>> findDocumentByExactPath(const std::string& path) override;
     Result<std::vector<DocumentInfo>> queryDocuments(const DocumentQueryOptions& options) override;
+    Result<int64_t> countDocuments(const DocumentQueryOptions& options) override;
     Result<std::vector<GrepCandidateProjection>>
     queryDocumentsForGrepCandidates(const DocumentQueryOptions& options) override;
     Result<std::vector<ListDocumentProjection>>

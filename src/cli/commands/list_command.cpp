@@ -97,7 +97,8 @@ public:
             ->check(CLI::IsMember({"name", "size", "date", "hash"}));
 
         cmd->add_flag("--reverse,-r", reverse_, "Reverse sort order");
-        cmd->add_option("--limit,-n", limit_, "Limit number of results")->default_val(100);
+        cmd->add_option("--limit,-n", limit_, "Limit number of results (0 = unlimited)")
+            ->default_val(100);
         cmd->add_option("--offset", offset_, "Offset for pagination")->default_val(0);
         cmd->add_option("--recent", recentCount_,
                         "Show at most N most recent documents, one per line")
@@ -118,6 +119,8 @@ public:
         cmd->add_option("--snippet-length", snippetLength_, "Length of content snippets")
             ->default_val(50);
         cmd->add_flag("--no-snippets", noSnippets_, "Disable content previews");
+        cmd->add_flag("--compact", compact_,
+                      "Compact output: disable snippets and omit empty fields in JSON");
         cmd->add_option("--metadata-values", metadataValuesRaw_,
                         "Show unique metadata values with counts for keys (comma-separated)");
         cmd->add_option("--metadata-values-limit", metadataValuesLimit_,
@@ -197,7 +200,8 @@ public:
 
         cmd->callback([this]() {
             // Handle snippet flag logic
-            if (noSnippets_) {
+            if (compact_ || noSnippets_) {
+                noSnippets_ = true;
                 showSnippets_ = false;
             }
 
@@ -435,14 +439,18 @@ public:
                     effectiveFormat = "json";
                 }
 
+                const std::size_t effectiveOffset = static_cast<std::size_t>(std::max(0, offset_));
+                const std::size_t totalFound =
+                    std::max<std::size_t>(resp.totalCount, effectiveOffset + documents.size());
+
                 if (effectiveFormat == "json") {
-                    outputJson(documents);
+                    outputJson(documents, totalFound);
                 } else if (effectiveFormat == "csv") {
                     outputCsv(documents);
                 } else if (effectiveFormat == "minimal") {
                     outputMinimal(documents);
                 } else {
-                    outputTable(documents);
+                    outputTable(documents, totalFound);
                 }
 
                 return Result<void>();
@@ -1021,14 +1029,18 @@ private:
                 effectiveFormat = "json";
             }
 
+            const std::size_t effectiveOffset = static_cast<std::size_t>(std::max(0, offset_));
+            const std::size_t totalFound = std::max<std::size_t>(
+                serviceResponse.totalFound, effectiveOffset + documents.size());
+
             if (effectiveFormat == "json") {
-                outputJson(documents);
+                outputJson(documents, totalFound);
             } else if (effectiveFormat == "csv") {
                 outputCsv(documents);
             } else if (effectiveFormat == "minimal") {
                 outputMinimal(documents);
             } else {
-                outputTable(documents);
+                outputTable(documents, totalFound);
             }
 
             // If a concrete file path was provided, try to show a diff against indexed
@@ -1269,7 +1281,7 @@ private:
         return "[binary] no text preview";
     }
 
-    void outputTable(const std::vector<EnhancedDocumentInfo>& documents) {
+    void outputTable(const std::vector<EnhancedDocumentInfo>& documents, std::size_t totalFound) {
         if (documents.empty()) {
             std::cout << ui::colorize("No documents found.", ui::Ansi::DIM) << "\n";
             return;
@@ -1475,8 +1487,20 @@ private:
             }
         }
 
-        std::string total = "Total: " + std::to_string(documents.size()) + " document(s)";
-        std::cout << "\n" << ui::colorize(total, ui::Ansi::DIM) << "\n";
+        const std::size_t effectiveOffset = static_cast<std::size_t>(std::max(0, offset_));
+        const std::size_t effectiveTotal =
+            std::max<std::size_t>(totalFound, effectiveOffset + documents.size());
+        const bool hasMore = (effectiveOffset + documents.size()) < effectiveTotal;
+        if (hasMore) {
+            const std::size_t nextOffset = effectiveOffset + documents.size();
+            std::string hint = "Showing " + std::to_string(documents.size()) + " of " +
+                               std::to_string(effectiveTotal) + " documents (use --offset " +
+                               std::to_string(nextOffset) + " or --limit 0 for all)";
+            std::cout << "\n" << ui::colorize(hint, ui::Ansi::DIM) << "\n";
+        } else {
+            std::string total = "Total: " + std::to_string(documents.size()) + " document(s)";
+            std::cout << "\n" << ui::colorize(total, ui::Ansi::DIM) << "\n";
+        }
     }
 
     // Attempt to show a simple line diff between local file content and indexed content
@@ -1695,7 +1719,7 @@ private:
         std::cout << ui::colorize(total, ui::Ansi::DIM) << "\n";
     }
 
-    void outputJson(const std::vector<EnhancedDocumentInfo>& documents) {
+    void outputJson(const std::vector<EnhancedDocumentInfo>& documents, std::size_t totalFound) {
         json output;
         json docs = json::array();
 
@@ -1721,9 +1745,15 @@ private:
             d["relative_time"] = doc.getRelativeTime();
 
             if (doc.hasContent) {
-                d["content_snippet"] = doc.contentSnippet;
-                d["language"] = doc.language;
-                d["extraction_method"] = doc.extractionMethod;
+                if (!compact_ || !doc.contentSnippet.empty()) {
+                    d["content_snippet"] = doc.contentSnippet;
+                }
+                if (!compact_ || !doc.language.empty()) {
+                    d["language"] = doc.language;
+                }
+                if (!compact_ || !doc.extractionMethod.empty()) {
+                    d["extraction_method"] = doc.extractionMethod;
+                }
             }
 
             json metadata_obj = json::object();
@@ -1733,14 +1763,28 @@ private:
                 }
                 metadata_obj[key] = value.value;
             }
-            d["metadata"] = metadata_obj;
+            if (!compact_ || !metadata_obj.empty()) {
+                d["metadata"] = metadata_obj;
+            }
 
             d["tags"] = doc.tags;
             docs.push_back(d);
         }
 
+        const std::size_t effectiveOffset = static_cast<std::size_t>(std::max(0, offset_));
+        const std::size_t effectiveTotal =
+            std::max<std::size_t>(totalFound, effectiveOffset + documents.size());
+        const bool hasMore = (effectiveOffset + documents.size()) < effectiveTotal;
+
         output["documents"] = docs;
-        output["total"] = documents.size();
+        output["total"] = effectiveTotal;
+        output["count"] = documents.size();
+        output["limit"] = limit_;
+        output["offset"] = offset_;
+        output["has_more"] = hasMore;
+        if (hasMore) {
+            output["next_offset"] = effectiveOffset + documents.size();
+        }
 
         std::cout << output.dump(2) << std::endl;
     }
@@ -1937,6 +1981,7 @@ private:
     bool groupBySession_ = false;
     int snippetLength_ = 50;
     bool noSnippets_ = false;
+    bool compact_ = false;
     std::string metadataValuesRaw_{};
     int metadataValuesLimit_ = 10000;
     bool allMetadataValues_ = false;

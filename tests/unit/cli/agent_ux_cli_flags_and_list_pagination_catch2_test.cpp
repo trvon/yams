@@ -1,0 +1,315 @@
+#include <nlohmann/json.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "../../common/test_helpers_catch2.h"
+#include <yams/cli/command.h>
+#include <yams/cli/yams_cli.h>
+
+namespace fs = std::filesystem;
+
+namespace yams::cli {
+std::unique_ptr<ICommand> createAddCommand();
+std::unique_ptr<ICommand> createUpdateCommand();
+std::unique_ptr<ICommand> createGetCommand();
+std::unique_ptr<ICommand> createDeleteCommand();
+std::unique_ptr<ICommand> createSearchCommand();
+std::unique_ptr<ICommand> createGrepCommand();
+std::unique_ptr<ICommand> createStatusCommand();
+std::unique_ptr<ICommand> createCatCommand();
+} // namespace yams::cli
+
+namespace {
+
+struct StreamCapture {
+    std::ostringstream output;
+    std::istringstream input;
+    std::streambuf* oldOutput;
+    std::streambuf* oldInput;
+
+    explicit StreamCapture(const std::string& payload = {})
+        : input(payload), oldOutput(std::cout.rdbuf(output.rdbuf())),
+          oldInput(std::cin.rdbuf(input.rdbuf())) {}
+
+    ~StreamCapture() {
+        std::cout.rdbuf(oldOutput);
+        std::cin.rdbuf(oldInput);
+        std::cin.clear();
+    }
+};
+
+std::pair<int, std::string> runCli(std::vector<std::string> args, const std::string& payload = {}) {
+    yams::cli::YamsCLI cli;
+    std::vector<char*> argv;
+    argv.reserve(args.size());
+    for (auto& arg : args) {
+        argv.push_back(arg.data());
+    }
+    StreamCapture capture(payload);
+    const int code = cli.run(static_cast<int>(argv.size()), argv.data());
+    return {code, capture.output.str()};
+}
+
+nlohmann::json parseJsonPayload(const std::string& raw) {
+    const auto first = raw.find('{');
+    const auto last = raw.rfind('}');
+    REQUIRE(first != std::string::npos);
+    REQUIRE(last != std::string::npos);
+    REQUIRE(last >= first);
+    return nlohmann::json::parse(raw.substr(first, last - first + 1));
+}
+
+struct TempCliWorkspace {
+    fs::path root;
+    fs::path dataDir;
+    yams::test::ScopedEnvVar configEnv;
+    yams::test::ScopedEnvVar dataEnv;
+    yams::test::ScopedEnvVar nonInteractiveEnv;
+    yams::test::ScopedEnvVar disableDaemonEnv;
+
+    TempCliWorkspace()
+        : root(fs::temp_directory_path() /
+               ("yams_agent_ux_b_" +
+                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))),
+          dataDir(root / "data"), configEnv("YAMS_CONFIG", (root / "config.toml").string()),
+          dataEnv("YAMS_DATA_DIR", dataDir.string()),
+          nonInteractiveEnv("YAMS_NON_INTERACTIVE", std::optional<std::string>{"1"}),
+          disableDaemonEnv("YAMS_CLI_DISABLE_DAEMON_AUTOSTART", std::optional<std::string>{"1"}) {
+        fs::create_directories(dataDir);
+    }
+
+    ~TempCliWorkspace() {
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+
+    fs::path writeFile(const std::string& name, const std::string& content) const {
+        fs::path p = root / name;
+        std::ofstream out(p, std::ios::binary);
+        out << content;
+        return p;
+    }
+};
+
+} // namespace
+
+TEST_CASE("CLI subcommands accept --format json consistently", "[cli][format][parser][catch2]") {
+    auto parseWith = [](std::unique_ptr<yams::cli::ICommand> cmd, const std::string& subname,
+                        const std::string& line) {
+        CLI::App app{"yams"};
+        cmd->registerCommand(app, nullptr);
+        app.get_subcommand(subname)->callback([] {});
+        REQUIRE_NOTHROW(app.parse(line));
+    };
+
+    const std::string fakeHash(64, 'a');
+    parseWith(yams::cli::createAddCommand(), "add", "add --format json file.txt");
+    parseWith(yams::cli::createUpdateCommand(), "update",
+              "update --hash " + fakeHash + " --format json -m k=v");
+    parseWith(yams::cli::createGetCommand(), "get", "get --hash " + fakeHash + " --format json");
+    parseWith(yams::cli::createDeleteCommand(), "delete",
+              "delete --hash " + fakeHash + " --format json");
+    parseWith(yams::cli::createSearchCommand(), "search", "search hello --format json");
+    parseWith(yams::cli::createGrepCommand(), "grep", "grep pattern --format json");
+    parseWith(yams::cli::createStatusCommand(), "status", "status --format json");
+    parseWith(yams::cli::createCatCommand(), "cat", "cat --hash " + fakeHash + " --format json");
+
+    auto rejectFormat = [](std::unique_ptr<yams::cli::ICommand> cmd, const std::string& subname,
+                           const std::string& line) {
+        CLI::App app{"yams"};
+        cmd->registerCommand(app, nullptr);
+        app.get_subcommand(subname)->callback([] {});
+        REQUIRE_THROWS_AS(app.parse(line), CLI::ParseError);
+    };
+    rejectFormat(yams::cli::createAddCommand(), "add", "add --format foo file.txt");
+    rejectFormat(yams::cli::createUpdateCommand(), "update",
+                 "update --hash " + fakeHash + " --format foo -m k=v");
+    rejectFormat(yams::cli::createGetCommand(), "get", "get --hash " + fakeHash + " --format foo");
+    rejectFormat(yams::cli::createDeleteCommand(), "delete",
+                 "delete --hash " + fakeHash + " --format foo");
+    rejectFormat(yams::cli::createSearchCommand(), "search", "search hello --format foo");
+    rejectFormat(yams::cli::createGrepCommand(), "grep", "grep pattern --format foo");
+    rejectFormat(yams::cli::createStatusCommand(), "status", "status --format foo");
+    rejectFormat(yams::cli::createCatCommand(), "cat", "cat --hash " + fakeHash + " --format foo");
+}
+
+TEST_CASE("AddCommand supports --format json top-level hash, --hash-only, and comma metadata",
+          "[cli][add][format][hash-only][metadata][catch2]") {
+    TempCliWorkspace ws;
+    const auto f1 = ws.writeFile("alpha.txt", "alpha document content");
+    const auto f2 = ws.writeFile("beta.txt", "beta document content");
+
+    SECTION("--format json emits top-level hash alongside results and summary") {
+        const auto [rc, out] = runCli({"yams", "--data-dir", ws.dataDir.string(), "add",
+                                       f1.string(), "--format", "json", "--no-embeddings"});
+        REQUIRE(rc == 0);
+        const auto j = parseJsonPayload(out);
+        REQUIRE(j.contains("results"));
+        REQUIRE(j["results"].size() == 1);
+        REQUIRE(j.contains("summary"));
+        REQUIRE(j.contains("hash"));
+        CHECK(j["hash"].get<std::string>().size() == 64);
+        CHECK(j["hash"] == j["results"][0]["hash"]);
+    }
+
+    SECTION("--hash-only prints only the 64-char hash and exits non-zero on missing file") {
+        const auto [rc, out] = runCli({"yams", "--data-dir", ws.dataDir.string(), "add",
+                                       f2.string(), "--hash-only", "--no-embeddings"});
+        REQUIRE(rc == 0);
+        std::string trimmed = out;
+        while (!trimmed.empty() && (trimmed.back() == '\n' || trimmed.back() == '\r')) {
+            trimmed.pop_back();
+        }
+        CHECK(trimmed.size() == 64);
+        CHECK(trimmed.find(' ') == std::string::npos);
+        CHECK(trimmed.find("Summary") == std::string::npos);
+
+        const auto [failRc, failOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "add",
+                    (ws.root / "does_not_exist.txt").string(), "--hash-only", "--no-embeddings"});
+        CHECK(failRc != 0);
+    }
+
+    SECTION("-m preserves commas inside values while splitting next key=value") {
+        const auto [addRc, addOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "add", f1.string(), "-m",
+                    "note=a,b,k2=v2", "--format", "json", "--no-embeddings"});
+        REQUIRE(addRc == 0);
+        const auto addJson = parseJsonPayload(addOut);
+        REQUIRE(addJson.contains("hash"));
+
+        const auto [listRc, listOut] = runCli({"yams", "--data-dir", ws.dataDir.string(), "list",
+                                               "--format", "json", "--show-metadata"});
+        REQUIRE(listRc == 0);
+        const auto listJson = parseJsonPayload(listOut);
+        REQUIRE(listJson["documents"].size() == 1);
+        const auto& meta = listJson["documents"][0]["metadata"];
+        CHECK(meta.value("note", "") == "a,b");
+        CHECK(meta.value("k2", "") == "v2");
+    }
+
+    SECTION("cat --format json emits structured JSON") {
+        const auto [addRc, addOut] = runCli({"yams", "--data-dir", ws.dataDir.string(), "add",
+                                             f1.string(), "--hash-only", "--no-embeddings"});
+        REQUIRE(addRc == 0);
+        std::string hash = addOut;
+        while (!hash.empty() && (hash.back() == '\n' || hash.back() == '\r')) {
+            hash.pop_back();
+        }
+        REQUIRE(hash.size() == 64);
+
+        const auto [catRc, catOut] = runCli(
+            {"yams", "--data-dir", ws.dataDir.string(), "cat", "--hash", hash, "--format", "json"});
+        REQUIRE(catRc == 0);
+        const auto catJson = parseJsonPayload(catOut);
+        CHECK(catJson.value("hash", "") == hash);
+        CHECK(catJson.value("content", "") == "alpha document content");
+        CHECK(catJson.value("size", std::size_t{0}) ==
+              std::string("alpha document content").size());
+        CHECK(catJson.contains("name"));
+    }
+
+    SECTION("cat --raw --format json handles binary bytes without throwing") {
+        const std::string binaryPayload("\x00\xff\xfe\x80\x01binary\xff", 12);
+        const auto binFile = ws.writeFile("blob.bin", binaryPayload);
+        const auto [addRc, addOut] = runCli({"yams", "--data-dir", ws.dataDir.string(), "add",
+                                             binFile.string(), "--hash-only", "--no-embeddings"});
+        REQUIRE(addRc == 0);
+        std::string hash = addOut;
+        while (!hash.empty() && (hash.back() == '\n' || hash.back() == '\r')) {
+            hash.pop_back();
+        }
+        REQUIRE(hash.size() == 64);
+
+        const auto [catRc, catOut] = runCli({"yams", "--data-dir", ws.dataDir.string(), "cat",
+                                             "--hash", hash, "--raw", "--format", "json"});
+        REQUIRE(catRc == 0);
+        const auto catJson = parseJsonPayload(catOut);
+        CHECK(catJson.value("hash", "") == hash);
+        CHECK(catJson.value("size", std::size_t{0}) == binaryPayload.size());
+        CHECK(catJson.contains("content"));
+    }
+}
+
+TEST_CASE("ListCommand JSON pagination metadata, --compact, and table truncation hint",
+          "[cli][list][pagination][compact][catch2]") {
+    TempCliWorkspace ws;
+    for (int i = 0; i < 5; ++i) {
+        const auto f = ws.writeFile("doc_" + std::to_string(i) + ".txt",
+                                    "document body number " + std::to_string(i));
+        const auto [rc, _] = runCli({"yams", "--data-dir", ws.dataDir.string(), "add", f.string(),
+                                     "--hash-only", "--no-embeddings"});
+        REQUIRE(rc == 0);
+    }
+
+    SECTION("First page reports true total, count, has_more, and next_offset") {
+        const auto [rc, out] = runCli({"yams", "--data-dir", ws.dataDir.string(), "list",
+                                       "--format", "json", "--limit", "2", "--offset", "0"});
+        REQUIRE(rc == 0);
+        const auto j = parseJsonPayload(out);
+        CHECK(j.value("total", 0) == 5);
+        CHECK(j.value("count", 0) == 2);
+        CHECK(j.value("limit", 0) == 2);
+        CHECK(j.value("offset", -1) == 0);
+        CHECK(j.value("has_more", false) == true);
+        CHECK(j.value("next_offset", -1) == 2);
+        CHECK(j["documents"].size() == 2);
+    }
+
+    SECTION("Final page reports has_more=false and omits next_offset") {
+        const auto [rc, out] = runCli({"yams", "--data-dir", ws.dataDir.string(), "list",
+                                       "--format", "json", "--limit", "2", "--offset", "4"});
+        REQUIRE(rc == 0);
+        const auto j = parseJsonPayload(out);
+        CHECK(j.value("total", 0) == 5);
+        CHECK(j.value("count", 0) == 1);
+        CHECK(j.value("offset", -1) == 4);
+        CHECK(j.value("has_more", true) == false);
+        CHECK_FALSE(j.contains("next_offset"));
+        CHECK(j["documents"].size() == 1);
+    }
+
+    SECTION("--compact omits empty metadata and snippet keys in JSON") {
+        const auto [rc, out] = runCli({"yams", "--data-dir", ws.dataDir.string(), "list",
+                                       "--format", "json", "--compact", "--limit", "2"});
+        REQUIRE(rc == 0);
+        const auto j = parseJsonPayload(out);
+        REQUIRE(j["documents"].size() == 2);
+        for (const auto& doc : j["documents"]) {
+            CHECK_FALSE(doc.contains("metadata"));
+            CHECK_FALSE(doc.contains("content_snippet"));
+            CHECK_FALSE(doc.contains("language"));
+            CHECK_FALSE(doc.contains("extraction_method"));
+        }
+    }
+
+    SECTION("Table output prints truncation hint when has_more is true") {
+        const auto [rc, out] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "--limit", "2"});
+        REQUIRE(rc == 0);
+        CHECK(out.find("Showing 2 of 5 documents (use --offset 2 or --limit 0 for all)") !=
+              std::string::npos);
+    }
+
+    SECTION("--limit 0 returns all matching documents with has_more=false") {
+        const auto [rc, out] = runCli({"yams", "--data-dir", ws.dataDir.string(), "list",
+                                       "--format", "json", "--limit", "0"});
+        REQUIRE(rc == 0);
+        const auto j = parseJsonPayload(out);
+        CHECK(j.value("total", 0) == 5);
+        CHECK(j.value("count", 0) == 5);
+        CHECK(j.value("limit", -1) == 0);
+        CHECK(j.value("has_more", true) == false);
+        CHECK_FALSE(j.contains("next_offset"));
+        CHECK(j["documents"].size() == 5);
+    }
+}

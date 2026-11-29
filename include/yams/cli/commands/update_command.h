@@ -66,6 +66,7 @@ private:
     bool latest_ = false;
     bool oldest_ = false;
     bool noSession_ = false;
+    std::string format_ = "text";
 
     // Dependencies for testing
     std::shared_ptr<metadata::MetadataRepository> metadataRepo_;

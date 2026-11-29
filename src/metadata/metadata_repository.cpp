@@ -2051,6 +2051,135 @@ MetadataRepository::queryDocuments(const DocumentQueryOptions& requested) {
     });
 }
 
+Result<int64_t> MetadataRepository::countDocuments(const DocumentQueryOptions& requested) {
+    YAMS_ZONE_SCOPED_N("MetadataRepository::countDocuments");
+    DocumentQueryOptions options = requested;
+    options.usePathLocations = requested.usePathLocations && hasDocumentPaths_;
+    options.containsUsesFts = requested.containsUsesFts && !options.usePathLocations;
+    options.limit = 0;
+    options.offset = 0;
+    options.orderByIndexedDesc = false;
+    options.orderByNameAsc = false;
+    options.orderByIdAsc = false;
+
+    constexpr std::size_t kMaxDocumentIdChunkSize = 300;
+    if (options.documentIds.size() > kMaxDocumentIdChunkSize) {
+        std::vector<int64_t> uniqueIds = options.documentIds;
+        std::sort(uniqueIds.begin(), uniqueIds.end());
+        uniqueIds.erase(std::unique(uniqueIds.begin(), uniqueIds.end()), uniqueIds.end());
+        if (uniqueIds.size() <= kMaxDocumentIdChunkSize) {
+            options.documentIds = std::move(uniqueIds);
+        } else {
+            int64_t totalCount = 0;
+            for (std::size_t start = 0; start < uniqueIds.size();
+                 start += kMaxDocumentIdChunkSize) {
+                const std::size_t end = std::min(uniqueIds.size(), start + kMaxDocumentIdChunkSize);
+                auto chunkOpts = options;
+                chunkOpts.documentIds.assign(uniqueIds.begin() + static_cast<std::ptrdiff_t>(start),
+                                             uniqueIds.begin() + static_cast<std::ptrdiff_t>(end));
+                auto chunkRes = countDocuments(chunkOpts);
+                if (!chunkRes) {
+                    return chunkRes.error();
+                }
+                totalCount += chunkRes.value();
+            }
+            return totalCount;
+        }
+    }
+
+    return executeReadQuery<int64_t>([&](Database& db) -> Result<int64_t> {
+        const auto runOnce = [&](bool useFts) -> Result<int64_t> {
+            const bool joinFtsForContains = useFts && options.containsFragment &&
+                                            !options.containsFragment->empty() && pathFtsAvailable_;
+
+            std::string sql = "SELECT COUNT(*) FROM documents";
+            if (joinFtsForContains)
+                sql += " JOIN documents_path_fts ON documents.id = documents_path_fts.rowid";
+
+            auto opts = options;
+            opts.containsUsesFts = useFts;
+            std::vector<int64_t> pushedDocumentIds;
+            std::vector<std::pair<std::string, std::string>> pushedMetadataFilters;
+            if (opts.usePathLocations) {
+                if (!opts.documentIds.empty()) {
+                    pushedDocumentIds = std::move(opts.documentIds);
+                    opts.documentIds.clear();
+                }
+                if (!opts.metadataFilters.empty()) {
+                    pushedMetadataFilters = std::move(opts.metadataFilters);
+                    opts.metadataFilters.clear();
+                }
+            }
+            std::vector<std::string> conditions;
+            std::vector<BindParam> params;
+            appendDocumentQueryFilters(opts, joinFtsForContains, hasPathIndexing_, conditions,
+                                       params, false, hasExpiresAt_);
+
+            if (!conditions.empty()) {
+                sql += " WHERE ";
+                for (size_t i = 0; i < conditions.size(); ++i) {
+                    if (i > 0)
+                        sql += " AND ";
+                    sql += conditions[i];
+                }
+            }
+
+            if (opts.usePathLocations) {
+                std::vector<BindParam> cteParams;
+                const bool hasCteParams =
+                    !pushedMetadataFilters.empty() || !pushedDocumentIds.empty();
+                sql.insert(0, repository::documentPathQueryCte(
+                                  opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_, 0,
+                                  false, false,
+                                  pushedMetadataFilters.empty() ? nullptr : &pushedMetadataFilters,
+                                  hasCteParams ? &cteParams : nullptr, pushedDocumentIds));
+                if (!cteParams.empty()) {
+                    cteParams.insert(cteParams.end(), std::make_move_iterator(params.begin()),
+                                     std::make_move_iterator(params.end()));
+                    params = std::move(cteParams);
+                }
+            }
+
+            auto stmtResult = db.prepare(sql);
+            if (!stmtResult) {
+                return stmtResult.error();
+            }
+
+            Statement stmt = std::move(stmtResult).value();
+            int index = 1;
+            for (const auto& param : params) {
+                Result<void> bindResult;
+                if (param.type == BindParam::Type::Text) {
+                    bindResult = stmt.bind(index, param.text);
+                } else {
+                    bindResult = stmt.bind(index, param.integer);
+                }
+                if (!bindResult) {
+                    return bindResult.error();
+                }
+                ++index;
+            }
+
+            auto stepResult = stmt.step();
+            if (!stepResult) {
+                return stepResult.error();
+            }
+            if (!stepResult.value()) {
+                return int64_t{0};
+            }
+            return stmt.getInt64(0);
+        };
+
+        const bool tryFts = options.containsFragment && options.containsUsesFts &&
+                            !options.containsFragment->empty() && pathFtsAvailable_;
+        auto execResult = runOnce(tryFts);
+        if (!execResult && tryFts) {
+            return runOnce(false);
+        }
+        return execResult;
+    });
+}
+
 Result<std::vector<DocumentInfo>>
 MetadataRepository::findDocumentsByHashPrefix(const std::string& hashPrefix, std::size_t limit) {
     return executeReadQuery<std::vector<DocumentInfo>>(

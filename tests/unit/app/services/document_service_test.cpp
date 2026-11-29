@@ -2303,3 +2303,68 @@ TEST_CASE("DocumentService - Slash-qualified logical --name round-trip",
     REQUIRE(siblingStillPresent);
     CHECK(siblingStillPresent.value() == storedSibling.value().hash);
 }
+
+TEST_CASE("DocumentService::list returns true totalFound and hasMore across pages",
+          "[app][document_service][list][pagination][catch2]") {
+    DocumentFixture fixture;
+
+    for (int i = 0; i < 5; ++i) {
+        StoreDocumentRequest req;
+        req.name = "page_doc_" + std::to_string(i) + ".txt";
+        req.content = "pagination content payload number " + std::to_string(i);
+        auto stored = fixture.documentService_->store(req);
+        REQUIRE(stored.has_value());
+    }
+
+    {
+        ListDocumentsRequest req;
+        req.pattern = "page_doc_*.txt";
+        req.limit = 2;
+        req.offset = 0;
+        auto res = fixture.documentService_->list(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().documents.size() == 2);
+        CHECK(res.value().count == 2);
+        CHECK(res.value().totalFound == 5);
+        CHECK(res.value().hasMore);
+    }
+
+    {
+        ListDocumentsRequest req;
+        req.pattern = "page_doc_*.txt";
+        req.limit = 2;
+        req.offset = 2;
+        auto res = fixture.documentService_->list(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().documents.size() == 2);
+        CHECK(res.value().count == 2);
+        CHECK(res.value().totalFound == 5);
+        CHECK(res.value().hasMore);
+    }
+
+    {
+        ListDocumentsRequest req;
+        req.pattern = "page_doc_*.txt";
+        req.limit = 2;
+        req.offset = 4;
+        auto res = fixture.documentService_->list(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().documents.size() == 1);
+        CHECK(res.value().count == 1);
+        CHECK(res.value().totalFound == 5);
+        CHECK_FALSE(res.value().hasMore);
+    }
+
+    {
+        ListDocumentsRequest req;
+        req.pattern = "page_doc_*.txt";
+        req.limit = 0;
+        req.offset = 0;
+        auto res = fixture.documentService_->list(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().documents.size() == 5);
+        CHECK(res.value().count == 5);
+        CHECK(res.value().totalFound == 5);
+        CHECK_FALSE(res.value().hasMore);
+    }
+}
