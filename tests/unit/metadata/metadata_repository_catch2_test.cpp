@@ -19,6 +19,8 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include "../../common/test_helpers_catch2.h"
+
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 #include <boost/asio/io_context.hpp>
@@ -6094,4 +6096,292 @@ TEST_CASE("MetadataRepository: top-K list projection matches full ordering acros
     CHECK_FALSE(batchMeta.value()[1].has_value());
     REQUIRE(batchMeta.value()[2].has_value());
     CHECK(batchMeta.value()[2]->at("slot").asString() == "even-2");
+}
+
+namespace yams::metadata {
+void testingResetSearchQueryHelperCaches();
+} // namespace yams::metadata
+
+TEST_CASE("Migration v51: documents_fts uses contentless_delete=1 without documents_fts_content",
+          "[unit][metadata][migration][fts5][v51]") {
+    SECTION("fresh migrated database creates contentless_delete documents_fts") {
+        MetadataRepositoryFixture fix;
+
+        auto schemaSql = fix.pool_->withConnection([](Database& db) -> Result<std::string> {
+            auto stmt = db.prepare(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='documents_fts'");
+            if (!stmt)
+                return stmt.error();
+            auto step = stmt.value().step();
+            if (!step)
+                return step.error();
+            if (!step.value())
+                return Error{ErrorCode::NotFound, "documents_fts missing"};
+            return stmt.value().getString(0);
+        });
+        REQUIRE(schemaSql.has_value());
+        CHECK(schemaSql.value().find("content=''") != std::string::npos);
+        CHECK(schemaSql.value().find("contentless_delete=1") != std::string::npos);
+
+        auto hasContentShadow = fix.pool_->withConnection(
+            [](Database& db) -> Result<bool> { return db.tableExists("documents_fts_content"); });
+        REQUIRE(hasContentShadow.has_value());
+        CHECK_FALSE(hasContentShadow.value());
+
+        // Verify MATCH, bm25(), INSERT OR REPLACE, DELETE WHERE rowid = ?, COUNT(*),
+        // and integrity-check/optimize all succeed on contentless_delete documents_fts.
+        auto doc1 = makeDocumentWithPath("/tmp/v51/alpha.txt", "v51-hash-alpha");
+        auto doc2 = makeDocumentWithPath("/tmp/v51/beta.txt", "v51-hash-beta");
+        auto id1 = fix.repository_->insertDocument(doc1);
+        auto id2 = fix.repository_->insertDocument(doc2);
+        REQUIRE(id1.has_value());
+        REQUIRE(id2.has_value());
+
+        REQUIRE(fix.repository_
+                    ->indexDocumentContent(id1.value(), "Alpha Title",
+                                           "quantum entanglement photon interference", "text/plain")
+                    .has_value());
+        REQUIRE(fix.repository_
+                    ->indexDocumentContent(id2.value(), "Beta Title",
+                                           "classical thermodynamics entropy", "text/plain")
+                    .has_value());
+
+        auto searchAlpha = fix.repository_->search("quantum", 10, 0);
+        REQUIRE(searchAlpha.has_value());
+        REQUIRE(searchAlpha.value().results.size() == 1);
+        CHECK(searchAlpha.value().results[0].document.id == id1.value());
+        CHECK(searchAlpha.value().results[0].score < 0.0);
+
+        // Verify search() and fuzzySearch() handle NULL snippet() safely when
+        // YAMS_SEARCH_INCLUDE_SNIPPET=1 on contentless documents_fts.
+        {
+            struct SnippetCacheResetGuard {
+                ~SnippetCacheResetGuard() { yams::metadata::testingResetSearchQueryHelperCaches(); }
+            };
+            SnippetCacheResetGuard cacheResetGuard;
+            yams::test::ScopedEnvVar snippetEnv("YAMS_SEARCH_INCLUDE_SNIPPET");
+            snippetEnv.set("1");
+            yams::metadata::testingResetSearchQueryHelperCaches();
+
+            auto snippetSearch = fix.repository_->search("quantum", 10, 0);
+            REQUIRE(snippetSearch.has_value());
+            REQUIRE(snippetSearch.value().results.size() == 1);
+            CHECK(snippetSearch.value().results[0].document.id == id1.value());
+            CHECK(snippetSearch.value().results[0].snippet.empty());
+
+            auto snippetFuzzy = fix.repository_->fuzzySearch("quantum", 0.6f, 10);
+            REQUIRE(snippetFuzzy.has_value());
+            REQUIRE(snippetFuzzy.value().results.size() == 1);
+            CHECK(snippetFuzzy.value().results[0].document.id == id1.value());
+            CHECK(snippetFuzzy.value().results[0].snippet.empty());
+        }
+
+        // Replace row via INSERT OR REPLACE and confirm old token disappears and new token matches.
+        REQUIRE(fix.repository_
+                    ->indexDocumentContent(id1.value(), "Alpha Replaced",
+                                           "superconducting qubit coherence", "text/plain")
+                    .has_value());
+        auto searchOld = fix.repository_->search("entanglement", 10, 0);
+        REQUIRE(searchOld.has_value());
+        CHECK(searchOld.value().results.empty());
+        auto searchNew = fix.repository_->search("superconducting", 10, 0);
+        REQUIRE(searchNew.has_value());
+        REQUIRE(searchNew.value().results.size() == 1);
+        CHECK(searchNew.value().results[0].document.id == id1.value());
+
+        // DELETE WHERE rowid = ? and COUNT(*)
+        REQUIRE(fix.repository_->removeFromIndex(id2.value()).has_value());
+        auto countRes = fix.pool_->withConnection([](Database& db) -> Result<int64_t> {
+            auto stmt = db.prepare("SELECT COUNT(*) FROM documents_fts");
+            if (!stmt)
+                return stmt.error();
+            auto step = stmt.value().step();
+            if (!step || !step.value())
+                return Error{ErrorCode::DatabaseError, "count failed"};
+            return stmt.value().getInt64(0);
+        });
+        REQUIRE(countRes.has_value());
+        CHECK(countRes.value() == 1);
+
+        // Integrity check and optimize
+        auto maintRes = fix.pool_->withConnection([](Database& db) -> Result<void> {
+            if (auto r = db.execute(
+                    "INSERT INTO documents_fts(documents_fts) VALUES('integrity-check')");
+                !r) {
+                return r;
+            }
+            return db.execute("INSERT INTO documents_fts(documents_fts) VALUES('optimize')");
+        });
+        REQUIRE(maintRes.has_value());
+    }
+
+    SECTION("upgrading pre-v51 regular documents_fts preserves tokens and drops shadow content") {
+        const auto dbPath =
+            std::filesystem::temp_directory_path() /
+            ("yams_v51_upgrade_" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".db");
+        std::error_code ec;
+        std::filesystem::remove(dbPath, ec);
+
+        {
+            Database db;
+            REQUIRE(db.open(dbPath.string(), ConnectionMode::Create).has_value());
+            MigrationManager mm(db);
+            REQUIRE(mm.initialize().has_value());
+            mm.registerMigrations(YamsMetadataMigrations::getAllMigrations());
+
+            // Migrate up to v50 (regular own-content documents_fts).
+            REQUIRE(mm.migrateTo(50).has_value());
+
+            auto hasShadowBefore = db.tableExists("documents_fts_content");
+            REQUIRE(hasShadowBefore.has_value());
+            CHECK(hasShadowBefore.value());
+
+            // Seed documents + regular documents_fts rows (including boosted tokens in content
+            // and rows with NULL content or title to exercise COALESCE).
+            REQUIRE(db.execute(R"(
+                INSERT INTO documents (id, file_path, file_name, file_size, sha256_hash,
+                                       content_extracted, extraction_status)
+                VALUES (1, '/tmp/pre51_a.txt', 'pre51_a.txt', 100, 'hash-pre51-a', 1, 'success'),
+                       (2, '/tmp/pre51_b.txt', 'pre51_b.txt', 200, 'hash-pre51-b', 1, 'success'),
+                       (3, '/tmp/pre51_c.txt', 'pre51_c.txt', 150, 'hash-pre51-c', 1, 'success'),
+                       (4, '/tmp/pre51_d.txt', 'pre51_d.txt', 150, 'hash-pre51-d', 1, 'success');
+                INSERT INTO documents_fts (rowid, content, title)
+                VALUES (1, 'boosted_symbol_alpha obsidian_mineral', 'Pre51 Alpha Title'),
+                       (2, 'boosted_symbol_beta basalt_volcanic', 'Pre51 Beta Title'),
+                       (3, NULL, 'NullContentTitleToken'),
+                       (4, 'null_title_content_token', NULL);
+            )")
+                        .has_value());
+
+            // Apply v51 migration.
+            REQUIRE(mm.migrateTo(51).has_value());
+
+            // Verify documents_fts_content is gone and schema has contentless_delete=1.
+            auto hasShadowAfter = db.tableExists("documents_fts_content");
+            REQUIRE(hasShadowAfter.has_value());
+            CHECK_FALSE(hasShadowAfter.value());
+
+            auto sqlStmt = db.prepare(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='documents_fts'");
+            REQUIRE(sqlStmt.has_value());
+            REQUIRE(sqlStmt.value().step().value());
+            const auto afterSql = sqlStmt.value().getString(0);
+            CHECK(afterSql.find("content=''") != std::string::npos);
+            CHECK(afterSql.find("contentless_delete=1") != std::string::npos);
+
+            // Verify both rows' content and title tokens survived the migration.
+            auto checkMatch = [&](const std::string& q) -> int64_t {
+                auto s = db.prepare("SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?");
+                REQUIRE(s.has_value());
+                REQUIRE(s.value().bind(1, q).has_value());
+                auto st = s.value().step();
+                REQUIRE(st.has_value());
+                return st.value() ? s.value().getInt64(0) : -1;
+            };
+            CHECK(checkMatch("boosted_symbol_alpha") == 1);
+            CHECK(checkMatch("title:Alpha") == 1);
+            CHECK(checkMatch("basalt_volcanic") == 2);
+            CHECK(checkMatch("title:Beta") == 2);
+            CHECK(checkMatch("title:NullContentTitleToken") == 3);
+            CHECK(checkMatch("null_title_content_token") == 4);
+
+            // Verify integrity-check passes after migration.
+            REQUIRE(db.execute("INSERT INTO documents_fts(documents_fts) VALUES('integrity-check')")
+                        .has_value());
+
+            // Verify v51 upFunc is idempotent if invoked again.
+            auto allMigrations = YamsMetadataMigrations::getAllMigrations();
+            auto it = std::find_if(allMigrations.begin(), allMigrations.end(),
+                                   [](const Migration& m) { return m.version == 51; });
+            REQUIRE(it != allMigrations.end());
+            REQUIRE(it->upFunc(db).has_value());
+            CHECK(checkMatch("obsidian_mineral") == 1);
+        }
+
+        yams::test::remove_sqlite_artifacts(dbPath);
+    }
+}
+
+TEST_CASE("MetadataRepository: list latest-per-name metadata filter matches legacy rows and "
+          "path-head overrides",
+          "[unit][metadata][list][latest-per-name]") {
+    MetadataRepositoryFixture fix;
+    const auto base = std::chrono::sys_seconds{std::chrono::seconds{1700000000}};
+
+    // 1. Legacy row (location_metadata IS NULL) with status=open -> MUST match
+    auto legacyOpen = makeDocumentWithPath("/tmp/meta_list/legacy_open.md", "ml-hash-legacy-open");
+    legacyOpen.indexedTime = base + std::chrono::seconds{10};
+    auto legacyOpenId = fix.repository_->insertDocumentWithMetadata(
+        legacyOpen, {{"status", MetadataValue("open")}}, nullptr);
+    REQUIRE(legacyOpenId.has_value());
+
+    // 2. Legacy row (location_metadata IS NULL) with status=corroborated -> MUST NOT match
+    auto legacyClosed =
+        makeDocumentWithPath("/tmp/meta_list/legacy_closed.md", "ml-hash-legacy-closed");
+    legacyClosed.indexedTime = base + std::chrono::seconds{20};
+    auto legacyClosedId = fix.repository_->insertDocumentWithMetadata(
+        legacyClosed, {{"status", MetadataValue("corroborated")}}, nullptr);
+    REQUIRE(legacyClosedId.has_value());
+
+    // 3. Path-head row (location_metadata IS NOT NULL) with status=open -> MUST match
+    auto headOpen = makeDocumentWithPath("/tmp/meta_list/head_open.md", "ml-hash-head-open");
+    headOpen.indexedTime = base + std::chrono::seconds{30};
+    const std::vector<std::pair<std::string, MetadataValue>> openMeta = {
+        {"status", MetadataValue("open")}};
+    auto headOpenId = fix.repository_->insertDocumentWithMetadata(headOpen, openMeta, nullptr);
+    REQUIRE(headOpenId.has_value());
+    REQUIRE(
+        fix.repository_->recordDocumentPath(headOpen, headOpenId.value(), openMeta).has_value());
+
+    // 4. Path-head override: canonical metadata has status=open, but path-head has
+    // status=corroborated -> MUST NOT match (location_metadata is authoritative)
+    auto headOverrideClosed = makeDocumentWithPath("/tmp/meta_list/head_override_closed.md",
+                                                   "ml-hash-head-override-closed");
+    headOverrideClosed.indexedTime = base + std::chrono::seconds{40};
+    auto headOverrideClosedId =
+        fix.repository_->insertDocumentWithMetadata(headOverrideClosed, openMeta, nullptr);
+    REQUIRE(headOverrideClosedId.has_value());
+    const std::vector<std::pair<std::string, MetadataValue>> closedMeta = {
+        {"status", MetadataValue("corroborated")}};
+    REQUIRE(fix.repository_
+                ->recordDocumentPath(headOverrideClosed, headOverrideClosedId.value(), closedMeta)
+                .has_value());
+
+    // 5. Path-head override: canonical metadata has status=corroborated, but path-head has
+    // status=open -> MUST match
+    auto headOverrideOpen =
+        makeDocumentWithPath("/tmp/meta_list/head_override_open.md", "ml-hash-head-override-open");
+    headOverrideOpen.indexedTime = base + std::chrono::seconds{50};
+    auto headOverrideOpenId =
+        fix.repository_->insertDocumentWithMetadata(headOverrideOpen, closedMeta, nullptr);
+    REQUIRE(headOverrideOpenId.has_value());
+    REQUIRE(
+        fix.repository_->recordDocumentPath(headOverrideOpen, headOverrideOpenId.value(), openMeta)
+            .has_value());
+
+    DocumentQueryOptions opts;
+    opts.usePathLocations = true;
+    opts.currentPathsOnly = true;
+    opts.metadataFilters = {{"status", "open"}};
+    opts.orderByIndexedDesc = true;
+    opts.limit = 20;
+
+    auto listed = fix.repository_->queryDocumentsForListProjection(opts);
+    REQUIRE(listed.has_value());
+    REQUIRE(listed.value().size() == 3);
+    CHECK(listed.value()[0].sha256Hash == "ml-hash-head-override-open");
+    CHECK(listed.value()[1].sha256Hash == "ml-hash-head-open");
+    CHECK(listed.value()[2].sha256Hash == "ml-hash-legacy-open");
+
+    // 6. setMetadataBatchCas atomically updates both metadata and document_path_heads.metadata_json
+    auto casFlip = fix.repository_->setMetadataBatchCas(
+        headOpenId.value(), {{"status", MetadataValue("corroborated")}}, {{"status", "open"}});
+    REQUIRE(casFlip.has_value());
+
+    auto listedAfterFlip = fix.repository_->queryDocumentsForListProjection(opts);
+    REQUIRE(listedAfterFlip.has_value());
+    REQUIRE(listedAfterFlip.value().size() == 2);
+    CHECK(listedAfterFlip.value()[0].sha256Hash == "ml-hash-head-override-open");
+    CHECK(listedAfterFlip.value()[1].sha256Hash == "ml-hash-legacy-open");
 }

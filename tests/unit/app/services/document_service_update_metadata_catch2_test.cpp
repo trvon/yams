@@ -251,3 +251,60 @@ TEST_CASE("DocumentService CAS store, TTL, expectMetadata, and latestPerName",
     REQUIRE_FALSE(updConflict.has_value());
     CHECK(updConflict.error().code == ErrorCode::Conflict);
 }
+
+TEST_CASE("DocumentService deleteByName exactPathOnly returns NotFound without touching sibling "
+          "basenames",
+          "[document][service][delete][exact-path]") {
+    UpdateMetadataFixture fixture;
+
+    const auto dirA = fixture.testDir / "dirA";
+    const auto dirB = fixture.testDir / "dirB";
+    std::filesystem::create_directories(dirA);
+    std::filesystem::create_directories(dirB);
+    const auto fileA = dirA / "shared.txt";
+    const auto fileB = dirB / "shared.txt";
+    std::ofstream(fileA) << "sibling content A";
+    std::ofstream(fileB) << "sibling content B";
+
+    StoreDocumentRequest reqA;
+    reqA.path = fileA.string();
+    auto storedA = fixture.documentService->store(reqA);
+    REQUIRE(storedA.has_value());
+
+    StoreDocumentRequest reqB;
+    reqB.path = fileB.string();
+    auto storedB = fixture.documentService->store(reqB);
+    REQUIRE(storedB.has_value());
+
+    // Missing path with same basename must return NotFound and leave both siblings untouched.
+    DeleteByNameRequest missingReq;
+    missingReq.name = (fixture.testDir / "missingDir" / "shared.txt").string();
+    missingReq.force = true;
+    missingReq.exactPathOnly = true;
+    auto missingRes = fixture.documentService->deleteByName(missingReq);
+    REQUIRE_FALSE(missingRes.has_value());
+    CHECK(missingRes.error().code == ErrorCode::NotFound);
+
+    auto checkA = fixture.metadataRepo->findDocumentByExactPath(fileA.string());
+    REQUIRE(checkA.has_value());
+    CHECK(checkA.value().has_value());
+    auto checkB = fixture.metadataRepo->findDocumentByExactPath(fileB.string());
+    REQUIRE(checkB.has_value());
+    CHECK(checkB.value().has_value());
+
+    // Exact match deletes only fileA, leaving fileB intact.
+    DeleteByNameRequest exactReq;
+    exactReq.name = fileA.string();
+    exactReq.force = true;
+    exactReq.exactPathOnly = true;
+    auto exactRes = fixture.documentService->deleteByName(exactReq);
+    REQUIRE(exactRes.has_value());
+    CHECK(exactRes.value().deleted.size() == 1);
+
+    auto afterA = fixture.metadataRepo->findDocumentByExactPath(fileA.string());
+    REQUIRE(afterA.has_value());
+    CHECK_FALSE(afterA.value().has_value());
+    auto afterB = fixture.metadataRepo->findDocumentByExactPath(fileB.string());
+    REQUIRE(afterB.has_value());
+    CHECK(afterB.value().has_value());
+}

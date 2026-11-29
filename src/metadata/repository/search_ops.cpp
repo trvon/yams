@@ -293,7 +293,7 @@ MetadataRepository::searchFullText(const std::string& query, int limit, int offs
                     result.document.extractionError = stmt.getString(docStartIndex + 11);
                 }
 
-                if (includeSnippet) {
+                if (includeSnippet && !stmt.isNull(1)) {
                     result.snippet = common::sanitizeUtf8(stmt.getString(1));
                 }
                 result.score = stmt.getDouble(scoreIndex);
@@ -603,8 +603,9 @@ MetadataRepository::fuzzySearch(const std::string& query, float minSimilarity, i
             result.document.extractionStatus =
                 ExtractionStatusUtils::fromString(stmt.getString(docStartIndex + 10));
             result.document.extractionError = stmt.getString(docStartIndex + 11);
-            result.snippet =
-                includeSnippet ? common::sanitizeUtf8(stmt.getString(1)) : std::string{};
+            result.snippet = (includeSnippet && !stmt.isNull(1))
+                                 ? common::sanitizeUtf8(stmt.getString(1))
+                                 : std::string{};
             result.score = stmt.getDouble(scoreIndex);
 
             results.results.push_back(result);

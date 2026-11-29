@@ -121,8 +121,7 @@ public:
 };
 
 struct FtsSurface {
-    std::string content;
-    std::string title;
+    bool present{false};
 
     bool operator==(const FtsSurface&) const = default;
 };
@@ -150,7 +149,7 @@ Result<std::string> getStoredExtractionStatus(ConnectionPool& pool, int64_t docu
 
 Result<std::optional<FtsSurface>> getFtsSurface(ConnectionPool& pool, int64_t documentId) {
     return pool.withConnection([&](Database& db) -> Result<std::optional<FtsSurface>> {
-        auto statement = db.prepare("SELECT content, title FROM documents_fts WHERE rowid = ?");
+        auto statement = db.prepare("SELECT rowid FROM documents_fts WHERE rowid = ?");
         if (!statement) {
             return statement.error();
         }
@@ -165,8 +164,24 @@ Result<std::optional<FtsSurface>> getFtsSurface(ConnectionPool& pool, int64_t do
         if (!row.value()) {
             return std::optional<FtsSurface>{};
         }
-        return std::optional<FtsSurface>{
-            FtsSurface{statement.value().getString(0), statement.value().getString(1)}};
+        return std::optional<FtsSurface>{FtsSurface{true}};
+    });
+}
+
+Result<bool> ftsRowMatches(ConnectionPool& pool, int64_t documentId, std::string_view matchQuery) {
+    return pool.withConnection([&](Database& db) -> Result<bool> {
+        auto statement =
+            db.prepare("SELECT 1 FROM documents_fts WHERE rowid = ? AND documents_fts MATCH ?");
+        if (!statement) {
+            return statement.error();
+        }
+        if (auto bind = statement.value().bind(1, documentId); !bind) {
+            return bind.error();
+        }
+        if (auto bind = statement.value().bind(2, matchQuery); !bind) {
+            return bind.error();
+        }
+        return statement.value().step();
     });
 }
 
@@ -402,7 +417,16 @@ TEST_CASE("batch content derives FTS state from the transaction instead of a sta
     auto fts = getFtsSurface(*fix.pool_, inserted.value());
     REQUIRE(fts.has_value());
     REQUIRE(fts.value().has_value());
-    CHECK((fts.value()->title == "Replacement title"));
+    auto matchesReplacementTitle = ftsRowMatches(*fix.pool_, inserted.value(), "title:Replacement");
+    REQUIRE(matchesReplacementTitle.has_value());
+    CHECK(matchesReplacementTitle.value());
+    auto matchesReplacementContent =
+        ftsRowMatches(*fix.pool_, inserted.value(), "content:Replacement");
+    REQUIRE(matchesReplacementContent.has_value());
+    CHECK(matchesReplacementContent.value());
+    auto matchesOldTitle = ftsRowMatches(*fix.pool_, inserted.value(), "title:committed");
+    REQUIRE(matchesOldTitle.has_value());
+    CHECK_FALSE(matchesOldTitle.value());
 }
 
 TEST_CASE("batch content status chunk failure rolls back earlier chunks",

@@ -645,6 +645,23 @@ if catch2_with_main_dep.found()
 
   alias_target('bench_memory_sync_listing', memory_sync_listing_bench)
 
+  # Scratchpad CAS/TTL, metadata ingestion, and SessionWatcher hot-path benchmark
+  scratchpad_ingest_bench = executable('scratchpad_ingest_bench',
+    files('scratchpad_ingest_bench.cpp'),
+    include_directories: incs,
+    dependencies: tune_advisor_testing_link + [
+      dependency('yams_api'),
+      dependency('yams_app_services'),
+      dependency('yams_metadata'),
+      dependency('yams_storage_engine'),
+      dependency('spdlog'),
+    ] + yams_tracy_deps,
+    cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_scratchpad_ingest', scratchpad_ingest_bench)
+
   # Direct-quarantine staging cost; run explicitly, never in the default test lane.
   memory_sync_quarantine_bench = executable('memory_sync_quarantine_bench',
     files('memory_sync_quarantine_bench.cpp'),
