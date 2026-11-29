@@ -2,22 +2,134 @@
 #include <yams/cli/doctor/doctor_context.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
+#include <yams/compression/compression_header.h>
+#include <yams/compression/framed_payload.h>
+#include <yams/manifest/manifest_manager.h>
 #include <yams/metadata/database.h>
 
 #include <spdlog/spdlog.h>
 
+#include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
+#include <optional>
 #include <set>
+#include <span>
 #include <sstream>
+#include <unordered_map>
+#include <vector>
 
 namespace yams::cli::doctor {
+
+namespace {
+
+std::string reconstructObjectHash(const std::filesystem::path& objectsDir,
+                                  const std::filesystem::path& objectPath) {
+    std::error_code ec;
+    const auto relative = std::filesystem::relative(objectPath, objectsDir, ec);
+    if (ec || relative.empty()) {
+        return objectPath.filename().string();
+    }
+    std::string hash;
+    for (const auto& part : relative) {
+        hash += part.string();
+    }
+    return hash;
+}
+
+struct ManifestLoadResult {
+    enum class Status { Missing, Loaded, Corrupted };
+    Status status{Status::Missing};
+    std::vector<std::string> chunkHashes;
+};
+
+ManifestLoadResult loadManifestChunkHashes(const std::filesystem::path& manifestsDir,
+                                           const std::string& docHash,
+                                           const yams::manifest::ManifestManager& manifestManager) {
+    if (docHash.size() < 3) {
+        return {ManifestLoadResult::Status::Missing, {}};
+    }
+    const auto manifestPath =
+        manifestsDir / docHash.substr(0, 2) / (docHash.substr(2) + ".manifest");
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(manifestPath, ec);
+    if (ec) {
+        spdlog::warn("Storage blob check: failed to stat manifest for {}: {}", docHash.substr(0, 8),
+                     ec.message());
+        return {ManifestLoadResult::Status::Corrupted, {}};
+    }
+    if (!exists) {
+        return {ManifestLoadResult::Status::Missing, {}};
+    }
+    if (!std::filesystem::is_regular_file(manifestPath, ec) || ec) {
+        spdlog::warn("Storage blob check: manifest path is not a regular file for {}",
+                     docHash.substr(0, 8));
+        return {ManifestLoadResult::Status::Corrupted, {}};
+    }
+
+    std::ifstream file(manifestPath, std::ios::binary | std::ios::ate);
+    if (!file) {
+        spdlog::warn("Storage blob check: failed to open manifest for {}", docHash.substr(0, 8));
+        return {ManifestLoadResult::Status::Corrupted, {}};
+    }
+    const auto fileSize = file.tellg();
+    if (fileSize <= 0) {
+        spdlog::warn("Storage blob check: empty or unreadable manifest for {}",
+                     docHash.substr(0, 8));
+        return {ManifestLoadResult::Status::Corrupted, {}};
+    }
+    file.seekg(0, std::ios::beg);
+
+    std::vector<std::byte> rawBytes(static_cast<size_t>(fileSize));
+    file.read(reinterpret_cast<char*>(rawBytes.data()), fileSize);
+    if (!file) {
+        spdlog::warn("Storage blob check: failed to read manifest for {}", docHash.substr(0, 8));
+        return {ManifestLoadResult::Status::Corrupted, {}};
+    }
+
+    std::vector<std::byte> manifestBytes;
+    std::span<const std::byte> payloadSpan(rawBytes.data(), rawBytes.size());
+    if (yams::compression::CompressionHeader::parse(payloadSpan).has_value()) {
+        auto decoded = yams::compression::decodeFramedPayload(payloadSpan);
+        if (!decoded) {
+            spdlog::warn("Storage blob check: failed to decode compressed manifest for {}: {}",
+                         docHash.substr(0, 8), decoded.error().message);
+            return {ManifestLoadResult::Status::Corrupted, {}};
+        }
+        manifestBytes = std::move(decoded).value();
+        payloadSpan = std::span<const std::byte>(manifestBytes.data(), manifestBytes.size());
+    }
+
+    auto manifest = manifestManager.deserialize(payloadSpan);
+    if (!manifest || !manifest.value().isValid()) {
+        spdlog::warn("Storage blob check: invalid or corrupted manifest for {}: {}",
+                     docHash.substr(0, 8),
+                     manifest ? "manifest failed validation" : manifest.error().message);
+        return {ManifestLoadResult::Status::Corrupted, {}};
+    }
+
+    std::vector<std::string> chunkHashes;
+    chunkHashes.reserve(manifest.value().chunks.size());
+    for (const auto& chunk : manifest.value().chunks) {
+        if (chunk.hash.empty()) {
+            spdlog::warn("Storage blob check: manifest for {} contains empty chunk hash",
+                         docHash.substr(0, 8));
+            return {ManifestLoadResult::Status::Corrupted, {}};
+        }
+        chunkHashes.push_back(chunk.hash);
+    }
+    return {ManifestLoadResult::Status::Loaded, std::move(chunkHashes)};
+}
+
+} // namespace
 
 StorageBlobCheck::Result StorageBlobCheck::execute(const DoctorContext& ctx) {
     Result r;
     namespace fs = std::filesystem;
     auto dataDir = ctx.dataDir();
     auto objectsDir = dataDir / "storage" / "objects";
+    auto manifestsDir = dataDir / "storage" / "manifests";
     std::error_code ec;
 
     // ── Count storage objects from filesystem ──
@@ -32,11 +144,24 @@ StorageBlobCheck::Result StorageBlobCheck::execute(const DoctorContext& ctx) {
                 auto sz = entry.file_size(sizeEc);
                 if (!sizeEc)
                     r.storageBytes += sz;
-                auto hashName = entry.path().filename().string();
-                objectHashes.insert(hashName);
+                objectHashes.insert(reconstructObjectHash(objectsDir, entry.path()));
             }
         }
     }
+
+    yams::manifest::ManifestManager::Config manifestConfig;
+    manifestConfig.enableCaching = false;
+    yams::manifest::ManifestManager manifestManager(manifestConfig);
+    std::unordered_map<std::string, ManifestLoadResult> manifestCache;
+    auto getManifestChunks = [&](const std::string& docHash) -> const ManifestLoadResult& {
+        auto it = manifestCache.find(docHash);
+        if (it != manifestCache.end()) {
+            return it->second;
+        }
+        auto [inserted, _] = manifestCache.emplace(
+            docHash, loadManifestChunkHashes(manifestsDir, docHash, manifestManager));
+        return inserted->second;
+    };
 
     // ── Count metadata documents and check blob existence ──
     bool dbAvailable = false;
@@ -54,7 +179,8 @@ StorageBlobCheck::Result StorageBlobCheck::execute(const DoctorContext& ctx) {
                         r.metadataDocuments = static_cast<uint64_t>(stCount.getInt64(0));
                 }
 
-                // Find documents whose sha256_hash has no corresponding CAS object
+                // Find documents whose sha256_hash has no corresponding CAS object or complete
+                // manifest chunk set
                 auto stDocsR = db->prepare("SELECT id, file_path, sha256_hash FROM documents WHERE "
                                            "sha256_hash IS NOT NULL "
                                            "AND extraction_status != 'orphaned' ORDER BY id");
@@ -69,7 +195,21 @@ StorageBlobCheck::Result StorageBlobCheck::execute(const DoctorContext& ctx) {
                         if (hash.empty())
                             continue;
 
-                        if (objectHashes.find(hash) == objectHashes.end()) {
+                        bool blobPresent = objectHashes.find(hash) != objectHashes.end();
+                        if (!blobPresent) {
+                            const auto& manifestRes = getManifestChunks(hash);
+                            if (manifestRes.status == ManifestLoadResult::Status::Loaded) {
+                                blobPresent = true;
+                                for (const auto& chunkHash : manifestRes.chunkHashes) {
+                                    if (objectHashes.find(chunkHash) == objectHashes.end()) {
+                                        blobPresent = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!blobPresent) {
                             r.missingBlobs++;
                             if (r.missingBlobDetails.size() < 50) {
                                 r.missingBlobDetails.push_back({hash, stDocs.getString(1), hash});
@@ -82,7 +222,7 @@ StorageBlobCheck::Result StorageBlobCheck::execute(const DoctorContext& ctx) {
             spdlog::debug("Storage blob check: metadata document query failed");
         }
 
-    // ── Detect orphaned storage objects (no corresponding metadata doc) ──
+    // ── Detect orphaned storage objects (no corresponding metadata doc or manifest chunk) ──
     // Only meaningful when DB is available; all objects are treated as
     // potentially referenced when DB is missing.
     if (!objectHashes.empty() && dbAvailable) {
@@ -92,21 +232,37 @@ StorageBlobCheck::Result StorageBlobCheck::execute(const DoctorContext& ctx) {
                 auto stHashR =
                     db->prepare("SELECT sha256_hash FROM documents WHERE sha256_hash IS NOT NULL");
                 if (stHashR) {
-                    std::set<std::string> docHashes;
+                    std::set<std::string> referencedHashes;
+                    bool anyCorruptedManifest = false;
                     auto stHash = std::move(stHashR).value();
                     while (true) {
                         auto step = stHash.step();
                         if (!step || !step.value())
                             break;
                         std::string h = stHash.getString(0);
-                        if (!h.empty())
-                            docHashes.insert(h);
+                        if (!h.empty()) {
+                            referencedHashes.insert(h);
+                            const auto& manifestRes = getManifestChunks(h);
+                            if (manifestRes.status == ManifestLoadResult::Status::Loaded) {
+                                for (const auto& chunkHash : manifestRes.chunkHashes) {
+                                    referencedHashes.insert(chunkHash);
+                                }
+                            } else if (manifestRes.status ==
+                                       ManifestLoadResult::Status::Corrupted) {
+                                anyCorruptedManifest = true;
+                            }
+                        }
                     }
-                    for (const auto& oh : objectHashes) {
-                        if (docHashes.find(oh) == docHashes.end()) {
-                            r.orphanedBlobs++;
-                            if (r.orphanedBlobDetails.size() < 50) {
-                                r.orphanedBlobDetails.push_back({oh, 0});
+                    if (anyCorruptedManifest) {
+                        spdlog::warn("Storage blob check: suppressing orphan detection because "
+                                     "one or more document manifests are corrupted");
+                    } else {
+                        for (const auto& oh : objectHashes) {
+                            if (referencedHashes.find(oh) == referencedHashes.end()) {
+                                r.orphanedBlobs++;
+                                if (r.orphanedBlobDetails.size() < 50) {
+                                    r.orphanedBlobDetails.push_back({oh, 0});
+                                }
                             }
                         }
                     }

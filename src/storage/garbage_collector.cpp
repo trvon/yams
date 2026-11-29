@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <fstream>
+#include <limits>
 #include <span>
 #if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
 #include <format>
@@ -362,9 +363,19 @@ Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
                             if (file.gcount() == static_cast<std::streamsize>(headerBytes.size())) {
                                 auto headerResult =
                                     compression::CompressionHeader::parse(headerBytes);
-                                if (headerResult && headerResult.value().validate() &&
-                                    headerResult.value().uncompressedSize >= compressedSize) {
-                                    uncompressedSize = headerResult.value().uncompressedSize;
+                                if (headerResult && headerResult.value().validate()) {
+                                    const auto& header = headerResult.value();
+                                    if (header.compressedSize <=
+                                            std::numeric_limits<uint64_t>::max() -
+                                                compression::CompressionHeader::SIZE &&
+                                        static_cast<uint64_t>(compressedSize) ==
+                                            compression::CompressionHeader::SIZE +
+                                                header.compressedSize &&
+                                        header.uncompressedSize <=
+                                            std::numeric_limits<size_t>::max()) {
+                                        uncompressedSize =
+                                            static_cast<size_t>(header.uncompressedSize);
+                                    }
                                 }
                             }
                         }

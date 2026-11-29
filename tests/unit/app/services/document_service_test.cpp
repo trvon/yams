@@ -15,6 +15,8 @@
 #include <yams/app/services/services.hpp>
 #include <yams/app/services/session_service.hpp>
 #include <yams/compat/unistd.h>
+#include <yams/compression/compression_header.h>
+#include <yams/compression/framed_payload.h>
 #include <yams/core/cpp23_features.hpp>
 #include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/metadata/connection_pool.h>
@@ -2109,5 +2111,114 @@ TEST_CASE("DocumentService - Integration", "[document][service][integration]") {
         REQUIRE(doc.value().has_value());
         CHECK((doc.value()->mimeType == "application/octet-stream"));
         CHECK_FALSE(doc.value()->contentExtracted);
+    }
+
+    SECTION("Retrieve with acceptCompressed passes through single-chunk CNRK frame without "
+            "recompression") {
+        // 8 KiB compressible payload: fits in a single 64 KiB chunk and exceeds the 1 KiB
+        // compression floor, so it is stored as a CNRK Zstd frame on disk.
+        std::string payload;
+        payload.reserve(8192);
+        for (int i = 0; i < 256; ++i) {
+            payload += "yams-passthrough-line-0123456789\n";
+        }
+
+        StoreDocumentRequest storeReq;
+        storeReq.name = "passthrough.txt";
+        storeReq.content = payload;
+        auto stored = fixture.documentService_->store(storeReq);
+        REQUIRE(stored);
+
+        // Verify the on-disk raw object is a CNRK Zstd frame.
+        auto rawDisk = fixture.contentStore_->retrieveRaw(stored.value().hash);
+        REQUIRE(rawDisk);
+        REQUIRE(rawDisk.value().header.has_value());
+        CHECK(rawDisk.value().header->algorithm ==
+              static_cast<uint8_t>(yams::compression::CompressionAlgorithm::Zstandard));
+
+        RetrieveDocumentRequest getReq;
+        getReq.hash = stored.value().hash;
+        getReq.includeContent = true;
+        getReq.acceptCompressed = true;
+
+        auto retrieved = fixture.documentService_->retrieve(getReq);
+        REQUIRE(retrieved);
+        REQUIRE(retrieved.value().document.has_value());
+        const auto& doc = *retrieved.value().document;
+        REQUIRE(doc.content.has_value());
+        CHECK(doc.compressed);
+        REQUIRE(doc.compressionAlgorithm.has_value());
+        CHECK(*doc.compressionAlgorithm ==
+              static_cast<uint8_t>(yams::compression::CompressionAlgorithm::Zstandard));
+        REQUIRE(doc.uncompressedSize.has_value());
+        CHECK(*doc.uncompressedSize == payload.size());
+
+        // Zero-recompression passthrough: wire bytes must match the on-disk CNRK frame exactly.
+        const std::string rawDiskStr(reinterpret_cast<const char*>(rawDisk.value().data.data()),
+                                     rawDisk.value().data.size());
+        CHECK(*doc.content == rawDiskStr);
+
+        // Must decode cleanly via DaemonClient's decodeFramedPayload() to the exact original bytes.
+        auto decoded = yams::compression::decodeFramedPayload(std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(doc.content->data()), doc.content->size()));
+        REQUIRE(decoded);
+        const std::string decodedStr(reinterpret_cast<const char*>(decoded.value().data()),
+                                     decoded.value().size());
+        CHECK(decodedStr == payload);
+    }
+
+    SECTION("Retrieve with acceptCompressed falls back cleanly for small uncompressed and "
+            "multi-chunk documents") {
+        // 1) Small uncompressed document (< 1 KiB threshold)
+        const std::string smallPayload = "small uncompressed document payload";
+        StoreDocumentRequest smallReq;
+        smallReq.name = "small.txt";
+        smallReq.content = smallPayload;
+        auto smallStored = fixture.documentService_->store(smallReq);
+        REQUIRE(smallStored);
+
+        RetrieveDocumentRequest getSmall;
+        getSmall.hash = smallStored.value().hash;
+        getSmall.includeContent = true;
+        getSmall.acceptCompressed = true;
+        auto smallRes = fixture.documentService_->retrieve(getSmall);
+        REQUIRE(smallRes);
+        REQUIRE(smallRes.value().document.has_value());
+        REQUIRE(smallRes.value().document->content.has_value());
+        CHECK(smallRes.value().document->compressed);
+        auto smallDecoded = yams::compression::decodeFramedPayload(std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(smallRes.value().document->content->data()),
+            smallRes.value().document->content->size()));
+        REQUIRE(smallDecoded);
+        CHECK(std::string(reinterpret_cast<const char*>(smallDecoded.value().data()),
+                          smallDecoded.value().size()) == smallPayload);
+
+        // 2) Multi-chunk document (> 256 KiB with 64 KiB target chunk size)
+        std::string largePayload;
+        largePayload.reserve(300 * 1024);
+        for (int i = 0; i < 9600; ++i) {
+            largePayload += "chunk-" + std::to_string(i) + "-abcdefghijklmnopqrstuvwxyz\n";
+        }
+        StoreDocumentRequest largeReq;
+        largeReq.name = "large.txt";
+        largeReq.content = largePayload;
+        auto largeStored = fixture.documentService_->store(largeReq);
+        REQUIRE(largeStored);
+
+        RetrieveDocumentRequest getLarge;
+        getLarge.hash = largeStored.value().hash;
+        getLarge.includeContent = true;
+        getLarge.acceptCompressed = true;
+        auto largeRes = fixture.documentService_->retrieve(getLarge);
+        REQUIRE(largeRes);
+        REQUIRE(largeRes.value().document.has_value());
+        REQUIRE(largeRes.value().document->content.has_value());
+        CHECK(largeRes.value().document->compressed);
+        auto largeDecoded = yams::compression::decodeFramedPayload(std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(largeRes.value().document->content->data()),
+            largeRes.value().document->content->size()));
+        REQUIRE(largeDecoded);
+        CHECK(std::string(reinterpret_cast<const char*>(largeDecoded.value().data()),
+                          largeDecoded.value().size()) == largePayload);
     }
 }

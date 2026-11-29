@@ -212,13 +212,16 @@ TEST_CASE("Document query filters cover indexed path and FTS clauses",
         normalizedPrefix.pop_back();
     }
 
-    REQUIRE((params.size() >= 12));
-    CHECK((params[0].type == repository::BindParam::Type::Text));
-    CHECK((params[0].text == exactDerived.pathHash));
-    CHECK((params[1].text == exactDerived.normalizedPath));
-    CHECK((params[2].text == *options.exactPath));
-    CHECK((params[3].text == normalizedPrefix));
-    CHECK((params[4].text == normalizedPrefix + "/%"));
+    REQUIRE((params.size() >= 13));
+    CHECK((params[0].type == repository::BindParam::Type::Int));
+    CHECK((params[0].integer > 0));
+    CHECK((params[1].type == repository::BindParam::Type::Text));
+    CHECK((params[1].text == exactDerived.pathHash));
+    CHECK((params[2].text == exactDerived.normalizedPath));
+    CHECK((params[3].text == *options.exactPath));
+    CHECK((params[4].text == normalizedPrefix));
+    CHECK((params[5].text == normalizedPrefix + "/%"));
+    CHECK((containsCondition(conditions, "expires_at IS NULL OR expires_at > ?")));
     CHECK((containsCondition(conditions, "path_hash")));
     CHECK((containsCondition(conditions, "path_prefix")));
     CHECK((containsCondition(conditions, "documents_path_fts MATCH ?")));

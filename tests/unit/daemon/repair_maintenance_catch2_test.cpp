@@ -712,3 +712,142 @@ TEST_CASE("RepairService: cleanOrphanedChunks decodes CNRK-compressed manifests 
         CHECK(fs::exists(orphanChunkPath));
     }
 }
+
+TEST_CASE("RepairService optimizeDatabase prunes bloated refs.db audit logs and reclaims pages",
+          "[daemon][repair][maintenance][optimize][refsdb][catch2]") {
+    yams::test::TempDirGuard tmp("yams_repair_optimize_refsdb_");
+    const auto storageDir = tmp.path() / "storage";
+    fs::create_directories(storageDir);
+    const auto refsDbPath = storageDir / "refs.db";
+
+    auto queryCount = [&](const char* sql) -> std::int64_t {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open_v2(refsDbPath.string().c_str(), &db, SQLITE_OPEN_READONLY, nullptr) ==
+                SQLITE_OK);
+        sqlite3_stmt* stmt = nullptr;
+        REQUIRE(sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+        const auto val = sqlite3_column_int64(stmt, 0);
+        sqlite3_finalize(stmt);
+        sqlite3_close_v2(db);
+        return val;
+    };
+
+    {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open_v2(refsDbPath.string().c_str(), &db,
+                                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+        execOrFail(db, "PRAGMA auto_vacuum = INCREMENTAL");
+        execOrFail(db, "PRAGMA journal_mode = WAL");
+        execOrFail(db, R"(
+            CREATE TABLE block_references (
+                block_hash TEXT PRIMARY KEY,
+                ref_count INTEGER NOT NULL DEFAULT 0,
+                block_size INTEGER NOT NULL,
+                uncompressed_size INTEGER,
+                created_at INTEGER NOT NULL,
+                last_accessed INTEGER NOT NULL,
+                metadata TEXT
+            );
+            CREATE TABLE ref_transactions (
+                transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                start_timestamp INTEGER NOT NULL,
+                commit_timestamp INTEGER,
+                state TEXT NOT NULL DEFAULT 'PENDING',
+                description TEXT
+            );
+            CREATE TABLE ref_transaction_ops (
+                op_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                transaction_id INTEGER NOT NULL,
+                block_hash TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                delta INTEGER NOT NULL DEFAULT 1,
+                block_size INTEGER,
+                timestamp INTEGER NOT NULL,
+                FOREIGN KEY (transaction_id) REFERENCES ref_transactions(transaction_id)
+            );
+            CREATE TABLE ref_audit_log (
+                log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                operation TEXT NOT NULL,
+                block_hash TEXT,
+                old_value INTEGER,
+                new_value INTEGER,
+                transaction_id INTEGER,
+                details TEXT
+            );
+        )");
+        execOrFail(db, R"(
+            INSERT INTO block_references
+                (block_hash, ref_count, block_size, uncompressed_size, created_at, last_accessed)
+            VALUES ('hash_live_1', 2, 4096, 4096, 100, 100);
+            INSERT INTO ref_transactions (start_timestamp, commit_timestamp, state)
+            VALUES (100, 101, 'COMMITTED');
+            INSERT INTO ref_transaction_ops
+                (transaction_id, block_hash, operation, delta, block_size, timestamp)
+            VALUES (1, 'hash_live_1', 'INCREMENT', 1, 4096, 100);
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+            INSERT INTO ref_audit_log (timestamp, operation, block_hash, old_value, new_value, details)
+            SELECT i, 'UPDATE_REF_COUNT', 'hash_' || i, 0, 1, hex(zeroblob(2048)) FROM n;
+            PRAGMA wal_checkpoint(TRUNCATE);
+        )");
+        sqlite3_close_v2(db);
+    }
+
+    const auto sizeBefore = fileBytes(refsDbPath);
+    REQUIRE(queryCount("SELECT COUNT(*) FROM ref_audit_log") == 500);
+    REQUIRE(queryCount("SELECT COUNT(*) FROM ref_transactions") == 1);
+    REQUIRE(queryCount("SELECT COUNT(*) FROM ref_transaction_ops") == 1);
+
+    StateComponent state;
+    RepairServiceContext ctx{};
+    RepairService::Config cfg{};
+    cfg.dataDir = tmp.path();
+    RepairService service(ctx, &state, []() -> std::size_t { return 0; }, cfg);
+
+    SECTION("prunes ref_audit_log and committed ref_transactions/ops and shrinks file") {
+        RepairRequest req;
+        req.optimizeDb = true;
+        auto resp = service.executeRepair(req, {});
+        REQUIRE(resp.success);
+        REQUIRE(resp.operationResults.size() == 1);
+        CHECK(resp.operationResults[0].operation == "optimize");
+        CHECK(resp.operationResults[0].succeeded == 1);
+        CHECK(resp.operationResults[0].failed == 0);
+
+        CHECK(queryCount("SELECT COUNT(*) FROM ref_audit_log") == 0);
+        CHECK(queryCount("SELECT COUNT(*) FROM ref_transactions") == 0);
+        CHECK(queryCount("SELECT COUNT(*) FROM ref_transaction_ops") == 0);
+        CHECK(queryCount("SELECT COUNT(*) FROM block_references") == 1);
+        CHECK(queryCount("PRAGMA auto_vacuum") == 2);
+        CHECK(fileBytes(refsDbPath) < sizeBefore);
+    }
+
+    SECTION("preserves ref_transactions and ops when a PENDING transaction exists") {
+        {
+            sqlite3* db = nullptr;
+            REQUIRE(sqlite3_open_v2(refsDbPath.string().c_str(), &db, SQLITE_OPEN_READWRITE,
+                                    nullptr) == SQLITE_OK);
+            execOrFail(db, R"(
+                INSERT INTO ref_transactions (start_timestamp, state)
+                VALUES (200, 'PENDING');
+            )");
+            sqlite3_close_v2(db);
+        }
+
+        RepairRequest req;
+        req.optimizeDb = true;
+        auto resp = service.executeRepair(req, {});
+        REQUIRE(resp.success);
+        REQUIRE(resp.operationResults.size() == 1);
+        CHECK(resp.operationResults[0].succeeded == 1);
+        CHECK(resp.operationResults[0].failed == 0);
+
+        CHECK(queryCount("SELECT COUNT(*) FROM ref_audit_log") == 0);
+        CHECK(queryCount("SELECT COUNT(*) FROM ref_transactions WHERE state = 'PENDING'") == 1);
+        CHECK(queryCount("SELECT COUNT(*) FROM ref_transactions") == 2);
+        CHECK(queryCount("SELECT COUNT(*) FROM ref_transaction_ops") == 1);
+        CHECK(queryCount("SELECT COUNT(*) FROM block_references") == 1);
+        CHECK(fileBytes(refsDbPath) < sizeBefore);
+    }
+}

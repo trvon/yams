@@ -176,10 +176,10 @@ public:
     Result<std::vector<std::string>> list(std::string_view prefix = "") const override;
 
     // Maintenance operations
-    Result<void> verify() const;
+    virtual Result<void> verify() const;
     // Filesystem-backed compaction is intentionally narrow: clean stale temp files and prune
     // empty shard directories. It does not rewrite live objects or replace garbage collection.
-    Result<void> compact();
+    virtual Result<void> compact();
     Result<void> cleanupTempFiles();
 
 #ifdef YAMS_TESTING

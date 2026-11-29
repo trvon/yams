@@ -177,10 +177,6 @@ BEGIN
     SET stat_value = stat_value + (NEW.ref_count - OLD.ref_count),
         updated_at = strftime('%s', 'now')
     WHERE stat_name = 'total_references';
-    
-    -- Log significant changes to audit log
-    INSERT INTO ref_audit_log (timestamp, operation, block_hash, old_value, new_value)
-    VALUES (strftime('%s', 'now'), 'UPDATE_REF_COUNT', NEW.block_hash, OLD.ref_count, NEW.ref_count);
 END;
 
 CREATE TRIGGER IF NOT EXISTS update_stats_on_delete
@@ -206,11 +202,6 @@ BEGIN
     SET stat_value = stat_value - COALESCE(OLD.uncompressed_size, OLD.block_size),
         updated_at = strftime('%s', 'now')
     WHERE stat_name = 'total_uncompressed_bytes';
-
-    -- Log deletion
-    INSERT INTO ref_audit_log (timestamp, operation, block_hash, old_value, details)
-    VALUES (strftime('%s', 'now'), 'DELETE_BLOCK', OLD.block_hash, OLD.ref_count,
-            json_object('size', OLD.block_size, 'uncompressed_size', OLD.uncompressed_size));
 END;
 
 -- Update last_accessed timestamp on reference count changes

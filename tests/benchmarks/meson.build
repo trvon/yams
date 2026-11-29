@@ -35,6 +35,20 @@ core_bench = executable('yams_core_benchmarks', files('core_benchmarks.cpp'),
   install: false,
 )
 
+compression_pareto_bench = executable('compression_pareto_bench',
+  files('compression_pareto_bench.cpp'),
+  include_directories: incs,
+  dependencies: tune_advisor_testing_link + [
+    dependency('yams_api'),
+    dependency('yams_storage_engine'),
+    dependency('yams_compression'),
+    dependency('spdlog'),
+  ] + yams_tracy_deps,
+  cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
+  install: false,
+)
+alias_target('bench_compression_pareto', compression_pareto_bench)
+
 topology_build_bench = executable('topology_build_bench', files('topology_build_bench.cpp'),
   include_directories: incs,
   dependencies: tune_advisor_testing_link + [

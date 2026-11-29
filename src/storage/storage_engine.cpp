@@ -895,8 +895,17 @@ Result<std::vector<std::byte>> StorageEngine::retrieve(std::string_view hash) co
     auto& data = rawResult.value().data;
 
     // Optional content-integrity verification: recompute hash and compare.
-    if (pImpl->config.verifyReads) {
-        auto computed = crypto::SHA256Hasher::hash(data);
+    // Manifest keys are keyed by the file hash they describe, not by the hash of the
+    // serialized manifest bytes. Compressed objects are decoded via bytesForContentHash().
+    if (pImpl->config.verifyReads && !isManifestKey(hash)) {
+        auto contentBytes = bytesForContentHash(data);
+        if (!contentBytes) {
+            spdlog::error("Retrieve integrity decode failed for {}: {}", hash,
+                          contentBytes.error().message);
+            return contentBytes.error();
+        }
+        auto computed = crypto::SHA256Hasher::hash(
+            std::span<const std::byte>(contentBytes.value().data(), contentBytes.value().size()));
         if (computed != hash) {
             spdlog::error("Retrieve hash mismatch for {}: computed={}", hash, computed);
             return Result<std::vector<std::byte>>(ErrorCode::HashMismatch);

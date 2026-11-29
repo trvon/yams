@@ -2619,3 +2619,184 @@ TEST_CASE_METHOD(ReferenceCounterFixture,
         CHECK(unref.value().empty());
     }
 }
+
+TEST_CASE("ReferenceCounter gates audit/transaction logs behind enableAuditLog",
+          "[storage][refcount][audit][catch2]") {
+    yams::test::TempDirGuard tempDir("yams_refcount_audit_gate_");
+
+    SECTION("default enableAuditLog=false writes zero audit/txn rows and uses INCREMENTAL "
+            "auto_vacuum") {
+        const auto dbPath = tempDir.path() / "refs_default.db";
+        ReferenceCounter::Config config{.databasePath = dbPath,
+                                        .enableWAL = true,
+                                        .enableStatistics = true,
+                                        .cacheSize = 1000,
+                                        .busyTimeout = 1000};
+        REQUIRE_FALSE(config.enableAuditLog);
+
+        ReferenceCounter counter(std::move(config));
+
+        const std::string h1 = std::format("{:064x}", 1001);
+        const std::string h2 = std::format("{:064x}", 1002);
+        const std::string h3 = std::format("{:064x}", 1003);
+
+        REQUIRE(counter.increment(h1, 1024, 2048).has_value());
+        REQUIRE(counter.increment(h1, 1024, 2048).has_value());
+        REQUIRE(counter.decrement(h1).has_value());
+
+        {
+            auto txn = counter.beginTransaction();
+            REQUIRE(txn != nullptr);
+            txn->increment(h2, 512, 1024);
+            txn->decrement(h1);
+            REQUIRE(txn->commit().has_value());
+        }
+        {
+            auto txn = counter.beginTransaction();
+            REQUIRE(txn != nullptr);
+            txn->increment(h3, 256, 256);
+            txn->rollback();
+        }
+        {
+            RefTransactionBatch batch;
+            batch.operations.push_back({.type = RefDelta::Type::Increment,
+                                        .blockHash = h3,
+                                        .compressedSize = 256,
+                                        .uncompressedSize = 512});
+            std::array<RefTransactionBatch, 1> batches{std::move(batch)};
+            REQUIRE(counter.commitTransactionBatches(batches).has_value());
+        }
+
+        CHECK(queryInt64(dbPath, "PRAGMA auto_vacuum") == 2);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_audit_log") == 0);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transactions") == 0);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transaction_ops") == 0);
+
+        auto stats = counter.getStats();
+        REQUIRE(stats.has_value());
+        CHECK(stats.value().totalBlocks == 3u);
+        CHECK(stats.value().totalReferences == 2u);
+        CHECK(stats.value().unreferencedBlocks == 1u);
+        CHECK(stats.value().transactions == 2u);
+        CHECK(stats.value().rollbacks == 1u);
+    }
+
+    SECTION("enableAuditLog=true records ref_transactions and ref_transaction_ops") {
+        const auto dbPath = tempDir.path() / "refs_audit_on.db";
+        ReferenceCounter::Config config{.databasePath = dbPath,
+                                        .enableWAL = true,
+                                        .enableStatistics = true,
+                                        .cacheSize = 1000,
+                                        .busyTimeout = 1000,
+                                        .enableAuditLog = true};
+        ReferenceCounter counter(std::move(config));
+
+        const std::string h1 = std::format("{:064x}", 2001);
+        const std::string h2 = std::format("{:064x}", 2002);
+
+        {
+            auto txn = counter.beginTransaction();
+            REQUIRE(txn != nullptr);
+            txn->increment(h1, 1024, 1024);
+            REQUIRE(txn->commit().has_value());
+        }
+        {
+            RefTransactionBatch batch;
+            batch.operations.push_back({.type = RefDelta::Type::Increment,
+                                        .blockHash = h2,
+                                        .compressedSize = 512,
+                                        .uncompressedSize = 512});
+            std::array<RefTransactionBatch, 1> batches{std::move(batch)};
+            REQUIRE(counter.commitTransactionBatches(batches).has_value());
+        }
+
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transactions") == 2);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transaction_ops") == 2);
+    }
+}
+
+TEST_CASE("ReferenceCounter pruneAuditHistory drops/recreates audit tables safely",
+          "[storage][refcount][audit][prune][catch2]") {
+    yams::test::TempDirGuard tempDir("yams_refcount_prune_audit_");
+    const auto dbPath = tempDir.path() / "refs_prune.db";
+
+    ReferenceCounter::Config config{.databasePath = dbPath,
+                                    .enableWAL = true,
+                                    .enableStatistics = true,
+                                    .cacheSize = 1000,
+                                    .busyTimeout = 1000,
+                                    .enableAuditLog = true};
+    ReferenceCounter counter(std::move(config));
+
+    const std::string h1 = std::format("{:064x}", 3001);
+    const std::string h2 = std::format("{:064x}", 3002);
+
+    {
+        auto txn = counter.beginTransaction();
+        REQUIRE(txn != nullptr);
+        txn->increment(h1, 1024, 2048);
+        txn->increment(h2, 512, 1024);
+        REQUIRE(txn->commit().has_value());
+    }
+
+    // Seed ref_audit_log rows directly to simulate legacy trigger bloat.
+    {
+        SqliteHandle db(dbPath);
+        execSql(db.db, R"(
+            INSERT INTO ref_audit_log (timestamp, operation, block_hash, old_value, new_value)
+            VALUES (1, 'UPDATE_REF_COUNT', 'a', 0, 1),
+                   (2, 'UPDATE_REF_COUNT', 'b', 1, 2),
+                   (3, 'DELETE_BLOCK', 'c', 0, NULL);
+        )");
+    }
+
+    auto statsBefore = counter.getStats();
+    REQUIRE(statsBefore.has_value());
+
+    SECTION("prunes ref_audit_log, ref_transactions, and ref_transaction_ops when no PENDING") {
+        auto pruned = counter.pruneAuditHistory();
+        REQUIRE(pruned.has_value());
+        // 3 audit rows + 1 committed transaction + 2 transaction ops = 6 rows.
+        CHECK(pruned.value() == 6u);
+
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_audit_log") == 0);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transactions") == 0);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transaction_ops") == 0);
+
+        // Live block references and statistics are preserved.
+        CHECK(counter.getRefCount(h1).value() == 1u);
+        CHECK(counter.getRefCount(h2).value() == 1u);
+        auto statsAfter = counter.getStats();
+        REQUIRE(statsAfter.has_value());
+        CHECK(statsAfter.value().totalBlocks == statsBefore.value().totalBlocks);
+        CHECK(statsAfter.value().totalReferences == statsBefore.value().totalReferences);
+        CHECK(statsAfter.value().totalBytes == statsBefore.value().totalBytes);
+        CHECK(statsAfter.value().transactions == statsBefore.value().transactions);
+
+        // Subsequent operations still work against recreated tables (and FK enforcement is intact).
+        auto txn2 = counter.beginTransaction();
+        REQUIRE(txn2 != nullptr);
+        txn2->increment(h1, 1024, 2048);
+        REQUIRE(txn2->commit().has_value());
+        CHECK(counter.getRefCount(h1).value() == 2u);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transactions") == 1);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transaction_ops") == 1);
+    }
+
+    SECTION("preserves ref_transactions when a PENDING transaction exists") {
+        auto pendingTxn = counter.beginTransaction();
+        REQUIRE(pendingTxn != nullptr);
+
+        auto pruned = counter.pruneAuditHistory();
+        REQUIRE(pruned.has_value());
+        // Only the 3 ref_audit_log rows are pruned; ref_transactions/ops are preserved.
+        CHECK(pruned.value() == 3u);
+
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_audit_log") == 0);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transactions WHERE state = 'PENDING'") ==
+              1);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transaction_ops") == 2);
+
+        pendingTxn->rollback();
+    }
+}

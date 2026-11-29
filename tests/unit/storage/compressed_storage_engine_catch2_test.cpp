@@ -882,3 +882,146 @@ TEST_CASE("CompressedStorageEngine triggerCompressionScan queues uncompressed ob
     auto uploaded2 = capturing->captured(hash2);
     CHECK((CompressionHeader::parse(uploaded2).has_value()));
 }
+
+TEST_CASE("CompressedStorageEngine fast-skips already-compressed magic headers",
+          "[storage][compressed][incompressible][hot-path][catch2]") {
+    auto capturing = std::make_shared<CapturingStorageEngine>();
+
+    CompressedStorageEngine::Config config;
+    config.enableCompression = true;
+    config.asyncCompression = false;
+    config.compressionThreshold = 64;
+    config.policyRules.neverCompressBelow = 64;
+
+    CompressedStorageEngine engine(std::static_pointer_cast<IStorageEngine>(capturing), config);
+
+    struct MagicSample {
+        const char* name;
+        std::vector<uint8_t> prefix;
+        std::size_t offset{0};
+    };
+
+    const std::vector<MagicSample> samples = {
+        {"png", {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}},
+        {"jpeg", {0xFF, 0xD8, 0xFF, 0xE0}},
+        {"gif89a", {'G', 'I', 'F', '8', '9', 'a'}},
+        {"webp", {'R', 'I', 'F', 'F', 0x00, 0x10, 0x00, 0x00, 'W', 'E', 'B', 'P'}},
+        {"zip", {'P', 'K', 0x03, 0x04}},
+        {"gzip", {0x1F, 0x8B, 0x08, 0x00}},
+        {"zstd", {0x28, 0xB5, 0x2F, 0xFD}},
+        {"xz", {0xFD, '7', 'z', 'X', 'Z', 0x00}},
+        {"bzip2", {'B', 'Z', 'h', '9'}},
+        {"lz4", {0x04, 0x22, 0x4D, 0x18}},
+        {"mp4_ftyp", {0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p'}},
+        {"ogg", {'O', 'g', 'g', 'S'}},
+        {"flac", {'f', 'L', 'a', 'C'}},
+        {"woff2", {'w', 'O', 'F', '2'}},
+        {"7z", {'7', 'z', 0xBC, 0xAF, 0x27, 0x1C}},
+        {"rar", {'R', 'a', 'r', '!'}},
+        {"cnrk_raw", {'C', 'N', 'R', 'K'}},
+    };
+
+    // Build highly repetitive payloads after each magic prefix: if Zstd were called,
+    // it would compress these from 8 KiB down to < 100 bytes. Fast-skip must leave them raw.
+    std::vector<std::pair<std::string, std::vector<std::byte>>> batchItems;
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        std::vector<std::byte> payload(8192, std::byte{0x41});
+        for (std::size_t j = 0; j < samples[i].prefix.size(); ++j) {
+            payload[samples[i].offset + j] = static_cast<std::byte>(samples[i].prefix[j]);
+        }
+
+        const auto hash = std::format("{:064x}", 0x1000 + i);
+        REQUIRE(engine.store(hash, payload).has_value());
+        const auto stored = capturing->captured(hash);
+        INFO("Format: " << samples[i].name);
+        CHECK((stored == payload));
+        CHECK_FALSE(CompressionHeader::parse(stored).has_value());
+
+        const auto roundTrip = engine.retrieve(hash);
+        REQUIRE(roundTrip.has_value());
+        CHECK((roundTrip.value() == payload));
+
+        batchItems.emplace_back(std::format("{:064x}", 0x2000 + i), payload);
+    }
+
+    // Also verify prepareBatch / storeBatch skips all incompressible items without compressing.
+    auto batchResults = engine.storeBatch(batchItems);
+    REQUIRE(batchResults.size() == batchItems.size());
+    for (std::size_t i = 0; i < batchItems.size(); ++i) {
+        REQUIRE(batchResults[i].has_value());
+        const auto stored = capturing->captured(batchItems[i].first);
+        CHECK((stored == batchItems[i].second));
+        CHECK_FALSE(CompressionHeader::parse(stored).has_value());
+    }
+
+    const auto stats = engine.getCompressionStats();
+    CHECK(stats.totalCompressedFiles.load() == 0);
+    CHECK(stats.onDemandCompressions.load() == 0);
+}
+
+TEST_CASE("CompressedStorageEngine atomic stats remain accurate under concurrent store/retrieve",
+          "[storage][compressed][stats][concurrency][catch2]") {
+    auto capturing = std::make_shared<CapturingStorageEngine>();
+
+    CompressedStorageEngine::Config config;
+    config.enableCompression = true;
+    config.asyncCompression = false;
+    config.compressionThreshold = 64;
+    config.policyRules.neverCompressBelow = 64;
+
+    CompressedStorageEngine engine(std::static_pointer_cast<IStorageEngine>(capturing), config);
+
+    constexpr std::size_t kThreads = 8;
+    constexpr std::size_t kItemsPerThread = 20;
+    constexpr std::size_t kPayloadSize = 4096;
+
+    std::vector<std::thread> workers;
+    std::atomic<std::size_t> failures{0};
+    workers.reserve(kThreads);
+
+    for (std::size_t t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            for (std::size_t i = 0; i < kItemsPerThread; ++i) {
+                std::vector<std::byte> payload(kPayloadSize,
+                                               static_cast<std::byte>((t + i) & 0x7F));
+                const auto hash = std::format("{:032x}{:032x}", t + 1, i + 1);
+                if (!engine.store(hash, payload).has_value()) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                auto retrieved = engine.retrieve(hash);
+                if (!retrieved.has_value() || retrieved.value() != payload) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                // Exercise concurrent stats snapshot reads alongside writes.
+                if (i % 5 == 0) {
+                    auto snap = engine.getCompressionStats();
+                    (void)snap.totalCompressedFiles.load();
+                }
+            }
+        });
+    }
+
+    for (auto& w : workers) {
+        w.join();
+    }
+
+    REQUIRE(failures.load() == 0);
+
+    constexpr std::size_t kTotalOps = kThreads * kItemsPerThread;
+    const auto stats = engine.getCompressionStats();
+    CHECK(stats.totalCompressedFiles.load() == kTotalOps);
+    CHECK(stats.onDemandCompressions.load() == kTotalOps);
+    CHECK(stats.totalUncompressedBytes.load() == kTotalOps * kPayloadSize);
+    CHECK(stats.totalCompressedBytes.load() > 0);
+    CHECK(stats.totalCompressedBytes.load() < stats.totalUncompressedBytes.load());
+    CHECK(stats.totalSpaceSaved.load() ==
+          stats.totalUncompressedBytes.load() - stats.totalCompressedBytes.load());
+
+    REQUIRE(stats.algorithmStats.contains(CompressionAlgorithm::Zstandard));
+    const auto& zstd = stats.algorithmStats.at(CompressionAlgorithm::Zstandard);
+    CHECK(zstd.filesCompressed.load() == kTotalOps);
+    CHECK(zstd.filesDecompressed.load() == kTotalOps);
+    CHECK(zstd.compressionErrors.load() == 0);
+    CHECK(zstd.decompressionErrors.load() == 0);
+}

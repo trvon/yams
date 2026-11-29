@@ -266,6 +266,7 @@ public:
 
         ReferenceCounter* counter_;
         int64_t transactionId_;
+        uint64_t dbGeneration_{0};
         bool active_;
         bool committed_;
         mutable std::mutex stateMutex_;
@@ -289,9 +290,10 @@ public:
     Result<void> commitTransactionBatches(std::span<const RefTransactionBatch> batches);
 
     // Maintenance operations
-    Result<void> vacuum();     // Optimize database
-    Result<void> checkpoint(); // Checkpoint WAL
-    Result<void> analyze();    // Update statistics
+    Result<void> vacuum();                // Optimize database
+    Result<void> checkpoint();            // Checkpoint WAL
+    Result<void> analyze();               // Update statistics
+    Result<uint64_t> pruneAuditHistory(); // Drop/recreate bloated audit and committed txn logs
 
     // Database backup
     Result<void> backup(const std::filesystem::path& destPath);
