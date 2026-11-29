@@ -45,6 +45,9 @@ public:
             config_.simeon_pq_incremental_growth_ratio;
         backend_config.simeon_pq_seed = config_.simeon_pq_seed;
         backend_config.suppress_search_index_builds = config_.suppress_search_index_builds;
+        backend_config.sqlite_cache_size_kb = config_.sqlite_cache_size_kb;
+        backend_config.sqlite_wal_autocheckpoint_pages = config_.sqlite_wal_autocheckpoint_pages;
+        backend_config.sqlite_journal_size_limit_bytes = config_.sqlite_journal_size_limit_bytes;
         backend_ = std::make_unique<SqliteVecBackend>(backend_config);
     }
 

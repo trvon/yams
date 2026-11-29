@@ -8,6 +8,7 @@
 #include "tests/integration/daemon/test_daemon_harness.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -17,6 +18,14 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <vector>
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -1289,4 +1298,360 @@ TEST_CASE("Daemon mobile corpus status reports readiness without warmup control"
     yams_mobile_vector_status_result_destroy(statusResult);
     yams_mobile_context_destroy(ctx);
     harness.stop();
+}
+
+TEST_CASE("Embedded mobile SQLite pool applies mobile RAM and WAL caps", "[mobile][abi][sqlite]") {
+    const auto workingDir = make_unique_temp_dir();
+    const auto cacheDir = workingDir + "/cache";
+    TempDirGuard guard(workingDir);
+
+    yams_mobile_context_config config = yams_mobile_context_config_default();
+    config.working_directory = workingDir.c_str();
+    config.cache_directory = cacheDir.c_str();
+    config.backend_mode = YAMS_MOBILE_BACKEND_EMBEDDED;
+
+    yams_mobile_context_t* ctx = nullptr;
+    REQUIRE(yams_mobile_context_create(&config, &ctx) == YAMS_MOBILE_STATUS_OK);
+    INFO(yams_mobile_last_error_message());
+    REQUIRE(ctx != nullptr);
+
+    yams_mobile_string_view report{};
+    REQUIRE(yams_mobile_doctor(ctx, &report) == YAMS_MOBILE_STATUS_OK);
+    REQUIRE(report.data != nullptr);
+    REQUIRE(report.length > 0U);
+
+    const auto parsed = nlohmann::json::parse(std::string(report.data, report.length));
+    REQUIRE(parsed.contains("sqlite"));
+    const auto& sqlite = parsed.at("sqlite");
+    CHECK(sqlite.at("cacheSize").template get<std::int64_t>() == -2000);
+    CHECK(sqlite.at("walAutocheckpoint").template get<std::int64_t>() == 250);
+    CHECK(sqlite.at("journalSizeLimit").template get<std::int64_t>() == 1048576);
+
+    REQUIRE(parsed.contains("vectorDb"));
+    const auto& vectorDb = parsed.at("vectorDb");
+    CHECK(vectorDb.at("sqliteCacheSizeKb").template get<std::int64_t>() == 2000);
+    CHECK(vectorDb.at("sqliteWalAutocheckpointPages").template get<std::int64_t>() == 250);
+    CHECK(vectorDb.at("sqliteJournalSizeLimitBytes").template get<std::int64_t>() == 1048576);
+
+    yams_mobile_doctor_result_destroy(&report);
+    CHECK(report.data == nullptr);
+    CHECK(report.length == 0U);
+
+    yams_mobile_context_destroy(ctx);
+}
+
+TEST_CASE("Mobile string view results are reclaimed on destroy and thread-safe",
+          "[mobile][abi][memory]") {
+    const auto workingDir = make_unique_temp_dir();
+    const auto cacheDir = workingDir + "/cache";
+    TempDirGuard guard(workingDir);
+
+    yams_mobile_context_config config = yams_mobile_context_config_default();
+    config.working_directory = workingDir.c_str();
+    config.cache_directory = cacheDir.c_str();
+    config.backend_mode = YAMS_MOBILE_BACKEND_EMBEDDED;
+
+    yams_mobile_context_t* ctx = nullptr;
+    REQUIRE(yams_mobile_context_create(&config, &ctx) == YAMS_MOBILE_STATUS_OK);
+    REQUIRE(ctx != nullptr);
+
+    const auto docsDir = std::filesystem::path(workingDir) / "docs";
+    std::filesystem::create_directories(docsDir);
+    const std::string bodyA = "line1\nline2\nline3\n";
+    const std::string bodyB = "line1\nline2-mod\nline3\n";
+    const auto pathA = (docsDir / "pool_a.txt").string();
+    const auto pathB = (docsDir / "pool_b.txt").string();
+    std::ofstream(pathA, std::ios::binary) << bodyA;
+    std::ofstream(pathB, std::ios::binary) << bodyB;
+
+    auto storeDoc = [&](const std::string& path) {
+        yams_mobile_document_store_request req{};
+        req.header = yams_mobile_request_header_default();
+        req.path = path.c_str();
+        req.sync_now = 1;
+        yams_mobile_string_view hash{};
+        REQUIRE(store_document_with_retry(ctx, req, &hash, std::chrono::seconds(5)));
+        REQUIRE(hash.length > 0U);
+        return std::string(hash.data, hash.length);
+    };
+    const auto hashA = storeDoc(pathA);
+    const auto hashB = storeDoc(pathB);
+
+    auto activeStringViews = [&]() -> std::uint64_t {
+        yams_mobile_string_view report{};
+        REQUIRE(yams_mobile_doctor(ctx, &report) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(report.data != nullptr);
+        const auto parsed = nlohmann::json::parse(std::string(report.data, report.length));
+        const auto count = parsed.at("activeStringViews").template get<std::uint64_t>();
+        yams_mobile_doctor_result_destroy(&report);
+        return count;
+    };
+
+    // Repeated cat + diff + destroy must not accumulate entries.
+    for (int i = 0; i < 40; ++i) {
+        yams_mobile_cat_request catReq{};
+        catReq.header = yams_mobile_request_header_default();
+        catReq.hash = hashA.c_str();
+        yams_mobile_string_view content{};
+        REQUIRE(yams_mobile_cat(ctx, &catReq, &content) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(std::string(content.data, content.length) == bodyA);
+        yams_mobile_cat_result_destroy(&content);
+        CHECK(content.data == nullptr);
+
+        yams_mobile_diff_request diffReq{};
+        diffReq.header = yams_mobile_request_header_default();
+        diffReq.hash_a = hashA.c_str();
+        diffReq.hash_b = hashB.c_str();
+        yams_mobile_string_view diff{};
+        REQUIRE(yams_mobile_diff(ctx, &diffReq, &diff) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(diff.length > 0U);
+        yams_mobile_string_view_destroy(&diff);
+        CHECK(diff.data == nullptr);
+    }
+    CHECK(activeStringViews() == 0U);
+
+    // Holding a view increments activeStringViews; destroying it immediately reclaims it.
+    {
+        yams_mobile_cat_request catReq{};
+        catReq.header = yams_mobile_request_header_default();
+        catReq.hash = hashA.c_str();
+        yams_mobile_string_view held{};
+        REQUIRE(yams_mobile_cat(ctx, &catReq, &held) == YAMS_MOBILE_STATUS_OK);
+        CHECK(activeStringViews() == 1U);
+        yams_mobile_cat_result_destroy(&held);
+        // Double-destroy is a safe no-op.
+        yams_mobile_cat_result_destroy(&held);
+        CHECK(activeStringViews() == 0U);
+    }
+
+    // Concurrent cat/diff/destroy across threads must remain race-free and leak-free.
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(4);
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&]() {
+            for (int i = 0; i < 15; ++i) {
+                yams_mobile_cat_request catReq{};
+                catReq.header = yams_mobile_request_header_default();
+                catReq.hash = hashA.c_str();
+                yams_mobile_string_view content{};
+                if (yams_mobile_cat(ctx, &catReq, &content) != YAMS_MOBILE_STATUS_OK ||
+                    content.data == nullptr || std::string(content.data, content.length) != bodyA) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                yams_mobile_cat_result_destroy(&content);
+
+                yams_mobile_diff_request diffReq{};
+                diffReq.header = yams_mobile_request_header_default();
+                diffReq.hash_a = hashA.c_str();
+                diffReq.hash_b = hashB.c_str();
+                yams_mobile_string_view diff{};
+                if (yams_mobile_diff(ctx, &diffReq, &diff) != YAMS_MOBILE_STATUS_OK ||
+                    diff.data == nullptr || diff.length == 0U) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                yams_mobile_string_view_destroy(&diff);
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+    CHECK(failures.load() == 0);
+    CHECK(activeStringViews() == 0U);
+
+    yams_mobile_context_destroy(ctx);
+}
+
+TEST_CASE("Embedded mobile grep, metadata, and download ABI round trip", "[mobile][abi]") {
+    const auto workingDir = make_unique_temp_dir();
+    const auto cacheDir = workingDir + "/cache";
+    TempDirGuard guard(workingDir);
+
+    yams_mobile_context_config config = yams_mobile_context_config_default();
+    config.working_directory = workingDir.c_str();
+    config.cache_directory = cacheDir.c_str();
+    config.backend_mode = YAMS_MOBILE_BACKEND_EMBEDDED;
+
+    yams_mobile_context_t* ctx = nullptr;
+    REQUIRE(yams_mobile_context_create(&config, &ctx) == YAMS_MOBILE_STATUS_OK);
+    INFO(yams_mobile_last_error_message());
+    REQUIRE(ctx != nullptr);
+
+    const auto docPath = std::filesystem::path(workingDir) / "abi_coverage_note.txt";
+    {
+        std::ofstream out(docPath, std::ios::binary);
+        REQUIRE(out.is_open());
+        out << "header line\nunique_mobile_grep_needle_42 appears here\nfooter line\n";
+    }
+
+    const char* storeTags[] = {"abi-cov", nullptr};
+    yams_mobile_document_store_request storeReq{};
+    storeReq.header = yams_mobile_request_header_default();
+    const auto docPathStr = docPath.string();
+    storeReq.path = docPathStr.c_str();
+    storeReq.tags = storeTags;
+    storeReq.tag_count = 1;
+    storeReq.sync_now = 1;
+
+    yams_mobile_string_view storedHash{};
+    REQUIRE(store_document_with_retry(ctx, storeReq, &storedHash, std::chrono::seconds(5)));
+    INFO(yams_mobile_last_error_message());
+    REQUIRE(storedHash.length > 0U);
+    const std::string hashStr(storedHash.data, storedHash.length);
+
+    // Attach custom metadata so get_metadata can verify it.
+    const char* metaKeys[] = {"author", nullptr};
+    const char* metaVals[] = {"mobile-abi-test", nullptr};
+    yams_mobile_update_request updateReq{};
+    updateReq.header = yams_mobile_request_header_default();
+    updateReq.hash = hashStr.c_str();
+    updateReq.metadata_keys = metaKeys;
+    updateReq.metadata_values = metaVals;
+    updateReq.metadata_count = 1;
+    yams_mobile_update_result_t* updateRes = nullptr;
+    REQUIRE(yams_mobile_update_document(ctx, &updateReq, &updateRes) == YAMS_MOBILE_STATUS_OK);
+    yams_mobile_update_result_destroy(updateRes);
+
+    SECTION("grep execute, json, and destroy return matching lines") {
+        yams_mobile_grep_request grepReq{};
+        grepReq.header = yams_mobile_request_header_default();
+        grepReq.pattern = "unique_mobile_grep_needle_42";
+        grepReq.literal = 1;
+        grepReq.max_matches = 10;
+
+        yams_mobile_grep_result_t* grepResult = nullptr;
+        REQUIRE(yams_mobile_grep_execute(ctx, &grepReq, &grepResult) == YAMS_MOBILE_STATUS_OK);
+        INFO(yams_mobile_last_error_message());
+        REQUIRE(grepResult != nullptr);
+
+        const auto grepJson = yams_mobile_grep_result_json(grepResult);
+        REQUIRE(grepJson.data != nullptr);
+        REQUIRE(grepJson.length > 0U);
+        const auto parsed = nlohmann::json::parse(std::string(grepJson.data, grepJson.length));
+        CHECK(parsed.at("totalMatches").template get<std::uint64_t>() >= 1U);
+        REQUIRE(parsed.contains("files"));
+        REQUIRE_FALSE(parsed.at("files").empty());
+
+        yams_mobile_grep_result_destroy(grepResult);
+        yams_mobile_grep_result_destroy(nullptr);
+    }
+
+    SECTION("get_metadata, json, and destroy return document tags and metadata") {
+        yams_mobile_metadata_request metaReq{};
+        metaReq.header = yams_mobile_request_header_default();
+        metaReq.document_hash = hashStr.c_str();
+
+        yams_mobile_metadata_result_t* metaResult = nullptr;
+        REQUIRE(yams_mobile_get_metadata(ctx, &metaReq, &metaResult) == YAMS_MOBILE_STATUS_OK);
+        INFO(yams_mobile_last_error_message());
+        REQUIRE(metaResult != nullptr);
+
+        const auto metaJson = yams_mobile_metadata_result_json(metaResult);
+        REQUIRE(metaJson.data != nullptr);
+        REQUIRE(metaJson.length > 0U);
+        const auto parsed = nlohmann::json::parse(std::string(metaJson.data, metaJson.length));
+        REQUIRE(parsed.is_array());
+        REQUIRE(parsed.size() == 1U);
+        const auto& entry = parsed.front();
+        CHECK(entry.at("hash").template get<std::string>() == hashStr);
+        CHECK(entry.at("name").template get<std::string>() == "abi_coverage_note.txt");
+        REQUIRE(entry.contains("metadata"));
+        CHECK(entry.at("metadata").at("author").template get<std::string>() == "mobile-abi-test");
+
+        yams_mobile_metadata_result_destroy(metaResult);
+        yams_mobile_metadata_result_destroy(nullptr);
+    }
+
+    SECTION("download validates arguments and downloads from a local HTTP server") {
+        // Argument validation: empty URL must be rejected.
+        yams_mobile_download_request badReq{};
+        badReq.header = yams_mobile_request_header_default();
+        badReq.url = "";
+        yams_mobile_string_view badHash{};
+        CHECK(yams_mobile_download(ctx, &badReq, &badHash) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+
+#ifndef _WIN32
+        const std::string payload = "hello from local mobile download test server\n";
+        int listenFd = ::socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE(listenFd >= 0);
+
+        int opt = 1;
+        (void)::setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        REQUIRE(::bind(listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        REQUIRE(::listen(listenFd, 4) == 0);
+
+        socklen_t addrLen = sizeof(addr);
+        REQUIRE(::getsockname(listenFd, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0);
+        const uint16_t port = ntohs(addr.sin_port);
+
+        std::atomic<bool> stopServer{false};
+        std::thread serverThread([&]() {
+            timeval tv{};
+            tv.tv_sec = 0;
+            tv.tv_usec = 100000;
+            (void)::setsockopt(listenFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            while (!stopServer.load(std::memory_order_acquire)) {
+                int clientFd = ::accept(listenFd, nullptr, nullptr);
+                if (clientFd < 0) {
+                    continue;
+                }
+                char reqBuf[2048]{};
+                const auto n = ::recv(clientFd, reqBuf, sizeof(reqBuf) - 1, 0);
+                const bool isHead = (n >= 4 && std::strncmp(reqBuf, "HEAD", 4) == 0);
+                std::string resp =
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " +
+                    std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n";
+                if (!isHead) {
+                    resp += payload;
+                }
+                std::size_t sent = 0;
+                while (sent < resp.size()) {
+                    const auto w = ::send(clientFd, resp.data() + sent, resp.size() - sent, 0);
+                    if (w <= 0) {
+                        break;
+                    }
+                    sent += static_cast<std::size_t>(w);
+                }
+                ::close(clientFd);
+            }
+        });
+
+        const std::string url =
+            "http://127.0.0.1:" + std::to_string(port) + "/mobile-download-test.txt";
+        const char* dlTags[] = {"downloaded", nullptr};
+        const char* dlMetaKeys[] = {"origin", nullptr};
+        const char* dlMetaVals[] = {"loopback", nullptr};
+
+        yams_mobile_download_request dlReq{};
+        dlReq.header = yams_mobile_request_header_default();
+        dlReq.url = url.c_str();
+        dlReq.tags = dlTags;
+        dlReq.tag_count = 1;
+        dlReq.metadata_keys = dlMetaKeys;
+        dlReq.metadata_values = dlMetaVals;
+        dlReq.metadata_count = 1;
+        dlReq.timeout_ms = 5000;
+        dlReq.overwrite = 1;
+
+        yams_mobile_string_view dlHash{};
+        const auto dlStatus = yams_mobile_download(ctx, &dlReq, &dlHash);
+        INFO(yams_mobile_last_error_message());
+
+        stopServer.store(true, std::memory_order_release);
+        ::close(listenFd);
+        serverThread.join();
+
+        REQUIRE(dlStatus == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(dlHash.data != nullptr);
+        REQUIRE(dlHash.length > 0U);
+#endif
+    }
+
+    yams_mobile_context_destroy(ctx);
 }

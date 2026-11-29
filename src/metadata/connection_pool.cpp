@@ -819,30 +819,45 @@ Result<void> ConnectionPool::configureConnection(Database& db) {
     // FTS5 inverted-index nodes and hot B-tree pages resident across long-running transactions.
     //
     // Both are overridable: YAMS_DB_CACHE_SIZE_MB (write pool), YAMS_DB_READ_CACHE_SIZE_MB.
-    int defaultCacheMB = config_.readOnly ? 32 : 256;
-    const char* envName = config_.readOnly ? "YAMS_DB_READ_CACHE_SIZE_MB" : "YAMS_DB_CACHE_SIZE_MB";
-    if (auto value = yams::config::read_env_int(envName).value; value && *value > 0) {
-        defaultCacheMB = *value;
-    }
-    // Also check the generic env var as fallback for read pool
-    if (config_.readOnly) {
-        const auto generic = yams::config::read_env_int("YAMS_DB_CACHE_SIZE_MB");
-        if (generic.value && *generic.value > 0 &&
-            !yams::config::getenv_optional("YAMS_DB_READ_CACHE_SIZE_MB").has_value()) {
-            defaultCacheMB = *generic.value;
+    if (config_.cacheSizeKb.has_value() && *config_.cacheSizeKb > 0) {
+        const long long cacheSizeKB = -static_cast<long long>(*config_.cacheSizeKb);
+        db.execute("PRAGMA cache_size = " +
+                   std::to_string(cacheSizeKB)); // nosemgrep: yams.cpp.dynamic-sql-execute
+    } else {
+        int defaultCacheMB = config_.readOnly ? 32 : 256;
+        const char* envName =
+            config_.readOnly ? "YAMS_DB_READ_CACHE_SIZE_MB" : "YAMS_DB_CACHE_SIZE_MB";
+        if (auto value = yams::config::read_env_int(envName).value; value && *value > 0) {
+            defaultCacheMB = *value;
         }
+        // Also check the generic env var as fallback for read pool
+        if (config_.readOnly) {
+            const auto generic = yams::config::read_env_int("YAMS_DB_CACHE_SIZE_MB");
+            if (generic.value && *generic.value > 0 &&
+                !yams::config::getenv_optional("YAMS_DB_READ_CACHE_SIZE_MB").has_value()) {
+                defaultCacheMB = *generic.value;
+            }
+        }
+        constexpr int kMaxCacheSizeMB = std::numeric_limits<int>::max() / 1024;
+        defaultCacheMB = std::clamp(defaultCacheMB, 1, kMaxCacheSizeMB);
+        const long long cacheSizeKB =
+            -static_cast<long long>(defaultCacheMB) * 1024LL; // negative = KiB for SQLite
+        db.execute("PRAGMA cache_size = " +
+                   std::to_string(cacheSizeKB)); // nosemgrep: yams.cpp.dynamic-sql-execute
     }
-    constexpr int kMaxCacheSizeMB = std::numeric_limits<int>::max() / 1024;
-    defaultCacheMB = std::clamp(defaultCacheMB, 1, kMaxCacheSizeMB);
-    const long long cacheSizeKB =
-        -static_cast<long long>(defaultCacheMB) * 1024LL; // negative = KiB for SQLite
-    db.execute("PRAGMA cache_size = " +
-               std::to_string(cacheSizeKB)); // nosemgrep: yams.cpp.dynamic-sql-execute
-    // Auto-checkpoint WAL after 10000 pages (≈40 MB) to prevent unbounded
-    // WAL growth during normal operation.  The default SQLite value is 1000
-    // pages; we use a larger threshold to reduce checkpoint frequency on
-    // large databases while keeping the WAL bounded and restart times short.
-    db.execute("PRAGMA wal_autocheckpoint = 10000");
+    // Auto-checkpoint WAL after 10000 pages (≈40 MB) by default to prevent unbounded
+    // WAL growth during normal operation. Callers (e.g., mobile) can override via config.
+    const int walAutocheckpoint =
+        (config_.walAutocheckpointPages.has_value() && *config_.walAutocheckpointPages >= 0)
+            ? *config_.walAutocheckpointPages
+            : 10000;
+    db.execute("PRAGMA wal_autocheckpoint = " +
+               std::to_string(walAutocheckpoint)); // nosemgrep: yams.cpp.dynamic-sql-execute
+    if (config_.journalSizeLimitBytes.has_value() && *config_.journalSizeLimitBytes >= 0) {
+        db.execute("PRAGMA journal_size_limit = " +
+                   std::to_string(
+                       *config_.journalSizeLimitBytes)); // nosemgrep: yams.cpp.dynamic-sql-execute
+    }
 
     if (sqlite_profile_trace_enabled()) {
         sqlite3_trace_v2(db.rawHandle(), SQLITE_TRACE_PROFILE, sqlite_profile_trace_callback,
