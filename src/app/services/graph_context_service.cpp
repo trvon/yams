@@ -682,6 +682,23 @@ std::size_t sharedDirectoryDepth(std::string_view lhsPath, std::string_view rhsP
     return depth;
 }
 
+// Normalize a file path for identity comparison across raw graph/document paths and
+// symlink-/short-name-resolved path locations (e.g., macOS /var -> /private/var, Windows
+// separators/case/8.3 names). Relative logical paths are normalized lexically without
+// prepending the process working directory.
+std::string comparableFilePath(std::string_view path) {
+    if (path.empty()) {
+        return {};
+    }
+    const std::filesystem::path fsPath(path);
+    std::string normalized = fsPath.is_absolute() ? common::canonicalizePathForComparison(path)
+                                                  : fsPath.lexically_normal().generic_string();
+#ifdef _WIN32
+    normalized = lowerAscii(normalized);
+#endif
+    return normalized;
+}
+
 // One score ranks candidates inside every relation group: each other signal that also links
 // the candidate to the seed counts, then file-name affinity, then directory proximity.
 double relatedFileScore(const RelatedFileCandidate& candidate, std::string_view seedPath) {
@@ -1075,21 +1092,25 @@ private:
         YAMS_ZONE_SCOPED_N("graph_context::addRelatedFiles");
         std::unordered_set<std::string> shownFiles;
         for (const auto& symbol : symbols) {
-            shownFiles.insert(symbol.filePath);
+            if (auto key = comparableFilePath(symbol.filePath); !key.empty()) {
+                shownFiles.insert(std::move(key));
+            }
         }
         if (req.budget.maxFiles <= shownFiles.size()) {
             return;
         }
         const auto budget = req.budget.maxFiles - shownFiles.size();
         const auto& seedPath = seed.filePath;
+        const auto seedKey = comparableFilePath(seedPath);
 
         std::unordered_map<std::string, RelatedFileCandidate> candidates;
         const auto candidateFor = [&](const std::string& path) -> RelatedFileCandidate* {
-            if (path.empty() || shownFiles.contains(path) ||
+            const auto key = comparableFilePath(path);
+            if (key.empty() || shownFiles.contains(key) ||
                 !pathWithinScope(path, req.scopePathPrefix)) {
                 return nullptr;
             }
-            auto [it, inserted] = candidates.try_emplace(path);
+            auto [it, inserted] = candidates.try_emplace(key);
             if (inserted) {
                 it->second.filePath = path;
             }
@@ -1113,7 +1134,7 @@ private:
             if (auto docs = metadataRepo_->queryDocuments(siblings); docs) {
                 for (const auto& doc : docs.value()) {
                     // The exact-path lookup normalizes symlinks; the stored path may not be.
-                    if (!seedDoc && doc.filePath == seedPath) {
+                    if (!seedDoc && comparableFilePath(doc.filePath) == seedKey) {
                         seedDoc = doc;
                     }
                     if (auto* candidate = candidateFor(doc.filePath)) {
