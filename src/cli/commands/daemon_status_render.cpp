@@ -232,6 +232,41 @@ std::string vectorInitPendingDetail(const yams::daemon::StatusResponse& s) {
 
 } // namespace
 
+VectorDimMismatch detectVectorDimMismatch(std::size_t dbDim, std::size_t modelDim) {
+    return VectorDimMismatch{dbDim > 0 && modelDim > 0 && dbDim != modelDim, dbDim, modelDim};
+}
+
+std::string formatVectorDimMismatchHint(std::size_t modelDim) {
+    return "Run 'yams doctor --recreate-vectors --dim " + std::to_string(modelDim) +
+           " --stop-daemon' or 'yams doctor --fix-config-dims'";
+}
+
+VectorDbStatusDisplay formatVectorDbStatus(bool ready, bool initialized, bool disabled,
+                                           std::size_t vectorDbDim, std::size_t embeddingDim,
+                                           std::string_view pendingDetail) {
+    VectorDbStatusDisplay out;
+    const auto mismatch = detectVectorDimMismatch(vectorDbDim, embeddingDim);
+    if (mismatch.mismatch) {
+        out.warning = true;
+        out.text = "Dim mismatch (db=" + std::to_string(mismatch.dbDim) +
+                   ", model=" + std::to_string(mismatch.modelDim) + ")";
+        out.hint = formatVectorDimMismatchHint(mismatch.modelDim);
+        return out;
+    }
+
+    out.warning = !(ready || disabled);
+    out.text = ready         ? "Ready"
+               : initialized ? "Initialized (empty)"
+               : disabled    ? "Disabled (by configuration)"
+                             : "Pending";
+    if (vectorDbDim > 0) {
+        out.extra = "dim=" + std::to_string(vectorDbDim);
+    } else if (!initialized && !disabled) {
+        out.extra = std::string(pendingDetail);
+    }
+    return out;
+}
+
 void renderDaemonStatusWithOptionalSection(
     const yams::daemon::StatusResponse& status, const DaemonStatusRenderContext& ctx, bool detailed,
     std::ostream& os, const std::function<void(std::ostream&)>& optionalSection) {
@@ -592,6 +627,14 @@ void renderDaemonStatusBrief(const yams::daemon::StatusResponse& s,
     std::string embExtra = s.embeddingModel.empty() ? "" : s.embeddingModel;
     overview.push_back({"Embeddings", paintStatus(embSev, embText), embExtra});
 
+    const auto vectorDimMismatch = detectVectorDimMismatch(s.vectorDbDim, s.embeddingDim);
+    if (vectorDimMismatch.mismatch) {
+        const auto vdbDisplay =
+            formatVectorDbStatus(s.vectorDbReady, s.vectorDbInitAttempted,
+                                 vectorsDisabledByConfiguration(s), s.vectorDbDim, s.embeddingDim);
+        overview.push_back({"Vector DB", paintStatus(Severity::Warn, vdbDisplay.text), ""});
+    }
+
     // Repair summary
     const bool repairRunning = findCompactCount("repair_running") > 0;
     const bool repairInProgress = findCompactCount("repair_in_progress") > 0;
@@ -694,6 +737,14 @@ void renderDaemonStatusBrief(const yams::daemon::StatusResponse& s,
     }
 
     render_rows(os, overview);
+
+    if (vectorDimMismatch.mismatch) {
+        os << "\n"
+           << colorize("• Vector dim mismatch: " +
+                           formatVectorDimMismatchHint(vectorDimMismatch.modelDim),
+                       Ansi::YELLOW)
+           << "\n";
+    }
 
     // Memory sync (P2P) status, best-effort so a slow cycle never stalls the view.
     renderMemorySyncSection(ctx.memorySync, os);
@@ -1439,22 +1490,18 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
     };
 
     // Vector DB
+    std::string vectorDimMismatchHint;
     {
         const bool ready = getReadiness("vector_db");
         const bool initialized = status.vectorDbInitAttempted;
         const bool disabled = !initialized && vectorsDisabledByConfiguration(status);
-        Severity sev = (ready || disabled) ? Severity::Good : Severity::Warn;
-        std::string text = ready         ? "Ready"
-                           : initialized ? "Initialized (empty)"
-                           : disabled    ? "Disabled (by configuration)"
-                                         : "Pending";
-        std::string extra;
-        if (status.vectorDbDim > 0) {
-            extra = "dim=" + std::to_string(status.vectorDbDim);
-        } else if (!initialized && !disabled) {
-            extra = vectorInitPendingDetail(status);
-        }
-        storageRows.push_back({"Vector DB", paintStatus(sev, text), extra});
+        const std::string pendingDetail =
+            (!initialized && !disabled) ? vectorInitPendingDetail(status) : std::string{};
+        const auto vdb = formatVectorDbStatus(ready, initialized, disabled, status.vectorDbDim,
+                                              status.embeddingDim, pendingDetail);
+        const Severity sev = vdb.warning ? Severity::Warn : Severity::Good;
+        storageRows.push_back({"Vector DB", paintStatus(sev, vdb.text), vdb.extra});
+        vectorDimMismatchHint = vdb.hint;
     }
 
     // Embeddings
@@ -1492,6 +1539,11 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
         storageRows.push_back({"Expected data dir", configuredDataDir.string(), extra});
     }
     render_rows(os, storageRows);
+
+    if (!vectorDimMismatchHint.empty()) {
+        os << "\n"
+           << colorize("• Vector dim mismatch: " + vectorDimMismatchHint, Ansi::YELLOW) << "\n";
+    }
 
     std::vector<Row> dataDirWarningRows;
     if (daemonUsesEphemeralData) {

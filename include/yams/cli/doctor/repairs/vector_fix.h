@@ -1,9 +1,12 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <ostream>
 #include <string>
+#include <yams/core/types.h>
 
 namespace yams::cli {
 class YamsCLI;
@@ -38,5 +41,14 @@ public:
 private:
     YamsCLI* cli_{nullptr};
 };
+
+/// Ensures the daemon is not running before destructive vector DB recreation.
+/// When `stopDaemon` is true and `isRunning()` is true, invokes `requestStop()` and polls
+/// `isRunning()` until it becomes false or `timeout` elapses.
+yams::Result<void> ensureDaemonStoppedForRecreate(
+    bool stopDaemon, const std::function<bool()>& isRunning,
+    const std::function<yams::Result<void>()>& requestStop,
+    std::chrono::milliseconds timeout = std::chrono::seconds(15),
+    std::chrono::milliseconds pollInterval = std::chrono::milliseconds(100));
 
 } // namespace yams::cli::doctor

@@ -16,6 +16,7 @@
 #include <yams/config/config_helpers.h>
 #include <yams/core/magic_numbers.hpp>
 #include <yams/daemon/client/daemon_client.h>
+#include <yams/daemon/client/process_discovery.h>
 #include <yams/daemon/components/ConfigResolver.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
 #include <yams/daemon/resource/abi_plugin_loader.h>
@@ -65,7 +66,10 @@
 #include <spdlog/spdlog.h>
 
 extern "C" int sqlite3_vec_init(sqlite3* db, char** pzErrMsg, const sqlite3_api_routines* pApi);
+#include <charconv>
 #include <cstdlib>
+#include <fstream>
+#include <limits>
 #ifdef _WIN32
 #include <windows.h>
 #define RTLD_LAZY 0
@@ -98,9 +102,7 @@ static const char* dlerror() {
 #include <dlfcn.h>
 #include <unistd.h>
 #endif
-#include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <future>
 #include <iomanip>
 #include <iostream>
@@ -770,10 +772,99 @@ Result<void> DoctorCommand::runRecreateVectors() {
     if (dataDir.empty()) {
         return Error{ErrorCode::InvalidArgument, "no data directory resolved"};
     }
-    const auto socket = daemon::DaemonClient::resolveSocketPathConfigFirst().string();
-    if (daemon::DaemonClient::isDaemonRunning(socket)) {
-        return Error{ErrorCode::InvalidState,
-                     "the daemon is running; stop it first (yams daemon stop) and retry"};
+    yams::config::RuntimePathOverrides pathOverrides;
+    if (cli_ && cli_->hasExplicitDataDir()) {
+        pathOverrides.dataDir = dataDir;
+    }
+    std::filesystem::path socketPath;
+    std::filesystem::path pidFilePath;
+    if (auto runtimePaths = yams::config::resolve_runtime_paths(pathOverrides); runtimePaths) {
+        socketPath = runtimePaths.value().socketPath.value;
+        pidFilePath = runtimePaths.value().pidFile.value;
+    } else {
+        socketPath = daemon::DaemonClient::resolveSocketPathConfigFirst();
+    }
+
+    auto readLiveDaemonPid = [](const std::filesystem::path& pidPath) -> int {
+        if (pidPath.empty()) {
+            return -1;
+        }
+        std::ifstream pidFile(pidPath);
+        if (!pidFile.is_open()) {
+            return -1;
+        }
+        std::string content;
+        std::getline(pidFile, content, '\0');
+        while (!content.empty() && std::isspace(static_cast<unsigned char>(content.back()))) {
+            content.pop_back();
+        }
+        while (!content.empty() && std::isspace(static_cast<unsigned char>(content.front()))) {
+            content.erase(content.begin());
+        }
+        if (content.empty()) {
+            return -1;
+        }
+        std::int64_t parsedPid = -1;
+        if (content.front() == '{') {
+            auto parsed = nlohmann::json::parse(content, nullptr, false);
+            if (parsed.is_discarded() || !parsed.is_object() || !parsed.contains("pid") ||
+                !parsed["pid"].is_number_integer()) {
+                return -1;
+            }
+            parsedPid = parsed["pid"].get<std::int64_t>();
+        } else {
+            const auto [end, ec] =
+                std::from_chars(content.data(), content.data() + content.size(), parsedPid);
+            if (ec != std::errc{} || end != content.data() + content.size()) {
+                return -1;
+            }
+        }
+        if (parsedPid <= 0 || parsedPid > std::numeric_limits<int>::max()) {
+            return -1;
+        }
+        const int pid = static_cast<int>(parsedPid);
+        return yams::daemon::client::pidFileIdentifiesLiveDaemon(pidPath, pid) ? pid : -1;
+    };
+
+    const int capturedPid = readLiveDaemonPid(pidFilePath);
+    auto isRunning = [&]() -> bool {
+        if (!socketPath.empty() && daemon::DaemonClient::isDaemonRunning(socketPath)) {
+            return true;
+        }
+        if (readLiveDaemonPid(pidFilePath) > 0) {
+            return true;
+        }
+        if (capturedPid > 0 && yams::daemon::client::isLiveDaemonProcess(capturedPid)) {
+            return true;
+        }
+        return false;
+    };
+    auto requestStop = [&]() -> Result<void> {
+        std::cout << "Stopping running daemon...\n";
+        yams::daemon::ClientConfig ccfg;
+        ccfg.socketPath = socketPath;
+        ccfg.executor = getExecutor();
+        if (cli_ && cli_->hasExplicitDataDir()) {
+            ccfg.dataDir = cli_->getDataPath();
+        }
+        ccfg.requestTimeout = std::chrono::seconds(5);
+        auto leaseRes = yams::cli::acquire_cli_daemon_client_shared(ccfg);
+        if (!leaseRes) {
+            return leaseRes.error();
+        }
+        auto leaseHandle = std::move(leaseRes.value());
+        auto& shut = **leaseHandle;
+        auto shutRes =
+            yams::cli::run_result(shut.shutdown(true), std::chrono::seconds(6), getExecutor());
+        if (!shutRes) {
+            return shutRes.error();
+        }
+        return Result<void>{};
+    };
+
+    auto stopped = doctor::ensureDaemonStoppedForRecreate(stopDaemon_, isRunning, requestStop);
+    if (!stopped) {
+        return stopped.error();
     }
 
     std::size_t dim = recreateDim_.value_or(0);

@@ -1,8 +1,11 @@
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <ostream>
+#include <string>
+#include <string_view>
 
 namespace yams::daemon {
 struct StatusResponse;
@@ -10,6 +13,26 @@ struct MemorySyncResponse;
 } // namespace yams::daemon
 
 namespace yams::cli {
+
+struct VectorDimMismatch {
+    bool mismatch{false};
+    std::size_t dbDim{0};
+    std::size_t modelDim{0};
+};
+
+struct VectorDbStatusDisplay {
+    bool warning{false};
+    std::string text;
+    std::string extra;
+    std::string hint;
+};
+
+// Pure helpers for detecting and formatting vector DB / embedding dimension mismatches.
+VectorDimMismatch detectVectorDimMismatch(std::size_t dbDim, std::size_t modelDim);
+std::string formatVectorDimMismatchHint(std::size_t modelDim);
+VectorDbStatusDisplay formatVectorDbStatus(bool ready, bool initialized, bool disabled,
+                                           std::size_t vectorDbDim, std::size_t embeddingDim,
+                                           std::string_view pendingDetail = {});
 
 // Inputs to `yams daemon status` that come from the CLI process rather than from the daemon reply.
 struct DaemonStatusRenderContext {
