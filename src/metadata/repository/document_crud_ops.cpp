@@ -309,7 +309,8 @@ Result<std::pair<int64_t, bool>> insertOrLookupDocumentRow(Database& db, const D
     if (hasExpiresAt) {
         const int expiresIdx = hasPathIndexing ? 21 : 16;
         if (info.expiresAt.has_value()) {
-            YAMS_TRY(stmt.bind(expiresIdx, info.expiresAt->time_since_epoch().count()));
+            YAMS_TRY(stmt.bind(expiresIdx,
+                               static_cast<int64_t>(info.expiresAt->time_since_epoch().count())));
         } else {
             YAMS_TRY(stmt.bind(expiresIdx, nullptr));
         }
@@ -358,7 +359,7 @@ Result<void> mergeExistingDocumentExpiresAt(Database& db, int64_t docId, const D
                                      "WHERE id = ? AND expires_at IS NOT NULL"));
     YAMS_TRY(expStmt->reset());
     YAMS_TRY(expStmt->clearBindings());
-    YAMS_TRY(expStmt->bind(1, info.expiresAt->time_since_epoch().count()));
+    YAMS_TRY(expStmt->bind(1, static_cast<int64_t>(info.expiresAt->time_since_epoch().count())));
     YAMS_TRY(expStmt->bind(2, docId));
     return expStmt->execute();
 }
@@ -561,7 +562,9 @@ Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
         if (hasExpiresAt_) {
             const int expiresIdx = hasPathIndexing_ ? 18 : 13;
             auto bindExp = info.expiresAt.has_value()
-                               ? stmt.bind(expiresIdx, info.expiresAt->time_since_epoch().count())
+                               ? stmt.bind(expiresIdx,
+                                           static_cast<int64_t>(
+                                               info.expiresAt->time_since_epoch().count()))
                                : stmt.bind(expiresIdx, nullptr);
             if (!bindExp)
                 return bindExp.error();
