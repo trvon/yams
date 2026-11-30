@@ -466,3 +466,87 @@ TEST_CASE("memory sync section renders only when the loop has started",
         CHECK(out.find("Last outbound failure") == std::string::npos);
     }
 }
+
+TEST_CASE("detectVectorDimMismatch and formatVectorDbStatus detect dimension mismatches",
+          "[cli][daemon][status][vector_dim][catch2]") {
+    SECTION("detects mismatch when both dims are non-zero and differ") {
+        const auto m = yams::cli::detectVectorDimMismatch(256, 1024);
+        CHECK(m.mismatch);
+        CHECK(m.dbDim == 256);
+        CHECK(m.modelDim == 1024);
+
+        const auto disp = yams::cli::formatVectorDbStatus(true, true, false, 256, 1024);
+        CHECK(disp.warning);
+        CHECK(disp.text == "Dim mismatch (db=256, model=1024)");
+        CHECK(disp.hint.find("yams doctor --recreate-vectors --dim 1024 --stop-daemon") !=
+              std::string::npos);
+        CHECK(disp.hint.find("yams doctor --fix-config-dims") != std::string::npos);
+    }
+
+    SECTION("no mismatch when dims match") {
+        const auto m = yams::cli::detectVectorDimMismatch(1024, 1024);
+        CHECK_FALSE(m.mismatch);
+
+        const auto disp = yams::cli::formatVectorDbStatus(true, true, false, 1024, 1024);
+        CHECK_FALSE(disp.warning);
+        CHECK(disp.text == "Ready");
+        CHECK(disp.extra == "dim=1024");
+        CHECK(disp.hint.empty());
+    }
+
+    SECTION("no mismatch when either dim is zero") {
+        CHECK_FALSE(yams::cli::detectVectorDimMismatch(0, 1024).mismatch);
+        CHECK_FALSE(yams::cli::detectVectorDimMismatch(256, 0).mismatch);
+        CHECK_FALSE(yams::cli::detectVectorDimMismatch(0, 0).mismatch);
+
+        const auto disp = yams::cli::formatVectorDbStatus(true, true, false, 0, 1024);
+        CHECK_FALSE(disp.warning);
+        CHECK(disp.text == "Ready");
+        CHECK(disp.hint.empty());
+    }
+}
+
+TEST_CASE("daemon status surfaces vector DB / embedding dimension mismatch in brief and detailed",
+          "[cli][daemon][status][vector_dim][catch2]") {
+    PlainColors plain;
+    StatusResponse s = readyDaemon();
+    s.readinessStates[std::string(yams::daemon::readiness::kVectorDb)] = true;
+    s.vectorDbDim = 256;
+    s.embeddingDim = 1024;
+    s.embeddingBackend = "Simeon";
+
+    SECTION("mismatch warns in brief and detailed views with actionable hint") {
+        const std::string brief = renderBrief(s, {});
+        INFO(brief);
+        const std::string briefVecLine = lineContaining(brief, "Vector DB");
+        CHECK(briefVecLine.find("Dim mismatch (db=256, model=1024)") != std::string::npos);
+        CHECK(briefVecLine.find("Ready") == std::string::npos);
+        CHECK(brief.find("yams doctor --recreate-vectors --dim 1024 --stop-daemon") !=
+              std::string::npos);
+        CHECK(brief.find("yams doctor --fix-config-dims") != std::string::npos);
+
+        const std::string detailed = renderDetailed(s, {});
+        INFO(detailed);
+        const std::string detVecLine = lineContaining(detailed, "Vector DB");
+        CHECK(detVecLine.find("Dim mismatch (db=256, model=1024)") != std::string::npos);
+        CHECK(detVecLine.find("Ready") == std::string::npos);
+        CHECK(detailed.find("yams doctor --recreate-vectors --dim 1024 --stop-daemon") !=
+              std::string::npos);
+        CHECK(detailed.find("yams doctor --fix-config-dims") != std::string::npos);
+    }
+
+    SECTION("aligned dims render Ready with no mismatch warning") {
+        s.vectorDbDim = 1024;
+        s.embeddingDim = 1024;
+
+        const std::string brief = renderBrief(s, {});
+        CHECK(brief.find("Dim mismatch") == std::string::npos);
+        CHECK(brief.find("yams doctor --recreate-vectors") == std::string::npos);
+
+        const std::string detailed = renderDetailed(s, {});
+        const std::string detVecLine = lineContaining(detailed, "Vector DB");
+        CHECK(detVecLine.find("Ready") != std::string::npos);
+        CHECK(detVecLine.find("dim=1024") != std::string::npos);
+        CHECK(detailed.find("Dim mismatch") == std::string::npos);
+    }
+}

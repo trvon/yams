@@ -8,6 +8,7 @@
 #include <sqlite3.h>
 
 #include <yams/cli/doctor/doctor_context.h>
+#include <yams/cli/doctor/repairs/vector_fix.h>
 #include <yams/cli/yams_cli.h>
 #include <yams/daemon/components/TuneAdvisor.h>
 
@@ -346,4 +347,134 @@ TEST_CASE("DoctorCommand - tuning baseline proposes the daemon's own defaults",
           std::to_string(TuneAdvisor::idleShrinkHoldMs()));
     CHECK(proposed.at("tuning.backpressure_read_pause_ms") ==
           std::to_string(TuneAdvisor::backpressureReadPauseMs()));
+}
+
+TEST_CASE("DoctorCommand - ensureDaemonStoppedForRecreate handles stop-daemon flag and timeouts",
+          "[cli][doctor][recreate_vectors][catch2]") {
+    using yams::Error;
+    using yams::ErrorCode;
+    using yams::Result;
+    using yams::cli::doctor::ensureDaemonStoppedForRecreate;
+
+    SECTION("daemon not running succeeds without calling stop hook") {
+        int stopCalls = 0;
+        auto res = ensureDaemonStoppedForRecreate(
+            /*stopDaemon=*/true, []() { return false; },
+            [&]() -> Result<void> {
+                ++stopCalls;
+                return Result<void>{};
+            });
+        CHECK(res.has_value());
+        CHECK(stopCalls == 0);
+    }
+
+    SECTION("daemon running without --stop-daemon returns actionable error") {
+        int stopCalls = 0;
+        auto res = ensureDaemonStoppedForRecreate(
+            /*stopDaemon=*/false, []() { return true; },
+            [&]() -> Result<void> {
+                ++stopCalls;
+                return Result<void>{};
+            });
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::InvalidState);
+        CHECK(res.error().message.find("yams daemon stop") != std::string::npos);
+        CHECK(res.error().message.find("--stop-daemon") != std::string::npos);
+        CHECK(stopCalls == 0);
+    }
+
+    SECTION("daemon running with --stop-daemon stops cleanly after polling") {
+        int runningChecks = 0;
+        int stopCalls = 0;
+        auto res = ensureDaemonStoppedForRecreate(
+            /*stopDaemon=*/true, [&]() { return ++runningChecks <= 3; },
+            [&]() -> Result<void> {
+                ++stopCalls;
+                return Result<void>{};
+            },
+            std::chrono::milliseconds(500), std::chrono::milliseconds(5));
+        CHECK(res.has_value());
+        CHECK(stopCalls == 1);
+        CHECK(runningChecks >= 4);
+    }
+
+    SECTION("daemon running with --stop-daemon propagates stop failure when daemon stays up") {
+        int stopCalls = 0;
+        auto res = ensureDaemonStoppedForRecreate(
+            /*stopDaemon=*/true, []() { return true; },
+            [&]() -> Result<void> {
+                ++stopCalls;
+                return Error{ErrorCode::NetworkError, "connection refused"};
+            },
+            std::chrono::milliseconds(50), std::chrono::milliseconds(5));
+        REQUIRE_FALSE(res.has_value());
+        CHECK(stopCalls == 1);
+        CHECK(res.error().message.find("failed to stop running daemon") != std::string::npos);
+    }
+
+    SECTION("daemon running with --stop-daemon polls after shutdown disconnect until exit") {
+        int runningChecks = 0;
+        int stopCalls = 0;
+        auto res = ensureDaemonStoppedForRecreate(
+            /*stopDaemon=*/true, [&]() { return ++runningChecks <= 3; },
+            [&]() -> Result<void> {
+                ++stopCalls;
+                return Error{ErrorCode::NetworkError, "End of file"};
+            },
+            std::chrono::milliseconds(500), std::chrono::milliseconds(5));
+        CHECK(res.has_value());
+        CHECK(stopCalls == 1);
+        CHECK(runningChecks >= 4);
+    }
+
+    SECTION("daemon running with --stop-daemon returns disconnect error if daemon stays up") {
+        int stopCalls = 0;
+        auto res = ensureDaemonStoppedForRecreate(
+            /*stopDaemon=*/true, []() { return true; },
+            [&]() -> Result<void> {
+                ++stopCalls;
+                return Error{ErrorCode::NetworkError, "Connection reset by peer"};
+            },
+            std::chrono::milliseconds(25), std::chrono::milliseconds(5));
+        REQUIRE_FALSE(res.has_value());
+        CHECK(stopCalls == 1);
+        CHECK(res.error().message.find("failed to stop running daemon: Connection reset") !=
+              std::string::npos);
+    }
+
+    SECTION("daemon running with --stop-daemon times out if daemon does not exit") {
+        int stopCalls = 0;
+        auto res = ensureDaemonStoppedForRecreate(
+            /*stopDaemon=*/true, []() { return true; },
+            [&]() -> Result<void> {
+                ++stopCalls;
+                return Result<void>{};
+            },
+            std::chrono::milliseconds(25), std::chrono::milliseconds(5));
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::Timeout);
+        CHECK(stopCalls == 1);
+        CHECK(res.error().message.find("timed out waiting for daemon to stop") !=
+              std::string::npos);
+    }
+}
+
+TEST_CASE("DoctorCommand - --recreate-vectors --dim 1024 --stop-daemon works when daemon stopped",
+          "[cli][doctor][recreate_vectors][catch2]") {
+    CliTestHelper helper;
+    const std::string fakeSocket = (helper.tempDir / "nonexistent.sock").string();
+    yams::test::ScopedEnvVar socketEnv("YAMS_DAEMON_SOCKET", fakeSocket);
+    yams::test::ScopedEnvVar socketPathEnv("YAMS_DAEMON_SOCKET_PATH", fakeSocket);
+    const fs::path dataDir = helper.tempDir / "data";
+    fs::create_directories(dataDir);
+
+    CaptureStdout capture;
+    const int rc = helper.runCommand(
+        {"yams", "doctor", "--recreate-vectors", "--dim", "1024", "--stop-daemon"});
+    const std::string output = capture.str();
+    INFO(output);
+
+    CHECK(rc == 0);
+    CHECK(output.find("Vector tables at dim 1024") != std::string::npos);
+    CHECK(fs::exists(dataDir / "vectors.db"));
 }
