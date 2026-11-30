@@ -18,10 +18,12 @@
 
 #include <yams/cli/command.h>
 #include <yams/cli/daemon_helpers.h>
+#include <yams/cli/daemon_status_render.h>
 #include <yams/cli/recommendation_util.h>
 #include <yams/cli/result_helpers.h>
 #include <yams/cli/status_metrics.h>
 #include <yams/cli/ui_helpers.hpp>
+#include <yams/cli/vector_db_util.h>
 #include <yams/cli/yams_cli.h>
 #include <yams/config/config_helpers.h>
 #include <yams/config/config_migration.h>
@@ -426,28 +428,25 @@ public:
                             diskJson["emergency_reserve_bytes"] = disk.emergencyReserveBytes;
                             j["storage"] = std::move(diskJson);
 
-                            // Embedding runtime telemetry
+                            // Embedding runtime telemetry (daemon)
                             {
-                                nlohmann::json er;
+                                const auto dimMismatch =
+                                    detectVectorDimMismatch(s.vectorDbDim, s.embeddingDim);
+                                nlohmann::json er = nlohmann::json::object();
                                 er["available"] = s.embeddingAvailable;
                                 er["backend"] = s.embeddingBackend;
                                 er["model"] = s.embeddingModel;
                                 er["path"] = s.embeddingModelPath;
                                 er["dim"] = s.embeddingDim;
+                                er["embedding_dim"] = s.embeddingDim;
+                                er["vector_db_dim"] = s.vectorDbDim;
+                                er["vector_dim_mismatch"] = dimMismatch.mismatch;
                                 er["intra_threads"] = s.embeddingThreadsIntra;
                                 er["inter_threads"] = s.embeddingThreadsInter;
                                 j["embedding"] = std::move(er);
-                            }
-                            // Embedding runtime telemetry (daemon)
-                            {
-                                nlohmann::json er = nlohmann::json::object();
-                                er["available"] = s.embeddingAvailable;
-                                er["backend"] = s.embeddingBackend;
-                                er["model"] = s.embeddingModel;
-                                er["dim"] = s.embeddingDim;
-                                er["intra_threads"] = s.embeddingThreadsIntra;
-                                er["inter_threads"] = s.embeddingThreadsInter;
-                                j["embedding"] = std::move(er);
+                                j["embedding_dim"] = s.embeddingDim;
+                                j["vector_db_dim"] = s.vectorDbDim;
+                                j["vector_dim_mismatch"] = dimMismatch.mismatch;
                             }
                             {
                                 nlohmann::json sr = nlohmann::json::object();
@@ -817,10 +816,31 @@ public:
                                     storageRows.push_back(
                                         {"Vectors", std::to_string(vectorCount) + " rows", ""});
                                 }
+
+                                const auto dimMismatch =
+                                    detectVectorDimMismatch(s.vectorDbDim, s.embeddingDim);
+                                if (dimMismatch.mismatch) {
+                                    const auto vdb = formatVectorDbStatus(
+                                        s.vectorDbReady, s.vectorDbInitAttempted, false,
+                                        s.vectorDbDim, s.embeddingDim);
+                                    storageRows.push_back(
+                                        {"Vector DB", severity_text(Severity::Warn, vdb.text, true),
+                                         ""});
+                                }
                             } catch (...) {
                                 storageRows.push_back({"Storage", "Error reading stats", ""});
                             }
                             render_rows(std::cout, storageRows);
+                            if (const auto dimMismatch =
+                                    detectVectorDimMismatch(s.vectorDbDim, s.embeddingDim);
+                                dimMismatch.mismatch) {
+                                std::cout << "\n"
+                                          << colorize("• Vector dim mismatch: " +
+                                                          formatVectorDimMismatchHint(
+                                                              dimMismatch.modelDim),
+                                                      Ansi::YELLOW)
+                                          << "\n";
+                            }
 
                             // Post-ingest pipeline summary (show when there's activity)
                             uint64_t piq = getCount("post_ingest_queued");
@@ -1402,6 +1422,8 @@ private:
         bool autoGenerationEnabled = false;
         uint64_t embeddingCount = 0;
         bool vectorDbHealthy = false;
+        size_t vectorDbDim = 0;
+        size_t embeddingDim = 0;
         std::string preferredModel;
 
         // Worker pool (daemon)
@@ -1561,6 +1583,12 @@ private:
                         info.watchKnown = true;
                         info.watchIntervalMs = itWatchInterval->second;
                     }
+                    if (s.vectorDbDim > 0) {
+                        info.vectorDbDim = s.vectorDbDim;
+                    }
+                    if (s.embeddingDim > 0) {
+                        info.embeddingDim = s.embeddingDim;
+                    }
                 }
             }
         }
@@ -1583,6 +1611,21 @@ private:
                     if (vectorDb->tableExists()) {
                         info.embeddingCount = vectorDb->getVectorCount();
                     }
+                }
+                if (info.vectorDbDim == 0) {
+                    if (auto dbDim = vecutil::getDimensionFromDb(dbPath)) {
+                        info.vectorDbDim = *dbDim;
+                    }
+                }
+            }
+            if (info.embeddingDim == 0 && !info.preferredModel.empty() &&
+                info.preferredModel != "none") {
+                if (auto modelDim = vecutil::getModelDimensionFromMetadata(cli_->getDataPath(),
+                                                                           info.preferredModel)) {
+                    info.embeddingDim = *modelDim;
+                } else if (auto heurDim =
+                               vecutil::getModelDimensionHeuristic(info.preferredModel)) {
+                    info.embeddingDim = *heurDim;
                 }
             }
         } catch (const std::exception& e) {
@@ -1629,6 +1672,14 @@ private:
                 "Many documents lack embeddings - consider running: yams repair --embeddings",
                 "Higher coverage improves semantic recall");
         }
+        if (const auto dimMismatch = detectVectorDimMismatch(info.vectorDbDim, info.embeddingDim);
+            dimMismatch.mismatch) {
+            info.advice.warning("STATUS_VECTOR_DIM_MISMATCH",
+                                formatVectorDimMismatchHint(dimMismatch.modelDim),
+                                "Vector DB dim (" + std::to_string(dimMismatch.dbDim) +
+                                    ") does not match embedding model dim (" +
+                                    std::to_string(dimMismatch.modelDim) + ")");
+        }
         // Promote legacyWarnings into structured advice (Warning severity) preserving message.
         for (const auto& w : info.legacyWarnings) {
             // Map specific known substrings to stable codes; fallback generic.
@@ -1670,14 +1721,23 @@ private:
         std::cout << "],\n";
         std::cout << "    \"hasModels\": " << (info.hasModels ? "true" : "false") << "\n";
         std::cout << "  },\n";
+        const auto dimMismatch = detectVectorDimMismatch(info.vectorDbDim, info.embeddingDim);
         std::cout << "  \"embeddings\": {\n";
         std::cout << "    \"autoGenerationEnabled\": "
                   << (info.autoGenerationEnabled ? "true" : "false") << ",\n";
         std::cout << "    \"embeddingCount\": " << info.embeddingCount << ",\n";
         std::cout << "    \"vectorDbHealthy\": " << (info.vectorDbHealthy ? "true" : "false")
                   << ",\n";
+        std::cout << "    \"vector_db_dim\": " << info.vectorDbDim << ",\n";
+        std::cout << "    \"embedding_dim\": " << info.embeddingDim << ",\n";
+        std::cout << "    \"vector_dim_mismatch\": " << (dimMismatch.mismatch ? "true" : "false")
+                  << ",\n";
         std::cout << "    \"preferredModel\": \"" << info.preferredModel << "\"\n";
         std::cout << "  },\n";
+        std::cout << "  \"vector_db_dim\": " << info.vectorDbDim << ",\n";
+        std::cout << "  \"embedding_dim\": " << info.embeddingDim << ",\n";
+        std::cout << "  \"vector_dim_mismatch\": " << (dimMismatch.mismatch ? "true" : "false")
+                  << ",\n";
         if (info.watchKnown) {
             std::cout << "  \"watch\": {\n";
             std::cout << "    \"enabled\": " << (info.watchEnabled ? "true" : "false") << ",\n";
@@ -1706,9 +1766,10 @@ private:
             return oss.str();
         };
 
+        const auto dimMismatch = detectVectorDimMismatch(info.vectorDbDim, info.embeddingDim);
         const bool configWarn = info.configMigrationNeeded;
         const bool modelsWarn = !info.hasModels;
-        const bool vectorWarn = !info.vectorDbHealthy;
+        const bool vectorWarn = !info.vectorDbHealthy || dimMismatch.mismatch;
         const bool storageOk = info.storageHealthy;
 
         std::vector<Row> overview;
@@ -1788,9 +1849,14 @@ private:
                 {severityLabel("Watch", watchColor, watchIcon), watchVal.str(), std::string{}});
         }
 
+        const auto vdbDisplay = formatVectorDbStatus(info.vectorDbHealthy, info.vectorDbHealthy,
+                                                     false, info.vectorDbDim, info.embeddingDim);
+        std::string vectorDbText = dimMismatch.mismatch
+                                       ? vdbDisplay.text
+                                       : (info.vectorDbHealthy ? "Operational" : "Not available");
         overview.push_back({severityLabel("Vector DB", vectorWarn ? Ansi::YELLOW : Ansi::GREEN,
                                           vectorWarn ? "⚠" : "✓"),
-                            info.vectorDbHealthy ? "Operational" : "Not available", std::string{}});
+                            vectorDbText, std::string{}});
 
         std::cout << section_header("Overview") << "\n\n";
         render_rows(std::cout, overview);
