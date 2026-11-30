@@ -71,8 +71,16 @@ nlohmann::json parseJsonPayload(const std::string& raw) {
 struct TempCliWorkspace {
     fs::path root;
     fs::path dataDir;
+    yams::test::ScopedEnvVar embeddedEnv;
+    yams::test::ScopedEnvVar inDaemonEnv;
+    yams::test::ScopedEnvVar socketEnv;
+    yams::test::ScopedEnvVar socketAliasEnv;
     yams::test::ScopedEnvVar configEnv;
     yams::test::ScopedEnvVar dataEnv;
+    yams::test::ScopedEnvVar storageEnv;
+    yams::test::ScopedEnvVar vectorsEnv;
+    yams::test::ScopedEnvVar modelsEnv;
+    yams::test::ScopedEnvVar watcherEnv;
     yams::test::ScopedEnvVar nonInteractiveEnv;
     yams::test::ScopedEnvVar disableDaemonEnv;
 
@@ -80,8 +88,15 @@ struct TempCliWorkspace {
         : root(fs::temp_directory_path() /
                ("yams_agent_ux_b_" +
                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))),
-          dataDir(root / "data"), configEnv("YAMS_CONFIG", (root / "config.toml").string()),
-          dataEnv("YAMS_DATA_DIR", dataDir.string()),
+          dataDir(root / "data"), embeddedEnv("YAMS_EMBEDDED", std::optional<std::string>{"1"}),
+          inDaemonEnv("YAMS_IN_DAEMON", std::nullopt),
+          socketEnv("YAMS_DAEMON_SOCKET", std::nullopt),
+          socketAliasEnv("YAMS_DAEMON_SOCKET_PATH", std::nullopt),
+          configEnv("YAMS_CONFIG", (root / "config.toml").string()),
+          dataEnv("YAMS_DATA_DIR", dataDir.string()), storageEnv("YAMS_STORAGE", dataDir.string()),
+          vectorsEnv("YAMS_DISABLE_VECTORS", std::optional<std::string>{"1"}),
+          modelsEnv("YAMS_SKIP_MODEL_LOADING", std::optional<std::string>{"1"}),
+          watcherEnv("YAMS_DISABLE_SESSION_WATCHER", std::optional<std::string>{"1"}),
           nonInteractiveEnv("YAMS_NON_INTERACTIVE", std::optional<std::string>{"1"}),
           disableDaemonEnv("YAMS_CLI_DISABLE_DAEMON_AUTOSTART", std::optional<std::string>{"1"}) {
         fs::create_directories(dataDir);
