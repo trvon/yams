@@ -1166,7 +1166,9 @@ void ServiceManager::quiesceServicesBeforeWorkerShutdown(
         try {
             requestExecutor_->stop();
             requestExecutor_->join();
-            requestExecutor_.reset();
+            // Keep the stopped io_context alive until Phase 5 joins WorkCoordinator so any
+            // in-flight offload_to_worker() job posting its completion back to requestExecutor_
+            // cannot dereference a destroyed scheduler.
             spdlog::info("[ServiceManager] Phase 3.5: Request executor stopped");
         } catch (const std::exception& e) {
             spdlog::warn("[ServiceManager] Phase 3.5: Request executor stop failed: {}", e.what());
@@ -1341,6 +1343,11 @@ void ServiceManager::stopWorkCoordinatorForShutdown(
     if (checkpointManagerHold) {
         checkpointManagerHold.reset();
         spdlog::info("[ServiceManager] Phase 5.1: CheckpointManager destroyed");
+    }
+
+    if (requestExecutor_) {
+        requestExecutor_.reset();
+        spdlog::info("[ServiceManager] Phase 5.2: Request executor destroyed");
     }
 }
 

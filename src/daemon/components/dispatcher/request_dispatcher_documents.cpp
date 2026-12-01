@@ -1664,12 +1664,27 @@ RequestDispatcher::handleAddDocumentRequest(const AddDocumentRequest& req) {
                 serviceReq.expectHash = req.expectHash;
             }
 
-            auto result = docService->store(serviceReq);
+            auto result = co_await yams::daemon::dispatch::offload_to_worker(
+                serviceManager_, "documents.add",
+                [docService, serviceReq = std::move(serviceReq)]() mutable {
+                    return docService->store(serviceReq);
+                });
             if (!result) {
                 co_return yams::daemon::dispatch::makeErrorResponse(result.error());
             }
 
             const auto& serviceResp = result.value();
+            if (!serviceResp.hash.empty() && serviceManager_->getPostIngestQueue()) {
+                PostIngestQueue::Task postIngest;
+                postIngest.hash = serviceResp.hash;
+                postIngest.mime = req.mimeType;
+                postIngest.documentId = serviceResp.documentId;
+                postIngest.noEmbeddings = req.noEmbeddings;
+                std::vector<PostIngestQueue::Task> tasks;
+                tasks.push_back(std::move(postIngest));
+                serviceManager_->enqueuePostIngestTasks(std::move(tasks));
+            }
+
             AddDocumentResponse response;
             response.hash = serviceResp.hash;
             response.path = req.path.empty() ? req.name : req.path;
