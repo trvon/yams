@@ -478,6 +478,18 @@ public:
         return std::unordered_map<std::string, metadata::MetadataValue>{};
     }
 
+    Result<std::unordered_map<int64_t, std::unordered_map<std::string, metadata::MetadataValue>>>
+    getMetadataForDocuments(std::span<const int64_t> documentIds) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::unordered_map<int64_t, std::unordered_map<std::string, metadata::MetadataValue>> out;
+        for (int64_t id : documentIds) {
+            if (auto it = metadataById_.find(id); it != metadataById_.end()) {
+                out[id] = it->second;
+            }
+        }
+        return out;
+    }
+
     Result<std::vector<metadata::DocumentSnapshotEntry>>
     getDocumentSnapshots(int64_t documentId) override {
         auto all = getAllMetadata(documentId);

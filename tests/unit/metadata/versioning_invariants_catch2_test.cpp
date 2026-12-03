@@ -4,15 +4,19 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -590,4 +594,88 @@ TEST_CASE("Stateful seeded versioning invariants state machine (220 operations)"
 
         h.assertAllInvariants(expectedVersionsByKey, liveKeys);
     }
+}
+
+TEST_CASE("Concurrent non-CAS stores to same path produce monotonic versions and single latest",
+          "[versioning][concurrency][metadata][catch2]") {
+    VersioningHarness h;
+
+    const std::string logicalPath = "concurrent/series/doc.txt";
+    auto initial = h.storeContent(logicalPath, "initial v1 payload");
+    REQUIRE(initial.has_value());
+
+    constexpr int kThreads = 4;
+    constexpr int kStoresPerThread = 6;
+
+    std::mutex startMutex;
+    std::condition_variable startCv;
+    int readyCount = 0;
+    bool go = false;
+
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            {
+                std::unique_lock<std::mutex> lock(startMutex);
+                ++readyCount;
+                startCv.notify_all();
+                startCv.wait(lock, [&]() { return go; });
+            }
+            for (int i = 0; i < kStoresPerThread; ++i) {
+                const std::string payload =
+                    "thread=" + std::to_string(t) + ":iter=" + std::to_string(i);
+                auto res = h.storeContent(logicalPath, payload);
+                if (!res.has_value()) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(startMutex);
+        startCv.wait(lock, [&]() { return readyCount == kThreads; });
+        go = true;
+    }
+    startCv.notify_all();
+
+    for (auto& w : workers) {
+        w.join();
+    }
+
+    REQUIRE(failures.load() == 0);
+
+    auto histRes = collectDocumentVersionHistory(*h.repo, logicalPath);
+    REQUIRE(histRes.has_value());
+    const auto& hist = histRes.value();
+    constexpr std::size_t kExpectedTotal = 1 + (kThreads * kStoresPerThread);
+    REQUIRE(hist.size() == kExpectedTotal);
+
+    std::vector<int64_t> ids;
+    ids.reserve(hist.size());
+    for (std::size_t i = 0; i < hist.size(); ++i) {
+        CHECK(hist[i].version == static_cast<int64_t>(i + 1));
+        ids.push_back(hist[i].document.id);
+    }
+
+    auto metaRes = h.repo->getMetadataForDocuments(ids);
+    REQUIRE(metaRes.has_value());
+
+    int latestCount = 0;
+    int64_t latestVersion = 0;
+    for (const auto& entry : hist) {
+        const auto docMetaIt = metaRes.value().find(entry.document.id);
+        REQUIRE(docMetaIt != metaRes.value().end());
+        const auto latestIt = docMetaIt->second.find("is_latest");
+        REQUIRE(latestIt != docMetaIt->second.end());
+        if (latestIt->second.asBoolean()) {
+            ++latestCount;
+            latestVersion = entry.version;
+        }
+    }
+    CHECK(latestCount == 1);
+    CHECK(latestVersion == static_cast<int64_t>(kExpectedTotal));
 }

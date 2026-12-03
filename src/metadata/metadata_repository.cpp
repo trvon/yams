@@ -2208,6 +2208,53 @@ MetadataRepository::findDocumentsByHashPrefix(const std::string& hashPrefix, std
         });
 }
 
+Result<std::vector<std::string>>
+MetadataRepository::findDistinctHashesByPrefix(const std::string& hashPrefix, std::size_t limit) {
+    return executeReadQuery<std::vector<std::string>>(
+        [&](Database& db) -> Result<std::vector<std::string>> {
+            if (hashPrefix.empty() || limit == 0) {
+                return std::vector<std::string>{};
+            }
+
+            // SHA-256 hashes are strictly hexadecimal; reject non-hex input so LIKE wildcards
+            // ('%', '_') or unexpected characters cannot match unrelated hashes.
+            for (unsigned char c : hashPrefix) {
+                if (!std::isxdigit(c)) {
+                    return std::vector<std::string>{};
+                }
+            }
+
+            std::string lowered = hashPrefix;
+            std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+            auto stmtRes =
+                db.prepare("SELECT DISTINCT sha256_hash FROM documents WHERE sha256_hash LIKE ? "
+                           "ORDER BY sha256_hash ASC LIMIT ?");
+            if (!stmtRes) {
+                return stmtRes.error();
+            }
+            auto stmt = std::move(stmtRes.value());
+            if (auto bindRes = stmt.bindAll(lowered + "%", static_cast<int64_t>(limit)); !bindRes) {
+                return bindRes.error();
+            }
+
+            std::vector<std::string> hashes;
+            hashes.reserve(std::min<std::size_t>(limit, 16));
+            while (true) {
+                auto stepRes = stmt.step();
+                if (!stepRes) {
+                    return stepRes.error();
+                }
+                if (!stepRes.value()) {
+                    break;
+                }
+                hashes.push_back(stmt.getString(0));
+            }
+            return hashes;
+        });
+}
+
 Result<std::vector<DocumentInfo>>
 MetadataRepository::findDocumentsByExtension(const std::string& extension) {
     return executeReadQuery<std::vector<DocumentInfo>>(
