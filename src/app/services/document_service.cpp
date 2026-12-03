@@ -48,6 +48,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -66,6 +67,13 @@ namespace {
 daemon::WriteBatchCoalescer& getKgSyncCoalescer() {
     static daemon::WriteBatchCoalescer instance("doc_svc/kg_sync");
     return instance;
+}
+
+std::mutex& pathVersioningMutexFor(const std::string& filePath) {
+    static constexpr std::size_t kStripes = 64;
+    static std::array<std::mutex, kStripes> stripes;
+    const std::size_t idx = std::hash<std::string>{}(filePath) % kStripes;
+    return stripes[idx];
 }
 
 } // namespace
@@ -1715,9 +1723,17 @@ public:
             const auto repoInsertStart = std::chrono::steady_clock::now();
             const bool useCas = req.expectHash.has_value() && !req.expectHash->empty();
             if (useCas) {
-                auto casIns = ctx_.metadataRepo->insertDocumentWithMetadataCas(
-                    info, tagPairs, *req.expectHash, &snapshotRecord, req.combineMetadataPathTree,
-                    /*initializePathSeriesInTransaction=*/true);
+                Result<int64_t> casIns =
+                    Error{ErrorCode::InternalError, "CAS metadata insert did not run"};
+                {
+                    // Serialize CAS head check + insert against concurrent non-CAS versioning
+                    // and path-head updates on the same logical path.
+                    std::lock_guard<std::mutex> pathLock(pathVersioningMutexFor(info.filePath));
+                    casIns = ctx_.metadataRepo->insertDocumentWithMetadataCas(
+                        info, tagPairs, *req.expectHash, &snapshotRecord,
+                        req.combineMetadataPathTree,
+                        /*initializePathSeriesInTransaction=*/true);
+                }
                 recordDocumentStorePhase("metadata_insert", repoInsertStart);
                 if (!casIns) {
                     if (out.bytesStored > 0 && out.bytesDeduped == 0) {
@@ -1757,22 +1773,30 @@ public:
                     const int64_t docId = ins.value().documentId;
                     out.documentId = docId;
 
-                    if (!ins.value().pathSeriesInitialized) {
-                        applyStoreVersioning(info, docId, ins.value().insertedNewDocument);
+                    {
+                        // Serialize non-CAS head read, version metadata update, and path head
+                        // update per logical path so concurrent stores cannot interleave and
+                        // produce duplicate version numbers or duplicate is_latest=true rows.
+                        std::lock_guard<std::mutex> pathLock(pathVersioningMutexFor(info.filePath));
+                        if (!ins.value().pathSeriesInitialized) {
+                            applyStoreVersioning(info, docId, ins.value().insertedNewDocument);
+                        }
+                        auto pathStored =
+                            ctx_.metadataRepo->recordDocumentPath(info, docId, tagPairs);
+                        if (!pathStored) {
+                            if (ins.value().insertedNewDocument) {
+                                if (auto deleted = ctx_.metadataRepo->deleteDocument(docId);
+                                    deleted) {
+                                    if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                                        (void)ctx_.store->remove(out.hash);
+                                    }
+                                }
+                            }
+                            return pathStored.error();
+                        }
                     }
                     applyStorePathTree(req, info, docId);
                     syncStoreKnowledgeGraph(info, snapshotId);
-                    auto pathStored = ctx_.metadataRepo->recordDocumentPath(info, docId, tagPairs);
-                    if (!pathStored) {
-                        if (ins.value().insertedNewDocument) {
-                            if (auto deleted = ctx_.metadataRepo->deleteDocument(docId); deleted) {
-                                if (out.bytesStored > 0 && out.bytesDeduped == 0) {
-                                    (void)ctx_.store->remove(out.hash);
-                                }
-                            }
-                        }
-                        return pathStored.error();
-                    }
                     enqueueStoreFuzzyTerms(info);
                     applyStoreInlineContentIndex(req, info, docId, usePath);
                 }
@@ -1976,15 +2000,33 @@ public:
             auto& response = outcome->value();
             response.documentId = inserted.value().documentId;
             const auto& request = requests[pending.requestIndex];
+            bool pathRecordedInline = false;
             if (!inserted.value().pathSeriesInitialized) {
+                std::lock_guard<std::mutex> pathLock(pathVersioningMutexFor(pending.info.filePath));
                 applyStoreVersioning(pending.info, response.documentId,
                                      inserted.value().insertedNewDocument);
+                auto pathRes = ctx_.metadataRepo->recordDocumentPath(
+                    pending.info, response.documentId, pending.pathMetadata);
+                if (!pathRes) {
+                    outcomes[pending.requestIndex] = pathRes.error();
+                    continue;
+                }
+                pathRecordedInline = true;
             }
             if (!request.combineMetadataPathTree) {
                 pendingPathTreeRecords.emplace_back(&pending.info, response.documentId);
             }
             pendingKgSyncs.emplace_back(&pending.info, pending.snapshotId);
-            pendingPathRecords.push_back({idx, response.documentId});
+            if (pathRecordedInline) {
+                auto documentTerms = collectDocumentTermsForFuzzySearch(pending.info);
+                batchFuzzyTerms.insert(batchFuzzyTerms.end(),
+                                       std::make_move_iterator(documentTerms.begin()),
+                                       std::make_move_iterator(documentTerms.end()));
+                applyStoreInlineContentIndex(request, pending.info, response.documentId,
+                                             pending.usePath);
+            } else {
+                pendingPathRecords.push_back({idx, response.documentId});
+            }
         }
 
         if (!pendingKgSyncs.empty()) {

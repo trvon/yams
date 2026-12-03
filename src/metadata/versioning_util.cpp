@@ -195,10 +195,11 @@ collectDocumentVersionHistory(IMetadataRepository& repo, const std::string& name
         ids.push_back(doc.id);
     }
 
-    std::unordered_map<int64_t, std::unordered_map<std::string, MetadataValue>> metaByDoc;
-    if (auto metaRes = repo.getMetadataForDocuments(ids); metaRes) {
-        metaByDoc = std::move(metaRes.value());
+    auto metaRes = repo.getMetadataForDocuments(ids);
+    if (!metaRes) {
+        return metaRes.error();
     }
+    const auto& metaByDoc = metaRes.value();
 
     entries.reserve(docs.size());
     for (auto& doc : docs) {

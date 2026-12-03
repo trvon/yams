@@ -57,6 +57,43 @@ std::pair<int, std::string> runCli(std::vector<std::string> args, const std::str
     return {code, capture.output.str()};
 }
 
+struct CliRunResult {
+    int code = 0;
+    std::string out;
+    std::string err;
+};
+
+CliRunResult runCliFull(std::vector<std::string> args, const std::string& payload = {}) {
+    yams::cli::YamsCLI cli;
+    std::vector<char*> argv;
+    argv.reserve(args.size());
+    for (auto& arg : args) {
+        argv.push_back(arg.data());
+    }
+    std::ostringstream errStream;
+    auto* oldErr = std::cerr.rdbuf(errStream.rdbuf());
+    StreamCapture capture(payload);
+    const int code = cli.run(static_cast<int>(argv.size()), argv.data());
+    std::cerr.rdbuf(oldErr);
+    return {code, capture.output.str(), errStream.str()};
+}
+
+void assertDeletesBeforeAddsInAllHunks(const yams::diff::UnifiedDiffResult& diff) {
+    using yams::diff::DiffLine;
+    for (const auto& hunk : diff.hunks) {
+        bool seenAddedInRun = false;
+        for (const auto& line : hunk.lines) {
+            if (line.kind == DiffLine::Kind::Context) {
+                seenAddedInRun = false;
+            } else if (line.kind == DiffLine::Kind::Added) {
+                seenAddedInRun = true;
+            } else if (line.kind == DiffLine::Kind::Removed) {
+                REQUIRE_FALSE(seenAddedInRun);
+            }
+        }
+    }
+}
+
 nlohmann::json parseJsonPayload(const std::string& raw) {
     const auto first = raw.find('{');
     const auto last = raw.rfind('}');
@@ -233,6 +270,10 @@ TEST_CASE("UnifiedDiff patch-apply and symmetry invariants over 250 seeded rando
         REQUIRE(ab.additions == ba.deletions);
         REQUIRE(ab.deletions == ba.additions);
 
+        // Hunk readability invariant: every contiguous change block emits '-' before '+'
+        assertDeletesBeforeAddsInAllHunks(ab);
+        assertDeletesBeforeAddsInAllHunks(ba);
+
         // Round-trip patch-apply invariant in both directions
         const auto patchedB = applyUnifiedDiffHunks(a, ab);
         REQUIRE(patchedB.has_value());
@@ -331,6 +372,41 @@ TEST_CASE("UnifiedDiff binary safety and truncation cap invariants", "[diff][saf
         CHECK(res.additions <= 50);
         CHECK(res.deletions <= 50);
     }
+
+    SECTION("bounded splitLines truncates large input with small maxLines") {
+        std::string a;
+        std::string b;
+        a.reserve(20000 * 12);
+        b.reserve(20000 * 12);
+        for (int i = 0; i < 20000; ++i) {
+            a += "old-" + std::to_string(i) + "\n";
+            b += "new-" + std::to_string(i) + "\n";
+        }
+        UnifiedDiffOptions opts;
+        opts.maxLines = 25;
+        const auto res = computeUnifiedDiff(a, b, opts);
+        CHECK(res.truncated);
+        CHECK(res.additions == 25);
+        CHECK(res.deletions == 25);
+        assertDeletesBeforeAddsInAllHunks(res);
+    }
+
+    SECTION("contiguous change blocks always emit removed lines before added lines") {
+        const std::string a = "keep-1\nold-a\nold-b\nold-c\nkeep-2\n";
+        const std::string b = "keep-1\nnew-x\nnew-y\nkeep-2\n";
+        const auto res = computeUnifiedDiff(a, b);
+        REQUIRE_FALSE(res.truncated);
+        REQUIRE(res.hunks.size() == 1);
+        assertDeletesBeforeAddsInAllHunks(res);
+        const auto minusPos = res.unifiedText.find("-old-c\n");
+        const auto plusPos = res.unifiedText.find("+new-x\n");
+        REQUIRE(minusPos != std::string::npos);
+        REQUIRE(plusPos != std::string::npos);
+        CHECK(minusPos < plusPos);
+        const auto applied = applyUnifiedDiffHunks(a, res);
+        REQUIRE(applied.has_value());
+        CHECK(applied.value() == b);
+    }
 }
 
 TEST_CASE("CLI yams diff supports document versions, hash pairs, and JSON output",
@@ -403,6 +479,83 @@ TEST_CASE("CLI yams diff supports document versions, hash pairs, and JSON output
         const auto [rc, out] =
             runCli({"yams", "--data-dir", ws.dataDir.string(), "diff", "solo/doc"});
         CHECK(rc != 0);
+    }
+
+    SECTION("pruned version gap rejects missing version instead of ordinal fallback") {
+        // Delete v2 row from documents/metadata so only explicit versions [1, 3] remain.
+        sqlite3* db = nullptr;
+        const fs::path dbPath = ws.dataDir / "yams.db";
+        REQUIRE(sqlite3_open(dbPath.string().c_str(), &db) == SQLITE_OK);
+        char* err = nullptr;
+        const std::string sql = "DELETE FROM documents WHERE sha256_hash = '" + h2 + "';";
+        const int sqRc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &err);
+        if (err) {
+            INFO(err);
+            sqlite3_free(err);
+        }
+        REQUIRE(sqRc == SQLITE_OK);
+        sqlite3_close(db);
+
+        const auto fromRes = runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", docName,
+                                         "--from", "2", "--to", "3"});
+        const std::string fromCombined = fromRes.out + fromRes.err;
+        INFO(fromCombined);
+        CHECK(fromRes.code != 0);
+        CHECK(fromCombined.find("available versions: 1, 3") != std::string::npos);
+
+        const auto toRes = runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", docName,
+                                       "--from", "1", "--to", "2"});
+        const std::string toCombined = toRes.out + toRes.err;
+        INFO(toCombined);
+        CHECK(toRes.code != 0);
+        CHECK(toCombined.find("available versions: 1, 3") != std::string::npos);
+
+        // Explicit versions 1 and 3 still diff cleanly.
+        const auto okRes = runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", docName,
+                                       "--from", "1", "--to", "3"});
+        INFO(okRes.out + okRes.err);
+        REQUIRE(okRes.code == 0);
+        CHECK(okRes.out.find("--- a/r19/swarm12/x@v1") != std::string::npos);
+        CHECK(okRes.out.find("+++ b/r19/swarm12/x@v3") != std::string::npos);
+    }
+
+    SECTION("basename collision across distinct paths does not merge histories") {
+        const fs::path pathA = ws.root / "a" / "foo.txt";
+        const fs::path pathB = ws.root / "b" / "foo.txt";
+        fs::create_directories(pathA.parent_path());
+        fs::create_directories(pathB.parent_path());
+
+        auto writeAndAdd = [&](const fs::path& p, const std::string& content) {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs << content;
+            ofs.close();
+            const auto res = runCliFull({"yams", "--data-dir", ws.dataDir.string(), "add",
+                                         p.string(), "--no-embeddings", "--sync"});
+            INFO(res.out + res.err);
+            REQUIRE(res.code == 0);
+        };
+
+        writeAndAdd(pathA, "a v1\n");
+        writeAndAdd(pathA, "a v2\n");
+        writeAndAdd(pathB, "b v1\n");
+        writeAndAdd(pathB, "b v2\n");
+
+        const auto ambRes =
+            runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", "foo.txt"});
+        const std::string ambCombined = ambRes.out + ambRes.err;
+        INFO(ambCombined);
+        CHECK(ambRes.code != 0);
+        CHECK(ambCombined.find(pathA.string()) != std::string::npos);
+        CHECK(ambCombined.find(pathB.string()) != std::string::npos);
+
+        const auto exactRes =
+            runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", pathA.string()});
+        INFO(exactRes.out + exactRes.err);
+        REQUIRE(exactRes.code == 0);
+        CHECK(exactRes.out.find("-a v1\n") != std::string::npos);
+        CHECK(exactRes.out.find("+a v2\n") != std::string::npos);
+        CHECK(exactRes.out.find("b v1") == std::string::npos);
+        CHECK(exactRes.out.find("b v2") == std::string::npos);
     }
 }
 
