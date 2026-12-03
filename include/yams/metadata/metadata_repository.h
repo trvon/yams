@@ -934,6 +934,8 @@ public:
     // Bulk operations
     Result<std::vector<DocumentInfo>> findDocumentsByHashPrefix(const std::string& hashPrefix,
                                                                 std::size_t limit = 100) override;
+    Result<std::vector<std::string>> findDistinctHashesByPrefix(const std::string& hashPrefix,
+                                                                std::size_t limit = 2);
     Result<std::vector<DocumentInfo>>
     findDocumentsByExtension(const std::string& extension) override;
     Result<std::vector<DocumentInfo>>

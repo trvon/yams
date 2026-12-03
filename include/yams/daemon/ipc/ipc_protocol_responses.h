@@ -2750,7 +2750,9 @@ struct FileVersion {
     template <typename Serializer>
     requires IsSerializer<Serializer>
     void serialize(Serializer& ser) const {
-        ser << snapshotId << hash << size << indexedTimestamp << version;
+        // Legacy binary framing intentionally omits `version` to stay wire-compatible
+        // with older binary peers (version is carried in protobuf FileVersion field 5).
+        ser << snapshotId << hash << size << indexedTimestamp;
     }
 
     template <typename Deserializer>
@@ -2776,9 +2778,6 @@ struct FileVersion {
         if (!ts)
             return ts.error();
         fv.indexedTimestamp = ts.value();
-
-        if (auto ver = deser.template read<int64_t>(); ver)
-            fv.version = ver.value();
 
         return fv;
     }

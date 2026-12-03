@@ -26,14 +26,20 @@ struct RawLine {
     }
 };
 
-std::vector<RawLine> splitLines(std::string_view input) {
+std::vector<RawLine> splitLines(std::string_view input, std::size_t maxLines = 0) {
     std::vector<RawLine> lines;
     if (input.empty()) {
         return lines;
     }
 
+    const std::size_t stopAt =
+        (maxLines > 0 && maxLines < std::numeric_limits<std::size_t>::max()) ? (maxLines + 1) : 0;
+
     std::size_t pos = 0;
     while (pos < input.size()) {
+        if (stopAt > 0 && lines.size() >= stopAt) {
+            break;
+        }
         const std::size_t nl = input.find('\n', pos);
         if (nl == std::string_view::npos) {
             lines.push_back(RawLine{input.substr(pos), false});
@@ -329,8 +335,8 @@ UnifiedDiffResult computeUnifiedDiff(std::string_view textA, std::string_view te
         return result;
     }
 
-    std::vector<RawLine> linesA = splitLines(textA);
-    std::vector<RawLine> linesB = splitLines(textB);
+    std::vector<RawLine> linesA = splitLines(textA, opts.maxLines);
+    std::vector<RawLine> linesB = splitLines(textB, opts.maxLines);
 
     bool lineCapTruncated = false;
     if (opts.maxLines > 0 && (linesA.size() > opts.maxLines || linesB.size() > opts.maxLines)) {
@@ -354,6 +360,23 @@ UnifiedDiffResult computeUnifiedDiff(std::string_view textA, std::string_view te
         MyersLinearDiff differ(linesA, linesB, opts.maxEditDistance);
         differ.run(rawOps);
         result.truncated = differ.truncated();
+    }
+
+    // Normalize every contiguous non-Equal run so all deletions ('-') precede additions ('+'),
+    // matching git diff readability while preserving minimal edit distance and exact line order.
+    for (std::size_t i = 0; i < rawOps.size();) {
+        if (rawOps[i] == EditOp::Equal) {
+            ++i;
+            continue;
+        }
+        std::size_t runEnd = i;
+        while (runEnd < rawOps.size() && rawOps[runEnd] != EditOp::Equal) {
+            ++runEnd;
+        }
+        std::stable_partition(rawOps.begin() + static_cast<std::ptrdiff_t>(i),
+                              rawOps.begin() + static_cast<std::ptrdiff_t>(runEnd),
+                              [](EditOp op) { return op == EditOp::Delete; });
+        i = runEnd;
     }
 
     // Build indexed edit script

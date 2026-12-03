@@ -12,6 +12,7 @@
 #include <yams/diff/unified_diff.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/tree_differ.h>
+#include <yams/metadata/versioning_util.h>
 
 #if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
 #include <format>
@@ -28,6 +29,7 @@ namespace yamsfmt = fmt;
 #include <iomanip>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <unordered_set>
 #include <vector>
@@ -217,103 +219,67 @@ private:
     Result<std::vector<VersionedDoc>>
     resolveDocumentVersions(const std::shared_ptr<metadata::MetadataRepository>& metadataRepo,
                             const std::string& name) {
-        std::vector<metadata::DocumentInfo> docs;
-
-        // 1. Exact path match (handles slash-qualified names like r19/swarm12/x)
-        {
-            metadata::DocumentQueryOptions opts;
-            opts.exactPath = name;
-            opts.orderByIdAsc = true;
-            auto res = metadataRepo->queryDocuments(opts);
-            if (!res) {
-                return res.error();
-            }
-            docs = std::move(res.value());
+        auto historyRes = metadata::collectDocumentVersionHistory(*metadataRepo, name);
+        if (!historyRes) {
+            return historyRes.error();
         }
-
-        // 2. Fallback to exact fileName match
-        if (docs.empty()) {
-            metadata::DocumentQueryOptions opts;
-            opts.fileName = name;
-            opts.orderByIdAsc = true;
-            auto res = metadataRepo->queryDocuments(opts);
-            if (!res) {
-                return res.error();
-            }
-            docs = std::move(res.value());
-        }
-
-        // 3. Fallback to series_key metadata match
-        if (docs.empty()) {
-            metadata::DocumentQueryOptions opts;
-            opts.metadataFilters.emplace_back("series_key", name);
-            opts.orderByIdAsc = true;
-            auto res = metadataRepo->queryDocuments(opts);
-            if (!res) {
-                return res.error();
-            }
-            docs = std::move(res.value());
-        }
-
-        if (docs.empty()) {
+        auto entries = std::move(historyRes.value());
+        if (entries.empty()) {
             return std::vector<VersionedDoc>{};
         }
 
-        // Deduplicate by document ID
-        std::unordered_set<int64_t> seenIds;
-        std::vector<int64_t> ids;
-        std::vector<metadata::DocumentInfo> uniqueDocs;
-        ids.reserve(docs.size());
-        uniqueDocs.reserve(docs.size());
-        for (auto& d : docs) {
-            if (seenIds.insert(d.id).second) {
-                ids.push_back(d.id);
-                uniqueDocs.push_back(std::move(d));
-            }
+        // Enforce single-series resolution: never merge distinct paths sharing a basename
+        // (e.g. /a/foo.txt and /b/foo.txt) into one version history.
+        std::set<std::string> distinctPaths;
+        for (const auto& entry : entries) {
+            distinctPaths.insert(entry.document.filePath);
         }
+        if (distinctPaths.size() > 1) {
+            std::string normalized = name;
+            std::replace(normalized.begin(), normalized.end(), '\\', '/');
+            while (normalized.size() > 2 && normalized[0] == '.' && normalized[1] == '/') {
+                normalized.erase(0, 2);
+            }
 
-        auto metaMapRes = metadataRepo->getMetadataForDocuments(ids);
-        std::vector<VersionedDoc> versions;
-        versions.reserve(uniqueDocs.size());
-
-        for (auto& d : uniqueDocs) {
-            VersionedDoc entry;
-            entry.doc = std::move(d);
-            if (metaMapRes) {
-                auto docIt = metaMapRes.value().find(entry.doc.id);
-                if (docIt != metaMapRes.value().end()) {
-                    auto verIt = docIt->second.find("version");
-                    if (verIt != docIt->second.end()) {
-                        try {
-                            entry.explicitVersion = verIt->second.asInteger();
-                        } catch (...) {
-                            entry.explicitVersion = 0;
-                        }
-                    }
+            std::vector<metadata::DocumentVersionEntry> exactMatches;
+            for (const auto& entry : entries) {
+                if (entry.document.filePath == normalized) {
+                    exactMatches.push_back(entry);
                 }
             }
-            versions.push_back(std::move(entry));
+            if (!exactMatches.empty()) {
+                entries = std::move(exactMatches);
+            } else {
+                std::string pathList;
+                for (const auto& p : distinctPaths) {
+                    if (!pathList.empty()) {
+                        pathList += ", ";
+                    }
+                    pathList += p;
+                }
+                return Error{ErrorCode::InvalidArgument,
+                             yamsfmt::format("Ambiguous document name '{}' matches multiple paths: "
+                                             "{}. Specify an exact path.",
+                                             name, pathList)};
+            }
         }
 
-        const bool allHaveExplicitVersion =
-            std::all_of(versions.begin(), versions.end(),
-                        [](const VersionedDoc& v) { return v.explicitVersion > 0; });
-
-        std::sort(versions.begin(), versions.end(),
-                  [allHaveExplicitVersion](const VersionedDoc& lhs, const VersionedDoc& rhs) {
-                      if (allHaveExplicitVersion && lhs.explicitVersion != rhs.explicitVersion) {
-                          return lhs.explicitVersion < rhs.explicitVersion;
-                      }
-                      if (lhs.doc.indexedTime != rhs.doc.indexedTime) {
-                          return lhs.doc.indexedTime < rhs.doc.indexedTime;
-                      }
-                      return lhs.doc.id < rhs.doc.id;
-                  });
+        std::vector<VersionedDoc> versions;
+        versions.reserve(entries.size());
+        bool anyExplicitVersion = false;
+        for (auto& e : entries) {
+            VersionedDoc v;
+            v.doc = std::move(e.document);
+            v.explicitVersion = e.version;
+            if (v.explicitVersion > 0) {
+                anyExplicitVersion = true;
+            }
+            versions.push_back(std::move(v));
+        }
 
         for (std::size_t i = 0; i < versions.size(); ++i) {
-            versions[i].effectiveVersion = allHaveExplicitVersion
-                                               ? versions[i].explicitVersion
-                                               : static_cast<std::int64_t>(i + 1);
+            versions[i].effectiveVersion =
+                anyExplicitVersion ? versions[i].explicitVersion : static_cast<std::int64_t>(i + 1);
         }
 
         return versions;
@@ -348,25 +314,29 @@ private:
                              yamsfmt::format("Document hash '{}' not found", target)};
             }
 
-            auto prefixRes = metadataRepo->findDocumentsByHashPrefix(target, 16);
-            if (!prefixRes) {
-                return prefixRes.error();
+            auto hashesRes = metadataRepo->findDistinctHashesByPrefix(target, 2);
+            if (!hashesRes) {
+                return hashesRes.error();
             }
-            const auto& matches = prefixRes.value();
-            if (matches.empty()) {
+            const auto& hashes = hashesRes.value();
+            if (hashes.empty()) {
                 return Error{ErrorCode::NotFound,
                              yamsfmt::format("Document hash prefix '{}' not found", target)};
             }
-
-            // Ensure all matches refer to a single unique content hash
-            const std::string& resolvedHash = matches.front().sha256Hash;
-            for (const auto& m : matches) {
-                if (m.sha256Hash != resolvedHash) {
-                    return Error{ErrorCode::InvalidArgument,
-                                 yamsfmt::format("Ambiguous hash prefix '{}'", target)};
-                }
+            if (hashes.size() > 1) {
+                return Error{ErrorCode::InvalidArgument,
+                             yamsfmt::format("Ambiguous hash prefix '{}'", target)};
             }
-            const auto& doc = matches.front();
+
+            auto docRes = metadataRepo->getDocumentByHash(hashes.front());
+            if (!docRes) {
+                return docRes.error();
+            }
+            if (!docRes.value().has_value()) {
+                return Error{ErrorCode::NotFound,
+                             yamsfmt::format("Document hash prefix '{}' not found", target)};
+            }
+            const auto& doc = docRes.value().value();
             std::int64_t ver = 0;
             auto verRes = metadataRepo->getMetadata(doc.id, "version");
             if (verRes && verRes.value().has_value()) {
@@ -425,16 +395,41 @@ private:
             return Error{ErrorCode::NotFound, yamsfmt::format("Document '{}' not found", targetA_)};
         }
 
+        const bool anyExplicitVersion =
+            std::any_of(versions.begin(), versions.end(),
+                        [](const VersionedDoc& v) { return v.explicitVersion > 0; });
+
         auto findVersionIdx = [&](std::int64_t requested) -> std::optional<std::size_t> {
-            for (std::size_t i = 0; i < versions.size(); ++i) {
-                if (versions[i].effectiveVersion == requested) {
-                    return i;
-                }
+            if (requested < 1) {
+                return std::nullopt;
             }
-            if (requested >= 1 && static_cast<std::size_t>(requested) <= versions.size()) {
-                return static_cast<std::size_t>(requested - 1);
+            if (anyExplicitVersion) {
+                for (std::size_t i = 0; i < versions.size(); ++i) {
+                    if (versions[i].explicitVersion == requested) {
+                        return i;
+                    }
+                }
+                return std::nullopt;
+            }
+            const auto ordinalIdx = static_cast<std::size_t>(requested - 1);
+            if (ordinalIdx < versions.size()) {
+                return ordinalIdx;
             }
             return std::nullopt;
+        };
+
+        auto formatAvailableVersions = [&]() -> std::string {
+            std::string avail;
+            for (const auto& v : versions) {
+                if (v.effectiveVersion <= 0) {
+                    continue;
+                }
+                if (!avail.empty()) {
+                    avail += ", ";
+                }
+                avail += std::to_string(v.effectiveVersion);
+            }
+            return avail;
         };
 
         std::size_t fromIdx = 0;
@@ -455,8 +450,9 @@ private:
                 auto found = findVersionIdx(*toVersion_);
                 if (!found) {
                     return Error{ErrorCode::NotFound,
-                                 yamsfmt::format("Version {} not found for document '{}'",
-                                                 *toVersion_, targetA_)};
+                                 yamsfmt::format("Version {} not found for document '{}'; "
+                                                 "available versions: {}",
+                                                 *toVersion_, targetA_, formatAvailableVersions())};
                 }
                 toIdx = *found;
             } else {
@@ -467,8 +463,10 @@ private:
                 auto found = findVersionIdx(*fromVersion_);
                 if (!found) {
                     return Error{ErrorCode::NotFound,
-                                 yamsfmt::format("Version {} not found for document '{}'",
-                                                 *fromVersion_, targetA_)};
+                                 yamsfmt::format("Version {} not found for document '{}'; "
+                                                 "available versions: {}",
+                                                 *fromVersion_, targetA_,
+                                                 formatAvailableVersions())};
                 }
                 fromIdx = *found;
             } else {
