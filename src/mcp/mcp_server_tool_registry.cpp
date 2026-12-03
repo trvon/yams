@@ -452,7 +452,11 @@ void MCPServer::initializeToolRegistry() {
                 {{"type", "boolean"},
                  {"description", "Use current session scope for name resolution"},
                  {"default", true}}},
-               {"session", {{"type", "string"}, {"description", "Session name override"}}}}}},
+               {"session", {{"type", "string"}, {"description", "Session name override"}}},
+               {"version",
+                {{"type", "integer"},
+                 {"minimum", 1},
+                 {"description", "1-based version number for a named document"}}}}}},
         "Retrieve documents from storage by hash with optional knowledge graph expansion",
         "Get Documents", readOnlyAnnotation);
 

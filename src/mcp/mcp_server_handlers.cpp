@@ -1590,6 +1590,15 @@ MCPServer::handleRetrieveDocument(const MCPRetrieveDocumentRequest& req) {
     (void)req;
     co_return Error{ErrorCode::NotSupported, "get is not supported on WASI build"};
 #else
+    if (req.version.has_value()) {
+        if (*req.version < 1) {
+            co_return Error{ErrorCode::InvalidArgument, "version must be >= 1"};
+        }
+        if (!req.hash.empty()) {
+            co_return Error{ErrorCode::InvalidArgument,
+                            "version cannot be combined with hash selector"};
+        }
+    }
     auto clientRes = requireDaemonClient();
     if (!clientRes)
         co_return clientRes.error();
@@ -1598,11 +1607,87 @@ MCPServer::handleRetrieveDocument(const MCPRetrieveDocumentRequest& req) {
     daemon_req.hash = req.hash;
     daemon_req.name = req.name;
     daemon_req.byName = !req.name.empty();
+    daemon_req.version = req.version.has_value() ? static_cast<uint64_t>(*req.version) : 0;
     daemon_req.outputPath = req.outputPath;
     daemon_req.showGraph = req.graph;
     daemon_req.graphDepth = req.depth;
     daemon_req.metadataOnly = !req.includeContent;
     daemon_req.acceptCompressed = true;
+
+    // Resolve session-scoped document name when use_session or explicit session is requested
+    if (!req.name.empty() && req.hash.empty() && !req.version.has_value() &&
+        (req.useSession || !req.sessionName.empty())) {
+        std::string sessionName;
+        const bool explicitSession = !req.sessionName.empty();
+        if (explicitSession) {
+            sessionName = req.sessionName;
+        } else if (req.useSession) {
+            auto sessionSvc = app::services::makeSessionService(nullptr);
+            sessionName = sessionSvc->current().value_or("");
+        }
+
+        if (!sessionName.empty()) {
+            spdlog::debug("[MCP] get: resolving '{}' within session '{}'", req.name, sessionName);
+            auto matchesTargetName = [&](const daemon::ListEntry& item) {
+                if (item.hash.empty()) {
+                    return false;
+                }
+                if (item.path == req.name || item.name == req.name) {
+                    return true;
+                }
+                const std::string suffix = "/" + req.name;
+                return item.path.size() > suffix.size() &&
+                       item.path.compare(item.path.size() - suffix.size(), suffix.size(), suffix) ==
+                           0;
+            };
+
+            daemon::ListRequest listReq;
+            listReq.sessionId = sessionName;
+            listReq.limit = 500;
+            listReq.pathsOnly = false;
+            auto listRes = co_await clientRes.value()->streamingList(listReq);
+            std::string matchedHash;
+            int64_t bestIndexed = -1;
+            if (listRes) {
+                for (const auto& item : listRes.value().items) {
+                    if (matchesTargetName(item) && item.indexed >= bestIndexed) {
+                        matchedHash = item.hash;
+                        bestIndexed = item.indexed;
+                    }
+                }
+            }
+
+            // Fallback: check session include patterns if session_id metadata had no match
+            if (matchedHash.empty()) {
+                auto sessionSvc = app::services::makeSessionService(nullptr);
+                auto pats = sessionSvc->activeIncludePatterns(sessionName);
+                for (const auto& pat : pats) {
+                    daemon::ListRequest patReq;
+                    patReq.namePattern = pat;
+                    patReq.limit = 500;
+                    patReq.pathsOnly = false;
+                    auto patRes = co_await clientRes.value()->streamingList(patReq);
+                    if (patRes) {
+                        for (const auto& item : patRes.value().items) {
+                            if (matchesTargetName(item) && item.indexed >= bestIndexed) {
+                                matchedHash = item.hash;
+                                bestIndexed = item.indexed;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!matchedHash.empty()) {
+                daemon_req.hash = std::move(matchedHash);
+                daemon_req.byName = false;
+            } else if (explicitSession) {
+                co_return Error{ErrorCode::NotFound, "Document '" + req.name +
+                                                         "' not found in session '" + sessionName +
+                                                         "'"};
+            }
+        }
+    }
 
     // Use shared daemon client directly — avoids creating a new DaemonClient + sync bridge
     auto dres = co_await clientRes.value()->get(daemon_req);

@@ -665,6 +665,7 @@ struct MCPRetrieveDocumentRequest {
     // Session scoping for name resolution
     bool useSession = false;
     std::string sessionName;
+    std::optional<int64_t> version; // 1-based version number (unset = latest)
 
     static MCPRetrieveDocumentRequest fromJson(const json& j);
     json toJson() const;

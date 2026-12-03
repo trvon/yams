@@ -1625,12 +1625,60 @@ void PostIngestQueue::processKnowledgeGraphBatch(std::vector<InternalEventBus::K
     std::vector<GraphComponent::DocumentGraphContext> contexts;
     contexts.reserve(jobs.size());
 
+    // Resolve snapshot_id and tree_root_hash for any documents belonging to a snapshot
+    std::unordered_map<int64_t, std::string> docSnapshotIds;
+    std::unordered_map<std::string, std::optional<std::string>> snapshotRootHashes;
+    if (meta_) {
+        std::vector<int64_t> docIds;
+        docIds.reserve(jobs.size());
+        for (const auto& job : jobs) {
+            if (job.documentId > 0) {
+                docIds.push_back(job.documentId);
+            }
+        }
+        if (!docIds.empty()) {
+            auto metaBatch = meta_->getMetadataForDocuments(std::span<const int64_t>(docIds));
+            if (metaBatch) {
+                for (const auto& [docId, mdMap] : metaBatch.value()) {
+                    auto it = mdMap.find("snapshot_id");
+                    if (it != mdMap.end()) {
+                        std::string sid = it->second.asString();
+                        if (!sid.empty()) {
+                            docSnapshotIds.emplace(docId, std::move(sid));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for (auto& job : jobs) {
+        std::optional<std::string> snapshotId;
+        std::optional<std::string> rootTreeHash;
+        if (job.documentId > 0) {
+            if (auto sit = docSnapshotIds.find(job.documentId); sit != docSnapshotIds.end()) {
+                snapshotId = sit->second;
+                auto rit = snapshotRootHashes.find(sit->second);
+                if (rit == snapshotRootHashes.end() && meta_) {
+                    std::optional<std::string> resolvedRoot;
+                    auto snapRes = meta_->getTreeSnapshot(sit->second);
+                    if (snapRes && snapRes.value().has_value() &&
+                        !snapRes.value()->rootTreeHash.empty()) {
+                        resolvedRoot = snapRes.value()->rootTreeHash;
+                    }
+                    rit = snapshotRootHashes.emplace(sit->second, std::move(resolvedRoot)).first;
+                }
+                if (rit != snapshotRootHashes.end()) {
+                    rootTreeHash = rit->second;
+                }
+            }
+        }
+
         GraphComponent::DocumentGraphContext ctx{
             .documentHash = std::move(job.hash),
             .filePath = std::move(job.filePath),
-            .snapshotId = std::nullopt,
-            .rootTreeHash = std::nullopt,
+            .snapshotId = std::move(snapshotId),
+            .rootTreeHash = std::move(rootTreeHash),
             .tags = std::move(job.tags),
             .documentDbId = job.documentId,
             .contentBytes = std::move(job.contentBytes),

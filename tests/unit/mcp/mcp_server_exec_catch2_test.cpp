@@ -161,6 +161,37 @@ TEST_CASE_METHOD(MCPAsyncExecFixture, "MCP async tools return structured errors 
             "retrieve");
     }
 
+    SECTION("retrieve tool rejects combining hash and version") {
+        auto res = run_awaitable_with_timeout(
+            [&]() -> boost::asio::awaitable<yams::Result<yams::mcp::MCPRetrieveDocumentResponse>> {
+                yams::mcp::MCPRetrieveDocumentRequest req;
+                req.hash = "deadbeef";
+                req.version = 2;
+                co_return co_await server->testHandleRetrieveDocument(req);
+            }(),
+            std::chrono::seconds(3));
+        REQUIRE(res.has_value());
+        REQUIRE_FALSE(res->has_value());
+        CHECK(res->error().code == yams::ErrorCode::InvalidArgument);
+    }
+
+    SECTION("retrieve tool rejects version <= 0") {
+        for (int64_t badVersion : {int64_t{0}, int64_t{-1}}) {
+            auto res = run_awaitable_with_timeout(
+                [&, badVersion]() -> boost::asio::awaitable<
+                                      yams::Result<yams::mcp::MCPRetrieveDocumentResponse>> {
+                    yams::mcp::MCPRetrieveDocumentRequest req;
+                    req.name = "notes/spec.md";
+                    req.version = badVersion;
+                    co_return co_await server->testHandleRetrieveDocument(req);
+                }(),
+                std::chrono::seconds(3));
+            REQUIRE(res.has_value());
+            REQUIRE_FALSE(res->has_value());
+            CHECK(res->error().code == yams::ErrorCode::InvalidArgument);
+        }
+    }
+
     SECTION("list tool returns error") {
         expectAsyncCompletion(
             [&]() -> boost::asio::awaitable<yams::Result<yams::mcp::MCPListDocumentsResponse>> {

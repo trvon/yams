@@ -10,6 +10,8 @@
 #include <yams/metadata/knowledge_graph_store.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/migration.h>
+#include <yams/metadata/tree_builder.h>
+#include <yams/metadata/tree_differ.h>
 #include <yams/search/search_engine.h>
 
 #include <chrono>
@@ -810,4 +812,87 @@ TEST_CASE("IndexingService - Response Validation", "[indexing][service][response
         CHECK_FALSE(result.value().results.empty());
         CHECK(result.value().results.size() == 2);
     }
+}
+
+TEST_CASE("IndexingService - Snapshot Merkle tree build and TreeDiffer diff",
+          "[indexing][service][snapshot][merkle]") {
+    IndexingFixture fixture;
+
+    auto snapDir = fixture.testDir_ / "snap_corpus";
+    fixture.createFile("snap_corpus/keep.txt", "unchanged content\n");
+    fixture.createFile("snap_corpus/modify.txt", "line one\nline two\n");
+    fixture.createFile("snap_corpus/delete.txt", "to be removed\n");
+    fixture.createFile("snap_corpus/sub/nested.txt", "nested unchanged\n");
+
+    AddDirectoryRequest req1;
+    req1.directoryPath = snapDir.string();
+    req1.recursive = true;
+    req1.snapshotId = "snap-merkle-1";
+    req1.snapshotLabel = "v1";
+    auto res1 = fixture.indexingService_->addDirectory(req1);
+    REQUIRE(res1);
+    REQUIRE(res1.value().filesIndexed == 4);
+
+    auto snapRec1 = fixture.metadataRepo_->getTreeSnapshot("snap-merkle-1");
+    REQUIRE(snapRec1);
+    REQUIRE(snapRec1.value().has_value());
+    REQUIRE(snapRec1.value()->rootTreeHash.size() == 64);
+
+    // Mutate directory: modify one file, delete one file, add one file
+    fixture.createFile("snap_corpus/modify.txt", "line one\nline two updated\n");
+    std::filesystem::remove(snapDir / "delete.txt");
+    fixture.createFile("snap_corpus/added.txt", "brand new file\n");
+
+    AddDirectoryRequest req2;
+    req2.directoryPath = snapDir.string();
+    req2.recursive = true;
+    req2.snapshotId = "snap-merkle-2";
+    req2.snapshotLabel = "v2";
+    auto res2 = fixture.indexingService_->addDirectory(req2);
+    REQUIRE(res2);
+    REQUIRE(res2.value().filesIndexed == 4);
+
+    auto snapRec2 = fixture.metadataRepo_->getTreeSnapshot("snap-merkle-2");
+    REQUIRE(snapRec2);
+    REQUIRE(snapRec2.value().has_value());
+    REQUIRE(snapRec2.value()->rootTreeHash.size() == 64);
+    CHECK(snapRec1.value()->rootTreeHash != snapRec2.value()->rootTreeHash);
+
+    auto loadNode = [&](const std::string& rootHash) -> TreeNode {
+        auto bytesRes = fixture.contentStore_->retrieveBytes(rootHash);
+        REQUIRE(bytesRes);
+        std::vector<uint8_t> raw(bytesRes.value().size());
+        for (size_t i = 0; i < bytesRes.value().size(); ++i) {
+            raw[i] = static_cast<uint8_t>(bytesRes.value()[i]);
+        }
+        auto nodeRes = TreeNode::deserialize(raw);
+        REQUIRE(nodeRes);
+        return nodeRes.value();
+    };
+
+    TreeNode tree1 = loadNode(snapRec1.value()->rootTreeHash);
+    TreeNode tree2 = loadNode(snapRec2.value()->rootTreeHash);
+
+    TreeDiffer differ;
+    auto diffRes = differ.computeDiff(tree1, tree2);
+    REQUIRE(diffRes);
+    CHECK(diffRes.value().filesAdded == 1);
+    CHECK(diffRes.value().filesDeleted == 1);
+    CHECK(diffRes.value().filesModified == 1);
+
+    std::set<std::string> addedPaths;
+    std::set<std::string> deletedPaths;
+    std::set<std::string> modifiedPaths;
+    for (const auto& change : diffRes.value().changes) {
+        if (change.type == ChangeType::Added) {
+            addedPaths.insert(change.newPath);
+        } else if (change.type == ChangeType::Deleted) {
+            deletedPaths.insert(change.oldPath);
+        } else if (change.type == ChangeType::Modified) {
+            modifiedPaths.insert(change.newPath);
+        }
+    }
+    CHECK(addedPaths == std::set<std::string>{"added.txt"});
+    CHECK(deletedPaths == std::set<std::string>{"delete.txt"});
+    CHECK(modifiedPaths == std::set<std::string>{"modify.txt"});
 }
