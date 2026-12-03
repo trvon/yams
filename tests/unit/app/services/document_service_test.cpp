@@ -1173,6 +1173,80 @@ TEST_CASE("DocumentService - Listing stops when the host cancels",
     CHECK_FALSE(resumed.value().documents.empty());
 }
 
+TEST_CASE("DocumentService - Listing sorts by size and hash and honors changes",
+          "[document][service][listing][sort]") {
+    DocumentFixture fixture;
+
+    auto storeNamed = [&](const std::string& filename, const std::string& content) {
+        const auto path = fixture.testDir_ / filename;
+        std::ofstream{path} << content;
+        StoreDocumentRequest req;
+        req.path = path.string();
+        auto res = fixture.documentService_->store(req);
+        REQUIRE(res);
+        return res.value().hash;
+    };
+
+    storeNamed("sort_small.txt", "12345");
+    storeNamed("sort_medium.txt", std::string(64, 'm'));
+    storeNamed("sort_large.txt", std::string(256, 'L'));
+
+    SECTION("sort by size descending and ascending") {
+        ListDocumentsRequest req;
+        req.pattern = "sort_*.txt";
+        req.sortBy = "size";
+        req.sortOrder = "desc";
+        auto descRes = fixture.documentService_->list(req);
+        REQUIRE(descRes);
+        REQUIRE(descRes.value().documents.size() == 3);
+        CHECK(descRes.value().documents[0].size >= descRes.value().documents[1].size);
+        CHECK(descRes.value().documents[1].size >= descRes.value().documents[2].size);
+        CHECK(descRes.value().documents[0].fileName == "sort_large.txt");
+        CHECK(descRes.value().documents[2].fileName == "sort_small.txt");
+
+        req.reverse = true;
+        auto ascRes = fixture.documentService_->list(req);
+        REQUIRE(ascRes);
+        REQUIRE(ascRes.value().documents.size() == 3);
+        CHECK(ascRes.value().documents[0].fileName == "sort_small.txt");
+        CHECK(ascRes.value().documents[2].fileName == "sort_large.txt");
+    }
+
+    SECTION("sort by hash ascending and descending") {
+        ListDocumentsRequest req;
+        req.pattern = "sort_*.txt";
+        req.sortBy = "hash";
+        req.sortOrder = "asc";
+        auto ascRes = fixture.documentService_->list(req);
+        REQUIRE(ascRes);
+        REQUIRE(ascRes.value().documents.size() == 3);
+        CHECK(ascRes.value().documents[0].hash <= ascRes.value().documents[1].hash);
+        CHECK(ascRes.value().documents[1].hash <= ascRes.value().documents[2].hash);
+
+        req.reverse = true;
+        auto descRes = fixture.documentService_->list(req);
+        REQUIRE(descRes);
+        REQUIRE(descRes.value().documents.size() == 3);
+        CHECK(descRes.value().documents[0].hash >= descRes.value().documents[1].hash);
+        CHECK(descRes.value().documents[1].hash >= descRes.value().documents[2].hash);
+    }
+
+    SECTION("changes flag applies changeWindow cutoff") {
+        ListDocumentsRequest req;
+        req.pattern = "sort_*.txt";
+        req.changes = true;
+        req.changeWindow = "1h";
+        auto res = fixture.documentService_->list(req);
+        REQUIRE(res);
+        CHECK(res.value().documents.size() == 3);
+
+        req.changeWindow = "not-a-valid-window";
+        auto bad = fixture.documentService_->list(req);
+        REQUIRE_FALSE(bad);
+        CHECK(bad.error().code == ErrorCode::InvalidArgument);
+    }
+}
+
 TEST_CASE("DocumentService - Retrieval", "[document][service][retrieval]") {
     DocumentFixture fixture;
 

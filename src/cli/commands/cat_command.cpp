@@ -67,9 +67,9 @@ public:
         // Add flag for raw content output
         cmd->add_flag("--raw", raw_, "Output raw content without text extraction");
         cmd->add_flag("--json", jsonOutput_, "Output document content and metadata as JSON");
-        cmd->add_option("--format", format_, "Output format: raw, text, json")
-            ->default_val("raw")
-            ->check(CLI::IsMember({"raw", "text", "json"}));
+        formatOpt_ = cmd->add_option("--format", format_, "Output format: raw, text, json")
+                         ->default_val("raw")
+                         ->check(CLI::IsMember({"raw", "text", "json"}));
         cmd->add_option("--max-bytes", maxBytes_, "Maximum content bytes to output (0: unlimited)")
             ->check(CLI::NonNegativeNumber);
         registerContentSliceOptions(*cmd, slice_);
@@ -177,9 +177,22 @@ public:
                              "--version cannot be combined with a hash selector"};
             }
 
+            const bool formatExplicit = formatOpt_ && formatOpt_->count() > 0;
+            bool effectiveRaw = raw_;
+            bool effectiveExtract = !raw_;
+            if (formatExplicit) {
+                if (format_ == "raw") {
+                    effectiveRaw = true;
+                    effectiveExtract = false;
+                } else if (format_ == "text" && !raw_) {
+                    effectiveRaw = false;
+                    effectiveExtract = true;
+                }
+            }
+
             yams::app::services::GetOptions dreq;
-            dreq.raw = raw_;
-            dreq.extract = !raw_;
+            dreq.raw = effectiveRaw;
+            dreq.extract = effectiveExtract;
             dreq.latest = getLatest_;
             dreq.oldest = getOldest_;
             dreq.version = version_;
@@ -204,22 +217,30 @@ public:
                 dreq.byName = true;
 
                 if (version_ == 0) {
-                    auto smart = rsvc.getByNameSmart(name_, getOldest_, !raw_, /*useSession=*/false,
-                                                     std::string{}, ropts);
+                    const bool needExplicitGetMode =
+                        effectiveRaw || (formatExplicit && format_ == "text");
+                    auto smart = rsvc.getByNameSmart(name_, getOldest_, !needExplicitGetMode,
+                                                     /*useSession=*/false, std::string{}, ropts);
                     if (smart) {
-                        return renderResponse(smart.value());
-                    }
-                    // A name that matched nothing or several documents is final; the
-                    // generic by-name get would pick the newest of several matches.
-                    if (!yams::cli::is_transport_failure(smart.error())) {
+                        if (!needExplicitGetMode) {
+                            return renderResponse(smart.value());
+                        }
+                        if (!smart.value().hash.empty()) {
+                            dreq.hash = smart.value().hash;
+                            dreq.byName = false;
+                        }
+                    } else if (!yams::cli::is_transport_failure(smart.error())) {
+                        // A name that matched nothing or several documents is final; the
+                        // generic by-name get would pick the newest of several matches.
                         if (smart.error().code == ErrorCode::NotFound &&
                             std::filesystem::exists(name_)) {
                             return catLocalFile();
                         }
                         return smart.error();
+                    } else {
+                        spdlog::debug("cat: getByNameSmart transport failure ({})",
+                                      smart.error().message);
                     }
-                    spdlog::debug("cat: getByNameSmart transport failure ({})",
-                                  smart.error().message);
                 }
             } else {
                 return Error{ErrorCode::InvalidArgument, "No document specified"};
@@ -248,6 +269,7 @@ private:
     ContentSliceOptions slice_;
     std::uint64_t maxBytes_{0};
     bool raw_ = false; // Flag to output raw content without text extraction
+    CLI::Option* formatOpt_ = nullptr;
     bool jsonOutput_ = false;
     std::string format_ = "raw";
     bool getLatest_ = false; // When ambiguous, select newest

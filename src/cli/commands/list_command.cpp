@@ -13,8 +13,10 @@
 #include <yams/config/config_helpers.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
 #include <yams/detection/file_type_detector.h>
+#include <yams/diff/unified_diff.h>
 #include <yams/metadata/document_metadata.h>
 #include <yams/metadata/metadata_repository.h>
+#include <yams/metadata/tree_builder.h>
 #if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
 #include <format>
 namespace yamsfmt = std;
@@ -245,15 +247,18 @@ public:
                 }
             }
 
+            const bool hasWildcard = namePattern_.find('*') != std::string::npos ||
+                                     namePattern_.find('?') != std::string::npos;
             const bool useFileHistory =
                 resolvedInput.kind == yams::app::services::ResolvedListInputKind::LocalFile ||
                 resolvedInput.kind == yams::app::services::ResolvedListInputKind::HistoricalPath;
 
-            if (useFileHistory && !snapshotId_.empty() && !compareTo_.empty()) {
+            if (!namePattern_.empty() && !hasWildcard && !snapshotId_.empty() &&
+                !compareTo_.empty()) {
                 return showFileDiff(namePattern_, snapshotId_, compareTo_);
             }
 
-            if (useFileHistory && !snapshotId_.empty()) {
+            if (!namePattern_.empty() && !hasWildcard && !snapshotId_.empty()) {
                 return showFileAtSnapshot(namePattern_, snapshotId_);
             }
 
@@ -811,14 +816,221 @@ private:
         }
     }
 
+    struct SnapshotFileEntry {
+        std::string name;
+        std::string path;
+        std::string hash;
+        std::string mimeType;
+        int64_t size = 0;
+        int64_t indexedTime = 0;
+    };
+
+    Result<std::vector<SnapshotFileEntry>>
+    loadSnapshotEntries(const std::shared_ptr<metadata::IMetadataRepository>& metaRepo,
+                        const std::shared_ptr<api::IContentStore>& contentStore,
+                        const std::string& snapshotId) {
+        std::vector<SnapshotFileEntry> entries;
+
+        // Prefer the immutable Merkle tree stored in tree_snapshots when available, because
+        // document_metadata("snapshot_id") is overwritten if unchanged files are re-indexed in
+        // later snapshots.
+        auto snapRes = metaRepo->getTreeSnapshot(snapshotId);
+        if (snapRes && snapRes.value().has_value()) {
+            const auto& snap = snapRes.value().value();
+            if (!snap.rootTreeHash.empty() && contentStore) {
+                std::unordered_set<std::string> visitedTreeHashes;
+                bool loadedRoot = false;
+
+                std::function<void(const std::string&, const std::string&)> collectTree =
+                    [&](const std::string& treeHash, const std::string& prefix) {
+                        if (treeHash.empty() || !visitedTreeHashes.insert(treeHash).second) {
+                            return;
+                        }
+                        auto bytesRes = contentStore->retrieveBytes(treeHash);
+                        if (!bytesRes) {
+                            return;
+                        }
+                        std::vector<uint8_t> raw(bytesRes.value().size());
+                        for (size_t i = 0; i < bytesRes.value().size(); ++i) {
+                            raw[i] = static_cast<uint8_t>(bytesRes.value()[i]);
+                        }
+                        auto nodeRes = metadata::TreeNode::deserialize(raw);
+                        if (!nodeRes) {
+                            return;
+                        }
+                        if (prefix.empty()) {
+                            loadedRoot = true;
+                        }
+                        for (const auto& te : nodeRes.value().entries()) {
+                            const std::string fullPath =
+                                prefix.empty() ? te.name : (prefix + "/" + te.name);
+                            if (te.isDirectory) {
+                                collectTree(te.hash, fullPath);
+                                continue;
+                            }
+                            SnapshotFileEntry entry;
+                            entry.path = fullPath;
+                            entry.name = fs::path(fullPath).filename().string();
+                            entry.hash = te.hash;
+                            entry.size = te.size;
+                            entry.indexedTime = snap.createdTime;
+                            if (!te.hash.empty()) {
+                                auto docRes = metaRepo->getDocumentByHash(te.hash);
+                                if (docRes && docRes.value().has_value()) {
+                                    const auto& doc = docRes.value().value();
+                                    entry.size = doc.fileSize;
+                                    entry.mimeType = doc.mimeType;
+                                    const auto ts =
+                                        std::chrono::duration_cast<std::chrono::seconds>(
+                                            doc.indexedTime.time_since_epoch())
+                                            .count();
+                                    if (ts > 0) {
+                                        entry.indexedTime = ts;
+                                    }
+                                }
+                            }
+                            entries.push_back(std::move(entry));
+                        }
+                    };
+
+                collectTree(snap.rootTreeHash, "");
+                if (loadedRoot) {
+                    return entries;
+                }
+            }
+        }
+
+        // Fall back to querying indexed documents tagged with snapshot_id (legacy snapshots
+        // without tree_root_hash)
+        metadata::DocumentQueryOptions qopts;
+        qopts.usePathLocations = true;
+        qopts.metadataFilters.emplace_back("snapshot_id", snapshotId);
+        auto docsRes = metaRepo->queryDocuments(qopts);
+        if (docsRes && !docsRes.value().empty()) {
+            entries.reserve(docsRes.value().size());
+            for (const auto& doc : docsRes.value()) {
+                SnapshotFileEntry entry;
+                entry.name = doc.fileName;
+                entry.path = doc.filePath.empty() ? doc.fileName : doc.filePath;
+                entry.hash = doc.sha256Hash;
+                entry.mimeType = doc.mimeType;
+                entry.size = doc.fileSize;
+                entry.indexedTime = std::chrono::duration_cast<std::chrono::seconds>(
+                                        doc.indexedTime.time_since_epoch())
+                                        .count();
+                entries.push_back(std::move(entry));
+            }
+            return entries;
+        }
+
+        if (!snapRes) {
+            return snapRes.error();
+        }
+        if (!snapRes.value().has_value()) {
+            return Error{ErrorCode::NotFound, "Snapshot not found: " + snapshotId};
+        }
+        return entries;
+    }
+
+    static const SnapshotFileEntry* findSnapshotEntry(const std::vector<SnapshotFileEntry>& entries,
+                                                      const std::string& target) {
+        std::string normalizedTarget = target;
+        std::replace(normalizedTarget.begin(), normalizedTarget.end(), '\\', '/');
+        const bool hasPathSep = normalizedTarget.find('/') != std::string::npos;
+        const std::string suffix = "/" + normalizedTarget;
+
+        // 1) Exact path match (or exact name match when target has no path separator)
+        for (const auto& entry : entries) {
+            std::string entryPath = entry.path;
+            std::replace(entryPath.begin(), entryPath.end(), '\\', '/');
+            if (entryPath == normalizedTarget || (!hasPathSep && entry.name == normalizedTarget)) {
+                return &entry;
+            }
+        }
+        // 2) Path suffix match ("/" + target)
+        for (const auto& entry : entries) {
+            std::string entryPath = entry.path;
+            std::replace(entryPath.begin(), entryPath.end(), '\\', '/');
+            if (entryPath.size() > suffix.size() &&
+                entryPath.compare(entryPath.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                return &entry;
+            }
+        }
+        // 3) Basename match ONLY when target has no path separator
+        if (!hasPathSep) {
+            for (const auto& entry : entries) {
+                if (entry.name == normalizedTarget) {
+                    return &entry;
+                }
+            }
+        }
+        return nullptr;
+    }
+
     /**
      * Show file at specific snapshot
      */
     Result<void> showFileAtSnapshot(const std::string& filepath, const std::string& snapshotId) {
         spdlog::info("Showing file {} at snapshot {}", filepath, snapshotId);
-        std::cout << "File-at-snapshot feature coming soon!\n";
-        std::cout << "This will show: " << filepath << " at snapshot " << snapshotId << "\n";
-        return Result<void>();
+        try {
+            auto ensured = cli_->ensureStorageInitialized();
+            if (!ensured) {
+                return ensured;
+            }
+            auto appContext = cli_->getAppContext();
+            if (!appContext || !appContext->metadataRepo) {
+                return Error{ErrorCode::NotInitialized, "Metadata repository not available"};
+            }
+            auto entriesRes =
+                loadSnapshotEntries(appContext->metadataRepo, appContext->store, snapshotId);
+            if (!entriesRes) {
+                return entriesRes.error();
+            }
+
+            const SnapshotFileEntry* matched = findSnapshotEntry(entriesRes.value(), filepath);
+            if (!matched) {
+                return Error{ErrorCode::NotFound,
+                             "File '" + filepath + "' not found in snapshot '" + snapshotId + "'"};
+            }
+
+            if (format_ == "json" || (cli_ && cli_->getJsonOutput())) {
+                json out;
+                out["snapshot_id"] = snapshotId;
+                out["name"] = matched->name;
+                out["path"] = matched->path;
+                out["hash"] = matched->hash;
+                out["size"] = matched->size;
+                if (!matched->mimeType.empty()) {
+                    out["mime_type"] = matched->mimeType;
+                }
+                out["indexed_at"] = matched->indexedTime;
+                std::cout << out.dump(2) << '\n';
+            } else {
+                std::cout << ui::section_header("File at Snapshot: " + matched->name) << "\n";
+                std::cout << ui::key_value("Snapshot", snapshotId, ui::Ansi::CYAN, 12) << "\n";
+                std::cout << ui::key_value("Path", matched->path, ui::Ansi::CYAN, 12) << "\n";
+                std::cout << ui::key_value("Hash", matched->hash, ui::Ansi::GREEN, 12) << "\n";
+                std::cout << ui::key_value("Size", ui::format_bytes(matched->size), ui::Ansi::RESET,
+                                           12)
+                          << "\n";
+                if (!matched->mimeType.empty()) {
+                    std::cout << ui::key_value("MIME", matched->mimeType, ui::Ansi::RESET, 12)
+                              << "\n";
+                }
+                if (matched->indexedTime > 0) {
+                    std::cout << ui::key_value(
+                                     "Indexed",
+                                     formatLocalTime(static_cast<std::time_t>(matched->indexedTime),
+                                                     "%Y-%m-%d %H:%M:%S"),
+                                     ui::Ansi::DIM, 12)
+                              << "\n";
+                }
+            }
+            return Result<void>();
+        } catch (const std::exception& e) {
+            return Error{ErrorCode::InternalError,
+                         "Failed to show file at snapshot: " + std::string(e.what())};
+        }
     }
 
     /**
@@ -827,10 +1039,111 @@ private:
     Result<void> showFileDiff(const std::string& filepath, const std::string& snapshotA,
                               const std::string& snapshotB) {
         spdlog::info("Showing diff for {} between {} and {}", filepath, snapshotA, snapshotB);
-        std::cout << "File diff feature coming soon!\n";
-        std::cout << "This will show changes in: " << filepath << "\n";
-        std::cout << "Between: " << snapshotA << " and " << snapshotB << "\n";
-        return Result<void>();
+        try {
+            auto ensured = cli_->ensureStorageInitialized();
+            if (!ensured) {
+                return ensured;
+            }
+            auto appContext = cli_->getAppContext();
+            if (!appContext || !appContext->metadataRepo || !appContext->store) {
+                return Error{ErrorCode::NotInitialized,
+                             "Storage or metadata repository not available"};
+            }
+
+            auto entriesARes =
+                loadSnapshotEntries(appContext->metadataRepo, appContext->store, snapshotA);
+            if (!entriesARes) {
+                return entriesARes.error();
+            }
+            auto entriesBRes =
+                loadSnapshotEntries(appContext->metadataRepo, appContext->store, snapshotB);
+            if (!entriesBRes) {
+                return entriesBRes.error();
+            }
+
+            const SnapshotFileEntry* entryA = findSnapshotEntry(entriesARes.value(), filepath);
+            const SnapshotFileEntry* entryB = findSnapshotEntry(entriesBRes.value(), filepath);
+
+            if (!entryA && !entryB) {
+                return Error{ErrorCode::NotFound, "File '" + filepath +
+                                                      "' not found in snapshot '" + snapshotA +
+                                                      "' or '" + snapshotB + "'"};
+            }
+
+            auto loadContent = [&](const SnapshotFileEntry* entry) -> Result<std::string> {
+                if (!entry) {
+                    return std::string{};
+                }
+                auto bytesRes = appContext->store->retrieveBytes(entry->hash);
+                if (!bytesRes) {
+                    return bytesRes.error();
+                }
+                std::string text;
+                text.resize(bytesRes.value().size());
+                if (!bytesRes.value().empty()) {
+                    std::memcpy(text.data(), bytesRes.value().data(), bytesRes.value().size());
+                }
+                return text;
+            };
+
+            auto contentARes = loadContent(entryA);
+            if (!contentARes) {
+                return contentARes.error();
+            }
+            auto contentBRes = loadContent(entryB);
+            if (!contentBRes) {
+                return contentBRes.error();
+            }
+
+            std::string status = "modified";
+            if (!entryA) {
+                status = "added";
+            } else if (!entryB) {
+                status = "deleted";
+            } else if (entryA->hash == entryB->hash) {
+                status = "identical";
+            }
+
+            yams::diff::UnifiedDiffOptions diffOpts;
+            diffOpts.labelA = filepath + "@" + snapshotA;
+            diffOpts.labelB = filepath + "@" + snapshotB;
+            auto diffRes =
+                yams::diff::computeUnifiedDiff(contentARes.value(), contentBRes.value(), diffOpts);
+
+            if (format_ == "json" || (cli_ && cli_->getJsonOutput())) {
+                json out;
+                out["filepath"] = filepath;
+                out["snapshot_a"] = snapshotA;
+                out["snapshot_b"] = snapshotB;
+                out["status"] = status;
+                out["hash_a"] = entryA ? entryA->hash : "";
+                out["hash_b"] = entryB ? entryB->hash : "";
+                out["identical"] = diffRes.identical;
+                out["binary"] = diffRes.binary;
+                out["additions"] = diffRes.additions;
+                out["deletions"] = diffRes.deletions;
+                out["unified_diff"] = diffRes.unifiedText;
+                std::cout << out.dump(2, ' ', false, nlohmann::json::error_handler_t::replace)
+                          << '\n';
+            } else {
+                if (status == "identical" || diffRes.identical) {
+                    std::cout << "Identical (0 changes): " << filepath << " between " << snapshotA
+                              << " and " << snapshotB << "\n";
+                } else if (diffRes.binary) {
+                    std::cout << "Binary files differ: " << filepath << " (" << snapshotA << " -> "
+                              << snapshotB << ")\n";
+                } else {
+                    std::cout << diffRes.unifiedText;
+                    if (!diffRes.unifiedText.empty() && diffRes.unifiedText.back() != '\n') {
+                        std::cout << '\n';
+                    }
+                }
+            }
+            return Result<void>();
+        } catch (const std::exception& e) {
+            return Error{ErrorCode::InternalError,
+                         "Failed to diff file across snapshots: " + std::string(e.what())};
+        }
     }
 
     /**
@@ -838,9 +1151,140 @@ private:
      */
     Result<void> listFilesInSnapshot(const std::string& snapshotId) {
         spdlog::info("Listing files in snapshot: {}", snapshotId);
-        std::cout << "List-files-in-snapshot feature coming soon!\n";
-        std::cout << "This will show all files in snapshot: " << snapshotId << "\n";
-        return Result<void>();
+        try {
+            auto ensured = cli_->ensureStorageInitialized();
+            if (!ensured) {
+                return ensured;
+            }
+            auto appContext = cli_->getAppContext();
+            if (!appContext || !appContext->metadataRepo) {
+                return Error{ErrorCode::NotInitialized, "Metadata repository not available"};
+            }
+            auto entriesRes =
+                loadSnapshotEntries(appContext->metadataRepo, appContext->store, snapshotId);
+            if (!entriesRes) {
+                return entriesRes.error();
+            }
+
+            auto entries = std::move(entriesRes.value());
+
+            // Optional wildcard/name filter
+            if (!namePattern_.empty()) {
+                auto matchesWildcard = [](const std::string& text, const std::string& pat) {
+                    size_t ti = 0;
+                    size_t pi = 0;
+                    size_t starIdx = std::string::npos;
+                    size_t matchIdx = 0;
+                    while (ti < text.size()) {
+                        if (pi < pat.size() && (pat[pi] == '?' || pat[pi] == text[ti])) {
+                            ++ti;
+                            ++pi;
+                        } else if (pi < pat.size() && pat[pi] == '*') {
+                            starIdx = pi++;
+                            matchIdx = ti;
+                        } else if (starIdx != std::string::npos) {
+                            pi = starIdx + 1;
+                            ti = ++matchIdx;
+                        } else {
+                            return false;
+                        }
+                    }
+                    while (pi < pat.size() && pat[pi] == '*') {
+                        ++pi;
+                    }
+                    return pi == pat.size();
+                };
+                entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                             [&](const SnapshotFileEntry& e) {
+                                                 return !matchesWildcard(e.path, namePattern_) &&
+                                                        !matchesWildcard(e.name, namePattern_);
+                                             }),
+                              entries.end());
+            }
+
+            // Sort entries according to --sort and --reverse
+            const bool sortByName = (sortBy_ == "name");
+            const bool sortBySize = (sortBy_ == "size");
+            const bool sortByHash = (sortBy_ == "hash");
+            std::sort(entries.begin(), entries.end(),
+                      [&](const SnapshotFileEntry& a, const SnapshotFileEntry& b) {
+                          if (sortByName) {
+                              return reverse_ ? (a.name > b.name) : (a.name < b.name);
+                          }
+                          if (sortBySize) {
+                              if (a.size != b.size) {
+                                  return reverse_ ? (a.size < b.size) : (a.size > b.size);
+                              }
+                              return a.path < b.path;
+                          }
+                          if (sortByHash) {
+                              return reverse_ ? (a.hash > b.hash) : (a.hash < b.hash);
+                          }
+                          if (a.indexedTime != b.indexedTime) {
+                              return reverse_ ? (a.indexedTime < b.indexedTime)
+                                              : (a.indexedTime > b.indexedTime);
+                          }
+                          return a.path < b.path;
+                      });
+
+            const size_t total = entries.size();
+            const size_t start =
+                offset_ > 0 ? std::min(entries.size(), static_cast<size_t>(offset_)) : 0;
+            const size_t count = limit_ > 0
+                                     ? std::min(entries.size() - start, static_cast<size_t>(limit_))
+                                     : (entries.size() - start);
+            std::vector<SnapshotFileEntry> page(entries.begin() + static_cast<ptrdiff_t>(start),
+                                                entries.begin() +
+                                                    static_cast<ptrdiff_t>(start + count));
+
+            if (pathsOnly_) {
+                for (const auto& e : page) {
+                    std::cout << e.path << '\n';
+                }
+                return Result<void>();
+            }
+
+            if (format_ == "json" || (cli_ && cli_->getJsonOutput())) {
+                json docs = json::array();
+                for (const auto& e : page) {
+                    docs.push_back(json{{"name", e.name},
+                                        {"path", e.path},
+                                        {"hash", e.hash},
+                                        {"size", e.size},
+                                        {"mime_type", e.mimeType},
+                                        {"indexed_at", e.indexedTime}});
+                }
+                json out{{"snapshot_id", snapshotId},
+                         {"total", total},
+                         {"count", page.size()},
+                         {"documents", std::move(docs)}};
+                std::cout << out.dump(2) << '\n';
+            } else if (format_ == "csv") {
+                std::cout << "hash,name,path,size\n";
+                for (const auto& e : page) {
+                    std::cout << e.hash << "," << e.name << "," << e.path << "," << e.size << '\n';
+                }
+            } else if (format_ == "minimal") {
+                for (const auto& e : page) {
+                    std::cout << e.hash.substr(0, std::min<size_t>(12, e.hash.size())) << "  "
+                              << e.path << '\n';
+                }
+            } else {
+                std::cout << ui::section_header("Snapshot: " + snapshotId) << "\n";
+                ui::Table table;
+                table.headers = {"HASH", "NAME", "SIZE", "PATH"};
+                table.has_header = true;
+                for (const auto& e : page) {
+                    std::string shortHash = e.hash.size() > 12 ? e.hash.substr(0, 12) : e.hash;
+                    table.add_row({shortHash, e.name, ui::format_bytes(e.size), e.path});
+                }
+                ui::render_table(std::cout, table);
+            }
+            return Result<void>();
+        } catch (const std::exception& e) {
+            return Error{ErrorCode::InternalError,
+                         "Failed to list files in snapshot: " + std::string(e.what())};
+        }
     }
 
     Result<void> executeWithServices(std::optional<ui::SpinnerRunner>* spinner = nullptr) {
@@ -957,6 +1401,9 @@ private:
 
             // Sorting
             serviceReq.sortBy = sortBy_;
+            if (sortBy_ == "name" || sortBy_ == "hash") {
+                serviceReq.sortOrder = "asc";
+            }
             serviceReq.reverse = reverse_;
 
             // Call service

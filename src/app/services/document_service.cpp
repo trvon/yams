@@ -1505,12 +1505,48 @@ private:
             }
         }
 
+        sortListDocuments(docs, req);
+    }
+
+    static bool isListSortDescending(const ListDocumentsRequest& req) {
+        bool desc = (req.sortOrder != "asc");
+        if (req.reverse) {
+            desc = !desc;
+        }
+        return desc;
+    }
+
+    static void sortListDocuments(std::vector<metadata::DocumentInfo>& docs,
+                                  const ListDocumentsRequest& req) {
+        const bool desc = isListSortDescending(req);
         if (req.sortBy == "name") {
-            std::sort(docs.begin(), docs.end(),
-                      [](const auto& a, const auto& b) { return a.fileName < b.fileName; });
-            if (req.sortOrder == "desc") {
-                std::reverse(docs.begin(), docs.end());
-            }
+            std::sort(docs.begin(), docs.end(), [desc](const auto& a, const auto& b) {
+                if (a.fileName != b.fileName) {
+                    return desc ? (a.fileName > b.fileName) : (a.fileName < b.fileName);
+                }
+                return a.id < b.id;
+            });
+        } else if (req.sortBy == "size") {
+            std::sort(docs.begin(), docs.end(), [desc](const auto& a, const auto& b) {
+                if (a.fileSize != b.fileSize) {
+                    return desc ? (a.fileSize > b.fileSize) : (a.fileSize < b.fileSize);
+                }
+                return a.fileName < b.fileName;
+            });
+        } else if (req.sortBy == "hash") {
+            std::sort(docs.begin(), docs.end(), [desc](const auto& a, const auto& b) {
+                if (a.sha256Hash != b.sha256Hash) {
+                    return desc ? (a.sha256Hash > b.sha256Hash) : (a.sha256Hash < b.sha256Hash);
+                }
+                return a.fileName < b.fileName;
+            });
+        } else if (req.sortBy == "date" || req.sortBy == "indexed" || req.sortBy.empty()) {
+            std::sort(docs.begin(), docs.end(), [desc](const auto& a, const auto& b) {
+                if (a.indexedTime != b.indexedTime) {
+                    return desc ? (a.indexedTime > b.indexedTime) : (a.indexedTime < b.indexedTime);
+                }
+                return a.id < b.id;
+            });
         }
     }
 
@@ -3121,6 +3157,13 @@ public:
                     return applied.error();
                 }
             }
+            if (req.changes && !queryOpts.changedSince.has_value()) {
+                const std::string window = req.changeWindow.empty() ? "24h" : req.changeWindow;
+                if (auto applied = bound(window, "change-window", queryOpts.changedSince);
+                    !applied) {
+                    return applied.error();
+                }
+            }
         }
         queryOpts.pathsOnly = req.pathsOnly;
 
@@ -3149,10 +3192,27 @@ public:
         requestMetadataFilters.insert(requestMetadataFilters.end(), req.metadataFilters.begin(),
                                       req.metadataFilters.end());
 
+        const bool sortDesc = isListSortDescending(req);
+        bool needsInMemorySort = false;
         if (req.sortBy == "name") {
-            queryOpts.orderByNameAsc = (req.sortOrder != "desc");
+            if (!sortDesc) {
+                queryOpts.orderByNameAsc = true;
+            } else {
+                needsInMemorySort = true;
+            }
+        } else if (req.sortBy == "size" || req.sortBy == "hash") {
+            needsInMemorySort = true;
         } else {
-            queryOpts.orderByIndexedDesc = (req.sortOrder != "asc");
+            if (sortDesc) {
+                queryOpts.orderByIndexedDesc = true;
+            } else {
+                needsInMemorySort = true;
+            }
+        }
+
+        if (needsInMemorySort) {
+            queryOpts.limit = 0;
+            queryOpts.offset = 0;
         }
 
         bool useFallback = false;
@@ -3227,6 +3287,11 @@ public:
                        docs.end());
         }
 
+        if (usedQuery && needsInMemorySort) {
+            sortListDocuments(docs, req);
+            usedQuery = false;
+        }
+
         std::size_t totalFound = usedQuery ? totalFoundApprox : docs.size();
         if (usedQuery) {
             if (queryOpts.limit > 0 || queryOpts.offset > 0) {
@@ -3254,9 +3319,14 @@ public:
             const auto startIndex = static_cast<std::size_t>(std::max(0, req.offset));
             if (startIndex < docs.size()) {
                 const auto remaining = docs.size() - startIndex;
+                int effectiveLimit = req.limit > 0 ? req.limit : 0;
+                if (req.recent && *req.recent > 0) {
+                    effectiveLimit =
+                        effectiveLimit > 0 ? std::min(effectiveLimit, *req.recent) : *req.recent;
+                }
                 const auto pageSize =
-                    req.limit > 0
-                        ? std::min<std::size_t>(static_cast<std::size_t>(req.limit), remaining)
+                    effectiveLimit > 0
+                        ? std::min<std::size_t>(static_cast<std::size_t>(effectiveLimit), remaining)
                         : remaining;
                 page.reserve(pageSize);
                 for (std::size_t index = 0; index < pageSize; ++index) {

@@ -452,3 +452,110 @@ TEST_CASE("CLI list <name>, cat --version N, and get --version N work for slash-
         CHECK(filterOnlyRc != 0);
     }
 }
+
+TEST_CASE("CLI list --snapshot-id, --compare-to, --sort size/hash, and cat --format raw|text",
+          "[cli][list][cat][snapshot][sort][catch2]") {
+    TempCliWorkspace ws;
+    const auto corpusDir = ws.root / "snap_dir";
+    std::filesystem::create_directories(corpusDir);
+
+    auto writeFile = [&](const std::string& rel, const std::string& content) {
+        const auto p = corpusDir / rel;
+        std::filesystem::create_directories(p.parent_path());
+        std::ofstream(p, std::ios::binary) << content;
+    };
+
+    writeFile("alpha.txt", "short\n");
+    writeFile("beta.txt", "line one\nline two\n");
+    writeFile("gamma.txt", std::string(120, 'z') + "\n");
+
+    const auto [add1Rc, add1Out] =
+        runCli({"yams", "--data-dir", ws.dataDir.string(), "add", corpusDir.string(), "-r",
+                "--snapshot-id", "cli-snap-1", "--no-embeddings"});
+    INFO(add1Out);
+    REQUIRE(add1Rc == 0);
+
+    // Mutate beta.txt and create second snapshot
+    writeFile("beta.txt", "line one\nline two modified\n");
+    const auto [add2Rc, add2Out] =
+        runCli({"yams", "--data-dir", ws.dataDir.string(), "add", corpusDir.string(), "-r",
+                "--snapshot-id", "cli-snap-2", "--no-embeddings"});
+    INFO(add2Out);
+    REQUIRE(add2Rc == 0);
+
+    SECTION("list --snapshot-id lists snapshot files in JSON") {
+        const auto [rc, out] = runCli({"yams", "--data-dir", ws.dataDir.string(), "list",
+                                       "--snapshot-id", "cli-snap-1", "--format", "json"});
+        INFO(out);
+        REQUIRE(rc == 0);
+        const auto j = parseJsonPayload(out);
+        CHECK(j.at("snapshot_id") == "cli-snap-1");
+        CHECK(j.at("total").get<int>() == 3);
+        REQUIRE(j.at("documents").size() == 3);
+    }
+
+    SECTION("list <file> --snapshot-id shows file metadata at snapshot") {
+        const auto [rc, out] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "beta.txt", "--snapshot-id",
+                    "cli-snap-1", "--format", "json"});
+        INFO(out);
+        REQUIRE(rc == 0);
+        const auto j = parseJsonPayload(out);
+        CHECK(j.at("snapshot_id") == "cli-snap-1");
+        CHECK(j.at("name") == "beta.txt");
+        CHECK(j.at("hash").get<std::string>().size() == 64);
+    }
+
+    SECTION("list <file> --snapshot-id --compare-to diffs file across snapshots") {
+        const auto [rc, out] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "beta.txt", "--snapshot-id",
+                    "cli-snap-1", "--compare-to", "cli-snap-2", "--format", "json"});
+        INFO(out);
+        REQUIRE(rc == 0);
+        const auto j = parseJsonPayload(out);
+        CHECK(j.at("status") == "modified");
+        CHECK(j.at("identical") == false);
+        CHECK(j.at("additions").get<int>() == 1);
+        CHECK(j.at("deletions").get<int>() == 1);
+        CHECK(j.at("unified_diff").get<std::string>().find("+line two modified") !=
+              std::string::npos);
+    }
+
+    SECTION("list --sort size and --sort hash order documents accurately") {
+        const auto [sizeRc, sizeOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "--snapshot-id",
+                    "cli-snap-1", "--sort", "size", "--format", "json"});
+        INFO(sizeOut);
+        REQUIRE(sizeRc == 0);
+        const auto sj = parseJsonPayload(sizeOut);
+        REQUIRE(sj.at("documents").size() == 3);
+        CHECK(sj["documents"][0].at("name") == "gamma.txt");
+        CHECK(sj["documents"][2].at("name") == "alpha.txt");
+
+        const auto [hashRc, hashOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "--snapshot-id",
+                    "cli-snap-1", "--sort", "hash", "--format", "json"});
+        INFO(hashOut);
+        REQUIRE(hashRc == 0);
+        const auto hj = parseJsonPayload(hashOut);
+        REQUIRE(hj.at("documents").size() == 3);
+        CHECK(hj["documents"][0].at("hash").get<std::string>() <=
+              hj["documents"][1].at("hash").get<std::string>());
+        CHECK(hj["documents"][1].at("hash").get<std::string>() <=
+              hj["documents"][2].at("hash").get<std::string>());
+    }
+
+    SECTION("cat --format raw and --format text both retrieve content cleanly") {
+        const auto [rawRc, rawOut] = runCli(
+            {"yams", "--data-dir", ws.dataDir.string(), "cat", "alpha.txt", "--format", "raw"});
+        INFO(rawOut);
+        REQUIRE(rawRc == 0);
+        CHECK(rawOut == "short\n");
+
+        const auto [txtRc, txtOut] = runCli(
+            {"yams", "--data-dir", ws.dataDir.string(), "cat", "alpha.txt", "--format", "text"});
+        INFO(txtOut);
+        REQUIRE(txtRc == 0);
+        CHECK(txtOut == "short\n");
+    }
+}

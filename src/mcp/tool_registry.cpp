@@ -766,18 +766,32 @@ MCPRetrieveDocumentRequest MCPRetrieveDocumentRequest::fromJson(const json& j) {
     req.includeContent = j.value("include_content", true);
     req.useSession = j.value("use_session", false);
     req.sessionName = j.value("session", std::string{});
+    if (j.contains("version") && !j["version"].is_null()) {
+        if (j["version"].is_number_integer()) {
+            req.version = j["version"].get<int64_t>();
+        } else if (j["version"].is_number_unsigned()) {
+            const auto u = j["version"].get<uint64_t>();
+            req.version = u <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
+                              ? static_cast<int64_t>(u)
+                              : std::numeric_limits<int64_t>::max();
+        }
+    }
     return req;
 }
 
 json MCPRetrieveDocumentRequest::toJson() const {
-    return json{{"hash", hash},
-                {"name", name},
-                {"output_path", outputPath},
-                {"graph", graph},
-                {"depth", depth},
-                {"include_content", includeContent},
-                {"use_session", useSession},
-                {"session", sessionName}};
+    json j = {{"hash", hash},
+              {"name", name},
+              {"output_path", outputPath},
+              {"graph", graph},
+              {"depth", depth},
+              {"include_content", includeContent},
+              {"use_session", useSession},
+              {"session", sessionName}};
+    if (version.has_value()) {
+        j["version"] = *version;
+    }
+    return j;
 }
 
 // MCPRetrieveDocumentResponse implementation

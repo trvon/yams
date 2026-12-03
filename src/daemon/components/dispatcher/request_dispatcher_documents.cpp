@@ -1217,6 +1217,9 @@ boost::asio::awaitable<Response> RequestDispatcher::handleListRequest(const List
 
         serviceReq.format = req.format;
         serviceReq.sortBy = req.sortBy;
+        if (req.sortBy == "name" || req.sortBy == "hash") {
+            serviceReq.sortOrder = "asc";
+        }
         serviceReq.reverse = req.reverse;
         serviceReq.verbose = req.verbose;
         serviceReq.showSnippets = req.showSnippets && !req.noSnippets;

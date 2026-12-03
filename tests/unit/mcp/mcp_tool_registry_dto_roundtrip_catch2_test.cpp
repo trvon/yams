@@ -188,4 +188,34 @@ TEST_CASE("MCP DTO - RetrieveDocumentRequest defaults include_content=true",
           "[mcp][dto][get][defaults][catch2]") {
     auto req = yams::mcp::MCPRetrieveDocumentRequest::fromJson(json::object());
     CHECK(req.includeContent);
+    CHECK_FALSE(req.version.has_value());
+    CHECK_FALSE(req.useSession);
+    CHECK(req.sessionName.empty());
+}
+
+TEST_CASE("MCP DTO - RetrieveDocumentRequest round-trips use_session, session, and version",
+          "[mcp][dto][get][session][version][catch2]") {
+    const json input = {{"name", "notes/spec.md"},
+                        {"include_content", true},
+                        {"use_session", true},
+                        {"session", "dev-session"},
+                        {"version", 2}};
+    auto req = yams::mcp::MCPRetrieveDocumentRequest::fromJson(input);
+    CHECK(req.name == "notes/spec.md");
+    CHECK(req.includeContent);
+    CHECK(req.useSession);
+    CHECK(req.sessionName == "dev-session");
+    REQUIRE(req.version.has_value());
+    CHECK(*req.version == 2);
+
+    const json out = req.toJson();
+    CHECK(out.at("use_session").get<bool>());
+    CHECK(out.at("session").get<std::string>() == "dev-session");
+    CHECK(out.at("version").get<int64_t>() == 2);
+
+    // Non-positive versions must be preserved so handler can reject them explicitly
+    auto zeroReq =
+        yams::mcp::MCPRetrieveDocumentRequest::fromJson(json{{"name", "x"}, {"version", 0}});
+    REQUIRE(zeroReq.version.has_value());
+    CHECK(*zeroReq.version == 0);
 }
