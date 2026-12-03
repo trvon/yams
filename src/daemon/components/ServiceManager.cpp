@@ -1346,8 +1346,17 @@ void ServiceManager::stopWorkCoordinatorForShutdown(
     }
 
     if (requestExecutor_) {
-        requestExecutor_.reset();
-        spdlog::info("[ServiceManager] Phase 5.2: Request executor destroyed");
+        if (workersQuiesced) {
+            requestExecutor_.reset();
+            spdlog::info("[ServiceManager] Phase 5.2: Request executor destroyed");
+        } else {
+            // Workers were abandoned (or failed to join); intentionally park/leak the stopped
+            // RequestExecutor alongside the detached worker threads so a late completion from
+            // offload_to_worker() posting back to requestExecutor_ cannot UAF.
+            [[maybe_unused]] auto* leaked = requestExecutor_.release();
+            spdlog::warn("[ServiceManager] Phase 5.2: Keeping stopped RequestExecutor alive "
+                         "because WorkCoordinator workers did not quiesce");
+        }
     }
 }
 
