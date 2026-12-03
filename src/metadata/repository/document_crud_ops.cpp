@@ -561,11 +561,11 @@ Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
         }
         if (hasExpiresAt_) {
             const int expiresIdx = hasPathIndexing_ ? 18 : 13;
-            auto bindExp = info.expiresAt.has_value()
-                               ? stmt.bind(expiresIdx,
-                                           static_cast<int64_t>(
-                                               info.expiresAt->time_since_epoch().count()))
-                               : stmt.bind(expiresIdx, nullptr);
+            auto bindExp =
+                info.expiresAt.has_value()
+                    ? stmt.bind(expiresIdx,
+                                static_cast<int64_t>(info.expiresAt->time_since_epoch().count()))
+                    : stmt.bind(expiresIdx, nullptr);
             if (!bindExp)
                 return bindExp.error();
         }
@@ -863,6 +863,10 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
                 if (hasExpiresAt_) {
                     legacySql += " AND (expires_at IS NULL OR expires_at > ?)";
                 }
+                // Superseded historical versions (is_latest = 0/false) are never live heads
+                // when document_path_heads has no active row (e.g. after deleting the head).
+                legacySql += " AND COALESCE((SELECT value FROM metadata WHERE document_id = "
+                             "documents.id AND key = 'is_latest'), '1') NOT IN ('0', 'false')";
                 legacySql += " ORDER BY COALESCE((SELECT value FROM metadata WHERE document_id = "
                              "documents.id AND key = 'is_latest'), '0') IN ('1', 'true') DESC, "
                              "COALESCE((SELECT CAST(value AS INTEGER) FROM metadata "
@@ -951,27 +955,142 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
                 YAMS_TRY(mergeExistingDocumentExpiresAt(db, docId, info));
             }
 
-            bool pathSeriesInitialized = false;
-            if (insertedNewDocument && initializePathSeriesInTransaction) {
-                if (liveDocId.has_value()) {
-                    pathSeriesInitialized = false;
-                } else {
-                    YAMS_TRY_UNWRAP(hasPriorPath, hasOtherDocumentAtPath(db, info.filePath, docId));
-                    pathSeriesInitialized = !hasPriorPath;
+            bool docIsCanonical = insertedNewDocument;
+            if (!insertedNewDocument) {
+                YAMS_TRY_UNWRAP(
+                    canonStmt,
+                    db.prepareCached("SELECT file_path FROM documents WHERE id = ? LIMIT 1"));
+                YAMS_TRY(canonStmt->reset());
+                YAMS_TRY(canonStmt->clearBindings());
+                YAMS_TRY(canonStmt->bind(1, docId));
+                YAMS_TRY_UNWRAP(foundCanon, canonStmt->step());
+                if (foundCanon && !canonStmt->isNull(0)) {
+                    const auto existingPath = canonStmt->getString(0);
+                    docIsCanonical = (existingPath == info.filePath ||
+                                      computePathDerivedValues(existingPath).normalizedPath ==
+                                          derived.normalizedPath);
                 }
             }
-            if (pathSeriesInitialized) {
-                metadataWrites.emplace_back(0, "version", MetadataValue(int64_t{1}));
-                metadataWrites.emplace_back(0, "is_latest", MetadataValue(true));
-                metadataWrites.emplace_back(0, "series_key", MetadataValue(info.filePath));
+
+            const bool isIdenticalHeadReadd = liveDocId.has_value() && *liveDocId == docId;
+            std::vector<repository::MetadataWriteEntry> priorLatestUpdates;
+            bool pathSeriesInitialized = false;
+
+            if (initializePathSeriesInTransaction) {
+                if (docIsCanonical && !isIdenticalHeadReadd) {
+                    int64_t maxPriorVersion = knownHead.exists ? knownHead.revision : int64_t{0};
+                    {
+                        YAMS_TRY_UNWRAP(
+                            maxVerStmt,
+                            db.prepareCached(
+                                "SELECT COALESCE(MAX(CAST(m.value AS INTEGER)), 0) "
+                                "FROM metadata m "
+                                "WHERE m.key = 'version' AND m.document_id != ? AND ("
+                                "  m.document_id IN (SELECT id FROM documents WHERE file_path = ?) "
+                                "  OR m.document_id IN ("
+                                "    SELECT document_id FROM metadata "
+                                "    WHERE key = 'series_key' AND value = ?"
+                                "  )"
+                                ")"));
+                        YAMS_TRY(maxVerStmt->reset());
+                        YAMS_TRY(maxVerStmt->clearBindings());
+                        YAMS_TRY(maxVerStmt->bindAll(docId, info.filePath, info.filePath));
+                        YAMS_TRY_UNWRAP(hasMax, maxVerStmt->step());
+                        if (hasMax && !maxVerStmt->isNull(0)) {
+                            maxPriorVersion = std::max(maxPriorVersion, maxVerStmt->getInt64(0));
+                        }
+                    }
+
+                    const int64_t newVersion = maxPriorVersion + 1;
+                    if (knownHead.exists && knownHead.revision < maxPriorVersion) {
+                        knownHead.revision = maxPriorVersion;
+                    }
+
+                    {
+                        YAMS_TRY_UNWRAP(
+                            priorStmt,
+                            db.prepareCached(
+                                "SELECT DISTINCT m.document_id FROM metadata m "
+                                "WHERE m.key = 'is_latest' AND m.value IN ('1', 'true') "
+                                "  AND m.document_id != ? AND ("
+                                "    m.document_id IN (SELECT id FROM documents WHERE file_path = "
+                                "?) "
+                                "    OR m.document_id IN ("
+                                "      SELECT document_id FROM metadata "
+                                "      WHERE key = 'series_key' AND value = ?"
+                                "    )"
+                                "  )"));
+                        YAMS_TRY(priorStmt->reset());
+                        YAMS_TRY(priorStmt->clearBindings());
+                        YAMS_TRY(priorStmt->bindAll(docId, info.filePath, info.filePath));
+                        while (true) {
+                            YAMS_TRY_UNWRAP(hasPrior, priorStmt->step());
+                            if (!hasPrior) {
+                                break;
+                            }
+                            priorLatestUpdates.emplace_back(priorStmt->getInt64(0), "is_latest",
+                                                            MetadataValue(false));
+                        }
+                    }
+
+                    metadataWrites.emplace_back(0, "version", MetadataValue(newVersion));
+                    metadataWrites.emplace_back(0, "is_latest", MetadataValue(true));
+                    metadataWrites.emplace_back(0, "series_key", MetadataValue(info.filePath));
+                    pathSeriesInitialized = true;
+                } else if (docIsCanonical && isIdenticalHeadReadd) {
+                    pathSeriesInitialized = true;
+                } else if (!docIsCanonical && liveDocId.has_value() && *liveDocId != docId) {
+                    // Alias overwrite: clear is_latest on the superseded head if it belonged to
+                    // this series, without touching the shared canonical row's series metadata.
+                    YAMS_TRY_UNWRAP(
+                        priorStmt,
+                        db.prepareCached(
+                            "SELECT DISTINCT m.document_id FROM metadata m "
+                            "WHERE m.key = 'is_latest' AND m.value IN ('1', 'true') "
+                            "  AND m.document_id = ? AND ("
+                            "    m.document_id IN (SELECT id FROM documents WHERE file_path = ?) "
+                            "    OR m.document_id IN ("
+                            "      SELECT document_id FROM metadata "
+                            "      WHERE key = 'series_key' AND value = ?"
+                            "    )"
+                            "  )"));
+                    YAMS_TRY(priorStmt->reset());
+                    YAMS_TRY(priorStmt->clearBindings());
+                    YAMS_TRY(priorStmt->bindAll(*liveDocId, info.filePath, info.filePath));
+                    while (true) {
+                        YAMS_TRY_UNWRAP(hasPrior, priorStmt->step());
+                        if (!hasPrior) {
+                            break;
+                        }
+                        priorLatestUpdates.emplace_back(priorStmt->getInt64(0), "is_latest",
+                                                        MetadataValue(false));
+                    }
+                }
             }
             const auto dedupedMetadataWrites =
                 repository::deduplicateMetadataWrites(metadataWrites);
 
+            if (!priorLatestUpdates.empty()) {
+                YAMS_TRY(repository::upsertMetadataWrites(db, priorLatestUpdates));
+            }
+
             YAMS_TRY_UNWRAP(metadataTagDelta,
                             applyDocumentMetadataWrites(db, dedupedMetadataWrites, docId,
                                                         info.filePath, insertedNewDocument));
-            const uint64_t metadataWriteCount = dedupedMetadataWrites.size();
+            const uint64_t metadataWriteCount =
+                dedupedMetadataWrites.size() + priorLatestUpdates.size();
+
+            if (initializePathSeriesInTransaction && insertedNewDocument && liveDocId.has_value() &&
+                *liveDocId != docId) {
+                YAMS_TRY_UNWRAP(relStmt,
+                                db.prepareCached("INSERT OR IGNORE INTO document_relationships "
+                                                 "(parent_id, child_id, relationship_type, "
+                                                 "created_time) VALUES (?, ?, 'version_of', ?)"));
+                YAMS_TRY(relStmt->reset());
+                YAMS_TRY(relStmt->clearBindings());
+                YAMS_TRY(relStmt->bindAll(*liveDocId, docId, nowEpoch));
+                YAMS_TRY(relStmt->execute());
+            }
 
             if (snapshot) {
                 snapshot->ingestDocumentId = docId;
@@ -994,7 +1113,8 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
 
             if (hasDocumentPaths_) {
                 YAMS_TRY(repository::upsertDocumentPathHeadInTransaction(
-                    db, info, docId, &tags, derived, &knownHead, insertedNewDocument));
+                    db, info, docId, &tags, derived, &knownHead,
+                    /*skipLegacyVersionLookup=*/!docIsCanonical));
             }
 
             YAMS_TRY(commitOrRollback(db));
@@ -1087,13 +1207,28 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                 }
 
                 bool pathSeriesInitialized = false;
+                int64_t initialSeriesVersion = 1;
                 if (insertedNewDocument && item.initializePathSeriesInTransaction) {
                     YAMS_TRY_UNWRAP(hasPriorPath,
                                     hasOtherDocumentAtPath(db, item.info.filePath, docId));
+                    if (!hasPriorPath && hasDocumentPaths_) {
+                        const auto itemDerived = computePathDerivedValues(item.info.filePath);
+                        YAMS_TRY_UNWRAP(headRevStmt,
+                                        db.prepareCached("SELECT revision FROM document_path_heads "
+                                                         "WHERE file_path = ? LIMIT 1"));
+                        YAMS_TRY(headRevStmt->reset());
+                        YAMS_TRY(headRevStmt->clearBindings());
+                        YAMS_TRY(headRevStmt->bind(1, itemDerived.normalizedPath));
+                        YAMS_TRY_UNWRAP(hasHeadRow, headRevStmt->step());
+                        if (hasHeadRow && !headRevStmt->isNull(0)) {
+                            initialSeriesVersion =
+                                std::max<int64_t>(1, headRevStmt->getInt64(0)) + 1;
+                        }
+                    }
                     pathSeriesInitialized = !hasPriorPath;
                 }
                 if (pathSeriesInitialized) {
-                    metadataWrites.emplace_back(0, "version", MetadataValue(int64_t{1}));
+                    metadataWrites.emplace_back(0, "version", MetadataValue(initialSeriesVersion));
                     metadataWrites.emplace_back(0, "is_latest", MetadataValue(true));
                     metadataWrites.emplace_back(0, "series_key", MetadataValue(item.info.filePath));
                 }

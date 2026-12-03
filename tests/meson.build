@@ -2398,6 +2398,14 @@ if catch2_dep.found()
     'timeout': 180,
   }]
 
+  catch2_test_table += [{
+    'name': 'versioning_invariants',
+    'sources': files('unit/metadata/versioning_invariants_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'versioning'],
+    'timeout': 180,
+  }]
+
 #Metadata Test Suites(4 executables)
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
 

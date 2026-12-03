@@ -736,9 +736,12 @@ private:
             }
 
             // Show count with color
+            const bool hasSnapshots =
+                std::any_of(history.versions.begin(), history.versions.end(),
+                            [](const auto& v) { return !v.snapshotId.empty(); });
             std::string countMsg = "Found " + ui::format_number(history.totalVersions) +
                                    " version" + (history.totalVersions > 1 ? "s" : "") +
-                                   " across snapshots";
+                                   (hasSnapshots ? " across snapshots" : "");
             std::cout << ui::status_ok(countMsg) << "\n\n";
 
             // Enhanced table with ui_helpers
@@ -749,16 +752,19 @@ private:
             for (size_t i = 0; i < history.versions.size(); ++i) {
                 const auto& version = history.versions[i];
 
-                // Version number (most recent = 1)
+                const std::string verLabel = version.version > 0
+                                                 ? ("v" + std::to_string(version.version))
+                                                 : ("#" + std::to_string(i + 1));
                 std::string versionNum =
-                    i == 0
-                        ? ui::colorize("#" + std::to_string(i + 1) + " (current)", ui::Ansi::GREEN)
-                        : ui::colorize("#" + std::to_string(i + 1), ui::Ansi::DIM);
+                    i == 0 ? ui::colorize(verLabel + " (current)", ui::Ansi::GREEN)
+                           : ui::colorize(verLabel, ui::Ansi::DIM);
 
-                // Truncate snapshot ID
-                std::string snapDisplay = version.snapshotId.length() > 22
-                                              ? version.snapshotId.substr(0, 22) + "..."
-                                              : version.snapshotId;
+                // Truncate snapshot ID (or display "-" when not in a snapshot)
+                std::string snapDisplay = version.snapshotId.empty()
+                                              ? "-"
+                                              : (version.snapshotId.length() > 22
+                                                     ? version.snapshotId.substr(0, 22) + "..."
+                                                     : version.snapshotId);
 
                 // Truncate hash for display
                 std::string hashDisplay =
@@ -780,9 +786,12 @@ private:
             // Show helpful tips
             std::cout << "\n";
             std::cout << ui::colorize("Tips:", ui::Ansi::BOLD) << "\n";
-            std::cout << ui::bullet("Retrieve a specific version: " +
-                                        ui::colorize("yams get --hash <hash>", ui::Ansi::CYAN),
-                                    2)
+            std::cout << ui::bullet(
+                             "Retrieve a specific version: " +
+                                 ui::colorize("yams cat " + history.filepath + " --version <N>",
+                                              ui::Ansi::CYAN) +
+                                 " or " + ui::colorize("yams get --hash <hash>", ui::Ansi::CYAN),
+                             2)
                       << "\n";
             std::cout << ui::bullet("Compare versions: " +
                                         ui::colorize("yams diff <hash1> <hash2>", ui::Ansi::CYAN),

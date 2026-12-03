@@ -63,11 +63,6 @@ namespace yams::app::services {
 
 namespace {
 
-daemon::WriteBatchCoalescer& getVersioningCoalescer() {
-    static daemon::WriteBatchCoalescer instance("doc_svc/versioning");
-    return instance;
-}
-
 daemon::WriteBatchCoalescer& getKgSyncCoalescer() {
     static daemon::WriteBatchCoalescer instance("doc_svc/kg_sync");
     return instance;
@@ -539,8 +534,11 @@ private:
 
         std::sort(matches.begin(), matches.end(),
                   [&opts](const metadata::DocumentInfo& a, const metadata::DocumentInfo& b) {
-                      return opts.oldest ? (a.indexedTime < b.indexedTime)
-                                         : (a.indexedTime > b.indexedTime);
+                      if (a.indexedTime != b.indexedTime) {
+                          return opts.oldest ? (a.indexedTime < b.indexedTime)
+                                             : (a.indexedTime > b.indexedTime);
+                      }
+                      return opts.oldest ? (a.id < b.id) : (a.id > b.id);
                   });
 
         spdlog::info("[RESOLVE] ✓ Selected {}: {} (indexed: {})", strategy, matches[0].fileName,
@@ -1724,7 +1722,7 @@ public:
                     out.documentId = docId;
 
                     if (!ins.value().pathSeriesInitialized) {
-                        applyStoreVersioning(info, docId);
+                        applyStoreVersioning(info, docId, ins.value().insertedNewDocument);
                     }
                     applyStorePathTree(req, info, docId);
                     syncStoreKnowledgeGraph(info, snapshotId);
@@ -1943,7 +1941,8 @@ public:
             response.documentId = inserted.value().documentId;
             const auto& request = requests[pending.requestIndex];
             if (!inserted.value().pathSeriesInitialized) {
-                applyStoreVersioning(pending.info, response.documentId);
+                applyStoreVersioning(pending.info, response.documentId,
+                                     inserted.value().insertedNewDocument);
             }
             if (!request.combineMetadataPathTree) {
                 pendingPathTreeRecords.emplace_back(&pending.info, response.documentId);
@@ -2021,109 +2020,44 @@ public:
 
     // --- store() side-effect helpers (behavior-preserving extractions) ---
 
-    void applyStoreVersioning(const metadata::DocumentInfo& info, int64_t docId) {
+    void applyStoreVersioning(const metadata::DocumentInfo& info, int64_t docId,
+                              bool insertedNewDocument = true) {
         const auto canonical = ctx_.metadataRepo->getDocument(docId);
         if (!canonical || !canonical.value() || canonical.value()->filePath != info.filePath) {
             // An alias has its own head/revision; never rewrite the canonical
-            // content row's series on behalf of a sibling location.
+            // content row's series on behalf of a sibling location. Still clear
+            // is_latest on the superseded canonical head of info.filePath, if any.
+            if (const auto priorDoc = ctx_.metadataRepo->findDocumentByExactPath(info.filePath);
+                priorDoc && priorDoc.value().has_value() && priorDoc.value()->id != docId) {
+                const auto priorCanon = ctx_.metadataRepo->getDocument(priorDoc.value()->id);
+                if (priorCanon && priorCanon.value() &&
+                    priorCanon.value()->filePath == info.filePath) {
+                    (void)ctx_.metadataRepo->setMetadata(priorDoc.value()->id, "is_latest",
+                                                         metadata::MetadataValue(false));
+                }
+            }
             return;
         }
-        // Legacy content-row path-series versioning (best-effort).
+        // Legacy content-row path-series versioning (best-effort, synchronous so immediate
+        // post-store reads like `yams list <name>` and `--version N` see consistent metadata).
         const auto versioningStart = std::chrono::steady_clock::now();
         try {
-            auto* writeCoord = getWriteCoordinator();
-            if (writeCoord) {
-                int64_t maxVersion = 0;
-                std::optional<int64_t> prevLatestId;
-                const auto priorDoc = ctx_.metadataRepo->findDocumentByExactPath(info.filePath);
-                if (priorDoc && priorDoc.value().has_value()) {
-                    const auto& prior = priorDoc.value().value();
-                    if (prior.sha256Hash != info.sha256Hash) {
-                        prevLatestId = prior.id;
-                        const auto verRes = ctx_.metadataRepo->getMetadata(prior.id, "version");
-                        if (verRes && verRes.value().has_value()) {
-                            try {
-                                maxVersion = verRes.value().value().asInteger();
-                            } catch (const std::exception& ex) {
-                                spdlog::debug("Ignoring invalid prior version metadata for {}: {}",
-                                              prior.id, ex.what());
-                            } catch (...) {
-                                spdlog::debug("Ignoring invalid prior version metadata for {}",
-                                              prior.id);
-                            }
-                        }
-                    }
+            const auto priorDoc = ctx_.metadataRepo->findDocumentByExactPath(info.filePath);
+            if (priorDoc && priorDoc.value().has_value()) {
+                const auto& prior = priorDoc.value().value();
+                if (prior.sha256Hash != info.sha256Hash) {
+                    const auto priorCanon = ctx_.metadataRepo->getDocument(prior.id);
+                    const bool priorIsCanonical = priorCanon && priorCanon.value() &&
+                                                  priorCanon.value()->filePath == info.filePath;
+                    metadata::applyPathSeriesVersioning(
+                        *ctx_.metadataRepo, info.filePath, docId,
+                        priorIsCanonical ? std::optional<metadata::DocumentInfo>(prior)
+                                         : std::nullopt,
+                        insertedNewDocument);
                 }
-                if (!prevLatestId.has_value()) {
-                    auto prevListRes =
-                        metadata::queryDocumentsByPattern(*ctx_.metadataRepo, info.filePath);
-                    if (prevListRes) {
-                        for (const auto& d : prevListRes.value()) {
-                            if (d.id == docId)
-                                continue;
-                            const auto latestRes =
-                                ctx_.metadataRepo->getMetadata(d.id, "is_latest");
-                            if (latestRes && latestRes.value().has_value() &&
-                                latestRes.value().value().asBoolean()) {
-                                prevLatestId = d.id;
-                            }
-                            const auto verRes = ctx_.metadataRepo->getMetadata(d.id, "version");
-                            if (verRes && verRes.value().has_value()) {
-                                try {
-                                    int64_t v = verRes.value().value().asInteger();
-                                    if (v > maxVersion)
-                                        maxVersion = v;
-                                } catch (const std::exception& ex) {
-                                    spdlog::debug("Ignoring invalid candidate version "
-                                                  "metadata for {}: {}",
-                                                  d.id, ex.what());
-                                } catch (...) {
-                                    spdlog::debug("Ignoring invalid candidate version "
-                                                  "metadata for {}",
-                                                  d.id);
-                                }
-                            }
-                            if (prevLatestId.has_value())
-                                break;
-                        }
-                    }
-                }
-
-                int64_t newVersion = prevLatestId.has_value() ? maxVersion + 1 : 1;
-
-                auto& vc = getVersioningCoalescer();
-                if (prevLatestId.has_value()) {
-                    vc.addOp(daemon::SetMetadataBatchOp{{{*prevLatestId, "is_latest",
-                                                          metadata::MetadataValue(false)}}},
-                             *writeCoord);
-
-                    metadata::DocumentRelationship rel;
-                    rel.parentId = *prevLatestId;
-                    rel.childId = docId;
-                    rel.relationshipType = metadata::RelationshipType::VersionOf;
-                    rel.createdTime =
-                        std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
-                    vc.addOp(daemon::InsertRelationshipOp{std::move(rel)}, *writeCoord);
-                }
-
-                vc.addOp(
-                    daemon::SetMetadataBatchOp{
-                        {{docId, "version", metadata::MetadataValue(newVersion)},
-                         {docId, "is_latest", metadata::MetadataValue(true)},
-                         {docId, "series_key", metadata::MetadataValue(info.filePath)}}},
-                    *writeCoord);
             } else {
-                const auto priorDoc = ctx_.metadataRepo->findDocumentByExactPath(info.filePath);
-                if (priorDoc && priorDoc.value().has_value()) {
-                    const auto& prior = priorDoc.value().value();
-                    if (prior.sha256Hash != info.sha256Hash) {
-                        metadata::applyPathSeriesVersioning(*ctx_.metadataRepo, info.filePath,
-                                                            docId, prior);
-                    }
-                } else {
-                    metadata::applyPathSeriesVersioning(*ctx_.metadataRepo, info.filePath, docId,
-                                                        std::nullopt);
-                }
+                metadata::applyPathSeriesVersioning(*ctx_.metadataRepo, info.filePath, docId,
+                                                    std::nullopt, insertedNewDocument);
             }
         } catch (const std::exception& ex) {
             spdlog::debug("Failed to update versioning metadata for {}: {}", info.filePath,
@@ -2495,12 +2429,25 @@ public:
         // If name is provided but no hash, resolve name to hash first
         std::string resolvedHash = normalizeHashInput(req.hash);
         if (!req.name.empty() && req.hash.empty()) {
-            auto resolveResult = resolveNameToHash(req.name, req.oldest);
-            if (!resolveResult) {
-                return Error{ErrorCode::NotFound, "Document not found with name: " + req.name};
+            if (req.version > 0) {
+                if (!ctx_.metadataRepo) {
+                    return Error{ErrorCode::NotInitialized,
+                                 "Metadata repository not available for version resolution"};
+                }
+                auto resolveResult = metadata::resolveDocumentVersionHash(
+                    *ctx_.metadataRepo, req.name, static_cast<int64_t>(req.version));
+                if (!resolveResult) {
+                    return resolveResult.error();
+                }
+                resolvedHash = normalizeHashInput(resolveResult.value());
+            } else {
+                auto resolveResult = resolveNameToHash(req.name, req.oldest);
+                if (!resolveResult) {
+                    return Error{ErrorCode::NotFound, "Document not found with name: " + req.name};
+                }
+                resolvedHash = resolveResult.value();
+                resolvedHash = normalizeHashInput(resolvedHash);
             }
-            resolvedHash = resolveResult.value();
-            resolvedHash = normalizeHashInput(resolvedHash);
         }
 
         // Resolve hash (handle partial hashes)

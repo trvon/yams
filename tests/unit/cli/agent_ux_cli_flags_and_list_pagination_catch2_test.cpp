@@ -328,3 +328,127 @@ TEST_CASE("ListCommand JSON pagination metadata, --compact, and table truncation
         CHECK(j["documents"].size() == 5);
     }
 }
+
+TEST_CASE("CLI --version parser mutual exclusion on cat and get",
+          "[cli][version][parser][catch2]") {
+    auto parseOk = [](std::unique_ptr<yams::cli::ICommand> cmd, const std::string& subname,
+                      const std::string& line) {
+        CLI::App app{"yams"};
+        cmd->registerCommand(app, nullptr);
+        app.get_subcommand(subname)->callback([] {});
+        REQUIRE_NOTHROW(app.parse(line));
+    };
+    auto parseErr = [](std::unique_ptr<yams::cli::ICommand> cmd, const std::string& subname,
+                       const std::string& line) {
+        CLI::App app{"yams"};
+        cmd->registerCommand(app, nullptr);
+        app.get_subcommand(subname)->callback([] {});
+        REQUIRE_THROWS_AS(app.parse(line), CLI::ParseError);
+    };
+
+    const std::string fakeHash(64, 'a');
+    parseOk(yams::cli::createCatCommand(), "cat", "cat r19/swarm12/x --version 2");
+    parseOk(yams::cli::createGetCommand(), "get", "get r19/swarm12/x --version 1");
+
+    parseErr(yams::cli::createCatCommand(), "cat", "cat r19/swarm12/x --version 0");
+    parseErr(yams::cli::createCatCommand(), "cat", "cat r19/swarm12/x --version 1 --latest");
+    parseErr(yams::cli::createCatCommand(), "cat", "cat r19/swarm12/x --version 1 --oldest");
+    parseErr(yams::cli::createCatCommand(), "cat", "cat --hash " + fakeHash + " --version 1");
+
+    parseErr(yams::cli::createGetCommand(), "get", "get r19/swarm12/x --version 0");
+    parseErr(yams::cli::createGetCommand(), "get", "get r19/swarm12/x --version 1 --latest");
+    parseErr(yams::cli::createGetCommand(), "get", "get r19/swarm12/x --version 1 --oldest");
+    parseErr(yams::cli::createGetCommand(), "get", "get --hash " + fakeHash + " --version 1");
+}
+
+TEST_CASE("CLI list <name>, cat --version N, and get --version N work for slash-qualified keys",
+          "[cli][version][history][catch2]") {
+    TempCliWorkspace ws;
+
+    // Store v1 (--if-not-exists), v2 (CAS --expect-hash), v3 (non-CAS), plus a same-basename
+    // sibling in another logical directory via stdin so logical names are canonical paths.
+    const auto [add1Rc, add1Out] =
+        runCli({"yams", "--data-dir", ws.dataDir.string(), "add", "-", "--name", "r19/swarm12/x",
+                "--if-not-exists", "--format", "json", "--no-embeddings"},
+               "version one content");
+    REQUIRE(add1Rc == 0);
+    const std::string h1 = parseJsonPayload(add1Out).at("hash").get<std::string>();
+
+    const auto [sibRc, sibOut] =
+        runCli({"yams", "--data-dir", ws.dataDir.string(), "add", "-", "--name", "other/dir/x",
+                "--format", "json", "--no-embeddings"},
+               "unrelated sibling content");
+    REQUIRE(sibRc == 0);
+
+    const auto [add2Rc, add2Out] =
+        runCli({"yams", "--data-dir", ws.dataDir.string(), "add", "-", "--name", "r19/swarm12/x",
+                "--expect-hash", h1, "--format", "json", "--no-embeddings"},
+               "version two content");
+    REQUIRE(add2Rc == 0);
+    const std::string h2 = parseJsonPayload(add2Out).at("hash").get<std::string>();
+
+    const auto [add3Rc, add3Out] =
+        runCli({"yams", "--data-dir", ws.dataDir.string(), "add", "-", "--name", "r19/swarm12/x",
+                "--format", "json", "--no-embeddings"},
+               "version three content");
+    REQUIRE(add3Rc == 0);
+    const std::string h3 = parseJsonPayload(add3Out).at("hash").get<std::string>();
+
+    SECTION("yams list r19/swarm12/x shows all 3 versions in JSON and text without sibling leak") {
+        const auto [listJsonRc, listJsonOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "r19/swarm12/x", "--format",
+                    "json"});
+        REQUIRE(listJsonRc == 0);
+        const auto j = parseJsonPayload(listJsonOut);
+        CHECK(j.at("found").get<bool>());
+        CHECK(j.at("path").get<std::string>() == "r19/swarm12/x");
+        CHECK(j.at("total_versions").get<int>() == 3);
+        REQUIRE(j.at("documents").size() == 3);
+        CHECK(j["documents"][0].at("version").get<int>() == 3);
+        CHECK(j["documents"][0].at("hash").get<std::string>() == h3);
+        CHECK(j["documents"][1].at("version").get<int>() == 2);
+        CHECK(j["documents"][1].at("hash").get<std::string>() == h2);
+        CHECK(j["documents"][2].at("version").get<int>() == 1);
+        CHECK(j["documents"][2].at("hash").get<std::string>() == h1);
+
+        const auto [listTxtRc, listTxtOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "r19/swarm12/x"});
+        REQUIRE(listTxtRc == 0);
+        CHECK(listTxtOut.find("v3") != std::string::npos);
+        CHECK(listTxtOut.find("v2") != std::string::npos);
+        CHECK(listTxtOut.find("v1") != std::string::npos);
+    }
+
+    SECTION("yams cat and yams get --version N fetch exact historical versions") {
+        const auto [cat1Rc, cat1Out] = runCli(
+            {"yams", "--data-dir", ws.dataDir.string(), "cat", "r19/swarm12/x", "--version", "1"});
+        REQUIRE(cat1Rc == 0);
+        CHECK(cat1Out == "version one content");
+
+        const auto [cat2Rc, cat2Out] = runCli(
+            {"yams", "--data-dir", ws.dataDir.string(), "cat", "r19/swarm12/x", "--version", "2"});
+        REQUIRE(cat2Rc == 0);
+        CHECK(cat2Out == "version two content");
+
+        const auto [get1Rc, get1Out] = runCli(
+            {"yams", "--data-dir", ws.dataDir.string(), "get", "r19/swarm12/x", "--version", "1"});
+        REQUIRE(get1Rc == 0);
+        CHECK(get1Out == "version one content");
+
+        const auto [get2JsonRc, get2JsonOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "get", "r19/swarm12/x", "--version",
+                    "2", "--format", "json"});
+        REQUIRE(get2JsonRc == 0);
+        const auto gj = parseJsonPayload(get2JsonOut);
+        CHECK(gj.at("hash").get<std::string>() == h2);
+        CHECK(gj.at("content").get<std::string>() == "version two content");
+
+        const auto [missingRc, missingOut] = runCli(
+            {"yams", "--data-dir", ws.dataDir.string(), "get", "r19/swarm12/x", "--version", "99"});
+        CHECK(missingRc != 0);
+
+        const auto [filterOnlyRc, filterOnlyOut] = runCli(
+            {"yams", "--data-dir", ws.dataDir.string(), "get", "--type", "text", "--version", "2"});
+        CHECK(filterOnlyRc != 0);
+    }
+}

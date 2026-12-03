@@ -39,21 +39,30 @@ public:
         selector->add_option("target", target_, "Document hash or path to display")
             ->type_name("HASH|PATH");
         selector->add_option("--name", name_, "Document name or path to display");
-        selector->add_option("--hash", hash_, "Document hash or unambiguous hash prefix")
-            ->check(CLI::Validator(
-                [](const std::string& value) {
-                    return yams::common::looksLikePartialHashArgument(value)
-                               ? std::string{}
-                               : "Expected 6 to 64 hexadecimal characters";
-                },
-                "HASH"));
-        // Disambiguation flags: select newest/oldest when multiple matches exist
-        cmd->add_flag(
+        auto* hashOpt =
+            selector->add_option("--hash", hash_, "Document hash or unambiguous hash prefix")
+                ->check(CLI::Validator(
+                    [](const std::string& value) {
+                        return yams::common::looksLikePartialHashArgument(value)
+                                   ? std::string{}
+                                   : "Expected 6 to 64 hexadecimal characters";
+                    },
+                    "HASH"));
+        // Disambiguation flags: select newest/oldest/specific version when multiple matches exist
+        auto* latestOpt = cmd->add_flag(
             "--latest", getLatest_,
             "Select the most recently indexed match when multiple documents share the same name");
-        cmd->add_flag(
-            "--oldest", getOldest_,
-            "Select the oldest indexed match when multiple documents share the same name");
+        auto* oldestOpt =
+            cmd->add_flag(
+                   "--oldest", getOldest_,
+                   "Select the oldest indexed match when multiple documents share the same name")
+                ->excludes(latestOpt);
+        cmd->add_option("--version", version_,
+                        "Select a specific 1-based version number of a named document")
+            ->check(CLI::PositiveNumber)
+            ->excludes(latestOpt)
+            ->excludes(oldestOpt)
+            ->excludes(hashOpt);
 
         // Add flag for raw content output
         cmd->add_flag("--raw", raw_, "Output raw content without text extraction");
@@ -163,11 +172,17 @@ public:
                 return Result<void>();
             };
 
+            if (version_ > 0 && hashCandidate.has_value()) {
+                return Error{ErrorCode::InvalidArgument,
+                             "--version cannot be combined with a hash selector"};
+            }
+
             yams::app::services::GetOptions dreq;
             dreq.raw = raw_;
             dreq.extract = !raw_;
             dreq.latest = getLatest_;
             dreq.oldest = getOldest_;
+            dreq.version = version_;
             dreq.maxBytes = slice_.active() ? 0 : maxBytes_;
 
             if (hashCandidate) {
@@ -188,28 +203,31 @@ public:
                 dreq.name = name_;
                 dreq.byName = true;
 
-                auto smart = rsvc.getByNameSmart(name_, getOldest_, !raw_, /*useSession=*/false,
-                                                 std::string{}, ropts);
-                if (smart) {
-                    return renderResponse(smart.value());
-                }
-                // A name that matched nothing or several documents is final; the
-                // generic by-name get would pick the newest of several matches.
-                if (!yams::cli::is_transport_failure(smart.error())) {
-                    if (smart.error().code == ErrorCode::NotFound &&
-                        std::filesystem::exists(name_)) {
-                        return catLocalFile();
+                if (version_ == 0) {
+                    auto smart = rsvc.getByNameSmart(name_, getOldest_, !raw_, /*useSession=*/false,
+                                                     std::string{}, ropts);
+                    if (smart) {
+                        return renderResponse(smart.value());
                     }
-                    return smart.error();
+                    // A name that matched nothing or several documents is final; the
+                    // generic by-name get would pick the newest of several matches.
+                    if (!yams::cli::is_transport_failure(smart.error())) {
+                        if (smart.error().code == ErrorCode::NotFound &&
+                            std::filesystem::exists(name_)) {
+                            return catLocalFile();
+                        }
+                        return smart.error();
+                    }
+                    spdlog::debug("cat: getByNameSmart transport failure ({})",
+                                  smart.error().message);
                 }
-                spdlog::debug("cat: getByNameSmart transport failure ({})", smart.error().message);
             } else {
                 return Error{ErrorCode::InvalidArgument, "No document specified"};
             }
 
             auto gres = rsvc.get(dreq, ropts);
             if (!gres) {
-                if (!name_.empty() && std::filesystem::exists(name_)) {
+                if (version_ == 0 && !name_.empty() && std::filesystem::exists(name_)) {
                     return catLocalFile();
                 }
                 return gres.error();
@@ -234,6 +252,7 @@ private:
     std::string format_ = "raw";
     bool getLatest_ = false; // When ambiguous, select newest
     bool getOldest_ = false; // When ambiguous, select oldest
+    uint64_t version_ = 0;   // 1-based version number (0 = unset)
 };
 
 // Factory function

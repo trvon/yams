@@ -1,0 +1,593 @@
+// Copyright (c) 2025 YAMS Contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <random>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include <yams/api/content_store_builder.h>
+#include <yams/app/services/services.hpp>
+#include <yams/metadata/connection_pool.h>
+#include <yams/metadata/database.h>
+#include <yams/metadata/document_metadata.h>
+#include <yams/metadata/metadata_insert_writer.h>
+#include <yams/metadata/metadata_repository.h>
+#include <yams/metadata/versioning_util.h>
+
+#include "../../common/test_helpers_catch2.h"
+
+using namespace yams;
+using namespace yams::api;
+using namespace yams::app::services;
+using namespace yams::metadata;
+
+namespace {
+
+struct VersioningHarness {
+    VersioningHarness() : versioningEnv("YAMS_ENABLE_VERSIONING", std::string{"1"}) {
+        testDir = yams::test::make_temp_dir("yams_ver_inv_");
+        dbPath = testDir / "metadata.db";
+
+        ConnectionPoolConfig poolConfig;
+        poolConfig.maxConnections = 4;
+        pool = std::make_shared<ConnectionPool>(dbPath.string(), poolConfig);
+        REQUIRE(pool->initialize().has_value());
+
+        repo = std::make_shared<MetadataRepository>(*pool);
+        insertWriter = std::make_shared<MetadataInsertWriter>(repo);
+
+        ContentStoreBuilder builder;
+        auto storeRes = builder.withStoragePath(testDir / "storage")
+                            .withChunkSize(65536)
+                            .withCompression(false)
+                            .withDeduplication(true)
+                            .build();
+        REQUIRE(storeRes.has_value());
+        store = std::shared_ptr<IContentStore>(std::move(storeRes.value()));
+
+        AppContext ctx;
+        ctx.store = store;
+        ctx.metadataRepo = repo;
+        ctx.metadataInsertWriter = insertWriter;
+        docService = makeDocumentService(ctx);
+    }
+
+    ~VersioningHarness() {
+        if (insertWriter) {
+            insertWriter->shutdown();
+        }
+        docService.reset();
+        insertWriter.reset();
+        repo.reset();
+        store.reset();
+        pool.reset();
+        std::error_code ec;
+        std::filesystem::remove_all(testDir, ec);
+    }
+
+    Result<StoreDocumentResponse>
+    storeContent(const std::string& key, const std::string& content,
+                 std::optional<std::string> expectHash = std::nullopt) {
+        StoreDocumentRequest req;
+        req.name = key;
+        req.content = content;
+        req.mimeType = "text/plain";
+        req.noEmbeddings = true;
+        req.expectHash = std::move(expectHash);
+        return docService->store(req);
+    }
+
+    Result<std::string> fetchVersion(const std::string& key, uint64_t version) {
+        RetrieveDocumentRequest req;
+        req.name = key;
+        req.version = version;
+        req.includeContent = true;
+        req.raw = true;
+        auto res = docService->retrieve(req);
+        if (!res) {
+            return res.error();
+        }
+        REQUIRE(res.value().document.has_value());
+        REQUIRE(res.value().document->content.has_value());
+        return *res.value().document->content;
+    }
+
+    struct HeadRow {
+        int64_t documentId{0};
+        int64_t revision{0};
+        bool deleted{false};
+    };
+
+    std::unordered_map<std::string, HeadRow> queryPathHeads() {
+        std::unordered_map<std::string, HeadRow> out;
+        Database db;
+        REQUIRE(db.open(dbPath.string(), ConnectionMode::ReadOnly).has_value());
+        auto stmtRes =
+            db.prepare("SELECT file_path, document_id, revision, deleted FROM document_path_heads");
+        REQUIRE(stmtRes.has_value());
+        auto& stmt = stmtRes.value();
+        while (true) {
+            auto step = stmt.step();
+            REQUIRE(step.has_value());
+            if (!step.value()) {
+                break;
+            }
+            out[stmt.getString(0)] =
+                HeadRow{stmt.getInt64(1), stmt.getInt64(2), stmt.getInt(3) != 0};
+        }
+        return out;
+    }
+
+    std::vector<std::pair<int64_t, int64_t>> queryVersionOfEdges() {
+        std::vector<std::pair<int64_t, int64_t>> edges;
+        Database db;
+        REQUIRE(db.open(dbPath.string(), ConnectionMode::ReadOnly).has_value());
+        auto stmtRes = db.prepare("SELECT parent_id, child_id FROM document_relationships "
+                                  "WHERE relationship_type = 'version_of'");
+        REQUIRE(stmtRes.has_value());
+        auto& stmt = stmtRes.value();
+        while (true) {
+            auto step = stmt.step();
+            REQUIRE(step.has_value());
+            if (!step.value()) {
+                break;
+            }
+            edges.emplace_back(stmt.getInt64(0), stmt.getInt64(1));
+        }
+        return edges;
+    }
+
+    void assertAllInvariants(
+        const std::map<std::string, std::map<int64_t, std::string>>& expectedLiveVersionsByKey,
+        const std::set<std::string>& liveKeys) {
+        // 1 & 2: Per live canonical series_key: exactly 1 is_latest=true, strictly monotonic
+        // version numbers, and head version == document_path_heads.revision.
+        const auto heads = queryPathHeads();
+
+        for (const auto& key : liveKeys) {
+            auto headIt = heads.find(key);
+            REQUIRE(headIt != heads.end());
+            REQUIRE_FALSE(headIt->second.deleted);
+
+            const auto headDocRes = repo->getDocument(headIt->second.documentId);
+            REQUIRE(headDocRes.has_value());
+            REQUIRE(headDocRes.value().has_value());
+            const bool headIsCanonical = (headDocRes.value()->filePath == key);
+
+            DocumentQueryOptions seriesOpts;
+            seriesOpts.metadataFilters.emplace_back("series_key", key);
+            seriesOpts.currentPathsOnly = false;
+            auto seriesDocsRes = repo->queryDocuments(seriesOpts);
+            REQUIRE(seriesDocsRes.has_value());
+
+            std::vector<int64_t> ids;
+            ids.reserve(seriesDocsRes.value().size());
+            for (const auto& d : seriesDocsRes.value()) {
+                ids.push_back(d.id);
+            }
+            auto metaRes = repo->getMetadataForDocuments(ids);
+            REQUIRE(metaRes.has_value());
+
+            int latestCount = 0;
+            int64_t latestVersion = 0;
+            int64_t latestDocId = 0;
+            std::set<int64_t> seenVersions;
+            for (const auto& d : seriesDocsRes.value()) {
+                const auto mIt = metaRes.value().find(d.id);
+                REQUIRE(mIt != metaRes.value().end());
+                const auto verIt = mIt->second.find("version");
+                REQUIRE(verIt != mIt->second.end());
+                const int64_t ver = verIt->second.asInteger();
+                REQUIRE(ver >= 1);
+                // Strictly distinct/monotonic versions per series
+                REQUIRE(seenVersions.insert(ver).second);
+
+                if (const auto latIt = mIt->second.find("is_latest");
+                    latIt != mIt->second.end() && latIt->second.asBoolean()) {
+                    ++latestCount;
+                    latestVersion = ver;
+                    latestDocId = d.id;
+                }
+            }
+
+            if (headIsCanonical) {
+                REQUIRE(latestCount == 1);
+                REQUIRE(latestDocId == headIt->second.documentId);
+                REQUIRE(latestVersion == headIt->second.revision);
+            } else {
+                // Head is an alias pointing to a blob owned by another key.
+                REQUIRE(latestCount == 0);
+            }
+
+            // 5: Every retained version in this live key's canonical history must fetch exact
+            // bytes.
+            if (auto expIt = expectedLiveVersionsByKey.find(key);
+                expIt != expectedLiveVersionsByKey.end()) {
+                for (const auto& [ver, expectedBytes] : expIt->second) {
+                    if (seenVersions.count(ver) > 0) {
+                        auto fetched = fetchVersion(key, static_cast<uint64_t>(ver));
+                        REQUIRE(fetched.has_value());
+                        CHECK(fetched.value() == expectedBytes);
+                    }
+                }
+            }
+        }
+
+        // 3: VersionOf graph is acyclic and has no self-loops.
+        const auto edges = queryVersionOfEdges();
+        std::unordered_map<int64_t, std::vector<int64_t>> adj;
+        std::unordered_set<int64_t> nodes;
+        for (const auto& [parent, child] : edges) {
+            REQUIRE(parent != child); // No self-loops
+            adj[parent].push_back(child);
+            nodes.insert(parent);
+            nodes.insert(child);
+        }
+        // 3-color DFS cycle detection: 0 = unvisited, 1 = visiting, 2 = done
+        std::unordered_map<int64_t, int> color;
+        auto dfs = [&](auto& self, int64_t u) -> bool {
+            color[u] = 1;
+            if (auto it = adj.find(u); it != adj.end()) {
+                for (int64_t v : it->second) {
+                    if (color[v] == 1) {
+                        return false; // cycle detected
+                    }
+                    if (color[v] == 0 && !self(self, v)) {
+                        return false;
+                    }
+                }
+            }
+            color[u] = 2;
+            return true;
+        };
+        for (int64_t node : nodes) {
+            if (color[node] == 0) {
+                REQUIRE(dfs(dfs, node));
+            }
+        }
+    }
+
+    yams::test::ScopedEnvVar versioningEnv;
+    std::filesystem::path testDir;
+    std::filesystem::path dbPath;
+    std::shared_ptr<ConnectionPool> pool;
+    std::shared_ptr<MetadataRepository> repo;
+    std::shared_ptr<MetadataInsertWriter> insertWriter;
+    std::shared_ptr<IContentStore> store;
+    std::shared_ptr<IDocumentService> docService;
+};
+
+} // namespace
+
+TEST_CASE("CAS overwrite maintains version metadata, VersionOf edge, and pruneVersions visibility",
+          "[versioning][cas][metadata][catch2]") {
+    VersioningHarness h;
+    const std::string key = "r19/swarm12/x";
+
+    auto r1 = h.storeContent(key, "cas payload v1", std::string{"none"});
+    REQUIRE(r1.has_value());
+    const std::string h1 = r1.value().hash;
+    const int64_t id1 = r1.value().documentId;
+
+    // Matching CAS overwrite -> v2
+    auto r2 = h.storeContent(key, "cas payload v2", h1);
+    REQUIRE(r2.has_value());
+    const std::string h2 = r2.value().hash;
+    const int64_t id2 = r2.value().documentId;
+    REQUIRE(id2 != id1);
+
+    // Matching CAS overwrite -> v3
+    auto r3 = h.storeContent(key, "cas payload v3", h2);
+    REQUIRE(r3.has_value());
+    const int64_t id3 = r3.value().documentId;
+    REQUIRE(id3 != id2);
+
+    // Conflicting CAS overwrite fails without mutating state
+    auto conflict = h.storeContent(key, "stale write", h1);
+    REQUIRE_FALSE(conflict.has_value());
+    CHECK(conflict.error().code == ErrorCode::Conflict);
+
+    // Verify metadata on v1, v2, v3
+    auto m1 = h.repo->getAllMetadata(id1);
+    auto m2 = h.repo->getAllMetadata(id2);
+    auto m3 = h.repo->getAllMetadata(id3);
+    REQUIRE(m1.has_value());
+    REQUIRE(m2.has_value());
+    REQUIRE(m3.has_value());
+
+    CHECK(m1.value().at("version").asInteger() == 1);
+    CHECK_FALSE(m1.value().at("is_latest").asBoolean());
+    CHECK(m1.value().at("series_key").asString() == key);
+
+    CHECK(m2.value().at("version").asInteger() == 2);
+    CHECK_FALSE(m2.value().at("is_latest").asBoolean());
+    CHECK(m2.value().at("series_key").asString() == key);
+
+    CHECK(m3.value().at("version").asInteger() == 3);
+    CHECK(m3.value().at("is_latest").asBoolean());
+    CHECK(m3.value().at("series_key").asString() == key);
+
+    // Verify VersionOf chain: id1 -> id2 -> id3
+    const auto edges = h.queryVersionOfEdges();
+    CHECK(std::find(edges.begin(), edges.end(), std::make_pair(id1, id2)) != edges.end());
+    CHECK(std::find(edges.begin(), edges.end(), std::make_pair(id2, id3)) != edges.end());
+
+    // Verify --version fetch returns exact bytes for each version
+    CHECK(h.fetchVersion(key, 1).value() == "cas payload v1");
+    CHECK(h.fetchVersion(key, 2).value() == "cas payload v2");
+    CHECK(h.fetchVersion(key, 3).value() == "cas payload v3");
+
+    // Verify pruneVersions(keepLatest=1) prunes v1 and v2 and keeps v3
+    PruneVersionsRequest pruneReq;
+    pruneReq.keepLatest = 1;
+    pruneReq.seriesKey = key;
+    pruneReq.dryRun = false;
+    auto pruned = h.docService->pruneVersions(pruneReq);
+    REQUIRE(pruned.has_value());
+    CHECK(pruned.value().deleted.size() == 2);
+
+    // v3 still readable; v1 and v2 are gone
+    CHECK(h.fetchVersion(key, 3).value() == "cas payload v3");
+    auto missingV1 = h.fetchVersion(key, 1);
+    REQUIRE_FALSE(missingV1.has_value());
+    CHECK(missingV1.error().code == ErrorCode::NotFound);
+}
+
+TEST_CASE("Identical-hash CAS re-add does not create self-loop or clear is_latest",
+          "[versioning][cas][dedup][catch2]") {
+    VersioningHarness h;
+    const std::string key = "r19/swarm12/dedup";
+
+    auto r1 = h.storeContent(key, "identical bytes", std::string{"none"});
+    REQUIRE(r1.has_value());
+    const std::string h1 = r1.value().hash;
+    const int64_t id1 = r1.value().documentId;
+
+    auto r2 = h.storeContent(key, "identical bytes", h1);
+    REQUIRE(r2.has_value());
+    CHECK(r2.value().documentId == id1);
+
+    auto m1 = h.repo->getAllMetadata(id1);
+    REQUIRE(m1.has_value());
+    CHECK(m1.value().at("version").asInteger() == 1);
+    CHECK(m1.value().at("is_latest").asBoolean());
+
+    const auto edges = h.queryVersionOfEdges();
+    for (const auto& [parent, child] : edges) {
+        CHECK(parent != child);
+    }
+    CHECK(edges.empty());
+}
+
+TEST_CASE("storeBatch revert (v1 -> v2 -> v1) keeps VersionOf graph acyclic",
+          "[versioning][batch][acyclic][catch2]") {
+    VersioningHarness h;
+    const std::string key = "r19/swarm12/batch_revert";
+
+    auto r1 = h.storeContent(key, "batch v1 payload");
+    REQUIRE(r1.has_value());
+    auto r2 = h.storeContent(key, "batch v2 payload");
+    REQUIRE(r2.has_value());
+    REQUIRE(r1.value().documentId != r2.value().documentId);
+
+    // Revert key back to v1 content via storeBatch alongside another item so storeBatch takes
+    // the multi-item batch path rather than delegating to store().
+    StoreDocumentRequest revertReq;
+    revertReq.name = key;
+    revertReq.content = "batch v1 payload";
+    revertReq.mimeType = "text/plain";
+    revertReq.noEmbeddings = true;
+
+    StoreDocumentRequest otherReq;
+    otherReq.name = "r19/swarm12/batch_other";
+    otherReq.content = "other batch payload";
+    otherReq.mimeType = "text/plain";
+    otherReq.noEmbeddings = true;
+
+    auto batchRes = h.docService->storeBatch({revertReq, otherReq});
+    REQUIRE(batchRes.size() == 2);
+    REQUIRE(batchRes[0].has_value());
+    REQUIRE(batchRes[1].has_value());
+    CHECK(batchRes[0].value().documentId == r1.value().documentId);
+
+    // Must have v1 -> v2, and MUST NOT have backward edge v2 -> v1 (no 2-cycle).
+    const auto edges = h.queryVersionOfEdges();
+    CHECK(std::find(edges.begin(), edges.end(),
+                    std::make_pair(r1.value().documentId, r2.value().documentId)) != edges.end());
+    CHECK(std::find(edges.begin(), edges.end(),
+                    std::make_pair(r2.value().documentId, r1.value().documentId)) == edges.end());
+    h.assertAllInvariants({}, {key, "r19/swarm12/batch_other"});
+}
+
+TEST_CASE("Shared-hash blob across two keys is protected from pruneVersions",
+          "[versioning][prune][shared-hash][catch2]") {
+    VersioningHarness h;
+    const std::string sharedBytes = "shared payload across keys";
+
+    auto k1v1 = h.storeContent("r19/swarm12/k1", sharedBytes);
+    REQUIRE(k1v1.has_value());
+    auto k2v1 = h.storeContent("r19/swarm12/k2", sharedBytes);
+    REQUIRE(k2v1.has_value());
+    REQUIRE(k1v1.value().hash == k2v1.value().hash);
+
+    // Supersede k1 via CAS overwrite
+    auto k1v2 = h.storeContent("r19/swarm12/k1", "new payload for k1", k1v1.value().hash);
+    REQUIRE(k1v2.has_value());
+
+    // Prune k1 to keepLatest=1: k1v1's blob is STILL referenced by live k2, so it must NOT be
+    // deleted!
+    PruneVersionsRequest pruneReq;
+    pruneReq.keepLatest = 1;
+    pruneReq.dryRun = false;
+    auto pruned = h.docService->pruneVersions(pruneReq);
+    REQUIRE(pruned.has_value());
+    CHECK(pruned.value().deleted.empty());
+
+    // k2 must still retrieve the exact shared bytes!
+    RetrieveDocumentRequest getK2;
+    getK2.name = "r19/swarm12/k2";
+    getK2.includeContent = true;
+    getK2.raw = true;
+    auto k2Res = h.docService->retrieve(getK2);
+    REQUIRE(k2Res.has_value());
+    REQUIRE(k2Res.value().document.has_value());
+    REQUIRE(k2Res.value().document->content.has_value());
+    CHECK(*k2Res.value().document->content == sharedBytes);
+}
+
+TEST_CASE("collectDocumentVersionHistory isolates slash-qualified keys from same-basename siblings",
+          "[versioning][history][metadata][catch2]") {
+    VersioningHarness h;
+
+    REQUIRE(h.storeContent("r19/swarm12/x", "target v1").has_value());
+    REQUIRE(h.storeContent("other/dir/x", "sibling v1").has_value());
+    REQUIRE(h.storeContent("r19/swarm12/x", "target v2").has_value());
+
+    auto hist = collectDocumentVersionHistory(*h.repo, "r19/swarm12/x");
+    REQUIRE(hist.has_value());
+    REQUIRE(hist.value().size() == 2);
+    CHECK(hist.value()[0].version == 1);
+    CHECK(hist.value()[1].version == 2);
+    CHECK(hist.value()[0].document.filePath == "r19/swarm12/x");
+    CHECK(hist.value()[1].document.filePath == "r19/swarm12/x");
+
+    auto v1Hash = resolveDocumentVersionHash(*h.repo, "r19/swarm12/x", 1);
+    auto v2Hash = resolveDocumentVersionHash(*h.repo, "r19/swarm12/x", 2);
+    auto v3Hash = resolveDocumentVersionHash(*h.repo, "r19/swarm12/x", 3);
+    REQUIRE(v1Hash.has_value());
+    REQUIRE(v2Hash.has_value());
+    CHECK(v1Hash.value() != v2Hash.value());
+    REQUIRE_FALSE(v3Hash.has_value());
+    CHECK(v3Hash.error().code == ErrorCode::NotFound);
+    CHECK(v3Hash.error().message.find("2 version(s) available") != std::string::npos);
+}
+
+TEST_CASE("Stateful seeded versioning invariants state machine (220 operations)",
+          "[versioning][invariants][property][catch2]") {
+    VersioningHarness h;
+
+    const std::vector<std::string> keys = {
+        "r19/swarm12/x", "r19/swarm12/y", "team/alpha/spec.md", "notes.txt", "plain_key",
+    };
+
+    std::mt19937_64 rng(0x5A17BEEF2026ULL);
+    std::uniform_int_distribution<std::size_t> keyDist(0, keys.size() - 1);
+    std::uniform_int_distribution<int> opDist(0, 99);
+    std::uniform_int_distribution<std::size_t> keepDist(1, 3);
+
+    std::set<std::string> liveKeys;
+    std::unordered_map<std::string, std::string> liveHeadHash;
+    std::unordered_map<std::string, std::string> liveHeadBytes;
+    std::map<std::string, std::map<int64_t, std::string>> expectedVersionsByKey;
+    int64_t payloadSeq = 0;
+
+    auto nextUniquePayload = [&](const std::string& key) {
+        return "payload:" + key + ":seq=" + std::to_string(++payloadSeq);
+    };
+
+    constexpr int kTotalSteps = 220;
+    for (int step = 0; step < kTotalSteps; ++step) {
+        const std::string& key = keys[keyDist(rng)];
+        const int op = opDist(rng);
+        const bool isLive = liveKeys.count(key) > 0;
+
+        if (op < 25) {
+            // Non-CAS store (create or overwrite with fresh content)
+            const std::string content = nextUniquePayload(key);
+            auto res = h.storeContent(key, content);
+            REQUIRE(res.has_value());
+            liveKeys.insert(key);
+            liveHeadHash[key] = res.value().hash;
+            liveHeadBytes[key] = content;
+            const auto heads = h.queryPathHeads();
+            expectedVersionsByKey[key][heads.at(key).revision] = content;
+        } else if (op < 50) {
+            // CAS store: matching expectHash (or "none" if absent)
+            const std::string content = nextUniquePayload(key);
+            const std::string expect = isLive ? liveHeadHash.at(key) : std::string{"none"};
+            auto res = h.storeContent(key, content, expect);
+            INFO("step=" << step << " key=" << key << " isLive=" << isLive << " expect=" << expect
+                         << " err=" << (res ? "" : res.error().message));
+            REQUIRE(res.has_value());
+            liveKeys.insert(key);
+            liveHeadHash[key] = res.value().hash;
+            liveHeadBytes[key] = content;
+            const auto heads = h.queryPathHeads();
+            expectedVersionsByKey[key][heads.at(key).revision] = content;
+        } else if (op < 62) {
+            // Conflicting CAS store (must fail with Conflict and not mutate state)
+            const std::string wrongExpect = isLive ? std::string{"none"} : std::string(64, '0');
+            auto res = h.storeContent(key, nextUniquePayload(key), wrongExpect);
+            REQUIRE_FALSE(res.has_value());
+            CHECK(res.error().code == ErrorCode::Conflict);
+        } else if (op < 72 && isLive) {
+            // Identical-content re-add (alternating CAS and non-CAS)
+            const std::string& sameContent = liveHeadBytes.at(key);
+            std::optional<std::string> expect =
+                (step % 2 == 0) ? std::optional<std::string>{liveHeadHash.at(key)} : std::nullopt;
+            auto res = h.storeContent(key, sameContent, expect);
+            REQUIRE(res.has_value());
+            CHECK(res.value().hash == liveHeadHash.at(key));
+        } else if (op < 80 && !liveKeys.empty()) {
+            // Shared-hash store: copy another live key's content to this key
+            const std::string& srcKey = *liveKeys.begin();
+            if (srcKey != key) {
+                const std::string& sharedBytes = liveHeadBytes.at(srcKey);
+                std::optional<std::string> expect =
+                    (step % 2 == 0) ? std::optional<std::string>{isLive ? liveHeadHash.at(key)
+                                                                        : std::string{"none"}}
+                                    : std::nullopt;
+                auto res = h.storeContent(key, sharedBytes, expect);
+                REQUIRE(res.has_value());
+                liveKeys.insert(key);
+                liveHeadHash[key] = res.value().hash;
+                liveHeadBytes[key] = sharedBytes;
+            }
+        } else if (op < 90 && isLive) {
+            // Delete live key
+            DeleteByNameRequest delReq;
+            delReq.name = key;
+            delReq.force = true;
+            auto delRes = h.docService->deleteByName(delReq);
+            REQUIRE(delRes.has_value());
+            liveKeys.erase(key);
+            liveHeadHash.erase(key);
+            liveHeadBytes.erase(key);
+        } else {
+            // Prune versions (keepLatest = K in {1, 2, 3})
+            const std::size_t keepK = keepDist(rng);
+            PruneVersionsRequest pruneReq;
+            pruneReq.keepLatest = keepK;
+            pruneReq.dryRun = false;
+            auto pruneRes = h.docService->pruneVersions(pruneReq);
+            REQUIRE(pruneRes.has_value());
+
+            // Invariant 4: Every live key's head blob must remain readable after prune!
+            for (const auto& liveKey : liveKeys) {
+                RetrieveDocumentRequest getReq;
+                getReq.name = liveKey;
+                getReq.includeContent = true;
+                getReq.raw = true;
+                auto got = h.docService->retrieve(getReq);
+                REQUIRE(got.has_value());
+                REQUIRE(got.value().document.has_value());
+                REQUIRE(got.value().document->content.has_value());
+                CHECK(*got.value().document->content == liveHeadBytes.at(liveKey));
+            }
+        }
+
+        h.assertAllInvariants(expectedVersionsByKey, liveKeys);
+    }
+}

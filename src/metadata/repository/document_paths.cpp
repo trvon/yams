@@ -408,6 +408,26 @@ Result<void> MetadataRepository::retireDocumentPath(const std::string& path) {
     return result;
 }
 
+Result<std::optional<int64_t>> MetadataRepository::getPathHeadRevision(const std::string& path) {
+    if (!hasDocumentPaths_ || path.empty()) {
+        return std::optional<int64_t>{std::nullopt};
+    }
+    const auto derived = computePathDerivedValues(path);
+    return executeReadQuery<std::optional<int64_t>>(
+        [&](Database& db) -> Result<std::optional<int64_t>> {
+            YAMS_TRY_UNWRAP(stmt, db.prepareCached("SELECT revision FROM document_path_heads "
+                                                   "WHERE file_path = ? LIMIT 1"));
+            YAMS_TRY(stmt->reset());
+            YAMS_TRY(stmt->clearBindings());
+            YAMS_TRY(stmt->bind(1, derived.normalizedPath));
+            YAMS_TRY_UNWRAP(hasRow, stmt->step());
+            if (!hasRow || stmt->isNull(0)) {
+                return std::optional<int64_t>{std::nullopt};
+            }
+            return std::optional<int64_t>{stmt->getInt64(0)};
+        });
+}
+
 Result<std::vector<DocumentInfo>>
 MetadataRepository::getDocumentPathReferences(int64_t documentId) {
     if (!hasDocumentPaths_) {

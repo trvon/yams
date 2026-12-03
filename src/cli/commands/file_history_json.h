@@ -12,6 +12,7 @@ inline nlohmann::json fileHistoryToJson(const daemon::FileHistoryResponse& histo
         nlohmann::json item = {
             {"path", history.filepath},
             {"name", std::filesystem::path(history.filepath).filename().string()},
+            {"version", version.version},
             {"snapshot_id", version.snapshotId},
             {"size", version.size},
             {"indexed", version.indexedTimestamp}};
