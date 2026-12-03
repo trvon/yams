@@ -293,6 +293,16 @@ fuzz_download_jobs = executable('fuzz_download_jobs',
   build_by_default: true,
 )
 
+# Myers unified diff fuzzer
+fuzz_unified_diff = executable('fuzz_unified_diff',
+  'fuzz_unified_diff.cpp',
+  include_directories: include_directories('../../include'),
+  dependencies: [dependency('yams_diff')],
+  cpp_args: fuzzer_args,
+  link_args: fuzzer_args,
+  build_by_default: true,
+)
+
 if yams_fuzz_engine == 'afl'
   message('Fuzzing harnesses configured with AFL++ libFuzzer mode')
   message('ASAN enabled via AFL_USE_ASAN=1 environment variable')

@@ -520,6 +520,7 @@ template <> struct ProtoBinding<GetRequest> {
         o->set_indexed_before(yams::common::sanitizeUtf8(r.indexedBefore));
         o->set_latest(r.latest);
         o->set_oldest(r.oldest);
+        o->set_version(r.version);
         o->set_output_path(yams::common::sanitizeUtf8(r.outputPath));
         o->set_metadata_only(r.metadataOnly);
         o->set_include_content(r.includeContent);
@@ -551,6 +552,7 @@ template <> struct ProtoBinding<GetRequest> {
         r.indexedBefore = i.indexed_before();
         r.latest = i.latest();
         r.oldest = i.oldest();
+        r.version = i.version();
         r.outputPath = i.output_path();
         r.metadataOnly = i.metadata_only();
         r.includeContent = i.include_content();
@@ -2657,6 +2659,7 @@ template <> struct ProtoBinding<FileHistoryResponse> {
             v->set_hash(version.hash);
             v->set_size(version.size);
             v->set_indexed_timestamp(version.indexedTimestamp);
+            v->set_version(version.version);
         }
         o->set_total_versions(r.totalVersions);
         o->set_found(r.found);
@@ -2673,6 +2676,7 @@ template <> struct ProtoBinding<FileHistoryResponse> {
             fv.hash = v.hash();
             fv.size = v.size();
             fv.indexedTimestamp = v.indexed_timestamp();
+            fv.version = v.version();
             r.versions.push_back(std::move(fv));
         }
         r.totalVersions = i.total_versions();

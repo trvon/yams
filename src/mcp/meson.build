@@ -36,6 +36,7 @@ yams_mcp_deps = [
 
 if not get_option('wasi')
   yams_mcp_deps += dependency('yams_api')
+  yams_mcp_deps += dependency('yams_diff')
   yams_mcp_deps += dependency('yams_search')
   yams_mcp_deps += dependency('yams_app_services')
   yams_mcp_deps += dependency('yams_downloader')

@@ -2168,6 +2168,19 @@ if catch2_dep.found()
     install: false,
   )
 
+  catch2_unified_diff_exe = executable('catch2_unified_diff',
+    version_header,
+    files(
+      'unit/cli/cli_test_cleanup_listener.cpp',
+      'unit/diff/unified_diff_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: cli_test_deps + [dependency('yams_diff')],
+    cpp_args: cli_test_cpp_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
   catch2_cli_commands_exe = executable('catch2_cli_commands',
     version_header,
     files(
@@ -2393,6 +2406,14 @@ if catch2_dep.found()
   catch2_test_table += [{
     'name': 'versioning_submodule',
     'sources': files('unit/metadata/versioning_util_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'versioning'],
+    'timeout': 180,
+  }]
+
+  catch2_test_table += [{
+    'name': 'versioning_invariants',
+    'sources': files('unit/metadata/versioning_invariants_catch2_test.cpp'),
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'versioning'],
     'timeout': 180,
@@ -3756,6 +3777,13 @@ if catch2_dep.found()
 
   test('cli_config', catch2_cli_config_exe,
     suite: ['catch2', 'unit', 'cli', 'config'],
+    env: cli_test_env,
+    depends: [yams_cli_exe, version_header],
+    timeout: 180
+  )
+
+  test('unified_diff', catch2_unified_diff_exe,
+    suite: ['catch2', 'unit', 'diff', 'cli'],
     env: cli_test_env,
     depends: [yams_cli_exe, version_header],
     timeout: 180

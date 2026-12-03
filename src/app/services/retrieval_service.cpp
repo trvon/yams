@@ -65,6 +65,7 @@ static yams::daemon::GetRequest makeGetRequest(const GetOptions& req_opts,
     req.indexedBefore = req_opts.indexedBefore;
     req.latest = req_opts.latest;
     req.oldest = req_opts.oldest;
+    req.version = req_opts.version;
     req.outputPath = req_opts.outputPath;
     req.metadataOnly = req_opts.metadataOnly;
     req.maxBytes = req_opts.maxBytes;

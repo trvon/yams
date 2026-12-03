@@ -555,8 +555,9 @@ struct RetrieveDocumentRequest {
     std::size_t graphLimit{0}; // max related documents (0 = default caps)
 
     // Selection criteria (for pattern/multiple selection)
-    bool latest{false}; // get most recent matching doc
-    bool oldest{false}; // get oldest matching doc
+    bool latest{false};  // get most recent matching doc
+    bool oldest{false};  // get oldest matching doc
+    uint64_t version{0}; // 1-based version number (0 = unset)
 
     // File type filters (for pattern matching)
     std::string fileType;  // "image", "document", "archive", etc.

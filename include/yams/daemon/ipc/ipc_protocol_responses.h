@@ -2745,11 +2745,12 @@ struct FileVersion {
     std::string hash;
     uint64_t size = 0;
     int64_t indexedTimestamp = 0; // Unix timestamp in seconds
+    int64_t version = 0;          // 1-based version number (0 if unavailable)
 
     template <typename Serializer>
     requires IsSerializer<Serializer>
     void serialize(Serializer& ser) const {
-        ser << snapshotId << hash << size << indexedTimestamp;
+        ser << snapshotId << hash << size << indexedTimestamp << version;
     }
 
     template <typename Deserializer>
@@ -2775,6 +2776,9 @@ struct FileVersion {
         if (!ts)
             return ts.error();
         fv.indexedTimestamp = ts.value();
+
+        if (auto ver = deser.template read<int64_t>(); ver)
+            fv.version = ver.value();
 
         return fv;
     }

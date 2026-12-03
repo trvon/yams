@@ -88,6 +88,7 @@ endif
 
 cli_deps = [
   dependency('yams_api'),
+  dependency('yams_diff'),
   dependency('yams_vector'),
   dependency('yams_search'),
   dependency('yams_metadata'),

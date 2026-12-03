@@ -1,6 +1,7 @@
 #include <yams/app/services/list_input_resolver.hpp>
 #include <yams/app/services/services.hpp>
 
+#include <algorithm>
 #include <filesystem>
 
 namespace yams::app::services {
@@ -11,23 +12,44 @@ ResolvedListInput resolveNameToPatternIfLocalFile(const std::string& name) {
     if (name.empty())
         return out;
 
-    auto normalized = utils::normalizeLookupPath(name);
-    if (normalized.changed) {
-        out.pattern = normalized.normalized;
-    }
-    if (normalized.hasWildcards) {
+    const bool hasWildcards = name.find_first_of("*?") != std::string::npos;
+    if (hasWildcards) {
+        auto normalized = utils::normalizeLookupPath(name);
+        if (normalized.changed) {
+            out.pattern = normalized.normalized;
+        }
         out.kind = ResolvedListInputKind::Pattern;
         return out;
     }
 
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path p{out.pattern};
-    if (!fs::exists(p, ec)) {
+    fs::path rawPath{name};
+    if (!fs::exists(rawPath, ec)) {
         out.kind = ResolvedListInputKind::HistoricalPath;
+        if (rawPath.is_absolute()) {
+            auto normalized = utils::normalizeLookupPath(name);
+            if (normalized.changed) {
+                out.pattern = normalized.normalized;
+            }
+        } else {
+            // Preserve relative logical names (e.g. "r19/swarm12/x") without prepending cwd.
+            std::string logical = name;
+            std::replace(logical.begin(), logical.end(), '\\', '/');
+            while (logical.size() > 2 && logical[0] == '.' && logical[1] == '/') {
+                logical.erase(0, 2);
+            }
+            out.pattern = std::move(logical);
+        }
         return out;
     }
 
+    auto normalized = utils::normalizeLookupPath(name);
+    if (normalized.changed) {
+        out.pattern = normalized.normalized;
+    }
+
+    fs::path p{out.pattern};
     fs::path abs = fs::weakly_canonical(p, ec);
     if (ec) {
         std::error_code ec2;

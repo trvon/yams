@@ -2863,7 +2863,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         CHECK(err.message.find("Metadata repository not available") != std::string::npos);
     }
 
-    SECTION("file history falls back to filename query and reports no snapshot versions") {
+    SECTION("file history returns non-snapshot versions for indexed files") {
         auto repo = std::make_shared<StubPruneMetadataRepository>();
         auto doc = makeDoc(9, "/tmp/archive/report.txt", "history-hash");
         repo->addDocument(doc);
@@ -2876,11 +2876,13 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
 
         REQUIRE(std::holds_alternative<FileHistoryResponse>(resp));
         const auto& history = std::get<FileHistoryResponse>(resp);
-        CHECK_FALSE(history.found);
-        CHECK(history.totalVersions == 0);
-        CHECK(history.versions.empty());
-        CHECK(history.message == "File found in index but not in any snapshot");
-        CHECK(history.filepath.find("report.txt") != std::string::npos);
+        CHECK(history.found);
+        CHECK(history.totalVersions == 1);
+        REQUIRE(history.versions.size() == 1);
+        CHECK(history.versions[0].hash == "history-hash");
+        CHECK(history.versions[0].snapshotId.empty());
+        CHECK(history.message == "Found 1 version(s)");
+        CHECK(history.filepath == "report.txt");
     }
 
     SECTION("file history reports file not found in index") {
@@ -3908,7 +3910,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         CHECK(history.versions.size() == 100);
     }
 
-    SECTION("file history reports invalid filepath when current directory is missing") {
+    SECTION("file history preserves logical names even when current directory is missing") {
 #ifdef _WIN32
         SKIP("Windows keeps the current working directory locked, so missing-cwd simulation is "
              "unreliable");
@@ -3922,16 +3924,16 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         std::filesystem::remove_all(doomedDir);
 
         FileHistoryRequest req;
-        req.filepath = "history-from-missing-cwd.txt";
+        req.filepath = "r19/swarm12/history-from-missing-cwd.txt";
 
         auto resp = dispatchRequest(dispatcher, Request{req});
 
         std::filesystem::current_path(originalCwd);
 
-        REQUIRE(std::holds_alternative<ErrorResponse>(resp));
-        const auto& err = std::get<ErrorResponse>(resp);
-        CHECK(err.code == ErrorCode::InvalidArgument);
-        CHECK(err.message.find("Invalid filepath") != std::string::npos);
+        REQUIRE(std::holds_alternative<FileHistoryResponse>(resp));
+        const auto& history = std::get<FileHistoryResponse>(resp);
+        CHECK_FALSE(history.found);
+        CHECK(history.filepath == "r19/swarm12/history-from-missing-cwd.txt");
     }
 
     SECTION("cat request reports missing content") {

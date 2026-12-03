@@ -315,8 +315,9 @@ struct GetRequest {
     std::string indexedBefore;
 
     // Selection options
-    bool latest = false; // get most recent matching document
-    bool oldest = false; // get oldest matching document
+    bool latest = false;  // get most recent matching document
+    bool oldest = false;  // get oldest matching document
+    uint64_t version = 0; // 1-based version number (0 = unset)
 
     // Output options
     std::string outputPath;      // output file path (empty = stdout)
@@ -368,7 +369,7 @@ struct GetRequest {
         ser << verbose << acceptCompressed;
 
         // Appended after the original fields; older readers stop before it.
-        ser << graphLimit;
+        ser << graphLimit << version;
     }
 
     template <typename Deserializer>
@@ -522,6 +523,8 @@ struct GetRequest {
         // Appended for backward compatibility with the original request layout.
         if (auto r = deser.template read<uint32_t>(); r)
             req.graphLimit = r.value();
+        if (auto v = deser.template read<uint64_t>(); v)
+            req.version = v.value();
 
         return req;
     }

@@ -1221,6 +1221,7 @@ public:
                        const std::vector<std::pair<std::string, MetadataValue>>& metadata);
     Result<void> recordDocumentPathsBatch(std::span<const DocumentPathRecordInput> entries);
     Result<void> retireDocumentPath(const std::string& path);
+    Result<std::optional<int64_t>> getPathHeadRevision(const std::string& path);
     Result<std::vector<DocumentInfo>> getDocumentPathReferences(int64_t documentId);
     Result<std::optional<std::unordered_map<std::string, MetadataValue>>>
     getDocumentPathMetadata(const std::string& path, int64_t documentId);

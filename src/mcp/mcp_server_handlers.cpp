@@ -21,6 +21,7 @@
 #include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/daemon.h>
 #include <yams/daemon/ipc/socket_utils.h>
+#include <yams/diff/unified_diff.h>
 #include <yams/downloader/downloader.hpp>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
@@ -493,43 +494,49 @@ MCPServer::handleSearchDocuments(const MCPSearchRequest& req) {
                         std::string local((std::istreambuf_iterator<char>(ifs)),
                                           std::istreambuf_iterator<char>());
                         if (!indexedContent.empty()) {
-                            auto toLines = [](const std::string& s) {
-                                std::vector<std::string> lines;
-                                std::stringstream ss(s);
-                                std::string line;
-                                while (std::getline(ss, line))
-                                    lines.push_back(line);
-                                return lines;
-                            };
-                            auto a = toLines(local);
-                            auto b = toLines(indexedContent);
-                            std::vector<std::string> added;
-                            std::vector<std::string> removed;
-                            size_t i = 0, j = 0, shown = 0, maxShown = 200;
-                            while ((i < a.size() || j < b.size()) && shown < maxShown) {
-                                const std::string* la = (i < a.size()) ? &a[i] : nullptr;
-                                const std::string* lb = (j < b.size()) ? &b[j] : nullptr;
-                                if (la && lb && *la == *lb) {
-                                    ++i;
-                                    ++j;
-                                    continue;
+                            yams::diff::UnifiedDiffOptions diffOpts;
+                            diffOpts.labelA = "local";
+                            diffOpts.labelB = "indexed";
+                            auto diffRes =
+                                yams::diff::computeUnifiedDiff(local, indexedContent, diffOpts);
+                            if (!diffRes.identical) {
+                                std::vector<std::string> added;
+                                std::vector<std::string> removed;
+                                constexpr size_t maxShown = 200;
+                                size_t shown = 0;
+                                bool hitCap = false;
+                                for (const auto& hunk : diffRes.hunks) {
+                                    for (const auto& line : hunk.lines) {
+                                        if (line.kind == yams::diff::DiffLine::Kind::Added) {
+                                            if (shown < maxShown) {
+                                                added.push_back(line.text);
+                                                ++shown;
+                                            } else {
+                                                hitCap = true;
+                                            }
+                                        } else if (line.kind ==
+                                                   yams::diff::DiffLine::Kind::Removed) {
+                                            if (shown < maxShown) {
+                                                removed.push_back(line.text);
+                                                ++shown;
+                                            } else {
+                                                hitCap = true;
+                                            }
+                                        }
+                                    }
                                 }
-                                if (la) {
-                                    removed.push_back(*la);
-                                    ++i;
-                                    ++shown;
+                                constexpr size_t maxUnifiedBytes = 32768;
+                                std::string unifiedText = diffRes.unifiedText;
+                                if (unifiedText.size() > maxUnifiedBytes) {
+                                    unifiedText.resize(maxUnifiedBytes);
+                                    hitCap = true;
                                 }
-                                if (lb && shown < maxShown) {
-                                    added.push_back(*lb);
-                                    ++j;
-                                    ++shown;
-                                }
-                            }
-                            bool truncated = (i < a.size() || j < b.size());
-                            if (!added.empty() || !removed.empty()) {
-                                out.results[idx].diff = json{{"added", added},
-                                                             {"removed", removed},
-                                                             {"truncated", truncated}};
+                                out.results[idx].diff =
+                                    json{{"added", added},
+                                         {"removed", removed},
+                                         {"binary", diffRes.binary},
+                                         {"truncated", diffRes.truncated || hitCap},
+                                         {"unified", std::move(unifiedText)}};
                                 out.results[idx].localInputFile = *resolved.absPath;
                             }
                         }
@@ -1772,43 +1779,48 @@ MCPServer::handleListDocuments(const MCPListDocumentsRequest& req) {
                         auto gr = co_await daemon_client_->get(greq);
                         if (gr) {
                             const auto& resp = gr.value();
-                            auto toLines = [](const std::string& s) {
-                                std::vector<std::string> lines;
-                                std::stringstream ss(s);
-                                std::string line;
-                                while (std::getline(ss, line))
-                                    lines.push_back(line);
-                                return lines;
-                            };
-                            auto a = toLines(local);
-                            auto b = toLines(resp.content);
-                            std::vector<std::string> added;
-                            std::vector<std::string> removed;
-                            size_t i = 0, j = 0, shown = 0, maxShown = 200;
-                            while ((i < a.size() || j < b.size()) && shown < maxShown) {
-                                const std::string* la = (i < a.size()) ? &a[i] : nullptr;
-                                const std::string* lb = (j < b.size()) ? &b[j] : nullptr;
-                                if (la && lb && *la == *lb) {
-                                    ++i;
-                                    ++j;
-                                    continue;
+                            yams::diff::UnifiedDiffOptions diffOpts;
+                            diffOpts.labelA = "local";
+                            diffOpts.labelB = "indexed";
+                            auto diffRes =
+                                yams::diff::computeUnifiedDiff(local, resp.content, diffOpts);
+                            if (!diffRes.identical) {
+                                std::vector<std::string> added;
+                                std::vector<std::string> removed;
+                                constexpr size_t maxShown = 200;
+                                size_t shown = 0;
+                                bool hitCap = false;
+                                for (const auto& hunk : diffRes.hunks) {
+                                    for (const auto& line : hunk.lines) {
+                                        if (line.kind == yams::diff::DiffLine::Kind::Added) {
+                                            if (shown < maxShown) {
+                                                added.push_back(line.text);
+                                                ++shown;
+                                            } else {
+                                                hitCap = true;
+                                            }
+                                        } else if (line.kind ==
+                                                   yams::diff::DiffLine::Kind::Removed) {
+                                            if (shown < maxShown) {
+                                                removed.push_back(line.text);
+                                                ++shown;
+                                            } else {
+                                                hitCap = true;
+                                            }
+                                        }
+                                    }
                                 }
-                                if (la) {
-                                    removed.push_back(*la);
-                                    ++i;
-                                    ++shown;
+                                constexpr size_t maxUnifiedBytes = 32768;
+                                std::string unifiedText = diffRes.unifiedText;
+                                if (unifiedText.size() > maxUnifiedBytes) {
+                                    unifiedText.resize(maxUnifiedBytes);
+                                    hitCap = true;
                                 }
-                                if (lb && shown < maxShown) {
-                                    added.push_back(*lb);
-                                    ++j;
-                                    ++shown;
-                                }
-                            }
-                            bool truncated = (i < a.size() || j < b.size());
-                            if (!added.empty() || !removed.empty()) {
                                 docJson["diff"] = json{{"added", added},
                                                        {"removed", removed},
-                                                       {"truncated", truncated}};
+                                                       {"binary", diffRes.binary},
+                                                       {"truncated", diffRes.truncated || hitCap},
+                                                       {"unified", std::move(unifiedText)}};
                             }
                         }
                     }
