@@ -7,11 +7,11 @@
 #include <yams/api/content_store_builder.h>
 #include <yams/cli/cli_perf_trace.h>
 #include <yams/cli/command_catalog.h>
-#include <yams/cli/result_helpers.h>
 #include <yams/cli/command_registry.h>
 #include <yams/cli/daemon_helpers.h>
 #include <yams/cli/env_utils.h>
 #include <yams/cli/plugin_util.h>
+#include <yams/cli/result_helpers.h>
 #include <yams/cli/yams_cli.h>
 #include <yams/common/fs_utils.h>
 #include <yams/config/config_helpers.h>
@@ -1262,15 +1262,13 @@ Result<void> YamsCLI::initializeStorage() {
             if (!kgStoreRes) {
                 spdlog::warn("KG store initialization failed: {}", kgStoreRes.error().message);
             } else {
-                // Promote to shared_ptr for downstream composition in CLI
+                // Promote to shared_ptr for downstream composition in CLI.
+                // Do not run kgStore_->healthCheck() eagerly here: it executes a full-DB
+                // PRAGMA quick_check plus 6 full-table scans (tens of seconds on multi-GB
+                // corpora and FTS5 lock contention with a running daemon). Deep integrity
+                // validation belongs in explicit diagnostic paths (yams doctor / validateGraph).
                 auto kgStoreUnique = std::move(kgStoreRes).value();
                 kgStore_ = std::shared_ptr<metadata::KnowledgeGraphStore>(std::move(kgStoreUnique));
-
-                // Best-effort health check; do not fail storage init on KG issues
-                auto hc = kgStore_->healthCheck();
-                if (!hc) {
-                    spdlog::warn("KG store health check failed: {}", hc.error().message);
-                }
             }
         }
 
