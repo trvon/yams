@@ -559,3 +559,60 @@ TEST_CASE("CLI list --snapshot-id, --compare-to, --sort size/hash, and cat --for
         CHECK(txtOut == "short\n");
     }
 }
+
+TEST_CASE("UpdateCommand executeAsync persists --tags/--remove-tags and resolves --name --latest",
+          "[cli][update][tags][name][catch2]") {
+    TempCliWorkspace ws;
+    const auto docFile = ws.writeFile("update_target.txt", "initial content for update cli test");
+
+    const auto [addRc, addOut] =
+        runCli({"yams", "--data-dir", ws.dataDir.string(), "add", docFile.string(), "--tags",
+                "draft,keep", "--format", "json", "--no-embeddings"});
+    INFO(addOut);
+    REQUIRE(addRc == 0);
+    const auto addJson = parseJsonPayload(addOut);
+    const auto docHash = addJson.at("hash").get<std::string>();
+    REQUIRE(docHash.size() == 64);
+
+    SECTION("update --hash --tags --remove-tags --format json updates tags and reports counts") {
+        const auto [updRc, updOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "update", "--hash", docHash,
+                    "--tags", "verified", "--remove-tags", "draft", "--format", "json"});
+        INFO(updOut);
+        REQUIRE(updRc == 0);
+        const auto updJson = parseJsonPayload(updOut);
+        CHECK(updJson.at("document_hash") == docHash);
+        CHECK(updJson.at("tags_updated") == true);
+        CHECK(updJson.at("tags_added").get<int>() == 1);
+        CHECK(updJson.at("tags_removed").get<int>() == 1);
+        CHECK(updJson.contains("content_updated"));
+        CHECK(updJson.contains("metadata_updated"));
+
+        const auto [verifiedRc, verifiedOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "--tags", "verified",
+                    "--format", "json"});
+        INFO(verifiedOut);
+        REQUIRE(verifiedRc == 0);
+        const auto verifiedJson = parseJsonPayload(verifiedOut);
+        REQUIRE(verifiedJson.at("documents").size() == 1);
+        CHECK(verifiedJson["documents"][0].at("hash") == docHash);
+
+        const auto [draftRc, draftOut] = runCli({"yams", "--data-dir", ws.dataDir.string(), "list",
+                                                 "--tags", "draft", "--format", "json"});
+        INFO(draftOut);
+        REQUIRE(draftRc == 0);
+        const auto draftJson = parseJsonPayload(draftOut);
+        CHECK(draftJson.at("documents").empty());
+    }
+
+    SECTION("update --name --latest -m key=val --format json resolves without hanging") {
+        const auto [updRc, updOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "update", "--name",
+                    "update_target.txt", "--latest", "-m", "status=verified", "--format", "json"});
+        INFO(updOut);
+        REQUIRE(updRc == 0);
+        const auto updJson = parseJsonPayload(updOut);
+        CHECK(updJson.at("document_hash") == docHash);
+        CHECK(updJson.at("metadata_updated") == true);
+    }
+}

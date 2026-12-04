@@ -22,6 +22,87 @@ bool isTagMetadataKey(std::string_view key) {
 }
 
 namespace {
+bool isTagDeleteWrite(const MetadataWriteEntry& entry) {
+    const auto& [_docId, key, value] = entry;
+    return key.starts_with("tag:") && value.asString().empty();
+}
+
+bool hasTagDeleteWrites(const std::vector<MetadataWriteEntry>& entries) {
+    return std::any_of(entries.begin(), entries.end(), isTagDeleteWrite);
+}
+
+Result<MetadataTagDelta>
+calculateMetadataTagDeltaForWrites(Database& db, const std::vector<MetadataWriteEntry>& entries) {
+    std::unordered_map<int64_t, std::vector<std::pair<std::string, bool>>> tagOpsByDoc;
+    for (const auto& entry : entries) {
+        const auto& [documentId, key, _value] = entry;
+        if (isTagMetadataKey(key)) {
+            tagOpsByDoc[documentId].emplace_back(key, isTagDeleteWrite(entry));
+        }
+    }
+
+    MetadataTagDelta delta;
+    if (tagOpsByDoc.empty()) {
+        return delta;
+    }
+
+    YAMS_TRY_UNWRAP(existingTagKeysStmt,
+                    db.prepareCached("SELECT key FROM metadata WHERE document_id = ? AND "
+                                     "(key = 'tag' OR key LIKE 'tag:%')"));
+
+    for (const auto& [documentId, ops] : tagOpsByDoc) {
+        auto& existingStmt = *existingTagKeysStmt;
+        YAMS_TRY(existingStmt.reset());
+        YAMS_TRY(existingStmt.bind(1, documentId));
+
+        std::unordered_set<std::string> tagKeys;
+        tagKeys.reserve(ops.size());
+        while (true) {
+            YAMS_TRY_UNWRAP(hasRow, existingStmt.step());
+            if (!hasRow) {
+                break;
+            }
+            tagKeys.insert(existingStmt.getString(0));
+        }
+
+        const auto beforeCount = static_cast<int64_t>(tagKeys.size());
+        const bool hadTagsBefore = !tagKeys.empty();
+
+        for (const auto& [tagKey, isDelete] : ops) {
+            if (isDelete) {
+                tagKeys.erase(tagKey);
+            } else {
+                tagKeys.insert(tagKey);
+            }
+        }
+
+        const auto afterCount = static_cast<int64_t>(tagKeys.size());
+        const bool hasTagsAfter = !tagKeys.empty();
+        delta.tagCountDelta += (afterCount - beforeCount);
+        delta.docsWithTagsDelta += (hasTagsAfter ? 1 : 0) - (hadTagsBefore ? 1 : 0);
+    }
+
+    return delta;
+}
+
+Result<void> deleteMetadataTagWrites(Database& db,
+                                     const std::vector<std::pair<int64_t, std::string>>& deletes) {
+    if (deletes.empty()) {
+        return {};
+    }
+
+    YAMS_TRY_UNWRAP(stmt,
+                    db.prepareCached("DELETE FROM metadata WHERE document_id = ? AND key = ?"));
+    for (const auto& [documentId, key] : deletes) {
+        YAMS_TRY(stmt->reset());
+        YAMS_TRY(stmt->clearBindings());
+        YAMS_TRY(stmt->bind(1, documentId));
+        YAMS_TRY(stmt->bind(2, key));
+        YAMS_TRY(stmt->execute());
+    }
+    return {};
+}
+
 struct MetadataWriteKey {
     int64_t documentId{0};
     std::string key;
@@ -240,8 +321,28 @@ upsertMetadataWritesWithTagDelta(Database& db, const std::vector<MetadataWriteEn
 Result<MetadataTagDelta>
 upsertMetadataWritesWithTagDelta(Database& db, const std::vector<MetadataWriteEntry>& entries,
                                  const PendingTagKeysByDoc& pendingTagKeysByDoc) {
-    YAMS_TRY_UNWRAP(delta, calculateMetadataTagDeltaForUpsert(db, pendingTagKeysByDoc));
-    YAMS_TRY(upsertMetadataWrites(db, entries));
+    if (!hasTagDeleteWrites(entries)) {
+        YAMS_TRY_UNWRAP(delta, calculateMetadataTagDeltaForUpsert(db, pendingTagKeysByDoc));
+        YAMS_TRY(upsertMetadataWrites(db, entries));
+        return delta;
+    }
+
+    const auto deduped = deduplicateMetadataWrites(entries);
+    YAMS_TRY_UNWRAP(delta, calculateMetadataTagDeltaForWrites(db, deduped));
+
+    std::vector<MetadataWriteEntry> upserts;
+    std::vector<std::pair<int64_t, std::string>> deletes;
+    upserts.reserve(deduped.size());
+    for (const auto& entry : deduped) {
+        if (isTagDeleteWrite(entry)) {
+            deletes.emplace_back(std::get<0>(entry), std::get<1>(entry));
+        } else {
+            upserts.push_back(entry);
+        }
+    }
+
+    YAMS_TRY(deleteMetadataTagWrites(db, deletes));
+    YAMS_TRY(upsertMetadataWrites(db, upserts));
     return delta;
 }
 

@@ -3681,8 +3681,7 @@ public:
                     if (!currentTagSet.contains(tag)) {
                         continue;
                     }
-                    auto u = ctx_.metadataRepo->setMetadata(target.id, "tag:" + tag,
-                                                            metadata::MetadataValue(""));
+                    auto u = ctx_.metadataRepo->removeMetadata(target.id, "tag:" + tag);
                     if (!u) {
                         errors.push_back("Failed to remove tag: " + tag);
                     } else {

@@ -2442,3 +2442,74 @@ TEST_CASE("DocumentService::list returns true totalFound and hasMore across page
         CHECK_FALSE(res.value().hasMore);
     }
 }
+
+TEST_CASE("DocumentService updateMetadata removes tag rows across non-atomic, atomic, and CAS",
+          "[document][service][tags][update]") {
+    DocumentFixture fixture;
+
+    auto runCase = [&](const std::string& name, bool atomic, bool useCas) {
+        StoreDocumentRequest storeReq;
+        storeReq.name = name;
+        storeReq.content = "tag persistence payload for " + name;
+        storeReq.tags = {"draft", "keep"};
+        storeReq.metadata = {{"status", "open"}};
+
+        auto stored = fixture.documentService_->store(storeReq);
+        REQUIRE(stored.has_value());
+        const auto& hash = stored.value().hash;
+
+        UpdateMetadataRequest updReq;
+        updReq.hash = hash;
+        updReq.atomic = atomic;
+        updReq.addTags = {"verified"};
+        updReq.removeTags = {"draft"};
+        if (useCas) {
+            updReq.expectMetadata = {{"status", "open"}};
+            updReq.keyValues = {{"status", "reviewed"}};
+        }
+
+        auto updated = fixture.documentService_->updateMetadata(updReq);
+        REQUIRE(updated.has_value());
+        REQUIRE(updated.value().success);
+        REQUIRE(updated.value().documentId.has_value());
+        CHECK(updated.value().tagsAdded == 1);
+        CHECK(updated.value().tagsRemoved == 1);
+
+        const auto docId = *updated.value().documentId;
+        auto tagsRes = fixture.metadataRepo_->getDocumentTags(docId);
+        REQUIRE(tagsRes.has_value());
+        const auto& tags = tagsRes.value();
+        CHECK(std::find(tags.begin(), tags.end(), "verified") != tags.end());
+        CHECK(std::find(tags.begin(), tags.end(), "keep") != tags.end());
+        CHECK(std::find(tags.begin(), tags.end(), "draft") == tags.end());
+
+        auto removedRow = fixture.metadataRepo_->getMetadata(docId, "tag:draft");
+        REQUIRE(removedRow.has_value());
+        CHECK_FALSE(removedRow.value().has_value());
+
+        ListDocumentsRequest listVerified;
+        listVerified.pattern = name;
+        listVerified.tags = {"verified"};
+        auto verifiedRes = fixture.documentService_->list(listVerified);
+        REQUIRE(verifiedRes.has_value());
+        REQUIRE(verifiedRes.value().documents.size() == 1);
+        CHECK(verifiedRes.value().documents[0].hash == hash);
+
+        ListDocumentsRequest listDraft;
+        listDraft.pattern = name;
+        listDraft.tags = {"draft"};
+        auto draftRes = fixture.documentService_->list(listDraft);
+        REQUIRE(draftRes.has_value());
+        CHECK(draftRes.value().documents.empty());
+    };
+
+    SECTION("non-atomic path") {
+        runCase("tag_non_atomic.txt", /*atomic=*/false, /*useCas=*/false);
+    }
+    SECTION("atomic path") {
+        runCase("tag_atomic.txt", /*atomic=*/true, /*useCas=*/false);
+    }
+    SECTION("CAS expect-meta path") {
+        runCase("tag_cas.txt", /*atomic=*/false, /*useCas=*/true);
+    }
+}

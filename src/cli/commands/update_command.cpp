@@ -85,6 +85,77 @@ void UpdateCommand::registerCommand(CLI::App& app, YamsCLI* cli) {
     });
 }
 
+Result<yams::daemon::UpdateDocumentRequest> UpdateCommand::buildUpdateDocumentRequest() const {
+    yams::daemon::UpdateDocumentRequest dreq;
+    dreq.hash = hash_;
+
+    // Parse metadata key=value pairs (supports comma-separated and repeatable flags)
+    for (const auto& kv : metadata_) {
+        auto parsed = parseUpdateMetadataArgs({kv}, "--metadata");
+        if (!parsed) {
+            spdlog::warn("Invalid metadata format: {} (expected key=value)", kv);
+            continue;
+        }
+        for (auto& [key, value] : parsed.value()) {
+            dreq.metadata[std::move(key)] = std::move(value);
+        }
+    }
+    if (!expect_metadata_.empty()) {
+        auto parsedExpect = parseUpdateMetadataArgs(expect_metadata_, "--expect-meta");
+        if (!parsedExpect) {
+            return parsedExpect.error();
+        }
+        dreq.expectMetadata = std::move(parsedExpect.value());
+    }
+
+    auto splitCsv = [](const std::string& s) {
+        std::vector<std::string> out;
+        std::stringstream ss(s);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            if (!item.empty()) {
+                out.push_back(item);
+            }
+        }
+        return out;
+    };
+    // Collect tags to add/remove (support both comma lists and repeatable usage)
+    for (const auto& t : add_tags_) {
+        auto parts = splitCsv(t);
+        dreq.addTags.insert(dreq.addTags.end(), parts.begin(), parts.end());
+    }
+    for (const auto& t : remove_tags_) {
+        auto parts = splitCsv(t);
+        dreq.removeTags.insert(dreq.removeTags.end(), parts.begin(), parts.end());
+    }
+
+    return dreq;
+}
+
+Result<void>
+UpdateCommand::renderUpdateResponse(const yams::daemon::UpdateDocumentResponse& resp) const {
+    // Output results based on format
+    if (cli_ && (cli_->getJsonOutput() || cli_->getVerbose())) {
+        json output;
+        output["document_hash"] = resp.hash;
+        output["metadata_updated"] = resp.metadataUpdated;
+        output["content_updated"] = resp.contentUpdated;
+        output["tags_updated"] = resp.tagsUpdated;
+        output["tags_added"] = resp.tagsAdded;
+        output["tags_removed"] = resp.tagsRemoved;
+        std::cout << output.dump(2) << std::endl;
+    } else {
+        std::cout << "Document metadata updated successfully!" << std::endl;
+        std::cout << "Hash: " << resp.hash.substr(0, 12) << "..." << std::endl;
+        std::cout << "Metadata updated: " << resp.metadataUpdated << std::endl;
+        if (resp.tagsUpdated) {
+            std::cout << "Tags added: " << resp.tagsAdded << ", Tags removed: " << resp.tagsRemoved
+                      << std::endl;
+        }
+    }
+    return Result<void>();
+}
+
 Result<void> UpdateCommand::execute() {
     try {
         // Resolve --name here with the strict resolver and send only the hash:
@@ -96,62 +167,11 @@ Result<void> UpdateCommand::execute() {
             hash_ = hr.value();
         }
         if (cli_) {
-            yams::daemon::UpdateDocumentRequest dreq;
-            dreq.hash = hash_;
-
-            // Parse metadata key=value pairs (supports comma-separated and repeatable flags)
-            for (const auto& kv : metadata_) {
-                auto parsed = parseUpdateMetadataArgs({kv}, "--metadata");
-                if (!parsed) {
-                    spdlog::warn("Invalid metadata format: {} (expected key=value)", kv);
-                    continue;
-                }
-                for (auto& [key, value] : parsed.value()) {
-                    dreq.metadata[std::move(key)] = std::move(value);
-                }
+            auto dreqRes = buildUpdateDocumentRequest();
+            if (!dreqRes) {
+                return dreqRes.error();
             }
-            if (!expect_metadata_.empty()) {
-                auto parsedExpect = parseUpdateMetadataArgs(expect_metadata_, "--expect-meta");
-                if (!parsedExpect) {
-                    return parsedExpect.error();
-                }
-                dreq.expectMetadata = std::move(parsedExpect.value());
-            }
-
-            auto split_csv = [](const std::string& s) {
-                std::vector<std::string> out;
-                std::stringstream ss(s);
-                std::string item;
-                while (std::getline(ss, item, ',')) {
-                    if (!item.empty())
-                        out.push_back(item);
-                }
-                return out;
-            };
-            // Collect tags to add/remove (support both comma lists and repeatable usage)
-            for (const auto& t : add_tags_) {
-                auto parts = split_csv(t);
-                dreq.addTags.insert(dreq.addTags.end(), parts.begin(), parts.end());
-            }
-            for (const auto& t : remove_tags_) {
-                auto parts = split_csv(t);
-                dreq.removeTags.insert(dreq.removeTags.end(), parts.begin(), parts.end());
-            }
-
-            auto render = [&](const yams::daemon::UpdateDocumentResponse& resp) -> Result<void> {
-                // Output results based on format
-                if (cli_ && (cli_->getJsonOutput() || cli_->getVerbose())) {
-                    json output;
-                    output["document_hash"] = resp.hash;
-                    output["metadata_updated"] = resp.metadataUpdated;
-                    std::cout << output.dump(2) << std::endl;
-                } else {
-                    std::cout << "Document metadata updated successfully!" << std::endl;
-                    std::cout << "Hash: " << resp.hash.substr(0, 12) << "..." << std::endl;
-                    std::cout << "Metadata updated: " << resp.metadataUpdated << std::endl;
-                }
-                return Result<void>();
-            };
+            auto dreq = std::move(dreqRes.value());
 
             try {
                 yams::daemon::ClientConfig cfg;
@@ -213,7 +233,7 @@ Result<void> UpdateCommand::execute() {
                     if (fut.wait_for(std::chrono::seconds(30)) == std::future_status::ready) {
                         auto result = fut.get();
                         if (result) {
-                            auto r = render(result.value());
+                            auto r = renderUpdateResponse(result.value());
                             if (!r)
                                 return r.error();
                             return Result<void>();
@@ -267,40 +287,11 @@ boost::asio::awaitable<Result<void>> UpdateCommand::executeAsync() {
             hash_ = hr.value();
         }
         if (cli_) {
-            yams::daemon::UpdateDocumentRequest dreq;
-            dreq.hash = hash_;
-
-            for (const auto& kv : metadata_) {
-                auto parsed = parseUpdateMetadataArgs({kv}, "--metadata");
-                if (!parsed) {
-                    spdlog::warn("Invalid metadata format: {} (expected key=value)", kv);
-                    continue;
-                }
-                for (auto& [key, value] : parsed.value()) {
-                    dreq.metadata[std::move(key)] = std::move(value);
-                }
+            auto dreqRes = buildUpdateDocumentRequest();
+            if (!dreqRes) {
+                co_return dreqRes.error();
             }
-            if (!expect_metadata_.empty()) {
-                auto parsedExpect = parseUpdateMetadataArgs(expect_metadata_, "--expect-meta");
-                if (!parsedExpect) {
-                    co_return parsedExpect.error();
-                }
-                dreq.expectMetadata = std::move(parsedExpect.value());
-            }
-
-            auto render = [&](const yams::daemon::UpdateDocumentResponse& resp) -> Result<void> {
-                if (cli_ && (cli_->getJsonOutput() || cli_->getVerbose())) {
-                    json output;
-                    output["document_hash"] = resp.hash;
-                    output["metadata_updated"] = resp.metadataUpdated;
-                    std::cout << output.dump(2) << std::endl;
-                } else {
-                    std::cout << "Document metadata updated successfully!" << std::endl;
-                    std::cout << "Hash: " << resp.hash.substr(0, 12) << "..." << std::endl;
-                    std::cout << "Metadata updated: " << resp.metadataUpdated << std::endl;
-                }
-                return Result<void>();
-            };
+            auto dreq = std::move(dreqRes.value());
 
             // Daemon-first using a short, safe header timeout; fallback to local if unavailable
             yams::daemon::ClientConfig cfg;
@@ -325,7 +316,7 @@ boost::asio::awaitable<Result<void>> UpdateCommand::executeAsync() {
 
             auto result = co_await client.call(dreq);
             if (result) {
-                auto r = render(result.value());
+                auto r = renderUpdateResponse(result.value());
                 if (!r)
                     co_return r.error();
                 co_return Result<void>();
@@ -650,8 +641,11 @@ Result<std::string> UpdateCommand::resolveNameToHashSmart(const std::string& nam
     }
 
     // Use RetrievalService to resolve by name via helper-resolved daemon transport.
+    // Do NOT pin daemonCfg.executor to getExecutor(): executeAsync() runs as a coroutine on
+    // getExecutor() and synchronous awaitResultSync() calls inside prepare_cli_daemon_client_plan /
+    // RetrievalService::getByNameSmart would deadlock a single-threaded executor. Leaving
+    // daemonCfg.executor unset uses GlobalIOContext::global_executor().
     yams::daemon::ClientConfig daemonCfg;
-    daemonCfg.executor = getExecutor();
     if (cli_ && cli_->hasExplicitDataDir()) {
         daemonCfg.dataDir = cli_->getDataPath();
     }
@@ -676,9 +670,11 @@ Result<std::string> UpdateCommand::resolveNameToHashSmart(const std::string& nam
     bool useSession = !noSession_;
     std::string sessionName{};
 
-    // Provide resolver via DocumentService for parity
+    // Only build the local DocumentService fallback resolver when daemon socket transport is
+    // unavailable. On the daemon socket path, calling cli_->getAppContext() eagerly initializes
+    // local storage (DB, ContentStore, KG, VectorDB) inside the CLI process.
     std::function<Result<std::string>(const std::string&)> resolver;
-    if (cli_) {
+    if (daemonPlan.usedInProcessFallback && cli_) {
         if (auto appContext = cli_->getAppContext()) {
             auto documentService = yams::app::services::makeDocumentService(*appContext);
             if (documentService) {
