@@ -642,7 +642,10 @@ inline std::string makeTempFilePathFor(const std::string& name) {
 #endif
     std::replace(safe.begin(), safe.end(), '/', '_');
     auto now = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-    fs::path tmp = tmpDir / (safe + "." + std::to_string(now) + ".yams.tmp");
+    static std::atomic<uint64_t> tempSeq{0};
+    const uint64_t seq = tempSeq.fetch_add(1, std::memory_order_relaxed);
+    fs::path tmp =
+        tmpDir / (safe + "." + std::to_string(now) + "." + std::to_string(seq) + ".yams.tmp");
     return tmp.string();
 }
 

@@ -67,7 +67,7 @@ plugins/onnx/onnx_plugin.cpp:82:portability/env-read # reviewed raw environment 
 plugins/ort_runtime/ort_runtime_loader.cpp:137:portability/env-read # reviewed raw environment read
 plugins/ort_runtime/ort_runtime_loader.cpp:140:portability/env-read # reviewed raw environment read
 plugins/ort_runtime/ort_runtime_loader.cpp:148:portability/env-read # reviewed raw environment read
-src/app/services/document_service.cpp:1393:portability/env-read # reviewed raw environment read
+src/app/services/document_service.cpp:1396:portability/env-read # reviewed raw environment read
 src/app/services/search_service.cpp:528:portability/env-read # reviewed raw environment read
 src/cli/commands/add_command.cpp:341:portability/env-read # reviewed raw environment read
 src/cli/commands/search_command.cpp:1095:portability/env-read # reviewed raw environment read

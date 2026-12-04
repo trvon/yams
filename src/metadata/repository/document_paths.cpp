@@ -247,16 +247,19 @@ Result<void> upsertDocumentPathHeadInTransaction(
         revision = prevRevision;
         if (prevDocId != documentId || prevDeleted)
             ++revision;
-    } else if (!skipLegacyVersionLookup) {
-        // Adopt a canonical legacy series without resetting its version.
-        // An alias must not inherit another path's revision counter.
+    }
+    if (!skipLegacyVersionLookup) {
+        // Adopt a canonical series' explicit version so document_path_heads.revision never lags
+        // behind the canonical document's version metadata (e.g. after a head delete cascades the
+        // path-head row and an intermediate alias re-seeds revision at 1). kLegacySql filters on
+        // d.file_path = derived.normalizedPath, so aliases never inherit another path's counter.
         YAMS_TRY_UNWRAP(legacyStmt, db.prepareCached(kLegacySql));
         legacyStmt->reset();
         legacyStmt->clearBindings();
         YAMS_TRY(legacyStmt->bindAll(documentId, derived.normalizedPath));
         YAMS_TRY_UNWRAP(hasLegacyVersion, legacyStmt->step());
         if (hasLegacyVersion)
-            revision = std::max<int64_t>(1, legacyStmt->getInt64(0));
+            revision = std::max(revision, legacyStmt->getInt64(0));
     }
 
     nlohmann::json values = nlohmann::json::object();
