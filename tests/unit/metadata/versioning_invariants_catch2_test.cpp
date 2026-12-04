@@ -709,3 +709,117 @@ TEST_CASE("Canonical overwrite after head-delete and intermediate alias keeps re
     h.assertAllInvariants({{targetKey, {{1, "x v1"}, {2, "x v2"}, {3, "x v3 revived"}}}},
                           {targetKey, otherKey});
 }
+
+TEST_CASE("Non-CAS and CAS shared-hash alias clears prior canonical is_latest",
+          "[versioning][alias][is_latest][metadata][catch2]") {
+    VersioningHarness h;
+
+    const std::string keyA = "r19/swarm12/alpha";
+    const std::string keyB = "notes.txt";
+    const std::string payloadB = "shared payload owned by notes.txt";
+
+    // Store keyA v1 & v2, and keyB v1.
+    REQUIRE(h.storeContent(keyA, "alpha v1").has_value());
+    REQUIRE(h.storeContent(keyA, "alpha v2").has_value());
+    auto resB = h.storeContent(keyB, payloadB);
+    REQUIRE(resB.has_value());
+
+    // Non-CAS store at keyA with keyB's exact bytes (shared-hash alias).
+    auto aliasRes = h.storeContent(keyA, payloadB);
+    REQUIRE(aliasRes.has_value());
+    CHECK(aliasRes.value().documentId == resB.value().documentId);
+
+    const auto heads = h.queryPathHeads();
+    REQUIRE(heads.count(keyA) == 1);
+    CHECK_FALSE(heads.at(keyA).deleted);
+    CHECK(heads.at(keyA).documentId == resB.value().documentId);
+
+    // Verify keyA's canonical rows have latestCount == 0 via assertAllInvariants.
+    h.assertAllInvariants({}, {keyA, keyB});
+
+    // Verify retrieve by logical name returns keyB's bytes.
+    RetrieveDocumentRequest getReq;
+    getReq.name = keyA;
+    getReq.includeContent = true;
+    getReq.raw = true;
+    auto got = h.docService->retrieve(getReq);
+    REQUIRE(got.has_value());
+    REQUIRE(got.value().document.has_value());
+    REQUIRE(got.value().document->content.has_value());
+    CHECK(*got.value().document->content == payloadB);
+
+    // Also test post-retirement alias re-creation (both non-CAS and CAS expectHash="none"):
+    // keyC owns a blob that keyD aliases, then keyC is deleted (retiring document_path_heads[keyC]
+    // while keyC's canonical row stays alive for keyD), then keyC is re-created as an alias to
+    // keyB.
+    const std::string keyC = "r19/swarm12/retired_noncas";
+    const std::string keyD = "r19/swarm12/holder_noncas";
+    REQUIRE(h.storeContent(keyC, "shared retired payload 1").has_value());
+    REQUIRE(h.storeContent(keyD, "shared retired payload 1").has_value());
+
+    DeleteByNameRequest delC;
+    delC.name = keyC;
+    delC.force = true;
+    REQUIRE(h.docService->deleteByName(delC).has_value());
+
+    REQUIRE(h.storeContent(keyC, payloadB).has_value());
+    h.assertAllInvariants({}, {keyA, keyB, keyC, keyD});
+
+    const std::string keyE = "r19/swarm12/retired_cas";
+    const std::string keyF = "r19/swarm12/holder_cas";
+    REQUIRE(h.storeContent(keyE, "shared retired payload 2").has_value());
+    REQUIRE(h.storeContent(keyF, "shared retired payload 2").has_value());
+
+    DeleteByNameRequest delE;
+    delE.name = keyE;
+    delE.force = true;
+    REQUIRE(h.docService->deleteByName(delE).has_value());
+
+    REQUIRE(h.storeContent(keyE, payloadB, std::string{"none"}).has_value());
+    h.assertAllInvariants({}, {keyA, keyB, keyC, keyD, keyE, keyF});
+}
+
+TEST_CASE("Alias resolveNameToHash returns path head after prune and same-second writes",
+          "[versioning][alias][resolve][metadata][catch2]") {
+    VersioningHarness h;
+
+    const std::string keyA = "r19/swarm12/x";
+    const std::string keyB = "notes.txt";
+    const std::string payloadB = "payload:notes.txt:seq=105";
+
+    // Store multiple canonical versions of keyA and a canonical version of keyB in the same second.
+    REQUIRE(h.storeContent(keyA, "payload:x:v1").has_value());
+    REQUIRE(h.storeContent(keyA, "payload:x:v2").has_value());
+    auto resB = h.storeContent(keyB, payloadB);
+    REQUIRE(resB.has_value());
+
+    // Alias keyA to keyB's exact bytes.
+    auto aliasRes = h.storeContent(keyA, payloadB);
+    REQUIRE(aliasRes.has_value());
+    CHECK(aliasRes.value().hash == resB.value().hash);
+
+    // Prune versions (keepLatest = 1).
+    PruneVersionsRequest pruneReq;
+    pruneReq.keepLatest = 1;
+    pruneReq.dryRun = false;
+    auto pruneRes = h.docService->pruneVersions(pruneReq);
+    REQUIRE(pruneRes.has_value());
+
+    // resolveNameToHash and retrieve must resolve keyA authoritatively via document_path_heads to
+    // keyB's hash/bytes rather than a stale canonical row of keyA.
+    auto resolved = h.docService->resolveNameToHash(keyA);
+    REQUIRE(resolved.has_value());
+    CHECK(resolved.value() == resB.value().hash);
+
+    RetrieveDocumentRequest getReq;
+    getReq.name = keyA;
+    getReq.includeContent = true;
+    getReq.raw = true;
+    auto got = h.docService->retrieve(getReq);
+    REQUIRE(got.has_value());
+    REQUIRE(got.value().document.has_value());
+    REQUIRE(got.value().document->content.has_value());
+    CHECK(*got.value().document->content == payloadB);
+
+    h.assertAllInvariants({}, {keyA, keyB});
+}

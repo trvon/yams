@@ -1039,15 +1039,16 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
                     pathSeriesInitialized = true;
                 } else if (docIsCanonical && isIdenticalHeadReadd) {
                     pathSeriesInitialized = true;
-                } else if (!docIsCanonical && liveDocId.has_value() && *liveDocId != docId) {
-                    // Alias overwrite: clear is_latest on the superseded head if it belonged to
-                    // this series, without touching the shared canonical row's series metadata.
+                } else if (!docIsCanonical) {
+                    // Alias write (overwrite or post-retirement re-creation): clear is_latest on
+                    // any prior canonical row of this series, without touching the shared
+                    // canonical row's own series metadata.
                     YAMS_TRY_UNWRAP(
                         priorStmt,
                         db.prepareCached(
                             "SELECT DISTINCT m.document_id FROM metadata m "
                             "WHERE m.key = 'is_latest' AND m.value IN ('1', 'true') "
-                            "  AND m.document_id = ? AND ("
+                            "  AND m.document_id != ? AND ("
                             "    m.document_id IN (SELECT id FROM documents WHERE file_path = ?) "
                             "    OR m.document_id IN ("
                             "      SELECT document_id FROM metadata "
@@ -1056,7 +1057,7 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
                             "  )"));
                     YAMS_TRY(priorStmt->reset());
                     YAMS_TRY(priorStmt->clearBindings());
-                    YAMS_TRY(priorStmt->bindAll(*liveDocId, info.filePath, info.filePath));
+                    YAMS_TRY(priorStmt->bindAll(docId, info.filePath, info.filePath));
                     while (true) {
                         YAMS_TRY_UNWRAP(hasPrior, priorStmt->step());
                         if (!hasPrior) {
