@@ -2132,12 +2132,14 @@ public:
             // is_latest on any prior canonical row of info.filePath (whether live
             // or previously retired), so the series has no stale is_latest=true row
             // while its head points to an alias.
+            int64_t clearedPriorId = 0;
             if (const auto priorDoc = ctx_.metadataRepo->findDocumentByExactPath(info.filePath);
                 priorDoc && priorDoc.value().has_value() && priorDoc.value()->id != docId) {
                 const auto priorCanon = ctx_.metadataRepo->getDocument(priorDoc.value()->id);
                 if (priorCanon && priorCanon.value() &&
                     priorCanon.value()->filePath == info.filePath) {
-                    (void)ctx_.metadataRepo->setMetadata(priorDoc.value()->id, "is_latest",
+                    clearedPriorId = priorDoc.value()->id;
+                    (void)ctx_.metadataRepo->setMetadata(clearedPriorId, "is_latest",
                                                          metadata::MetadataValue(false));
                 }
             }
@@ -2149,18 +2151,24 @@ public:
                 std::vector<int64_t> ids;
                 ids.reserve(seriesDocs.value().size());
                 for (const auto& d : seriesDocs.value()) {
-                    if (d.id != docId) {
+                    if (d.id != docId && d.id != clearedPriorId) {
                         ids.push_back(d.id);
                     }
                 }
                 if (!ids.empty()) {
                     if (auto metaMap = ctx_.metadataRepo->getMetadataForDocuments(ids); metaMap) {
+                        std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>>
+                            staleClears;
                         for (const auto& [candId, kv] : metaMap.value()) {
                             if (const auto it = kv.find("is_latest");
-                                it != kv.end() && it->second.asBoolean()) {
-                                (void)ctx_.metadataRepo->setMetadata(
-                                    candId, "is_latest", metadata::MetadataValue(false));
+                                it != kv.end() &&
+                                (it->second.asBoolean() || it->second.asString() == "true")) {
+                                staleClears.emplace_back(candId, "is_latest",
+                                                         metadata::MetadataValue(false));
                             }
+                        }
+                        if (!staleClears.empty()) {
+                            (void)ctx_.metadataRepo->setMetadataBatch(staleClears);
                         }
                     }
                 }
