@@ -544,9 +544,17 @@ TEST_CASE("CLI yams diff supports document versions, hash pairs, and JSON output
             runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", "foo.txt"});
         const std::string ambCombined = ambRes.out + ambRes.err;
         INFO(ambCombined);
+        std::error_code canonEcA;
+        const std::string canonA = fs::weakly_canonical(pathA, canonEcA).generic_string();
+        std::error_code canonEcB;
+        const std::string canonB = fs::weakly_canonical(pathB, canonEcB).generic_string();
         CHECK(ambRes.code != 0);
-        CHECK(ambCombined.find(pathA.string()) != std::string::npos);
-        CHECK(ambCombined.find(pathB.string()) != std::string::npos);
+        CHECK((ambCombined.find(pathA.generic_string()) != std::string::npos ||
+               ambCombined.find(pathA.string()) != std::string::npos ||
+               (!canonEcA && ambCombined.find(canonA) != std::string::npos)));
+        CHECK((ambCombined.find(pathB.generic_string()) != std::string::npos ||
+               ambCombined.find(pathB.string()) != std::string::npos ||
+               (!canonEcB && ambCombined.find(canonB) != std::string::npos)));
 
         const auto exactRes =
             runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", pathA.string()});
@@ -567,32 +575,38 @@ TEST_CASE("CLI snapshot diff JSON emits non-empty path for deleted files",
     const std::string keepHash = ws.addNamed("keep.txt", "keep content\n");
     const std::string goneHash = ws.addNamed("gone.txt", "gone content\n");
 
-    // Open CLI storage to store two serialized TreeNodes directly and register them in
-    // tree_snapshots
-    yams::cli::YamsCLI cli;
-    cli.setDataPath(ws.dataDir);
-    REQUIRE(cli.ensureStorageInitialized().has_value());
-    auto contentStore = cli.getContentStore();
-    REQUIRE(contentStore != nullptr);
+    // Open CLI storage in a dedicated scope to store two serialized TreeNodes directly, then
+    // release all DB/reference-counter handles before writing tree_snapshots and invoking runCli.
+    std::string hashA;
+    std::string hashB;
+    {
+        yams::cli::YamsCLI cli;
+        cli.setDataPath(ws.dataDir);
+        REQUIRE(cli.ensureStorageInitialized().has_value());
+        auto contentStore = cli.getContentStore();
+        REQUIRE(contentStore != nullptr);
 
-    yams::metadata::TreeNode treeA;
-    treeA.addEntry(yams::metadata::TreeEntry{0100644, "keep.txt", keepHash, false, 13});
-    treeA.addEntry(yams::metadata::TreeEntry{0100644, "gone.txt", goneHash, false, 13});
-    treeA.computeHash();
-    auto bytesA = treeA.serialize();
-    std::vector<std::byte> rawA(bytesA.size());
-    std::memcpy(rawA.data(), bytesA.data(), bytesA.size());
-    auto storeA = contentStore->storeBytes(rawA);
-    REQUIRE(storeA.has_value());
+        yams::metadata::TreeNode treeA;
+        treeA.addEntry(yams::metadata::TreeEntry{0100644, "keep.txt", keepHash, false, 13});
+        treeA.addEntry(yams::metadata::TreeEntry{0100644, "gone.txt", goneHash, false, 13});
+        treeA.computeHash();
+        auto bytesA = treeA.serialize();
+        std::vector<std::byte> rawA(bytesA.size());
+        std::memcpy(rawA.data(), bytesA.data(), bytesA.size());
+        auto storeA = contentStore->storeBytes(rawA);
+        REQUIRE(storeA.has_value());
+        hashA = storeA.value().contentHash;
 
-    yams::metadata::TreeNode treeB;
-    treeB.addEntry(yams::metadata::TreeEntry{0100644, "keep.txt", keepHash, false, 13});
-    treeB.computeHash();
-    auto bytesB = treeB.serialize();
-    std::vector<std::byte> rawB(bytesB.size());
-    std::memcpy(rawB.data(), bytesB.data(), bytesB.size());
-    auto storeB = contentStore->storeBytes(rawB);
-    REQUIRE(storeB.has_value());
+        yams::metadata::TreeNode treeB;
+        treeB.addEntry(yams::metadata::TreeEntry{0100644, "keep.txt", keepHash, false, 13});
+        treeB.computeHash();
+        auto bytesB = treeB.serialize();
+        std::vector<std::byte> rawB(bytesB.size());
+        std::memcpy(rawB.data(), bytesB.data(), bytesB.size());
+        auto storeB = contentStore->storeBytes(rawB);
+        REQUIRE(storeB.has_value());
+        hashB = storeB.value().contentHash;
+    }
 
     // Insert snapshot rows into yams.db
     sqlite3* db = nullptr;
@@ -610,11 +624,11 @@ TEST_CASE("CLI snapshot diff JSON emits non-empty path for deleted files",
     execSql("INSERT INTO tree_snapshots (snapshot_id, snapshot_label, directory_path, "
             "tree_root_hash, created_at) "
             "VALUES ('snap-a', 'A', '/tmp/test', '" +
-            storeA.value().contentHash + "', 1000);");
+            hashA + "', 1000);");
     execSql("INSERT INTO tree_snapshots (snapshot_id, snapshot_label, directory_path, "
             "tree_root_hash, created_at) "
             "VALUES ('snap-b', 'B', '/tmp/test', '" +
-            storeB.value().contentHash + "', 2000);");
+            hashB + "', 2000);");
     sqlite3_close(db);
 
     const auto [rc, out] = runCli({"yams", "--data-dir", ws.dataDir.string(), "diff", "snap-a",

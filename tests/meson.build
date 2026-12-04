@@ -2113,6 +2113,17 @@ if catch2_dep.found()
     install: false,
   )
 
+  mcp_handlers_transport_exe = executable('mcp_handlers_transport',
+    files(
+      'unit/mcp/mcp_handlers_transport_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
 #CLI submodule tests split by behavior cluster to improve Meson parallelism
 #and keep failures localized without dropping coverage.
 #Migrated from GTest as part of yams - 3s4 / yams - cli
@@ -3757,6 +3768,12 @@ if catch2_dep.found()
     args: ['~[slow]'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 180
+  )
+
+  test('mcp_handlers_transport', mcp_handlers_transport_exe,
+    suite: ['catch2', 'unit', 'mcp'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 60
   )
 
   test('mcp_submodule_slow', catch2_mcp_submodule_exe,

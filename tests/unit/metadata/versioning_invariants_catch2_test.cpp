@@ -679,3 +679,33 @@ TEST_CASE("Concurrent non-CAS stores to same path produce monotonic versions and
     CHECK(latestCount == 1);
     CHECK(latestVersion == static_cast<int64_t>(kExpectedTotal));
 }
+
+TEST_CASE("Canonical overwrite after head-delete and intermediate alias keeps revision aligned",
+          "[versioning][alias][revision][metadata][catch2]") {
+    VersioningHarness h;
+
+    const std::string targetKey = "r19/swarm12/x";
+    const std::string otherKey = "team/alpha/spec.md";
+
+    REQUIRE(h.storeContent(targetKey, "x v1").has_value());
+    REQUIRE(h.storeContent(targetKey, "x v2").has_value());
+    REQUIRE(h.storeContent(targetKey, "x v3").has_value());
+    REQUIRE(h.storeContent(otherKey, "shared alias payload").has_value());
+
+    // Delete head of targetKey (v3), cascade-deleting document_path_heads while v1 and v2 remain.
+    DeleteByNameRequest delReq;
+    delReq.name = targetKey;
+    delReq.force = true;
+    REQUIRE(h.docService->deleteByName(delReq).has_value());
+
+    // Store an alias at targetKey pointing to otherKey's blob; this re-creates document_path_heads
+    // with revision=1 while targetKey's historical canonical rows have max version 2.
+    REQUIRE(h.storeContent(targetKey, "shared alias payload").has_value());
+    h.assertAllInvariants({}, {targetKey, otherKey});
+
+    // Non-CAS canonical overwrite at targetKey assigns version=3; document_path_heads.revision
+    // must advance to 3 rather than lagging at 2.
+    REQUIRE(h.storeContent(targetKey, "x v3 revived").has_value());
+    h.assertAllInvariants({{targetKey, {{1, "x v1"}, {2, "x v2"}, {3, "x v3 revived"}}}},
+                          {targetKey, otherKey});
+}
