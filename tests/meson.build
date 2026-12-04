@@ -1541,6 +1541,14 @@ if catch2_dep.found()
   )
 
   catch2_test_table += [{
+    'name': 'daemon_client_rpc_transport',
+    'sources': files('unit/daemon/daemon_client_rpc_transport_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
     'name': 'tune_advisor_threshold',
     'sources': files('unit/daemon/tune_advisor_threshold_test.cpp'),
     'deps': test_deps,
