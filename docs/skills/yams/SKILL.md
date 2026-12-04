@@ -30,9 +30,19 @@ yams grep -g "*.cpp" "TODO"   # rg-style glob filtering
 yams grep --minimal "TODO"     # Compact grep-style output
 yams search "query"            # Semantic/hybrid search
 
-# Hydrate/export a selected search result
+# Hydrate/export a selected search result (supports --version N and --format raw|text|json)
 yams cat --hash <hash>          # Inspect saved content on stdout
+yams cat <name> --version 2     # Inspect a specific 1-based version
 yams get --hash <hash> -o <path> # Export only when a file copy is needed
+
+# Versioning, Diff & Snapshots
+yams list <name> --format json           # Full version history for a logical name/path
+yams diff <name>                         # Unified diff: previous -> latest version
+yams diff <name> --from 1 --to 3 --stats # Unified diff / stats between explicit versions
+yams diff <hashA> <hashB>                # Diff two hashes (supports 6+ char prefixes)
+yams diff <snapA> <snapB> --format json  # Merkle snapshot-to-snapshot diff
+yams list --snapshot-id <id>             # List files in a snapshot (--compare-to <id2> for diff)
+yams list --changes --change-window 1h --compact # Recent changes in a window (--sort size|hash)
 
 # Graph
 yams graph --explore <file>    # KG-backed current-file snippets and incident edges
@@ -44,12 +54,13 @@ yams graph ingest --file g.json --json      # Upsert external nodes/edges (prope
 yams graph remove --ns <ns> [--relation r] [--include-foreign-edges]  # Remove one caller namespace
 # graph owns path/tree/topology inspection; retired tree is not top-level
 
-# Agent storage & scratchpad state (CAS + TTL)
+# Agent storage & scratchpad state (CAS + TTL + Tags)
 yams list --format json --latest-per-name        # 1 live head row per key (excludes expired TTL rows)
 yams list --show-metadata --metadata "status=open" # Filter active work items
-yams add - --name "slice:auth" --if-not-exists --ttl 15m --global --metadata "owner=agent-1"  # Atomic lease
-yams add - --name "board/r16" --expect-hash <prev|none> --global                              # Optimistic CAS ref
+yams add - --name "slice:auth" --if-not-exists --ttl 15m --global --hash-only --metadata "owner=agent-1"
+yams add - --name "board/r16" --expect-hash <prev|none> --global --sync --hash-only           # Optimistic CAS ref
 yams update --hash <h> --expect-meta status=open --metadata "status=corroborated"             # Atomic state flip
+yams update --name "board/r16" --latest --tags verified --remove-tags draft --format json     # Fast tag transition
 ```
 
 ## Agent Memory Workflow
@@ -234,6 +245,38 @@ For CLI workflows, `cat` is the inspection/hydration hop and `get -o` is the
 export hop. For MCP workflows, chain `search` to `get` with
 `include_content: true`, as shown below.
 
+### Versioning, History & Unified Diff
+
+Use `diff` instead of `cat`ting two full versions when you only need what changed:
+
+```bash
+# Inspect version history for a logical name or path
+yams list "board/audit-r1" --format json
+
+# Fetch a specific 1-based version (raw bytes, extracted text, or JSON)
+yams cat "board/audit-r1" --version 2 --format raw
+yams get "board/audit-r1" --version 2 -o /tmp/board-v2.md
+
+# Unified diff between versions (defaults to previous -> latest)
+yams diff "board/audit-r1"
+yams diff "board/audit-r1" --from 1 --to 3 -U 3
+yams diff "board/audit-r1" --from 1 --to 3 --stats
+yams diff "board/audit-r1" --from 1 --to 3 --json
+
+# Unified diff between any two hashes (6+ char prefixes supported)
+yams diff <hashA> <hashB>
+
+# Snapshot-to-snapshot Merkle diff and snapshot file inspection
+yams add ./dir -r --snapshot-id snap-1 --sync
+yams diff snap-1 snap-2 --format tree          # or --format flat|json, --stats, --include/--exclude, --type
+yams list --snapshot-id snap-1
+yams list path/to/file.cpp --snapshot-id snap-1 --compare-to snap-2
+
+# Fast list discovery & sorting
+yams list --changes --change-window 1h --compact
+yams list --sort size --limit 10 --compact     # --sort name|size|hash, --reverse
+```
+
 ## Multi-Agent Scratchpad State (CAS + TTL)
 
 Keep YAMS's CAS blob store immutable for evidence while using SQLite `BEGIN IMMEDIATE` preconditions for race-free multi-agent coordination:
@@ -269,6 +312,10 @@ yams update --hash <finding-hash> \
   --metadata "status=corroborated" \
   --metadata "corroborators=2" \
   --metadata "corroborated_by=agent-2"
+
+# Update tags by logical name (--latest resolves over daemon IPC) or hash
+yams update --name "board/audit-r1" --latest \
+  --tags verified --remove-tags draft --format json
 
 # Peers list only open findings instead of re-probing already-confirmed ones
 yams list --latest-per-name --format json --show-metadata \
@@ -433,8 +480,8 @@ The MCP server exposes a small composite tool surface.
 
 | Tool | Purpose |
 |------|---------|
-| `query` | Read-only pipeline: `search`, `grep`, `list`, `list_collections`, `list_snapshots`, `graph`, `get`, `status`, `describe` |
-| `execute` | Write batch: `add`, `update`, `delete`, `restore`, `download` |
+| `query` | Read-only pipeline: `search`, `grep`, `list`, `get`, `file_history`, `diff`, `list_collections`, `list_snapshots`, `graph`, `suggest_context`, `semantic_dedupe`, `status`, `stats`, `doctor`, `download_jobs`, `describe` |
+| `execute` | Write batch: `add` (supports `expect_hash` / `if_not_exists` CAS), `update`, `delete`, `restore`, `download`, `graph_ingest`, `graph_remove` |
 | `session` | Session lifecycle: `start`, `stop`, `pin`, `unpin`, `watch` (extensions enabled) |
 | `mcp.echo` | Echo utility |
 
@@ -442,7 +489,8 @@ Notes:
 
 - `query` and `execute` accept arrays (`steps` / `operations`) and run them in order.
 - Each `query.steps[i]` result is available to later steps via `$prev` (e.g., `$prev.results[0].hash`).
-- Use `describe` to discover the parameter schema for an operation at runtime.
+- Use `describe` to discover the live parameter schema for any operation (derived directly from the tool registry).
+- `get` supports `version` (1-based) and `use_session`/`session`; `list` supports `sort_by`, `sort_order`, `changes`, `change_window`, `since`, `metadata_filters`, and type/extension filters; `diff` supports hash pairs (`hash_a`, `hash_b`) and document versions (`name`, `from_version`, `to_version`, `max_bytes`, `context_lines`).
 
 Example (pipeline: search -> get):
 
@@ -493,8 +541,9 @@ yams doctor
 # Repair index
 yams doctor repair --all
 
-# Fix embedding dimensions
+# Fix embedding dimensions (stops daemon safely when recreating vectors.db)
 yams doctor --fix-config-dims
+yams doctor --recreate-vectors --stop-daemon
 ```
 
 ## Environment Variables
@@ -505,4 +554,3 @@ yams doctor --fix-config-dims
 | `YAMS_DAEMON_SOCKET` | Daemon socket path override |
 | `YAMS_LOG_LEVEL` | Logging verbosity |
 | `YAMS_SESSION_CURRENT` | Default session |
-docs/skills/yams/SKILL.md
