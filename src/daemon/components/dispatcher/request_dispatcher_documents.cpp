@@ -2108,6 +2108,34 @@ RequestDispatcher::handleFileHistoryRequest(const FileHistoryRequest& req) {
             spdlog::info("[FileHistory] Collecting version history for: {}", normalizedPath);
             auto historyEntriesRes =
                 metadata::collectDocumentVersionHistory(*appContext.metadataRepo, normalizedPath);
+            if (historyEntriesRes && historyEntriesRes.value().empty()) {
+                // Backward compatibility: callers that canonicalize bare logical names (e.g.
+                // added via --name doc.txt) against cwd send "<cwd>/doc.txt". Fall back ONLY to
+                // bare-name documents whose stored path has no directory component, avoiding
+                // cross-directory basename pollution.
+                const std::filesystem::path normFsPath(normalizedPath);
+                const auto filename = normFsPath.filename().string();
+                if (normFsPath.is_absolute() && !filename.empty() && filename != normalizedPath) {
+                    auto bareRes =
+                        metadata::collectDocumentVersionHistory(*appContext.metadataRepo, filename);
+                    if (bareRes && !bareRes.value().empty()) {
+                        std::vector<metadata::DocumentVersionEntry> bareOnly;
+                        for (auto& entry : bareRes.value()) {
+                            std::string stored = entry.document.filePath;
+                            std::replace(stored.begin(), stored.end(), '\\', '/');
+                            while (stored.size() > 2 && stored[0] == '.' && stored[1] == '/') {
+                                stored.erase(0, 2);
+                            }
+                            if (stored == filename) {
+                                bareOnly.push_back(std::move(entry));
+                            }
+                        }
+                        if (!bareOnly.empty()) {
+                            historyEntriesRes = std::move(bareOnly);
+                        }
+                    }
+                }
+            }
             if (!historyEntriesRes || historyEntriesRes.value().empty()) {
                 spdlog::info("[FileHistory] No documents found for: {}", normalizedPath);
                 response.found = false;
