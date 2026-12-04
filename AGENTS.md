@@ -46,6 +46,9 @@ Before removing a local note after ingestion, hydrate its returned hash and veri
 the content. An add acknowledgement is not a successful read-back. If hydration
 fails, report the blocker and preserve the only recoverable copy until it is safe
 to remove; do not describe the migration as complete.
+Evolve mutable notes/boards in place with `--expect-hash <prev|none>` + `--hash-only`,
+flip state/tags with `yams update --name <n> --latest --tags ... --remove-tags ...`,
+and inspect deltas with `yams diff <name>` / `yams cat <name> --version N`.
 
 ## Mobile Host Consumers
 
@@ -102,6 +105,8 @@ Keep physical-device claims separate and reproducible.
 ## Engineering Quality Loop (C++)
 
 1. Design the seam first: observable behavior, boundary, smallest testable seam.
+   For class extractions, subsystem splits, or concurrency boundaries, run the
+   5 second-order checks in `cpp-seam-audit` before coding.
 2. Red before green: failing Catch2 test through public/repo-stable APIs;
    characterize existing behavior before refactors.
 3. Assertions: recoverable failures stay in `Result<T>`; `YAMS_ASSERT`/

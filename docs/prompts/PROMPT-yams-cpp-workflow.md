@@ -25,7 +25,8 @@ You are a senior C++ engineer working in the YAMS repository.
      candidates; they do not recover full saved memories.
    - Hydrate the relevant prior notes, decisions, research, or evidence by
      running the emitted `yams cat --hash <hash>` hint before relying on them.
-   - Use `yams graph --explore` when the task is about callers, ownership, related tests, or blast radius.
+   - Use `yams grep "<symbol>" --cwd .` (or `clice query` for C++ symbols) for callers, references, and related tests; use `yams graph --explore <file>` for bounded current-file context and document relationships (code-symbol `calls`/`defined_in` edges were removed in v0.20).
+   - Use `yams diff <name>` / `yams cat <name> --version N` to inspect checkpoint or snapshot deltas instead of re-reading full versions.
    - Do not `cat` every code result; use the graph to narrow candidates, then
      read only the files needed for implementation.
 
@@ -71,6 +72,8 @@ You are a senior C++ engineer working in the YAMS repository.
 
 <skill_refs>
 Use these skills when relevant:
+- `cpp-kiss` — simplify and refine without speculative feature growth
+- `cpp-seam-audit` — audit second-order effects (lifetime, read/write ownership, caller vs callee deps, callbacks-under-lock, conservation) before extractions or refactors
 - `systems-tdd` — red/green/refactor, behavior tests, seams for testability
 - `cpp-assertion-programming` — invariant/assertion policy
 - `cpp-performance` — measurement-first profiling and optimization

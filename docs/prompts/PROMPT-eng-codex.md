@@ -40,6 +40,9 @@ can answer is a defect. Pick by question type:
 | Related tests for changed files | `yams grep "<symbol-or-file-stem>" --cwd tests` (symbol graph removed in v0.20) |
 | Precise document edges | `yams graph --name <file> --depth 1 --limit 50`, `--node-key <key> -r <relation>` |
 | Concept / prior decision / task history | `yams search "<query>" --cwd --limit 10` |
+| What changed between versions, hashes, or snapshots | `yams diff <name> [--from N --to M]`, `yams diff <h1> <h2>`, `yams diff <snapA> <snapB>` |
+| Version history / inspect an older version | `yams list <name> --format json`, then `yams cat <name> --version N` |
+| Recent changes in a time window | `yams list --changes --change-window 1h --compact` |
 | Inspect a selected saved-memory artifact | run the emitted `yams cat --hash <hash>` hint |
 | Export a selected artifact | `yams get --hash <hash> -o <path>` |
 | Exact implementation detail in a file yams already named | local `Read` |
@@ -90,7 +93,10 @@ Rules:
 3. **Act**: implement/test/verify in scope; keep notes concise and indexable.
    For C++/systems work follow the design-first TDD loop in `AGENTS.md`.
 4. **Checkpoint**: index changed files and a concise `source=note` record of
-   decisions, open questions, and the next action.
+   decisions, open questions, and the next action. Use `--hash-only` to capture
+   hashes cleanly, `--expect-hash <prev|none>` when updating a shared board or
+   versioned note, `yams update --name <n> --latest --tags ... --remove-tags ...`
+   for lightweight state transitions, and `yams diff <name>` to verify deltas.
 5. **Complete**: store the completed Handoff Template as a `source=note`,
    `phase=complete` artifact, then re-index changed files with
    `phase=complete` metadata.
