@@ -2009,6 +2009,13 @@ public:
         std::vector<std::pair<const metadata::DocumentInfo*, std::string>> pendingKgSyncs;
         pendingKgSyncs.reserve(pendingMetadata.size());
 
+        std::unordered_map<std::string, std::size_t> batchPathCounts;
+        batchPathCounts.reserve(pendingMetadata.size());
+        for (const auto& pending : pendingMetadata) {
+            ++batchPathCounts[metadata::computePathDerivedValues(pending.info.filePath)
+                                  .normalizedPath];
+        }
+
         for (std::size_t idx = 0; idx < pendingMetadata.size(); ++idx) {
             auto& pending = pendingMetadata[idx];
             const auto& inserted = insertedResults[idx];
@@ -2031,11 +2038,16 @@ public:
             auto& response = outcome->value();
             response.documentId = inserted.value().documentId;
             const auto& request = requests[pending.requestIndex];
+            const auto normalizedPath =
+                metadata::computePathDerivedValues(pending.info.filePath).normalizedPath;
+            const bool duplicatePathInBatch = batchPathCounts[normalizedPath] > 1;
             bool pathRecordedInline = false;
-            if (!inserted.value().pathSeriesInitialized) {
+            if (!inserted.value().pathSeriesInitialized || duplicatePathInBatch) {
                 std::lock_guard<std::mutex> pathLock(pathVersioningMutexFor(pending.info.filePath));
-                applyStoreVersioning(pending.info, response.documentId,
-                                     inserted.value().insertedNewDocument);
+                if (!inserted.value().pathSeriesInitialized) {
+                    applyStoreVersioning(pending.info, response.documentId,
+                                         inserted.value().insertedNewDocument);
+                }
                 auto pathRes = ctx_.metadataRepo->recordDocumentPath(
                     pending.info, response.documentId, pending.pathMetadata);
                 if (!pathRes) {

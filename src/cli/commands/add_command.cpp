@@ -517,6 +517,10 @@ public:
                                             "Stdin '-' cannot be combined with other paths"};
                         }
                     }
+                    if (!yams::common::trimCopy(documentName_).empty()) {
+                        co_return Error{ErrorCode::InvalidArgument,
+                                        "--name cannot be used when adding multiple files"};
+                    }
                 }
 
                 SpinnerThread daemonSpinner;
@@ -788,6 +792,10 @@ public:
                 if (hasUnsupportedControlChars(sanitizedName)) {
                     co_return Error{ErrorCode::InvalidArgument,
                                     "Document name contains unsupported control characters"};
+                }
+                if (!sanitizedName.empty() && singleFiles.size() > 1) {
+                    co_return Error{ErrorCode::InvalidArgument,
+                                    "--name cannot be used when adding multiple files"};
                 }
 
                 // Build batch of AddOptions for single files
@@ -1169,6 +1177,10 @@ private:
             paths.push_back(legacyTargetPath_);
         } else {
             paths.push_back(std::filesystem::path("-"));
+        }
+        if (!yams::common::trimCopy(documentName_).empty() && paths.size() > 1) {
+            return Error{ErrorCode::InvalidArgument,
+                         "--name cannot be used when adding multiple files"};
         }
 
         if (cli_->getJsonOutput()) {

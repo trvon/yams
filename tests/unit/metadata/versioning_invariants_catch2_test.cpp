@@ -940,3 +940,59 @@ TEST_CASE("Mixing inline/stdin and file-backed stores under the same explicit --
         CHECK(histRes.value()[1].document.sha256Hash == v2.value().hash);
     }
 }
+
+TEST_CASE("storeBatch with duplicate explicit --name versions items sequentially",
+          "[versioning][batch][metadata][catch2]") {
+    VersioningHarness h;
+
+    const std::string key = "r25/batch-shared";
+    const auto fileA = h.testDir / "batch_a.md";
+    const auto fileB = h.testDir / "batch_b.md";
+    {
+        std::ofstream out(fileA, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        out << "batch v1 payload\n";
+    }
+    {
+        std::ofstream out(fileB, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        out << "batch v2 payload\n";
+    }
+
+    StoreDocumentRequest req1;
+    req1.path = fileA.string();
+    req1.name = key;
+    req1.mimeType = "text/plain";
+    req1.noEmbeddings = true;
+
+    StoreDocumentRequest req2;
+    req2.path = fileB.string();
+    req2.name = key;
+    req2.mimeType = "text/plain";
+    req2.noEmbeddings = true;
+
+    auto results = h.docService->storeBatch({req1, req2});
+    REQUIRE(results.size() == 2);
+    REQUIRE(results[0].has_value());
+    REQUIRE(results[1].has_value());
+    CHECK(results[0].value().hash != results[1].value().hash);
+    CHECK(results[0].value().documentId != results[1].value().documentId);
+
+    h.assertAllInvariants({{key, {{1, "batch v1 payload\n"}, {2, "batch v2 payload\n"}}}}, {key});
+
+    const auto heads = h.queryPathHeads();
+    REQUIRE(heads.count(key) == 1);
+    CHECK_FALSE(heads.at(key).deleted);
+    CHECK(heads.at(key).revision == 2);
+    CHECK(heads.at(key).documentId == results[1].value().documentId);
+
+    RetrieveDocumentRequest getReq;
+    getReq.name = key;
+    getReq.includeContent = true;
+    getReq.raw = true;
+    auto got = h.docService->retrieve(getReq);
+    REQUIRE(got.has_value());
+    REQUIRE(got.value().document.has_value());
+    REQUIRE(got.value().document->content.has_value());
+    CHECK(*got.value().document->content == "batch v2 payload\n");
+}

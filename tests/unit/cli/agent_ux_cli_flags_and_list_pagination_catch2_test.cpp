@@ -674,3 +674,22 @@ TEST_CASE("Mixing stdin add and file add with the same --name shares one version
     CHECK(listJson["documents"][0].at("name") == logicalName);
     CHECK(listJson["documents"][0].at("hash") == v2Hash);
 }
+
+TEST_CASE("yams add rejects --name when adding multiple files", "[cli][add][catch2]") {
+    TempCliWorkspace ws;
+    const auto fileA = ws.writeFile("fileA.md", "alpha\n");
+    const auto fileB = ws.writeFile("fileB.md", "beta\n");
+
+    std::ostringstream errBuf;
+    auto* prevCerr = std::cerr.rdbuf(errBuf.rdbuf());
+    const auto [rc, out] = [&]() {
+        auto result = runCli({"yams", "--data-dir", ws.dataDir.string(), "add", fileA.string(),
+                              fileB.string(), "--name", "shared/doc", "--no-embeddings"});
+        std::cerr.rdbuf(prevCerr);
+        return result;
+    }();
+    const std::string combined = out + errBuf.str();
+    INFO(combined);
+    CHECK(rc != 0);
+    CHECK(combined.find("--name") != std::string::npos);
+}

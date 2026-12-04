@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -1191,6 +1192,8 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
 
             std::vector<InsertDocumentWithMetadataResult> perDoc;
             perDoc.reserve(items.size());
+            std::unordered_set<std::string> seenBatchPaths;
+            seenBatchPaths.reserve(items.size());
 
             for (auto& item : items) {
                 std::vector<repository::MetadataWriteEntry> metadataWrites;
@@ -1207,13 +1210,20 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                     YAMS_TRY(mergeExistingDocumentExpiresAt(db, docId, item.info));
                 }
 
+                const auto itemDerived = computePathDerivedValues(item.info.filePath);
+                const bool seenEarlierInBatch =
+                    !seenBatchPaths.insert(itemDerived.normalizedPath).second;
+
                 bool pathSeriesInitialized = false;
                 int64_t initialSeriesVersion = 1;
                 if (insertedNewDocument && item.initializePathSeriesInTransaction) {
-                    YAMS_TRY_UNWRAP(hasPriorPath,
-                                    hasOtherDocumentAtPath(db, item.info.filePath, docId));
+                    bool hasPriorPath = seenEarlierInBatch;
+                    if (!hasPriorPath) {
+                        YAMS_TRY_UNWRAP(hasOther,
+                                        hasOtherDocumentAtPath(db, item.info.filePath, docId));
+                        hasPriorPath = hasOther;
+                    }
                     if (!hasPriorPath && hasDocumentPaths_) {
-                        const auto itemDerived = computePathDerivedValues(item.info.filePath);
                         YAMS_TRY_UNWRAP(headRevStmt,
                                         db.prepareCached("SELECT revision FROM document_path_heads "
                                                          "WHERE file_path = ? LIMIT 1"));
