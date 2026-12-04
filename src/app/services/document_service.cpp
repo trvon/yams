@@ -1,6 +1,7 @@
 #include <yams/app/services/services.hpp>
 #include <yams/common/fs_utils.h>
 #include <yams/common/hash_predicates.h>
+#include <yams/common/string_utils.h>
 #include <yams/common/time_utils.h>
 #include <yams/core/assert.hpp>
 #include <yams/core/checked_arithmetic.h>
@@ -814,13 +815,18 @@ buildDocumentInfo(const StoreDocumentRequest& req, const std::string& usePath,
                 p = std::move(canonical);
             }
         }
-        info.filePath = p.string();
-        // Use explicit name if provided, otherwise derive from path
-        if (!req.name.empty()) {
-            info.fileName = req.name;
-            std::filesystem::path np = req.name;
+        // When an explicit logical name is provided, use it as the canonical filePath
+        // (matching stdin/inline adds) so series_key, document_path_heads, is_latest,
+        // CAS, list --latest-per-name, diff, and cat --version share a single series.
+        // Keep `p` as the real filesystem path for fileSize and FileTypeDetector below.
+        const std::string trimmedName = yams::common::trimCopy(req.name);
+        if (!trimmedName.empty()) {
+            info.filePath = trimmedName;
+            info.fileName = trimmedName;
+            std::filesystem::path np = trimmedName;
             info.fileExtension = np.extension().string();
         } else {
+            info.filePath = p.string();
             info.fileName = p.filename().string();
             info.fileExtension = p.extension().string();
         }

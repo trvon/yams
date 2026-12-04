@@ -147,7 +147,7 @@ MCPServer::handleStoreDocument(const MCPStoreDocumentRequest& req) {
 
     // Resolve path: prefer explicit path; else treat name as path if it points to a file
     std::string candidatePath = req.path;
-    std::string resolvedName;
+    bool nameResolvedAsPath = false;
     if (candidatePath.empty() && !req.name.empty()) {
         std::string tmp = req.name;
         if (!tmp.empty()) {
@@ -179,11 +179,7 @@ MCPServer::handleStoreDocument(const MCPStoreDocumentRequest& req) {
             }
             if (fs::exists(p, ec) && fs::is_regular_file(p, ec)) {
                 candidatePath = p.string();
-                try {
-                    resolvedName = p.filename().string();
-                } catch (...) {
-                    spdlog::debug("Unable to derive a filename from '{}'", p.string());
-                }
+                nameResolvedAsPath = true;
             }
         }
     }
@@ -248,7 +244,9 @@ MCPServer::handleStoreDocument(const MCPStoreDocumentRequest& req) {
         aopts.path = std::move(_p);
     }
     aopts.content = req.content;
-    aopts.name = resolvedName.empty() ? req.name : resolvedName;
+    // When req.name was resolved to an existing filesystem path, leave aopts.name empty so
+    // buildDocumentInfo preserves the full canonical filePath and derives fileName from it.
+    aopts.name = nameResolvedAsPath ? std::string{} : req.name;
     aopts.mimeType = req.mimeType;
     aopts.disableAutoMime = req.disableAutoMime;
     aopts.noEmbeddings = req.noEmbeddings || !modelReadyFlag;

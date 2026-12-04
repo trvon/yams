@@ -1524,7 +1524,8 @@ private:
         // Build service request
         app::services::StoreDocumentRequest req;
         req.content = content;
-        req.name = documentName_.empty() ? "stdin" : documentName_;
+        const auto trimmedName = yams::common::trimCopy(documentName_);
+        req.name = trimmedName.empty() ? "stdin" : trimmedName;
         req.tags = tags_;
         req.noEmbeddings = noEmbeddings_;
         req.collection = collection_;
@@ -1591,6 +1592,10 @@ private:
         // Build service request
         app::services::StoreDocumentRequest req;
         req.path = filePath.string();
+        const auto trimmedName = yams::common::trimCopy(documentName_);
+        if (!trimmedName.empty()) {
+            req.name = trimmedName;
+        }
         req.tags = tags_;
         req.noEmbeddings = noEmbeddings_;
         req.collection = collection_;

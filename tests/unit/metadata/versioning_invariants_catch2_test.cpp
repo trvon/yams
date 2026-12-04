@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -87,6 +88,25 @@ struct VersioningHarness {
         StoreDocumentRequest req;
         req.name = key;
         req.content = content;
+        req.mimeType = "text/plain";
+        req.noEmbeddings = true;
+        req.expectHash = std::move(expectHash);
+        return docService->store(req);
+    }
+
+    Result<StoreDocumentResponse>
+    storeFileWithName(const std::string& fileName, const std::string& key,
+                      const std::string& content,
+                      std::optional<std::string> expectHash = std::nullopt) {
+        const auto filePath = testDir / fileName;
+        {
+            std::ofstream out(filePath, std::ios::binary | std::ios::trunc);
+            REQUIRE(out.good());
+            out << content;
+        }
+        StoreDocumentRequest req;
+        req.path = filePath.string();
+        req.name = key;
         req.mimeType = "text/plain";
         req.noEmbeddings = true;
         req.expectHash = std::move(expectHash);
@@ -822,4 +842,101 @@ TEST_CASE("Alias resolveNameToHash returns path head after prune and same-second
     CHECK(*got.value().document->content == payloadB);
 
     h.assertAllInvariants({}, {keyA, keyB});
+}
+
+TEST_CASE("Mixing inline/stdin and file-backed stores under the same explicit --name shares one "
+          "series",
+          "[versioning][series_clone][metadata][catch2]") {
+    VersioningHarness h;
+
+    SECTION("Inline/stdin v1 followed by file-backed v2 with same --name") {
+        const std::string key = "r25/finding-foo";
+        auto v1 = h.storeContent(key, "v1 canonical\n");
+        REQUIRE(v1.has_value());
+
+        // Stale CAS from file-backed add must reject with Conflict against inline v1.
+        auto staleCas = h.storeFileWithName("other.md", key, "v2 injected\n", std::string(64, '0'));
+        REQUIRE_FALSE(staleCas.has_value());
+        CHECK(staleCas.error().code == ErrorCode::Conflict);
+
+        // Matching CAS from file-backed add against inline v1 must succeed and advance to v2.
+        auto v2 = h.storeFileWithName("other.md", key, "v2 injected\n", v1.value().hash);
+        REQUIRE(v2.has_value());
+        CHECK(v2.value().hash != v1.value().hash);
+
+        h.assertAllInvariants({{key, {{1, "v1 canonical\n"}, {2, "v2 injected\n"}}}}, {key});
+
+        // Verify list(latestPerName = true) returns exactly 1 row for key at v2.
+        ListDocumentsRequest listReq;
+        listReq.latestPerName = true;
+        auto listRes = h.docService->list(listReq);
+        REQUIRE(listRes.has_value());
+        REQUIRE(listRes.value().documents.size() == 1);
+        CHECK(listRes.value().documents[0].name == key);
+        CHECK(listRes.value().documents[0].hash == v2.value().hash);
+
+        // Verify retrieve(name) returns v2 bytes.
+        RetrieveDocumentRequest getReq;
+        getReq.name = key;
+        getReq.includeContent = true;
+        getReq.raw = true;
+        auto got = h.docService->retrieve(getReq);
+        REQUIRE(got.has_value());
+        REQUIRE(got.value().document.has_value());
+        REQUIRE(got.value().document->content.has_value());
+        CHECK(*got.value().document->content == "v2 injected\n");
+
+        // Verify collectDocumentVersionHistory returns [v1, v2] in one series.
+        auto histRes = collectDocumentVersionHistory(*h.repo, key);
+        REQUIRE(histRes.has_value());
+        REQUIRE(histRes.value().size() == 2);
+        CHECK(histRes.value()[0].version == 1);
+        CHECK(histRes.value()[0].document.sha256Hash == v1.value().hash);
+        CHECK(histRes.value()[1].version == 2);
+        CHECK(histRes.value()[1].document.sha256Hash == v2.value().hash);
+    }
+
+    SECTION("File-backed v1 followed by inline/stdin v2 with same --name") {
+        const std::string key = "r25/finding-bar";
+        auto v1 = h.storeFileWithName("first.md", key, "v1 from file\n");
+        REQUIRE(v1.has_value());
+
+        // Stale CAS from inline add must reject with Conflict against file-backed v1.
+        auto staleCas = h.storeContent(key, "v2 from stdin\n", std::string(64, 'f'));
+        REQUIRE_FALSE(staleCas.has_value());
+        CHECK(staleCas.error().code == ErrorCode::Conflict);
+
+        // Matching CAS from inline add against file-backed v1 must succeed and advance to v2.
+        auto v2 = h.storeContent(key, "v2 from stdin\n", v1.value().hash);
+        REQUIRE(v2.has_value());
+        CHECK(v2.value().hash != v1.value().hash);
+
+        h.assertAllInvariants({{key, {{1, "v1 from file\n"}, {2, "v2 from stdin\n"}}}}, {key});
+
+        ListDocumentsRequest listReq;
+        listReq.latestPerName = true;
+        auto listRes = h.docService->list(listReq);
+        REQUIRE(listRes.has_value());
+        REQUIRE(listRes.value().documents.size() == 1);
+        CHECK(listRes.value().documents[0].name == key);
+        CHECK(listRes.value().documents[0].hash == v2.value().hash);
+
+        RetrieveDocumentRequest getReq;
+        getReq.name = key;
+        getReq.includeContent = true;
+        getReq.raw = true;
+        auto got = h.docService->retrieve(getReq);
+        REQUIRE(got.has_value());
+        REQUIRE(got.value().document.has_value());
+        REQUIRE(got.value().document->content.has_value());
+        CHECK(*got.value().document->content == "v2 from stdin\n");
+
+        auto histRes = collectDocumentVersionHistory(*h.repo, key);
+        REQUIRE(histRes.has_value());
+        REQUIRE(histRes.value().size() == 2);
+        CHECK(histRes.value()[0].version == 1);
+        CHECK(histRes.value()[0].document.sha256Hash == v1.value().hash);
+        CHECK(histRes.value()[1].version == 2);
+        CHECK(histRes.value()[1].document.sha256Hash == v2.value().hash);
+    }
 }
