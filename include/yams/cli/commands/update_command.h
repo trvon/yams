@@ -13,6 +13,10 @@ namespace yams {
 namespace api {
 class IContentStore; // Forward declaration
 }
+namespace daemon {
+struct UpdateDocumentRequest;
+struct UpdateDocumentResponse;
+} // namespace daemon
 } // namespace yams
 
 namespace yams::cli {
@@ -54,6 +58,8 @@ public:
     void parseArguments(const std::vector<std::string>& args);
 
 private:
+    Result<yams::daemon::UpdateDocumentRequest> buildUpdateDocumentRequest() const;
+    Result<void> renderUpdateResponse(const yams::daemon::UpdateDocumentResponse& resp) const;
     Result<void> executeLocal();
     void emitConflictJsonIfNeeded(const Error& err) const;
     YamsCLI* cli_ = nullptr;

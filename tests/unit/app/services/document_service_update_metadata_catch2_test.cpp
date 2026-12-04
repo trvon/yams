@@ -176,11 +176,11 @@ TEST_CASE("DocumentService non-atomic metadata updates use batch-compatible sema
     auto tags = fixture.metadataRepo->getDocumentTags(documentId);
     REQUIRE((tags));
     CHECK((std::find(tags.value().begin(), tags.value().end(), "fresh") != tags.value().end()));
+    CHECK((std::find(tags.value().begin(), tags.value().end(), "test") == tags.value().end()));
 
     auto removedTag = fixture.metadataRepo->getMetadata(documentId, "tag:test");
     REQUIRE((removedTag));
-    REQUIRE((removedTag.value().has_value()));
-    CHECK((removedTag.value()->asString().empty()));
+    CHECK_FALSE((removedTag.value().has_value()));
 }
 
 TEST_CASE("DocumentService CAS store, TTL, expectMetadata, and latestPerName",
