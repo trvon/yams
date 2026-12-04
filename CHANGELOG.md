@@ -1,139 +1,32 @@
 # Changelog
 
-## Unreleased
-
-### Added
-
-* **cli:** shared text-output budgets, compact retrieval, inclusive content slices, and global grep result caps. See [bounded CLI retrieval](docs/cli-retrieval.md).
-* **cli:** Git-worktree freshness checks and incremental ingestion with exact path retirement, preserving shared content and graph history. Older daemons fail closed on the distinct unlink operation.
-
-### Fixed
-
-* **daemon:** `daemon start` with `--socket` or `--data-dir` no longer stops or takes over a daemon serving another store. The explicit socket wins over config and discovery; the PID file and log follow a non-default socket or data dir (new `daemon start --log-file`); start refuses, naming both data dirs, when the target socket belongs to another store.
-* **retrieval:** apply basename and location-metadata filters before pagination; retain distinct current locations for shared-content grep candidates and enforce worktree scope after FTS/semantic projection.
-
 ## [0.25.0](https://github.com/trvon/yams/compare/v0.24.0...v0.25.0) (2026-12-04)
 
-
 ### Added
 
-* **agent-ux:** return head state on CAS conflicts and wait/retry on daemon cold start ([c671f87](https://github.com/trvon/yams/commit/c671f870d15cd8554e2030c7b5f1b60767c785cb))
-* **cas,daemon:** return head state on CAS conflicts and wait/retry on daemon cold start ([9eb1383](https://github.com/trvon/yams/commit/9eb138358718ddd355930e2649d48a1dfbe709cd))
-* **cli:** unify --format json, add --hash-only, shared -m parsing, and list pagination ([83feba4](https://github.com/trvon/yams/commit/83feba4476f2a748fb07c6dc6ee7340d2b2e069a))
-* **diff,cli,mcp:** Myers unified diff engine, document/version diffing, fuzz target, and invariants ([ff83cfa](https://github.com/trvon/yams/commit/ff83cfa49122a6d02c90566fbbf66561e0a45cad))
-* **diff:** add Myers unified diff engine, document/version diff CLI, MCP diff, and fuzz target ([803dae4](https://github.com/trvon/yams/commit/803dae4ddb30427e4c30d279eecf22d244387bb1))
-* **mcp:** add CAS add, file_history, unified diff, and list filter parity ([dd961ec](https://github.com/trvon/yams/commit/dd961ec235eac2c5348fda6a41797bd883828be0))
-* **mcp:** add CAS add, file_history, unified diff, and list filter parity ([d5a2129](https://github.com/trvon/yams/commit/d5a21296ea87a5a5ebd6e97c6b74b615e4ae4c94))
-* **metadata,cli,daemon:** add atomic CAS, TTL expiry, and latest-per-name queries to existing commands ([f89043f](https://github.com/trvon/yams/commit/f89043fe4d8e68703db58abd0ea6870d87d3d48a))
-* **metadata,cli:** add document TTL, CAS add/update, and latest-per-name list ([2e071d3](https://github.com/trvon/yams/commit/2e071d3838a33ebb6d1b36e883d848fcf27a8168))
-* **mobile:** activate in-process Simeon embeddings and mobile SQLite/Zstd tuning ([0f09b0a](https://github.com/trvon/yams/commit/0f09b0afb94147c1728122f45a2eb6a20975abee))
-* **mobile:** activate in-process Simeon embeddings and vector search ([f801a29](https://github.com/trvon/yams/commit/f801a299ad706c49304a9d2ecaf937a3f6113bcb))
-* **snapshot,cli,mcp:** wire Merkle snapshot trees, list/cat flags, and MCP get session/version ([5092767](https://github.com/trvon/yams/commit/5092767f12c53f66b8dca6bb3b02cf16f4b4c6dc))
-* **snapshot,cli,mcp:** wire Merkle snapshot trees, list/cat flags, and MCP get session/version ([258d2b6](https://github.com/trvon/yams/commit/258d2b6ebbd2f455f5912ae91d5e27c2fd91f40a))
-
-
-### Fixed
-
-* **api:** clamp empty storeBytes refcount size to &gt;= 1 to satisfy block_size &gt; 0 ([a9ec7bb](https://github.com/trvon/yams/commit/a9ec7bb0ec6ce3c4f9deca9136a1049c43209ac5))
-* **ci,docs:** fix metadata/path-tree/alias-delete tests and document scratchpad CAS+TTL skill ([7c6ff27](https://github.com/trvon/yams/commit/7c6ff27f52d83f1907afea203991d2ea19350c26))
-* **ci:** isolate embedded CLI socket env and deduplicate canonical graph sibling paths ([4d0931f](https://github.com/trvon/yams/commit/4d0931f2d362a25cabb92187db27f9c3077c79de))
-* **ci:** isolate embedded CLI socket env and deduplicate canonical graph sibling paths ([d8dbbe3](https://github.com/trvon/yams/commit/d8dbbe3184e577a29d13bb1d208922023e5f52fe))
-* **ci:** resolve file history, snapshot diff test, and concurrent versioning failures ([fefb0fa](https://github.com/trvon/yams/commit/fefb0fa5bb98fae6f92c5aa90387e253f7be29a3))
-* **ci:** resolve file history, snapshot diff test, and concurrent versioning failures ([d732064](https://github.com/trvon/yams/commit/d732064026ce306283d76dae5b970185cab8c009))
-* **cli,service:** fix update --name executor hang and --tags/--remove-tags persistence ([c3ce3bf](https://github.com/trvon/yams/commit/c3ce3bf6c50b0e1d469a975663f6ee9520c1d2cb))
-* **cli,service:** fix update --name executor hang and --tags/--remove-tags persistence ([f0e449f](https://github.com/trvon/yams/commit/f0e449f12f35a32a5589cc5fcaccf9efb464b967))
-* **cli,storage:** parse comma-separated k=v pairs in yams update --metadata/--expect-meta and retry Windows share violations on atomic replace ([dd7f077](https://github.com/trvon/yams/commit/dd7f07739c75abb2735aa27a5028c75d6f278d3d))
-* **cli,storage:** parse comma-separated update metadata and retry Windows atomic replace ([a25a340](https://github.com/trvon/yams/commit/a25a3403fa9ee0019b61c435d7607e94fc3680c3))
-* **cli:** skip eager KG healthCheck on CLI storage initialization ([9c0397c](https://github.com/trvon/yams/commit/9c0397c792a4db8e0388407e63c29955d30a6cd8))
-* **cli:** skip eager KG healthCheck on CLI storage initialization ([afb2961](https://github.com/trvon/yams/commit/afb2961d27740ffbe2c2f28a4185ae35b0940f8f))
-* **cli:** surface vector dim mismatch in status and honor --stop-daemon in doctor ([ec640a2](https://github.com/trvon/yams/commit/ec640a281d18ebf1a2dff8e58a21818b0d9a02b2))
-* **cli:** surface vector dim mismatch in status and honor --stop-daemon in doctor ([ef2433b](https://github.com/trvon/yams/commit/ef2433beadb5b152580af9d7879f68bc677d5cfd))
-* **daemon,bench:** publish lexical delta on FTS5 batch commit and wait for title stage drain ([61e1b4e](https://github.com/trvon/yams/commit/61e1b4e73de2b98f5bd57f94609e3e9075b4a328))
-* **daemon,bench:** publish lexical delta on FTS5 batch commit and wait for title stage drain ([f3d7473](https://github.com/trvon/yams/commit/f3d74738d6548176955f760661752156d59e857e))
-* **daemon,ci:** avoid WriteCoordinator single-conn deadlock and enable vectors in mobile CI ([3753023](https://github.com/trvon/yams/commit/3753023ad76bdb6df619eb726eb8ad23a06b623c))
-* **daemon,storage:** address PR 658 review findings, fix CI, and enable title/entity poller batching ([564fc25](https://github.com/trvon/yams/commit/564fc257a6a8705a5f09f9a273c8e49fcbad37d1))
-* **daemon,storage:** use pollerIdleWait on empty batch pollers and clean up PR 658 review nits ([37d0ac6](https://github.com/trvon/yams/commit/37d0ac63c10e8e7a1b786552e16459dee770edcf))
-* **daemon:** address Phase 3 PR 1 review findings on test wiring, FTS5 backoff, and fatal error counts ([9349c67](https://github.com/trvon/yams/commit/9349c6711f5c1fbb68ecf1c44ca1985c81ce2265))
-* **daemon:** fix poller idle wait call and TitleExtractionJob::documentId field ([69fe675](https://github.com/trvon/yams/commit/69fe67572b05cad66f405a5e005dd161e903e781))
-* **daemon:** fix RepairService dry-run purity, scan shutdown safety, and health probe gaps ([feb3dc8](https://github.com/trvon/yams/commit/feb3dc8d8fb378fa2cb830ba9d7cdda77ecfc556))
-* **daemon:** gate batch drain on limiter acquisition and serialize stageSpawned_ under lifecycleMutex_ ([70780ff](https://github.com/trvon/yams/commit/70780ff528e1299b3ccbfc12268f0c6de7def1f3))
-* **daemon:** guarantee &gt;=1 concurrency floor for active PostIngestQueue stages ([73133cc](https://github.com/trvon/yams/commit/73133cc189a484a7e28eb7597653a2fc3dff27aa))
-* **daemon:** guard PostIngestQueue concurrency floor by stage active mask ([3bae42d](https://github.com/trvon/yams/commit/3bae42da21dac277703aef3143ca698979938fd7))
-* **daemon:** harden PostIngestQueue, IngestService, and poller drain/shutdown safety ([3d6e1d3](https://github.com/trvon/yams/commit/3d6e1d3ee245973762e7d8019a531d766ad97774))
-* **daemon:** offload sync add to WorkCoordinator, enqueue PostIngestQueue, and defer requestExecutor destruction past Phase 5 ([8e8feb7](https://github.com/trvon/yams/commit/8e8feb796376d6d7cdd287d342cc4da99f85a9cf))
-* **daemon:** offload sync add to WorkCoordinator, enqueue PostIngestQueue, and defer requestExecutor destruction past Phase 5 ([e561fdd](https://github.com/trvon/yams/commit/e561fddaf248db65e4b90aac4e1c9adddc55ac3f))
-* **daemon:** wire WAL checkpoint callbacks dynamically and enable optimizeDb in --all and cold repair ([f11a4fb](https://github.com/trvon/yams/commit/f11a4fb81c462748829cfb84f4f3e63f44379146))
-* **mcp:** address Copilot review comments on diff deduplication, hunk bounds, and basename disambiguation ([bdece90](https://github.com/trvon/yams/commit/bdece907cc34ba0c6ea29577a073efb716c53259))
-* **metadata,daemon:** harden SQLite pool, rollback, FTS fallback, and KGWriteBuffer safety ([3555bf0](https://github.com/trvon/yams/commit/3555bf0778010ebb454fd4fd7e08ead4e5f1a4ae))
-* **metadata,search:** restrict hasAdvancedFts5Operators columns, fail-closed fuzzySearch, and wrap session delete tx ([7f9329c](https://github.com/trvon/yams/commit/7f9329cfdc4f32ec8e182f79b0a03b1d97a36e4c))
-* **metadata,tests:** bound WAL checkpoint pool acquire timeout and use AssumeReady in StubPruneMetadataRepository ([d40a6a7](https://github.com/trvon/yams/commit/d40a6a7b0f960d3e19d28a680a7041d9d4b3abb5))
-* **metadata,tests:** bound WAL checkpoint pool acquire timeout and use AssumeReady in StubPruneMetadataRepository ([fecdc32](https://github.com/trvon/yams/commit/fecdc32902f05518288a8fac3c13d85540413eae))
-* **metadata:** cast expiresAt epoch count to int64_t for Android NDK ([4686ec4](https://github.com/trvon/yams/commit/4686ec4476a10a9b64ca20e4cb1f88a6e4ed5e6a))
-* **metadata:** cast expiresAt epoch count to int64_t for Android NDK LP64 ([61795e3](https://github.com/trvon/yams/commit/61795e37a0526abf44f44561b3b72275a80e7241))
-* **metadata:** dereference CachedStatement in deleteDocumentsBatch FTS cleanup ([9dd538c](https://github.com/trvon/yams/commit/9dd538cf5097f0316f19a4ee2a9a810c6f62bd9a))
-* **metadata:** interrupt before setting returned_ in shutdown and drop duplicate rollbacks ([61c1848](https://github.com/trvon/yams/commit/61c1848e2f1d11c0f759e747f49903eeaf8cc72c))
-* **mobile:** enforce SQLite RAM/WAL caps, bound string view pool, and expand ABI tests ([6884fb1](https://github.com/trvon/yams/commit/6884fb1ee93d0f80f43fcd2c8c1c3c3d5c56ba07))
-* **mobile:** enforce SQLite RAM/WAL caps, bound string view pool, and expand ABI tests ([54e6419](https://github.com/trvon/yams/commit/54e6419f12be924c2aa86bb23fc843e011db8f1c))
-* **repair,cli,vector:** fix vector schema/embedding/path-tree repair and CLI repair safety ([21cec5d](https://github.com/trvon/yams/commit/21cec5dfaeb00c1d624c44588e6fea82304ce193))
-* **repair,cli,vector:** fix vector schema/embedding/path-tree repair and CLI repair safety ([f0f800d](https://github.com/trvon/yams/commit/f0f800d6137a44078af8391cf21894ebb35077db))
-* **repair,kg:** decode CNRK-compressed manifests in chunks repair and use rowid cursor for KG orphan cleanup ([1ea0fd4](https://github.com/trvon/yams/commit/1ea0fd473a1aef773f8f9f8817162700627f7062))
-* **repair,kg:** decode CNRK-compressed manifests in chunks repair and use rowid cursor for KG orphan cleanup ([12ef9f1](https://github.com/trvon/yams/commit/12ef9f1476b729e51512da4cee809df62510dd81))
-* **repair,vector:** address Phase 3 PR 3 review nits on batchSize progress, exists error_code, and dim==0 check ([6d5724e](https://github.com/trvon/yams/commit/6d5724ee04836f9fc870bac2c655e98bcd8f36ad))
-* **safety:** fail-closed deletion, GC/store race, TTL merge, and watcher guards ([c2ca8de](https://github.com/trvon/yams/commit/c2ca8dec447a1e35740a6ccc18b1bd56675c0a11))
-* **search,metadata:** fix Bm25Range access in search_lexical_pipeline and path_tree_repair test ([7a010ab](https://github.com/trvon/yams/commit/7a010ab770211781e5b8902ec9feac074e462cf5))
-* **search,metadata:** fix Bm25Range access in search_lexical_pipeline and path_tree_repair test ([caaa3db](https://github.com/trvon/yams/commit/caaa3db23db6fd08420ff59eff85ef0bd4d4af7f))
-* **search:** fix fusion scoring, FTS5 cache invalidation, and orphan vector leakage ([8d1158c](https://github.com/trvon/yams/commit/8d1158cf87da8c57549a9bad29de41d111770ef0))
-* **service:** include process id in inline temp file names ([b49e676](https://github.com/trvon/yams/commit/b49e6761bbf6099d8c08685f9e014787e540d66d))
-* **services,detection:** fix SearchService guards/hydration/filters and GrepService invert/glob/prune bugs ([319385c](https://github.com/trvon/yams/commit/319385cbae6575f416d00ea3d551a09d374a4fdb))
-* **services:** scope SearchExecutionContextGuard around metadataSearch and fix fts_literal_filter stat ([2d69e41](https://github.com/trvon/yams/commit/2d69e41b5568e694d53283330c1fb8f5f40bcf7f))
-* slash-qualified --name resolution, sync default for small/inline writes, and daemon test pool lifetimes ([9907c6e](https://github.com/trvon/yams/commit/9907c6e0683bff20b48971bb9f769b592e65c6c9))
-* **storage,api,services:** fix CAS replace, storeBytes refcounting, and DocumentService bugs ([93826ad](https://github.com/trvon/yams/commit/93826ad8c1877af8bd455a8b08eadf4d33454468))
-* **storage,api:** harden BatchWritePool exception safety, pool sizing, and inlineBytes cleanup ([37ca092](https://github.com/trvon/yams/commit/37ca09262c1a5d9e747833c68f39e263a36b465f))
-* **storage,services:** propagate replace rename errors, override CompressedStorageEngine::replace, and clean doc row on path failure ([4065552](https://github.com/trvon/yams/commit/4065552cb3d9aca56f13fcf2404cf3f8bf69e043))
-* **storage:** address Phase 3 PR 2 review findings on GC dry-run/ChunkNotFound, writer normalization, and rebuild test ([a446e40](https://github.com/trvon/yams/commit/a446e407808e7b9e844302e882e875cc76dab84c))
-* **storage:** enforce CNRK integrity invariants across verify, repair, and doctor ([949e639](https://github.com/trvon/yams/commit/949e63918cd55281775853f9b8a5cd871a165a23))
-* **storage:** fix ReferenceCounter prune/locking/triggers, GarbageCollector safety, and block repair ([5da5c64](https://github.com/trvon/yams/commit/5da5c6424e2784e2d7a3f569d30e2b0c1593d61e))
-* **storage:** manifest-aware ref rebuild and full integrity verification ([3ee1d55](https://github.com/trvon/yams/commit/3ee1d55f5b3f853c80de6dad0c3e3d6ad4441f6e))
-* **storage:** reject malformed CNRK frames, verify read hashes, and harden fsync/SQLite durability ([3ad9b89](https://github.com/trvon/yams/commit/3ad9b89ceeb60d296fe3a49137ab1adaeda59fad))
-* **topology:** return empty shared_ptr instead of nullptr in loadResidentLatest ([47ad4ac](https://github.com/trvon/yams/commit/47ad4ac87b074717111083182ed563b90f907645))
-* **vector,topology:** address review findings on SPQ guard, atomic snapshot refresh, vec0 race, and route NaN checks ([f1270e5](https://github.com/trvon/yams/commit/f1270e54161d7baab78a27072446695ad734205a))
-* **vector,topology:** fix SqliteVecBackend safety, vec0/PQ edge cases, and topology cache coherence ([d7d429e](https://github.com/trvon/yams/commit/d7d429e9b0ad9e4cf909388f99b13cb7f4b6dcd9))
-* **versioning,diff,daemon:** address Copilot review findings and normalize diff hunks ([4ec1efa](https://github.com/trvon/yams/commit/4ec1efa6b4c00c4373bca79d3d781b74df9a686a))
-* **versioning,diff,daemon:** address Copilot review findings and normalize diff hunks ([db32728](https://github.com/trvon/yams/commit/db327284252b2fe19c47408d93965d4a37057646))
-* **versioning:** batch stale is_latest clears and match legacy true values ([ac5b833](https://github.com/trvon/yams/commit/ac5b833889279f4b750d9ee49a37197e08227490))
-* **versioning:** preserve CAS version lineage, full file history, and --version fetch ([4e23a37](https://github.com/trvon/yams/commit/4e23a3790a5a7b7f4457d36f8186d75238c63d5c))
-* **versioning:** resolve exact path heads first and clear prior canonical is_latest on alias ([463e63a](https://github.com/trvon/yams/commit/463e63a6b92c1dde05c8add2e19ef799966fde80))
-* **versioning:** resolve exact path heads first and clear prior canonical is_latest on non-CAS alias ([52195a1](https://github.com/trvon/yams/commit/52195a1cd5b16d8640163adbd30df5f86e8563bf))
-
+* **diff,cli,mcp:** linear-space Myers unified diff engine (`yams_diff`) powering `yams diff` across document versions (`--from`/`--to`, `--stats`, `--json`, `-U`), hash prefixes, and Merkle snapshot-to-snapshot diffs (`TreeBuilder` wired into directory indexing and KG context), plus MCP `diff` and `file_history` read-only ops (#696, #698, #699, #703).
+* **versioning,cli:** full CAS version lineage (`--expect-hash` / `--if-not-exists`), full `FileHistory` support for slash-qualified logical names, and `--version N` retrieval on `yams cat`, `yams get`, and MCP `get` (#695, #698, #699).
+* **scratchpad,cas,ttl:** atomic CAS/TTL scratchpad coordination (`--if-not-exists`, `--expect-hash`, `--expect-meta`, `--ttl`, `--latest-per-name`), structured CAS conflict head-state JSON (`current_hash`, `current_version`, `current_metadata`), and MCP `add` CAS (`expect_hash`/`if_not_exists`) (#662, #689, #703).
+* **cli:** uniform `--format json` and `--hash-only`, shared comma-aware `-m`/`--expect-meta` parsing, true `yams list` pagination (`total`, `has_more`, `next_offset`, `--compact`), `--sort size|hash|name`, `--changes`/`--change-window`, `--snapshot-id`/`--compare-to`, and `yams cat --format raw|text|json` (#687, #688, #699).
+* **cli:** shared text-output budgets, compact retrieval, inclusive content slices, global grep result caps (see [bounded CLI retrieval](docs/cli-retrieval.md)), and Git-worktree freshness checks with incremental ingestion and exact path retirement.
+* **mobile:** in-process Simeon embeddings and vector search with mobile SQLite WAL/cache bounds and Zstd level-5 tuning (#667).
 
 ### Performance
 
-* **compression:** add zero-recompression passthrough, incompressible fast-skip, atomic stats, and pareto bench ([5326506](https://github.com/trvon/yams/commit/5326506fdd688056fa10ccd29aa378ff59e9273f))
-* **daemon,metadata,topology:** batch KG sync ops, cache SQLite tx statements, and add mid-rebuild pressure checks ([1eef848](https://github.com/trvon/yams/commit/1eef8486b816cb3f519c62ab83c3fcbdaeef52be))
-* **daemon,metadata,topology:** batch KG sync ops, cache SQLite tx statements, and add mid-rebuild pressure checks ([0d6a14e](https://github.com/trvon/yams/commit/0d6a14e3c14c89575b1eff0919c381c09fd0dab2))
-* **daemon,metadata,vector,search:** release idle SQLite caches, flatten resident caches, and pressure-gate concept mining ([38bc292](https://github.com/trvon/yams/commit/38bc292cc7331ef84f7df2287336e90d61c97dec))
-* **daemon,metadata,vector:** eliminate hot-path polling, batch fragmentation, and redundant scans ([0c71232](https://github.com/trvon/yams/commit/0c71232e3be3b46efc0bcbe221466dd7188bed68))
-* **daemon,storage,kg:** fix KG join scan, StorageEngine sync/dir-cache, title batching, vector telemetry order, and SessionWatcher cancel ([476b8b6](https://github.com/trvon/yams/commit/476b8b65b4ce968385d2d0008f4e6fb12bc06df7))
-* **daemon:** release idle SQLite page caches and flatten in-memory index maps ([fb0ebf2](https://github.com/trvon/yams/commit/fb0ebf22855fe3bafc1470eb8329bf42115da3a3))
-* **grep:** trigram-first candidate discovery with indexed documentIds pushdown ([7405093](https://github.com/trvon/yams/commit/7405093b6e566decd33e7186c10e53d37fb4b639))
-* **grep:** use trigram-first candidate discovery before full metadata enumeration ([fc0af42](https://github.com/trvon/yams/commit/fc0af4279e4db6711bd1992ae7f6bdba8a9b1d75))
-* **metadata,daemon:** optimize scratchpad CAS/list, ingest writes, and SessionWatcher deletes ([4050ca9](https://github.com/trvon/yams/commit/4050ca9f9a8178548c22f5d99633e2b7892d6dc7))
-* **metadata,fts5,daemon:** land documents_fts v51 ([#672](https://github.com/trvon/yams/issues/672)) and scratchpad/ingest/watcher optimizations ([#673](https://github.com/trvon/yams/issues/673)) on experimental ([6ff11e2](https://github.com/trvon/yams/commit/6ff11e2181d5db3d5142d8ef51aa01da2aa5fd82))
-* **metadata,list:** push down top-K in documentPathQueryCte, index path heads sort order, and batch path metadata ([bcb6b45](https://github.com/trvon/yams/commit/bcb6b4574a85d6ea2bca483d4b15e5c6bfbe67cd))
-* **metadata,list:** push down top-K in documentPathQueryCte, index path heads sort order, and batch path metadata ([059ae0b](https://github.com/trvon/yams/commit/059ae0bd9594d50205b9819d3d69ec07073c3f0d))
-* **metadata,repair:** transparently Zstd-compress document_content with inline UTF-8 preview (v52) ([52ba444](https://github.com/trvon/yams/commit/52ba444a771d2d4828d9860f542f033264901d11))
-* **metadata:** compress document_content with transparent Zstd and inline preview (v52) ([73b76e0](https://github.com/trvon/yams/commit/73b76e0beeda71c037a4607ea4f3a66a5c3c10ed))
-* **metadata:** migrate documents_fts to contentless_delete FTS5 (v51) ([8ef1c3d](https://github.com/trvon/yams/commit/8ef1c3d18c96759217e18b2058be0b8e645366c7))
-* **mobile:** cap worker pool, bound SQLite WAL/cache, and enable Zstd level 5 ([5d08447](https://github.com/trvon/yams/commit/5d084475fbd7711caa38094ac191c91037333e65))
-* **storage,api:** reuse batch write workers, return stored sizes, and avoid double-reading small files ([910c637](https://github.com/trvon/yams/commit/910c63729ce3f47f87f1cde677015f3d47efae2e))
-* **storage,repair:** gate refs.db audit logging, add drop+recreate prune and incremental vacuum ([a586d17](https://github.com/trvon/yams/commit/a586d17b9aabbd8b90d882545766ddd257107b09))
-* **storage:** gate refs.db audit logging, add drop+recreate prune and incremental vacuum ([9734be1](https://github.com/trvon/yams/commit/9734be1d6a60368f41c77d7eef2dfed2c7d55e92))
-
+* **storage,metadata:** contentless-delete FTS5 (`documents_fts` v51) and transparent Zstd compression with inline previews for `document_content` (v52), plus `refs.db` audit-log gating, drop+recreate prune, and incremental vacuum (#670, #675, #677).
+* **search,grep:** trigram-first candidate discovery with chunked `documentIds` pushdown in `GrepService` (4–12× faster unscoped `yams grep`) and `list` top-K pushdown (#665, #684).
+* **daemon:** idle RSS reduction via SQLite cache release and flat caches, KG batching with topology pressure checks, sync `add` offload to `WorkCoordinator` with `PostIngestQueue` enqueue, and skipping eager `kgStore_->healthCheck()` on CLI startup (#661, #681, #694, #700).
 
 ### Changed
 
-* **daemon:** deduplicate EmbeddingService idle backfill path and guard DaemonMetrics overlay ([72ea211](https://github.com/trvon/yams/commit/72ea21173064fec9368e698fb35e44e7858b211c))
-* **mcp:** split handlers by domain, dedup code-mode schemas, and add transport unit tests ([ce08479](https://github.com/trvon/yams/commit/ce084798538bf11cd84766ee3faeacbd3c6f8003))
+* **mcp:** split monolithic `mcp_server_handlers.cpp` into 4 domain translation units (`query`, `write`, `graph_session`, `ops`), derived code-mode `describeOp` schemas directly from `internalRegistry_`, exposed `suggest_context`/`semantic_dedupe` and full `list` filters, and added socket-free `IClientTransport` handler tests (#702, #703).
+
+### Fixed
+
+* **cli,update:** fixed `yams update --name --latest` executor hang / eager local storage init, forwarded `--tags`/`--remove-tags` in `executeAsync()` with tag counts in JSON output, and deleted removed `tag:<name>` rows from `metadata` with exact tag-delta accounting (#706).
+* **versioning:** fixed alias `resolveNameToHash` to consult `document_path_heads` first, cleared stale `is_latest=true` on prior canonical rows on alias writes, serialized concurrent non-CAS versioning per path, and reconciled path-head revisions after head deletes (#698, #701, #707).
+* **daemon,doctor:** surfaced vector/model dimension mismatches in `yams status`/`daemon status`, added PID-aware `--stop-daemon` to `yams doctor --recreate-vectors`, guarded `requestExecutor_` reset on abandoned-worker shutdown, and fixed `daemon start --socket`/`--data-dir` isolation (#683, #686, #692, #694, #698).
+* **storage,repair,search:** hardened CNRK frame integrity and manifest-aware ref rebuilds, fixed KG orphan cleanup cursor, FTS5 cache invalidation, lexical delta publish on commit, and Windows atomic replace retries (#654, #657, #664, #676).
 
 ## [0.24.0](https://github.com/trvon/yams/compare/v0.23.1...v0.24.0) (2026-11-26)
 
