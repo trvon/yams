@@ -459,6 +459,9 @@ private:
     handleRetrieveDocument(const MCPRetrieveDocumentRequest& req);
     boost::asio::awaitable<Result<MCPListDocumentsResponse>>
     handleListDocuments(const MCPListDocumentsRequest& req);
+    boost::asio::awaitable<Result<MCPFileHistoryResponse>>
+    handleFileHistory(const MCPFileHistoryRequest& req);
+    boost::asio::awaitable<Result<MCPDiffResponse>> handleDiff(const MCPDiffRequest& req);
     boost::asio::awaitable<Result<MCPStatsResponse>> handleGetStats(const MCPStatsRequest& req);
     boost::asio::awaitable<Result<MCPStatusResponse>> handleGetStatus(const MCPStatusRequest& req);
     boost::asio::awaitable<Result<MCPDoctorResponse>> handleDoctor(const MCPDoctorRequest& req);

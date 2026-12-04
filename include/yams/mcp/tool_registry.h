@@ -163,6 +163,8 @@ struct NormalizedAddParams {
     copyAliasIfMissing(params, "no_embeddings", "noEmbeddings");
     copyAliasIfMissing(params, "include", "include_patterns");
     copyAliasIfMissing(params, "exclude", "exclude_patterns");
+    copyAliasIfMissing(params, "expect_hash", "expectHash");
+    copyAliasIfMissing(params, "if_not_exists", "ifNotExists");
 
     if (!hasNonEmptyString(params, "path")) {
         if (hasNonEmptyString(params, "directory_path")) {
@@ -635,6 +637,8 @@ struct MCPStoreDocumentRequest {
     bool noEmbeddings = false;
     std::vector<std::string> tags;
     json metadata;
+    std::optional<std::string> expectHash;
+    bool ifNotExists = false;
     std::string inputError;
 
     static MCPStoreDocumentRequest fromJson(const json& j);
@@ -721,6 +725,11 @@ struct MCPListDocumentsRequest {
     // Session scoping
     bool useSession = true;
     std::string sessionName;
+    // Change tracking & metadata filtering
+    bool changes = false;
+    std::string changeWindow;
+    std::string since;
+    std::map<std::string, std::string> metadataFilters;
 
     static MCPListDocumentsRequest fromJson(const json& j);
     json toJson() const;
@@ -735,6 +744,71 @@ struct MCPListDocumentsResponse {
     std::map<std::string, std::string> listStats;
 
     static MCPListDocumentsResponse fromJson(const json& j);
+    json toJson() const;
+};
+
+// File history DTOs
+struct MCPFileHistoryRequest {
+    using RequestType = MCPFileHistoryRequest;
+
+    std::string filepath;
+
+    static MCPFileHistoryRequest fromJson(const json& j);
+    json toJson() const;
+};
+
+struct MCPFileHistoryResponse {
+    using ResponseType = MCPFileHistoryResponse;
+
+    struct VersionEntry {
+        int64_t version = 0;
+        std::string hash;
+        std::string snapshotId;
+        uint64_t size = 0;
+        int64_t indexed = 0;
+    };
+
+    std::string filepath;
+    bool found = false;
+    uint32_t totalVersions = 0;
+    std::string message;
+    std::vector<VersionEntry> versions;
+
+    static MCPFileHistoryResponse fromJson(const json& j);
+    json toJson() const;
+};
+
+// Unified diff DTOs
+struct MCPDiffRequest {
+    using RequestType = MCPDiffRequest;
+
+    std::string name;
+    std::optional<int64_t> fromVersion;
+    std::optional<int64_t> toVersion;
+    std::string hashA;
+    std::string hashB;
+    int contextLines = 3;
+    int64_t maxBytes = 32768;
+
+    static MCPDiffRequest fromJson(const json& j);
+    json toJson() const;
+};
+
+struct MCPDiffResponse {
+    using ResponseType = MCPDiffResponse;
+
+    std::string mode; // "hash" or "version"
+    json from = json::object();
+    json to = json::object();
+    bool identical = false;
+    bool binary = false;
+    size_t additions = 0;
+    size_t deletions = 0;
+    bool truncated = false;
+    std::string unified;
+    std::vector<json> hunks;
+
+    static MCPDiffResponse fromJson(const json& j);
     json toJson() const;
 };
 

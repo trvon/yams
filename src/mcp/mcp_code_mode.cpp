@@ -254,6 +254,8 @@ json MCPServer::describeOp(const std::string& target) const {
         {"search", {"search", "query", true}},
         {"grep", {"grep", "query", true}},
         {"list", {"list", "query", true}},
+        {"file_history", {"file_history", "query", true}},
+        {"diff", {"diff", "query", true}},
         {"get", {"get", "query", true}},
         {"status", {"status", "query", true}},
         {"list_collections", {"list_collections", "query", true}},
@@ -350,12 +352,13 @@ json MCPServer::describeOp(const std::string& target) const {
 }
 
 json MCPServer::describeAllOps() const {
-    return json{{"query_ops", json::array({"search", "grep", "list", "list_collections",
-                                           "list_snapshots", "suggest_context", "semantic_dedupe",
-                                           "graph", "get", "status", "describe"})},
-                {"execute_ops", json::array({"add", "update", "delete", "restore", "download",
-                                             "graph_ingest", "graph_remove"})},
-                {"session_ops", json::array({"start", "stop", "pin", "unpin", "watch"})}};
+    return json{
+        {"query_ops", json::array({"search", "grep", "list", "file_history", "diff",
+                                   "list_collections", "list_snapshots", "suggest_context",
+                                   "semantic_dedupe", "graph", "get", "status", "describe"})},
+        {"execute_ops", json::array({"add", "update", "delete", "restore", "download",
+                                     "graph_ingest", "graph_remove"})},
+        {"session_ops", json::array({"start", "stop", "pin", "unpin", "watch"})}};
 }
 
 namespace {
@@ -364,6 +367,8 @@ const std::unordered_map<std::string, std::string>& queryOpTable() {
         {"search", "search"},
         {"grep", "grep"},
         {"list", "list"},
+        {"file_history", "file_history"},
+        {"diff", "diff"},
         {"list_collections", "list_collections"},
         {"list_snapshots", "list_snapshots"},
         {"suggest_context", "suggest_context"},
@@ -412,6 +417,22 @@ MCPServer::dispatchPipelineStep(std::string op, json params, std::size_t stepInd
     } else if (op == "list") {
         auto req = MCPListDocumentsRequest::fromJson(params);
         auto result = co_await handleListDocuments(req);
+        if (!result) {
+            fail(result.error().message);
+        } else {
+            step.data = result.value().toJson();
+        }
+    } else if (op == "file_history") {
+        auto req = MCPFileHistoryRequest::fromJson(params);
+        auto result = co_await handleFileHistory(req);
+        if (!result) {
+            fail(result.error().message);
+        } else {
+            step.data = result.value().toJson();
+        }
+    } else if (op == "diff") {
+        auto req = MCPDiffRequest::fromJson(params);
+        auto result = co_await handleDiff(req);
         if (!result) {
             fail(result.error().message);
         } else {

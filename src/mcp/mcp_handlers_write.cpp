@@ -105,6 +105,13 @@ MCPServer::handleStoreDocument(const MCPStoreDocumentRequest& req) {
                         "instead of a 'paths' array."};
     }
 
+    const std::string trimmedExpectHash =
+        req.expectHash.has_value() ? yams::common::trimCopy(*req.expectHash) : std::string{};
+    if (req.ifNotExists && !trimmedExpectHash.empty()) {
+        co_return Error{ErrorCode::InvalidArgument,
+                        "Cannot specify both 'expect_hash' and 'if_not_exists'."};
+    }
+
     auto clientRes = requireDaemonClient();
     if (!clientRes)
         co_return clientRes.error();
@@ -248,6 +255,11 @@ MCPServer::handleStoreDocument(const MCPStoreDocumentRequest& req) {
     aopts.collection = req.collection;
     aopts.snapshotId = req.snapshotId;
     aopts.snapshotLabel = req.snapshotLabel;
+    if (req.ifNotExists) {
+        aopts.expectHash = std::string("none");
+    } else if (!trimmedExpectHash.empty()) {
+        aopts.expectHash = trimmedExpectHash;
+    }
     aopts.recursive = req.recursive;
     aopts.includePatterns = req.includePatterns;
     aopts.excludePatterns = req.excludePatterns;

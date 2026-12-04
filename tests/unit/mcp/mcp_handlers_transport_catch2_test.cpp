@@ -12,6 +12,8 @@
 #include <boost/asio/use_future.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -470,6 +472,25 @@ TEST_CASE("MCP transport: list defaults, sorting, pagination, type filters, and 
         CHECK_FALSE(sent[0].binaryOnly);
     }
 
+    SECTION("list changes, change_window, since, and metadata_filters parity") {
+        auto res =
+            h.callQueryStep("list", json{{"changes", true},
+                                         {"change_window", "7d"},
+                                         {"since", "2026-01-01T00:00:00Z"},
+                                         {"metadata_filters", {{"owner", "mcp"}, {"env", "ci"}}},
+                                         {"use_session", false}});
+        REQUIRE_FALSE(isQueryStepError(res));
+
+        auto sent = h.transport->recordedOf<ListRequest>();
+        REQUIRE(sent.size() == 1);
+        CHECK(sent[0].showChanges);
+        CHECK(sent[0].changeWindow == "7d");
+        CHECK(sent[0].sinceTime == "2026-01-01T00:00:00Z");
+        REQUIRE(sent[0].metadataFilters.size() == 2);
+        CHECK(sent[0].metadataFilters.at("owner") == "mcp");
+        CHECK(sent[0].metadataFilters.at("env") == "ci");
+    }
+
     SECTION("list daemon error") {
         auto res = h.callQueryStep("list", json{{"pattern", "ERR*"}, {"use_session", false}});
         CHECK(isQueryStepError(res));
@@ -517,16 +538,24 @@ TEST_CASE("MCP transport: add inline content, file path, tags/metadata, and erro
     }
 
     SECTION("add by local file path") {
-        auto tmpFile =
-            std::filesystem::temp_directory_path() / "yams_mcp_transport_test_add_file.txt";
+        static std::atomic<uint64_t> counter{0};
+        struct ScopedTempFile {
+            std::filesystem::path path;
+            ~ScopedTempFile() {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        };
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        ScopedTempFile tmp{std::filesystem::temp_directory_path() /
+                           ("yams_mcp_transport_test_add_file_" + std::to_string(stamp) + "_" +
+                            std::to_string(counter.fetch_add(1)) + ".txt")};
         {
-            std::ofstream ofs(tmpFile);
+            std::ofstream ofs(tmp.path);
             ofs << "file content";
         }
-        auto canonicalTmp = std::filesystem::weakly_canonical(tmpFile);
-        auto res = h.callExecuteOp("add", json{{"path", tmpFile.string()}});
-        std::error_code ec;
-        std::filesystem::remove(tmpFile, ec);
+        auto canonicalTmp = std::filesystem::weakly_canonical(tmp.path);
+        auto res = h.callExecuteOp("add", json{{"path", tmp.path.string()}});
 
         REQUIRE_FALSE(isExecuteOpError(res));
         auto sent = h.transport->recordedOf<AddDocumentRequest>();
@@ -537,6 +566,48 @@ TEST_CASE("MCP transport: add inline content, file path, tags/metadata, and erro
     SECTION("add daemon error") {
         auto res = h.callExecuteOp("add", json{{"content", "x"}, {"name", "fail.txt"}});
         CHECK(isExecuteOpError(res));
+    }
+
+    SECTION("add CAS expect_hash, if_not_exists, mutual exclusion, and conflict propagation") {
+        h.transport->on<AddDocumentRequest>([](const AddDocumentRequest& req) -> Result<Response> {
+            if (req.expectHash == "stale_hash") {
+                return Error{ErrorCode::Conflict,
+                             "CAS conflict: current head hash is actual_head_hash"};
+            }
+            AddDocumentResponse resp;
+            resp.hash = "cas_ok_hash";
+            resp.path = req.name;
+            resp.size = req.content.size();
+            resp.documentsAdded = 1;
+            return Response{std::move(resp)};
+        });
+
+        auto withExpect = h.callExecuteOp(
+            "add", json{{"content", "v2"}, {"name", "cas.md"}, {"expect_hash", "prev_hash"}});
+        REQUIRE_FALSE(isExecuteOpError(withExpect));
+
+        auto withIfNotExists = h.callExecuteOp(
+            "add", json{{"content", "v1"}, {"name", "new.md"}, {"if_not_exists", true}});
+        REQUIRE_FALSE(isExecuteOpError(withIfNotExists));
+
+        auto sent = h.transport->recordedOf<AddDocumentRequest>();
+        REQUIRE(sent.size() == 2);
+        CHECK(sent[0].expectHash == "prev_hash");
+        CHECK(sent[1].expectHash == "none");
+
+        // Mutual exclusion rejected before touching daemon
+        auto bothErr = h.callExecuteOp("add", json{{"content", "x"},
+                                                   {"name", "both.md"},
+                                                   {"expect_hash", "abc"},
+                                                   {"if_not_exists", true}});
+        CHECK(isExecuteOpError(bothErr));
+        CHECK(h.transport->recordedOf<AddDocumentRequest>().size() == 2);
+
+        // CAS conflict error from daemon propagates cleanly
+        auto conflict = h.callExecuteOp(
+            "add", json{{"content", "v3"}, {"name", "cas.md"}, {"expect_hash", "stale_hash"}});
+        CHECK(isExecuteOpError(conflict));
+        CHECK(conflict.dump().find("CAS conflict") != std::string::npos);
     }
 }
 
@@ -704,10 +775,9 @@ TEST_CASE("MCP transport: delete_by_name, restore, list_collections, and list_sn
 }
 
 TEST_CASE("MCP transport: status, stats, and doctor", "[mcp][transport][ops]") {
-    TestHarness h;
-
     bool statusFails = false;
     bool daemonReady = true;
+    TestHarness h;
 
     h.transport->on<StatusRequest>([&](const StatusRequest&) -> Result<Response> {
         if (statusFails) {
@@ -971,6 +1041,33 @@ TEST_CASE("MCP code-mode: describeOp schema parity and $prev multi-step pipeline
         CHECK(listProps.contains("text"));
         CHECK(listProps.contains("use_session"));
         CHECK(listProps.contains("session"));
+        CHECK(listProps.contains("changes"));
+        CHECK(listProps.contains("change_window"));
+        CHECK(listProps.contains("since"));
+        CHECK(listProps.contains("metadata_filters"));
+
+        auto addDesc = h.server->testDescribeOp("add");
+        const auto& addProps = addDesc["paramsSchema"]["properties"];
+        CHECK(addProps.contains("expect_hash"));
+        CHECK(addProps.contains("if_not_exists"));
+
+        auto fhDesc = h.server->testDescribeOp("file_history");
+        CHECK(fhDesc["category"] == "query");
+        CHECK(fhDesc["readOnly"] == true);
+        CHECK(fhDesc["paramsSchema"]["properties"].contains("filepath"));
+        CHECK(fhDesc["paramsSchema"]["properties"].contains("name"));
+
+        auto diffDesc = h.server->testDescribeOp("diff");
+        CHECK(diffDesc["category"] == "query");
+        CHECK(diffDesc["readOnly"] == true);
+        const auto& diffProps = diffDesc["paramsSchema"]["properties"];
+        CHECK(diffProps.contains("name"));
+        CHECK(diffProps.contains("from_version"));
+        CHECK(diffProps.contains("to_version"));
+        CHECK(diffProps.contains("hash_a"));
+        CHECK(diffProps.contains("hash_b"));
+        CHECK(diffProps.contains("context_lines"));
+        CHECK(diffProps.contains("max_bytes"));
 
         auto ingestDesc = h.server->testDescribeOp("graph_ingest");
         const auto& ingestProps = ingestDesc["paramsSchema"]["properties"];
@@ -996,14 +1093,22 @@ TEST_CASE("MCP code-mode: describeOp schema parity and $prev multi-step pipeline
                     t["inputSchema"]["properties"]["steps"]["items"]["properties"]["op"]["enum"];
                 bool hasSuggest = false;
                 bool hasDedupe = false;
+                bool hasFileHistory = false;
+                bool hasDiff = false;
                 for (const auto& v : opEnum) {
                     if (v == "suggest_context")
                         hasSuggest = true;
                     if (v == "semantic_dedupe")
                         hasDedupe = true;
+                    if (v == "file_history")
+                        hasFileHistory = true;
+                    if (v == "diff")
+                        hasDiff = true;
                 }
                 CHECK(hasSuggest);
                 CHECK(hasDedupe);
+                CHECK(hasFileHistory);
+                CHECK(hasDiff);
             }
         }
         CHECK(foundQuery);
@@ -1059,5 +1164,305 @@ TEST_CASE("MCP code-mode: describeOp schema parity and $prev multi-step pipeline
         REQUIRE(data["steps"].size() == 2);
         CHECK(data["steps"][1]["result"]["content"] ==
               "# Architecture\nFull content resolved via $prev");
+    }
+}
+
+TEST_CASE("MCP transport: file_history happy path, not-found, and missing-filepath validation",
+          "[mcp][transport][file_history]") {
+    TestHarness h;
+
+    h.transport->on<FileHistoryRequest>([](const FileHistoryRequest& req) -> Result<Response> {
+        FileHistoryResponse resp;
+        resp.filepath = req.filepath;
+        if (req.filepath == "docs/missing.md") {
+            resp.found = false;
+            resp.totalVersions = 0;
+            resp.message = "File not found in index";
+            return Response{std::move(resp)};
+        }
+        resp.found = true;
+        resp.totalVersions = 2;
+        resp.message = "Found 2 version(s)";
+        FileVersion v2;
+        v2.version = 2;
+        v2.hash = "hash_v2_bbbbbbbbbbbb";
+        v2.snapshotId = "snap-2";
+        v2.size = 240;
+        v2.indexedTimestamp = 1700000200;
+        FileVersion v1;
+        v1.version = 1;
+        v1.hash = "hash_v1_aaaaaaaaaaaa";
+        v1.snapshotId = "snap-1";
+        v1.size = 120;
+        v1.indexedTimestamp = 1700000100;
+        resp.versions.push_back(std::move(v2));
+        resp.versions.push_back(std::move(v1));
+        return Response{std::move(resp)};
+    });
+
+    SECTION("multi-version happy path via filepath and name alias") {
+        auto res = h.callQueryStep("file_history", json{{"filepath", "docs/spec.md"}});
+        REQUIRE_FALSE(isQueryStepError(res));
+        auto data = extractData(res);
+        CHECK(data["filepath"] == "docs/spec.md");
+        CHECK(data["found"] == true);
+        CHECK(data["total_versions"] == 2);
+        REQUIRE(data["versions"].size() == 2);
+        CHECK(data["versions"][0]["version"] == 2);
+        CHECK(data["versions"][0]["hash"] == "hash_v2_bbbbbbbbbbbb");
+        CHECK(data["versions"][0]["snapshot_id"] == "snap-2");
+        CHECK(data["versions"][0]["size"] == 240);
+        CHECK(data["versions"][0]["indexed"] == 1700000200);
+        CHECK(data["versions"][1]["version"] == 1);
+
+        auto byName = h.callQueryStep("file_history", json{{"name", "docs/spec.md"}});
+        REQUIRE_FALSE(isQueryStepError(byName));
+        auto sent = h.transport->recordedOf<FileHistoryRequest>();
+        REQUIRE(sent.size() == 2);
+        CHECK(sent[0].filepath == "docs/spec.md");
+        CHECK(sent[1].filepath == "docs/spec.md");
+    }
+
+    SECTION("not-found document returns found=false and empty versions") {
+        auto res = h.callQueryStep("file_history", json{{"filepath", "docs/missing.md"}});
+        REQUIRE_FALSE(isQueryStepError(res));
+        auto data = extractData(res);
+        CHECK(data["found"] == false);
+        CHECK(data["total_versions"] == 0);
+        CHECK(data["versions"].empty());
+    }
+
+    SECTION("missing filepath rejected without contacting daemon") {
+        auto res = h.callQueryStep("file_history", json::object());
+        CHECK(isQueryStepError(res));
+        CHECK(h.transport->recordedOf<FileHistoryRequest>().empty());
+    }
+}
+
+TEST_CASE("MCP transport: diff hash mode, document version mode, gaps, truncation, and validation",
+          "[mcp][transport][diff]") {
+    std::unordered_map<std::string, std::string> blobs = {
+        {"hash_v1", "line1\nline2\nline3\n"},
+        {"hash_v2", "line1\nline2_changed\nline3\nline4\n"},
+        {"hash_v3", "line1\nline2_changed\nline3\nline4\nline5\n"},
+        {"hash_same", "identical\ncontent\n"},
+        {"hash_big_a", std::string(400, 'a') + "\n"},
+        {"hash_big_b", std::string(400, 'b') + "\n"},
+        {"hash_utf8_a", "prefix\n"},
+        {"hash_utf8_b", "prefix\n\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC"
+                        "\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\n"},
+        {"hash_bin_a", std::string("\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16)},
+        {"hash_bin_b", std::string("\x89PNG\r\n\x1a\n\0\0\0\rIEND", 16)},
+    };
+    TestHarness h;
+
+    h.transport->on<GetRequest>([&](const GetRequest& req) -> Result<Response> {
+        auto it = blobs.find(req.hash);
+        if (it == blobs.end()) {
+            return Error{ErrorCode::NotFound, "blob not found: " + req.hash};
+        }
+        GetResponse resp;
+        resp.hash = req.hash;
+        resp.hasContent = true;
+        resp.content = it->second;
+        resp.size = it->second.size();
+        return Response{std::move(resp)};
+    });
+
+    h.transport->on<FileHistoryRequest>([](const FileHistoryRequest& req) -> Result<Response> {
+        FileHistoryResponse resp;
+        resp.filepath = req.filepath;
+        if (req.filepath == "docs/pruned.md") {
+            resp.found = true;
+            resp.totalVersions = 2;
+            FileVersion v3;
+            v3.version = 3;
+            v3.hash = "hash_v3";
+            v3.snapshotId = "snap-3";
+            v3.indexedTimestamp = 300;
+            FileVersion v1;
+            v1.version = 1;
+            v1.hash = "hash_v1";
+            v1.snapshotId = "snap-1";
+            v1.indexedTimestamp = 100;
+            resp.versions = {v3, v1}; // version 2 was pruned
+            return Response{std::move(resp)};
+        }
+        if (req.filepath == "docs/single.md") {
+            resp.found = true;
+            resp.totalVersions = 1;
+            FileVersion v1;
+            v1.version = 1;
+            v1.hash = "hash_v1";
+            v1.indexedTimestamp = 100;
+            resp.versions = {v1};
+            return Response{std::move(resp)};
+        }
+        if (req.filepath == "docs/same.md") {
+            resp.found = true;
+            resp.totalVersions = 2;
+            FileVersion v2;
+            v2.version = 2;
+            v2.hash = "hash_same";
+            v2.indexedTimestamp = 200;
+            FileVersion v1;
+            v1.version = 1;
+            v1.hash = "hash_same";
+            v1.indexedTimestamp = 100;
+            resp.versions = {v2, v1};
+            return Response{std::move(resp)};
+        }
+        resp.found = true;
+        resp.totalVersions = 3;
+        FileVersion v3;
+        v3.version = 3;
+        v3.hash = "hash_v3";
+        v3.snapshotId = "snap-3";
+        v3.indexedTimestamp = 300;
+        FileVersion v2;
+        v2.version = 2;
+        v2.hash = "hash_v2";
+        v2.snapshotId = "snap-2";
+        v2.indexedTimestamp = 200;
+        FileVersion v1;
+        v1.version = 1;
+        v1.hash = "hash_v1";
+        v1.snapshotId = "snap-1";
+        v1.indexedTimestamp = 100;
+        resp.versions = {v3, v2, v1};
+        return Response{std::move(resp)};
+    });
+
+    SECTION("hash-pair mode fetches raw blobs and computes unified diff") {
+        auto res = h.callQueryStep("diff", json{{"hash_a", "hash_v1"}, {"hash_b", "hash_v2"}});
+        REQUIRE_FALSE(isQueryStepError(res));
+
+        auto gets = h.transport->recordedOf<GetRequest>();
+        REQUIRE(gets.size() == 2);
+        CHECK(gets[0].hash == "hash_v1");
+        CHECK(gets[0].raw);
+        CHECK_FALSE(gets[0].extract);
+        CHECK(gets[1].hash == "hash_v2");
+        CHECK(gets[1].raw);
+        CHECK_FALSE(gets[1].extract);
+
+        auto data = extractData(res);
+        CHECK(data["mode"] == "hash");
+        CHECK(data["from"]["hash"] == "hash_v1");
+        CHECK(data["to"]["hash"] == "hash_v2");
+        CHECK(data["identical"] == false);
+        CHECK(data["binary"] == false);
+        CHECK(data["additions"] == 2);
+        CHECK(data["deletions"] == 1);
+        CHECK(data["truncated"] == false);
+        CHECK(data["unified"].get<std::string>().find("+line2_changed") != std::string::npos);
+        CHECK_FALSE(data["hunks"].empty());
+    }
+
+    SECTION("document version mode defaults to previous -> latest") {
+        auto res = h.callQueryStep("diff", json{{"name", "docs/spec.md"}});
+        REQUIRE_FALSE(isQueryStepError(res));
+        auto data = extractData(res);
+        CHECK(data["mode"] == "version");
+        CHECK(data["from"]["version"] == 2);
+        CHECK(data["from"]["hash"] == "hash_v2");
+        CHECK(data["to"]["version"] == 3);
+        CHECK(data["to"]["hash"] == "hash_v3");
+        CHECK(data["additions"] == 1);
+        CHECK(data["deletions"] == 0);
+        CHECK(data["unified"].get<std::string>().find("+line5") != std::string::npos);
+    }
+
+    SECTION("document version mode with explicit from_version and to_version") {
+        auto res = h.callQueryStep(
+            "diff", json{{"name", "docs/spec.md"}, {"from_version", 1}, {"to_version", 3}});
+        REQUIRE_FALSE(isQueryStepError(res));
+        auto data = extractData(res);
+        CHECK(data["from"]["version"] == 1);
+        CHECK(data["to"]["version"] == 3);
+        CHECK(data["additions"] == 3);
+        CHECK(data["deletions"] == 1);
+    }
+
+    SECTION("pruned-version gap rejects missing explicit version without ordinal fallback") {
+        // docs/pruned.md has explicit versions [1, 3]; version 2 was pruned.
+        auto missing = h.callQueryStep(
+            "diff", json{{"name", "docs/pruned.md"}, {"from_version", 2}, {"to_version", 3}});
+        CHECK(isQueryStepError(missing));
+        CHECK(missing.dump().find("Version 2 not found") != std::string::npos);
+
+        // Requesting explicit 1 -> 3 succeeds
+        auto ok = h.callQueryStep(
+            "diff", json{{"name", "docs/pruned.md"}, {"from_version", 1}, {"to_version", 3}});
+        REQUIRE_FALSE(isQueryStepError(ok));
+        auto data = extractData(ok);
+        CHECK(data["from"]["version"] == 1);
+        CHECK(data["to"]["version"] == 3);
+    }
+
+    SECTION("identical documents return identical=true and empty hunks") {
+        auto res = h.callQueryStep("diff", json{{"name", "docs/same.md"}});
+        REQUIRE_FALSE(isQueryStepError(res));
+        auto data = extractData(res);
+        CHECK(data["identical"] == true);
+        CHECK(data["additions"] == 0);
+        CHECK(data["deletions"] == 0);
+        CHECK(data["hunks"].empty());
+    }
+
+    SECTION("max_bytes clips unified output, bounds hunks, and stays UTF-8 valid") {
+        auto res = h.callQueryStep(
+            "diff", json{{"hash_a", "hash_big_a"}, {"hash_b", "hash_big_b"}, {"max_bytes", 64}});
+        REQUIRE_FALSE(isQueryStepError(res));
+        auto data = extractData(res);
+        CHECK(data["truncated"] == true);
+        CHECK(data["unified"].get<std::string>().size() <= 64);
+        CHECK(data["hunks"].empty());
+
+        // Land max_bytes right in the middle of a 3-byte UTF-8 euro sign (€ = E2 82 AC)
+        // and verify nlohmann::json::dump() succeeds without throwing type_error.316.
+        for (int cap = 45; cap <= 60; ++cap) {
+            auto utf8Res = h.callQueryStep(
+                "diff",
+                json{{"hash_a", "hash_utf8_a"}, {"hash_b", "hash_utf8_b"}, {"max_bytes", cap}});
+            REQUIRE_FALSE(isQueryStepError(utf8Res));
+            auto utf8Data = extractData(utf8Res);
+            CHECK(utf8Data["truncated"] == true);
+            CHECK(utf8Data["unified"].get<std::string>().size() <= static_cast<std::size_t>(cap));
+            CHECK_NOTHROW(utf8Data.dump());
+        }
+    }
+
+    SECTION("single-version history rejected and binary diff flagged") {
+        auto single = h.callQueryStep("diff", json{{"name", "docs/single.md"}});
+        CHECK(isQueryStepError(single));
+        CHECK(single.dump().find("at least 2 versions") != std::string::npos);
+
+        auto bin =
+            h.callQueryStep("diff", json{{"hash_a", "hash_bin_a"}, {"hash_b", "hash_bin_b"}});
+        REQUIRE_FALSE(isQueryStepError(bin));
+        auto binData = extractData(bin);
+        CHECK(binData["binary"] == true);
+        CHECK(binData["identical"] == false);
+    }
+
+    SECTION("invalid argument combinations rejected before contacting daemon") {
+        CHECK(isQueryStepError(h.callQueryStep("diff", json::object())));
+        CHECK(isQueryStepError(h.callQueryStep("diff", json{{"hash_a", "hash_v1"}})));
+        CHECK(isQueryStepError(h.callQueryStep("diff", json{{"hash_b", "hash_v2"}})));
+        CHECK(isQueryStepError(h.callQueryStep(
+            "diff", json{{"name", "docs/spec.md"}, {"hash_a", "hash_v1"}, {"hash_b", "hash_v2"}})));
+        CHECK(isQueryStepError(
+            h.callQueryStep("diff", json{{"name", "docs/spec.md"}, {"from_version", 0}})));
+        CHECK(isQueryStepError(
+            h.callQueryStep("diff", json{{"name", "docs/spec.md"}, {"to_version", -1}})));
+        CHECK(isQueryStepError(h.callQueryStep(
+            "diff", json{{"hash_a", "hash_v1"}, {"hash_b", "hash_v2"}, {"max_bytes", 0}})));
+        CHECK(isQueryStepError(h.callQueryStep(
+            "diff", json{{"hash_a", "hash_v1"}, {"hash_b", "hash_v2"}, {"max_bytes", -1}})));
+        CHECK(isQueryStepError(h.callQueryStep(
+            "diff", json{{"hash_a", "hash_v1"}, {"hash_b", "hash_v2"}, {"context_lines", 10001}})));
+        CHECK(h.transport->recordedOf<GetRequest>().empty());
+        CHECK(h.transport->recordedOf<FileHistoryRequest>().empty());
     }
 }

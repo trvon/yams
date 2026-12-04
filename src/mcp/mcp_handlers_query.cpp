@@ -921,6 +921,16 @@ MCPServer::handleSearchDocuments(const MCPSearchRequest& req) {
     daemon_req.sortBy = req.sortBy.empty() ? daemon_req.sortBy : req.sortBy;
     daemon_req.reverse =
         (req.sortOrder == "asc") ? true : false; // ascending means reverse order in server
+    daemon_req.showChanges = req.changes;
+    if (!req.changeWindow.empty()) {
+        daemon_req.changeWindow = req.changeWindow;
+    }
+    if (!req.since.empty()) {
+        daemon_req.sinceTime = req.since;
+    }
+    if (!req.metadataFilters.empty()) {
+        daemon_req.metadataFilters = req.metadataFilters;
+    }
 
     // Propagate session to services/daemon via environment for this handler
     std::string sessionName;
@@ -1040,6 +1050,361 @@ MCPServer::handleSearchDocuments(const MCPSearchRequest& req) {
         }
         out.documents.push_back(std::move(docJson));
     }
+    co_return out;
+#endif
+    }
+
+    boost::asio::awaitable<Result<MCPFileHistoryResponse>> MCPServer::handleFileHistory(
+        const MCPFileHistoryRequest& req) {
+#if defined(YAMS_WASI)
+        (void)req;
+        co_return Error{ErrorCode::NotSupported, "file_history is not supported on WASI build"};
+#else
+    const std::string filepath = yams::common::trimCopy(req.filepath);
+    if (filepath.empty()) {
+        co_return Error{ErrorCode::InvalidArgument,
+                        "Provide 'filepath' (or 'name') for file_history."};
+    }
+
+    if (auto ensure = ensureDaemonClient(); !ensure) {
+        co_return ensure.error();
+    }
+
+    daemon::FileHistoryRequest dreq;
+    dreq.filepath = filepath;
+
+    auto dres = co_await daemon_client_->fileHistory(dreq);
+    if (!dres) {
+        co_return dres.error();
+    }
+
+    const auto& hist = dres.value();
+    MCPFileHistoryResponse out;
+    out.filepath = hist.filepath.empty() ? filepath : hist.filepath;
+    out.found = hist.found;
+    out.totalVersions = hist.totalVersions;
+    out.message = hist.message;
+    out.versions.reserve(hist.versions.size());
+    for (const auto& v : hist.versions) {
+        MCPFileHistoryResponse::VersionEntry entry;
+        entry.version = v.version;
+        entry.hash = v.hash;
+        entry.snapshotId = v.snapshotId;
+        entry.size = v.size;
+        entry.indexed = v.indexedTimestamp;
+        out.versions.push_back(std::move(entry));
+    }
+    co_return out;
+#endif
+    }
+
+    boost::asio::awaitable<Result<MCPDiffResponse>> MCPServer::handleDiff(
+        const MCPDiffRequest& req) {
+#if defined(YAMS_WASI)
+        (void)req;
+        co_return Error{ErrorCode::NotSupported, "diff is not supported on WASI build"};
+#else
+    const std::string name = yams::common::trimCopy(req.name);
+    const std::string hashA = yams::common::trimCopy(req.hashA);
+    const std::string hashB = yams::common::trimCopy(req.hashB);
+
+    const bool hasName = !name.empty();
+    const bool hasHashA = !hashA.empty();
+    const bool hasHashB = !hashB.empty();
+    const bool hasAnyHash = hasHashA || hasHashB;
+
+    if (!hasName && !hasAnyHash) {
+        co_return Error{ErrorCode::InvalidArgument,
+                        "Provide either ('hash_a' and 'hash_b') or 'name' for diff."};
+    }
+    if (hasName && hasAnyHash) {
+        co_return Error{ErrorCode::InvalidArgument,
+                        "Cannot mix 'name' with 'hash_a'/'hash_b' in diff."};
+    }
+    if (hasAnyHash && !(hasHashA && hasHashB)) {
+        co_return Error{ErrorCode::InvalidArgument,
+                        "Both 'hash_a' and 'hash_b' are required for hash diff mode."};
+    }
+    if (hasAnyHash && (req.fromVersion.has_value() || req.toVersion.has_value())) {
+        co_return Error{ErrorCode::InvalidArgument,
+                        "'from_version' and 'to_version' cannot be used with 'hash_a'/'hash_b'."};
+    }
+    if (req.fromVersion.has_value() && *req.fromVersion < 1) {
+        co_return Error{ErrorCode::InvalidArgument, "'from_version' must be >= 1."};
+    }
+    if (req.toVersion.has_value() && *req.toVersion < 1) {
+        co_return Error{ErrorCode::InvalidArgument, "'to_version' must be >= 1."};
+    }
+    if (req.contextLines < 0 || req.contextLines > 10000) {
+        co_return Error{ErrorCode::InvalidArgument, "'context_lines' must be between 0 and 10000."};
+    }
+    if (req.maxBytes < 1) {
+        co_return Error{ErrorCode::InvalidArgument, "'max_bytes' must be >= 1."};
+    }
+
+    if (auto ensure = ensureDaemonClient(); !ensure) {
+        co_return ensure.error();
+    }
+
+    auto fetchBlob =
+        [this](const std::string& hash) -> boost::asio::awaitable<Result<std::string>> {
+        daemon::GetRequest greq;
+        greq.hash = hash;
+        greq.raw = true;
+        greq.extract = false;
+        greq.metadataOnly = false;
+        greq.includeContent = true;
+        auto gres = co_await daemon_client_->get(greq);
+        if (!gres) {
+            co_return gres.error();
+        }
+        co_return gres.value().content;
+    };
+
+    std::string mode;
+    std::string targetHashA;
+    std::string targetHashB;
+    std::string labelA;
+    std::string labelB;
+    json fromMeta;
+    json toMeta;
+
+    if (hasHashA && hasHashB) {
+        mode = "hash";
+        targetHashA = hashA;
+        targetHashB = hashB;
+        labelA = "a/" + hashA.substr(0, std::min<std::size_t>(hashA.size(), 12));
+        labelB = "b/" + hashB.substr(0, std::min<std::size_t>(hashB.size(), 12));
+        fromMeta = json{{"hash", hashA}};
+        toMeta = json{{"hash", hashB}};
+    } else {
+        mode = "version";
+        daemon::FileHistoryRequest hreq;
+        hreq.filepath = name;
+        auto hres = co_await daemon_client_->fileHistory(hreq);
+        if (!hres) {
+            co_return hres.error();
+        }
+        const auto& history = hres.value();
+        if (!history.found || history.versions.empty()) {
+            co_return Error{ErrorCode::NotFound,
+                            "No version history found for document '" + name + "'."};
+        }
+
+        auto versions = history.versions;
+        const bool hasExplicitVersions = std::any_of(versions.begin(), versions.end(),
+                                                     [](const auto& v) { return v.version > 0; });
+
+        if (hasExplicitVersions) {
+            std::stable_sort(versions.begin(), versions.end(),
+                             [](const daemon::FileVersion& a, const daemon::FileVersion& b) {
+                                 if (a.version != b.version) {
+                                     return a.version < b.version;
+                                 }
+                                 if (a.indexedTimestamp != b.indexedTimestamp) {
+                                     return a.indexedTimestamp < b.indexedTimestamp;
+                                 }
+                                 return a.hash < b.hash;
+                             });
+        } else {
+            // Legacy responses without explicit version numbers: sort oldest-first by timestamp.
+            bool anyDistinctTs = false;
+            for (std::size_t i = 1; i < versions.size(); ++i) {
+                if (versions[i].indexedTimestamp != versions[0].indexedTimestamp) {
+                    anyDistinctTs = true;
+                    break;
+                }
+            }
+            if (anyDistinctTs) {
+                std::stable_sort(versions.begin(), versions.end(),
+                                 [](const daemon::FileVersion& a, const daemon::FileVersion& b) {
+                                     return a.indexedTimestamp < b.indexedTimestamp;
+                                 });
+            }
+        }
+
+        auto effectiveVersion = [&](std::size_t idx) -> int64_t {
+            if (hasExplicitVersions) {
+                return versions[idx].version;
+            }
+            return static_cast<int64_t>(idx + 1);
+        };
+
+        auto findVersionIdx = [&](int64_t target) -> std::optional<std::size_t> {
+            if (hasExplicitVersions) {
+                // Strict explicit version match — never fall back to ordinal index on pruned gaps.
+                for (std::size_t i = 0; i < versions.size(); ++i) {
+                    if (versions[i].version == target) {
+                        return i;
+                    }
+                }
+                return std::nullopt;
+            }
+            if (target >= 1 && static_cast<std::size_t>(target) <= versions.size()) {
+                return static_cast<std::size_t>(target - 1);
+            }
+            return std::nullopt;
+        };
+
+        auto formatAvailableVersions = [&]() -> std::string {
+            std::string avail;
+            for (std::size_t i = 0; i < versions.size(); ++i) {
+                const int64_t ver = effectiveVersion(i);
+                if (ver <= 0) {
+                    continue;
+                }
+                if (!avail.empty()) {
+                    avail += ", ";
+                }
+                avail += std::to_string(ver);
+            }
+            return avail;
+        };
+
+        std::size_t fromIdx = 0;
+        std::size_t toIdx = 0;
+        if (!req.fromVersion.has_value() && !req.toVersion.has_value()) {
+            if (versions.size() < 2) {
+                co_return Error{ErrorCode::InvalidArgument,
+                                "Document '" + name + "' has only " +
+                                    std::to_string(versions.size()) +
+                                    " version(s); at least 2 versions are required to diff."};
+            }
+            fromIdx = versions.size() - 2;
+            toIdx = versions.size() - 1;
+        } else {
+            if (req.toVersion.has_value()) {
+                auto found = findVersionIdx(*req.toVersion);
+                if (!found) {
+                    co_return Error{ErrorCode::NotFound,
+                                    "Version " + std::to_string(*req.toVersion) +
+                                        " not found for document '" + name +
+                                        "'; available versions: " + formatAvailableVersions()};
+                }
+                toIdx = *found;
+            } else {
+                toIdx = versions.size() - 1;
+            }
+
+            if (req.fromVersion.has_value()) {
+                auto found = findVersionIdx(*req.fromVersion);
+                if (!found) {
+                    co_return Error{ErrorCode::NotFound,
+                                    "Version " + std::to_string(*req.fromVersion) +
+                                        " not found for document '" + name +
+                                        "'; available versions: " + formatAvailableVersions()};
+                }
+                fromIdx = *found;
+            } else {
+                if (toIdx == 0) {
+                    co_return Error{ErrorCode::InvalidArgument,
+                                    "No previous version before version " +
+                                        std::to_string(effectiveVersion(toIdx)) +
+                                        " for document '" + name + "'."};
+                }
+                fromIdx = toIdx - 1;
+            }
+        }
+
+        const auto& fromEntry = versions[fromIdx];
+        const auto& toEntry = versions[toIdx];
+        const int64_t fromVer = effectiveVersion(fromIdx);
+        const int64_t toVer = effectiveVersion(toIdx);
+
+        targetHashA = fromEntry.hash;
+        targetHashB = toEntry.hash;
+        labelA = "a/" + name + "@v" + std::to_string(fromVer);
+        labelB = "b/" + name + "@v" + std::to_string(toVer);
+        fromMeta = json{{"name", name},
+                        {"hash", fromEntry.hash},
+                        {"version", fromVer},
+                        {"snapshot_id", fromEntry.snapshotId}};
+        toMeta = json{{"name", name},
+                      {"hash", toEntry.hash},
+                      {"version", toVer},
+                      {"snapshot_id", toEntry.snapshotId}};
+    }
+
+    auto contentARes = co_await fetchBlob(targetHashA);
+    if (!contentARes) {
+        co_return contentARes.error();
+    }
+    auto contentBRes = co_await fetchBlob(targetHashB);
+    if (!contentBRes) {
+        co_return contentBRes.error();
+    }
+
+    yams::diff::UnifiedDiffOptions diffOpts;
+    diffOpts.contextLines = static_cast<std::size_t>(req.contextLines);
+    diffOpts.labelA = std::move(labelA);
+    diffOpts.labelB = std::move(labelB);
+
+    auto diffRes =
+        yams::diff::computeUnifiedDiff(contentARes.value(), contentBRes.value(), diffOpts);
+
+    MCPDiffResponse out;
+    out.mode = std::move(mode);
+    out.from = std::move(fromMeta);
+    out.to = std::move(toMeta);
+    out.identical = diffRes.identical;
+    out.binary = diffRes.binary;
+    out.additions = diffRes.additions;
+    out.deletions = diffRes.deletions;
+    out.truncated = diffRes.truncated;
+    out.unified = std::move(diffRes.unifiedText);
+
+    const std::size_t maxBytes = static_cast<std::size_t>(req.maxBytes);
+    if (out.unified.size() > maxBytes) {
+        std::size_t cut = maxBytes;
+        while (cut > 0 && (static_cast<unsigned char>(out.unified[cut]) & 0xC0u) == 0x80u) {
+            --cut;
+        }
+        out.unified.resize(cut);
+        out.truncated = true;
+    }
+
+    std::size_t hunkBytes = 0;
+    bool hunksTruncated = false;
+    out.hunks.reserve(diffRes.hunks.size());
+    for (const auto& hunk : diffRes.hunks) {
+        if (hunkBytes >= maxBytes) {
+            hunksTruncated = true;
+            break;
+        }
+        json linesArr = json::array();
+        for (const auto& line : hunk.lines) {
+            const std::size_t lineCost = line.text.size() + 32;
+            if (hunkBytes + lineCost > maxBytes) {
+                hunksTruncated = true;
+                break;
+            }
+            hunkBytes += lineCost;
+            const char* kindStr = "context";
+            if (line.kind == yams::diff::DiffLine::Kind::Added) {
+                kindStr = "added";
+            } else if (line.kind == yams::diff::DiffLine::Kind::Removed) {
+                kindStr = "removed";
+            }
+            linesArr.push_back(json{{"kind", kindStr},
+                                    {"text", line.text},
+                                    {"old_line", line.oldLine},
+                                    {"new_line", line.newLine}});
+        }
+        if (!linesArr.empty()) {
+            out.hunks.push_back(json{{"old_start", hunk.oldStart},
+                                     {"old_count", hunk.oldCount},
+                                     {"new_start", hunk.newStart},
+                                     {"new_count", hunk.newCount},
+                                     {"lines", std::move(linesArr)}});
+        }
+        if (hunksTruncated) {
+            break;
+        }
+    }
+    if (hunksTruncated) {
+        out.truncated = true;
+    }
+
     co_return out;
 #endif
     }
