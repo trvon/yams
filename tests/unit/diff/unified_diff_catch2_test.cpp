@@ -629,3 +629,390 @@ TEST_CASE("CLI snapshot diff JSON emits non-empty path for deleted files",
     CHECK(change.at("path") == "gone.txt");
     CHECK_FALSE(change.at("path").get<std::string>().empty());
 }
+
+TEST_CASE("CLI yams diff covers stats, context lines, identical versions, and hash errors",
+          "[cli][diff][stats][catch2]") {
+    TempCliWorkspace ws;
+
+    const std::string docName = "notes/multi.txt";
+    const std::string v1 = "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\n";
+    const std::string v2 = "L1\nL2\nL3\nL4-edited\nL5\nL6\nL7\nL8\n";
+    const std::string h1 = ws.addNamed(docName, v1);
+    const std::string h2 = ws.addNamed(docName, v2);
+
+    const std::string bin1("BIN\0ALPHA", 9);
+    const std::string bin2("BIN\0BETA!", 9);
+    const std::string bh1 = ws.addNamed("bin/a.dat", bin1);
+    const std::string bh2 = ws.addNamed("bin/b.dat", bin2);
+
+    SECTION("--stats output mode for normal, identical, and binary diffs") {
+        const auto [rcNormal, outNormal] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "diff", docName, "--stats"});
+        INFO(outNormal);
+        REQUIRE(rcNormal == 0);
+        CHECK(outNormal.find("Document Comparison:") != std::string::npos);
+        CHECK(outNormal.find("Lines added:   +1") != std::string::npos);
+        CHECK(outNormal.find("Lines removed: -1") != std::string::npos);
+        CHECK(outNormal.find("Hunks:         1") != std::string::npos);
+
+        const auto [rcIdent, outIdent] = runCli({"yams", "--data-dir", ws.dataDir.string(), "diff",
+                                                 docName, "--from", "1", "--to", "1", "--stats"});
+        INFO(outIdent);
+        REQUIRE(rcIdent == 0);
+        CHECK(outIdent.find("Identical (0 changes)") != std::string::npos);
+
+        const auto [rcBinDiff, outBinDiff] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "diff", bh1, bh2, "--stats"});
+        INFO(outBinDiff);
+        REQUIRE(rcBinDiff == 0);
+        CHECK(outBinDiff.find("Binary files differ") != std::string::npos);
+
+        const auto [rcBinSame, outBinSame] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "diff", bh1, bh1, "--stats"});
+        INFO(outBinSame);
+        REQUIRE(rcBinSame == 0);
+        CHECK(outBinSame.find("Binary files are identical") != std::string::npos);
+    }
+
+    SECTION("identical document versions in default, verbose, and JSON modes") {
+        const auto [rcQuiet, outQuiet] = runCli({"yams", "--data-dir", ws.dataDir.string(), "diff",
+                                                 docName, "--from", "1", "--to", "1"});
+        REQUIRE(rcQuiet == 0);
+        CHECK(outQuiet.empty());
+
+        const auto [rcVerbose, outVerbose] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "diff", docName, "--from", "1",
+                    "--to", "1", "-v"});
+        INFO(outVerbose);
+        REQUIRE(rcVerbose == 0);
+        CHECK(outVerbose.find("Documents are identical") != std::string::npos);
+
+        const auto [rcJson, outJson] = runCli({"yams", "--data-dir", ws.dataDir.string(), "diff",
+                                               docName, "--from", "1", "--to", "1", "--json"});
+        INFO(outJson);
+        REQUIRE(rcJson == 0);
+        const auto j = parseJsonPayload(outJson);
+        CHECK(j.at("identical") == true);
+        CHECK(j.at("additions") == 0);
+        CHECK(j.at("deletions") == 0);
+    }
+
+    SECTION("-U and --context control unified diff context lines") {
+        const auto [rc0, out0] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "diff", docName, "-U", "0"});
+        INFO(out0);
+        REQUIRE(rc0 == 0);
+        CHECK(out0.find("-L4\n") != std::string::npos);
+        CHECK(out0.find("+L4-edited\n") != std::string::npos);
+        CHECK(out0.find(" L3\n") == std::string::npos);
+        CHECK(out0.find(" L5\n") == std::string::npos);
+
+        const auto [rc2, out2] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "diff", docName, "--context", "2"});
+        INFO(out2);
+        REQUIRE(rc2 == 0);
+        CHECK(out2.find(" L2\n") != std::string::npos);
+        CHECK(out2.find(" L3\n") != std::string::npos);
+        CHECK(out2.find(" L5\n") != std::string::npos);
+        CHECK(out2.find(" L6\n") != std::string::npos);
+        CHECK(out2.find(" L1\n") == std::string::npos);
+        CHECK(out2.find(" L7\n") == std::string::npos);
+    }
+
+    SECTION("version validation errors and two-document-name diff") {
+        // --from/--to rejected with two positional args
+        const auto twoArgVer =
+            runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", h1, h2, "--from", "1"});
+        CHECK(twoArgVer.code != 0);
+        CHECK((twoArgVer.out + twoArgVer.err).find("--from and --to") != std::string::npos);
+
+        // --to 1 without --from has no previous version
+        const auto noPrev =
+            runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", docName, "--to", "1"});
+        CHECK(noPrev.code != 0);
+        CHECK((noPrev.out + noPrev.err).find("No previous version") != std::string::npos);
+
+        // Missing document
+        const auto missingDoc =
+            runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", "does/not/exist.txt"});
+        CHECK(missingDoc.code != 0);
+
+        // Diff two distinct documents by name
+        ws.addNamed("pair/left.txt", "alpha\n");
+        ws.addNamed("pair/right.txt", "beta\n");
+        const auto [rcPair, outPair] = runCli(
+            {"yams", "--data-dir", ws.dataDir.string(), "diff", "pair/left.txt", "pair/right.txt"});
+        INFO(outPair);
+        REQUIRE(rcPair == 0);
+        CHECK(outPair.find("-alpha\n") != std::string::npos);
+        CHECK(outPair.find("+beta\n") != std::string::npos);
+    }
+
+    SECTION("hash-prefix resolution, ambiguity error, not-found hash, and raw CAS lookup") {
+        // Unique 12-char hash prefix resolves cleanly
+        const auto [rcPref, outPref] = runCli({"yams", "--data-dir", ws.dataDir.string(), "diff",
+                                               h1.substr(0, 12), h2.substr(0, 12)});
+        INFO(outPref);
+        REQUIRE(rcPref == 0);
+        CHECK(outPref.find("-L4\n") != std::string::npos);
+        CHECK(outPref.find("+L4-edited\n") != std::string::npos);
+
+        // Not-found hash prefix
+        const auto missingPrefix =
+            runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", "deadbeef1234", h2});
+        CHECK(missingPrefix.code != 0);
+        CHECK((missingPrefix.out + missingPrefix.err).find("not found") != std::string::npos);
+
+        // Not-found 64-char hash
+        const std::string missingFullHash(64, 'f');
+        const auto missingFull =
+            runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", missingFullHash, h2});
+        CHECK(missingFull.code != 0);
+        CHECK((missingFull.out + missingFull.err).find("not found") != std::string::npos);
+
+        // Ambiguous hash prefix: insert two rows sharing prefix "abcdef01"
+        sqlite3* db = nullptr;
+        const fs::path dbPath = ws.dataDir / "yams.db";
+        REQUIRE(sqlite3_open(dbPath.string().c_str(), &db) == SQLITE_OK);
+        auto execSql = [&](const std::string& sql) {
+            char* err = nullptr;
+            const int rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &err);
+            if (err) {
+                INFO(err);
+                sqlite3_free(err);
+            }
+            REQUIRE(rc == SQLITE_OK);
+        };
+        const std::string ambHash1 = "abcdef01" + std::string(56, '1');
+        const std::string ambHash2 = "abcdef01" + std::string(56, '2');
+        execSql("INSERT INTO documents (file_path, file_name, file_extension, file_size, "
+                "sha256_hash, mime_type, created_time, modified_time, indexed_time) "
+                "VALUES ('amb/one.txt', 'one.txt', '.txt', 1, '" +
+                ambHash1 + "', 'text/plain', 1, 1, 1);");
+        execSql("INSERT INTO documents (file_path, file_name, file_extension, file_size, "
+                "sha256_hash, mime_type, created_time, modified_time, indexed_time) "
+                "VALUES ('amb/two.txt', 'two.txt', '.txt', 1, '" +
+                ambHash2 + "', 'text/plain', 1, 1, 1);");
+        sqlite3_close(db);
+
+        const auto ambRes =
+            runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", "abcdef01", h2});
+        const std::string ambCombined = ambRes.out + ambRes.err;
+        INFO(ambCombined);
+        CHECK(ambRes.code != 0);
+        CHECK(ambCombined.find("Ambiguous hash prefix") != std::string::npos);
+
+        // Raw CAS object without a documents metadata row
+        std::string rawHash;
+        {
+            yams::cli::YamsCLI rawCli;
+            rawCli.setDataPath(ws.dataDir);
+            REQUIRE(rawCli.ensureStorageInitialized().has_value());
+            const std::string rawText = "raw cas only\n";
+            std::vector<std::byte> rawBytes(rawText.size());
+            std::memcpy(rawBytes.data(), rawText.data(), rawText.size());
+            auto storedRaw = rawCli.getContentStore()->storeBytes(rawBytes);
+            REQUIRE(storedRaw.has_value());
+            rawHash = storedRaw.value().contentHash;
+        }
+
+        const auto [rcRaw, outRaw] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "diff", rawHash, h1});
+        INFO(outRaw);
+        REQUIRE(rcRaw == 0);
+        CHECK(outRaw.find("-raw cas only\n") != std::string::npos);
+    }
+}
+
+TEST_CASE("CLI snapshot diff covers tree, flat, json, stats, verbose, filters, and errors",
+          "[cli][diff][snapshot][formats][catch2]") {
+    TempCliWorkspace ws;
+
+    const std::string hKeep = ws.addNamed("keep.txt", "keep\n");
+    const std::string hModOld = ws.addNamed("mod_old.cpp", "int x = 1;\n");
+    const std::string hModNew = ws.addNamed("mod_new.cpp", "int x = 2;\n");
+    const std::string hDel = ws.addNamed("old.log", "gone\n");
+    const std::string hAdd = ws.addNamed("new.cpp", "int y = 3;\n");
+    const std::string hRename = ws.addNamed("rename.txt", "same bytes moved\n");
+
+    std::string rootA;
+    std::string rootB;
+    {
+        yams::cli::YamsCLI cli;
+        cli.setDataPath(ws.dataDir);
+        REQUIRE(cli.ensureStorageInitialized().has_value());
+        auto contentStore = cli.getContentStore();
+        REQUIRE(contentStore != nullptr);
+
+        auto storeTree = [&](yams::metadata::TreeNode& tree) -> std::string {
+            tree.computeHash();
+            auto bytes = tree.serialize();
+            std::vector<std::byte> raw(bytes.size());
+            std::memcpy(raw.data(), bytes.data(), bytes.size());
+            auto stored = contentStore->storeBytes(raw);
+            REQUIRE(stored.has_value());
+            return stored.value().contentHash;
+        };
+
+        yams::metadata::TreeNode treeA;
+        treeA.addEntry(yams::metadata::TreeEntry{0100644, "keep.txt", hKeep, false, 5});
+        treeA.addEntry(yams::metadata::TreeEntry{0100644, "mod.cpp", hModOld, false, 11});
+        treeA.addEntry(yams::metadata::TreeEntry{0100644, "old.log", hDel, false, 5});
+        treeA.addEntry(yams::metadata::TreeEntry{0100644, "before.txt", hRename, false, 17});
+        rootA = storeTree(treeA);
+
+        yams::metadata::TreeNode treeB;
+        treeB.addEntry(yams::metadata::TreeEntry{0100644, "keep.txt", hKeep, false, 5});
+        treeB.addEntry(yams::metadata::TreeEntry{0100644, "mod.cpp", hModNew, false, 11});
+        treeB.addEntry(yams::metadata::TreeEntry{0100644, "new.cpp", hAdd, false, 11});
+        treeB.addEntry(yams::metadata::TreeEntry{0100644, "after.txt", hRename, false, 17});
+        rootB = storeTree(treeB);
+    }
+
+    sqlite3* db = nullptr;
+    const fs::path dbPath = ws.dataDir / "yams.db";
+    REQUIRE(sqlite3_open(dbPath.string().c_str(), &db) == SQLITE_OK);
+    auto execSql = [&](const std::string& sql) {
+        char* err = nullptr;
+        const int rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &err);
+        if (err) {
+            INFO(err);
+            sqlite3_free(err);
+        }
+        REQUIRE(rc == SQLITE_OK);
+    };
+    execSql("INSERT INTO tree_snapshots (snapshot_id, snapshot_label, directory_path, "
+            "tree_root_hash, created_at) VALUES ('s1', 'S1', '/tmp/s', '" +
+            rootA + "', 1000);");
+    execSql("INSERT INTO tree_snapshots (snapshot_id, snapshot_label, directory_path, "
+            "tree_root_hash, created_at) VALUES ('s2', 'S2', '/tmp/s', '" +
+            rootB + "', 2000);");
+    execSql("INSERT INTO tree_snapshots (snapshot_id, snapshot_label, directory_path, "
+            "tree_root_hash, created_at) VALUES ('s-empty', 'SE', '/tmp/s', '', 3000);");
+    sqlite3_close(db);
+
+    SECTION("tree format with verbose flag prints added, deleted, modified, renamed, and summary") {
+        const auto [rc, out] = runCli({"yams", "--data-dir", ws.dataDir.string(), "diff", "s1",
+                                       "s2", "--format", "tree", "-v"});
+        INFO(out);
+        REQUIRE(rc == 0);
+        CHECK(out.find("Comparing s1") != std::string::npos);
+        CHECK(out.find("Added (1 files):") != std::string::npos);
+        CHECK(out.find("Deleted (1 files):") != std::string::npos);
+        CHECK(out.find("Modified (1 files):") != std::string::npos);
+        CHECK(out.find("Renamed (1 files):") != std::string::npos);
+        CHECK(out.find("new.cpp") != std::string::npos);
+        CHECK(out.find("old.log") != std::string::npos);
+        CHECK(out.find("mod.cpp") != std::string::npos);
+        CHECK(out.find("before.txt") != std::string::npos);
+        CHECK(out.find("after.txt") != std::string::npos);
+        CHECK(out.find("Total: 4 changes") != std::string::npos);
+    }
+
+    SECTION("flat format and --flat-diff with verbose flag") {
+        const auto [rc1, out1] = runCli({"yams", "--data-dir", ws.dataDir.string(), "diff", "s1",
+                                         "s2", "--format", "flat", "-v"});
+        INFO(out1);
+        REQUIRE(rc1 == 0);
+        CHECK(out1.find("A new.cpp") != std::string::npos);
+        CHECK(out1.find("D old.log") != std::string::npos);
+        CHECK(out1.find("M mod.cpp") != std::string::npos);
+        CHECK(out1.find("R after.txt (from before.txt)") != std::string::npos);
+        CHECK(out1.find("[old: ") != std::string::npos);
+        CHECK(out1.find("[new: ") != std::string::npos);
+        CHECK(out1.find("Total changes: 4") != std::string::npos);
+
+        const auto [rc2, out2] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "diff", "s1", "s2", "--flat-diff"});
+        REQUIRE(rc2 == 0);
+        CHECK(out2.find("Total changes: 4") != std::string::npos);
+    }
+
+    SECTION("--stats and --format json on snapshot diffs") {
+        const auto [rcStats, outStats] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "diff", "s1", "s2", "--stats"});
+        INFO(outStats);
+        REQUIRE(rcStats == 0);
+        CHECK(outStats.find("Snapshot Comparison: s1") != std::string::npos);
+        CHECK(outStats.find("Files added:    1") != std::string::npos);
+        CHECK(outStats.find("Files deleted:  1") != std::string::npos);
+        CHECK(outStats.find("Files modified: 1") != std::string::npos);
+        CHECK(outStats.find("Files renamed:  1") != std::string::npos);
+        CHECK(outStats.find("Total changes:  4") != std::string::npos);
+
+        const auto [rcJson, outJson] = runCli(
+            {"yams", "--data-dir", ws.dataDir.string(), "diff", "s1", "s2", "--format", "json"});
+        INFO(outJson);
+        REQUIRE(rcJson == 0);
+        const auto j = parseJsonPayload(outJson);
+        CHECK(j.at("summary").at("added") == 1);
+        CHECK(j.at("summary").at("deleted") == 1);
+        CHECK(j.at("summary").at("modified") == 1);
+        CHECK(j.at("summary").at("renamed") == 1);
+        CHECK(j.at("summary").at("total") == 4);
+    }
+
+    SECTION("--include, --exclude, --type, and --no-renames filters") {
+        const auto [rcInc, outInc] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "diff", "s1", "s2", "--include",
+                    "*.cpp,old.?og", "--format", "json"});
+        INFO(outInc);
+        REQUIRE(rcInc == 0);
+        const auto jInc = parseJsonPayload(outInc);
+        CHECK(jInc.at("summary").at("total") == 3); // new.cpp, mod.cpp, old.log
+
+        const auto [rcExc, outExc] = runCli({"yams", "--data-dir", ws.dataDir.string(), "diff",
+                                             "s1", "s2", "--exclude", "*.log", "--format", "json"});
+        INFO(outExc);
+        REQUIRE(rcExc == 0);
+        const auto jExc = parseJsonPayload(outExc);
+        CHECK(jExc.at("summary").at("deleted") == 0);
+
+        for (const std::string& typeName : {"added", "deleted", "modified", "renamed"}) {
+            const auto [rcT, outT] = runCli({"yams", "--data-dir", ws.dataDir.string(), "diff",
+                                             "s1", "s2", "--type", typeName, "--format", "json"});
+            INFO(outT);
+            REQUIRE(rcT == 0);
+            const auto jT = parseJsonPayload(outT);
+            CHECK(jT.at("summary").at("total") == 1);
+            CHECK(jT.at("changes").at(0).at("type") == typeName);
+        }
+
+        const auto [rcNoRen, outNoRen] = runCli({"yams", "--data-dir", ws.dataDir.string(), "diff",
+                                                 "s1", "s2", "--no-renames", "--format", "json"});
+        INFO(outNoRen);
+        REQUIRE(rcNoRen == 0);
+        const auto jNoRen = parseJsonPayload(outNoRen);
+        CHECK(jNoRen.at("summary").at("renamed") == 0);
+        CHECK(jNoRen.at("summary").at("added") == 2);
+        CHECK(jNoRen.at("summary").at("deleted") == 2);
+    }
+
+    SECTION("snapshot diff error branches") {
+        // --format unified rejected on snapshot diff
+        const auto unifiedErr = runCliFull(
+            {"yams", "--data-dir", ws.dataDir.string(), "diff", "s1", "s2", "--format", "unified"});
+        CHECK(unifiedErr.code != 0);
+        CHECK((unifiedErr.out + unifiedErr.err).find("--format unified is not supported") !=
+              std::string::npos);
+
+        // One-sided missing snapshot errors
+        const auto missB =
+            runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", "s1", "no-such-snap"});
+        CHECK(missB.code != 0);
+        CHECK((missB.out + missB.err).find("Snapshot 'no-such-snap' not found") !=
+              std::string::npos);
+
+        const auto missA =
+            runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", "no-such-snap", "s2"});
+        CHECK(missA.code != 0);
+        CHECK((missA.out + missA.err).find("Snapshot 'no-such-snap' not found") !=
+              std::string::npos);
+
+        // Empty tree_root_hash error
+        const auto emptyTree =
+            runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", "s1", "s-empty"});
+        CHECK(emptyTree.code != 0);
+        CHECK((emptyTree.out + emptyTree.err).find("missing tree metadata") != std::string::npos);
+    }
+}
