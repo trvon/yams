@@ -1,0 +1,1061 @@
+#include <yams/common/fs_utils.h>
+#include <yams/common/string_utils.h>
+#include <yams/core/uuid.h>
+#include <yams/mcp/error_handling.h>
+#include <yams/mcp/mcp_server.h>
+
+#if !defined(YAMS_WASI)
+#include "mcp_retrieval_options.h"
+
+#include <yams/app/services/document_ingestion_service.h>
+#include <yams/app/services/retrieval_service.h>
+#include <yams/app/services/services.hpp>
+#include <yams/cli/daemon_helpers.h>
+#include <yams/cli/graph_helpers.h>
+#include <yams/compression/compression_header.h>
+#include <yams/compression/compressor_interface.h>
+#include <yams/config/config_helpers.h>
+#include <yams/core/task.h>
+#include <yams/daemon/client/daemon_client.h>
+#include <yams/daemon/client/global_io_context.h>
+#include <yams/daemon/components/TuneAdvisor.h>
+#include <yams/daemon/daemon.h>
+#include <yams/daemon/ipc/socket_utils.h>
+#include <yams/diff/unified_diff.h>
+#include <yams/downloader/downloader.hpp>
+#include <yams/metadata/connection_pool.h>
+#include <yams/metadata/database.h>
+#include <yams/metadata/migration.h>
+#endif
+
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
+#if !defined(YAMS_WASI)
+#include <boost/asio/local/stream_protocol.hpp>
+#endif
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/system_executor.hpp>
+#include <boost/asio/this_coro.hpp>
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <regex>
+#include <sstream>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace yams::mcp {
+
+namespace {
+#if !defined(YAMS_WASI)
+MCPUpdateMetadataResponse
+makeUpdateMetadataResponse(const yams::daemon::UpdateDocumentResponse& ur) {
+    MCPUpdateMetadataResponse out;
+    out.success = ur.metadataUpdated || ur.tagsUpdated || ur.contentUpdated;
+    out.updated = out.success ? 1 : 0;
+    out.matched = 1;
+    if (!ur.hash.empty()) {
+        out.updatedHashes.push_back(ur.hash);
+    }
+    out.message = out.success ? "Update successful" : "No changes applied";
+    return out;
+}
+
+json makeSnapshotJson(const yams::daemon::SnapshotInfo& snap) {
+    return json{{"id", snap.id},
+                {"label", snap.label},
+                {"created_at", snap.createdAt},
+                {"document_count", snap.documentCount}};
+}
+#endif
+} // namespace
+
+boost::asio::awaitable<Result<MCPStoreDocumentResponse>>
+MCPServer::handleStoreDocument(const MCPStoreDocumentRequest& req) {
+#if defined(YAMS_WASI)
+    (void)req;
+    co_return Error{ErrorCode::NotSupported, "add is not supported on WASI build"};
+#else
+    if (!req.inputError.empty()) {
+        co_return Error{ErrorCode::InvalidArgument, req.inputError};
+    }
+
+    // Fast path: reject completely empty inputs before contacting the daemon
+    if ((req.path.empty() || req.path == "") && (req.name.empty() || req.name == "") &&
+        (req.content.empty() || req.content == "")) {
+        co_return Error{ErrorCode::InvalidArgument,
+                        "Provide 'path' (a single file or directory) or inline 'content' with "
+                        "'name'. For code-mode execute/add, use one add operation per path "
+                        "instead of a 'paths' array."};
+    }
+
+    auto clientRes = requireDaemonClient();
+    if (!clientRes)
+        co_return clientRes.error();
+
+    // Lightweight throttle: limit concurrent add/store operations to avoid stressing the IPC FSM
+    {
+        using namespace std::chrono_literals;
+        auto exec = co_await boost::asio::this_coro::executor;
+        boost::asio::steady_timer timer{exec};
+        const int maxConcurrent = 2;
+        const auto throttleDeadline = 2s;
+        auto start = std::chrono::steady_clock::now();
+        while (addInFlight_.load(std::memory_order_relaxed) >= maxConcurrent) {
+            if (std::chrono::steady_clock::now() - start >= throttleDeadline) {
+                co_return Error{ErrorCode::Timeout,
+                                "Add busy: too many concurrent operations. Please retry."};
+            }
+            timer.expires_after(10ms);
+            co_await timer.async_wait(boost::asio::use_awaitable);
+        }
+        addInFlight_.fetch_add(1, std::memory_order_relaxed);
+    }
+    struct ScopeExit {
+        std::function<void()> fn;
+        ~ScopeExit() {
+            if (fn)
+                fn();
+        }
+    } _decr{[this]() noexcept { addInFlight_.fetch_sub(1, std::memory_order_relaxed); }};
+    bool modelReadyFlag = true;
+    // Convert MCP request → AddOptions, then route through ingestion service
+    app::services::AddOptions aopts;
+
+    // Resolve path: prefer explicit path; else treat name as path if it points to a file
+    std::string candidatePath = req.path;
+    std::string resolvedName;
+    if (candidatePath.empty() && !req.name.empty()) {
+        std::string tmp = req.name;
+        if (!tmp.empty()) {
+            tmp.erase(std::remove_if(tmp.begin(), tmp.end(),
+                                     [](unsigned char c) { return c == '\n' || c == '\r'; }),
+                      tmp.end());
+            auto ltrim = [](std::string& s) {
+                s.erase(s.begin(),
+                        std::find_if(s.begin(), s.end(), [](int ch) { return !std::isspace(ch); }));
+            };
+            auto rtrim = [](std::string& s) {
+                s.erase(std::find_if(s.rbegin(), s.rend(), [](int ch) { return !std::isspace(ch); })
+                            .base(),
+                        s.end());
+            };
+            ltrim(tmp);
+            rtrim(tmp);
+        }
+        if (!tmp.empty()) {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            fs::path p(tmp);
+            if (!p.is_absolute()) {
+                if (const auto pwd = yams::config::getenv_copy("PWD"); !pwd.empty()) {
+                    fs::path cand = fs::path(pwd) / p;
+                    if (fs::exists(cand, ec))
+                        p = cand;
+                }
+            }
+            if (fs::exists(p, ec) && fs::is_regular_file(p, ec)) {
+                candidatePath = p.string();
+                try {
+                    resolvedName = p.filename().string();
+                } catch (...) {
+                    spdlog::debug("Unable to derive a filename from '{}'", p.string());
+                }
+            }
+        }
+    }
+
+    // Normalize path
+    {
+        std::string _p = candidatePath;
+        if (!_p.empty()) {
+            std::string cleaned;
+            cleaned.reserve(_p.size());
+            for (char c : _p) {
+                if (c == '\0')
+                    break;
+                if (c == '\r' || c == '\n')
+                    continue;
+                cleaned.push_back(c);
+            }
+            auto start = cleaned.find_first_not_of(" \t");
+            if (start == std::string::npos) {
+                cleaned.clear();
+            } else {
+                auto end = cleaned.find_last_not_of(" \t");
+                cleaned = cleaned.substr(start, end - start + 1);
+            }
+            if (cleaned.size() > 1 && cleaned.back() == '/') {
+                cleaned.pop_back();
+            }
+            _p = std::move(cleaned);
+        }
+        if (_p.rfind("file://", 0) == 0) {
+            _p = _p.substr(7);
+        }
+        if (!_p.empty() && _p.front() == '~') {
+            _p = yams::config::expand_tilde(_p).string();
+        }
+        if (!_p.empty() && _p.front() != '/') {
+            std::vector<std::filesystem::path> bases;
+            if (const auto pwd = yams::config::getenv_copy("PWD"); !pwd.empty()) {
+                bases.emplace_back(pwd);
+            }
+            bases.emplace_back(std::filesystem::current_path());
+            std::filesystem::path chosen = _p;
+            bool resolved = false;
+            for (const auto& base : bases) {
+                std::filesystem::path cand = base / (_p.rfind("./", 0) == 0 ? _p.substr(2) : _p);
+                std::error_code ec;
+                if (std::filesystem::exists(cand, ec)) {
+                    chosen = std::move(cand);
+                    resolved = true;
+                    break;
+                }
+            }
+            _p = resolved ? chosen.string() : (_p.rfind("./", 0) == 0 ? _p.substr(2) : _p);
+        }
+        if (!_p.empty()) {
+            std::error_code canonEc;
+            auto canonPath = std::filesystem::weakly_canonical(_p, canonEc);
+            if (!canonEc && !canonPath.empty()) {
+                _p = canonPath.string();
+            }
+        }
+        aopts.path = std::move(_p);
+    }
+    aopts.content = req.content;
+    aopts.name = resolvedName.empty() ? req.name : resolvedName;
+    aopts.mimeType = req.mimeType;
+    aopts.disableAutoMime = req.disableAutoMime;
+    aopts.noEmbeddings = req.noEmbeddings || !modelReadyFlag;
+    aopts.collection = req.collection;
+    aopts.snapshotId = req.snapshotId;
+    aopts.snapshotLabel = req.snapshotLabel;
+    aopts.recursive = req.recursive;
+    aopts.includePatterns = req.includePatterns;
+    aopts.excludePatterns = req.excludePatterns;
+    aopts.tags = req.tags;
+    // Inject instance and session tags for isolation
+    if (!instanceId_.empty()) {
+        aopts.tags.push_back("inst:" + instanceId_);
+    }
+    {
+        auto sessionSvc = app::services::makeSessionService(nullptr);
+        auto curSession = sessionSvc->current().value_or("");
+        if (!curSession.empty()) {
+            aopts.tags.push_back("session:" + curSession);
+            aopts.metadata["session_uuid"] = "";
+            if (auto sessInfo = sessionSvc->getSessionInfo(curSession);
+                sessInfo && !sessInfo->uuid.empty()) {
+                aopts.metadata["session_uuid"] = sessInfo->uuid;
+            }
+            aopts.metadata["instance_id"] = instanceId_;
+        }
+    }
+    for (const auto& [key, value] : req.metadata.items()) {
+        if (value.is_string()) {
+            aopts.metadata[key] = value.get<std::string>();
+        } else {
+            aopts.metadata[key] = value.dump();
+        }
+    }
+    aopts.retries = 2; // 3 attempts total
+    aopts.timeoutMs = 30000;
+    aopts.backoffMs = 250;
+
+    // Validate before contacting daemon
+    if (aopts.path.empty()) {
+        if (aopts.content.empty()) {
+            co_return Error{ErrorCode::InvalidArgument,
+                            "Provide 'path' (a single file or directory) or inline 'content' + "
+                            "'name'. For code-mode execute/add, use one add operation per path "
+                            "instead of a 'paths' array."};
+        }
+        if (aopts.name.empty()) {
+            co_return Error{ErrorCode::InvalidArgument,
+                            "Provide 'name' when sending inline 'content' to add."};
+        }
+    }
+
+    // Route through the shared ingestion service
+    auto addRes = co_await ingestion_svc_->addViaDaemonAsync(aopts);
+    if (!addRes) {
+        co_return addRes.error();
+    }
+
+    if (!aopts.recursive) {
+        yams::daemon::GetRequest probe;
+        if (!aopts.name.empty()) {
+            probe.name = std::move(aopts.name);
+            probe.byName = true;
+        } else {
+            probe.hash = addRes.value().hash;
+        }
+        probe.metadataOnly = true;
+
+        auto exec = co_await boost::asio::this_coro::executor;
+        boost::asio::steady_timer timer{exec};
+        constexpr int kProbeAttempts = 200;
+        constexpr auto kProbeDelay = std::chrono::milliseconds(25);
+        for (int i = 0; i < kProbeAttempts; ++i) {
+            auto probeRes = co_await daemon_client_->get(probe);
+            if (probeRes) {
+                break;
+            }
+            timer.expires_after(kProbeDelay);
+            co_await timer.async_wait(boost::asio::use_awaitable);
+        }
+    }
+
+    MCPStoreDocumentResponse out;
+    // For directory adds, return empty hash to signal multi-file op
+    bool hasContent = !aopts.content.empty();
+    std::error_code ec;
+    if (!hasContent && !aopts.path.empty() && aopts.recursive &&
+        std::filesystem::is_directory(aopts.path, ec)) {
+        co_return out;
+    }
+    out.hash = std::move(addRes.value().hash);
+    out.bytesStored = 0;
+    out.bytesDeduped = 0;
+    co_return out;
+#endif
+}
+
+#if !defined(YAMS_WASI)
+
+boost::asio::awaitable<Result<MCPAddDirectoryResponse>>
+MCPServer::handleAddDirectory(const MCPAddDirectoryRequest& req) {
+    // Daemon-first: prefer dispatcher AddDocument(path=dir, recursive=true)
+    // Remove dependency on local appContext_.store to avoid "Content store not available" race.
+
+    // Normalize and validate the directory path
+    std::filesystem::path dir_path;
+    try {
+        std::string path_str = req.directoryPath;
+        // Sanitize accidental newlines/CRs from JSON inputs and trim whitespace
+        if (!path_str.empty()) {
+            path_str.erase(std::remove_if(path_str.begin(), path_str.end(),
+                                          [](unsigned char c) { return c == '\n' || c == '\r'; }),
+                           path_str.end());
+            auto ltrim = [](std::string& s) {
+                s.erase(s.begin(),
+                        std::find_if(s.begin(), s.end(), [](int ch) { return !std::isspace(ch); }));
+            };
+            auto rtrim = [](std::string& s) {
+                s.erase(std::find_if(s.rbegin(), s.rend(), [](int ch) { return !std::isspace(ch); })
+                            .base(),
+                        s.end());
+            };
+            ltrim(path_str);
+            rtrim(path_str);
+        }
+        if (path_str.rfind("file://", 0) == 0) {
+            path_str = path_str.substr(7);
+        }
+        if (!path_str.empty() && path_str.front() == '~') {
+            path_str = yams::config::expand_tilde(path_str).string();
+        }
+        dir_path = std::filesystem::path(path_str);
+        if (dir_path.is_relative()) {
+            dir_path = std::filesystem::current_path() / dir_path;
+        }
+        dir_path = std::filesystem::weakly_canonical(dir_path);
+    } catch (const std::exception& e) {
+        co_return Error{ErrorCode::InvalidArgument,
+                        std::string("Invalid directory path: ") + e.what()};
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir_path, ec) || ec) {
+        co_return Error{ErrorCode::InvalidArgument,
+                        "Path is not a directory: " + dir_path.string()};
+    }
+
+    if (auto ensure = ensureDaemonClient(); !ensure) {
+        co_return ensure.error();
+    }
+
+    // Build AddOptions and route through ingestion service
+    app::services::AddOptions aopts;
+    aopts.path = dir_path.string();
+    aopts.recursive = true;
+    aopts.tags = req.tags;
+    for (const auto& [k, v] : req.metadata.items()) {
+        if (v.is_string())
+            aopts.metadata[k] = v.get<std::string>();
+        else
+            aopts.metadata[k] = v.dump();
+    }
+    aopts.includePatterns = req.includePatterns;
+    aopts.excludePatterns = req.excludePatterns;
+    aopts.collection = req.collection;
+    aopts.retries = 2;
+    aopts.timeoutMs = 30000;
+    aopts.backoffMs = 250;
+
+    auto addRes = co_await ingestion_svc_->addViaDaemonAsync(aopts);
+    if (!addRes) {
+        if (addRes.error().code == ErrorCode::NotInitialized) {
+            co_return Error{ErrorCode::NotInitialized,
+                            "Daemon: content store initializing; please retry shortly"};
+        }
+        co_return addRes.error();
+    }
+
+    MCPAddDirectoryResponse out;
+    out.directoryPath = req.directoryPath;
+    out.collection = req.collection;
+    out.filesProcessed = 0;
+    out.filesIndexed = 0;
+    out.filesSkipped = 0;
+    out.filesFailed = 0;
+    out.results.clear();
+    co_return out;
+}
+
+boost::asio::awaitable<Result<MCPUpdateMetadataResponse>>
+MCPServer::handleUpdateMetadata(const MCPUpdateMetadataRequest& req) {
+    auto waitForTagVisibility =
+        [this, &req](const std::string& expectedHash) -> boost::asio::awaitable<void> {
+        if (expectedHash.empty() || req.tags.empty()) {
+            co_return;
+        }
+        daemon::ListRequest probe;
+        probe.tags = req.tags;
+        probe.matchAllTags = true;
+        probe.limit = 16;
+        if (!req.name.empty()) {
+            probe.namePattern = req.name;
+        }
+        auto exec = co_await boost::asio::this_coro::executor;
+        boost::asio::steady_timer timer{exec};
+        constexpr int kProbeAttempts = 80;
+        constexpr auto kProbeDelay = std::chrono::milliseconds(25);
+        for (int i = 0; i < kProbeAttempts; ++i) {
+            auto probeRes = co_await daemon_client_->list(probe);
+            if (probeRes) {
+                const auto& lr = probeRes.value();
+                auto it = std::find_if(lr.items.begin(), lr.items.end(),
+                                       [&](const auto& item) { return item.hash == expectedHash; });
+                if (it != lr.items.end()) {
+                    break;
+                }
+            }
+            timer.expires_after(kProbeDelay);
+            co_await timer.async_wait(boost::asio::use_awaitable);
+        }
+        co_return;
+    };
+
+    // Fast path: explicit single-hash update goes through daemon (if available)
+    if (!req.hash.empty() && req.name.empty() && req.path.empty() && req.pattern.empty() &&
+        req.names.empty()) {
+        daemon::UpdateDocumentRequest daemon_req;
+        daemon_req.hash = req.hash;
+        daemon_req.name = req.name;
+        daemon_req.addTags = req.tags;
+        daemon_req.removeTags = req.removeTags;
+        for (const auto& [key, value] : req.metadata.items()) {
+            if (value.is_string())
+                daemon_req.metadata[key] = value.get<std::string>();
+            else
+                daemon_req.metadata[key] = value.dump();
+        }
+        auto updateClientRes = requireDaemonClient();
+        if (!updateClientRes)
+            co_return updateClientRes.error();
+        auto dres = co_await updateClientRes.value()->updateDocument(daemon_req);
+        if (!dres)
+            co_return dres.error();
+        auto out = makeUpdateMetadataResponse(dres.value());
+        if (out.success) {
+            co_await waitForTagVisibility(dres.value().hash);
+        }
+        co_return out;
+    }
+
+    // Name-first single-target path: reuse robust name resolution from get (name path).
+    // When a single name is provided (without other selectors), resolve to a single document
+    // using RetrievalService::getByNameSmart and then perform a hash-based update via daemon.
+    if (req.hash.empty() && !req.name.empty() && req.path.empty() && req.pattern.empty() &&
+        req.names.empty()) {
+        // Resolve name -> hash using the same strategy as handleGet (smart + fallback).
+        // Normalize: expand leading '~' to HOME to allow user-friendly paths.
+        std::string normName = req.name;
+        try {
+            if (!normName.empty() && normName.front() == '~') {
+                normName = yams::config::expand_tilde(normName).string();
+            }
+        } catch (...) {
+            spdlog::debug("Unable to expand update target path '{}'", req.name);
+        }
+        // Reuse shared daemon client to avoid per-request connection overhead
+        auto clientRes = requireDaemonClient();
+        if (!clientRes)
+            co_return clientRes.error();
+        auto& rsvc = *retrieval_svc_;
+        auto ropts = detail::makeMcpRetrievalOptions(daemon_client_config_);
+        auto docService = documentService_;
+        if (!docService) {
+            docService = app::services::makeDocumentService(appContext_);
+            if (docService) {
+                documentService_ = docService;
+            }
+        }
+        auto resolver = [docService](const std::string& nm) -> Result<std::string> {
+            if (docService)
+                return docService->resolveNameToHash(nm);
+            return Error{ErrorCode::NotInitialized, "Document service not available"};
+        };
+
+        // Prefer latest when disambiguating unless caller explicitly asked for oldest.
+        const bool pickOldest = req.oldest;
+        bool useSession = req.useSession; // allow client to bypass session filters
+        auto grr = rsvc.getByNameSmart(normName, pickOldest, /*allowFuzzy*/ true,
+                                       /*useSession*/ useSession, req.sessionName, ropts, resolver);
+        // Rescue pass: if session-scoped lookup failed and caller allowed sessions, retry without
+        // session to avoid false negatives when the active session excludes the target.
+        if (!grr && useSession) {
+            grr = rsvc.getByNameSmart(normName, pickOldest, /*allowFuzzy*/ true,
+                                      /*useSession*/ false, std::string{}, ropts, resolver);
+        }
+        // getByNameSmart is the only resolver: an unknown or ambiguous name
+        // must not update the closest-looking document.
+        if (!grr) {
+            co_return grr.error();
+        }
+
+        const auto& gr = grr.value();
+        daemon::UpdateDocumentRequest daemon_req;
+        daemon_req.hash = gr.hash;
+        daemon_req.addTags = req.tags;
+        daemon_req.removeTags = req.removeTags;
+        for (const auto& [key, value] : req.metadata.items()) {
+            if (value.is_string())
+                daemon_req.metadata[key] = value.get<std::string>();
+            else
+                daemon_req.metadata[key] = value.dump();
+        }
+        auto updateClientRes = requireDaemonClient();
+        if (!updateClientRes)
+            co_return updateClientRes.error();
+        auto dres = co_await updateClientRes.value()->updateDocument(daemon_req);
+        if (!dres)
+            co_return dres.error();
+        auto out = makeUpdateMetadataResponse(dres.value());
+        if (out.success) {
+            co_await waitForTagVisibility(dres.value().hash);
+        }
+        co_return out;
+    }
+
+    // General path: resolve selectors via document service and apply updates (batch-safe)
+    auto docService = app::services::makeDocumentService(appContext_);
+    if (!docService) {
+        co_return Error{ErrorCode::NotInitialized, "Document service not available"};
+    }
+
+    std::vector<app::services::DocumentEntry> targets;
+
+    auto append_list = [&](const std::string& pat) {
+        app::services::ListDocumentsRequest lreq;
+        lreq.pattern = pat;
+        lreq.limit = 10000;
+        lreq.pathsOnly = false;
+        auto lr = docService->list(lreq);
+        if (lr && !lr.value().documents.empty()) {
+            for (const auto& d : lr.value().documents)
+                targets.push_back(d);
+        }
+    };
+
+    // pattern selector
+    if (!req.pattern.empty())
+        append_list(req.pattern);
+    // path selector (treat as exact first, then suffix match)
+    if (!req.path.empty()) {
+        append_list(req.path);
+        append_list("%/" + req.path);
+    }
+    // explicit name selector
+    if (!req.name.empty()) {
+        append_list("%/" + req.name);
+        append_list(req.name);
+    }
+    // multiple names
+    for (const auto& n : req.names) {
+        append_list("%/" + n);
+        append_list(n);
+    }
+
+    // De-duplicate by hash
+    std::sort(targets.begin(), targets.end(),
+              [](const auto& a, const auto& b) { return a.hash < b.hash; });
+    targets.erase(std::unique(targets.begin(), targets.end(),
+                              [](const auto& a, const auto& b) { return a.hash == b.hash; }),
+                  targets.end());
+
+    // Disambiguation for single-name with multiple matches
+    if ((req.latest || req.oldest) && !targets.empty()) {
+        std::sort(targets.begin(), targets.end(), [](const auto& a, const auto& b) {
+            return a.modified < b.modified; // ascending
+        });
+        app::services::DocumentEntry pick = req.latest ? targets.back() : targets.front();
+        targets.clear();
+        targets.push_back(std::move(pick));
+    }
+
+    MCPUpdateMetadataResponse out;
+    out.matched = targets.size();
+    if (targets.empty()) {
+        out.success = false;
+        out.message = "No matching documents";
+        co_return out;
+    }
+
+    if (req.dryRun) {
+        out.success = true;
+        out.updated = 0;
+        out.message = "Dry-run: would update " + std::to_string(out.matched) + " document(s)";
+        co_return out;
+    }
+
+    std::size_t updated = 0;
+    for (const auto& d : targets) {
+        app::services::UpdateMetadataRequest u;
+        u.name = d.name; // prefer stable name path
+        // metadata
+        if (req.metadata.is_object()) {
+            for (auto it = req.metadata.begin(); it != req.metadata.end(); ++it) {
+                if (it->is_string()) {
+                    u.keyValues[it.key()] = it->get<std::string>();
+                } else {
+                    u.keyValues[it.key()] = it->dump();
+                }
+            }
+        }
+        // tags
+        u.addTags = req.tags;
+        u.removeTags = req.removeTags;
+        u.atomic = true;
+        auto ur = docService->updateMetadata(u);
+        if (ur && ur.value().success) {
+            ++updated;
+            if (!ur.value().hash.empty())
+                out.updatedHashes.push_back(ur.value().hash);
+        }
+    }
+    out.updated = updated;
+    out.success = updated > 0;
+    out.message = (updated > 0) ? ("Updated " + std::to_string(updated) + " of " +
+                                   std::to_string(out.matched) + " document(s)")
+                                : "No changes applied";
+    co_return out;
+}
+
+boost::asio::awaitable<Result<MCPDeleteByNameResponse>>
+MCPServer::handleDeleteByName(const MCPDeleteByNameRequest& req) {
+    daemon::DeleteRequest daemon_req;
+    daemon_req.name = req.name;
+    daemon_req.names = req.names;
+    daemon_req.pattern = req.pattern;
+    daemon_req.dryRun = req.dryRun;
+    auto clientRes = requireDaemonClient();
+    if (!clientRes)
+        co_return clientRes.error();
+    auto dres = co_await clientRes.value()->remove(daemon_req);
+    if (!dres)
+        co_return dres.error();
+    MCPDeleteByNameResponse out;
+    out.count = dres.value().successCount;
+    out.dryRun = req.dryRun;
+    for (const auto& result : dres.value().results) {
+        if (result.success) {
+            out.deleted.push_back(result.name.empty() ? result.hash : result.name);
+        }
+    }
+    co_return out;
+}
+
+// Implementation of collection restore
+boost::asio::awaitable<yams::Result<yams::mcp::MCPRestoreCollectionResponse>>
+yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollectionRequest& req) {
+    try {
+        if (!metadataRepo_) {
+            co_return Error{ErrorCode::NotInitialized, "Metadata repository not initialized"};
+        }
+
+        if (!store_) {
+            co_return Error{ErrorCode::NotInitialized, "Content store not initialized"};
+        }
+
+        if (req.collection.empty()) {
+            co_return Error{ErrorCode::InvalidArgument, "Collection name is required"};
+        }
+
+        spdlog::debug("MCP handleRestoreCollection: restoring collection '{}'", req.collection);
+
+        // Get documents from collection using generic metadata query
+        metadata::DocumentQueryOptions queryOpts;
+        queryOpts.metadataFilters.emplace_back("collection", req.collection);
+        queryOpts.orderByIndexedDesc = true;
+        auto docsResult = metadataRepo_->queryDocuments(queryOpts);
+        if (!docsResult) {
+            co_return Error{ErrorCode::InternalError,
+                            "Failed to find collection documents: " + docsResult.error().message};
+        }
+
+        const auto& documents = docsResult.value();
+        if (documents.empty()) {
+            MCPRestoreCollectionResponse response;
+            response.filesRestored = 0;
+            response.dryRun = req.dryRun;
+            spdlog::info("MCP handleRestoreCollection: no documents found in collection '{}'",
+                         req.collection);
+            co_return response;
+        }
+
+        MCPRestoreCollectionResponse response;
+        response.dryRun = req.dryRun;
+
+        // Create output directory if needed
+        std::filesystem::path outputDir(req.outputDirectory);
+        if (!req.dryRun && req.createDirs) {
+            std::error_code ec;
+            yams::common::ensureDirectories(outputDir);
+            if (ec) {
+                co_return Error{ErrorCode::IOError,
+                                "Failed to create output directory: " + ec.message()};
+            }
+        }
+
+        // Process each document
+        for (const auto& doc : documents) {
+            // Apply include/exclude filters
+            bool shouldInclude = true;
+
+            // Check include patterns
+            if (!req.includePatterns.empty()) {
+                shouldInclude = false;
+                for (const auto& pattern : req.includePatterns) {
+                    // Simple wildcard matching (convert * to .*)
+                    std::string regexPattern = pattern;
+                    size_t pos = 0;
+                    while ((pos = regexPattern.find("*", pos)) != std::string::npos) {
+                        regexPattern.replace(pos, 1, ".*");
+                        pos += 2;
+                    }
+
+                    std::regex rx(regexPattern);
+                    if (std::regex_match(doc.fileName, rx)) {
+                        shouldInclude = true;
+                        break;
+                    }
+                }
+            }
+
+            // Check exclude patterns
+            if (shouldInclude && !req.excludePatterns.empty()) {
+                for (const auto& pattern : req.excludePatterns) {
+                    std::string regexPattern = pattern;
+                    size_t pos = 0;
+                    while ((pos = regexPattern.find("*", pos)) != std::string::npos) {
+                        regexPattern.replace(pos, 1, ".*");
+                        pos += 2;
+                    }
+
+                    std::regex rx(regexPattern);
+                    if (std::regex_match(doc.fileName, rx)) {
+                        shouldInclude = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!shouldInclude) {
+                continue;
+            }
+
+            // Expand layout template
+            std::string outputPath = req.layoutTemplate;
+
+            // Replace {path} with original file path
+            size_t pos = outputPath.find("{path}");
+            if (pos != std::string::npos) {
+                outputPath.replace(pos, 6, doc.filePath);
+            }
+
+            // Replace {name} with file name
+            pos = outputPath.find("{name}");
+            if (pos != std::string::npos) {
+                outputPath.replace(pos, 6, doc.fileName);
+            }
+
+            // Replace {hash} with content hash
+            pos = outputPath.find("{hash}");
+            if (pos != std::string::npos) {
+                outputPath.replace(pos, 6, doc.sha256Hash);
+            }
+
+            // Replace {collection} with collection name
+            pos = outputPath.find("{collection}");
+            if (pos != std::string::npos) {
+                outputPath.replace(pos, 12, req.collection);
+            }
+
+            std::filesystem::path fullOutputPath = outputDir / outputPath;
+
+            // Check if file exists and handle overwrite
+            if (!req.dryRun && !req.overwrite && std::filesystem::exists(fullOutputPath)) {
+                spdlog::debug("MCP handleRestoreCollection: skipping existing file '{}'",
+                              fullOutputPath.string());
+                continue;
+            }
+
+            if (req.dryRun) {
+                response.restoredPaths.push_back(fullOutputPath.string());
+                response.filesRestored++;
+                spdlog::info("MCP handleRestoreCollection: [DRY-RUN] would restore '{}' to '{}'",
+                             doc.fileName, fullOutputPath.string());
+            } else {
+                // Retrieve content
+                auto contentResult = store_->retrieveBytes(doc.sha256Hash);
+                if (!contentResult) {
+                    spdlog::error("MCP handleRestoreCollection: failed to retrieve content "
+                                  "for '{}': {}",
+                                  doc.fileName, contentResult.error().message);
+                    continue;
+                }
+
+                // Create parent directories
+                std::error_code ec;
+                yams::common::ensureDirectories(fullOutputPath.parent_path());
+                if (ec) {
+                    spdlog::error("MCP handleRestoreCollection: failed to create directory "
+                                  "for '{}': {}",
+                                  fullOutputPath.string(), ec.message());
+                    continue;
+                }
+
+                // Write file
+                std::ofstream outFile(fullOutputPath, std::ios::binary);
+                if (!outFile) {
+                    spdlog::error("MCP handleRestoreCollection: failed to open output file '{}'",
+                                  fullOutputPath.string());
+                    continue;
+                }
+
+                const auto& data = contentResult.value();
+                outFile.write(reinterpret_cast<const char*>(data.data()),
+                              static_cast<std::streamsize>(data.size()));
+                outFile.close();
+
+                response.restoredPaths.push_back(fullOutputPath.string());
+                response.filesRestored++;
+                spdlog::info("MCP handleRestoreCollection: restored '{}' to '{}'", doc.fileName,
+                             fullOutputPath.string());
+            }
+        }
+
+        spdlog::info("MCP handleRestoreCollection: restored {} files from collection '{}'{}",
+                     response.filesRestored, req.collection, req.dryRun ? " [DRY-RUN]" : "");
+
+        co_return response;
+    } catch (const std::exception& e) {
+        spdlog::error("MCP handleRestoreCollection exception: {}", e.what());
+        co_return Error{ErrorCode::InternalError,
+                        std::string("Restore collection failed: ") + e.what()};
+    }
+}
+
+boost::asio::awaitable<yams::Result<yams::mcp::MCPRestoreSnapshotResponse>>
+yams::mcp::MCPServer::handleRestoreSnapshot(const yams::mcp::MCPRestoreSnapshotRequest& req) {
+    auto clientRes = requireDaemonClient();
+    if (!clientRes)
+        co_return clientRes.error();
+    auto* client = clientRes.value();
+
+    std::string snapshotId = req.snapshotId;
+
+    // Resolve label to ID if needed
+    if (snapshotId.empty() && !req.snapshotLabel.empty()) {
+        yams::daemon::ListSnapshotsRequest listReq;
+        auto listResult = co_await client->listSnapshots(listReq);
+        if (!listResult) {
+            co_return listResult.error();
+        }
+        for (const auto& snap : listResult.value().snapshots) {
+            if (snap.label == req.snapshotLabel) {
+                snapshotId = snap.id;
+                break;
+            }
+        }
+        if (snapshotId.empty()) {
+            co_return Error{ErrorCode::NotFound,
+                            "Snapshot with label '" + req.snapshotLabel + "' not found"};
+        }
+    }
+
+    if (snapshotId.empty()) {
+        co_return Error{ErrorCode::InvalidArgument,
+                        "Either snapshotId or snapshotLabel must be provided"};
+    }
+
+    yams::daemon::RestoreSnapshotRequest daemonReq;
+    daemonReq.snapshotId = std::move(snapshotId);
+    daemonReq.outputDirectory = req.outputDirectory;
+    daemonReq.layoutTemplate = req.layoutTemplate;
+    daemonReq.includePatterns = req.includePatterns;
+    daemonReq.excludePatterns = req.excludePatterns;
+    daemonReq.overwrite = req.overwrite;
+    daemonReq.createDirs = req.createDirs;
+    daemonReq.dryRun = req.dryRun;
+
+    auto result = co_await client->restoreSnapshot(daemonReq);
+    if (!result) {
+        co_return result.error();
+    }
+
+    MCPRestoreSnapshotResponse response;
+    response.filesRestored = result.value().filesRestored;
+    response.dryRun = result.value().dryRun;
+    for (const auto& file : result.value().files) {
+        response.restoredPaths.push_back(file.path);
+    }
+    co_return response;
+}
+
+boost::asio::awaitable<yams::Result<yams::mcp::MCPRestoreResponse>>
+yams::mcp::MCPServer::handleRestore(const yams::mcp::MCPRestoreRequest& req) {
+    // Delegate to collection or snapshot restore based on which fields are populated
+    if (!req.snapshotId.empty() || !req.snapshotLabel.empty()) {
+        MCPRestoreSnapshotRequest snapReq;
+        snapReq.snapshotId = req.snapshotId;
+        snapReq.snapshotLabel = req.snapshotLabel;
+        snapReq.outputDirectory = req.outputDirectory;
+        snapReq.overwrite = req.overwrite;
+        snapReq.createDirs = req.createDirs;
+        snapReq.dryRun = req.dryRun;
+        auto result = co_await handleRestoreSnapshot(snapReq);
+        if (!result) {
+            co_return Error{result.error().code, result.error().message};
+        }
+        MCPRestoreResponse response;
+        response.filesRestored = result.value().filesRestored;
+        response.restoredPaths = result.value().restoredPaths;
+        response.dryRun = result.value().dryRun;
+        co_return response;
+    } else if (!req.collection.empty()) {
+        MCPRestoreCollectionRequest colReq;
+        colReq.collection = req.collection;
+        colReq.outputDirectory = req.outputDirectory;
+        colReq.layoutTemplate = req.layoutTemplate;
+        colReq.includePatterns = req.includePatterns;
+        colReq.excludePatterns = req.excludePatterns;
+        colReq.overwrite = req.overwrite;
+        colReq.createDirs = req.createDirs;
+        colReq.dryRun = req.dryRun;
+        auto result = co_await handleRestoreCollection(colReq);
+        if (!result) {
+            co_return Error{result.error().code, result.error().message};
+        }
+        MCPRestoreResponse response;
+        response.filesRestored = result.value().filesRestored;
+        response.restoredPaths = result.value().restoredPaths;
+        response.dryRun = result.value().dryRun;
+        co_return response;
+    }
+    co_return Error{ErrorCode::InvalidArgument,
+                    "Either collection or snapshotId/snapshotLabel must be provided"};
+}
+
+boost::asio::awaitable<Result<MCPListCollectionsResponse>>
+MCPServer::handleListCollections(const MCPListCollectionsRequest& req) {
+    (void)req; // Currently no parameters
+
+    // Try local metadata repo first (embedded mode)
+    if (metadataRepo_) {
+        metadata::DocumentQueryOptions opts;
+        auto result = metadataRepo_->getMetadataValueCounts({"collection"}, opts);
+        if (!result) {
+            co_return result.error();
+        }
+
+        MCPListCollectionsResponse response;
+        auto it = result.value().find("collection");
+        if (it != result.value().end()) {
+            for (const auto& vc : it->second) {
+                response.collections.push_back(vc.value);
+            }
+        }
+        co_return response;
+    }
+
+    // Client mode: route through daemon client
+    auto clientRes = requireDaemonClient();
+    if (!clientRes)
+        co_return clientRes.error();
+    auto* client = clientRes.value();
+
+    daemon::MetadataValueCountsRequest dreq;
+    dreq.keys = {"collection"};
+
+    auto result = co_await client->call<daemon::MetadataValueCountsRequest>(dreq);
+    if (!result) {
+        co_return result.error();
+    }
+
+    MCPListCollectionsResponse response;
+    auto it = result.value().valueCounts.find("collection");
+    if (it != result.value().valueCounts.end()) {
+        for (const auto& [value, count] : it->second) {
+            response.collections.push_back(value);
+        }
+    }
+    co_return response;
+}
+
+boost::asio::awaitable<Result<MCPListSnapshotsResponse>>
+MCPServer::handleListSnapshots(const MCPListSnapshotsRequest& req) {
+    (void)req; // Daemon request has no filter fields yet
+
+    auto clientRes = requireDaemonClient();
+    if (!clientRes)
+        co_return clientRes.error();
+    auto* client = clientRes.value();
+
+    daemon::ListSnapshotsRequest daemonReq;
+    auto result = co_await client->listSnapshots(daemonReq);
+
+    if (!result) {
+        co_return result.error();
+    }
+
+    MCPListSnapshotsResponse response;
+    for (const auto& snap : result.value().snapshots) {
+        response.snapshots.push_back(makeSnapshotJson(snap));
+    }
+    co_return response;
+}
+
+#endif
+
+} // namespace yams::mcp

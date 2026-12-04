@@ -376,6 +376,8 @@ public:
         daemon_client_config_ = cfg;
         daemon_client_shared_.reset();
         daemon_client_ = nullptr;
+        retrieval_svc_.reset();
+        ingestion_svc_.reset();
     }
 
     // Expose modern handle* methods for testing

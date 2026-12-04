@@ -432,7 +432,7 @@ void MCPServer::initializeToolRegistry() {
                  {"items", {{"type", "string"}}},
                  {"description", "Document tags"}}},
                {"metadata", {{"type", "object"}, {"description", "Metadata key/value pairs"}}}}}},
-        "Store one file or directory per call with deduplication; for multiple files use "
+        "Store one file or one directory per call with deduplication; for multiple files use "
         "repeated add calls or a recursive directory path; mirrors CLI add",
         "Add Documents", addAnnotation);
 
@@ -519,7 +519,30 @@ void MCPServer::initializeToolRegistry() {
                 {{"type", "boolean"},
                  {"description", "Require all tags to match (AND logic)"},
                  {"default", false}}},
+               {"type",
+                {{"type", "string"},
+                 {"description", "Filter by file type (e.g., text, binary, code)"}}},
+               {"mime", {{"type", "string"}, {"description", "Filter by MIME type"}}},
+               {"extension",
+                {{"type", "string"}, {"description", "Filter by file extension (e.g., .cpp, md)"}}},
+               {"binary",
+                {{"type", "boolean"},
+                 {"description", "Include only binary documents"},
+                 {"default", false}}},
+               {"text",
+                {{"type", "boolean"},
+                 {"description", "Include only text documents"},
+                 {"default", false}}},
                {"recent", {{"type", "integer"}, {"description", "Show N most recent documents"}}},
+               {"sort_by",
+                {{"type", "string"},
+                 {"description", "Sort field (e.g., modified, indexed, created, size, name)"},
+                 {"default", "modified"}}},
+               {"sort_order",
+                {{"type", "string"},
+                 {"enum", json::array({"asc", "desc"})},
+                 {"description", "Sort direction"},
+                 {"default", "desc"}}},
                {"paths_only",
                 {{"type", "boolean"},
                  {"description", "Output only file paths"},
@@ -528,6 +551,11 @@ void MCPServer::initializeToolRegistry() {
                 {{"type", "boolean"},
                  {"description", "Include structured diff when 'name' is a local file"},
                  {"default", false}}},
+               {"use_session",
+                {{"type", "boolean"},
+                 {"description", "Scope listing to the active or named session"},
+                 {"default", true}}},
+               {"session", {{"type", "string"}, {"description", "Session name override"}}},
                {"limit",
                 {{"type", "integer"},
                  {"description", "Maximum number of results"},
@@ -1036,9 +1064,10 @@ void MCPServer::initializeToolRegistry() {
                        {"properties",
                         {{"op",
                           {{"type", "string"},
-                           {"enum", json::array({"search", "grep", "list", "list_collections",
-                                                 "list_snapshots", "graph", "get", "status",
-                                                 "describe"})}}},
+                           {"enum",
+                            json::array({"search", "grep", "list", "list_collections",
+                                         "list_snapshots", "suggest_context", "semantic_dedupe",
+                                         "graph", "get", "status", "describe"})}}},
                          {"params",
                           {{"type", "object"},
                            {"description",
@@ -1047,11 +1076,9 @@ void MCPServer::initializeToolRegistry() {
                        {"required", json::array({"op"})}}}}}}},
                  {"required", json::array({"steps"})}},
             "Read-only operations: search, grep, list, list_collections, list_snapshots, "
-            "graph, "
-            "get, status. Supports multi-step pipelines where each step can reference "
-            "$prev "
-            "results. Use {\"op\":\"describe\"} to discover available operations and their "
-            "parameter schemas.",
+            "suggest_context, semantic_dedupe, graph, get, status. Supports multi-step pipelines "
+            "where each step can reference $prev results. Use {\"op\":\"describe\"} to discover "
+            "available operations and their parameter schemas.",
             "Query YAMS", readOnlyAnnotation);
 
         // 2. execute — write batch
