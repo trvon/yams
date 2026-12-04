@@ -350,7 +350,10 @@ makeReadyMetadataRepo(const std::shared_ptr<metadata::ConnectionPool>& pool) {
 
 class StubPruneMetadataRepository : public metadata::MetadataRepository {
 public:
-    StubPruneMetadataRepository() : metadata::MetadataRepository(*getPruneTestPool()) {}
+    StubPruneMetadataRepository()
+        : metadata::MetadataRepository(
+              *getPruneTestPool(), nullptr,
+              metadata::MetadataRepository::SchemaBootstrapMode::AssumeReady) {}
 
     void addDocument(const metadata::DocumentInfo& doc) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -473,6 +476,18 @@ public:
             return it->second;
         }
         return std::unordered_map<std::string, metadata::MetadataValue>{};
+    }
+
+    Result<std::unordered_map<int64_t, std::unordered_map<std::string, metadata::MetadataValue>>>
+    getMetadataForDocuments(std::span<const int64_t> documentIds) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::unordered_map<int64_t, std::unordered_map<std::string, metadata::MetadataValue>> out;
+        for (int64_t id : documentIds) {
+            if (auto it = metadataById_.find(id); it != metadataById_.end()) {
+                out[id] = it->second;
+            }
+        }
+        return out;
     }
 
     Result<std::vector<metadata::DocumentSnapshotEntry>>
@@ -2111,6 +2126,7 @@ TEST_CASE("RequestDispatcher: model handlers cover validation and status branche
         auto unhealthyEngine =
             std::make_shared<search::SearchEngine>(repo, nullptr, nullptr, nullptr, config);
         svc.__test_setCachedSearchEngine(unhealthyEngine, true);
+        auto engineGuard = ScopeExit([&] { svc.__test_setCachedSearchEngine(nullptr, false); });
 
         LoadModelRequest req;
         req.modelName = "already-loaded-health-model";
@@ -2146,6 +2162,7 @@ TEST_CASE("RequestDispatcher: model handlers cover validation and status branche
         auto healthyEngine = std::make_shared<search::SearchEngine>(
             repo, vectorDb, provider->getEmbeddingGenerator(), nullptr, config);
         svc.__test_setCachedSearchEngine(healthyEngine, true);
+        auto engineGuard = ScopeExit([&] { svc.__test_setCachedSearchEngine(nullptr, false); });
         provider->setThrowOnIsModelLoadedCount(1);
 
         LoadModelRequest req;
@@ -2617,7 +2634,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         CHECK(deleteResp.successCount == 1);
         CHECK(deleteResp.failureCount == 1);
         REQUIRE(deleteResp.results.size() == 2);
-        CHECK(lifecycle.removedHashes().size() == 1);
+        REQUIRE(lifecycle.removedHashes().size() == 1);
         CHECK(lifecycle.removedHashes().front() == successDoc.sha256Hash);
     }
 
@@ -2698,6 +2715,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         graphQuery->addConnectedDocument(relatedDoc.sha256Hash, "same_content", 1, 0.8);
         store->setBlob(mainDoc.sha256Hash, "main content");
         svc.__test_setMetadataRepo(repo);
+        auto repoGuard = ScopeExit([&] { svc.__test_setMetadataRepo(nullptr); });
         svc.__test_setContentStore(store);
         svc.__test_setGraphQueryService(graphQuery);
 
@@ -2738,6 +2756,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         }
         store->setBlob(mainDoc.sha256Hash, "main content");
         svc.__test_setMetadataRepo(repo);
+        auto repoGuard = ScopeExit([&] { svc.__test_setMetadataRepo(nullptr); });
         svc.__test_setContentStore(store);
         svc.__test_setGraphQueryService(graphQuery);
 
@@ -2771,6 +2790,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         REQUIRE(repo->insertDocument(doc).has_value());
         store->setBlob(doc.sha256Hash, "query trace content");
         svc.__test_setMetadataRepo(repo);
+        auto repoGuard = ScopeExit([&] { svc.__test_setMetadataRepo(nullptr); });
         svc.__test_setContentStore(store);
 
         GetRequest req;
@@ -2797,6 +2817,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         REQUIRE(repo->insertDocument(doc).has_value());
         store->setBlob(doc.sha256Hash, "documents vector content");
         svc.__test_setMetadataRepo(repo);
+        auto repoGuard = ScopeExit([&] { svc.__test_setMetadataRepo(nullptr); });
         svc.__test_setContentStore(store);
 
         RequestDispatcher::__test_forceGetResponseDocumentsVectorOnce();
@@ -2826,6 +2847,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         REQUIRE(repo->insertDocument(doc).has_value());
         store->setBlob(doc.sha256Hash, "empty result content");
         svc.__test_setMetadataRepo(repo);
+        auto repoGuard = ScopeExit([&] { svc.__test_setMetadataRepo(nullptr); });
         svc.__test_setContentStore(store);
 
         RequestDispatcher::__test_forceGetEmptyResultOnce();
@@ -2853,7 +2875,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         CHECK(err.message.find("Metadata repository not available") != std::string::npos);
     }
 
-    SECTION("file history falls back to filename query and reports no snapshot versions") {
+    SECTION("file history returns non-snapshot versions for indexed files") {
         auto repo = std::make_shared<StubPruneMetadataRepository>();
         auto doc = makeDoc(9, "/tmp/archive/report.txt", "history-hash");
         repo->addDocument(doc);
@@ -2866,11 +2888,13 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
 
         REQUIRE(std::holds_alternative<FileHistoryResponse>(resp));
         const auto& history = std::get<FileHistoryResponse>(resp);
-        CHECK_FALSE(history.found);
-        CHECK(history.totalVersions == 0);
-        CHECK(history.versions.empty());
-        CHECK(history.message == "File found in index but not in any snapshot");
-        CHECK(history.filepath.find("report.txt") != std::string::npos);
+        CHECK(history.found);
+        CHECK(history.totalVersions == 1);
+        REQUIRE(history.versions.size() == 1);
+        CHECK(history.versions[0].hash == "history-hash");
+        CHECK(history.versions[0].snapshotId.empty());
+        CHECK(history.message == "Found 1 version(s)");
+        CHECK(history.filepath == "report.txt");
     }
 
     SECTION("file history reports file not found in index") {
@@ -2971,6 +2995,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         auto doc = makeDoc(55, "/tmp/list/paths-only.md", "list-paths-hash");
         REQUIRE(repo->insertDocument(doc).has_value());
         svc.__test_setMetadataRepo(repo);
+        auto repoGuard = ScopeExit([&] { svc.__test_setMetadataRepo(nullptr); });
 
         ListRequest req;
         req.limit = 5;
@@ -3004,6 +3029,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         auto doc = makeDoc(56, "/tmp/list/query-trace.md", "list-query-trace-hash");
         REQUIRE(repo->insertDocument(doc).has_value());
         svc.__test_setMetadataRepo(repo);
+        auto repoGuard = ScopeExit([&] { svc.__test_setMetadataRepo(nullptr); });
 
         ListRequest req;
         req.limit = 3;
@@ -3030,6 +3056,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         auto doc = makeDoc(67, "/tmp/list/filter-tags.md", "list-filter-tags-hash");
         REQUIRE(repo->insertDocument(doc).has_value());
         svc.__test_setMetadataRepo(repo);
+        auto repoGuard = ScopeExit([&] { svc.__test_setMetadataRepo(nullptr); });
 
         ListRequest req;
         req.limit = 5;
@@ -3058,6 +3085,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         auto doc = makeDoc(68, "/tmp/list/no-inflight.md", "list-no-inflight-hash");
         REQUIRE(repo->insertDocument(doc).has_value());
         svc.__test_setMetadataRepo(repo);
+        auto repoGuard = ScopeExit([&] { svc.__test_setMetadataRepo(nullptr); });
 
         ListRequest req;
         req.limit = 5;
@@ -3100,6 +3128,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         auto doc = makeDoc(60, "/tmp/list/exhausted.md", "list-exhausted-hash");
         REQUIRE(repo->insertDocument(doc).has_value());
         svc.__test_setMetadataRepo(repo);
+        auto repoGuard = ScopeExit([&] { svc.__test_setMetadataRepo(nullptr); });
 
         RequestDispatcher::__test_setListInflightRequests(1);
         auto resetGuard = ScopeExit([] { RequestDispatcher::__test_setListInflightRequests(0); });
@@ -3510,13 +3539,14 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         CHECK_FALSE(channel->try_pop(task));
     }
 
-    SECTION("add document uses async single-file path by default when ready") {
+    SECTION("add document uses async single-file path by default for large files when ready") {
         ScopedEnvVar syncGuard("YAMS_SYNC_SINGLE_FILE_ADD", "0");
         drainStoreDocumentTasks();
 
+        auto filePath = writeTempFile("yams_documents_async_default_", "async-default.bin",
+                                      std::string(65 * 1024, 'a'));
         AddDocumentRequest req;
-        req.name = "async-default.txt";
-        req.content = "ready but async";
+        req.path = filePath.string();
 
         auto resp = dispatchRequest(dispatcher, Request{req});
 
@@ -3524,25 +3554,24 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         const auto& addResp = std::get<AddDocumentResponse>(resp);
         auto hasher = yams::crypto::createSHA256Hasher();
         REQUIRE(hasher != nullptr);
-        CHECK(addResp.path == "async-default.txt");
+        CHECK(addResp.path == req.path);
         CHECK(addResp.documentsAdded == 0);
-        CHECK(addResp.hash == hasher->hash(req.content));
+        CHECK(addResp.hash == hasher->hashFile(req.path));
         CHECK(addResp.extractionStatus == "pending");
         CHECK(addResp.message == "Ingestion accepted for asynchronous processing.");
 
         auto channel = getStoreDocumentTaskChannel();
         InternalEventBus::StoreDocumentTask task;
         REQUIRE(channel->try_pop(task));
-        CHECK(task.request.name == req.name);
-        CHECK(task.request.content == req.content);
+        CHECK(task.request.path == req.path);
     }
 
-    SECTION("add document hashes file paths on async path when ready") {
+    SECTION("add document hashes large file paths on async path when ready") {
         ScopedEnvVar syncGuard("YAMS_SYNC_SINGLE_FILE_ADD", "0");
         drainStoreDocumentTasks();
 
-        auto filePath =
-            writeTempFile("yams_documents_async_file_", "async-file.txt", "async file content");
+        auto filePath = writeTempFile("yams_documents_async_file_", "async-file.bin",
+                                      std::string(65 * 1024, 'b'));
         AddDocumentRequest req;
         req.path = filePath.string();
 
@@ -3556,6 +3585,77 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         CHECK(addResp.documentsAdded == 0);
         CHECK(addResp.hash == hasher->hashFile(req.path));
         CHECK(addResp.message == "Ingestion accepted for asynchronous processing.");
+    }
+
+    SECTION("add document routes inline content synchronously by default when ready") {
+        ScopedEnvVar syncGuard("YAMS_SYNC_SINGLE_FILE_ADD", "0");
+        drainStoreDocumentTasks();
+        svc.__test_setContentStore(std::make_shared<StubContentStore>());
+
+        AddDocumentRequest req;
+        req.name = "r19/swarm12/inline-sync.txt";
+        req.content = "inline payload synchronous by default";
+
+        auto resp = dispatchRequest(dispatcher, Request{req});
+
+        REQUIRE(std::holds_alternative<AddDocumentResponse>(resp));
+        const auto& addResp = std::get<AddDocumentResponse>(resp);
+        CHECK(addResp.documentsAdded == 1);
+        CHECK(addResp.size == req.content.size());
+        CHECK(addResp.message == "Document stored successfully.");
+        CHECK_FALSE(addResp.hash.empty());
+
+        auto channel = getStoreDocumentTaskChannel();
+        InternalEventBus::StoreDocumentTask task;
+        CHECK_FALSE(channel->try_pop(task));
+    }
+
+    SECTION("add document routes small regular files synchronously by default when ready") {
+        ScopedEnvVar syncGuard("YAMS_SYNC_SINGLE_FILE_ADD", "0");
+        drainStoreDocumentTasks();
+        svc.__test_setContentStore(std::make_shared<StubContentStore>());
+
+        auto filePath =
+            writeTempFile("yams_documents_small_sync_", "small-sync.txt", std::string(4096, 's'));
+        AddDocumentRequest req;
+        req.path = filePath.string();
+
+        auto resp = dispatchRequest(dispatcher, Request{req});
+
+        REQUIRE(std::holds_alternative<AddDocumentResponse>(resp));
+        const auto& addResp = std::get<AddDocumentResponse>(resp);
+        CHECK(addResp.documentsAdded == 1);
+        CHECK(addResp.size == 4096);
+        CHECK(addResp.message == "Document stored successfully.");
+        CHECK_FALSE(addResp.hash.empty());
+
+        auto channel = getStoreDocumentTaskChannel();
+        InternalEventBus::StoreDocumentTask task;
+        CHECK_FALSE(channel->try_pop(task));
+    }
+
+    SECTION("add document routes ttl writes synchronously even for large files when ready") {
+        ScopedEnvVar syncGuard("YAMS_SYNC_SINGLE_FILE_ADD", "0");
+        drainStoreDocumentTasks();
+        svc.__test_setContentStore(std::make_shared<StubContentStore>());
+
+        auto filePath =
+            writeTempFile("yams_documents_ttl_sync_", "large-ttl.bin", std::string(65 * 1024, 't'));
+        AddDocumentRequest req;
+        req.path = filePath.string();
+        req.ttlSeconds = 300;
+
+        auto resp = dispatchRequest(dispatcher, Request{req});
+
+        REQUIRE(std::holds_alternative<AddDocumentResponse>(resp));
+        const auto& addResp = std::get<AddDocumentResponse>(resp);
+        CHECK(addResp.documentsAdded == 1);
+        CHECK(addResp.size == 65 * 1024);
+        CHECK(addResp.message == "Document stored successfully.");
+
+        auto channel = getStoreDocumentTaskChannel();
+        InternalEventBus::StoreDocumentTask task;
+        CHECK_FALSE(channel->try_pop(task));
     }
 
     SECTION("add document hashes file path on pressure path after one retry") {
@@ -3642,9 +3742,10 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         while (channel->try_push(filler)) {
         }
 
+        auto filePath = writeTempFile("yams_documents_async_full_", "async-full.bin",
+                                      std::string(65 * 1024, 'f'));
         AddDocumentRequest req;
-        req.name = "async-full.txt";
-        req.content = "full async queue";
+        req.path = filePath.string();
 
         auto resp = dispatchRequest(dispatcher, Request{req});
 
@@ -3659,8 +3760,8 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         ScopedEnvVar syncGuard("YAMS_SYNC_SINGLE_FILE_ADD", "0");
         drainStoreDocumentTasks();
 
-        auto filePath = writeTempFile("yams_documents_async_hash_fail_", "async-hash-fail.txt",
-                                      "async hash fail content");
+        auto filePath = writeTempFile("yams_documents_async_hash_fail_", "async-hash-fail.bin",
+                                      std::string(65 * 1024, 'h'));
         RequestDispatcher::__test_forceDocumentsHashFailureOnce();
 
         AddDocumentRequest req;
@@ -3821,7 +3922,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         CHECK(history.versions.size() == 100);
     }
 
-    SECTION("file history reports invalid filepath when current directory is missing") {
+    SECTION("file history preserves logical names even when current directory is missing") {
 #ifdef _WIN32
         SKIP("Windows keeps the current working directory locked, so missing-cwd simulation is "
              "unreliable");
@@ -3835,16 +3936,16 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         std::filesystem::remove_all(doomedDir);
 
         FileHistoryRequest req;
-        req.filepath = "history-from-missing-cwd.txt";
+        req.filepath = "r19/swarm12/history-from-missing-cwd.txt";
 
         auto resp = dispatchRequest(dispatcher, Request{req});
 
         std::filesystem::current_path(originalCwd);
 
-        REQUIRE(std::holds_alternative<ErrorResponse>(resp));
-        const auto& err = std::get<ErrorResponse>(resp);
-        CHECK(err.code == ErrorCode::InvalidArgument);
-        CHECK(err.message.find("Invalid filepath") != std::string::npos);
+        REQUIRE(std::holds_alternative<FileHistoryResponse>(resp));
+        const auto& history = std::get<FileHistoryResponse>(resp);
+        CHECK_FALSE(history.found);
+        CHECK(history.filepath == "r19/swarm12/history-from-missing-cwd.txt");
     }
 
     SECTION("cat request reports missing content") {
@@ -3878,6 +3979,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
                            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         REQUIRE(repo->insertDocument(doc).has_value());
         svc.__test_setMetadataRepo(repo);
+        auto repoGuard = ScopeExit([&] { svc.__test_setMetadataRepo(nullptr); });
         svc.__test_setContentStore(store);
 
         CatRequest req;
@@ -3904,6 +4006,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         REQUIRE(repo->insertDocument(doc).has_value());
         store->setBlob(doc.sha256Hash, "payload");
         svc.__test_setMetadataRepo(repo);
+        auto repoGuard = ScopeExit([&] { svc.__test_setMetadataRepo(nullptr); });
         svc.__test_setContentStore(store);
 
         RequestDispatcher::__test_forceCatMissingDocumentOnce();
@@ -3932,6 +4035,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         REQUIRE(repo->insertDocument(doc).has_value());
         store->setBlob(doc.sha256Hash, "payload");
         svc.__test_setMetadataRepo(repo);
+        auto repoGuard = ScopeExit([&] { svc.__test_setMetadataRepo(nullptr); });
         svc.__test_setContentStore(store);
 
         RequestDispatcher::__test_forceCatMissingContentOnce();
@@ -3960,6 +4064,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         REQUIRE(repo->insertDocument(doc).has_value());
         store->setBlob(doc.sha256Hash, "payload");
         svc.__test_setMetadataRepo(repo);
+        auto repoGuard = ScopeExit([&] { svc.__test_setMetadataRepo(nullptr); });
         svc.__test_setContentStore(store);
 
         RequestDispatcher::__test_forceCatNativeMissingDocumentOnce();
@@ -3988,6 +4093,7 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         REQUIRE(repo->insertDocument(doc).has_value());
         store->setBlob(doc.sha256Hash, "payload");
         svc.__test_setMetadataRepo(repo);
+        auto repoGuard = ScopeExit([&] { svc.__test_setMetadataRepo(nullptr); });
         svc.__test_setContentStore(store);
 
         RequestDispatcher::__test_forceCatNativeMissingContentOnce();

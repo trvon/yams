@@ -97,6 +97,203 @@ selectVersionRetentionCandidates(IMetadataRepository& repo, const VersionRetenti
     return candidates;
 }
 
+static std::string normalizeVersionLookupKey(const std::string& nameOrPath) {
+    std::string normalized = nameOrPath;
+    std::replace(normalized.begin(), normalized.end(), '\\', '/');
+    while (normalized.size() > 2 && normalized[0] == '.' && normalized[1] == '/') {
+        normalized.erase(0, 2);
+    }
+    return normalized;
+}
+
+Result<std::vector<DocumentVersionEntry>>
+collectDocumentVersionHistory(IMetadataRepository& repo, const std::string& nameOrPath) {
+    const std::string normalized = normalizeVersionLookupKey(nameOrPath);
+    if (normalized.empty()) {
+        return Error{ErrorCode::InvalidArgument, "Document path or name must not be empty"};
+    }
+
+    std::vector<DocumentInfo> docs;
+    std::unordered_set<int64_t> seenIds;
+    auto addDoc = [&](const DocumentInfo& doc) {
+        if (seenIds.insert(doc.id).second) {
+            docs.push_back(doc);
+        }
+    };
+    auto addDocs = [&](const std::vector<DocumentInfo>& list) {
+        for (const auto& doc : list) {
+            addDoc(doc);
+        }
+    };
+
+    bool anySucceeded = false;
+    std::optional<Error> lastError;
+
+    {
+        DocumentQueryOptions opts;
+        opts.exactPath = normalized;
+        opts.currentPathsOnly = false;
+        auto res = repo.queryDocuments(opts);
+        if (res) {
+            anySucceeded = true;
+            addDocs(res.value());
+        } else {
+            lastError = res.error();
+        }
+    }
+
+    {
+        DocumentQueryOptions opts;
+        opts.metadataFilters.emplace_back("series_key", normalized);
+        opts.currentPathsOnly = false;
+        auto res = repo.queryDocuments(opts);
+        if (res) {
+            anySucceeded = true;
+            addDocs(res.value());
+        } else if (!lastError) {
+            lastError = res.error();
+        }
+    }
+
+    {
+        DocumentQueryOptions opts;
+        opts.fileName = normalized;
+        opts.currentPathsOnly = false;
+        auto res = repo.queryDocuments(opts);
+        if (res) {
+            anySucceeded = true;
+            addDocs(res.value());
+        } else if (!lastError) {
+            lastError = res.error();
+        }
+    }
+
+    {
+        auto exactRes = repo.findDocumentByExactPath(normalized);
+        if (exactRes) {
+            anySucceeded = true;
+            if (exactRes.value().has_value()) {
+                addDoc(exactRes.value().value());
+            }
+        } else if (!lastError) {
+            lastError = exactRes.error();
+        }
+    }
+
+    if (!anySucceeded && lastError) {
+        return *lastError;
+    }
+
+    std::vector<DocumentVersionEntry> entries;
+    if (docs.empty()) {
+        return entries;
+    }
+
+    std::vector<int64_t> ids;
+    ids.reserve(docs.size());
+    for (const auto& doc : docs) {
+        ids.push_back(doc.id);
+    }
+
+    auto metaRes = repo.getMetadataForDocuments(ids);
+    if (!metaRes) {
+        return metaRes.error();
+    }
+    const auto& metaByDoc = metaRes.value();
+
+    entries.reserve(docs.size());
+    for (auto& doc : docs) {
+        int64_t version = 0;
+        if (const auto docMetaIt = metaByDoc.find(doc.id); docMetaIt != metaByDoc.end()) {
+            bool seriesMatches = true;
+            if (const auto seriesIt = docMetaIt->second.find("series_key");
+                seriesIt != docMetaIt->second.end()) {
+                const auto seriesVal = seriesIt->second.asString();
+                const bool bareNameSuffixMatch =
+                    normalized.find('/') == std::string::npos &&
+                    seriesVal.size() > normalized.size() &&
+                    seriesVal[seriesVal.size() - normalized.size() - 1] == '/' &&
+                    seriesVal.compare(seriesVal.size() - normalized.size(), normalized.size(),
+                                      normalized) == 0;
+                if (!seriesVal.empty() && seriesVal != normalized && !bareNameSuffixMatch) {
+                    seriesMatches = false;
+                }
+            }
+            if (seriesMatches) {
+                if (const auto verIt = docMetaIt->second.find("version");
+                    verIt != docMetaIt->second.end()) {
+                    try {
+                        const int64_t parsed = verIt->second.asInteger();
+                        if (parsed > 0) {
+                            version = parsed;
+                        }
+                    } catch (const std::exception&) { // NOLINT(bugprone-empty-catch)
+                        // Ignore malformed version metadata; fall back to indexedTime/id order.
+                    }
+                }
+            }
+        }
+        entries.push_back(DocumentVersionEntry{std::move(doc), version});
+    }
+
+    std::sort(entries.begin(), entries.end(),
+              [](const DocumentVersionEntry& a, const DocumentVersionEntry& b) {
+                  if (a.version != b.version) {
+                      return a.version < b.version;
+                  }
+                  if (a.document.indexedTime != b.document.indexedTime) {
+                      return a.document.indexedTime < b.document.indexedTime;
+                  }
+                  return a.document.id < b.document.id;
+              });
+
+    return entries;
+}
+
+Result<std::string> resolveDocumentVersionHash(IMetadataRepository& repo,
+                                               const std::string& nameOrPath,
+                                               int64_t requestedVersion) {
+    if (requestedVersion < 1) {
+        return Error{ErrorCode::InvalidArgument, "Version number must be a positive integer"};
+    }
+
+    auto historyRes = collectDocumentVersionHistory(repo, nameOrPath);
+    if (!historyRes) {
+        return historyRes.error();
+    }
+
+    const auto& entries = historyRes.value();
+    if (entries.empty()) {
+        return Error{ErrorCode::NotFound, "Document not found with name: " + nameOrPath};
+    }
+
+    bool anyExplicitVersion = false;
+    const DocumentVersionEntry* matched = nullptr;
+    for (const auto& entry : entries) {
+        if (entry.version > 0) {
+            anyExplicitVersion = true;
+            if (entry.version == requestedVersion) {
+                matched = &entry;
+            }
+        }
+    }
+
+    if (matched != nullptr) {
+        return matched->document.sha256Hash;
+    }
+
+    if (!anyExplicitVersion) {
+        const auto idx = static_cast<std::size_t>(requestedVersion - 1);
+        if (idx < entries.size()) {
+            return entries[idx].document.sha256Hash;
+        }
+    }
+
+    return Error{ErrorCode::NotFound,
+                 "Version " + std::to_string(requestedVersion) + " not found for '" + nameOrPath +
+                     "' (" + std::to_string(entries.size()) + " version(s) available)"};
+}
+
 static bool versioningEnabled() {
     if (const char* env = std::getenv("YAMS_ENABLE_VERSIONING")) { // NOLINT(concurrency-mt-unsafe)
         std::string_view v(env);
@@ -131,8 +328,8 @@ static void applyVersioningMetadataWrites(
 }
 
 int64_t applyPathSeriesVersioning(MetadataRepository& repo, const std::string& filePath,
-                                  int64_t newDocumentId,
-                                  std::optional<DocumentInfo> prevLatestHint) {
+                                  int64_t newDocumentId, std::optional<DocumentInfo> prevLatestHint,
+                                  bool insertVersionEdge) {
     if (!versioningEnabled()) {
         return 0;
     }
@@ -190,20 +387,27 @@ int64_t applyPathSeriesVersioning(MetadataRepository& repo, const std::string& f
             updateVersionFromDoc(d);
         }
 
-        int64_t newVersion = 1;
+        if (auto headRevRes = repo.getPathHeadRevision(seriesKey);
+            headRevRes && headRevRes.value().has_value()) {
+            maxVersion = std::max(maxVersion, *headRevRes.value());
+        }
+
+        int64_t newVersion = maxVersion > 0 ? (maxVersion + 1) : 1;
         std::vector<std::tuple<int64_t, std::string, MetadataValue>> metadataEntries;
         metadataEntries.reserve(prevLatestHint.has_value() ? 4U : 3U);
 
         if (prevLatestHint.has_value()) {
             metadataEntries.emplace_back(prevLatestHint->id, "is_latest", MetadataValue(false));
 
-            DocumentRelationship rel;
-            rel.parentId = prevLatestHint->id;
-            rel.childId = newDocumentId;
-            rel.relationshipType = RelationshipType::VersionOf;
-            rel.createdTime =
-                std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
-            (void)repo.insertRelationship(rel);
+            if (insertVersionEdge && prevLatestHint->id != newDocumentId) {
+                DocumentRelationship rel;
+                rel.parentId = prevLatestHint->id;
+                rel.childId = newDocumentId;
+                rel.relationshipType = RelationshipType::VersionOf;
+                rel.createdTime =
+                    std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+                (void)repo.insertRelationship(rel);
+            }
 
             newVersion = (maxVersion > 0 ? maxVersion : 1) + 1;
         }

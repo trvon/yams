@@ -10,7 +10,9 @@
 #include <spdlog/spdlog.h>
 
 #include <sqlite3.h>
+#include <algorithm>
 #include <filesystem>
+#include <thread>
 
 namespace yams::cli::doctor {
 
@@ -236,6 +238,73 @@ void VectorFixRepair::render(std::ostream& os, const Result& r, bool jsonOutput)
         os << "  vector_index.dimension = " << *r.dbDim << "\n\n";
         os << "Restart daemon to apply: yams daemon restart\n";
     }
+}
+
+namespace {
+
+bool isExpectedShutdownDisconnect(std::string_view message) {
+    return message.find("Broken pipe") != std::string_view::npos ||
+           message.find("Connection reset") != std::string_view::npos ||
+           message.find("Connection closed") != std::string_view::npos ||
+           message.find("End of file") != std::string_view::npos ||
+           message.find("EPIPE") != std::string_view::npos ||
+           message.find("ECONNRESET") != std::string_view::npos;
+}
+
+} // namespace
+
+yams::Result<void>
+ensureDaemonStoppedForRecreate(bool stopDaemon, const std::function<bool()>& isRunning,
+                               const std::function<yams::Result<void>()>& requestStop,
+                               std::chrono::milliseconds timeout,
+                               std::chrono::milliseconds pollInterval) {
+    if (!isRunning || !isRunning()) {
+        return yams::Result<void>{};
+    }
+    if (!stopDaemon) {
+        return yams::Error{yams::ErrorCode::InvalidState,
+                           "the daemon is running; stop it first (yams daemon stop) or pass "
+                           "--stop-daemon and retry"};
+    }
+    if (!requestStop) {
+        return yams::Error{yams::ErrorCode::InvalidState,
+                           "unable to stop running daemon; stop it manually (yams daemon stop) and "
+                           "retry"};
+    }
+
+    auto stopRes = requestStop();
+    std::optional<yams::Error> deferredStopError;
+    if (!stopRes) {
+        // A fast shutdown may close the IPC socket before replying while the daemon process
+        // finishes closing database handles; poll until deadline for expected disconnect errors.
+        if (!isExpectedShutdownDisconnect(stopRes.error().message)) {
+            if (!isRunning()) {
+                return yams::Result<void>{};
+            }
+            return yams::Error{stopRes.error().code,
+                               "failed to stop running daemon: " + stopRes.error().message};
+        }
+        deferredStopError = stopRes.error();
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto step = std::max(pollInterval, std::chrono::milliseconds(1));
+    while (isRunning()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            if (deferredStopError) {
+                return yams::Error{deferredStopError->code,
+                                   "failed to stop running daemon: " + deferredStopError->message};
+            }
+            return yams::Error{yams::ErrorCode::Timeout,
+                               "timed out waiting for daemon to stop; stop it manually "
+                               "(yams daemon stop) and retry"};
+        }
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        std::this_thread::sleep_for(std::min(step, remaining));
+    }
+    return yams::Result<void>{};
 }
 
 } // namespace yams::cli::doctor

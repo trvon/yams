@@ -451,8 +451,11 @@ boost::asio::awaitable<Result<ResponseOfT<Req>>> DaemonClient::call(const Req& r
     auto& payload = r.value();
     if (auto* ok = std::get_if<ResponseOfT<Req>>(&payload))
         co_return *ok;
-    if (auto* er = std::get_if<ErrorResponse>(&payload))
-        co_return Error{er->code, er->message};
+    if (auto* er = std::get_if<ErrorResponse>(&payload)) {
+        Error err{er->code, er->message};
+        err.detailsJson = er->detailsJson;
+        co_return err;
+    }
 
     const auto requestName = getRequestName(Request{req});
     const auto expectedName = getResponseName(Response{ResponseOfT<Req>{}});

@@ -45,12 +45,192 @@
 
 namespace yams::vector {
 
+struct FlatDocumentIndex {
+    struct Entry {
+        std::uint64_t hash64 = 0;
+        std::uint32_t name_offset = 0;
+        std::uint32_t name_len = 0;
+        std::uint32_t rows_begin = 0;
+        std::uint32_t rows_count = 0;
+    };
+
+    struct PendingRow {
+        std::uint64_t hash64 = 0;
+        std::uint32_t name_offset = 0;
+        std::uint32_t name_len = 0;
+        std::uint32_t row_index = 0;
+    };
+
+    struct PendingBatch {
+        std::string arena;
+        std::vector<PendingRow> rows;
+
+        void reserve(std::size_t rowCount) {
+            rows.reserve(rowCount);
+            arena.reserve(rowCount * 64);
+        }
+
+        void add(std::string_view documentHash, std::size_t rowIndex) {
+            const auto offset = static_cast<std::uint32_t>(arena.size());
+            const auto len = static_cast<std::uint32_t>(documentHash.size());
+            arena.append(documentHash.data(), documentHash.size());
+            rows.push_back(PendingRow{
+                .hash64 = hashKey(documentHash),
+                .name_offset = offset,
+                .name_len = len,
+                .row_index = static_cast<std::uint32_t>(rowIndex),
+            });
+        }
+
+        void clear() {
+            arena.clear();
+            rows.clear();
+        }
+    };
+
+    static std::uint64_t hashKey(std::string_view value) noexcept {
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const unsigned char byte : value) {
+            hash ^= byte;
+            hash *= 1099511628211ULL;
+        }
+        return hash;
+    }
+
+    std::string hash_arena;
+    std::vector<Entry> entries;
+    std::vector<std::uint32_t> row_indices;
+
+    void clear() {
+        hash_arena.clear();
+        entries.clear();
+        row_indices.clear();
+    }
+
+    [[nodiscard]] std::string_view entryName(const Entry& e) const noexcept {
+        return std::string_view(hash_arena.data() + e.name_offset, e.name_len);
+    }
+
+    [[nodiscard]] std::span<const std::uint32_t> rowsForEntry(std::size_t entryIdx) const noexcept {
+        const auto& e = entries[entryIdx];
+        return std::span<const std::uint32_t>(row_indices.data() + e.rows_begin, e.rows_count);
+    }
+
+    [[nodiscard]] std::span<const std::uint32_t>
+    findRows(std::string_view documentHash) const noexcept {
+        const std::uint64_t h = hashKey(documentHash);
+        auto it =
+            std::lower_bound(entries.begin(), entries.end(), h,
+                             [](const Entry& e, std::uint64_t key) { return e.hash64 < key; });
+        while (it != entries.end() && it->hash64 == h) {
+            if (entryName(*it) == documentHash) {
+                return std::span<const std::uint32_t>(row_indices.data() + it->rows_begin,
+                                                      it->rows_count);
+            }
+            ++it;
+        }
+        return {};
+    }
+
+    void buildFromBatch(PendingBatch& batch) {
+        clear();
+        if (batch.rows.empty()) {
+            return;
+        }
+        auto rowName = [&](const PendingRow& r) noexcept {
+            return std::string_view(batch.arena.data() + r.name_offset, r.name_len);
+        };
+        std::sort(batch.rows.begin(), batch.rows.end(),
+                  [&](const PendingRow& a, const PendingRow& b) {
+                      if (a.hash64 != b.hash64) {
+                          return a.hash64 < b.hash64;
+                      }
+                      const auto nameA = rowName(a);
+                      const auto nameB = rowName(b);
+                      if (nameA != nameB) {
+                          return nameA < nameB;
+                      }
+                      return a.row_index < b.row_index;
+                  });
+
+        row_indices.reserve(batch.rows.size());
+        std::size_t i = 0;
+        while (i < batch.rows.size()) {
+            const std::uint64_t h = batch.rows[i].hash64;
+            const std::string_view name = rowName(batch.rows[i]);
+            const auto nameOffset = static_cast<std::uint32_t>(hash_arena.size());
+            const auto nameLen = static_cast<std::uint32_t>(name.size());
+            hash_arena.append(name.data(), name.size());
+            const auto rowsBegin = static_cast<std::uint32_t>(row_indices.size());
+            std::size_t j = i;
+            while (j < batch.rows.size() && batch.rows[j].hash64 == h &&
+                   rowName(batch.rows[j]) == name) {
+                row_indices.push_back(batch.rows[j].row_index);
+                ++j;
+            }
+            entries.push_back(Entry{
+                .hash64 = h,
+                .name_offset = nameOffset,
+                .name_len = nameLen,
+                .rows_begin = rowsBegin,
+                .rows_count = static_cast<std::uint32_t>(j - i),
+            });
+            i = j;
+        }
+        hash_arena.shrink_to_fit();
+        entries.shrink_to_fit();
+        row_indices.shrink_to_fit();
+    }
+
+    void mergeBatch(PendingBatch& appended) {
+        if (appended.rows.empty()) {
+            return;
+        }
+        if (entries.empty()) {
+            buildFromBatch(appended);
+            return;
+        }
+        PendingBatch combined;
+        combined.rows.reserve(row_indices.size() + appended.rows.size());
+        combined.arena.reserve(hash_arena.size() + appended.arena.size());
+        combined.arena.append(hash_arena);
+        for (const auto& e : entries) {
+            for (std::uint32_t k = 0; k < e.rows_count; ++k) {
+                combined.rows.push_back(PendingRow{
+                    .hash64 = e.hash64,
+                    .name_offset = e.name_offset,
+                    .name_len = e.name_len,
+                    .row_index = row_indices[e.rows_begin + k],
+                });
+            }
+        }
+        const auto baseOffset = static_cast<std::uint32_t>(combined.arena.size());
+        combined.arena.append(appended.arena);
+        for (const auto& r : appended.rows) {
+            combined.rows.push_back(PendingRow{
+                .hash64 = r.hash64,
+                .name_offset = baseOffset + r.name_offset,
+                .name_len = r.name_len,
+                .row_index = r.row_index,
+            });
+        }
+        buildFromBatch(combined);
+    }
+
+    [[nodiscard]] std::size_t payloadBytes() const noexcept {
+        return hash_arena.capacity() + entries.capacity() * sizeof(Entry) +
+               row_indices.capacity() * sizeof(std::uint32_t);
+    }
+};
+
 struct SimeonPqIndexState {
     simeon::ProductQuantizer pq;
     std::vector<std::size_t> rowids;
     std::vector<std::uint64_t> tie_break_keys;
-    std::unordered_map<std::string, std::vector<std::size_t>> document_indices;
-    /// Dense per-row document IDs aligned with `rowids`, rebuilt alongside `document_indices`
+    /// Compact CSR-like document-hash -> row-index lookup (3 contiguous allocations instead of
+    /// 3*N heap allocations for unordered_map<string, vector<size_t>>).
+    FlatDocumentIndex document_index;
+    /// Dense per-row document IDs aligned with `rowids`, rebuilt alongside `document_index`
     /// so global document-deduped PQ selection runs in L1 cache without hash lookups.
     std::vector<std::uint32_t> doc_id_by_row;
     std::size_t num_unique_docs = 0;
@@ -72,21 +252,16 @@ struct SimeonPqIndexState {
     explicit SimeonPqIndexState(simeon::PQConfig cfg) : pq(cfg) {}
 
     void updateDocumentIndexPayloadBytes() {
-        document_index_payload_bytes = document_indices.bucket_count() * sizeof(void*);
+        document_index_payload_bytes = document_index.payloadBytes();
         doc_id_by_row.assign(rowids.size(), std::numeric_limits<std::uint32_t>::max());
-        std::uint32_t docId = 0;
-        for (const auto& [documentHash, indices] : document_indices) {
-            document_index_payload_bytes += sizeof(decltype(document_indices)::value_type) +
-                                            documentHash.size() +
-                                            indices.capacity() * sizeof(std::size_t);
-            for (const std::size_t idx : indices) {
+        for (std::uint32_t docId = 0; docId < document_index.entries.size(); ++docId) {
+            for (const std::uint32_t idx : document_index.rowsForEntry(docId)) {
                 if (idx < doc_id_by_row.size()) {
                     doc_id_by_row[idx] = docId;
                 }
             }
-            ++docId;
         }
-        num_unique_docs = docId;
+        num_unique_docs = document_index.entries.size();
     }
 };
 
@@ -222,12 +397,22 @@ inline bool isZeroNormEmbedding(const std::vector<float>& embedding) {
 inline bool normalizeEmbeddingInPlace(std::vector<float>& embedding) {
     double norm_sq = 0.0;
     for (float val : embedding) {
+        if (!std::isfinite(val)) {
+            return false;
+        }
         norm_sq += static_cast<double>(val) * static_cast<double>(val);
     }
-    if (norm_sq <= 1e-20) {
+    if (!std::isfinite(norm_sq) || norm_sq <= 1e-20) {
         return false;
     }
-    float inv_norm = 1.0f / std::sqrt(static_cast<float>(norm_sq));
+    const double inv_norm_d = 1.0 / std::sqrt(norm_sq);
+    if (!std::isfinite(inv_norm_d) || inv_norm_d <= 0.0) {
+        return false;
+    }
+    const float inv_norm = static_cast<float>(inv_norm_d);
+    if (!std::isfinite(inv_norm) || inv_norm <= 0.0f) {
+        return false;
+    }
     for (float& val : embedding) {
         val *= inv_norm;
     }
@@ -338,8 +523,10 @@ struct StmtResetGuard {
     sqlite3_stmt* stmt;
     explicit StmtResetGuard(sqlite3_stmt* s) : stmt(s) {}
     ~StmtResetGuard() {
-        if (stmt)
+        if (stmt) {
             sqlite3_reset(stmt);
+            sqlite3_clear_bindings(stmt);
+        }
     }
     StmtResetGuard(const StmtResetGuard&) = delete;
     StmtResetGuard& operator=(const StmtResetGuard&) = delete;
@@ -808,7 +995,25 @@ public:
         // Enable WAL mode for better concurrency
         sqlite3_exec(db_, "PRAGMA journal_mode=WAL", nullptr, nullptr, nullptr);
         sqlite3_exec(db_, "PRAGMA synchronous=NORMAL", nullptr, nullptr, nullptr);
-        sqlite3_exec(db_, "PRAGMA cache_size=-16384", nullptr, nullptr, nullptr);
+        const int cacheSizeKb =
+            (config_.sqlite_cache_size_kb.has_value() && *config_.sqlite_cache_size_kb > 0)
+                ? *config_.sqlite_cache_size_kb
+                : 16384;
+        const std::string cachePragma = "PRAGMA cache_size=-" + std::to_string(cacheSizeKb);
+        sqlite3_exec(db_, cachePragma.c_str(), nullptr, nullptr, nullptr);
+        if (config_.sqlite_wal_autocheckpoint_pages.has_value() &&
+            *config_.sqlite_wal_autocheckpoint_pages >= 0) {
+            const std::string walPragma = "PRAGMA wal_autocheckpoint=" +
+                                          std::to_string(*config_.sqlite_wal_autocheckpoint_pages);
+            sqlite3_exec(db_, walPragma.c_str(), nullptr, nullptr, nullptr);
+        }
+        if (config_.sqlite_journal_size_limit_bytes.has_value() &&
+            *config_.sqlite_journal_size_limit_bytes >= 0) {
+            const std::string journalPragma =
+                "PRAGMA journal_size_limit=" +
+                std::to_string(*config_.sqlite_journal_size_limit_bytes);
+            sqlite3_exec(db_, journalPragma.c_str(), nullptr, nullptr, nullptr);
+        }
         sqlite3_exec(db_, "PRAGMA temp_store=MEMORY", nullptr, nullptr, nullptr);
 #ifndef _WIN32
         sqlite3_exec(db_, "PRAGMA mmap_size=268435456", nullptr, nullptr, nullptr); // 256MB
@@ -1264,6 +1469,7 @@ public:
 
                 if (stmt_delete_by_chunk_id_) {
                     sqlite3_reset(stmt_delete_by_chunk_id_);
+                    StmtResetGuard deleteGuard(stmt_delete_by_chunk_id_);
                     sqlite3_bind_text(stmt_delete_by_chunk_id_, 1, record.chunk_id.c_str(), -1,
                                       SQLITE_TRANSIENT);
                     if (const int rc = stepWithRetry(stmt_delete_by_chunk_id_); rc != SQLITE_DONE) {
@@ -1321,7 +1527,18 @@ public:
 
         for (size_t idx : unique_indices) {
             if (rowids[idx] >= 0) {
-                query_dim_counts_[records[idx].embedding.size()] += 1;
+                if (old_dims[idx].has_value()) {
+                    auto oldIt = query_dim_counts_.find(*old_dims[idx]);
+                    if (oldIt != query_dim_counts_.end() && oldIt->second > 0) {
+                        --oldIt->second;
+                    }
+                }
+                const size_t effectiveDim = !records[idx].embedding.empty()
+                                                ? records[idx].embedding.size()
+                                                : records[idx].embedding_dim;
+                if (effectiveDim > 0) {
+                    query_dim_counts_[effectiveDim] += 1;
+                }
             }
         }
 
@@ -1374,6 +1591,7 @@ public:
         // Delete old record inside the savepoint.
         if (stmt_delete_by_chunk_id_) {
             sqlite3_reset(stmt_delete_by_chunk_id_);
+            StmtResetGuard deleteGuard(stmt_delete_by_chunk_id_);
             sqlite3_bind_text(stmt_delete_by_chunk_id_, 1, chunk_id.c_str(), -1, SQLITE_TRANSIENT);
             if (const int rc = stepWithRetry(stmt_delete_by_chunk_id_); rc != SQLITE_DONE) {
                 const std::string error = sqlite3_errmsg(db_);
@@ -1453,6 +1671,7 @@ public:
         // Delete from SQLite
         if (stmt_delete_by_chunk_id_) {
             sqlite3_reset(stmt_delete_by_chunk_id_);
+            StmtResetGuard deleteGuard(stmt_delete_by_chunk_id_);
             sqlite3_bind_text(stmt_delete_by_chunk_id_, 1, chunk_id.c_str(), -1, SQLITE_TRANSIENT);
             if (const int rc = stepWithRetry(stmt_delete_by_chunk_id_); rc != SQLITE_DONE) {
                 return Error{ErrorCode::DatabaseError,
@@ -1515,6 +1734,7 @@ public:
         // Delete from SQLite
         if (stmt_delete_by_doc_) {
             sqlite3_reset(stmt_delete_by_doc_);
+            StmtResetGuard deleteGuard(stmt_delete_by_doc_);
             sqlite3_bind_text(stmt_delete_by_doc_, 1, document_hash.c_str(), -1, SQLITE_TRANSIENT);
             if (const int rc = stepWithRetry(stmt_delete_by_doc_); rc != SQLITE_DONE) {
                 return Error{ErrorCode::DatabaseError, "Failed to delete document vectors: " +
@@ -1573,15 +1793,27 @@ public:
                                                 diagnostics);
             }
 
-            if (!vec0_ready_dims_.contains(query_dim) || vec0_dirty_dims_.contains(query_dim)) {
-                lock.unlock();
-                std::unique_lock write_lock(mutex_);
-                auto ready = ensureVec0ReadyUnlocked(query_dim);
-                write_lock.unlock();
-                lock.lock();
-                if (!ready) {
-                    return ready.error();
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                if (!vec0_ready_dims_.contains(query_dim) || vec0_dirty_dims_.contains(query_dim)) {
+                    lock.unlock();
+                    std::unique_lock write_lock(mutex_);
+                    auto ready = ensureVec0ReadyUnlocked(query_dim);
+                    write_lock.unlock();
+                    lock.lock();
+                    if (!ready) {
+                        return ready.error();
+                    }
                 }
+                if (vec0_ready_dims_.contains(query_dim)) {
+                    break;
+                }
+                const auto countIt = query_dim_counts_.find(query_dim);
+                if (countIt == query_dim_counts_.end() || countIt->second == 0) {
+                    return std::vector<VectorRecord>{};
+                }
+            }
+            if (!vec0_ready_dims_.contains(query_dim)) {
+                return std::vector<VectorRecord>{};
             }
 
             std::vector<int64_t> candidateRowids;
@@ -1757,19 +1989,32 @@ public:
         }
 
         if (usesVec0SearchEngine()) {
-            if (!vec0_ready_dims_.contains(query_dim) || vec0_dirty_dims_.contains(query_dim)) {
-                lock.unlock();
-                std::unique_lock write_lock(mutex_);
-                auto ready = ensureVec0ReadyUnlocked(query_dim);
-                write_lock.unlock();
-                lock.lock();
-                if (!ready) {
-                    return ready.error();
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                if (!vec0_ready_dims_.contains(query_dim) || vec0_dirty_dims_.contains(query_dim)) {
+                    lock.unlock();
+                    std::unique_lock write_lock(mutex_);
+                    auto ready = ensureVec0ReadyUnlocked(query_dim);
+                    write_lock.unlock();
+                    lock.lock();
+                    if (!ready) {
+                        return ready.error();
+                    }
+                }
+                if (vec0_ready_dims_.contains(query_dim)) {
+                    break;
+                }
+                const auto countIt = query_dim_counts_.find(query_dim);
+                if (countIt == query_dim_counts_.end() || countIt->second == 0) {
+                    break;
                 }
             }
 
             std::vector<std::vector<VectorRecord>> results;
             results.reserve(query_embeddings.size());
+            if (!vec0_ready_dims_.contains(query_dim)) {
+                results.resize(query_embeddings.size());
+                return results;
+            }
             for (const auto& query_embedding : query_embeddings) {
                 auto result = vec0SearchUnlocked(query_embedding, k, similarity_threshold);
                 if (!result) {
@@ -2555,6 +2800,14 @@ LIMIT ?2
         return checkpointWalUnlocked();
     }
 
+    bool releaseIdleMemory() {
+        std::unique_lock lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock() || !db_) {
+            return false;
+        }
+        return sqlite3_db_release_memory(db_) == SQLITE_OK;
+    }
+
     Result<void> beginBulkLoad() { return beginBulkLoadUnlocked(); }
 
     Result<void> finalizeBulkLoad() { return finalizeBulkLoadUnlocked(); }
@@ -2669,6 +2922,12 @@ public:
 
         in_transaction_ = false;
         transaction_owner_ = {};
+        refreshQueryDimCountsUnlocked();
+        vec0_ready_dims_.clear();
+        vec0_dirty_dims_.clear();
+        simeon_pq_indices_.clear();
+        simeon_pq_ready_dims_.clear();
+        simeon_pq_dirty_dims_.clear();
         return Result<void>{};
     }
 
@@ -2853,6 +3112,17 @@ public:
             std::string ignored;
             exec("ROLLBACK", ignored);
             return Error{ErrorCode::DatabaseError, "Failed to commit table drop: " + err};
+        }
+
+        if (groups.vectors) {
+            vec0_ready_dims_.clear();
+            vec0_dirty_dims_.clear();
+            query_dim_counts_.clear();
+        }
+        if (groups.vectors || groups.simeonPq) {
+            simeon_pq_indices_.clear();
+            simeon_pq_ready_dims_.clear();
+            simeon_pq_dirty_dims_.clear();
         }
 
         spdlog::info("Dropped {} vector-related tables", tables_to_drop.size());
@@ -3229,10 +3499,10 @@ private:
         // Parse embedding blob
         const void* blob = sqlite3_column_blob(stmt, 3);
         int blob_size = sqlite3_column_bytes(stmt, 3);
-        if (blob && blob_size > 0) {
-            size_t num_floats = blob_size / sizeof(float);
+        if (blob && blob_size > 0 && (static_cast<size_t>(blob_size) % sizeof(float)) == 0) {
+            size_t num_floats = static_cast<size_t>(blob_size) / sizeof(float);
             record.embedding.resize(num_floats);
-            std::memcpy(record.embedding.data(), blob, blob_size);
+            std::memcpy(record.embedding.data(), blob, static_cast<size_t>(blob_size));
         }
 
         record.content = safeColumnText(stmt, 4);
@@ -3260,6 +3530,7 @@ private:
         }
 
         sqlite3_reset(stmt_insert_);
+        StmtResetGuard insertGuard(stmt_insert_);
 
         // Bind parameters with SQLITE_STATIC + explicit lengths (all buffers outlive
         // stepWithRetry(stmt_insert_) below).
@@ -3469,10 +3740,10 @@ private:
         // Embedding blob
         const void* blob = sqlite3_column_blob(stmt, 3);
         int blob_size = sqlite3_column_bytes(stmt, 3);
-        if (blob && blob_size > 0) {
+        if (blob && blob_size > 0 && (static_cast<size_t>(blob_size) % sizeof(float)) == 0) {
             size_t num_floats = static_cast<size_t>(blob_size) / sizeof(float);
             record.embedding.resize(num_floats);
-            std::memcpy(record.embedding.data(), blob, blob_size);
+            std::memcpy(record.embedding.data(), blob, static_cast<size_t>(blob_size));
             record.embedding_dim = num_floats;
         } else {
             record.embedding_dim = static_cast<size_t>(sqlite3_column_int64(stmt, 4));
@@ -3709,26 +3980,29 @@ private:
         return rows;
     }
 
-    bool loadSimeonRowMetadataUnlocked(
-        size_t dim, std::span<const std::size_t> rowids, std::vector<std::uint64_t>& keys,
-        std::unordered_map<std::string, std::vector<std::size_t>>& documentIndices) const {
+    bool loadSimeonRowMetadataUnlocked(size_t dim, std::span<const std::size_t> rowids,
+                                       std::vector<std::uint64_t>& keys,
+                                       FlatDocumentIndex& documentIndex) const {
         keys.clear();
-        documentIndices.clear();
-        if (!appendSimeonRowMetadataUnlocked(dim, rowids, 0, std::nullopt, keys, documentIndices)) {
+        documentIndex.clear();
+        FlatDocumentIndex::PendingBatch batch;
+        batch.reserve(rowids.size());
+        if (!appendSimeonRowMetadataUnlocked(dim, rowids, 0, std::nullopt, keys, batch)) {
             keys.clear();
-            documentIndices.clear();
             return false;
         }
+        documentIndex.buildFromBatch(batch);
         return true;
     }
 
-    /// Append tie-break keys and document indices for `rowids` (ascending, all > `afterRowid`
+    /// Append tie-break keys and document hash batch for `rowids` (ascending, all > `afterRowid`
     /// when given). Index `i` of `rowids` is recorded as `indexOffset + i`. On failure the
     /// outputs may hold a partial append; the caller discards the state.
-    bool appendSimeonRowMetadataUnlocked(
-        size_t dim, std::span<const std::size_t> rowids, std::size_t indexOffset,
-        std::optional<std::size_t> afterRowid, std::vector<std::uint64_t>& keys,
-        std::unordered_map<std::string, std::vector<std::size_t>>& documentIndices) const {
+    bool appendSimeonRowMetadataUnlocked(size_t dim, std::span<const std::size_t> rowids,
+                                         std::size_t indexOffset,
+                                         std::optional<std::size_t> afterRowid,
+                                         std::vector<std::uint64_t>& keys,
+                                         FlatDocumentIndex::PendingBatch& batch) const {
         keys.reserve(keys.size() + rowids.size());
         sqlite3_stmt* stmt = nullptr;
         const char* sql = afterRowid ? "SELECT rowid, chunk_id, document_hash FROM vectors "
@@ -3764,8 +4038,7 @@ private:
                 return false;
             }
             keys.push_back(stableStringKey(reinterpret_cast<const char*>(chunkId)));
-            documentIndices[reinterpret_cast<const char*>(documentHash)].push_back(indexOffset +
-                                                                                   expected);
+            batch.add(reinterpret_cast<const char*>(documentHash), indexOffset + expected);
             ++expected;
         }
         sqlite3_finalize(stmt);
@@ -3864,6 +4137,12 @@ private:
 
         if (focus_dim) {
             if (!available_dims.contains(*focus_dim)) {
+                const std::string drop_sql =
+                    "DROP TABLE IF EXISTS \"" + vec0TableName(*focus_dim) + "\"";
+                char* err_msg = nullptr;
+                if (sqlite3_exec(db_, drop_sql.c_str(), nullptr, nullptr, &err_msg) != SQLITE_OK) {
+                    sqlite3_free(err_msg);
+                }
                 vec0_dirty_dims_.erase(*focus_dim);
                 vec0_ready_dims_.erase(*focus_dim);
                 return Result<void>{};
@@ -4001,6 +4280,7 @@ private:
         // content key, ties broken by the embedding itself.
         struct TrainingCandidate {
             std::uint64_t key = 0;
+            std::size_t rowIndex = 0;
             std::vector<float> embedding;
         };
         const auto candidateLess = [](const TrainingCandidate& lhs, const TrainingCandidate& rhs) {
@@ -4020,11 +4300,13 @@ private:
                 if (!normalizeEmbeddingInPlace(embedding)) {
                     return;
                 }
+                const std::size_t rowIndex = state->rowids.size();
                 state->rowids.push_back(rowid);
                 if (trainCap == 0) {
                     return;
                 }
                 TrainingCandidate candidate{.key = stableEmbeddingSampleKey(embedding),
+                                            .rowIndex = rowIndex,
                                             .embedding = {}};
                 if (sample.size() < trainCap) {
                     candidate.embedding = std::move(embedding);
@@ -4059,9 +4341,17 @@ private:
 
         std::ranges::sort(sample, candidateLess);
         const auto trainSamples = sample.size();
+        const bool canEncodeFromTraining = (trainSamples == state->rowids.size());
+        std::vector<std::size_t> trainingRowIndices;
+        if (canEncodeFromTraining) {
+            trainingRowIndices.reserve(trainSamples);
+        }
         std::vector<float> training;
         training.reserve(trainSamples * dim);
         for (auto& candidate : sample) {
+            if (canEncodeFromTraining) {
+                trainingRowIndices.push_back(candidate.rowIndex);
+            }
             training.insert(training.end(), candidate.embedding.begin(), candidate.embedding.end());
             std::vector<float>().swap(candidate.embedding);
         }
@@ -4077,8 +4367,8 @@ private:
                              e.what());
             }
         }
-        std::vector<float>().swap(training);
         if (!trained) {
+            std::vector<float>().swap(training);
             state->exact_fallback = true;
             state->rerank_factor = std::max<std::size_t>(1, config_.simeon_pq_rerank_factor);
             auto generationCurrent = verifySourceGeneration();
@@ -4100,13 +4390,26 @@ private:
                                  std::chrono::steady_clock::now() - buildStart)
                                  .count();
 
-        // Pass 2: read the rows again and encode each one as it arrives. The rows must be the
-        // ones pass 1 saw, in the same order; anything else means the table changed underneath.
         state->codes.resize(state->rowids.size() * state->pq.m());
-        std::size_t encoded = 0;
-        bool sameRows = true;
-        auto secondPass =
-            scanVectorsForDimUnlocked(dim, [&](std::size_t rowid, std::vector<float>& embedding) {
+        if (canEncodeFromTraining) {
+            // All normalized vectors from pass 1 fit in the training buffer; encode directly in
+            // memory and avoid a second full SQLite scan + normalization pass.
+            const std::size_t codeStride = state->pq.m();
+            for (std::size_t idx = 0; idx < trainSamples; ++idx) {
+                const std::size_t rowIdx = trainingRowIndices[idx];
+                state->pq.encode(training.data() + idx * dim,
+                                 state->codes.data() + rowIdx * codeStride);
+            }
+            std::vector<float>().swap(training);
+            std::vector<std::size_t>().swap(trainingRowIndices);
+        } else {
+            std::vector<float>().swap(training);
+            // Pass 2: read the rows again and encode each one as it arrives. The rows must be the
+            // ones pass 1 saw, in the same order; anything else means the table changed underneath.
+            std::size_t encoded = 0;
+            bool sameRows = true;
+            auto secondPass = scanVectorsForDimUnlocked(dim, [&](std::size_t rowid,
+                                                                 std::vector<float>& embedding) {
                 if (!sameRows || !normalizeEmbeddingInPlace(embedding)) {
                     return;
                 }
@@ -4117,16 +4420,17 @@ private:
                 state->pq.encode(embedding.data(), state->codes.data() + encoded * state->pq.m());
                 ++encoded;
             });
-        if (!secondPass) {
-            return secondPass;
-        }
-        if (!sameRows || encoded != state->rowids.size()) {
-            markSimeonPqDimDirtyUnlocked(dim);
-            return Error{ErrorCode::InvalidState,
-                         "Vectors changed while building the Simeon PQ snapshot"};
+            if (!secondPass) {
+                return secondPass;
+            }
+            if (!sameRows || encoded != state->rowids.size()) {
+                markSimeonPqDimDirtyUnlocked(dim);
+                return Error{ErrorCode::InvalidState,
+                             "Vectors changed while building the Simeon PQ snapshot"};
+            }
         }
         if (!loadSimeonRowMetadataUnlocked(dim, state->rowids, state->tie_break_keys,
-                                           state->document_indices)) {
+                                           state->document_index)) {
             return Error{ErrorCode::DatabaseError,
                          "Failed to load Simeon PQ row metadata for dim " + std::to_string(dim)};
         }
@@ -4234,7 +4538,7 @@ private:
             return nullptr;
         }
         if (!loadSimeonRowMetadataUnlocked(dim, state->rowids, state->tie_break_keys,
-                                           state->document_indices)) {
+                                           state->document_index)) {
             return nullptr;
         }
         std::uint64_t generationAfterLoad = 0;
@@ -4385,16 +4689,6 @@ private:
             state.rowids.resize(previousCount);
             state.codes.resize(previousCount * m);
             state.tie_break_keys.resize(previousCount);
-            for (auto docIt = state.document_indices.begin();
-                 docIt != state.document_indices.end();) {
-                auto& indices = docIt->second;
-                std::erase_if(indices, [&](std::size_t index) { return index >= previousCount; });
-                if (indices.empty()) {
-                    docIt = state.document_indices.erase(docIt);
-                } else {
-                    ++docIt;
-                }
-            }
             markSimeonPqDimDirtyUnlocked(dim);
         };
 
@@ -4412,8 +4706,10 @@ private:
         }
         std::vector<std::pair<size_t, std::vector<float>>>().swap(rows);
 
+        FlatDocumentIndex::PendingBatch appendedDocBatch;
+        appendedDocBatch.reserve(newRowids.size());
         if (!appendSimeonRowMetadataUnlocked(dim, newRowids, previousCount, lastRowid,
-                                             state.tie_break_keys, state.document_indices)) {
+                                             state.tie_break_keys, appendedDocBatch)) {
             discardPartialAppend();
             return false;
         }
@@ -4426,6 +4722,7 @@ private:
             discardPartialAppend();
             return false;
         }
+        state.document_index.mergeBatch(appendedDocBatch);
         state.updateDocumentIndexPayloadBytes();
         state.source_generation = generation;
         state.persisted_snapshot = false;
@@ -4492,6 +4789,10 @@ private:
             return std::vector<VectorRecord>{};
         }
 
+        if (!isFiniteEmbedding(query_embedding) || isZeroNormEmbedding(query_embedding)) {
+            return std::vector<VectorRecord>{};
+        }
+
         if (it->second->exact_fallback) {
             static const std::unordered_set<std::string> kNoCandidateHashes;
             const bool selectDocuments = resultSelection == SimeonResultSelection::DocumentTopK;
@@ -4522,10 +4823,9 @@ private:
         if (candidateHashes != nullptr) {
             const auto lookupStart = std::chrono::steady_clock::now();
             for (const auto& documentHash : *candidateHashes) {
-                const auto found = it->second->document_indices.find(documentHash);
-                if (found != it->second->document_indices.end()) {
-                    candidateIndices.insert(candidateIndices.end(), found->second.begin(),
-                                            found->second.end());
+                const auto rows = it->second->document_index.findRows(documentHash);
+                if (!rows.empty()) {
+                    candidateIndices.insert(candidateIndices.end(), rows.begin(), rows.end());
                 }
             }
             if (diagnostics != nullptr) {
@@ -4705,7 +5005,9 @@ private:
                                 sqlite3_column_blob(stmt_select_rerank_batch_by_rowid_, 3);
                             const int blobSize =
                                 sqlite3_column_bytes(stmt_select_rerank_batch_by_rowid_, 3);
-                            const bool hasEmbedding = (blob != nullptr && blobSize > 0);
+                            const bool hasEmbedding =
+                                (blob != nullptr && blobSize > 0 &&
+                                 (static_cast<std::size_t>(blobSize) % sizeof(float)) == 0);
                             float similarity = 0.0f;
                             if (hasEmbedding) {
                                 const std::size_t numFloats =
@@ -4743,7 +5045,7 @@ private:
                                     similarity = foundPair->second;
                                 }
                             }
-                            if (similarity < similarity_threshold) {
+                            if (!std::isfinite(similarity) || similarity < similarity_threshold) {
                                 continue;
                             }
                             const char* chunkIdTxt = reinterpret_cast<const char*>(
@@ -4792,7 +5094,9 @@ private:
                         const int blobSize = sqlite3_column_bytes(stmt_select_rerank_by_rowid_, 2);
                         std::string chunkId = chunkIdTxt ? chunkIdTxt : "";
                         std::string docHash = docHashTxt ? docHashTxt : "";
-                        const bool hasEmbedding = (blob != nullptr && blobSize > 0);
+                        const bool hasEmbedding =
+                            (blob != nullptr && blobSize > 0 &&
+                             (static_cast<std::size_t>(blobSize) % sizeof(float)) == 0);
                         if (hasEmbedding) {
                             const std::size_t numFloats =
                                 static_cast<std::size_t>(blobSize) / sizeof(float);
@@ -4821,7 +5125,7 @@ private:
                                         .count());
                             }
                         }
-                        if (similarity < similarity_threshold) {
+                        if (!std::isfinite(similarity) || similarity < similarity_threshold) {
                             continue;
                         }
                         candidates.push_back(RerankCandidate{rowid, similarity, std::move(chunkId),
@@ -4946,7 +5250,7 @@ private:
                             .count());
                 }
             }
-            if (similarity < similarity_threshold) {
+            if (!std::isfinite(similarity) || similarity < similarity_threshold) {
                 continue;
             }
             found->second.relevance_score = similarity;
@@ -5711,6 +6015,10 @@ Result<void> SqliteVecBackend::persistIndex() {
 
 Result<void> SqliteVecBackend::checkpointWal() {
     return impl_->checkpointWal();
+}
+
+bool SqliteVecBackend::releaseIdleMemory() {
+    return impl_->releaseIdleMemory();
 }
 
 Result<void> SqliteVecBackend::beginBulkLoad() {

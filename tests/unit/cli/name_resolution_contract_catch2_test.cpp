@@ -170,3 +170,69 @@ TEST_CASE("A relative path resolves by suffix of the stored path",
     CHECK(rc == 0);
     CHECK(out == "leaf body\n");
 }
+
+TEST_CASE("Slash-qualified --name round-trips across add, cat, get, update, and delete",
+          "[cli][name-resolution][contract]") {
+    EmbeddedCorpus corpus;
+    const std::string payload = "slash-qualified agent note\n";
+
+    // Inline stdin add with --verify (and without --sync) must succeed synchronously and verify.
+    const auto [addRc, addOut] = runCli({"yams", "--data-dir", corpus.data, "--json", "add", "-",
+                                         "--name", "r19/swarm12/x", "--no-embeddings", "--verify"},
+                                        payload);
+    INFO(addOut);
+    REQUIRE(addRc == 0);
+    const auto addHash =
+        nlohmann::json::parse(addOut).at("results").at(0).at("hash").get<std::string>();
+    REQUIRE(addHash.size() == 64);
+
+    // Sibling with the same basename under a different prefix must never collide.
+    const auto siblingHash = corpus.add("r19/other/x", "sibling note\n");
+    REQUIRE(siblingHash != addHash);
+
+    SECTION("cat --name and positional cat both read the slash-qualified document") {
+        const auto [catFlagRc, catFlagOut] =
+            runCli({"yams", "--data-dir", corpus.data, "cat", "--name", "r19/swarm12/x"});
+        CHECK(catFlagRc == 0);
+        CHECK(catFlagOut == payload);
+
+        const auto [catPosRc, catPosOut] =
+            runCli({"yams", "--data-dir", corpus.data, "cat", "r19/swarm12/x"});
+        CHECK(catPosRc == 0);
+        CHECK(catPosOut == payload);
+    }
+
+    SECTION("get --name and positional get both read the slash-qualified document") {
+        const auto [getFlagRc, getFlagOut] =
+            runCli({"yams", "--data-dir", corpus.data, "get", "--name", "r19/swarm12/x"});
+        CHECK(getFlagRc == 0);
+        CHECK(getFlagOut == payload);
+
+        const auto [getPosRc, getPosOut] =
+            runCli({"yams", "--data-dir", corpus.data, "get", "r19/swarm12/x"});
+        CHECK(getPosRc == 0);
+        CHECK(getPosOut == payload);
+    }
+
+    SECTION("update --name and delete --name target only the exact slash-qualified document") {
+        const auto [updRc, updOut] = runCli({"yams", "--data-dir", corpus.data, "update", "--name",
+                                             "r19/swarm12/x", "--metadata", "status=verified"});
+        INFO(updOut);
+        CHECK(updRc == 0);
+
+        const auto [delRc, delOut] = runCli(
+            {"yams", "--data-dir", corpus.data, "delete", "--name", "r19/swarm12/x", "--force"});
+        INFO(delOut);
+        CHECK(delRc == 0);
+
+        const auto [goneRc, goneOut] =
+            runCli({"yams", "--data-dir", corpus.data, "cat", "--name", "r19/swarm12/x"});
+        CHECK(goneRc != 0);
+        CHECK(goneOut.empty());
+
+        const auto [sibRc, sibOut] =
+            runCli({"yams", "--data-dir", corpus.data, "cat", "--name", "r19/other/x"});
+        CHECK(sibRc == 0);
+        CHECK(sibOut == "sibling note\n");
+    }
+}

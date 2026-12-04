@@ -10,6 +10,7 @@
 
 #include <yams/cli/command.h>
 #include <yams/cli/yams_cli.h>
+#include <yams/daemon/ipc/ipc_protocol.h>
 
 #include <filesystem>
 #include <iostream>
@@ -26,7 +27,8 @@ using namespace yams::cli;
 
 namespace yams::cli {
 std::unique_ptr<ICommand> createRepairCommand();
-}
+yams::daemon::RepairRequest buildRepairRequestFromCli(const std::vector<const char*>& argv);
+} // namespace yams::cli
 
 namespace {
 
@@ -213,4 +215,40 @@ TEST_CASE("RepairCommand - default invocation reaches callback without throwing"
     RepairTestHelper helper;
 
     REQUIRE_NOTHROW((void)helper.runCommand({"yams", "repair", "--help"}));
+}
+
+TEST_CASE("RepairCommand - --all enables optimizeDb while keeping refs and topology explicit",
+          "[cli][repair][catch2]") {
+    SECTION("--all enables optimizeDb alongside standard repair operations") {
+        auto req = buildRepairRequestFromCli({"yams", "repair", "--all"});
+        CHECK(req.optimizeDb);
+        CHECK(req.repairOrphans);
+        CHECK(req.repairMime);
+        CHECK(req.repairDownloads);
+        CHECK(req.repairPathTree);
+        CHECK(req.repairChunks);
+        CHECK(req.repairFts5);
+        CHECK(req.repairEmbeddings);
+        CHECK(req.repairStuckDocs);
+        CHECK(req.repairGraph);
+        CHECK(req.repairDedupe);
+        CHECK_FALSE(req.repairBlockRefs);
+        CHECK_FALSE(req.repairTopology);
+    }
+
+    SECTION("--optimize enables only optimizeDb") {
+        auto req = buildRepairRequestFromCli({"yams", "repair", "--optimize"});
+        CHECK(req.optimizeDb);
+        CHECK_FALSE(req.repairOrphans);
+        CHECK_FALSE(req.repairBlockRefs);
+        CHECK_FALSE(req.repairTopology);
+    }
+
+    SECTION("default repair invocation enables only orphans") {
+        auto req = buildRepairRequestFromCli({"yams", "repair"});
+        CHECK(req.repairOrphans);
+        CHECK_FALSE(req.optimizeDb);
+        CHECK_FALSE(req.repairBlockRefs);
+        CHECK_FALSE(req.repairTopology);
+    }
 }

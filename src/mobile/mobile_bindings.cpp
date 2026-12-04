@@ -15,6 +15,9 @@
 #include <yams/profiling.h>
 #include <yams/search/search_engine_builder.h>
 #include <yams/storage/corpus_stats.h>
+#include <yams/vector/embedding_generator.h>
+#include <yams/vector/vector_database.h>
+#include <yams/vector/vector_types.h>
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -26,6 +29,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstddef>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -736,6 +740,7 @@ struct MobileState {
     std::unique_ptr<ConnectionPool> connection_pool;
     std::shared_ptr<MetadataRepository> metadata_repo;
     std::shared_ptr<yams::api::IContentStore> content_store;
+    std::shared_ptr<yams::vector::EmbeddingGenerator> embedding_generator;
     std::string search_engine_detail;
     AppContext app_context;
     std::shared_ptr<yams::app::services::IDocumentService> document_service;
@@ -746,8 +751,77 @@ struct MobileState {
     TelemetrySinkType telemetry_sink = TelemetrySinkType::None;
     std::ofstream telemetry_stream;
     std::mutex telemetry_mutex;
-    std::list<std::string> string_pool; // owns strings returned via string_view
 };
+
+struct OwnedStringViewRegistry {
+    struct Entry {
+        std::unique_ptr<char[]> buffer;
+        const void* owner = nullptr;
+    };
+
+    std::mutex mutex;
+    std::unordered_map<const char*, Entry> entries;
+
+    yams_mobile_string_view allocate(const void* owner, const std::string& value) {
+        auto buf = std::make_unique<char[]>(value.size() + 1);
+        if (!value.empty()) {
+            std::memcpy(buf.get(), value.data(), value.size());
+        }
+        buf[value.size()] = '\0';
+        const char* ptr = buf.get();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            entries.emplace(ptr, Entry{std::move(buf), owner});
+        }
+        return yams_mobile_string_view{ptr, value.size()};
+    }
+
+    void release(const char* ptr) {
+        if (!ptr) {
+            return;
+        }
+        std::unique_ptr<char[]> to_free;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto it = entries.find(ptr);
+            if (it != entries.end()) {
+                to_free = std::move(it->second.buffer);
+                entries.erase(it);
+            }
+        }
+    }
+
+    void releaseAllForOwner(const void* owner) {
+        std::vector<std::unique_ptr<char[]>> to_free;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto it = entries.begin(); it != entries.end();) {
+                if (it->second.owner == owner) {
+                    to_free.push_back(std::move(it->second.buffer));
+                    it = entries.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+
+    std::size_t countForOwner(const void* owner) {
+        std::lock_guard<std::mutex> lock(mutex);
+        std::size_t count = 0;
+        for (const auto& [_, entry] : entries) {
+            if (entry.owner == owner) {
+                ++count;
+            }
+        }
+        return count;
+    }
+};
+
+OwnedStringViewRegistry& owned_string_views() {
+    static OwnedStringViewRegistry registry;
+    return registry;
+}
 
 template <typename Req>
 Result<yams::daemon::ResponseOfT<Req>> daemon_call(MobileState& state, Req req) {
@@ -989,10 +1063,13 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_context_create(
             yams::common::ensureDirectories(ctx->state.config.storage_directory);
         }
 
-        // Thread pool / executor
+        // Thread pool / executor — cap mobile default to 2 workers to avoid
+        // spawning 8+ idle stacks on high-core phones/foldables.
         auto threads = ctx->state.config.max_worker_threads;
-        if (threads == 0)
-            threads = std::max<uint32_t>(1, std::thread::hardware_concurrency());
+        if (threads == 0) {
+            const auto hw = std::max<uint32_t>(1, std::thread::hardware_concurrency());
+            threads = std::min<uint32_t>(2, hw);
+        }
         ctx->state.worker_pool = std::make_unique<boost::asio::thread_pool>(threads);
 
         if (ctx->state.config.backend_mode == YAMS_MOBILE_BACKEND_DAEMON) {
@@ -1023,9 +1100,21 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_context_create(
                 return map_error_code(open.error().code);
             }
 
+            // Mobile / low-storage SQLite tuning: keep WAL and page cache bounded.
+            (void)db->execute("PRAGMA auto_vacuum = INCREMENTAL");
+            (void)db->execute("PRAGMA journal_size_limit = 1048576");
+            (void)db->execute("PRAGMA wal_autocheckpoint = 250");
+            (void)db->execute("PRAGMA cache_size = -2000");
+
             ctx->state.database = std::move(db);
-            ctx->state.connection_pool =
-                std::make_unique<ConnectionPool>(dbPath.string(), ConnectionPoolConfig{});
+            ConnectionPoolConfig poolCfg;
+            poolCfg.minConnections = 1;
+            poolCfg.maxConnections = 2;
+            poolCfg.idleTimeout = std::chrono::seconds{60};
+            poolCfg.cacheSizeKb = 2000;
+            poolCfg.walAutocheckpointPages = 250;
+            poolCfg.journalSizeLimitBytes = 1048576;
+            ctx->state.connection_pool = std::make_unique<ConnectionPool>(dbPath.string(), poolCfg);
             ctx->state.metadata_repo =
                 std::make_shared<MetadataRepository>(*ctx->state.connection_pool);
             auto kgStoreRes =
@@ -1050,9 +1139,14 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_context_create(
                 return map_error_code(migrateRes.error().code);
             }
 
-            // Content store
+            // Content store — enable Zstd level 5 + deduplication for mobile storage efficiency.
             yams::api::ContentStoreBuilder builder;
-            auto storeRes = builder.withStoragePath(ctx->state.config.storage_directory).build();
+            auto storeRes = builder.withStoragePath(ctx->state.config.storage_directory)
+                                .withCompression(true)
+                                .withCompressionType("zstd")
+                                .withCompressionLevel(5)
+                                .withDeduplication(true)
+                                .build();
             if (!storeRes) {
                 set_last_error(storeRes.error().message);
                 return map_error_code(storeRes.error().code);
@@ -1072,27 +1166,78 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_context_create(
                 yams::app::services::makeGraphQueryService(ctx->state.app_context);
             ctx->state.app_context.workerExecutor = ctx->state.worker_pool->get_executor();
 
-            // Embedded mobile currently has no app-owned embedding/model pipeline, but the
-            // SearchService still needs a SearchEngine to keep the hybrid path on the rich
-            // lexical/KG pipeline instead of degrading every hybrid request to metadata FTS.
-            // Disable vector weights until the mobile embedding pipeline can populate vectors.
+            // Initialize in-process Simeon SIMD embeddings (model-free, 384-dim, zero ONNX).
+            try {
+                yams::vector::EmbeddingConfig embCfg;
+                embCfg.backend = yams::vector::EmbeddingConfig::Backend::Simeon;
+                embCfg.backend_is_resolved = true;
+                embCfg.simeon_encoder_profile =
+                    yams::vector::EmbeddingConfig::SimeonEncoderProfile::FixedHash384;
+                embCfg.model_name = "simeon-v1-384";
+                embCfg.embedding_dim = 384;
+                embCfg.normalize_embeddings = true;
+                auto embGen = std::make_shared<yams::vector::EmbeddingGenerator>(embCfg);
+                if (embGen->initialize()) {
+                    yams::vector::VectorDatabaseConfig vdbCfg;
+                    vdbCfg.database_path =
+                        (ctx->state.config.working_directory / "vectors.db").string();
+                    vdbCfg.embedding_dim = embGen->getEmbeddingDimension();
+                    vdbCfg.create_if_missing = true;
+                    vdbCfg.search_engine = yams::vector::VectorSearchEngine::SimeonPqAdc;
+                    vdbCfg.sqlite_cache_size_kb = 2000;
+                    vdbCfg.sqlite_wal_autocheckpoint_pages = 250;
+                    vdbCfg.sqlite_journal_size_limit_bytes = 1048576;
+                    auto vdb = std::make_shared<yams::vector::VectorDatabase>(vdbCfg);
+                    if (vdb->initialize()) {
+                        ctx->state.embedding_generator = std::move(embGen);
+                        ctx->state.app_context.vectorDatabase = std::move(vdb);
+                    } else {
+                        spdlog::warn("Mobile VectorDatabase initialization failed: {}",
+                                     vdb->getLastError());
+                    }
+                } else {
+                    spdlog::warn("Mobile Simeon EmbeddingGenerator initialization failed: {}",
+                                 embGen->getLastError());
+                }
+            } catch (const std::exception& e) {
+                spdlog::warn("Mobile Simeon embedding initialization error: {}", e.what());
+            }
+
+            // Build embedded SearchEngine with Simeon hybrid vector+lexical when available,
+            // falling back cleanly to lexical/KG if vector initialization failed.
             try {
                 yams::search::SearchEngineBuilder builder;
                 builder.withMetadataRepo(ctx->state.metadata_repo)
                     .withKGStore(ctx->state.app_context.kgStore);
+                const bool hasSimeonVectors = ctx->state.embedding_generator != nullptr &&
+                                              ctx->state.app_context.vectorDatabase != nullptr;
                 auto opts = yams::search::SearchEngineBuilder::BuildOptions::makeDefault();
                 opts.autoTune = false;
-                opts.config.vectorWeight = 0.0f;
-                opts.config.graphVectorWeight = 0.0f;
-                opts.config.entityVectorWeight = 0.0f;
-                opts.config.semanticRescueSlots = 0;
+                if (hasSimeonVectors) {
+                    builder.withVectorDatabase(ctx->state.app_context.vectorDatabase)
+                        .withEmbeddingGenerator(ctx->state.embedding_generator);
+                    if (opts.config.vectorWeight <= 0.0f) {
+                        opts.config.vectorWeight = 0.35f;
+                    }
+                    if (opts.config.semanticRescueSlots == 0) {
+                        opts.config.semanticRescueSlots = 5;
+                    }
+                    opts.config.graphVectorWeight = 0.0f;
+                    opts.config.entityVectorWeight = 0.0f;
+                } else {
+                    opts.config.vectorWeight = 0.0f;
+                    opts.config.graphVectorWeight = 0.0f;
+                    opts.config.entityVectorWeight = 0.0f;
+                    opts.config.semanticRescueSlots = 0;
+                }
                 opts.config.conceptExtractionBackend =
                     yams::search::SearchEngineConfig::ConceptExtractionBackend::Fallback;
                 auto engRes = builder.buildEmbedded(opts);
                 if (engRes) {
                     ctx->state.app_context.searchEngine = engRes.value();
                     ctx->state.search_engine_detail =
-                        "lexical hybrid ready; vector search disabled";
+                        hasSimeonVectors ? "hybrid ready (simeon-v1-384)"
+                                         : "lexical hybrid ready; vector search disabled";
                 } else {
                     ctx->state.app_context.searchRepairInProgress = true;
                     ctx->state.app_context.searchRepairDetails = engRes.error().message;
@@ -1157,6 +1302,7 @@ YAMS_MOBILE_API void yams_mobile_context_destroy(yams_mobile_context_t* ctx) {
     if (ctx->state.worker_pool) {
         ctx->state.worker_pool->join();
     }
+    owned_string_views().releaseAllForOwner(&ctx->state);
     delete ctx;
 }
 
@@ -1509,6 +1655,65 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_store_document(
         return map_error_code(result.error().code);
     }
 
+    // Generate and persist on-device Simeon embedding for text documents.
+    // Guarded so binary files or transient errors never fail document storage.
+    if (ctx->state.embedding_generator && ctx->state.embedding_generator->isInitialized() &&
+        ctx->state.app_context.vectorDatabase &&
+        ctx->state.app_context.vectorDatabase->isInitialized() && !result.value().hash.empty()) {
+        try {
+            const std::string& docHash = result.value().hash;
+            std::string text;
+            if (ctx->state.metadata_repo) {
+                if (auto docRes = ctx->state.metadata_repo->getDocumentByHash(docHash);
+                    docRes && docRes.value().has_value()) {
+                    if (auto contentRes = ctx->state.metadata_repo->getContent(docRes.value()->id);
+                        contentRes && contentRes.value().has_value()) {
+                        text = contentRes.value()->contentText;
+                    }
+                }
+            }
+            if (text.empty() && !req.path.empty()) {
+                std::ifstream in(req.path, std::ios::binary);
+                if (in.is_open()) {
+                    constexpr size_t kMaxEmbedBytes = 16384;
+                    text.resize(kMaxEmbedBytes);
+                    in.read(text.data(), static_cast<std::streamsize>(kMaxEmbedBytes));
+                    text.resize(static_cast<size_t>(in.gcount()));
+                    const size_t probeLen = std::min<size_t>(text.size(), 1024);
+                    if (std::memchr(text.data(), '\0', probeLen) != nullptr) {
+                        text.clear(); // Skip binary files
+                    }
+                }
+            }
+            if (text.size() > 16384) {
+                text.resize(16384);
+            }
+            const bool hasNonSpace = std::any_of(text.begin(), text.end(),
+                                                 [](unsigned char c) { return !std::isspace(c); });
+            if (hasNonSpace) {
+                auto embedding = ctx->state.embedding_generator->generateEmbedding(text);
+                if (embedding.size() == ctx->state.embedding_generator->getEmbeddingDimension()) {
+                    yams::vector::VectorRecord rec;
+                    rec.chunk_id = yams::vector::utils::generateChunkId(docHash, 0);
+                    rec.document_hash = docHash;
+                    rec.embedding = std::move(embedding);
+                    rec.content = text.substr(0, std::min<size_t>(text.size(), 1024));
+                    rec.start_offset = 0;
+                    rec.end_offset = text.size();
+                    rec.model_id = ctx->state.embedding_generator->getConfig().model_name;
+                    rec.model_version = ctx->state.embedding_generator->getConfig().model_version;
+                    rec.embedding_dim = rec.embedding.size();
+                    rec.level = yams::vector::EmbeddingLevel::DOCUMENT;
+                    rec.created_at = std::chrono::system_clock::now();
+                    rec.embedded_at = rec.created_at;
+                    (void)ctx->state.app_context.vectorDatabase->insertVector(rec);
+                }
+            }
+        } catch (const std::exception& e) {
+            spdlog::debug("Mobile Simeon embedding skipped: {}", e.what());
+        }
+    }
+
     if (out_hash) {
         g_temp_string = result.value().hash;
         out_hash->data = g_temp_string.c_str();
@@ -1583,6 +1788,10 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_remove_document(yams_mobile_conte
     if (!deleteMeta) {
         set_last_error(deleteMeta.error().message);
         return map_error_code(deleteMeta.error().code);
+    }
+    if (ctx->state.app_context.vectorDatabase &&
+        ctx->state.app_context.vectorDatabase->isInitialized()) {
+        (void)ctx->state.app_context.vectorDatabase->deleteVectorsByDocument(info.sha256Hash);
     }
 
     set_last_error("");
@@ -1965,6 +2174,11 @@ yams_mobile_delete_by_name(yams_mobile_context_t* ctx, const yams_mobile_delete_
 
     nlohmann::json deleted = nlohmann::json::array();
     for (const auto& entry : result.value().deleted) {
+        if (!result.value().dryRun && entry.deleted && !entry.hash.empty() &&
+            ctx->state.app_context.vectorDatabase &&
+            ctx->state.app_context.vectorDatabase->isInitialized()) {
+            (void)ctx->state.app_context.vectorDatabase->deleteVectorsByDocument(entry.hash);
+        }
         nlohmann::json item;
         item["name"] = entry.name;
         item["hash"] = entry.hash;
@@ -2434,15 +2648,47 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_get_vector_status(
 
     auto stats = store->getStats();
     const bool warmupRequested = request && request->warmup != 0;
-    nlohmann::json j =
-        build_corpus_status_json(docCount, docCount, stats.totalBytes, stats.deduplicatedBytes, 0,
-                                 0.0, corpusStats, true, true, warmupRequested, "embedded");
+    std::uint64_t vectorCount = 0;
+    std::uint64_t vectorIndexBytes = 0;
+    if (ctx->state.app_context.vectorDatabase &&
+        ctx->state.app_context.vectorDatabase->isInitialized()) {
+        vectorCount =
+            static_cast<std::uint64_t>(ctx->state.app_context.vectorDatabase->getVectorCount());
+        std::error_code fsEc;
+        const auto vdbPath = ctx->state.config.working_directory / "vectors.db";
+        if (std::filesystem::exists(vdbPath, fsEc)) {
+            vectorIndexBytes =
+                static_cast<std::uint64_t>(std::filesystem::file_size(vdbPath, fsEc));
+        }
+    }
+    if (vectorCount > 0) {
+        corpusStats["embedding_count"] = vectorCount;
+        corpusStats["embedding_coverage"] =
+            docCount > 0
+                ? std::min(1.0, static_cast<double>(vectorCount) / static_cast<double>(docCount))
+                : 0.0;
+        if (!corpusStats.contains("classification") || !corpusStats["classification"].is_object()) {
+            corpusStats["classification"] = nlohmann::json::object();
+        }
+        corpusStats["classification"]["has_embeddings"] = true;
+    }
+
+    nlohmann::json j = build_corpus_status_json(
+        docCount, docCount, stats.totalBytes, stats.deduplicatedBytes, vectorIndexBytes, 0.0,
+        corpusStats, true, true, warmupRequested, "embedded");
     const bool searchReady = ctx->state.app_context.searchEngine != nullptr;
-    const bool hasEmbeddings = j.value("hasEmbeddings", false);
+    const bool generatorReady = ctx->state.embedding_generator != nullptr &&
+                                ctx->state.embedding_generator->isInitialized();
+    const bool hasEmbeddings = vectorCount > 0 || j.value("hasEmbeddings", false);
+    j["vectorCount"] = vectorCount;
+    if (generatorReady) {
+        j["embeddingModel"] = ctx->state.embedding_generator->getConfig().model_name;
+        j["embeddingDim"] = ctx->state.embedding_generator->getEmbeddingDimension();
+    }
     j["searchEngineReady"] = searchReady;
     j["hybridAvailable"] = searchReady;
-    j["semanticAvailable"] =
-        searchReady && hasEmbeddings && ctx->state.app_context.vectorDatabase != nullptr;
+    j["semanticAvailable"] = searchReady && hasEmbeddings && generatorReady &&
+                             ctx->state.app_context.vectorDatabase != nullptr;
     j["searchEngineDetail"] = ctx->state.search_engine_detail;
     j["readiness"] = {
         {"corpus", true},
@@ -3128,9 +3374,7 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_diff(yams_mobile_context_t* ctx,
             ++lineno;
         }
 
-        auto& stored = ctx->state.string_pool.emplace_back(diff.str());
-        out_diff->data = stored.c_str();
-        out_diff->length = stored.size();
+        *out_diff = owned_string_views().allocate(&ctx->state, diff.str());
     } catch (const std::exception& e) {
         set_last_error(e.what());
         return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
@@ -3158,9 +3402,7 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_cat(yams_mobile_context_t* ctx,
             set_last_error(result.error().message);
             return map_error_code(result.error().code);
         }
-        auto& stored = ctx->state.string_pool.emplace_back(std::move(result.value()));
-        out_content->data = stored.c_str();
-        out_content->length = stored.size();
+        *out_content = owned_string_views().allocate(&ctx->state, result.value());
     } catch (const std::exception& e) {
         set_last_error(e.what());
         return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
@@ -3181,9 +3423,7 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_restore(yams_mobile_context_t* ct
     try {
         std::ostringstream summary;
         summary << "{\"status\":\"ok\",\"restored\":[],\"skipped\":[],\"errors\":[]}";
-        auto& stored = ctx->state.string_pool.emplace_back(summary.str());
-        out_summary->data = stored.c_str();
-        out_summary->length = stored.size();
+        *out_summary = owned_string_views().allocate(&ctx->state, summary.str());
     } catch (const std::exception& e) {
         set_last_error(e.what());
         return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
@@ -3199,6 +3439,21 @@ yams_mobile_list_models(yams_mobile_context_t* ctx, yams_mobile_model_list_resul
     auto res = std::make_unique<yams_mobile_model_list_result>();
     res->models = nullptr;
     res->count = 0;
+    if (ctx->state.embedding_generator && ctx->state.embedding_generator->isInitialized()) {
+        auto* info = static_cast<yams_mobile_model_info*>(malloc(sizeof(yams_mobile_model_info)));
+        if (info) {
+            const auto& cfg = ctx->state.embedding_generator->getConfig();
+            const std::string name = cfg.model_name.empty() ? "simeon-v1-384" : cfg.model_name;
+            const std::string path = "builtin://" + name;
+            info->name = strdup(name.c_str());
+            info->path = strdup(path.c_str());
+            info->dim =
+                static_cast<uint32_t>(ctx->state.embedding_generator->getEmbeddingDimension());
+            info->is_loaded = 1;
+            res->models = info;
+            res->count = 1;
+        }
+    }
     *out_result = res.release();
     return YAMS_MOBILE_STATUS_OK;
 }
@@ -3231,9 +3486,16 @@ yams_mobile_get_embedding_info(yams_mobile_context_t* ctx, yams_mobile_embedding
     YAMS_ZONE_SCOPED_N("mobile::get_embedding_info");
     if (!ctx || !out_info)
         return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
-    out_info->available = 0;
-    out_info->dim = 0;
-    out_info->reserved = 0;
+    if (ctx->state.embedding_generator && ctx->state.embedding_generator->isInitialized()) {
+        out_info->available = 1;
+        out_info->dim =
+            static_cast<uint32_t>(ctx->state.embedding_generator->getEmbeddingDimension());
+        out_info->reserved = 0;
+    } else {
+        out_info->available = 0;
+        out_info->dim = 0;
+        out_info->reserved = 0;
+    }
     return YAMS_MOBILE_STATUS_OK;
 }
 
@@ -3248,18 +3510,63 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_doctor(yams_mobile_context_t* ctx
     doctor["backend"] =
         ctx->state.config.backend_mode == YAMS_MOBILE_BACKEND_DAEMON ? "daemon" : "embedded";
     doctor["status"] = "ok";
+    doctor["activeStringViews"] = owned_string_views().countForOwner(&ctx->state);
+
+    if (ctx->state.connection_pool) {
+        nlohmann::json sqliteInfo = nlohmann::json::object();
+        auto queryPragmaInt64 = [](Database& db, const char* sql) -> std::optional<int64_t> {
+            auto stmtRes = db.prepare(sql);
+            if (!stmtRes) {
+                return std::nullopt;
+            }
+            auto stmt = std::move(stmtRes).value();
+            auto stepRes = stmt.step();
+            if (!stepRes || !stepRes.value()) {
+                return std::nullopt;
+            }
+            return stmt.getInt64(0);
+        };
+        (void)ctx->state.connection_pool->withConnection([&](Database& db) -> Result<void> {
+            if (auto v = queryPragmaInt64(db, "PRAGMA cache_size")) {
+                sqliteInfo["cacheSize"] = *v;
+            }
+            if (auto v = queryPragmaInt64(db, "PRAGMA wal_autocheckpoint")) {
+                sqliteInfo["walAutocheckpoint"] = *v;
+            }
+            if (auto v = queryPragmaInt64(db, "PRAGMA journal_size_limit")) {
+                sqliteInfo["journalSizeLimit"] = *v;
+            }
+            return {};
+        });
+        doctor["sqlite"] = std::move(sqliteInfo);
+    }
+
+    if (ctx->state.app_context.vectorDatabase) {
+        const auto& vcfg = ctx->state.app_context.vectorDatabase->getConfig();
+        nlohmann::json vecInfo = nlohmann::json::object();
+        if (vcfg.sqlite_cache_size_kb) {
+            vecInfo["sqliteCacheSizeKb"] = *vcfg.sqlite_cache_size_kb;
+        }
+        if (vcfg.sqlite_wal_autocheckpoint_pages) {
+            vecInfo["sqliteWalAutocheckpointPages"] = *vcfg.sqlite_wal_autocheckpoint_pages;
+        }
+        if (vcfg.sqlite_journal_size_limit_bytes) {
+            vecInfo["sqliteJournalSizeLimitBytes"] = *vcfg.sqlite_journal_size_limit_bytes;
+        }
+        doctor["vectorDb"] = std::move(vecInfo);
+    }
+
     const std::string report = doctor.dump();
-    auto& stored = ctx->state.string_pool.emplace_back(report);
-    out_report->data = stored.c_str();
-    out_report->length = stored.size();
+    *out_report = owned_string_views().allocate(&ctx->state, report);
     return YAMS_MOBILE_STATUS_OK;
 }
 
-// Views returned by diff/cat/restore/doctor point into the context's string pool,
-// which the context owns and frees on yams_mobile_context_destroy. Destroying a
-// view only clears it so a host cannot read it again by mistake.
+// Views returned by diff/cat/restore/doctor are tracked in a mutex-protected registry
+// so yams_mobile_string_view_destroy immediately frees each payload, while any
+// un-destroyed views are cleaned up on yams_mobile_context_destroy.
 YAMS_MOBILE_API void yams_mobile_string_view_destroy(yams_mobile_string_view* sv) {
     if (sv) {
+        owned_string_views().release(sv->data);
         sv->data = nullptr;
         sv->length = 0;
     }

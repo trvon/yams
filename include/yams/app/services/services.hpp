@@ -517,6 +517,10 @@ struct StoreDocumentRequest {
     bool recursive{false};                    // recursively add files from directories
     std::vector<std::string> includePatterns; // glob patterns to include
     std::vector<std::string> excludePatterns; // glob patterns to exclude
+
+    // Scratchpad / TTL / CAS options
+    std::optional<int64_t> ttlSeconds;     // optional expiration duration in seconds
+    std::optional<std::string> expectHash; // CAS precondition: "none" or expected head sha256
 };
 
 struct StoreDocumentResponse {
@@ -551,8 +555,9 @@ struct RetrieveDocumentRequest {
     std::size_t graphLimit{0}; // max related documents (0 = default caps)
 
     // Selection criteria (for pattern/multiple selection)
-    bool latest{false}; // get most recent matching doc
-    bool oldest{false}; // get oldest matching doc
+    bool latest{false};  // get most recent matching doc
+    bool oldest{false};  // get oldest matching doc
+    uint64_t version{0}; // 1-based version number (0 = unset)
 
     // File type filters (for pattern matching)
     std::string fileType;  // "image", "document", "archive", etc.
@@ -694,6 +699,7 @@ struct ListDocumentsRequest {
         "indexed"}; // "name" | "size" | "created" | "modified" | "indexed" | "date" | "hash"
     std::string sortOrder{"desc"}; // "asc" | "desc"
     bool reverse{false};           // reverse sort order (alternative to sortOrder)
+    bool latestPerName{false};     // collapse versions per path to current live head
 };
 
 struct DocumentEntry {
@@ -773,6 +779,7 @@ struct UpdateMetadataRequest {
     std::vector<std::string> removeTags; // Tags to remove
     bool atomic{true};                   // All-or-nothing transaction
     bool createBackup{false};            // Create backup before updating
+    std::vector<std::pair<std::string, std::string>> expectMetadata; // CAS preconditions
 
     bool verbose{false};
 };
@@ -821,6 +828,8 @@ struct DeleteByNameRequest {
     // Retire one exact current name without CAS, corpus, or immutable-history deletion.
     // Requires name only (not hash/names/pattern); keepRefs retains its separate legacy meaning.
     bool pathOnly{false};
+    // Resolve only by exact file path (skipping basename, LIKE pattern, and hash-prefix fallbacks).
+    bool exactPathOnly{false};
 };
 
 struct DeleteByNameResult {
@@ -960,6 +969,9 @@ struct AddDirectoryRequest {
     // Session-isolated memory (PBI-082)
     std::string sessionId;     // session to associate documents with
     bool bypassSession{false}; // skip session tagging even if session is active
+
+    // Optional cooperative cancellation predicate checked between directory batches.
+    std::function<bool()> shouldCancel;
 
     // Embedding control
     bool noEmbeddings{false}; // disable embedding generation

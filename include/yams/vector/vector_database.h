@@ -104,6 +104,7 @@ public:
     Result<void> finalizeBulkLoadChecked();
 
     Result<void> checkpointWal();
+    bool releaseIdleMemory();
 
     DatabaseStats getStats() const;
 

@@ -15,8 +15,109 @@
 #include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/metadata/tree_builder.h>
+#include <yams/storage/storage_engine.h>
 
 namespace yams::app::services {
+
+namespace {
+
+/// Adapter exposing IContentStore through IStorageEngine so TreeBuilder can store
+/// and retrieve canonical Merkle tree nodes directly in the content store.
+class ContentStoreStorageAdapter final : public yams::storage::IStorageEngine {
+public:
+    explicit ContentStoreStorageAdapter(std::shared_ptr<yams::api::IContentStore> store)
+        : store_(std::move(store)) {}
+
+    Result<void> store(std::string_view /*hash*/, std::span<const std::byte> data) override {
+        auto res = store_->storeBytes(data);
+        if (!res) {
+            return res.error();
+        }
+        return Result<void>();
+    }
+
+    Result<std::vector<std::byte>> retrieve(std::string_view hash) const override {
+        return store_->retrieveBytes(std::string(hash));
+    }
+
+    Result<RawObject> retrieveRaw(std::string_view hash) const override {
+        auto res = store_->retrieveRaw(std::string(hash));
+        if (!res) {
+            return res.error();
+        }
+        RawObject out;
+        out.data = std::move(res.value().data);
+        out.header = res.value().header;
+        return out;
+    }
+
+    Result<bool> exists(std::string_view hash) const noexcept override {
+        try {
+            return store_->exists(std::string(hash));
+        } catch (...) {
+            return false;
+        }
+    }
+
+    Result<void> remove(std::string_view hash) override {
+        auto res = store_->remove(std::string(hash));
+        if (!res) {
+            return res.error();
+        }
+        return Result<void>();
+    }
+
+    Result<uint64_t> getBlockSize(std::string_view hash) const override {
+        auto res = store_->retrieveBytes(std::string(hash));
+        if (!res) {
+            return res.error();
+        }
+        return static_cast<uint64_t>(res.value().size());
+    }
+
+    std::future<Result<void>> storeAsync(std::string_view hash,
+                                         std::span<const std::byte> data) override {
+        std::promise<Result<void>> p;
+        p.set_value(store(hash, data));
+        return p.get_future();
+    }
+
+    std::future<Result<std::vector<std::byte>>>
+    retrieveAsync(std::string_view hash) const override {
+        std::promise<Result<std::vector<std::byte>>> p;
+        p.set_value(retrieve(hash));
+        return p.get_future();
+    }
+
+    std::future<Result<RawObject>> retrieveRawAsync(std::string_view hash) const override {
+        std::promise<Result<RawObject>> p;
+        p.set_value(retrieveRaw(hash));
+        return p.get_future();
+    }
+
+    std::vector<Result<void>>
+    storeBatch(const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) override {
+        std::vector<Result<void>> out;
+        out.reserve(items.size());
+        for (const auto& [h, bytes] : items) {
+            out.push_back(store(h, bytes));
+        }
+        return out;
+    }
+
+    yams::storage::StorageStats getStats() const noexcept override { return {}; }
+
+    Result<uint64_t> getStorageSize() const override { return store_->getStats().totalBytes; }
+
+    Result<std::vector<std::string>> list(std::string_view /*prefix*/) const override {
+        return std::vector<std::string>{};
+    }
+
+private:
+    std::shared_ptr<yams::api::IContentStore> store_;
+};
+
+} // namespace
 
 class IndexingServiceImpl : public IIndexingService {
 public:
@@ -191,6 +292,13 @@ public:
                 publishIngestMetrics(backlog, 1);
                 std::size_t begin = 0;
                 while (begin < backlog) {
+                    if (req.shouldCancel && req.shouldCancel()) {
+                        publishIngestMetrics(0, 0);
+                        spdlog::info(
+                            "[IndexingService] addDirectory cancelled for '{}' after {}/{} files",
+                            req.directoryPath, begin, backlog);
+                        return Error{ErrorCode::OperationCancelled, "Directory indexing cancelled"};
+                    }
                     const auto remaining = backlog - begin;
                     const auto count = remaining == kMaxDirectoryBatchSize + 1
                                            ? kMaxDirectoryBatchSize - 1
@@ -226,10 +334,55 @@ public:
             // Detect git metadata
             auto gitMeta = detectGitMetadata(dirPath);
 
-            // TODO: Build Merkle tree for the directory (PBI-043)
-            // TreeBuilder integration requires IStorageEngine interface
-            // For now, tree_root_hash will be NULL until we add adapter layer
+            // Build Merkle tree for the indexed snapshot entries and persist it in CAS
             std::string treeRootHash;
+            if (ctx_.store) {
+                try {
+                    std::vector<metadata::TreeEntry> treeEntries;
+                    treeEntries.reserve(response.results.size());
+                    for (const auto& r : response.results) {
+                        if (!r.success || r.hash.size() != 64 || r.path.empty()) {
+                            continue;
+                        }
+                        std::error_code relEc;
+                        std::filesystem::path rel =
+                            std::filesystem::relative(r.path, dirPath, relEc);
+                        std::string entryName =
+                            (!relEc && !rel.empty())
+                                ? rel.generic_string()
+                                : std::filesystem::path(r.path).filename().string();
+
+                        uint32_t mode = 0100644;
+                        std::error_code permEc;
+                        auto perms = std::filesystem::status(r.path, permEc).permissions();
+                        if (!permEc && (perms & std::filesystem::perms::owner_exec) !=
+                                           std::filesystem::perms::none) {
+                            mode = 0100755;
+                        }
+
+                        metadata::TreeEntry entry;
+                        entry.mode = mode;
+                        entry.name = std::move(entryName);
+                        entry.hash = r.hash;
+                        entry.isDirectory = false;
+                        entry.size = static_cast<int64_t>(r.sizeBytes);
+                        treeEntries.push_back(std::move(entry));
+                    }
+
+                    auto storageAdapter = std::make_shared<ContentStoreStorageAdapter>(ctx_.store);
+                    metadata::TreeBuilder builder(storageAdapter);
+                    auto treeRes = builder.buildFromEntries(treeEntries);
+                    if (treeRes) {
+                        treeRootHash = treeRes.value();
+                    } else {
+                        spdlog::warn("[IndexingService] Failed to build snapshot Merkle tree: {}",
+                                     treeRes.error().message);
+                    }
+                } catch (const std::exception& e) {
+                    spdlog::warn("[IndexingService] Exception building snapshot Merkle tree: {}",
+                                 e.what());
+                }
+            }
 
             // Store snapshot metadata in tree_snapshots table
             if (ctx_.metadataRepo && !response.snapshotId.empty()) {

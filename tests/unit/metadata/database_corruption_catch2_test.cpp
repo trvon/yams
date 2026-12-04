@@ -241,6 +241,36 @@ TEST_CASE("mid-transaction crash snapshot replays to pre-transaction state",
     reopened.close();
 }
 
+TEST_CASE("checkFullIntegrity passes on healthy indexed DB and detects page corruption",
+          "[unit][metadata][corruption]") {
+    auto dbPath = makeSeededDb("yams_full_integrity_");
+    ArtifactGuard guard{dbPath};
+
+    {
+        Database db;
+        REQUIRE(db.open(dbPath.string(), ConnectionMode::ReadWrite));
+        REQUIRE(db.execute("CREATE INDEX idx_t_payload ON t(payload)"));
+        REQUIRE(db.checkFullIntegrity().has_value());
+        const auto cancelled = db.checkFullIntegrity([] { return true; });
+        REQUIRE_FALSE(cancelled.has_value());
+        CHECK(cancelled.error().code == ErrorCode::OperationCancelled);
+        db.close();
+    }
+
+    const auto rootPage = tableRootPage(dbPath, "t");
+    REQUIRE(rootPage > 1);
+    corruptPage(dbPath, static_cast<std::uint64_t>(rootPage));
+
+    Database db;
+    auto open = db.open(dbPath.string(), ConnectionMode::ReadWrite);
+    if (open) {
+        auto check = db.checkFullIntegrity();
+        REQUIRE_FALSE(check.has_value());
+        CHECK(check.error().code != ErrorCode::ResourceBusy);
+        db.close();
+    }
+}
+
 TEST_CASE("interrupted VACUUM does not emit SQL error log",
           "[unit][metadata][corruption][vacuum]") {
     auto dbPath = makeSeededDb("yams_interrupt_vacuum_");

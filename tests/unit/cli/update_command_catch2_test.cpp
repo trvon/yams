@@ -207,3 +207,114 @@ TEST_CASE("UpdateCommand - local path batches multiple metadata and tag updates"
     REQUIRE(tags.value().has_value());
     CHECK((tags.value()->asString() == "fresh,cli,-old"));
 }
+
+TEST_CASE("parseUpdateMetadataArgs - comma-separated, free-text commas, repeatable, and invalid",
+          "[cli][update][catch2]") {
+    using PairList = std::vector<std::pair<std::string, std::string>>;
+
+    SECTION("splits comma-separated key=value pairs") {
+        auto parsed = parseUpdateMetadataArgs({"status=corroborated,phase=final,fpcheck=pass"});
+        REQUIRE(parsed.has_value());
+        CHECK(parsed.value() ==
+              PairList{{"status", "corroborated"}, {"phase", "final"}, {"fpcheck", "pass"}});
+    }
+
+    SECTION("preserves commas inside free-text values") {
+        auto parsed = parseUpdateMetadataArgs({"note=hello, world"});
+        REQUIRE(parsed.has_value());
+        CHECK(parsed.value() == PairList{{"note", "hello, world"}});
+    }
+
+    SECTION("handles mixed comma-separated pairs and commas inside values with spaces") {
+        auto parsed = parseUpdateMetadataArgs({"status=corroborated, notes=a, b, owner=agent-2"});
+        REQUIRE(parsed.has_value());
+        CHECK(parsed.value() ==
+              PairList{{"status", "corroborated"}, {"notes", "a, b"}, {"owner", "agent-2"}});
+    }
+
+    SECTION("preserves embedded equals signs in values and supports empty values") {
+        auto parsed =
+            parseUpdateMetadataArgs({"url=https://example.com?a=1&b=2,empty=,ns:task.id/1-a_b=42"});
+        REQUIRE(parsed.has_value());
+        CHECK(parsed.value() == PairList{{"url", "https://example.com?a=1&b=2"},
+                                         {"empty", ""},
+                                         {"ns:task.id/1-a_b", "42"}});
+    }
+
+    SECTION("combines repeatable flags and comma-separated pairs in order") {
+        auto parsed = parseUpdateMetadataArgs({"k1=v1,k2=v2", "k3=v3", "note=x, y"});
+        REQUIRE(parsed.has_value());
+        CHECK(parsed.value() ==
+              PairList{{"k1", "v1"}, {"k2", "v2"}, {"k3", "v3"}, {"note", "x, y"}});
+    }
+
+    SECTION("rejects invalid metadata arguments with InvalidArgument") {
+        for (const std::string& bad : {"=bad", "noequals", "", "   ", "bad key=val"}) {
+            auto parsed = parseUpdateMetadataArgs({bad}, "--expect-meta");
+            REQUIRE_FALSE(parsed.has_value());
+            CHECK(parsed.error().code == ErrorCode::InvalidArgument);
+            CHECK(parsed.error().message.find("--expect-meta") != std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("UpdateCommand - comma-separated --metadata and --expect-meta end-to-end",
+          "[cli][update][catch2]") {
+    UpdateCommandFixture fixture;
+    const std::string hash = "cafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe";
+    const auto docId = fixture.insertTestDocument(hash, "csv-meta-test.txt");
+
+    // First write comma-separated metadata and a free-text value containing a comma.
+    {
+        UpdateCommand command(fixture.repo, nullptr);
+        command.parseArguments({"--hash", hash, "-m",
+                                "status=corroborated,phase=final,fpcheck=pass", "-m",
+                                "note=hello, world"});
+
+        CaptureStdout capture;
+        const auto result = command.execute();
+        REQUIRE(result.has_value());
+        CHECK((capture.str().find("Metadata updated: 4") != std::string::npos));
+
+        CHECK(fixture.repo->getMetadata(docId, "status").value()->asString() == "corroborated");
+        CHECK(fixture.repo->getMetadata(docId, "phase").value()->asString() == "final");
+        CHECK(fixture.repo->getMetadata(docId, "fpcheck").value()->asString() == "pass");
+        CHECK(fixture.repo->getMetadata(docId, "note").value()->asString() == "hello, world");
+    }
+
+    // CAS update using comma-separated --expect-meta succeeds when all preconditions match.
+    {
+        UpdateCommand command(fixture.repo, nullptr);
+        command.parseArguments({"--hash", hash, "--expect-meta", "status=corroborated,phase=final",
+                                "--metadata", "status=published, owner=agent-2"});
+
+        CaptureStdout capture;
+        const auto result = command.execute();
+        REQUIRE(result.has_value());
+        CHECK(fixture.repo->getMetadata(docId, "status").value()->asString() == "published");
+        CHECK(fixture.repo->getMetadata(docId, "owner").value()->asString() == "agent-2");
+    }
+
+    // CAS update fails with Conflict when a comma-separated precondition does not match.
+    {
+        UpdateCommand command(fixture.repo, nullptr);
+        command.parseArguments({"--hash", hash, "--expect-meta", "status=published,phase=draft",
+                                "--metadata", "status=archived"});
+
+        const auto result = command.execute();
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == ErrorCode::Conflict);
+        CHECK(fixture.repo->getMetadata(docId, "status").value()->asString() == "published");
+    }
+
+    // Invalid --expect-meta returns InvalidArgument.
+    {
+        UpdateCommand command(fixture.repo, nullptr);
+        command.parseArguments(
+            {"--hash", hash, "--expect-meta", "=bad", "--metadata", "status=archived"});
+
+        const auto result = command.execute();
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == ErrorCode::InvalidArgument);
+    }
+}

@@ -131,6 +131,9 @@ public:
     };
 
     virtual std::unique_ptr<ITransaction> beginTransaction() = 0;
+
+    // Release idle SQLite page cache memory if backed by SQLite (best-effort, non-blocking).
+    virtual bool releaseIdleMemory() { return false; }
 };
 
 // Main reference counter implementation
@@ -162,7 +165,7 @@ public:
     Result<void> decrement(std::string_view blockHash) override;
 
     // Batch operations with C++20 ranges
-    template <BlockHashRange R> Result<void> incrementBatch(R&& hashes, size_t blockSize = 0) {
+    template <BlockHashRange R> Result<void> incrementBatch(R&& hashes, size_t blockSize = 1) {
         auto txn = beginTransaction();
         if (!txn) {
             return Result<void>(ErrorCode::TransactionFailed);
@@ -203,7 +206,7 @@ public:
 
     // Async batch operations with coroutines
     template <BlockHashRange R>
-    std::future<Result<void>> incrementBatchAsync(R&& hashes, size_t blockSize = 0) {
+    std::future<Result<void>> incrementBatchAsync(R&& hashes, size_t blockSize = 1) {
         return std::async(std::launch::async,
                           [this, hashes = std::forward<R>(hashes), blockSize]() {
                               return incrementBatch(hashes, blockSize);
@@ -241,7 +244,7 @@ public:
         void pruneReference(std::string_view blockHash) override;
 
         // Batch operations for efficiency
-        template <BlockHashRange R> void incrementBatch(R&& hashes, size_t blockSize = 0) {
+        template <BlockHashRange R> void incrementBatch(R&& hashes, size_t blockSize = 1) {
             for (const auto& hash : hashes) {
                 increment(hash, blockSize);
             }
@@ -266,6 +269,7 @@ public:
 
         ReferenceCounter* counter_;
         int64_t transactionId_;
+        uint64_t dbGeneration_{0};
         bool active_;
         bool committed_;
         mutable std::mutex stateMutex_;
@@ -288,10 +292,18 @@ public:
     // Apply multiple logical reference transactions under one SQLite transaction.
     Result<void> commitTransactionBatches(std::span<const RefTransactionBatch> batches);
 
+    // Atomically verify ref_count == 0 under dbMutex, invoke removeBlock(), and prune the
+    // zero-ref row so a concurrent 0->1 resurrection cannot have its on-disk blob deleted.
+    // Returns true if the block was collected, false if skipped (referenced or absent).
+    Result<bool> collectIfUnreferenced(std::string_view blockHash,
+                                       const std::function<Result<void>()>& removeBlock);
+
     // Maintenance operations
-    Result<void> vacuum();     // Optimize database
-    Result<void> checkpoint(); // Checkpoint WAL
-    Result<void> analyze();    // Update statistics
+    Result<void> vacuum();                // Optimize database
+    Result<void> checkpoint();            // Checkpoint WAL
+    Result<void> analyze();               // Update statistics
+    bool releaseIdleMemory() override;    // Release idle SQLite page cache memory
+    Result<uint64_t> pruneAuditHistory(); // Drop/recreate bloated audit and committed txn logs
 
     // Database backup
     Result<void> backup(const std::filesystem::path& destPath);
@@ -299,6 +311,11 @@ public:
 
     // Integrity check
     Result<bool> verifyIntegrity() const;
+
+#ifdef YAMS_TESTING
+    // Query PRAGMA synchronous on the live connection (0=OFF, 1=NORMAL, 2=FULL, 3=EXTRA)
+    Result<int> testing_querySynchronousMode() const;
+#endif
 
 public:
     // Statistics update (for garbage collector)
@@ -311,6 +328,7 @@ private:
     // Internal methods
     Result<void> initializeDatabase();
     Result<void> executeSchemaMigrations();
+    Result<void> updateStatisticsLocked(const std::string& statName, int64_t delta);
 };
 
 // Garbage collector for unreferenced blocks
@@ -356,6 +374,8 @@ std::unique_ptr<GarbageCollector> createGarbageCollector(ReferenceCounter& refCo
 
 // Utility functions
 Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
-                                      const std::filesystem::path& storagePath);
+                                      const std::filesystem::path& storagePath,
+                                      const std::filesystem::path& manifestsPath = {},
+                                      const std::filesystem::path& metadataDbPath = {});
 
 } // namespace yams::storage

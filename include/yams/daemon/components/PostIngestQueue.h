@@ -50,6 +50,7 @@ class ExternalEntityProviderAdapter;
 class IModelProvider;
 class WorkCoordinator;
 class GraphComponent;
+struct WriteBatch;
 class WriteCoordinator;
 
 // Simple LRU cache for metadata lookups
@@ -69,6 +70,7 @@ public:
         // Check TTL
         auto now = Clock::now();
         if (now - it->second.timestamp > ttl_) {
+            order_.erase(it->second.orderIt);
             map_.erase(it);
             return std::nullopt;
         }
@@ -404,6 +406,14 @@ public:
         drainCallback_ = std::move(callback);
     }
 
+    /// Set callback to be invoked after each extraction/content-index batch commits (or records
+    /// extraction failures), independent of slower async KG/entity/title enrichment stages.
+    using LexicalDeltaCommittedCallback = std::function<void(std::size_t)>;
+    void setLexicalDeltaCommittedCallback(LexicalDeltaCommittedCallback callback) {
+        std::lock_guard<std::mutex> lock(drainCallbackMutex_);
+        lexicalDeltaCommittedCallback_ = std::move(callback);
+    }
+
     [[nodiscard]] search::EntityExtractionFunc getTitleExtractor() const;
     [[nodiscard]] bool hasTitleExtractor() const;
 
@@ -423,6 +433,10 @@ public:
                                        entry.contentBytes, timings);
         }
         return failures.empty();
+    }
+    void testing_commitBatchResults(std::vector<PreparedMetadataEntry>& entries,
+                                    std::vector<ExtractionFailure>& failures) {
+        commitBatchResults(entries, failures);
     }
     // Route every KG job to the pending FIFO, as a full channel does in production.
     void testing_detachKgChannel() {
@@ -500,7 +514,8 @@ private:
         const std::string& mimeType, bool preserveTitle, const std::string& knowledgeGraphToken,
         const std::shared_ptr<KnowledgeGraphCompletion>& knowledgeGraphCompletion,
         std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>>*
-            pendingTitleUpdates = nullptr);
+            pendingTitleUpdates = nullptr,
+        WriteBatch* pendingBatch = nullptr);
     std::size_t resolveChannelCapacity() const;
     std::size_t boundedStageChannelCapacity(std::size_t defaultCap) const;
 
@@ -555,6 +570,7 @@ private:
 
     // Per-stage arrays indexed by Stage enum (0..4)
     std::array<std::atomic<bool>, kStageCount>& stageStarted_ = lifecycle_->started;
+    std::array<std::atomic<bool>, kStageCount> stageSpawned_{};
     std::array<std::atomic<bool>, kStageCount> stagePaused_{};
     std::mutex stageActivityMutex_;
     std::array<bool, kStageCount> stageActivityPublished_{};
@@ -627,6 +643,7 @@ private:
 
     mutable std::mutex drainCallbackMutex_;
     DrainCallback drainCallback_;
+    LexicalDeltaCommittedCallback lexicalDeltaCommittedCallback_;
 
     mutable std::mutex titleExtractorMutex_;
     search::EntityExtractionFunc titleExtractor_;

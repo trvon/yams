@@ -178,6 +178,9 @@ struct DocumentInfo {
     std::chrono::sys_seconds repairAttemptedAt;        ///< When repair was last attempted
     int repairAttempts = 0;                            ///< Number of repair attempts
 
+    // Optional expiration timestamp (v49 migration; nullopt = never expires)
+    std::optional<std::chrono::sys_seconds> expiresAt;
+
     // Legacy Unix timestamp accessors removed; bind/get sys_seconds directly via Statement.
 
     /**

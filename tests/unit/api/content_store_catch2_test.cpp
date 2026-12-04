@@ -75,6 +75,7 @@ public:
     bool failManifestStore{false};
     bool failManifestStoreAmbiguously{false};
     bool failManifestStoreWithMismatchedDurableBytes{false};
+    std::optional<ErrorCode> failManifestExistsError;
     size_t storeCalls{0};
     size_t storeBatchCalls{0};
     size_t removeCalls{0};
@@ -127,7 +128,11 @@ public:
     }
 
     Result<bool> exists(std::string_view hash) const noexcept override {
-        return objects_.contains(std::string(hash));
+        const std::string key(hash);
+        if (failManifestExistsError && key.ends_with(".manifest")) {
+            return Error{*failManifestExistsError, "scripted manifest exists failure"};
+        }
+        return objects_.contains(key);
     }
 
     Result<void> remove(std::string_view hash) override {
@@ -251,6 +256,10 @@ class ScriptedReferenceCounter final : public yams::storage::IReferenceCounter {
 
 public:
     bool failCommit{false};
+    bool failGetRefCount{false};
+    int failGetRefCountAfterCalls{-1};
+    mutable int getRefCountCalls{0};
+    std::unordered_map<std::string, uint64_t> refCounts;
     size_t beginCalls{0};
     size_t commitCalls{0};
     size_t rollbackCalls{0};
@@ -258,12 +267,27 @@ public:
     size_t queuedDecrements{0};
     size_t immediateDecrements{0};
 
-    Result<void> increment(std::string_view, size_t, size_t) override { return {}; }
-    Result<void> decrement(std::string_view) override {
-        ++immediateDecrements;
+    Result<void> increment(std::string_view hash, size_t, size_t) override {
+        ++refCounts[std::string(hash)];
         return {};
     }
-    Result<uint64_t> getRefCount(std::string_view) const override { return uint64_t{0}; }
+    Result<void> decrement(std::string_view hash) override {
+        ++immediateDecrements;
+        auto it = refCounts.find(std::string(hash));
+        if (it != refCounts.end() && it->second > 0) {
+            --it->second;
+        }
+        return {};
+    }
+    Result<uint64_t> getRefCount(std::string_view hash) const override {
+        const int callIdx = getRefCountCalls++;
+        if (failGetRefCount ||
+            (failGetRefCountAfterCalls >= 0 && callIdx >= failGetRefCountAfterCalls)) {
+            return Error{ErrorCode::DatabaseError, "scripted getRefCount failure"};
+        }
+        auto it = refCounts.find(std::string(hash));
+        return it == refCounts.end() ? uint64_t{0} : it->second;
+    }
     Result<bool> hasReferences(std::string_view) const override { return false; }
 
     Result<yams::storage::RefCountStats> getStats() const override {
@@ -277,18 +301,23 @@ private:
     public:
         explicit Transaction(ScriptedReferenceCounter& parent) : parent_(parent) {}
 
-        void increment(std::string_view, size_t, size_t) override {
+        void increment(std::string_view hash, size_t, size_t) override {
             if (!active_) {
                 throw std::runtime_error("scripted transaction inactive");
             }
             ++parent_.queuedIncrements;
+            ++parent_.refCounts[std::string(hash)];
         }
 
-        void decrement(std::string_view) override {
+        void decrement(std::string_view hash) override {
             if (!active_) {
                 throw std::runtime_error("scripted transaction inactive");
             }
             ++parent_.queuedDecrements;
+            auto it = parent_.refCounts.find(std::string(hash));
+            if (it != parent_.refCounts.end() && it->second > 0) {
+                --it->second;
+            }
         }
         void pruneReference(std::string_view) override {}
 
@@ -893,6 +922,48 @@ TEST_CASE("ContentStore: Memory operations", "[api][content-store][memory]") {
         CHECK(retrieved.value().size() == 6);
         CHECK(retrieved.value()[0] == std::byte{0x00});
         CHECK(retrieved.value()[3] == std::byte{0xFF});
+    }
+
+    SECTION("Duplicate small storeBytes preserves refcount across remove") {
+        const std::string content = "duplicate direct payload";
+        const auto data = std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(content.data()), content.size());
+
+        auto first = fixture.store_->storeBytes(data);
+        REQUIRE(first.has_value());
+        auto second = fixture.store_->storeBytes(data);
+        REQUIRE(second.has_value());
+        const auto hash = first.value().contentHash;
+        REQUIRE(second.value().contentHash == hash);
+
+        auto rem1 = fixture.store_->remove(hash);
+        REQUIRE(rem1.has_value());
+        CHECK(rem1.value());
+        // Still referenced once: must remain retrievable.
+        auto stillThere = fixture.store_->retrieveBytes(hash);
+        REQUIRE(stillThere.has_value());
+        CHECK(stillThere.value().size() == content.size());
+
+        auto rem2 = fixture.store_->remove(hash);
+        REQUIRE(rem2.has_value());
+        CHECK(rem2.value());
+        // Final ref removed: retrieveBytes must fail and not resurrect deleted content.
+        auto gone = fixture.store_->retrieveBytes(hash);
+        CHECK_FALSE(gone.has_value());
+    }
+
+    SECTION("Removed single-chunk file is not resurrected by retrieveBytes before GC") {
+        const auto path = fixture.createTestFile("single_chunk_rm.txt", "single chunk content");
+        auto stored = fixture.store_->store(path);
+        REQUIRE(stored.has_value());
+        const auto hash = stored.value().contentHash;
+
+        auto removed = fixture.store_->remove(hash);
+        REQUIRE(removed.has_value());
+        CHECK(removed.value());
+
+        auto resurrected = fixture.store_->retrieveBytes(hash);
+        CHECK_FALSE(resurrected.has_value());
     }
 
     SECTION("Retrieve raw returns stored direct bytes without compression header") {
@@ -2277,6 +2348,201 @@ TEST_CASE("ContentStore: Retrieve stream with progress callback", "[api][content
         fixture.store_->retrieve(storeResult.value().contentHash, outPath, progressCallback);
     REQUIRE(retrieveResult.has_value());
     CHECK(retrieveResult.value().found);
+}
+
+TEST_CASE("ContentStore: remove() fails closed on getRefCount error and exists() propagates "
+          "manifest errors",
+          "[api][content-store][safety]") {
+    const auto tempDir = makeTempDir("yams_cs_fail_closed");
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{tempDir};
+
+    auto storage = std::make_shared<ScriptedStorageEngine>();
+    auto refCounter = std::make_shared<ScriptedReferenceCounter>();
+    auto cfg = readinessConfig(tempDir);
+
+    ContentStoreBuilder builder;
+    auto built =
+        builder.withConfig(cfg).withStorageEngine(storage).withReferenceCounter(refCounter).build();
+    REQUIRE(built.has_value());
+    auto store = std::move(built).value();
+
+    SECTION("exists() propagates non-InvalidArgument manifest storage errors") {
+        std::string payload = "manifest-error-probe";
+        std::vector<std::byte> bytes(payload.size());
+        std::transform(payload.begin(), payload.end(), bytes.begin(),
+                       [](char c) { return static_cast<std::byte>(c); });
+        auto stored = store->storeBytes(bytes, ContentMetadata{});
+        REQUIRE(stored.has_value());
+
+        storage->failManifestExistsError = ErrorCode::IOError;
+        auto ex = store->exists(stored.value().contentHash);
+        REQUIRE_FALSE(ex.has_value());
+        CHECK(ex.error().code == ErrorCode::IOError);
+    }
+
+    SECTION("remove() direct object fails closed when post-decrement getRefCount fails") {
+        std::string payload = "small-direct-object";
+        std::vector<std::byte> bytes(payload.size());
+        std::transform(payload.begin(), payload.end(), bytes.begin(),
+                       [](char c) { return static_cast<std::byte>(c); });
+        auto stored = store->storeBytes(bytes, ContentMetadata{});
+        REQUIRE(stored.has_value());
+        const auto hash = stored.value().contentHash;
+
+        // First getRefCount succeeds (sees ref_count=1); second getRefCount after decrement fails.
+        refCounter->getRefCountCalls = 0;
+        refCounter->failGetRefCountAfterCalls = 1;
+        auto removed = store->remove(hash);
+        REQUIRE_FALSE(removed.has_value());
+        CHECK(removed.error().code == ErrorCode::DatabaseError);
+        CHECK(storage->removeCalls == 0);
+        auto stillThere = storage->exists(hash);
+        REQUIRE(stillThere.has_value());
+        CHECK(stillThere.value());
+    }
+
+    SECTION("remove() chunked manifest fails closed when chunk getRefCount fails") {
+        // Exceed cfg.chunkSize so storeBytes() creates a manifest.
+        std::vector<std::byte> bytes(cfg.chunkSize + 1024, std::byte{0x42});
+        auto stored = store->storeBytes(bytes, ContentMetadata{});
+        REQUIRE(stored.has_value());
+        const auto hash = stored.value().contentHash;
+        REQUIRE(storage->exists(hash + ".manifest").value());
+
+        refCounter->failGetRefCount = true;
+        auto removed = store->remove(hash);
+        REQUIRE_FALSE(removed.has_value());
+        CHECK(removed.error().code == ErrorCode::DatabaseError);
+        CHECK(storage->removeCalls == 0);
+        CHECK(storage->exists(hash + ".manifest").value());
+    }
+}
+
+TEST_CASE("ContentStore: retrieveBytes rejects bit-flipped direct and manifest blobs",
+          "[api][content-store][integrity]") {
+    const fs::path storageDir =
+        fs::temp_directory_path() /
+        ("yams_retrieve_bytes_integrity_" + std::to_string(std::random_device{}()));
+    fs::create_directories(storageDir);
+    struct DirCleanup {
+        fs::path path;
+        ~DirCleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{storageDir};
+
+    auto built = ContentStoreBuilder()
+                     .withStoragePath(storageDir)
+                     .withChunkSize(4096)
+                     .withCompression(false)
+                     .withDeduplication(true)
+                     .build();
+    REQUIRE(built.has_value());
+    auto store = std::move(built).value();
+
+    auto objectPathFor = [&](std::string_view hash) {
+        return storageDir / "objects" / std::string(hash.substr(0, 2)) /
+               std::string(hash.substr(2));
+    };
+
+    auto flipLastByte = [](const fs::path& path) {
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        REQUIRE(in.good());
+        const auto sz = in.tellg();
+        REQUIRE(sz > 0);
+        in.seekg(0, std::ios::beg);
+        std::vector<char> buf(static_cast<size_t>(sz));
+        in.read(buf.data(), sz);
+        REQUIRE(in.good());
+        in.close();
+
+        buf.back() ^= 0x01;
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+        out.close();
+        REQUIRE(out.good());
+    };
+
+    SECTION("bit-flipped uncompressed direct blob fails with HashMismatch") {
+        std::vector<std::byte> direct(512);
+        for (size_t i = 0; i < direct.size(); ++i) {
+            direct[i] = static_cast<std::byte>((i * 31u + 7u) & 0xFFu);
+        }
+        auto stored = store->storeBytes(direct);
+        REQUIRE(stored.has_value());
+        const auto hash = stored.value().contentHash;
+
+        REQUIRE(store->retrieveBytes(hash).has_value());
+
+        const auto objPath = objectPathFor(hash);
+        REQUIRE(fs::exists(objPath));
+        flipLastByte(objPath);
+
+        auto fullRes = store->retrieveBytes(hash);
+        REQUIRE_FALSE(fullRes.has_value());
+        CHECK(fullRes.error().code == ErrorCode::HashMismatch);
+
+        auto prefixRes = store->retrieveBytesPrefix(hash, 32);
+        REQUIRE_FALSE(prefixRes.has_value());
+        CHECK(prefixRes.error().code == ErrorCode::HashMismatch);
+    }
+
+    SECTION("bit-flipped manifest chunk fails with HashMismatch") {
+        std::vector<std::byte> multiChunk(256 * 1024);
+        uint64_t state = 0x9e3779b97f4a7c15ULL;
+        for (size_t i = 0; i < multiChunk.size(); ++i) {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            multiChunk[i] = static_cast<std::byte>((state * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+        auto stored = store->storeBytes(multiChunk);
+        REQUIRE(stored.has_value());
+        const auto hash = stored.value().contentHash;
+
+        REQUIRE(store->retrieveBytes(hash).has_value());
+        REQUIRE_FALSE(fs::exists(objectPathFor(hash)));
+
+        // Read manifest to locate the first chunk object on disk.
+        const auto manifestPath =
+            storageDir / "manifests" / hash.substr(0, 2) / (hash.substr(2) + ".manifest");
+        REQUIRE(fs::exists(manifestPath));
+        std::ifstream min(manifestPath, std::ios::binary | std::ios::ate);
+        REQUIRE(min.good());
+        const auto msz = min.tellg();
+        min.seekg(0, std::ios::beg);
+        std::vector<std::byte> manifestBytes(static_cast<size_t>(msz));
+        min.read(reinterpret_cast<char*>(manifestBytes.data()), msz);
+        REQUIRE(min.good());
+
+        manifest::ManifestManager::Config mcfg{};
+        mcfg.enableCaching = false;
+        manifest::ManifestManager mm(mcfg);
+        auto parsedManifest = mm.deserialize(manifestBytes);
+        REQUIRE(parsedManifest.has_value());
+        REQUIRE(parsedManifest.value().chunks.size() >= 2);
+
+        const auto& firstChunk = parsedManifest.value().chunks.front();
+        const auto chunkPath = objectPathFor(firstChunk.hash);
+        REQUIRE(fs::exists(chunkPath));
+        flipLastByte(chunkPath);
+
+        auto fullRes = store->retrieveBytes(hash);
+        REQUIRE_FALSE(fullRes.has_value());
+        CHECK(fullRes.error().code == ErrorCode::HashMismatch);
+
+        auto prefixRes = store->retrieveBytesPrefix(hash, 64);
+        REQUIRE_FALSE(prefixRes.has_value());
+        CHECK(prefixRes.error().code == ErrorCode::HashMismatch);
+    }
 }
 
 // NOLINTEND(bugprone-chained-comparison)

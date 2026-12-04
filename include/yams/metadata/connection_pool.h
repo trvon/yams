@@ -16,6 +16,7 @@
 #endif
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <source_location>
 #include <type_traits>
@@ -40,6 +41,14 @@ struct ConnectionPoolConfig {
     bool enableForeignKeys = true;
     bool readOnly =
         false; ///< When true, applies read-optimized PRAGMAs (no mmap, read_uncommitted)
+    /// Optional SQLite page cache size in KiB (applied as PRAGMA cache_size = -N).
+    /// When unset, desktop defaults (32 MiB readOnly / 256 MiB read-write + env overrides) apply.
+    std::optional<int> cacheSizeKb;
+    /// Optional SQLite WAL auto-checkpoint threshold in pages.
+    /// When unset, defaults to 10000 pages.
+    std::optional<int> walAutocheckpointPages;
+    /// Optional SQLite journal_size_limit in bytes.
+    std::optional<int64_t> journalSizeLimitBytes;
 };
 
 /**
@@ -110,7 +119,7 @@ private:
     std::chrono::steady_clock::time_point createdAt_{std::chrono::steady_clock::now()};
     std::chrono::steady_clock::time_point acquiredAt_{std::chrono::steady_clock::now()};
     std::string holderTag_;
-    bool returned_ = false;
+    std::atomic<bool> returned_{false};
     uint64_t generation_ = 0; // PBI-079: Track which refresh generation this connection is from
 };
 
@@ -255,6 +264,16 @@ public:
      * @brief Prune idle connections
      */
     void pruneIdleConnections();
+
+    /**
+     * @brief Release cached SQLite page memory on idle (non-leased) connections.
+     *
+     * Calls sqlite3_db_release_memory() on currently available connections without
+     * touching or blocking active leased queries.
+     *
+     * @return number of idle connections whose SQLite cache was released
+     */
+    std::size_t releaseIdleMemory();
 
     /**
      * @brief Refresh all available connections (discard all idle connections)

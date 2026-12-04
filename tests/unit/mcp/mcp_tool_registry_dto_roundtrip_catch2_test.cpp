@@ -188,4 +188,174 @@ TEST_CASE("MCP DTO - RetrieveDocumentRequest defaults include_content=true",
           "[mcp][dto][get][defaults][catch2]") {
     auto req = yams::mcp::MCPRetrieveDocumentRequest::fromJson(json::object());
     CHECK(req.includeContent);
+    CHECK_FALSE(req.version.has_value());
+    CHECK_FALSE(req.useSession);
+    CHECK(req.sessionName.empty());
+}
+
+TEST_CASE("MCP DTO - RetrieveDocumentRequest round-trips use_session, session, and version",
+          "[mcp][dto][get][session][version][catch2]") {
+    const json input = {{"name", "notes/spec.md"},
+                        {"include_content", true},
+                        {"use_session", true},
+                        {"session", "dev-session"},
+                        {"version", 2}};
+    auto req = yams::mcp::MCPRetrieveDocumentRequest::fromJson(input);
+    CHECK(req.name == "notes/spec.md");
+    CHECK(req.includeContent);
+    CHECK(req.useSession);
+    CHECK(req.sessionName == "dev-session");
+    REQUIRE(req.version.has_value());
+    CHECK(*req.version == 2);
+
+    const json out = req.toJson();
+    CHECK(out.at("use_session").get<bool>());
+    CHECK(out.at("session").get<std::string>() == "dev-session");
+    CHECK(out.at("version").get<int64_t>() == 2);
+
+    // Non-positive versions must be preserved so handler can reject them explicitly
+    auto zeroReq =
+        yams::mcp::MCPRetrieveDocumentRequest::fromJson(json{{"name", "x"}, {"version", 0}});
+    REQUIRE(zeroReq.version.has_value());
+    CHECK(*zeroReq.version == 0);
+}
+
+TEST_CASE("MCP DTO - StoreDocumentRequest round-trips CAS expect_hash and if_not_exists",
+          "[mcp][dto][add][cas][catch2]") {
+    const std::string sha(64, 'c');
+    auto req = yams::mcp::MCPStoreDocumentRequest::fromJson(
+        json{{"content", "hello"}, {"name", "doc.md"}, {"expect_hash", sha}});
+    REQUIRE(req.expectHash.has_value());
+    CHECK(*req.expectHash == sha);
+    CHECK_FALSE(req.ifNotExists);
+
+    const json serialized = req.toJson();
+    CHECK(serialized.at("expect_hash") == sha);
+    CHECK(serialized.at("if_not_exists") == false);
+
+    auto roundtrip = yams::mcp::MCPStoreDocumentRequest::fromJson(serialized);
+    REQUIRE(roundtrip.expectHash.has_value());
+    CHECK(*roundtrip.expectHash == sha);
+    CHECK_FALSE(roundtrip.ifNotExists);
+
+    // camelCase aliases
+    auto aliasReq = yams::mcp::MCPStoreDocumentRequest::fromJson(
+        json{{"content", "hello"}, {"name", "doc.md"}, {"ifNotExists", true}});
+    CHECK(aliasReq.ifNotExists);
+    CHECK_FALSE(aliasReq.expectHash.has_value());
+}
+
+TEST_CASE("MCP DTO - ListDocumentsRequest round-trips changes, change_window, since, and "
+          "metadata_filters",
+          "[mcp][dto][list][catch2]") {
+    const json input = {{"pattern", "*.md"},
+                        {"changes", true},
+                        {"change_window", "7d"},
+                        {"since", "2026-01-01T00:00:00Z"},
+                        {"metadata_filters", {{"owner", "mcp"}, {"priority", 1}}}};
+    auto req = yams::mcp::MCPListDocumentsRequest::fromJson(input);
+    CHECK(req.pattern == "*.md");
+    CHECK(req.changes);
+    CHECK(req.changeWindow == "7d");
+    CHECK(req.since == "2026-01-01T00:00:00Z");
+    REQUIRE(req.metadataFilters.size() == 2);
+    CHECK(req.metadataFilters.at("owner") == "mcp");
+    CHECK(req.metadataFilters.at("priority") == "1");
+
+    const json out = req.toJson();
+    CHECK(out.at("changes") == true);
+    CHECK(out.at("change_window") == "7d");
+    CHECK(out.at("since") == "2026-01-01T00:00:00Z");
+    CHECK(out.at("metadata_filters").at("owner") == "mcp");
+
+    auto back = yams::mcp::MCPListDocumentsRequest::fromJson(out);
+    CHECK(back.changes);
+    CHECK(back.changeWindow == "7d");
+    CHECK(back.since == "2026-01-01T00:00:00Z");
+    CHECK(back.metadataFilters == req.metadataFilters);
+}
+
+TEST_CASE("MCP DTO - FileHistoryRequest and FileHistoryResponse round-trip",
+          "[mcp][dto][file_history][catch2]") {
+    auto byPath = yams::mcp::MCPFileHistoryRequest::fromJson(json{{"filepath", "docs/spec.md"}});
+    CHECK(byPath.filepath == "docs/spec.md");
+    CHECK(byPath.toJson().at("filepath") == "docs/spec.md");
+
+    auto byName = yams::mcp::MCPFileHistoryRequest::fromJson(json{{"name", "docs/alias.md"}});
+    CHECK(byName.filepath == "docs/alias.md");
+
+    yams::mcp::MCPFileHistoryResponse resp;
+    resp.filepath = "docs/spec.md";
+    resp.found = true;
+    resp.totalVersions = 2;
+    resp.message = "Found 2 version(s)";
+    resp.versions.push_back({2, std::string(64, 'b'), "snap-2", 200, 1700000200});
+    resp.versions.push_back({1, std::string(64, 'a'), "snap-1", 100, 1700000100});
+
+    const json out = resp.toJson();
+    CHECK(out.at("filepath") == "docs/spec.md");
+    CHECK(out.at("found") == true);
+    CHECK(out.at("total_versions") == 2);
+    REQUIRE(out.at("versions").size() == 2);
+    CHECK(out.at("versions")[0].at("version") == 2);
+    CHECK(out.at("versions")[0].at("snapshot_id") == "snap-2");
+
+    auto back = yams::mcp::MCPFileHistoryResponse::fromJson(out);
+    CHECK(back.filepath == resp.filepath);
+    CHECK(back.found);
+    CHECK(back.totalVersions == 2);
+    REQUIRE(back.versions.size() == 2);
+    CHECK(back.versions[0].version == 2);
+    CHECK(back.versions[0].hash == std::string(64, 'b'));
+    CHECK(back.versions[1].indexed == 1700000100);
+}
+
+TEST_CASE("MCP DTO - DiffRequest and DiffResponse round-trip", "[mcp][dto][diff][catch2]") {
+    const json reqJson = {{"name", "docs/spec.md"},
+                          {"from_version", 1},
+                          {"to_version", 3},
+                          {"context_lines", 5},
+                          {"max_bytes", 8192}};
+    auto req = yams::mcp::MCPDiffRequest::fromJson(reqJson);
+    CHECK(req.name == "docs/spec.md");
+    REQUIRE(req.fromVersion.has_value());
+    CHECK(*req.fromVersion == 1);
+    REQUIRE(req.toVersion.has_value());
+    CHECK(*req.toVersion == 3);
+    CHECK(req.contextLines == 5);
+    CHECK(req.maxBytes == 8192);
+
+    const json reqOut = req.toJson();
+    auto reqBack = yams::mcp::MCPDiffRequest::fromJson(reqOut);
+    CHECK(reqBack.name == "docs/spec.md");
+    CHECK(reqBack.fromVersion == req.fromVersion);
+    CHECK(reqBack.toVersion == req.toVersion);
+    CHECK(reqBack.contextLines == 5);
+    CHECK(reqBack.maxBytes == 8192);
+
+    yams::mcp::MCPDiffResponse resp;
+    resp.mode = "hash";
+    resp.from = json{{"hash", "aaa"}};
+    resp.to = json{{"hash", "bbb"}};
+    resp.identical = false;
+    resp.binary = false;
+    resp.additions = 2;
+    resp.deletions = 1;
+    resp.truncated = true;
+    resp.unified = "--- a/aaa\n+++ b/bbb\n";
+    resp.hunks.push_back(
+        json{{"old_start", 1}, {"old_count", 1}, {"new_start", 1}, {"new_count", 2}});
+
+    const json respOut = resp.toJson();
+    auto respBack = yams::mcp::MCPDiffResponse::fromJson(respOut);
+    CHECK(respBack.mode == "hash");
+    CHECK(respBack.from.at("hash") == "aaa");
+    CHECK(respBack.to.at("hash") == "bbb");
+    CHECK_FALSE(respBack.identical);
+    CHECK_FALSE(respBack.binary);
+    CHECK(respBack.additions == 2);
+    CHECK(respBack.deletions == 1);
+    CHECK(respBack.truncated);
+    CHECK(respBack.unified == resp.unified);
+    REQUIRE(respBack.hunks.size() == 1);
 }

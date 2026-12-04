@@ -13,22 +13,24 @@
 
 namespace yams::daemon::dispatch {
 
-inline ErrorResponse
-makeErrorResponse(ErrorCode code, std::string message,
-                  std::optional<ErrorResponse::RetryInfo> retry = std::nullopt) {
+inline ErrorResponse makeErrorResponse(ErrorCode code, std::string message,
+                                       std::optional<ErrorResponse::RetryInfo> retry = std::nullopt,
+                                       std::optional<std::string> detailsJson = std::nullopt) {
     ErrorResponse response;
     response.code = code;
     response.message = std::move(message);
     response.retry = std::move(retry);
+    response.detailsJson = std::move(detailsJson);
     return response;
 }
 
 template <typename ResultType> inline ErrorResponse makeErrorResponse(const ResultType& result) {
-    return makeErrorResponse(result.error().code, result.error().message);
+    return makeErrorResponse(result.error().code, result.error().message, std::nullopt,
+                             result.error().detailsJson);
 }
 
 inline ErrorResponse makeErrorResponse(const Error& err) {
-    return makeErrorResponse(err.code, err.message);
+    return makeErrorResponse(err.code, err.message, std::nullopt, err.detailsJson);
 }
 
 struct ListEntryMapper {

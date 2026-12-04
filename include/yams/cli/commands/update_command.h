@@ -2,6 +2,8 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 #include <yams/cli/command.h>
 #include <yams/core/types.h>
@@ -11,11 +13,23 @@ namespace yams {
 namespace api {
 class IContentStore; // Forward declaration
 }
+namespace daemon {
+struct UpdateDocumentRequest;
+struct UpdateDocumentResponse;
+} // namespace daemon
 } // namespace yams
 
 namespace yams::cli {
 
 using yams::Result;
+
+// Parse one or more `--metadata` / `--expect-meta` arguments into ordered (key, value) pairs.
+// Supports repeatable flags (`-m k1=v1 -m k2=v2`) and comma-separated pairs (`-m "k1=v1,k2=v2"`),
+// splitting on `,` only when the following segment starts with a valid non-empty key
+// (`[A-Za-z0-9_.:/-]+`) followed by `=`. Commas inside free-text values are preserved.
+Result<std::vector<std::pair<std::string, std::string>>>
+parseUpdateMetadataArgs(const std::vector<std::string>& rawArgs,
+                        std::string_view flagName = "--metadata");
 
 class UpdateCommand : public ICommand {
 public:
@@ -44,17 +58,22 @@ public:
     void parseArguments(const std::vector<std::string>& args);
 
 private:
+    Result<yams::daemon::UpdateDocumentRequest> buildUpdateDocumentRequest() const;
+    Result<void> renderUpdateResponse(const yams::daemon::UpdateDocumentResponse& resp) const;
     Result<void> executeLocal();
+    void emitConflictJsonIfNeeded(const Error& err) const;
     YamsCLI* cli_ = nullptr;
     std::string hash_;
     std::string name_;
     std::vector<std::string> metadata_;
+    std::vector<std::string> expect_metadata_;
     std::vector<std::string> add_tags_;
     std::vector<std::string> remove_tags_;
     bool verbose_ = false;
     bool latest_ = false;
     bool oldest_ = false;
     bool noSession_ = false;
+    std::string format_ = "text";
 
     // Dependencies for testing
     std::shared_ptr<metadata::MetadataRepository> metadataRepo_;

@@ -219,6 +219,10 @@ Database::Database(const std::filesystem::path& path) : path_(path.string()) {
         // Enable foreign keys
         execute("PRAGMA foreign_keys = ON");
 
+        // Enable incremental auto-vacuum on newly created databases before journal_mode
+        // writes page 1 (no-op on existing databases until a subsequent VACUUM).
+        execute("PRAGMA auto_vacuum = INCREMENTAL");
+
         // Set busy timeout for concurrent transactions (15 seconds)
         sqlite3_busy_timeout(db_, 15000);
 
@@ -348,6 +352,11 @@ void Database::checkpoint() {
     int log = 0;
     int ckpt = 0;
     sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_PASSIVE, &log, &ckpt);
+}
+
+// Release idle SQLite page cache memory
+bool Database::releaseMemory() {
+    return db_ != nullptr && sqlite3_db_release_memory(db_) == SQLITE_OK;
 }
 
 // Vacuum database

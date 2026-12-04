@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <yams/core/assert.hpp>
@@ -19,6 +20,7 @@
 #include <yams/profiling.h>
 
 #include "crud_ops.hpp"
+#include "document_paths.h"
 #include "metadata_write_helpers.hpp"
 #include "result_helpers.hpp"
 #include "transaction_helpers.hpp"
@@ -231,6 +233,157 @@ Result<void> MetadataRepository::setMetadataBatch(
                      "commit_us={} total_us={}",
                      entries.size(), dedupedEntries.size(), pendingTagKeysByDoc.size(), dedupUs,
                      collectTagsUs, executeUs, beginUs, upsertUs, commitUs, totalUs);
+    }
+    return {};
+}
+
+Result<void> MetadataRepository::setMetadataBatchCas(
+    int64_t documentId, const std::vector<std::pair<std::string, MetadataValue>>& updates,
+    const std::vector<std::pair<std::string, std::string>>& expectMetadata) {
+    YAMS_ZONE_SCOPED_N("MetadataRepo::setMetadataBatchCas");
+
+    std::vector<repository::MetadataWriteEntry> entries;
+    entries.reserve(updates.size());
+    for (const auto& [key, value] : updates) {
+        entries.emplace_back(documentId, key, value);
+    }
+    const auto dedupedEntries = repository::deduplicateMetadataWrites(entries);
+    const auto pendingTagKeysByDoc = repository::collectPendingTagKeysByDoc(dedupedEntries);
+
+    auto result = executeQuery<MetadataTagDelta>([&](Database& db) -> Result<MetadataTagDelta> {
+        YAMS_TRY(repository::beginTransaction(db));
+        bool committed = false;
+        auto rollback = scope_exit([&] {
+            if (!committed) {
+                repository::rollbackIgnoringErrors(db);
+            }
+        });
+
+        auto buildConflictError = [&](std::string msg) -> Error {
+            std::string currentHash;
+            int64_t currentVersion = 0;
+            nlohmann::json currentMetadata = nlohmann::json::object();
+
+            const char* docHashSql =
+                hasDocumentPaths_ ? "SELECT sha256_hash FROM main.documents WHERE id = ? LIMIT 1"
+                                  : "SELECT sha256_hash FROM documents WHERE id = ? LIMIT 1";
+            if (auto docStmtRes = db.prepareCached(docHashSql); docStmtRes) {
+                auto& docStmt = docStmtRes.value();
+                (void)docStmt->reset();
+                (void)docStmt->clearBindings();
+                if (docStmt->bind(1, documentId)) {
+                    if (auto hasDoc = docStmt->step();
+                        hasDoc && hasDoc.value() && !docStmt->isNull(0)) {
+                        currentHash = docStmt->getString(0);
+                    }
+                }
+                (void)docStmt->reset();
+            }
+
+            if (hasDocumentPaths_) {
+                if (auto revStmtRes = db.prepareCached(
+                        "SELECT revision FROM document_path_heads WHERE document_id = ? LIMIT 1");
+                    revStmtRes) {
+                    auto& revStmt = revStmtRes.value();
+                    (void)revStmt->reset();
+                    (void)revStmt->clearBindings();
+                    if (revStmt->bind(1, documentId)) {
+                        if (auto hasRev = revStmt->step();
+                            hasRev && hasRev.value() && !revStmt->isNull(0)) {
+                            currentVersion = revStmt->getInt64(0);
+                        }
+                    }
+                    (void)revStmt->reset();
+                }
+            }
+
+            if (auto metaStmtRes =
+                    db.prepareCached("SELECT key, value FROM metadata WHERE document_id = ?");
+                metaStmtRes) {
+                auto& metaStmt = metaStmtRes.value();
+                (void)metaStmt->reset();
+                (void)metaStmt->clearBindings();
+                if (metaStmt->bind(1, documentId)) {
+                    while (true) {
+                        auto hasMeta = metaStmt->step();
+                        if (!hasMeta || !hasMeta.value()) {
+                            break;
+                        }
+                        if (!metaStmt->isNull(0)) {
+                            const auto k = metaStmt->getString(0);
+                            const auto v =
+                                metaStmt->isNull(1) ? std::string{} : metaStmt->getString(1);
+                            currentMetadata[k] = v;
+                        }
+                    }
+                }
+                (void)metaStmt->reset();
+            }
+
+            nlohmann::json details{{"current_hash", std::move(currentHash)},
+                                   {"current_version", currentVersion},
+                                   {"current_metadata", std::move(currentMetadata)}};
+            return Error{ErrorCode::Conflict, std::move(msg), details.dump()};
+        };
+
+        YAMS_TRY_UNWRAP(checkStmt, db.prepareCached("SELECT value FROM metadata WHERE "
+                                                    "document_id = ? AND key = ? LIMIT 1"));
+        for (const auto& [key, expectedVal] : expectMetadata) {
+            YAMS_TRY(checkStmt->reset());
+            YAMS_TRY(checkStmt->clearBindings());
+            YAMS_TRY(checkStmt->bind(1, documentId));
+            YAMS_TRY(checkStmt->bind(2, key));
+            YAMS_TRY_UNWRAP(hasRow, checkStmt->step());
+            if (!hasRow || checkStmt->isNull(0)) {
+                (void)checkStmt->reset();
+                return buildConflictError("conflict: metadata key '" + key +
+                                          "' is missing (expected '" + expectedVal + "')");
+            }
+            const std::string actualVal = checkStmt->getString(0);
+            if (actualVal != expectedVal) {
+                (void)checkStmt->reset();
+                return buildConflictError("conflict: metadata key '" + key + "' has value '" +
+                                          actualVal + "' (expected '" + expectedVal + "')");
+            }
+        }
+        (void)checkStmt->reset();
+
+        MetadataTagDelta delta{};
+        if (!dedupedEntries.empty()) {
+            YAMS_TRY_UNWRAP(d, repository::upsertMetadataWritesWithTagDelta(db, dedupedEntries,
+                                                                            pendingTagKeysByDoc));
+            delta = d;
+            if (hasDocumentPaths_) {
+                std::vector<std::pair<std::string, std::optional<std::string>>> locationChanges;
+                locationChanges.reserve(dedupedEntries.size());
+                for (const auto& [entryDocId, key, val] : dedupedEntries) {
+                    (void)entryDocId;
+                    const auto strVal = val.asString();
+                    if (key.starts_with("tag:") && strVal.empty()) {
+                        locationChanges.emplace_back(key, std::nullopt);
+                    } else {
+                        locationChanges.emplace_back(key, strVal);
+                    }
+                }
+                YAMS_TRY(repository::applyDocumentPathMetadataInTransaction(db, documentId,
+                                                                            locationChanges));
+            }
+        }
+
+        YAMS_TRY(repository::commitOrRollback(db));
+        committed = true;
+        return delta;
+    });
+
+    if (!result) {
+        return result.error();
+    }
+
+    if (!dedupedEntries.empty()) {
+        signalCorpusStatsStale();
+        applyMetadataTagDelta(cachedTagCount_, cachedDocsWithTags_, cachedDocumentCount_,
+                              result.value());
+        metadataChangeCounter_.fetch_add(dedupedEntries.size(), std::memory_order_release);
     }
     return {};
 }

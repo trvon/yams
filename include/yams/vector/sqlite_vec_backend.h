@@ -92,6 +92,9 @@ public:
         uint64_t simeon_pq_seed = 0xC0FFEE5EED5EEDC0ULL;
         bool suppress_search_index_builds =
             false; ///< Profiling mode: avoid vec0/SPQ rebuild allocation churn
+        std::optional<int> sqlite_cache_size_kb;
+        std::optional<int> sqlite_wal_autocheckpoint_pages;
+        std::optional<int64_t> sqlite_journal_size_limit_bytes;
     };
 
     SqliteVecBackend();
@@ -223,6 +226,9 @@ public:
 
     /// Checkpoint vectors.db WAL to reclaim disk space
     Result<void> checkpointWal();
+
+    /// Release idle SQLite page cache memory (best-effort, non-blocking).
+    bool releaseIdleMemory();
 
     /// Defer index load/build/checkpoint work during bulk vector regeneration.
     Result<void> beginBulkLoad();

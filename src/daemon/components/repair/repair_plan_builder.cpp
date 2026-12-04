@@ -42,8 +42,9 @@ RepairRequest RepairPlanBuilder::buildCold() {
     req.repairPathTree = true;
     req.repairChunks = true;
     req.repairBlockRefs = true;
-    // Dedupe and VACUUM/ANALYZE are heavyweight and potentially disruptive.
-    // Keep them as explicit user-requested operations, not background repair.
+    req.optimizeDb = true;
+    // Semantic dedupe can delete documents and stays behind explicit user repair.
+    // optimizeDb runs safe checkpoint + PRAGMA optimize + refs maintenance on the 7-day cold tier.
     return req;
 }
 

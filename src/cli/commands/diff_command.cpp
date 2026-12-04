@@ -1,13 +1,18 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 YAMS Contributors
+
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
 #include <yams/api/content_store.h>
 #include <yams/cli/command.h>
-#include <yams/cli/daemon_helpers.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
+#include <yams/common/hash_predicates.h>
 #include <yams/config/config_helpers.h>
+#include <yams/diff/unified_diff.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/tree_differ.h>
+#include <yams/metadata/versioning_util.h>
 
 #if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
 #include <format>
@@ -19,10 +24,14 @@ namespace yamsfmt = fmt;
 
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <sstream>
+#include <unordered_set>
 #include <vector>
 
 namespace yams::cli {
@@ -34,7 +43,7 @@ public:
     std::string getName() const override { return "diff"; }
 
     std::string getDescription() const override {
-        return "Compare two snapshots and show file changes";
+        return "Compare snapshots, document versions, or document hashes";
     }
 
     void registerCommand(CLI::App& app, YamsCLI* cli) override {
@@ -42,20 +51,37 @@ public:
 
         auto* cmd = app.add_subcommand("diff", getDescription());
 
-        // Positional arguments for snapshot IDs
-        cmd->add_option("snapshotA", snapshotA_, "First snapshot ID (older)")->required();
-        cmd->add_option("snapshotB", snapshotB_, "Second snapshot ID (newer)")->required();
+        // Positional arguments: snapshot IDs, document name, or document hashes
+        cmd->add_option("targetA", targetA_,
+                        "Snapshot ID, document name (for version diff), or first document hash")
+            ->required();
+        cmd->add_option("targetB", targetB_,
+                        "Second snapshot ID or document hash (optional for document version diff)");
+
+        // Document version selection options
+        cmd->add_option("--from", fromVersion_,
+                        "Starting 1-based version number (for document version diff)")
+            ->check(CLI::PositiveNumber);
+        cmd->add_option("--to", toVersion_,
+                        "Ending 1-based version number (for document version diff)")
+            ->check(CLI::PositiveNumber);
+
+        // Unified diff context lines
+        cmd->add_option("-U,--context", contextLines_,
+                        "Number of context lines for unified diff output")
+            ->default_val(3);
 
         // Output format options
-        cmd->add_option("--format", format_, "Output format: tree (default), flat, json")
-            ->default_val("tree")
-            ->check(CLI::IsMember({"tree", "flat", "json"}));
+        cmd->add_option("--format", format_,
+                        "Output format: unified, tree, flat, json (auto by mode when omitted)")
+            ->check(CLI::IsMember({"unified", "tree", "flat", "json"}));
+        cmd->add_flag("--json", jsonOutput_, "Output diff as JSON");
 
         // Legacy flag for flat diff (convenience shortcut)
         cmd->add_flag("--flat-diff", flatDiff_,
                       "Use flat diff format (legacy mode, equivalent to --format flat)");
 
-        // Filtering options
+        // Filtering options (snapshot diff)
         cmd->add_option("--include", includePatterns_,
                         "Include only files matching patterns (comma-separated globs, e.g., "
                         "*.cpp,*.h)");
@@ -72,11 +98,11 @@ public:
         cmd->add_flag("-v,--verbose", verbose_, "Show detailed information including hashes");
 
         cmd->callback([this]() {
-            auto result = execute();
-            if (!result) {
-                spdlog::error("Diff command failed: {}", result.error().message);
-                // NOLINTNEXTLINE(concurrency-mt-unsafe): CLI exit path
-                std::exit(1);
+            if ((jsonOutput_ || format_ == "json") && cli_) {
+                cli_->setJsonOutput(true);
+            }
+            if (cli_) {
+                cli_->setPendingCommand(this);
             }
         });
     }
@@ -98,87 +124,55 @@ public:
                              "Failed to access metadata repository or content store"};
             }
 
-            // Retrieve snapshot metadata
-            auto snapshotAMeta = getSnapshotMetadata(metadataRepo, snapshotA_);
-            if (!snapshotAMeta) {
+            const bool jsonMode =
+                jsonOutput_ || format_ == "json" || (cli_ && cli_->getJsonOutput());
+
+            // Mode 1: Single positional argument -> document version diff
+            if (targetB_.empty()) {
+                return executeDocumentVersionDiff(metadataRepo, contentStore, jsonMode);
+            }
+
+            if (fromVersion_.has_value() || toVersion_.has_value()) {
+                return Error{ErrorCode::InvalidArgument,
+                             "--from and --to can only be used with a single document name"};
+            }
+
+            // Mode 2: Two positional arguments -> snapshot diff if both match tree_snapshots,
+            // otherwise document hash/name unified diff.
+            auto snapshotAMeta = getSnapshotMetadata(metadataRepo, targetA_);
+            auto snapshotBMeta = getSnapshotMetadata(metadataRepo, targetB_);
+
+            if (snapshotAMeta && snapshotBMeta) {
+                if (format_ == "unified") {
+                    return Error{ErrorCode::InvalidArgument,
+                                 "--format unified is not supported for snapshot diffs"};
+                }
+                return executeSnapshotDiff(contentStore, *snapshotAMeta, *snapshotBMeta, jsonMode);
+            }
+
+            // Try resolving both targets as documents (hashes or names)
+            auto docARes = resolveDocumentTarget(metadataRepo, contentStore, targetA_);
+            auto docBRes = resolveDocumentTarget(metadataRepo, contentStore, targetB_);
+
+            if (docARes && docBRes) {
+                return executeDocumentPairDiff(contentStore, docARes.value(), docBRes.value(),
+                                               jsonMode);
+            }
+
+            // Preserve clear snapshot error messages when one target was a snapshot
+            if (snapshotAMeta && !snapshotBMeta) {
                 return Error{ErrorCode::NotFound,
-                             yamsfmt::format("Snapshot '{}' not found", snapshotA_)};
+                             yamsfmt::format("Snapshot '{}' not found", targetB_)};
             }
-
-            auto snapshotBMeta = getSnapshotMetadata(metadataRepo, snapshotB_);
-            if (!snapshotBMeta) {
+            if (!snapshotAMeta && snapshotBMeta) {
                 return Error{ErrorCode::NotFound,
-                             yamsfmt::format("Snapshot '{}' not found", snapshotB_)};
+                             yamsfmt::format("Snapshot '{}' not found", targetA_)};
             }
 
-            // Load tree roots from metadata
-            auto treeRootA = snapshotAMeta->tree_root_hash;
-            auto treeRootB = snapshotBMeta->tree_root_hash;
-
-            if (treeRootA.empty() || treeRootB.empty()) {
-                return Error{
-                    ErrorCode::InvalidArgument,
-                    "One or both snapshots are missing tree metadata. Trees may not have been "
-                    "built during snapshot creation. Consider re-creating snapshots with 'yams "
-                    "add --snapshot-id'."};
+            if (!docARes) {
+                return docARes.error();
             }
-
-            // Load tree nodes from storage
-            auto treeA = loadTree(contentStore, treeRootA);
-            if (!treeA) {
-                return Error{ErrorCode::NotFound,
-                             yamsfmt::format("Failed to load tree for snapshot '{}': {}",
-                                             snapshotA_, treeA.error().message)};
-            }
-
-            auto treeB = loadTree(contentStore, treeRootB);
-            if (!treeB) {
-                return Error{ErrorCode::NotFound,
-                             yamsfmt::format("Failed to load tree for snapshot '{}': {}",
-                                             snapshotB_, treeB.error().message)};
-            }
-
-            // Configure diff options
-            metadata::DiffOptions options;
-            options.detectRenames = !noRenames_;
-            options.excludePatterns = parsePatterns(excludePatterns_);
-            // includePatterns are applied in post-processing since DiffOptions doesn't have them
-
-            // Compute diff
-            metadata::TreeDiffer differ;
-            auto diffResult = differ.computeDiff(*treeA.value(), *treeB.value(), options);
-
-            if (!diffResult) {
-                return Error{ErrorCode::Unknown, yamsfmt::format("Failed to compute diff: {}",
-                                                                 diffResult.error().message)};
-            }
-
-            // Apply include patterns if specified
-            auto filteredChanges = applyIncludeFilter(diffResult.value().changes, includePatterns_);
-
-            // Apply change type filter if specified
-            if (!changeType_.empty()) {
-                filteredChanges = applyTypeFilter(filteredChanges, changeType_);
-            }
-
-            // Handle --flat-diff flag (overrides --format)
-            if (flatDiff_) {
-                format_ = "flat";
-            }
-
-            // Output results
-            if (format_ == "json") {
-                outputJson(filteredChanges, *snapshotAMeta, *snapshotBMeta);
-            } else if (statsOnly_) {
-                outputStats(filteredChanges, snapshotA_, snapshotB_);
-            } else if (format_ == "flat") {
-                outputFlat(filteredChanges, snapshotA_, snapshotB_);
-            } else {
-                // Default: tree format
-                outputTree(filteredChanges, snapshotA_, snapshotB_);
-            }
-
-            return Result<void>();
+            return docBRes.error();
 
         } catch (const std::exception& e) {
             return Error{ErrorCode::Unknown, std::string(e.what())};
@@ -187,9 +181,13 @@ public:
 
 private:
     YamsCLI* cli_ = nullptr;
-    std::string snapshotA_;
-    std::string snapshotB_;
-    std::string format_ = "tree";
+    std::string targetA_;
+    std::string targetB_;
+    std::optional<std::int64_t> fromVersion_;
+    std::optional<std::int64_t> toVersion_;
+    std::size_t contextLines_ = 3;
+    std::string format_;
+    bool jsonOutput_ = false;
     std::string includePatterns_;
     std::string excludePatterns_;
     std::string changeType_;
@@ -205,6 +203,486 @@ private:
         std::string tree_root_hash;
         int64_t created_at = 0;
     };
+
+    struct ResolvedDocTarget {
+        std::string hash;
+        std::string name;
+        std::int64_t version = 0;
+    };
+
+    struct VersionedDoc {
+        metadata::DocumentInfo doc;
+        std::int64_t explicitVersion = 0;
+        std::int64_t effectiveVersion = 0;
+    };
+
+    Result<std::vector<VersionedDoc>>
+    resolveDocumentVersions(const std::shared_ptr<metadata::MetadataRepository>& metadataRepo,
+                            const std::string& name) {
+        auto historyRes = metadata::collectDocumentVersionHistory(*metadataRepo, name);
+        if (!historyRes) {
+            return historyRes.error();
+        }
+        auto entries = std::move(historyRes.value());
+        if (entries.empty()) {
+            return std::vector<VersionedDoc>{};
+        }
+
+        // Enforce single-series resolution: never merge distinct paths sharing a basename
+        // (e.g. /a/foo.txt and /b/foo.txt) into one version history.
+        std::set<std::string> distinctPaths;
+        for (const auto& entry : entries) {
+            distinctPaths.insert(entry.document.filePath);
+        }
+        if (distinctPaths.size() > 1) {
+            std::string normalized = name;
+            std::replace(normalized.begin(), normalized.end(), '\\', '/');
+            while (normalized.size() > 2 && normalized[0] == '.' && normalized[1] == '/') {
+                normalized.erase(0, 2);
+            }
+
+            std::vector<metadata::DocumentVersionEntry> exactMatches;
+            for (const auto& entry : entries) {
+                if (entry.document.filePath == normalized) {
+                    exactMatches.push_back(entry);
+                }
+            }
+            if (!exactMatches.empty()) {
+                entries = std::move(exactMatches);
+            } else {
+                std::string pathList;
+                for (const auto& p : distinctPaths) {
+                    if (!pathList.empty()) {
+                        pathList += ", ";
+                    }
+                    pathList += p;
+                }
+                return Error{ErrorCode::InvalidArgument,
+                             yamsfmt::format("Ambiguous document name '{}' matches multiple paths: "
+                                             "{}. Specify an exact path.",
+                                             name, pathList)};
+            }
+        }
+
+        std::vector<VersionedDoc> versions;
+        versions.reserve(entries.size());
+        bool anyExplicitVersion = false;
+        for (auto& e : entries) {
+            VersionedDoc v;
+            v.doc = std::move(e.document);
+            v.explicitVersion = e.version;
+            if (v.explicitVersion > 0) {
+                anyExplicitVersion = true;
+            }
+            versions.push_back(std::move(v));
+        }
+
+        for (std::size_t i = 0; i < versions.size(); ++i) {
+            versions[i].effectiveVersion =
+                anyExplicitVersion ? versions[i].explicitVersion : static_cast<std::int64_t>(i + 1);
+        }
+
+        return versions;
+    }
+
+    Result<ResolvedDocTarget>
+    resolveDocumentTarget(const std::shared_ptr<metadata::MetadataRepository>& metadataRepo,
+                          const std::shared_ptr<api::IContentStore>& contentStore,
+                          const std::string& target) {
+        if (yams::common::looksLikePartialHashArgument(target)) {
+            if (target.size() == 64) {
+                auto docRes = metadataRepo->getDocumentByHash(target);
+                if (docRes && docRes.value().has_value()) {
+                    const auto& doc = docRes.value().value();
+                    std::int64_t ver = 0;
+                    auto verRes = metadataRepo->getMetadata(doc.id, "version");
+                    if (verRes && verRes.value().has_value()) {
+                        try {
+                            ver = verRes.value().value().asInteger();
+                        } catch (...) {
+                            ver = 0;
+                        }
+                    }
+                    return ResolvedDocTarget{
+                        doc.sha256Hash, doc.fileName.empty() ? doc.filePath : doc.fileName, ver};
+                }
+                // Allow raw CAS lookup even if no metadata row exists
+                if (auto exists = contentStore->exists(target); exists && exists.value()) {
+                    return ResolvedDocTarget{target, target, 0};
+                }
+                return Error{ErrorCode::NotFound,
+                             yamsfmt::format("Document hash '{}' not found", target)};
+            }
+
+            auto hashesRes = metadataRepo->findDistinctHashesByPrefix(target, 2);
+            if (!hashesRes) {
+                return hashesRes.error();
+            }
+            const auto& hashes = hashesRes.value();
+            if (hashes.empty()) {
+                return Error{ErrorCode::NotFound,
+                             yamsfmt::format("Document hash prefix '{}' not found", target)};
+            }
+            if (hashes.size() > 1) {
+                return Error{ErrorCode::InvalidArgument,
+                             yamsfmt::format("Ambiguous hash prefix '{}'", target)};
+            }
+
+            auto docRes = metadataRepo->getDocumentByHash(hashes.front());
+            if (!docRes) {
+                return docRes.error();
+            }
+            if (!docRes.value().has_value()) {
+                return Error{ErrorCode::NotFound,
+                             yamsfmt::format("Document hash prefix '{}' not found", target)};
+            }
+            const auto& doc = docRes.value().value();
+            std::int64_t ver = 0;
+            auto verRes = metadataRepo->getMetadata(doc.id, "version");
+            if (verRes && verRes.value().has_value()) {
+                try {
+                    ver = verRes.value().value().asInteger();
+                } catch (...) {
+                    ver = 0;
+                }
+            }
+            return ResolvedDocTarget{doc.sha256Hash,
+                                     doc.fileName.empty() ? doc.filePath : doc.fileName, ver};
+        }
+
+        // Resolve by document name (latest version)
+        auto versionsRes = resolveDocumentVersions(metadataRepo, target);
+        if (!versionsRes) {
+            return versionsRes.error();
+        }
+        if (versionsRes.value().empty()) {
+            return Error{ErrorCode::NotFound, yamsfmt::format("Document '{}' not found", target)};
+        }
+        const auto& latest = versionsRes.value().back();
+        return ResolvedDocTarget{latest.doc.sha256Hash,
+                                 latest.doc.fileName.empty() ? latest.doc.filePath
+                                                             : latest.doc.fileName,
+                                 latest.effectiveVersion};
+    }
+
+    Result<std::string> loadDocumentContent(const std::shared_ptr<api::IContentStore>& contentStore,
+                                            const std::string& hash) {
+        auto bytesRes = contentStore->retrieveBytes(hash);
+        if (!bytesRes) {
+            return Error{ErrorCode::NotFound,
+                         yamsfmt::format("Failed to retrieve content for '{}': {}", hash,
+                                         bytesRes.error().message)};
+        }
+        const auto& bytes = bytesRes.value();
+        std::string content;
+        content.resize(bytes.size());
+        if (!bytes.empty()) {
+            std::memcpy(content.data(), bytes.data(), bytes.size());
+        }
+        return content;
+    }
+
+    Result<void>
+    executeDocumentVersionDiff(const std::shared_ptr<metadata::MetadataRepository>& metadataRepo,
+                               const std::shared_ptr<api::IContentStore>& contentStore,
+                               bool jsonMode) {
+        auto versionsRes = resolveDocumentVersions(metadataRepo, targetA_);
+        if (!versionsRes) {
+            return versionsRes.error();
+        }
+        const auto& versions = versionsRes.value();
+        if (versions.empty()) {
+            return Error{ErrorCode::NotFound, yamsfmt::format("Document '{}' not found", targetA_)};
+        }
+
+        const bool anyExplicitVersion =
+            std::any_of(versions.begin(), versions.end(),
+                        [](const VersionedDoc& v) { return v.explicitVersion > 0; });
+
+        auto findVersionIdx = [&](std::int64_t requested) -> std::optional<std::size_t> {
+            if (requested < 1) {
+                return std::nullopt;
+            }
+            if (anyExplicitVersion) {
+                for (std::size_t i = 0; i < versions.size(); ++i) {
+                    if (versions[i].explicitVersion == requested) {
+                        return i;
+                    }
+                }
+                return std::nullopt;
+            }
+            const auto ordinalIdx = static_cast<std::size_t>(requested - 1);
+            if (ordinalIdx < versions.size()) {
+                return ordinalIdx;
+            }
+            return std::nullopt;
+        };
+
+        auto formatAvailableVersions = [&]() -> std::string {
+            std::string avail;
+            for (const auto& v : versions) {
+                if (v.effectiveVersion <= 0) {
+                    continue;
+                }
+                if (!avail.empty()) {
+                    avail += ", ";
+                }
+                avail += std::to_string(v.effectiveVersion);
+            }
+            return avail;
+        };
+
+        std::size_t fromIdx = 0;
+        std::size_t toIdx = 0;
+
+        if (!fromVersion_.has_value() && !toVersion_.has_value()) {
+            if (versions.size() < 2) {
+                return Error{
+                    ErrorCode::InvalidArgument,
+                    yamsfmt::format("Document '{}' has only {} version(s); at least 2 versions "
+                                    "are required to diff",
+                                    targetA_, versions.size())};
+            }
+            fromIdx = versions.size() - 2;
+            toIdx = versions.size() - 1;
+        } else {
+            if (toVersion_.has_value()) {
+                auto found = findVersionIdx(*toVersion_);
+                if (!found) {
+                    return Error{ErrorCode::NotFound,
+                                 yamsfmt::format("Version {} not found for document '{}'; "
+                                                 "available versions: {}",
+                                                 *toVersion_, targetA_, formatAvailableVersions())};
+                }
+                toIdx = *found;
+            } else {
+                toIdx = versions.size() - 1;
+            }
+
+            if (fromVersion_.has_value()) {
+                auto found = findVersionIdx(*fromVersion_);
+                if (!found) {
+                    return Error{ErrorCode::NotFound,
+                                 yamsfmt::format("Version {} not found for document '{}'; "
+                                                 "available versions: {}",
+                                                 *fromVersion_, targetA_,
+                                                 formatAvailableVersions())};
+                }
+                fromIdx = *found;
+            } else {
+                if (toIdx == 0) {
+                    return Error{
+                        ErrorCode::InvalidArgument,
+                        yamsfmt::format("No previous version before version {} for document '{}'",
+                                        versions[toIdx].effectiveVersion, targetA_)};
+                }
+                fromIdx = toIdx - 1;
+            }
+        }
+
+        const auto& fromEntry = versions[fromIdx];
+        const auto& toEntry = versions[toIdx];
+
+        ResolvedDocTarget fromTarget{fromEntry.doc.sha256Hash,
+                                     fromEntry.doc.fileName.empty() ? fromEntry.doc.filePath
+                                                                    : fromEntry.doc.fileName,
+                                     fromEntry.effectiveVersion};
+        ResolvedDocTarget toTarget{toEntry.doc.sha256Hash,
+                                   toEntry.doc.fileName.empty() ? toEntry.doc.filePath
+                                                                : toEntry.doc.fileName,
+                                   toEntry.effectiveVersion};
+
+        return executeDocumentPairDiff(contentStore, fromTarget, toTarget, jsonMode);
+    }
+
+    Result<void> executeDocumentPairDiff(const std::shared_ptr<api::IContentStore>& contentStore,
+                                         const ResolvedDocTarget& fromTarget,
+                                         const ResolvedDocTarget& toTarget, bool jsonMode) {
+        auto contentARes = loadDocumentContent(contentStore, fromTarget.hash);
+        if (!contentARes) {
+            return contentARes.error();
+        }
+        auto contentBRes = loadDocumentContent(contentStore, toTarget.hash);
+        if (!contentBRes) {
+            return contentBRes.error();
+        }
+
+        auto makeLabel = [](const ResolvedDocTarget& t, const char* prefix) {
+            std::string base = t.name.empty() ? t.hash.substr(0, 12) : t.name;
+            if (t.version > 0) {
+                return yamsfmt::format("{}/{}@v{}", prefix, base, t.version);
+            }
+            return yamsfmt::format("{}/{}", prefix, base);
+        };
+
+        yams::diff::UnifiedDiffOptions opts;
+        opts.contextLines = contextLines_;
+        opts.labelA = makeLabel(fromTarget, "a");
+        opts.labelB = makeLabel(toTarget, "b");
+
+        auto diffRes =
+            yams::diff::computeUnifiedDiff(contentARes.value(), contentBRes.value(), opts);
+
+        if (jsonMode) {
+            outputDocumentDiffJson(fromTarget, toTarget, diffRes);
+        } else if (statsOnly_) {
+            outputDocumentDiffStats(fromTarget, toTarget, diffRes);
+        } else {
+            if (!diffRes.unifiedText.empty()) {
+                std::cout << diffRes.unifiedText;
+            } else if (verbose_ && diffRes.identical) {
+                std::cout << "Documents are identical\n";
+            }
+        }
+
+        return Result<void>();
+    }
+
+    void outputDocumentDiffJson(const ResolvedDocTarget& fromTarget,
+                                const ResolvedDocTarget& toTarget,
+                                const yams::diff::UnifiedDiffResult& diffRes) {
+        json hunksArr = json::array();
+        for (const auto& hunk : diffRes.hunks) {
+            json linesArr = json::array();
+            for (const auto& line : hunk.lines) {
+                const char* kindStr = "context";
+                if (line.kind == yams::diff::DiffLine::Kind::Added) {
+                    kindStr = "added";
+                } else if (line.kind == yams::diff::DiffLine::Kind::Removed) {
+                    kindStr = "removed";
+                }
+                linesArr.push_back(json{{"kind", kindStr},
+                                        {"text", line.text},
+                                        {"old_line", line.oldLine},
+                                        {"new_line", line.newLine}});
+            }
+            hunksArr.push_back(json{{"old_start", hunk.oldStart},
+                                    {"old_count", hunk.oldCount},
+                                    {"new_start", hunk.newStart},
+                                    {"new_count", hunk.newCount},
+                                    {"lines", std::move(linesArr)}});
+        }
+
+        json out = {
+            {"mode", "document"},
+            {"from",
+             {{"hash", fromTarget.hash},
+              {"name", fromTarget.name},
+              {"version", fromTarget.version}}},
+            {"to",
+             {{"hash", toTarget.hash}, {"name", toTarget.name}, {"version", toTarget.version}}},
+            {"identical", diffRes.identical},
+            {"binary", diffRes.binary},
+            {"truncated", diffRes.truncated},
+            {"additions", diffRes.additions},
+            {"deletions", diffRes.deletions},
+            {"hunks", std::move(hunksArr)},
+            {"unified", diffRes.unifiedText}};
+
+        std::cout << out.dump(2, ' ', false, json::error_handler_t::replace) << '\n';
+    }
+
+    void outputDocumentDiffStats(const ResolvedDocTarget& fromTarget,
+                                 const ResolvedDocTarget& toTarget,
+                                 const yams::diff::UnifiedDiffResult& diffRes) {
+        std::string labelA =
+            fromTarget.name.empty() ? fromTarget.hash.substr(0, 12) : fromTarget.name;
+        std::string labelB = toTarget.name.empty() ? toTarget.hash.substr(0, 12) : toTarget.name;
+        if (fromTarget.version > 0) {
+            labelA += "@v" + std::to_string(fromTarget.version);
+        }
+        if (toTarget.version > 0) {
+            labelB += "@v" + std::to_string(toTarget.version);
+        }
+
+        std::cout << yamsfmt::format("Document Comparison: {} → {}\n", labelA, labelB);
+        if (diffRes.binary) {
+            std::cout << (diffRes.identical ? "  Binary files are identical\n"
+                                            : "  Binary files differ\n");
+            return;
+        }
+        if (diffRes.identical) {
+            std::cout << "  Identical (0 changes)\n";
+            return;
+        }
+        std::cout << yamsfmt::format("  Lines added:   +{}\n", diffRes.additions);
+        std::cout << yamsfmt::format("  Lines removed: -{}\n", diffRes.deletions);
+        std::cout << yamsfmt::format("  Hunks:         {}\n", diffRes.hunks.size());
+        if (diffRes.truncated) {
+            std::cout << "  Note: diff was truncated due to size/edit-distance limit\n";
+        }
+    }
+
+    Result<void> executeSnapshotDiff(const std::shared_ptr<api::IContentStore>& contentStore,
+                                     const SnapshotMetadata& snapshotAMeta,
+                                     const SnapshotMetadata& snapshotBMeta, bool jsonMode) {
+        // Load tree roots from metadata
+        auto treeRootA = snapshotAMeta.tree_root_hash;
+        auto treeRootB = snapshotBMeta.tree_root_hash;
+
+        if (treeRootA.empty() || treeRootB.empty()) {
+            return Error{ErrorCode::InvalidArgument,
+                         "One or both snapshots are missing tree metadata. Trees may not have been "
+                         "built during snapshot creation. Consider re-creating snapshots with "
+                         "'yams add --snapshot-id'."};
+        }
+
+        // Load tree nodes from storage
+        auto treeA = loadTree(contentStore, treeRootA);
+        if (!treeA) {
+            return Error{ErrorCode::NotFound,
+                         yamsfmt::format("Failed to load tree for snapshot '{}': {}", targetA_,
+                                         treeA.error().message)};
+        }
+
+        auto treeB = loadTree(contentStore, treeRootB);
+        if (!treeB) {
+            return Error{ErrorCode::NotFound,
+                         yamsfmt::format("Failed to load tree for snapshot '{}': {}", targetB_,
+                                         treeB.error().message)};
+        }
+
+        // Configure diff options
+        metadata::DiffOptions options;
+        options.detectRenames = !noRenames_;
+        options.excludePatterns = parsePatterns(excludePatterns_);
+
+        // Compute diff
+        metadata::TreeDiffer differ;
+        auto diffResult = differ.computeDiff(*treeA.value(), *treeB.value(), options);
+
+        if (!diffResult) {
+            return Error{ErrorCode::Unknown,
+                         yamsfmt::format("Failed to compute diff: {}", diffResult.error().message)};
+        }
+
+        // Apply include patterns if specified
+        auto filteredChanges = applyIncludeFilter(diffResult.value().changes, includePatterns_);
+
+        // Apply change type filter if specified
+        if (!changeType_.empty()) {
+            filteredChanges = applyTypeFilter(filteredChanges, changeType_);
+        }
+
+        std::string effectiveFormat = format_.empty() ? "tree" : format_;
+        if (flatDiff_) {
+            effectiveFormat = "flat";
+        }
+
+        // Output results
+        if (jsonMode || effectiveFormat == "json") {
+            outputJson(filteredChanges, snapshotAMeta, snapshotBMeta);
+        } else if (statsOnly_) {
+            outputStats(filteredChanges, targetA_, targetB_);
+        } else if (effectiveFormat == "flat") {
+            outputFlat(filteredChanges, targetA_, targetB_);
+        } else {
+            // Default: tree format
+            outputTree(filteredChanges, targetA_, targetB_);
+        }
+
+        return Result<void>();
+    }
 
     std::optional<SnapshotMetadata>
     getSnapshotMetadata([[maybe_unused]] std::shared_ptr<metadata::MetadataRepository> repo,
@@ -597,7 +1075,7 @@ private:
                     break;
             }
 
-            changeObj["path"] = change.newPath;
+            changeObj["path"] = change.newPath.empty() ? change.oldPath : change.newPath;
 
             if (!change.oldPath.empty() && change.oldPath != change.newPath) {
                 changeObj["oldPath"] = change.oldPath;

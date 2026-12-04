@@ -65,6 +65,7 @@ static yams::daemon::GetRequest makeGetRequest(const GetOptions& req_opts,
     req.indexedBefore = req_opts.indexedBefore;
     req.latest = req_opts.latest;
     req.oldest = req_opts.oldest;
+    req.version = req_opts.version;
     req.outputPath = req_opts.outputPath;
     req.metadataOnly = req_opts.metadataOnly;
     req.maxBytes = req_opts.maxBytes;
@@ -149,6 +150,7 @@ static yams::daemon::ListRequest makeListRequest(const ListOptions& req_opts) {
     req.matchAllTags = req_opts.matchAllTags;
     req.metadataFilters = req_opts.metadataFilters;
     req.matchAllMetadata = req_opts.matchAllMetadata;
+    req.latestPerName = req_opts.latestPerName;
     return req;
 }
 
@@ -580,29 +582,39 @@ Result<yams::daemon::GetResponse> RetrievalService::getByNameSmart(
         return chosen ? std::optional<yams::daemon::ListEntry>(*chosen) : std::nullopt;
     };
 
-    // Helper: attempt a List with a SQL LIKE pattern and return best candidate
+    // Helper: attempt a List with a glob/path pattern and return best candidate
     auto try_list_pattern = [&](const std::string& pat,
                                 uint32_t limit) -> std::optional<yams::daemon::ListEntry> {
         ListOptions lreq_opts;
         lreq_opts.namePattern = pat;
         lreq_opts.limit = limit;
         lreq_opts.pathsOnly = false;
+        lreq_opts.reverse = oldest;
         auto lr = list(lreq_opts, opts);
         if (!lr || lr.value().items.empty())
             return std::nullopt;
         return pick_by_time(lr.value().items);
     };
 
-    // 2) Path-like input: prefer exact path, then suffix subpath match
+    // 2) Path-like input: prefer exact path/logical name, then leading-slash variant
     bool looksPathLike =
         (name.find('/') != std::string::npos) || (name.find('\\') != std::string::npos);
+    const bool hasWildcardEarly = name.find_first_of("*?") != std::string::npos;
     if (looksPathLike) {
-        // Exact path
-        if (auto exact = try_list_pattern(name, 1)) {
+        // Exact path / logical name
+        if (auto exact = try_list_pattern(name, 256)) {
             GetOptions greq_opts;
             greq_opts.hash = exact->hash;
             greq_opts.metadataOnly = !includeContent;
             return get(greq_opts, opts);
+        }
+        if (!hasWildcardEarly && !name.empty() && name.front() != '/') {
+            if (auto exactAbs = try_list_pattern("/" + name, 256)) {
+                GetOptions greq_opts;
+                greq_opts.hash = exactAbs->hash;
+                greq_opts.metadataOnly = !includeContent;
+                return get(greq_opts, opts);
+            }
         }
     }
 
@@ -740,16 +752,18 @@ Result<yams::daemon::GetResponse> RetrievalService::getByNameSmart(
     } catch (...) { // NOLINT(bugprone-empty-catch)
     }
 
-    // 4) Whole-name matches: the exact basename, or a relative path that is a
-    //    suffix of the stored path. Several versions may share a name; pick by
-    //    time as documented for --latest/--oldest.
+    // 4) Whole-name matches: the exact basename, exact slash-qualified logical name, or a
+    //    relative path that is a suffix of the stored path. Several versions may share a name;
+    //    pick by time as documented for --latest/--oldest.
     if (!hasWildcard && !isAbsolute) {
         std::vector<yams::daemon::ListEntry> whole;
         if (looksPathLike) {
             const std::string suffix = "/" + name;
             for (auto& item : list_matches("*" + suffix, 256)) {
-                if (item.path.size() >= suffix.size() &&
-                    item.path.compare(item.path.size() - suffix.size(), suffix.size(), suffix) == 0)
+                if (item.name == name || item.path == name ||
+                    (item.path.size() >= suffix.size() &&
+                     item.path.compare(item.path.size() - suffix.size(), suffix.size(), suffix) ==
+                         0))
                     whole.push_back(std::move(item));
             }
         } else {
@@ -757,6 +771,31 @@ Result<yams::daemon::GetResponse> RetrievalService::getByNameSmart(
         }
         if (auto chosen = pick_by_time(whole))
             return get_hash(chosen->hash);
+    }
+
+    // 4b) Exact slash-qualified --name fallback when no local resolver was supplied (e.g. a
+    //     disk-backed file stored under a different file_path with `--name r19/swarm12/x`).
+    if (!resolver && looksPathLike && !hasWildcard) {
+        GetOptions meta_opts;
+        meta_opts.name = name;
+        meta_opts.byName = true;
+        meta_opts.latest = !oldest;
+        meta_opts.oldest = oldest;
+        meta_opts.metadataOnly = true;
+        auto meta = get(meta_opts, opts);
+        if (meta) {
+            const auto& path = meta.value().path;
+            const std::string suffix = "/" + name;
+            const bool exact =
+                meta.value().name == name || path == name ||
+                (path.size() >= suffix.size() &&
+                 path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0);
+            if (exact) {
+                if (!includeContent)
+                    return meta;
+                return get_hash(meta.value().hash);
+            }
+        }
     }
 
     // 5) Loose matches (stem prefix, then substring of the basename) resolve

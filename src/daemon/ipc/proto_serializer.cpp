@@ -155,6 +155,9 @@ template <> struct ProtoBinding<ErrorResponse> {
             retry->set_retry_after_ms(er.retry->retryAfterMs);
             retry->set_reason(yams::common::sanitizeUtf8(er.retry->reason));
         }
+        if (er.detailsJson.has_value() && !er.detailsJson->empty()) {
+            pe->set_details_json(yams::common::sanitizeUtf8(*er.detailsJson));
+        }
     }
     static ErrorResponse get(const Envelope& env) {
         ErrorResponse er{};
@@ -163,6 +166,9 @@ template <> struct ProtoBinding<ErrorResponse> {
         if (env.error().has_retry()) {
             er.retry = ErrorResponse::RetryInfo{env.error().retry().retry_after_ms(),
                                                 env.error().retry().reason()};
+        }
+        if (!env.error().details_json().empty()) {
+            er.detailsJson = env.error().details_json();
         }
         return er;
     }
@@ -514,6 +520,7 @@ template <> struct ProtoBinding<GetRequest> {
         o->set_indexed_before(yams::common::sanitizeUtf8(r.indexedBefore));
         o->set_latest(r.latest);
         o->set_oldest(r.oldest);
+        o->set_version(r.version);
         o->set_output_path(yams::common::sanitizeUtf8(r.outputPath));
         o->set_metadata_only(r.metadataOnly);
         o->set_include_content(r.includeContent);
@@ -545,6 +552,7 @@ template <> struct ProtoBinding<GetRequest> {
         r.indexedBefore = i.indexed_before();
         r.latest = i.latest();
         r.oldest = i.oldest();
+        r.version = i.version();
         r.outputPath = i.output_path();
         r.metadataOnly = i.metadata_only();
         r.includeContent = i.include_content();
@@ -719,6 +727,7 @@ template <> struct ProtoBinding<ListRequest> {
         // Metadata key-value filters
         to_kv_pairs(r.metadataFilters, o->mutable_metadata_filters());
         o->set_match_all_metadata(r.matchAllMetadata);
+        o->set_latest_per_name(r.latestPerName);
         if (!r.sessionId.empty()) {
             o->set_session_id(yams::common::sanitizeUtf8(r.sessionId));
         }
@@ -767,6 +776,7 @@ template <> struct ProtoBinding<ListRequest> {
         // Metadata key-value filters
         r.metadataFilters = from_kv_pairs(i.metadata_filters());
         r.matchAllMetadata = i.match_all_metadata();
+        r.latestPerName = i.latest_per_name();
         r.sessionId = i.session_id();
         r.instanceId = i.instance_id();
         return r;
@@ -933,6 +943,10 @@ template <> struct ProtoBinding<AddDocumentRequest> {
         o->set_no_embeddings(r.noEmbeddings);
         o->set_wait_for_processing(r.waitForProcessing);
         o->set_wait_timeout_seconds(r.waitTimeoutSeconds);
+        o->set_ttl_seconds(r.ttlSeconds);
+        if (!r.expectHash.empty()) {
+            o->set_expect_hash(yams::common::sanitizeUtf8(r.expectHash));
+        }
         if (!r.sessionId.empty()) {
             o->set_session_id(yams::common::sanitizeUtf8(r.sessionId));
         }
@@ -960,6 +974,8 @@ template <> struct ProtoBinding<AddDocumentRequest> {
         r.noEmbeddings = i.no_embeddings();
         r.waitForProcessing = i.wait_for_processing();
         r.waitTimeoutSeconds = i.wait_timeout_seconds();
+        r.ttlSeconds = i.ttl_seconds();
+        r.expectHash = i.expect_hash();
         r.sessionId = i.session_id();
         r.instanceId = i.instance_id();
         return r;
@@ -1056,6 +1072,11 @@ template <> struct ProtoBinding<UpdateDocumentRequest> {
         o->set_atomic(r.atomic);
         o->set_create_backup(r.createBackup);
         o->set_verbose(r.verbose);
+        for (const auto& [key, value] : r.expectMetadata) {
+            auto* kv = o->add_expect_metadata();
+            kv->set_key(yams::common::sanitizeUtf8(key));
+            kv->set_value(yams::common::sanitizeUtf8(value));
+        }
     }
     static UpdateDocumentRequest get(const Envelope& env) {
         const auto& i = env.update_document_request();
@@ -1069,6 +1090,10 @@ template <> struct ProtoBinding<UpdateDocumentRequest> {
         r.atomic = i.atomic();
         r.createBackup = i.create_backup();
         r.verbose = i.verbose();
+        r.expectMetadata.reserve(static_cast<std::size_t>(i.expect_metadata_size()));
+        for (const auto& kv : i.expect_metadata()) {
+            r.expectMetadata.emplace_back(kv.key(), kv.value());
+        }
         return r;
     }
 };
@@ -2634,6 +2659,7 @@ template <> struct ProtoBinding<FileHistoryResponse> {
             v->set_hash(version.hash);
             v->set_size(version.size);
             v->set_indexed_timestamp(version.indexedTimestamp);
+            v->set_version(version.version);
         }
         o->set_total_versions(r.totalVersions);
         o->set_found(r.found);
@@ -2650,6 +2676,7 @@ template <> struct ProtoBinding<FileHistoryResponse> {
             fv.hash = v.hash();
             fv.size = v.size();
             fv.indexedTimestamp = v.indexed_timestamp();
+            fv.version = v.version();
             r.versions.push_back(std::move(fv));
         }
         r.totalVersions = i.total_versions();
@@ -3792,6 +3819,7 @@ template <> struct ProtoBinding<RepairRequest> {
         o->set_embedding_model(r.embeddingModel);
         set_string_list(r.includeMime, o->mutable_include_mime());
         o->set_max_retries(r.maxRetries);
+        o->set_remove_corrupt(r.removeCorrupt);
     }
     static RepairRequest get(const Envelope& env) {
         const auto& i = env.repair_request();
@@ -3817,6 +3845,7 @@ template <> struct ProtoBinding<RepairRequest> {
         r.embeddingModel = i.embedding_model();
         r.includeMime = get_string_list(i.include_mime());
         r.maxRetries = i.max_retries();
+        r.removeCorrupt = i.remove_corrupt();
         return r;
     }
 };

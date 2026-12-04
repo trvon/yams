@@ -565,14 +565,18 @@ public:
     Result<std::optional<std::string>> latestPathVersionBlobKey(std::string_view path) override {
         return readPool()->withConnection([&](Database& db) -> Result<std::optional<std::string>> {
             // Snapshot path node ids grow with ingest order, so the largest is the newest.
-            auto prepared = db.prepare("SELECT blob.node_key FROM kg_nodes AS logical "
-                                       "JOIN kg_edges AS pv ON pv.src_node_id = logical.id "
-                                       "AND pv.relation = 'path_version' "
-                                       "JOIN kg_edges AS hv ON hv.src_node_id = pv.dst_node_id "
-                                       "AND hv.relation = 'has_version' "
-                                       "JOIN kg_nodes AS blob ON blob.id = hv.dst_node_id "
-                                       "WHERE logical.node_key = ? "
-                                       "ORDER BY pv.dst_node_id DESC, hv.id DESC LIMIT 1");
+            // Use CROSS JOIN to pin nested-loop order logical -> pv -> hv -> blob; otherwise
+            // SQLite can choose idx_kg_edges_relation(relation='has_version') and scan millions
+            // of edges per file when sqlite_stat1 is stale or absent.
+            auto prepared =
+                db.prepare("SELECT blob.node_key FROM kg_nodes AS logical "
+                           "CROSS JOIN kg_edges AS pv ON pv.src_node_id = logical.id "
+                           "AND pv.relation = 'path_version' "
+                           "CROSS JOIN kg_edges AS hv ON hv.src_node_id = pv.dst_node_id "
+                           "AND hv.relation = 'has_version' "
+                           "CROSS JOIN kg_nodes AS blob ON blob.id = hv.dst_node_id "
+                           "WHERE logical.node_key = ? "
+                           "ORDER BY pv.dst_node_id DESC, hv.id DESC LIMIT 1");
             if (!prepared) {
                 return prepared.error();
             }
@@ -1002,14 +1006,17 @@ public:
         if (!cfg_.enable_alias_fts) {
             return resolveAliasExact(aliasQuery, limit);
         }
-        return readPool()->withConnection(
-            [&](Database& db) -> Result<std::vector<AliasResolution>> {
-                // Use FTS if available; fall back to exact if table is missing
+        bool fallbackToExact = false;
+        auto res =
+            readPool()->withConnection([&](Database& db) -> Result<std::vector<AliasResolution>> {
+                // Use FTS if available; fall back to exact after releasing the connection so
+                // single-connection pools cannot self-deadlock on nested acquire.
                 auto existsR = db.tableExists("kg_aliases_fts");
                 if (!existsR)
                     return existsR.error();
                 if (!existsR.value()) {
-                    return resolveAliasExact(aliasQuery, limit);
+                    fallbackToExact = true;
+                    return std::vector<AliasResolution>{};
                 }
 
                 auto stmtR = db.prepareCached("SELECT a.node_id, 1.0 AS score "
@@ -1049,6 +1056,10 @@ public:
                 }
                 return out;
             });
+        if (fallbackToExact) {
+            return resolveAliasExact(aliasQuery, limit);
+        }
+        return res;
     }
 
     Result<void> removeAliasById(std::int64_t aliasId) override {
@@ -2100,35 +2111,71 @@ public:
     Result<std::int64_t> deleteOrphanedEdges() override {
         constexpr std::int64_t kBatchSize = 1000;
         std::int64_t totalDeleted = 0;
+        std::int64_t lastRowid = 0;
         while (true) {
-            auto batchRes = withWriteConnection([&](Database& db) -> Result<std::int64_t> {
-                auto stmtR = db.prepare(R"(
-                    DELETE FROM kg_edges WHERE rowid IN (
-                        SELECT rowid FROM kg_edges
-                        WHERE NOT EXISTS (
-                            SELECT 1 FROM kg_nodes n WHERE n.id = kg_edges.src_node_id
-                        ) OR NOT EXISTS (
-                            SELECT 1 FROM kg_nodes n WHERE n.id = kg_edges.dst_node_id
-                        )
-                        LIMIT ?
-                    )
-                )");
-                if (!stmtR)
-                    return stmtR.error();
-                auto stmt = std::move(stmtR).value();
-                auto br = stmt.bind(1, kBatchSize);
-                if (!br)
-                    return br.error();
-                auto execR = stmt.execute();
-                if (!execR)
-                    return execR.error();
-                return static_cast<std::int64_t>(db.changes());
-            });
+            auto batchRes = withWriteConnection(
+                [&](Database& db) -> Result<std::pair<std::int64_t, std::int64_t>> {
+                    std::vector<std::int64_t> batchRowids;
+                    batchRowids.reserve(static_cast<std::size_t>(kBatchSize));
+                    {
+                        auto selectR = db.prepare(R"(
+                            SELECT rowid FROM kg_edges
+                            WHERE rowid > ?
+                              AND (NOT EXISTS (
+                                       SELECT 1 FROM kg_nodes n WHERE n.id = kg_edges.src_node_id
+                                   ) OR NOT EXISTS (
+                                       SELECT 1 FROM kg_nodes n WHERE n.id = kg_edges.dst_node_id
+                                   ))
+                            ORDER BY rowid
+                            LIMIT ?
+                        )");
+                        if (!selectR)
+                            return selectR.error();
+                        auto selectStmt = std::move(selectR).value();
+                        if (auto br = selectStmt.bind(1, lastRowid); !br)
+                            return br.error();
+                        if (auto br = selectStmt.bind(2, kBatchSize); !br)
+                            return br.error();
+                        while (true) {
+                            auto stepR = selectStmt.step();
+                            if (!stepR)
+                                return stepR.error();
+                            if (!stepR.value())
+                                break;
+                            batchRowids.push_back(selectStmt.getInt64(0));
+                        }
+                    }
+                    if (batchRowids.empty()) {
+                        return std::pair<std::int64_t, std::int64_t>{0, lastRowid};
+                    }
+                    const std::int64_t nextCursor = batchRowids.back();
+                    auto tx = db.transaction([&]() -> Result<void> {
+                        auto delR = db.prepare("DELETE FROM kg_edges WHERE rowid = ?");
+                        if (!delR)
+                            return delR.error();
+                        auto delStmt = std::move(delR).value();
+                        for (const auto rid : batchRowids) {
+                            if (auto r = delStmt.reset(); !r)
+                                return r.error();
+                            if (auto b = delStmt.bind(1, rid); !b)
+                                return b.error();
+                            if (auto e = delStmt.execute(); !e)
+                                return e.error();
+                        }
+                        return {};
+                    });
+                    if (!tx)
+                        return tx.error();
+                    return std::pair<std::int64_t, std::int64_t>{
+                        static_cast<std::int64_t>(batchRowids.size()), nextCursor};
+                });
             if (!batchRes)
                 return batchRes.error();
-            if (auto added = accumulateDeletedRows(totalDeleted, batchRes.value()); !added)
+            const auto [deletedCount, nextCursor] = batchRes.value();
+            lastRowid = nextCursor;
+            if (auto added = accumulateDeletedRows(totalDeleted, deletedCount); !added)
                 return added.error();
-            if (batchRes.value() < kBatchSize)
+            if (deletedCount < kBatchSize)
                 break;
         }
         spdlog::debug("deleteOrphanedEdges: deleted {} edges", totalDeleted);
@@ -2138,33 +2185,69 @@ public:
     Result<std::int64_t> deleteOrphanedDocEntities() override {
         constexpr std::int64_t kBatchSize = 1000;
         std::int64_t totalDeleted = 0;
+        std::int64_t lastRowid = 0;
         while (true) {
-            auto batchRes = withWriteConnection([&](Database& db) -> Result<std::int64_t> {
-                auto stmtR = db.prepare(R"(
-                    DELETE FROM kg_doc_entities WHERE rowid IN (
-                        SELECT rowid FROM kg_doc_entities
-                        WHERE NOT EXISTS (
-                            SELECT 1 FROM documents d WHERE d.id = kg_doc_entities.document_id
-                        )
-                        LIMIT ?
-                    )
-                )");
-                if (!stmtR)
-                    return stmtR.error();
-                auto stmt = std::move(stmtR).value();
-                auto br = stmt.bind(1, kBatchSize);
-                if (!br)
-                    return br.error();
-                auto execR = stmt.execute();
-                if (!execR)
-                    return execR.error();
-                return static_cast<std::int64_t>(db.changes());
-            });
+            auto batchRes = withWriteConnection(
+                [&](Database& db) -> Result<std::pair<std::int64_t, std::int64_t>> {
+                    std::vector<std::int64_t> batchRowids;
+                    batchRowids.reserve(static_cast<std::size_t>(kBatchSize));
+                    {
+                        auto selectR = db.prepare(R"(
+                            SELECT rowid FROM kg_doc_entities
+                            WHERE rowid > ?
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM documents d WHERE d.id = kg_doc_entities.document_id
+                              )
+                            ORDER BY rowid
+                            LIMIT ?
+                        )");
+                        if (!selectR)
+                            return selectR.error();
+                        auto selectStmt = std::move(selectR).value();
+                        if (auto br = selectStmt.bind(1, lastRowid); !br)
+                            return br.error();
+                        if (auto br = selectStmt.bind(2, kBatchSize); !br)
+                            return br.error();
+                        while (true) {
+                            auto stepR = selectStmt.step();
+                            if (!stepR)
+                                return stepR.error();
+                            if (!stepR.value())
+                                break;
+                            batchRowids.push_back(selectStmt.getInt64(0));
+                        }
+                    }
+                    if (batchRowids.empty()) {
+                        return std::pair<std::int64_t, std::int64_t>{0, lastRowid};
+                    }
+                    const std::int64_t nextCursor = batchRowids.back();
+                    auto tx = db.transaction([&]() -> Result<void> {
+                        auto delR = db.prepare("DELETE FROM kg_doc_entities WHERE rowid = ?");
+                        if (!delR)
+                            return delR.error();
+                        auto delStmt = std::move(delR).value();
+                        for (const auto rid : batchRowids) {
+                            if (auto r = delStmt.reset(); !r)
+                                return r.error();
+                            if (auto b = delStmt.bind(1, rid); !b)
+                                return b.error();
+                            if (auto e = delStmt.execute(); !e)
+                                return e.error();
+                        }
+                        return {};
+                    });
+                    if (!tx)
+                        return tx.error();
+                    return std::pair<std::int64_t, std::int64_t>{
+                        static_cast<std::int64_t>(batchRowids.size()), nextCursor};
+                });
             if (!batchRes)
                 return batchRes.error();
-            if (auto added = accumulateDeletedRows(totalDeleted, batchRes.value()); !added)
+            const auto [deletedCount, nextCursor] = batchRes.value();
+            lastRowid = nextCursor;
+            if (auto added = accumulateDeletedRows(totalDeleted, deletedCount); !added)
                 return added.error();
-            if (batchRes.value() < kBatchSize)
+            if (deletedCount < kBatchSize)
                 break;
         }
         spdlog::debug("deleteOrphanedDocEntities: deleted {} rows", totalDeleted);
@@ -3025,16 +3108,20 @@ private:
 
 class SqliteWriteBatch final : public KnowledgeGraphStore::WriteBatch {
 public:
-    SqliteWriteBatch(SqliteKnowledgeGraphStore* owner, std::unique_ptr<PooledConnection> conn)
-        : owner_(owner), conn_(std::move(conn)), committed_(false) {
-        // Begin transaction immediately
-        auto result = (*conn_)->beginTransaction();
-        if (!result) {
-            spdlog::error("SqliteWriteBatch: failed to begin transaction: {}",
-                          result.error().message);
-            transactionStarted_ = false;
-        } else {
-            transactionStarted_ = true;
+    SqliteWriteBatch(SqliteKnowledgeGraphStore* owner, std::unique_ptr<PooledConnection> conn,
+                     bool transactionAlreadyStarted = false)
+        : owner_(owner), conn_(std::move(conn)), committed_(false),
+          transactionStarted_(transactionAlreadyStarted) {
+        if (!transactionStarted_) {
+            // Begin transaction immediately
+            auto result = (*conn_)->beginTransaction();
+            if (!result) {
+                spdlog::error("SqliteWriteBatch: failed to begin transaction: {}",
+                              result.error().message);
+                transactionStarted_ = false;
+            } else {
+                transactionStarted_ = true;
+            }
         }
     }
 
@@ -4154,8 +4241,15 @@ SqliteKnowledgeGraphStore::beginWriteBatch() {
     if (!connResult) {
         return Error{ErrorCode::ResourceExhausted, "Failed to acquire connection for write batch"};
     }
-    std::unique_ptr<WriteBatch> batch =
-        std::make_unique<SqliteWriteBatch>(this, std::move(connResult).value());
+    auto conn = std::move(connResult).value();
+    auto txResult = (*conn)->beginTransaction();
+    if (!txResult) {
+        spdlog::error("SqliteWriteBatch: failed to begin transaction: {}",
+                      txResult.error().message);
+        return txResult.error();
+    }
+    std::unique_ptr<WriteBatch> batch = std::make_unique<SqliteWriteBatch>(
+        this, std::move(conn), /*transactionAlreadyStarted=*/true);
     return batch;
 }
 

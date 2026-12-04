@@ -722,4 +722,51 @@ TEST_CASE("KgIngestResponse binary tail is optional for older peers",
     }
 }
 
+TEST_CASE("ProtoSerializer ErrorResponse round-trips structured conflict detailsJson",
+          "[proto][serializer][error][conflict]") {
+    SECTION("with conflict detailsJson populated") {
+        ErrorResponse er{};
+        er.code = ErrorCode::Conflict;
+        er.message = "conflict: current_hash=abc123 owner=agent-a";
+        er.detailsJson =
+            R"({"current_hash":"abc123","current_version":4,"current_metadata":{"owner":"agent-a","status":"claimed"}})";
+
+        Message message{};
+        message.requestId = 9001;
+        message.payload = Response{er};
+
+        const auto encoded = ProtoSerializer::encode_payload(message);
+        REQUIRE(encoded.has_value());
+        const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+        REQUIRE(decoded.has_value());
+        REQUIRE(std::holds_alternative<Response>(decoded.value().payload));
+        const auto& resp = std::get<Response>(decoded.value().payload);
+        REQUIRE(std::holds_alternative<ErrorResponse>(resp));
+        const auto& roundTripped = std::get<ErrorResponse>(resp);
+        CHECK(roundTripped.code == ErrorCode::Conflict);
+        CHECK(roundTripped.message == er.message);
+        REQUIRE(roundTripped.detailsJson.has_value());
+        CHECK(*roundTripped.detailsJson == *er.detailsJson);
+    }
+
+    SECTION("without detailsJson remains nullopt") {
+        ErrorResponse er{};
+        er.code = ErrorCode::NotFound;
+        er.message = "missing";
+
+        Message message{};
+        message.requestId = 9002;
+        message.payload = Response{er};
+
+        const auto encoded = ProtoSerializer::encode_payload(message);
+        REQUIRE(encoded.has_value());
+        const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+        REQUIRE(decoded.has_value());
+        const auto& roundTripped =
+            std::get<ErrorResponse>(std::get<Response>(decoded.value().payload));
+        CHECK(roundTripped.code == ErrorCode::NotFound);
+        CHECK_FALSE(roundTripped.detailsJson.has_value());
+    }
+}
+
 } // namespace yams::daemon::test

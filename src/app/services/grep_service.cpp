@@ -207,14 +207,17 @@ static bool pathFilterMatch(const std::string& filePath, const std::vector<std::
             // the minimal glob matcher.
             auto dd = f.find("**");
             if (dd != std::string::npos) {
-                std::string prefix = f.substr(0, dd);
-                auto normPrefix = normalizePathForCompare(prefix);
-                if (!normPrefix.empty()) {
-                    if (!normPrefix.empty() && normPrefix.back() != '/')
-                        normPrefix.push_back('/');
-                    if (normalizedDoc.size() >= normPrefix.size() &&
-                        normalizedDoc.compare(0, normPrefix.size(), normPrefix) == 0)
-                        return true;
+                const std::string_view suffix = std::string_view(f).substr(dd);
+                if (suffix == "**" || suffix == "**/*") {
+                    std::string prefix = f.substr(0, dd);
+                    auto normPrefix = normalizePathForCompare(prefix);
+                    if (!normPrefix.empty()) {
+                        if (normPrefix.back() != '/')
+                            normPrefix.push_back('/');
+                        if (normalizedDoc.size() >= normPrefix.size() &&
+                            normalizedDoc.compare(0, normPrefix.size(), normPrefix) == 0)
+                            return true;
+                    }
                 }
             }
         } else {
@@ -460,6 +463,77 @@ public:
         };
 
         bool usedFtsForInitialCandidates = false;
+        bool trigramPreFiltered = false;
+        std::vector<std::string> trigramRequiredLiterals;
+        if (!req.invert && !req.filesWithoutMatch) {
+            if (req.literalText) {
+                trigramRequiredLiterals.push_back(req.pattern);
+            } else {
+                trigramRequiredLiterals = literalExtraction.literals;
+            }
+        }
+        // Trigram-first candidate discovery: query grep_trigram_fts and bounded uncovered IDs
+        // before enumerating all documents in MetadataRepository. Falls back cleanly to full
+        // enumeration when the index is unavailable, cold (>10K uncovered), hit set is huge,
+        // or the query cannot be narrowed by required literals.
+        constexpr std::size_t kTrigramFastPathMaxCandidates = 10000;
+        constexpr std::size_t kUncoveredFallbackLimit = 10000;
+        auto tryTrigramCandidateDiscovery = [&]() -> bool {
+            if (req.invert || req.filesWithoutMatch || !req.tags.empty() ||
+                trigramRequiredLiterals.empty() ||
+                !ctx_.metadataRepo->grepTrigramIndexAvailable()) {
+                return false;
+            }
+            auto matchesRes = retryMetadataOp(
+                [&]() { return ctx_.metadataRepo->grepTrigramMatches(trigramRequiredLiterals); }, 4,
+                std::chrono::milliseconds(25), &metadataTelemetry);
+            if (!matchesRes || !matchesRes.value().has_value()) {
+                return false;
+            }
+            const auto& hits = *matchesRes.value();
+            if (hits.size() > kTrigramFastPathMaxCandidates) {
+                return false;
+            }
+            auto uncoveredRes = retryMetadataOp(
+                [&]() {
+                    return ctx_.metadataRepo->grepTrigramUncoveredIds(kUncoveredFallbackLimit + 1);
+                },
+                4, std::chrono::milliseconds(25), &metadataTelemetry);
+            if (!uncoveredRes || uncoveredRes.value().size() > kUncoveredFallbackLimit) {
+                return false;
+            }
+            std::vector<int64_t> candidateIds;
+            candidateIds.reserve(hits.size() + uncoveredRes.value().size());
+            candidateIds.insert(candidateIds.end(), hits.begin(), hits.end());
+            candidateIds.insert(candidateIds.end(), uncoveredRes.value().begin(),
+                                uncoveredRes.value().end());
+            std::sort(candidateIds.begin(), candidateIds.end());
+            candidateIds.erase(std::unique(candidateIds.begin(), candidateIds.end()),
+                               candidateIds.end());
+            if (candidateIds.empty()) {
+                trigramPreFiltered = true;
+                spdlog::debug("[GrepService] Trigram-first candidate discovery: 0 hits + 0 "
+                              "uncovered -> short-circuit empty");
+                return true;
+            }
+            metadata::DocumentQueryOptions opts;
+            opts.usePathLocations = true;
+            opts.currentPathsOnly = true;
+            opts.excludeBinaryMimeTypes = true;
+            opts.documentIds = std::move(candidateIds);
+            auto candidatesRes = retryMetadataOp(
+                [&]() { return ctx_.metadataRepo->queryDocumentsForGrepCandidates(opts); }, 4,
+                std::chrono::milliseconds(25), &metadataTelemetry);
+            if (!candidatesRes) {
+                return false;
+            }
+            addDocs(std::move(candidatesRes.value()));
+            trigramPreFiltered = true;
+            spdlog::debug("[GrepService] Trigram-first candidate discovery: {} hits + {} uncovered "
+                          "-> {} candidate docs",
+                          hits.size(), uncoveredRes.value().size(), docs.size());
+            return true;
+        };
         const auto candidateDiscoveryStart = GrepClock::now();
         {
             YAMS_ZONE_SCOPED_N("grep_service::candidate_discovery");
@@ -518,7 +592,7 @@ public:
             } else if (!req.pattern.empty() && isLikelyFtsPattern(req.pattern) &&
                        retrievalMode != search::QueryRetrievalMode::Literal &&
                        retrievalMode != search::QueryRetrievalMode::Path &&
-                       !req.filesWithoutMatch) {
+                       !req.filesWithoutMatch && !req.invert) {
                 auto sRes = retryMetadataOp(
                     [&]() { return ctx_.metadataRepo->search(req.pattern, max_docs_hot * 2); }, 4,
                     std::chrono::milliseconds(25), &metadataTelemetry);
@@ -545,7 +619,7 @@ public:
                     if (patternDocsRes) {
                         addDocs(std::move(patternDocsRes.value()));
                     }
-                } else {
+                } else if (!tryTrigramCandidateDiscovery()) {
                     auto allDocsRes = retryMetadataOp(
                         [&]() {
                             return metadata::queryGrepCandidatesByPattern(*ctx_.metadataRepo, "%");
@@ -569,7 +643,7 @@ public:
                                   "docs",
                                   req.includePatterns.size(), docs.size());
                 }
-            } else {
+            } else if (!tryTrigramCandidateDiscovery()) {
                 auto allDocsRes = retryMetadataOp(
                     [&]() {
                         return metadata::queryGrepCandidatesByPattern(*ctx_.metadataRepo, "%");
@@ -589,8 +663,8 @@ public:
         const auto literalFtsFilterStart = GrepClock::now();
         {
             YAMS_ZONE_SCOPED_N("grep_service::literal_fts_filter");
-            if (req.literalText && !req.pattern.empty() && !docs.empty() &&
-                retrievalMode != search::QueryRetrievalMode::Literal &&
+            if (req.literalText && !req.pattern.empty() && !docs.empty() && !req.invert &&
+                !req.filesWithoutMatch && retrievalMode != search::QueryRetrievalMode::Literal &&
                 retrievalMode != search::QueryRetrievalMode::Path && !usedFtsForInitialCandidates) {
                 auto sRes = retryMetadataOp(
                     [&]() { return ctx_.metadataRepo->search(req.pattern, max_docs_hot); }, 4,
@@ -668,7 +742,8 @@ public:
                               docs.size());
             }
 
-            if (docs.empty() && pathTreeEnabled_ && !req.paths.empty()) {
+            if (docs.empty() && !trigramPreFiltered && pathTreeEnabled_ && !req.paths.empty() &&
+                req.tags.empty() && req.includePatterns.empty()) {
                 collectDocsFromPathTree(req, addDocs, metadataTelemetry);
                 if (!docs.empty()) {
                     spdlog::debug("[GrepService] Path-tree traversal supplied {} candidate docs",
@@ -775,15 +850,11 @@ public:
         // documents without a match, so it never uses the index.
         std::optional<std::size_t> trigramSkipped;
         const auto trigramStart = GrepClock::now();
-        if (ctx_.metadataRepo && !req.invert && !req.filesWithoutMatch && !docs.empty()) {
-            std::vector<std::string> required;
-            if (req.literalText) {
-                required.push_back(req.pattern);
-            } else {
-                required = literalExtraction.literals;
-            }
-            if (!required.empty() && ctx_.metadataRepo->grepTrigramIndexAvailable()) {
-                auto matches = ctx_.metadataRepo->grepTrigramMatches(required);
+        if (ctx_.metadataRepo && !trigramPreFiltered && !req.invert && !req.filesWithoutMatch &&
+            !docs.empty()) {
+            if (!trigramRequiredLiterals.empty() &&
+                ctx_.metadataRepo->grepTrigramIndexAvailable()) {
+                auto matches = ctx_.metadataRepo->grepTrigramMatches(trigramRequiredLiterals);
                 if (matches && matches.value()) {
                     auto coverage = ctx_.metadataRepo->grepTrigramCoverage();
                     if (coverage) {
@@ -805,6 +876,9 @@ public:
                           trigramStart);
 
         GrepResponse response;
+        if (trigramPreFiltered) {
+            response.searchStats["trigram_candidate_discovery"] = "true";
+        }
         if (trigramSkipped) {
             response.searchStats["trigram_skipped"] = std::to_string(*trigramSkipped);
         }
@@ -1040,8 +1114,12 @@ public:
                         }
                         size_t n = countMatches(line);
                         bool matched = (n > 0);
-                        if (req.invert)
+                        if (req.invert) {
                             matched = !matched;
+                            if (matched) {
+                                n = 1;
+                            }
+                        }
                         if (!matched)
                             return;
 
@@ -1367,7 +1445,7 @@ public:
         std::sort(response.filesWith.begin(), response.filesWith.end());
         std::sort(response.filesWithout.begin(), response.filesWithout.end());
         if (req.pathsOnly) {
-            const auto& source = req.invert ? response.filesWithout : response.filesWith;
+            const auto& source = req.filesWithoutMatch ? response.filesWithout : response.filesWith;
             std::unordered_set<std::string> seen;
             for (const auto& path : source) {
                 path_projection::appendUniquePath(response.pathsOnly, seen, path);
@@ -1396,7 +1474,8 @@ public:
         const auto semanticPhaseStart = GrepClock::now();
         {
             YAMS_ZONE_SCOPED_N("grep_service::semantic_phase");
-            if (!req.regexOnly && req.semanticLimit > 0 &&
+            if (!req.regexOnly && req.semanticLimit > 0 && !req.invert && !req.filesWithoutMatch &&
+                !req.pathsOnly && !req.count &&
                 retrievalMode != search::QueryRetrievalMode::Literal &&
                 retrievalMode != search::QueryRetrievalMode::Path) {
                 try {
@@ -1480,17 +1559,23 @@ public:
                                             }
                                             auto dd = p.find("**");
                                             if (!ok && dd != std::string::npos) {
-                                                std::string prefix = p.substr(0, dd);
-                                                auto normPrefix = normalizePathForCompare(prefix);
-                                                if (!normPrefix.empty()) {
-                                                    if (normPrefix.back() != '/')
-                                                        normPrefix.push_back('/');
-                                                    auto normDoc = normalizePathForCompare(path);
-                                                    if (normDoc.size() >= normPrefix.size() &&
-                                                        normDoc.compare(0, normPrefix.size(),
-                                                                        normPrefix) == 0) {
-                                                        ok = true;
-                                                        break;
+                                                const std::string_view suffix =
+                                                    std::string_view(p).substr(dd);
+                                                if (suffix == "**" || suffix == "**/*") {
+                                                    std::string prefix = p.substr(0, dd);
+                                                    auto normPrefix =
+                                                        normalizePathForCompare(prefix);
+                                                    if (!normPrefix.empty()) {
+                                                        if (normPrefix.back() != '/')
+                                                            normPrefix.push_back('/');
+                                                        auto normDoc =
+                                                            normalizePathForCompare(path);
+                                                        if (normDoc.size() >= normPrefix.size() &&
+                                                            normDoc.compare(0, normPrefix.size(),
+                                                                            normPrefix) == 0) {
+                                                            ok = true;
+                                                            break;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1604,7 +1689,8 @@ public:
         response.searchStats["fts_candidate_mode"] =
             usedFtsForInitialCandidates ? "initial" : "off";
         response.searchStats["fts_literal_filter"] =
-            (req.literalText && retrievalMode != search::QueryRetrievalMode::Literal &&
+            (req.literalText && !req.invert && !req.filesWithoutMatch &&
+             retrievalMode != search::QueryRetrievalMode::Literal &&
              retrievalMode != search::QueryRetrievalMode::Path)
                 ? "eligible"
                 : "off";

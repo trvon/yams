@@ -1575,6 +1575,23 @@ bool TuningManager::tick_once() {
         std::int64_t last = sLastReleaseAtMs.load(std::memory_order_relaxed);
         if (nowMs - last >= kMinReleaseIntervalMs &&
             sLastReleaseAtMs.compare_exchange_strong(last, nowMs, std::memory_order_acq_rel)) {
+            if (sm_) {
+                try {
+                    if (auto repo = sm_->getMetadataRepo()) {
+                        (void)repo->releaseIdleMemory();
+                    }
+                    if (auto vdb = sm_->getVectorDatabase()) {
+                        (void)vdb->releaseIdleMemory();
+                    }
+                    if (auto store = sm_->getContentStore()) {
+                        store->releaseIdleMemory();
+                    }
+                } catch (const std::exception& e) {
+                    logIgnoredTuningException("Idle SQLite memory release failed", e);
+                } catch (...) {
+                    logIgnoredTuningException("Idle SQLite memory release failed");
+                }
+            }
             releaseFreedSlabsToOs();
         }
     }

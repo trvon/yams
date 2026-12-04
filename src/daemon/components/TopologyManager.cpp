@@ -618,12 +618,22 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
                                          "extract", pressureLevel);
     }
 
+    extractionConfig.shouldCancel = [&]() { return shouldDeferRebuildForPressure(pressureLevel); };
+
     topology::TopologyExtractionStats extractionStats;
     auto extracted = [&]() {
         YAMS_ZONE_SCOPED_N("TopologyManager::extractInputs");
         return extractor->extract(extractionConfig, &extractionStats);
     }();
     if (!extracted) {
+        if (extracted.error().code == ErrorCode::OperationCancelled) {
+            spdlog::info("[topology] deferring rebuild mid-extract under {} pressure (reason={})",
+                         pressureLevelName(pressureLevel), reason);
+            return makePressureDeferredStats(reason, dryRun,
+                                             documentHashes.empty() || replacingStaleSnapshot ||
+                                                 widerRebuild || noPriorSnapshot,
+                                             "extract", pressureLevel);
+        }
         return Result<RebuildStats>(extracted.error());
     }
     buildConfig.embeddingSpaceIdentity = extractionStats.embeddingSpaceIdentity;
@@ -775,7 +785,13 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
         try {
             std::vector<std::vector<float>> centroids;
             centroids.reserve(artifacts.clusters.size());
+            bool centroidDeferred = false;
+            std::size_t clusterIdx = 0;
             for (const auto& cluster : artifacts.clusters) {
+                if ((clusterIdx++ & 15U) == 0 && shouldDeferRebuildForPressure(pressureLevel)) {
+                    centroidDeferred = true;
+                    break;
+                }
                 if (cluster.memberDocumentHashes.size() < 2) {
                     continue;
                 }
@@ -807,9 +823,12 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
                     centroids.push_back(std::move(centroid));
                 }
             }
-            stats.clusterCentroidCount = centroids.size();
-            if (centroids.size() >= 2) {
-                stats.clusterCentroidPersistence = yams::search::computePersistenceH0(centroids);
+            if (!centroidDeferred) {
+                stats.clusterCentroidCount = centroids.size();
+                if (centroids.size() >= 2) {
+                    stats.clusterCentroidPersistence =
+                        yams::search::computePersistenceH0(centroids);
+                }
             }
         } catch (const std::exception& e) {
             spdlog::debug("[TopologyManager] centroid persistence failed: {}", e.what());
@@ -932,6 +951,13 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
     }
 
     if (!dryRun) {
+        if (shouldDeferRebuildForPressure(pressureLevel)) {
+            spdlog::info(
+                "[topology] deferring rebuild before artifact store under {} pressure (reason={})",
+                pressureLevelName(pressureLevel), reason);
+            return makePressureDeferredStats(reason, dryRun, stats.fullRebuild, "store",
+                                             pressureLevel);
+        }
         auto storeResult = store.storeBatch(artifacts);
         if (!storeResult) {
             return Result<RebuildStats>(storeResult.error());

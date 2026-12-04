@@ -38,6 +38,7 @@ private:
     bool verbose_ = false;
     bool recursive_ = false;
     bool jsonOutput_ = false;
+    std::string format_ = "text";
 
 public:
     std::string getName() const override { return "delete"; }
@@ -78,8 +79,14 @@ public:
         cmd->add_option("--series", seriesKey_,
                         "Only prune versions in this series (requires --keep-versions)");
         cmd->add_flag("--json", jsonOutput_, "Output results as JSON");
+        cmd->add_option("--format", format_, "Output format: text, json")
+            ->default_val("text")
+            ->check(CLI::IsMember({"text", "json"}));
 
         cmd->callback([this]() {
+            if (format_ == "json") {
+                jsonOutput_ = true;
+            }
             if (targets_.empty() && hash_.empty() && name_.empty() && names_.empty() &&
                 pattern_.empty() && directory_.empty() && keepVersions_ == 0) {
                 std::cerr << "error: delete needs a target, --hash, --name, --names, --pattern, "

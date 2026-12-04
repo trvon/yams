@@ -168,7 +168,45 @@ Error makeErrorFromResponse(const ErrorResponse& response) {
         message.find("retry in ") == std::string::npos) {
         message += "; retry in " + std::to_string(response.retry->retryAfterMs) + "ms";
     }
-    return Error{response.code, std::move(message)};
+    Error err{response.code, std::move(message)};
+    err.detailsJson = response.detailsJson;
+    return err;
+}
+
+bool isDaemonInitializingMessage(std::string_view msg) {
+    return msg.find("Daemon not ready yet") != std::string_view::npos ||
+           msg.find("Metadata repository not ready") != std::string_view::npos ||
+           msg.find("Content store not available") != std::string_view::npos;
+}
+
+bool isDaemonInitializingError(const ErrorResponse& err) {
+    if (err.code != ErrorCode::InvalidState) {
+        return false;
+    }
+    if (err.retry.has_value() && err.retry->reason == "initializing") {
+        return true;
+    }
+    return isDaemonInitializingMessage(err.message);
+}
+
+bool isDaemonInitializingError(const Error& err) {
+    return err.code == ErrorCode::InvalidState && isDaemonInitializingMessage(err.message);
+}
+
+bool requestAllowsInitializingRetry(const Request& req) {
+    return !std::holds_alternative<StatusRequest>(req) && !std::holds_alternative<PingRequest>(req);
+}
+
+std::chrono::milliseconds
+computeInitializingRetryDelay(const std::optional<ErrorResponse::RetryInfo>& retry,
+                              std::chrono::milliseconds fallbackBackoff,
+                              std::chrono::milliseconds remainingBudget) {
+    std::chrono::milliseconds delay = fallbackBackoff;
+    if (retry.has_value() && retry->retryAfterMs > 0) {
+        delay = std::clamp(std::chrono::milliseconds{retry->retryAfterMs},
+                           std::chrono::milliseconds{25}, std::chrono::milliseconds{500});
+    }
+    return std::min(delay, remainingBudget);
 }
 
 std::optional<Error> rewriteListTransportError(const Error& err) {
@@ -616,7 +654,7 @@ boost::asio::awaitable<Result<void>> DaemonClient::connect() {
         // This handles race conditions where daemon reports ready but is still completing async
         // init
         const int quickRetries = impl->config_.autoStart ? 1 : 3;
-        const auto retryDelay = std::chrono::milliseconds(100);
+        static constexpr std::array<int, 3> kConnectRetryDelaysMs = {10, 25, 50};
         Result<void> lastError;
 
         for (int i = 0; i < quickRetries; ++i) {
@@ -644,8 +682,10 @@ boost::asio::awaitable<Result<void>> DaemonClient::connect() {
 
             // Brief delay before retry
             if (i + 1 < quickRetries) {
+                const auto delayMs = kConnectRetryDelaysMs[static_cast<std::size_t>(
+                    std::min<int>(i, static_cast<int>(kConnectRetryDelaysMs.size()) - 1))];
                 steady_timer t(co_await boost::asio::this_coro::executor);
-                t.expires_after(retryDelay);
+                t.expires_after(std::chrono::milliseconds(delayMs));
                 co_await t.async_wait(boost::asio::use_awaitable);
             }
         }
@@ -893,56 +933,7 @@ boost::asio::awaitable<Result<void>> DaemonClient::ping() {
 
 boost::asio::awaitable<Result<Response>> DaemonClient::sendRequest(const Request& req) {
     Request ownedReq = req;
-
-    // Capture shared_ptr to extend Impl lifetime across co_await suspension points
-    auto impl = pImpl;
-    if (!impl || impl->isShuttingDown()) {
-        co_return Error{ErrorCode::InvalidState, "DaemonClient is shutting down"};
-    }
-    if (impl->transport_) {
-        co_return co_await impl->transport_->send_request(Request{req});
-    }
-    const auto selectedSocket = selectSocketPathForRequest(impl->config_, ownedReq);
-    spdlog::debug("DaemonClient::sendRequest: [{}] streaming={} sock='{}'",
-                  getRequestName(ownedReq), false, selectedSocket.string());
-    // Use request-type-aware timeout without shortening configured limits
-    auto opts = impl->transportOptions_;
-    opts.socketPath = selectedSocket;
-    auto timeout = getTimeoutForCategory(getTimeoutCategory(ownedReq));
-    opts.requestTimeout = std::max(opts.requestTimeout, timeout);
-    opts.headerTimeout = std::max(opts.headerTimeout, timeout);
-    opts.bodyTimeout = std::max(opts.bodyTimeout, timeout);
-    // Prune and other long maintenance ops get fresh sockets to avoid stale pooled fds
-    if (requires_single_use_connection(ownedReq)) {
-        opts.poolEnabled = false;
-    }
-    AsioTransportAdapter adapter(opts);
-    auto r = co_await adapter.send_request(std::move(ownedReq));
-
-    if (!r && isProxySocketPath(opts.socketPath) && shouldRetryViaMainSocket(r.error())) {
-        const auto fallbackSocket = deriveMainSocketFromProxy(opts.socketPath);
-        if (!fallbackSocket.empty()) {
-            Request retryReq = req;
-            auto retryOpts = std::move(opts);
-            retryOpts.socketPath = fallbackSocket;
-            spdlog::debug("DaemonClient: retrying request on main socket {}",
-                          fallbackSocket.string());
-            AsioTransportAdapter retryAdapter(retryOpts);
-            auto retryRes = co_await retryAdapter.send_request(std::move(retryReq));
-            if (retryRes) {
-                co_return retryRes.value();
-            }
-            r = std::move(retryRes);
-        }
-    }
-
-    // After resumption, check if client was destroyed during suspension
-    if (impl->isShuttingDown()) {
-        co_return Error{ErrorCode::InvalidState, "DaemonClient destroyed during request"};
-    }
-    if (!r)
-        co_return r.error();
-    co_return r.value();
+    co_return co_await sendRequest(std::move(ownedReq));
 }
 
 boost::asio::awaitable<Result<Response>> DaemonClient::sendRequest(Request&& req) {
@@ -951,50 +942,91 @@ boost::asio::awaitable<Result<Response>> DaemonClient::sendRequest(Request&& req
     if (!impl || impl->isShuttingDown()) {
         co_return Error{ErrorCode::InvalidState, "DaemonClient is shutting down"};
     }
-    if (impl->transport_) {
-        co_return co_await impl->transport_->send_request(std::move(req));
-    }
-    const auto type = getRequestName(req);
-    const auto selectedSocket = selectSocketPathForRequest(impl->config_, req);
-    spdlog::debug("DaemonClient::sendRequest(move): [{}] streaming={} sock='{}'", type, false,
-                  selectedSocket.string());
-    // Use request-type-aware timeout without shortening configured limits
-    auto opts = impl->transportOptions_;
-    opts.socketPath = selectedSocket;
-    auto timeout = getTimeoutForCategory(getTimeoutCategory(req));
-    opts.requestTimeout = std::max(opts.requestTimeout, timeout);
-    opts.headerTimeout = std::max(opts.headerTimeout, timeout);
-    opts.bodyTimeout = std::max(opts.bodyTimeout, timeout);
-    if (requires_single_use_connection(req)) {
-        opts.poolEnabled = false;
-    }
-    Request retryReq = std::move(req);
-    AsioTransportAdapter adapter(opts);
-    auto r = co_await adapter.send_request(Request{retryReq});
 
-    if (!r && isProxySocketPath(opts.socketPath) && shouldRetryViaMainSocket(r.error())) {
-        const auto fallbackSocket = deriveMainSocketFromProxy(opts.socketPath);
-        if (!fallbackSocket.empty()) {
-            auto retryOpts = std::move(opts);
-            retryOpts.socketPath = fallbackSocket;
-            spdlog::debug("DaemonClient: retrying move request on main socket {}",
-                          fallbackSocket.string());
-            AsioTransportAdapter retryAdapter(retryOpts);
-            auto retryRes = co_await retryAdapter.send_request(std::move(retryReq));
-            if (retryRes) {
-                co_return retryRes.value();
+    const Request templateReq = std::move(req);
+    const bool allowInitRetry = requestAllowsInitializingRetry(templateReq) &&
+                                impl->config_.initializingRetryBudgetMs.count() > 0;
+    const auto retryDeadline =
+        std::chrono::steady_clock::now() + impl->config_.initializingRetryBudgetMs;
+    auto backoff = std::chrono::milliseconds{50};
+
+    for (;;) {
+        Result<Response> r = Error{ErrorCode::InternalError, "Uninitialized response"};
+        if (impl->transport_) {
+            r = co_await impl->transport_->send_request(Request{templateReq});
+        } else {
+            const auto type = getRequestName(templateReq);
+            const auto selectedSocket = selectSocketPathForRequest(impl->config_, templateReq);
+            spdlog::debug("DaemonClient::sendRequest: [{}] streaming={} sock='{}'", type, false,
+                          selectedSocket.string());
+            // Use request-type-aware timeout without shortening configured limits
+            auto opts = impl->transportOptions_;
+            opts.socketPath = selectedSocket;
+            auto timeout = getTimeoutForCategory(getTimeoutCategory(templateReq));
+            opts.requestTimeout = std::max(opts.requestTimeout, timeout);
+            opts.headerTimeout = std::max(opts.headerTimeout, timeout);
+            opts.bodyTimeout = std::max(opts.bodyTimeout, timeout);
+            if (requires_single_use_connection(templateReq)) {
+                opts.poolEnabled = false;
             }
-            r = std::move(retryRes);
-        }
-    }
+            AsioTransportAdapter adapter(opts);
+            r = co_await adapter.send_request(Request{templateReq});
 
-    // After resumption, check if client was destroyed during suspension
-    if (impl->isShuttingDown()) {
-        co_return Error{ErrorCode::InvalidState, "DaemonClient destroyed during request"};
+            if (!r && isProxySocketPath(opts.socketPath) && shouldRetryViaMainSocket(r.error())) {
+                const auto fallbackSocket = deriveMainSocketFromProxy(opts.socketPath);
+                if (!fallbackSocket.empty()) {
+                    auto retryOpts = std::move(opts);
+                    retryOpts.socketPath = fallbackSocket;
+                    spdlog::debug("DaemonClient: retrying request on main socket {}",
+                                  fallbackSocket.string());
+                    AsioTransportAdapter retryAdapter(retryOpts);
+                    r = co_await retryAdapter.send_request(Request{templateReq});
+                }
+            }
+        }
+
+        // After resumption, check if client was destroyed during suspension
+        if (impl->isShuttingDown()) {
+            co_return Error{ErrorCode::InvalidState, "DaemonClient destroyed during request"};
+        }
+
+        if (allowInitRetry) {
+            bool isInit = false;
+            std::optional<ErrorResponse::RetryInfo> retryInfo;
+            if (r.has_value()) {
+                if (const auto* er = std::get_if<ErrorResponse>(&r.value());
+                    er && isDaemonInitializingError(*er)) {
+                    isInit = true;
+                    retryInfo = er->retry;
+                }
+            } else if (isDaemonInitializingError(r.error())) {
+                isInit = true;
+            }
+            if (isInit) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now < retryDeadline) {
+                    const auto remaining =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(retryDeadline - now);
+                    const auto delay = computeInitializingRetryDelay(retryInfo, backoff, remaining);
+                    if (delay.count() > 0) {
+                        boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
+                        timer.expires_after(delay);
+                        co_await timer.async_wait(boost::asio::use_awaitable);
+                        backoff = std::min(backoff * 2, std::chrono::milliseconds{500});
+                        if (impl->isShuttingDown()) {
+                            co_return Error{ErrorCode::InvalidState,
+                                            "DaemonClient destroyed during request"};
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if (!r)
+            co_return r.error();
+        co_return r.value();
     }
-    if (!r)
-        co_return r.error();
-    co_return r.value();
 }
 
 // StreamingListHandler implementation
@@ -1397,110 +1429,198 @@ boost::asio::awaitable<Result<GrepResponse>> DaemonClient::streamingGrep(const G
 boost::asio::awaitable<Result<void>>
 DaemonClient::sendRequestStreaming(const Request& req,
                                    std::shared_ptr<ChunkedResponseHandler> handler) {
-    Request ownedReq = req;
-
     // Capture shared_ptr to extend Impl lifetime across co_await suspension points
     auto impl = pImpl;
     if (!impl || impl->isShuttingDown()) {
         co_return Error{ErrorCode::InvalidState, "DaemonClient is shutting down"};
     }
-    const auto selectedSocket = selectSocketPathForRequest(impl->config_, ownedReq);
 
-    // Skip the legacy connect() call when using AsioTransportAdapter
-    // The adapter creates its own connection, and calling connect() here
-    // causes a double connection issue where the POSIX socket immediately EOFs
+    const Request templateReq = req;
+    const bool expectsStatus = std::holds_alternative<StatusRequest>(templateReq);
+    const std::string operation = std::string(getRequestName(templateReq));
+    const bool allowInitRetry = requestAllowsInitializingRetry(templateReq) &&
+                                impl->config_.initializingRetryBudgetMs.count() > 0;
+    const auto retryDeadline =
+        std::chrono::steady_clock::now() + impl->config_.initializingRetryBudgetMs;
+    auto backoff = std::chrono::milliseconds{50};
 
-    // Daemons before 0.23.1 answer any request with a StatusResponse while they start. Handlers
-    // that expect another type dropped it (get reported "Document content not found"), so turn
-    // it into the not-ready error here.
-    const bool expectsStatus = std::holds_alternative<StatusRequest>(ownedReq);
-    auto notReady = [handler, expectsStatus,
-                     operation = std::string(getRequestName(ownedReq))](const Response& r) {
-        const auto* status = expectsStatus ? nullptr : std::get_if<StatusResponse>(&r);
-        if (!status) {
-            return false;
-        }
-        handler->onError(makeNotReadyErrorFromStatus(*status, operation));
-        return true;
-    };
-    auto onHeader = [handler, notReady](const Response& r) {
-        if (!notReady(r)) {
-            handler->onHeaderReceived(r);
-        }
-    };
-    auto onChunk = [handler, notReady](const Response& r, bool last) {
-        if (notReady(r)) {
-            return false;
-        }
-        // Log progress events and still forward them so request-specific handlers can
-        // surface or collect them for CLI output.
-        if (auto* ev = std::get_if<EmbeddingEvent>(&r)) {
-            spdlog::info(
-                "[embed] model={} processed={}/{} success={} failure={} inserted={} phase={} {}",
-                ev->modelName, ev->processed, ev->total, ev->success, ev->failure, ev->inserted,
-                ev->phase, ev->message);
-            return handler->onChunkReceived(r, last);
-        }
-        if (auto* ml = std::get_if<ModelLoadEvent>(&r)) {
-            if (ml->bytesTotal > 0) {
-                spdlog::info("[model] {} {} {}/{} bytes {}", ml->modelName, ml->phase,
-                             ml->bytesLoaded, ml->bytesTotal, ml->message);
-            } else {
-                spdlog::info("[model] {} {} {}", ml->modelName, ml->phase, ml->message);
+    for (;;) {
+        bool sawInitializing = false;
+        bool forwardedToHandler = false;
+        std::optional<ErrorResponse> initErrResponse;
+        std::optional<Error> initRawErr;
+        std::optional<ErrorResponse::RetryInfo> retryInfo;
+
+        auto notReady = [expectsStatus, &operation, allowInitRetry, &sawInitializing,
+                         &forwardedToHandler, &initRawErr, &retryInfo, handler](const Response& r) {
+            const auto* status = expectsStatus ? nullptr : std::get_if<StatusResponse>(&r);
+            if (!status) {
+                return false;
             }
-            (void)last;
+            Error err = makeNotReadyErrorFromStatus(*status, operation);
+            if (allowInitRetry && !forwardedToHandler) {
+                sawInitializing = true;
+                initRawErr = std::move(err);
+                if (status->retryAfterMs > 0) {
+                    retryInfo = ErrorResponse::RetryInfo{status->retryAfterMs, "initializing"};
+                }
+                return true;
+            }
+            forwardedToHandler = true;
+            handler->onError(err);
             return true;
-        }
-        return handler->onChunkReceived(r, last);
-    };
-    auto onError = [handler](const Error& e) { handler->onError(e); };
-    auto onComplete = [handler]() { handler->onComplete(); };
+        };
 
-    if (impl->transport_) {
-        co_return co_await impl->transport_->send_request_streaming(std::move(ownedReq), onHeader,
-                                                                    onChunk, onError, onComplete);
-    }
-
-    // Use request-type-aware timeout without shortening configured limits
-    auto opts = impl->transportOptions_;
-    opts.socketPath = selectedSocket;
-    auto timeout = getTimeoutForCategory(getTimeoutCategory(ownedReq));
-    opts.requestTimeout = std::max(opts.requestTimeout, timeout);
-    opts.headerTimeout = std::max(opts.headerTimeout, timeout);
-    opts.bodyTimeout = std::max(opts.bodyTimeout, timeout);
-    // Only disable pooling for long-running maintenance ops that might outlive connections
-    if (requires_single_use_connection(ownedReq)) {
-        opts.poolEnabled = false;
-    }
-    AsioTransportAdapter adapter(opts);
-    auto res = co_await adapter.send_request_streaming(std::move(ownedReq), onHeader, onChunk,
-                                                       onError, onComplete);
-
-    if (!res && isProxySocketPath(opts.socketPath) && shouldRetryViaMainSocket(res.error())) {
-        const auto fallbackSocket = deriveMainSocketFromProxy(opts.socketPath);
-        if (!fallbackSocket.empty()) {
-            Request retryReq = req;
-            auto retryOpts = std::move(opts);
-            retryOpts.socketPath = fallbackSocket;
-            spdlog::debug("DaemonClient: retrying streaming request on main socket {}",
-                          fallbackSocket.string());
-            AsioTransportAdapter retryAdapter(retryOpts);
-            auto retryRes = co_await retryAdapter.send_request_streaming(
-                std::move(retryReq), onHeader, onChunk, onError, onComplete);
-            if (retryRes) {
-                co_return Result<void>();
+        auto onHeader = [handler, &notReady, allowInitRetry, &sawInitializing, &forwardedToHandler,
+                         &initErrResponse, &retryInfo](const Response& r) {
+            if (notReady(r)) {
+                return;
             }
-            res = std::move(retryRes);
-        }
-    }
+            if (allowInitRetry && !forwardedToHandler) {
+                if (const auto* er = std::get_if<ErrorResponse>(&r);
+                    er && isDaemonInitializingError(*er)) {
+                    sawInitializing = true;
+                    initErrResponse = *er;
+                    retryInfo = er->retry;
+                    return;
+                }
+            }
+            forwardedToHandler = true;
+            handler->onHeaderReceived(r);
+        };
 
-    // After resumption, check if client was destroyed during suspension
-    if (impl->isShuttingDown()) {
-        co_return Error{ErrorCode::InvalidState, "DaemonClient destroyed during request"};
+        auto onChunk = [handler, &notReady, &sawInitializing,
+                        &forwardedToHandler](const Response& r, bool last) {
+            if (sawInitializing) {
+                return false;
+            }
+            if (notReady(r)) {
+                return false;
+            }
+            // Log progress events and still forward them so request-specific handlers can
+            // surface or collect them for CLI output.
+            if (auto* ev = std::get_if<EmbeddingEvent>(&r)) {
+                spdlog::info(
+                    "[embed] model={} processed={}/{} success={} failure={} inserted={} phase={} "
+                    "{}",
+                    ev->modelName, ev->processed, ev->total, ev->success, ev->failure, ev->inserted,
+                    ev->phase, ev->message);
+                forwardedToHandler = true;
+                return handler->onChunkReceived(r, last);
+            }
+            if (auto* ml = std::get_if<ModelLoadEvent>(&r)) {
+                if (ml->bytesTotal > 0) {
+                    spdlog::info("[model] {} {} {}/{} bytes {}", ml->modelName, ml->phase,
+                                 ml->bytesLoaded, ml->bytesTotal, ml->message);
+                } else {
+                    spdlog::info("[model] {} {} {}", ml->modelName, ml->phase, ml->message);
+                }
+                (void)last;
+                return true;
+            }
+            forwardedToHandler = true;
+            return handler->onChunkReceived(r, last);
+        };
+
+        auto onError = [handler, allowInitRetry, &sawInitializing, &forwardedToHandler,
+                        &initRawErr](const Error& e) {
+            if (sawInitializing) {
+                return;
+            }
+            if (allowInitRetry && !forwardedToHandler && isDaemonInitializingError(e)) {
+                sawInitializing = true;
+                initRawErr = e;
+                return;
+            }
+            forwardedToHandler = true;
+            handler->onError(e);
+        };
+
+        auto onComplete = [handler, &sawInitializing]() {
+            if (!sawInitializing) {
+                handler->onComplete();
+            }
+        };
+
+        Result<void> res;
+        if (impl->transport_) {
+            res = co_await impl->transport_->send_request_streaming(Request{templateReq}, onHeader,
+                                                                    onChunk, onError, onComplete);
+        } else {
+            const auto selectedSocket = selectSocketPathForRequest(impl->config_, templateReq);
+            // Use request-type-aware timeout without shortening configured limits
+            auto opts = impl->transportOptions_;
+            opts.socketPath = selectedSocket;
+            auto timeout = getTimeoutForCategory(getTimeoutCategory(templateReq));
+            opts.requestTimeout = std::max(opts.requestTimeout, timeout);
+            opts.headerTimeout = std::max(opts.headerTimeout, timeout);
+            opts.bodyTimeout = std::max(opts.bodyTimeout, timeout);
+            // Only disable pooling for long-running maintenance ops that might outlive connections
+            if (requires_single_use_connection(templateReq)) {
+                opts.poolEnabled = false;
+            }
+            AsioTransportAdapter adapter(opts);
+            res = co_await adapter.send_request_streaming(Request{templateReq}, onHeader, onChunk,
+                                                          onError, onComplete);
+
+            if (!res && !sawInitializing && isProxySocketPath(opts.socketPath) &&
+                shouldRetryViaMainSocket(res.error())) {
+                const auto fallbackSocket = deriveMainSocketFromProxy(opts.socketPath);
+                if (!fallbackSocket.empty()) {
+                    auto retryOpts = std::move(opts);
+                    retryOpts.socketPath = fallbackSocket;
+                    spdlog::debug("DaemonClient: retrying streaming request on main socket {}",
+                                  fallbackSocket.string());
+                    AsioTransportAdapter retryAdapter(retryOpts);
+                    res = co_await retryAdapter.send_request_streaming(
+                        Request{templateReq}, onHeader, onChunk, onError, onComplete);
+                }
+            }
+        }
+
+        // After resumption, check if client was destroyed during suspension
+        if (impl->isShuttingDown()) {
+            co_return Error{ErrorCode::InvalidState, "DaemonClient destroyed during request"};
+        }
+
+        const bool resInitErr =
+            allowInitRetry && !forwardedToHandler && !res && isDaemonInitializingError(res.error());
+        if (sawInitializing || resInitErr) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now < retryDeadline) {
+                const auto remaining =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(retryDeadline - now);
+                const auto delay = computeInitializingRetryDelay(retryInfo, backoff, remaining);
+                if (delay.count() > 0) {
+                    boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
+                    timer.expires_after(delay);
+                    co_await timer.async_wait(boost::asio::use_awaitable);
+                    backoff = std::min(backoff * 2, std::chrono::milliseconds{500});
+                    if (impl->isShuttingDown()) {
+                        co_return Error{ErrorCode::InvalidState,
+                                        "DaemonClient destroyed during request"};
+                    }
+                    continue;
+                }
+            }
+            // Retry budget exhausted: surface the final initializing error to the handler.
+            if (initErrResponse.has_value()) {
+                handler->onHeaderReceived(Response{*initErrResponse});
+                if (res) {
+                    handler->onComplete();
+                }
+            } else if (initRawErr.has_value()) {
+                handler->onError(*initRawErr);
+                if (res) {
+                    handler->onComplete();
+                }
+            }
+        }
+
+        if (!res)
+            co_return res.error();
+        co_return Result<void>();
     }
-    if (!res)
-        co_return res.error();
-    co_return Result<void>();
 }
 
 // Streaming AddDocument helper: header-first then final chunk contains full response
@@ -1567,11 +1687,6 @@ DaemonClient::streamingAddDocument(const AddDocumentRequest& req) {
     static constexpr std::array<int, kMaxRetries> kRetryDelaysMs = {25, 50, 100};
 
     auto isTransientAddError = [](const Error& err) {
-        if (err.code == ErrorCode::InvalidState &&
-            err.message.find("Daemon not ready yet") != std::string::npos) {
-            return true;
-        }
-
         const std::string& msg = err.message;
         if (auto kindOpt = yams::daemon::parseIpcFailureKind(msg)) {
             return yams::daemon::isTransient(*kindOpt);

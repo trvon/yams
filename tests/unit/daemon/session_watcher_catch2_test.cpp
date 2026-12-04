@@ -151,6 +151,7 @@ TEST_CASE("Session watcher waits before removing a file that disappeared",
         REQUIRE(documents.deleteRequests.size() == 1);
         CHECK(documents.deleteRequests.front().name == (tree.root / "moved.cpp").string());
         CHECK(documents.deleteRequests.front().force);
+        CHECK(documents.deleteRequests.front().exactPathOnly);
         // Removed once, not on every later pass.
         CHECK(watcher.scan(indexing, &documents, tree.target(), tree.now + 800s) == Outcome::Clean);
         CHECK(documents.deleteRequests.size() == 1);
@@ -285,6 +286,34 @@ TEST_CASE("Session watcher gives up a pass when stopped or refused", "[daemon][s
         CHECK(next.scan(indexing, &documents, tree.target(), tree.now) == Outcome::Clean);
         CHECK(lastSubmitted(indexing) == std::set<std::string>{"a.cpp"});
     }
+    SECTION("shouldCancel on AddDirectoryRequest forwards stopRequested") {
+        std::atomic<bool> stop{false};
+        auto options = tree.options();
+        options.stopRequested = [&] { return stop.load(); };
+        SessionWatcher watcher(options);
+        REQUIRE(watcher.scan(indexing, &documents, tree.target(), tree.now) == Outcome::Clean);
+        REQUIRE_FALSE(indexing.requests.empty());
+        REQUIRE(static_cast<bool>(indexing.requests.back().shouldCancel));
+        CHECK_FALSE(indexing.requests.back().shouldCancel());
+        stop.store(true);
+        CHECK(indexing.requests.back().shouldCancel());
+    }
+    SECTION("OperationCancelled from addDirectory skips deletions and returns Incomplete") {
+        writeFile(tree.root / "b.cpp", "b");
+        auto options = tree.options();
+        SessionWatcher watcher(options);
+        REQUIRE(watcher.scan(indexing, &documents, tree.target(), tree.now) == Outcome::Clean);
+
+        // Remove b.cpp and modify a.cpp, then cancel indexing.
+        fs::remove(tree.root / "b.cpp");
+        writeFile(tree.root / "a.cpp", "a modified");
+        indexing.failureCode = yams::ErrorCode::OperationCancelled;
+        indexing.failuresRemaining = 1;
+
+        CHECK(watcher.scan(indexing, &documents, tree.target(), tree.now + 10s) ==
+              Outcome::Incomplete);
+        CHECK(documents.deleteRequests.empty());
+    }
     SECTION("admission is asked again during a long walk") {
         for (int i = 0; i < 600; ++i) {
             writeFile(tree.root / ("f" + std::to_string(i) + ".txt"), "x");
@@ -404,4 +433,33 @@ TEST_CASE("Session watcher pass follows each session's own schedule", "[daemon][
         watcher.runPass(*sessions, indexing, &documents, tree.now + 200s);
         CHECK(indexing.requests.size() == before);
     }
+}
+
+TEST_CASE("Session watcher refuses to wipe corpus when directory abruptly becomes empty",
+          "[daemon][session_watch][safety]") {
+    Tree tree;
+    for (int i = 0; i < 12; ++i) {
+        writeFile(tree.root / ("file_" + std::to_string(i) + ".txt"),
+                  "content-" + std::to_string(i));
+    }
+    auto options = tree.options();
+    options.removalGrace = 60s;
+    SessionWatcher watcher(options);
+    SessionWatchIndexingService indexing;
+    SessionWatchDocumentService documents;
+
+    REQUIRE(watcher.scan(indexing, &documents, tree.target(), tree.now) == Outcome::Clean);
+    REQUIRE(lastSubmitted(indexing).size() == 12);
+
+    // Simulate an unmounted mountpoint: the directory exists, but all 12 files vanish at once.
+    for (int i = 0; i < 12; ++i) {
+        REQUIRE(fs::remove(tree.root / ("file_" + std::to_string(i) + ".txt")));
+    }
+
+    // Even well past the removal grace period, mass disappearance must return Incomplete and
+    // issue zero deletions.
+    CHECK(watcher.scan(indexing, &documents, tree.target(), tree.now + 10s) == Outcome::Incomplete);
+    CHECK(watcher.scan(indexing, &documents, tree.target(), tree.now + 600s) ==
+          Outcome::Incomplete);
+    CHECK(documents.deleteRequests.empty());
 }

@@ -317,6 +317,44 @@ TEST_CASE_METHOD(CompressedStorageFixture, "CompressedStorageEngine toggle compr
     CHECK((engine->isCompressionEnabled()));
 }
 
+TEST_CASE_METHOD(CompressedStorageFixture,
+                 "CompressedStorageEngine compressExisting and decompressExisting rewrite on disk",
+                 "[storage][compressed][catch2]") {
+    CompressedStorageEngine::Config config;
+    config.enableCompression = false;
+    config.asyncCompression = false;
+
+    auto engine = std::make_unique<CompressedStorageEngine>(underlying, config);
+
+    std::string hash(64, 'e');
+    auto data = generateCompressibleData(8192);
+
+    // Store uncompressed first.
+    REQUIRE(engine->store(hash, data).has_value());
+    auto rawBefore = underlying->retrieveRaw(hash);
+    REQUIRE(rawBefore.has_value());
+    CHECK_FALSE(rawBefore.value().header.has_value());
+    CHECK(rawBefore.value().data.size() == data.size());
+
+    // compressExisting(force=true) must replace the on-disk object with compressed bytes.
+    REQUIRE(engine->compressExisting(hash, true).has_value());
+    auto rawCompressed = underlying->retrieveRaw(hash);
+    REQUIRE(rawCompressed.has_value());
+    CHECK(CompressionHeader::parse(rawCompressed.value().data).has_value());
+    CHECK(rawCompressed.value().data.size() < data.size());
+
+    auto roundTrip = engine->retrieve(hash);
+    REQUIRE(roundTrip.has_value());
+    CHECK(roundTrip.value() == data);
+
+    // decompressExisting() must replace the on-disk object back with uncompressed bytes.
+    REQUIRE(engine->decompressExisting(hash).has_value());
+    auto rawDecompressed = underlying->retrieveRaw(hash);
+    REQUIRE(rawDecompressed.has_value());
+    CHECK_FALSE(CompressionHeader::parse(rawDecompressed.value().data).has_value());
+    CHECK(rawDecompressed.value().data == data);
+}
+
 TEST_CASE_METHOD(CompressedStorageFixture, "CompressedStorageEngine statistics",
                  "[storage][compressed][stats][catch2]") {
     CompressedStorageEngine::Config config;
@@ -361,6 +399,47 @@ TEST_CASE_METHOD(CompressedStorageFixture, "CompressedStorageEngine remove",
     auto removeResult = engine->remove(hash);
     REQUIRE(removeResult.has_value());
     CHECK_FALSE(engine->exists(hash).value());
+}
+
+TEST_CASE_METHOD(CompressedStorageFixture,
+                 "storeBatchWithSizes returns exact stored sizes and reuses batch worker pool",
+                 "[storage][compressed][batch][catch2]") {
+    CompressedStorageEngine::Config config;
+    config.enableCompression = true;
+    config.compressionThreshold = 1024;
+    config.asyncCompression = false;
+
+    auto engine = std::make_unique<CompressedStorageEngine>(underlying, config);
+
+    // Run 3 consecutive multi-item batches to exercise persistent pool reuse.
+    for (int round = 0; round < 3; ++round) {
+        std::vector<std::pair<std::string, std::vector<std::byte>>> batch;
+        batch.reserve(8);
+        for (int i = 0; i < 8; ++i) {
+            std::string hash = std::format("{:064x}", round * 100 + i + 1);
+            // Mix small (uncompressed) and large compressible payloads.
+            auto data = (i % 2 == 0) ? generateCompressibleData(256)
+                                     : generateCompressibleData(4096 + i * 64);
+            batch.emplace_back(std::move(hash), std::move(data));
+        }
+
+        auto sizes = engine->storeBatchWithSizes(batch);
+        REQUIRE(sizes.size() == batch.size());
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            REQUIRE(sizes[i].has_value());
+            auto diskSize = engine->getBlockSize(batch[i].first);
+            REQUIRE(diskSize.has_value());
+            CHECK(sizes[i].value() == diskSize.value());
+            if (i % 2 == 0) {
+                CHECK(sizes[i].value() == batch[i].second.size());
+            } else {
+                CHECK(sizes[i].value() < batch[i].second.size());
+            }
+            auto roundTrip = engine->retrieve(batch[i].first);
+            REQUIRE(roundTrip.has_value());
+            CHECK(roundTrip.value() == batch[i].second);
+        }
+    }
 }
 
 TEST_CASE_METHOD(CompressedStorageFixture, "CompressedStorageEngine policy rules",
@@ -660,7 +739,7 @@ TEST_CASE("CompressedStorageEngine rejects CRC corruption when bypass environmen
     }
 }
 
-TEST_CASE("CompressedStorageEngine keeps incomplete header-shaped raw bytes unchanged",
+TEST_CASE("CompressedStorageEngine rejects truncated or extended CNRK frames as CorruptedData",
           "[storage][compressed][backend][corrupt][catch2]") {
     auto capturing = std::make_shared<CapturingStorageEngine>();
 
@@ -676,18 +755,35 @@ TEST_CASE("CompressedStorageEngine keeps incomplete header-shaped raw bytes unch
     header.uncompressedSize = 100;
     header.compressedSize = 10;
 
-    auto raw = header.serialize();
-    raw.resize(CompressionHeader::SIZE + 5, std::byte{0x5a});
-    std::string hash(64, 'f');
-    REQUIRE(capturing->store(hash, raw).has_value());
+    SECTION("truncated CNRK payload") {
+        auto raw = header.serialize();
+        raw.resize(CompressionHeader::SIZE + 5, std::byte{0x5a});
+        std::string hash(64, 'f');
+        REQUIRE(capturing->store(hash, raw).has_value());
 
-    auto rawObject = engine.retrieveRaw(hash);
-    REQUIRE(rawObject.has_value());
-    CHECK_FALSE(rawObject.value().header.has_value());
+        auto rawObject = engine.retrieveRaw(hash);
+        REQUIRE(rawObject.has_value());
+        CHECK_FALSE(rawObject.value().header.has_value());
 
-    auto readBack = engine.retrieve(hash);
-    REQUIRE(readBack.has_value());
-    CHECK((readBack.value() == raw));
+        auto readBack = engine.retrieve(hash);
+        REQUIRE_FALSE(readBack.has_value());
+        CHECK((readBack.error().code == ErrorCode::CorruptedData));
+    }
+
+    SECTION("extended CNRK payload with trailing bytes") {
+        auto raw = header.serialize();
+        raw.resize(CompressionHeader::SIZE + 14, std::byte{0x5a});
+        std::string hash(64, 'e');
+        REQUIRE(capturing->store(hash, raw).has_value());
+
+        auto rawObject = engine.retrieveRaw(hash);
+        REQUIRE(rawObject.has_value());
+        CHECK_FALSE(rawObject.value().header.has_value());
+
+        auto readBack = engine.retrieve(hash);
+        REQUIRE_FALSE(readBack.has_value());
+        CHECK((readBack.error().code == ErrorCode::CorruptedData));
+    }
 }
 
 TEST_CASE("CompressedStorageEngine stores raw bytes when compressor is unavailable",
@@ -802,4 +898,147 @@ TEST_CASE("CompressedStorageEngine triggerCompressionScan queues uncompressed ob
 
     auto uploaded2 = capturing->captured(hash2);
     CHECK((CompressionHeader::parse(uploaded2).has_value()));
+}
+
+TEST_CASE("CompressedStorageEngine fast-skips already-compressed magic headers",
+          "[storage][compressed][incompressible][hot-path][catch2]") {
+    auto capturing = std::make_shared<CapturingStorageEngine>();
+
+    CompressedStorageEngine::Config config;
+    config.enableCompression = true;
+    config.asyncCompression = false;
+    config.compressionThreshold = 64;
+    config.policyRules.neverCompressBelow = 64;
+
+    CompressedStorageEngine engine(std::static_pointer_cast<IStorageEngine>(capturing), config);
+
+    struct MagicSample {
+        const char* name;
+        std::vector<uint8_t> prefix;
+        std::size_t offset{0};
+    };
+
+    const std::vector<MagicSample> samples = {
+        {"png", {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}},
+        {"jpeg", {0xFF, 0xD8, 0xFF, 0xE0}},
+        {"gif89a", {'G', 'I', 'F', '8', '9', 'a'}},
+        {"webp", {'R', 'I', 'F', 'F', 0x00, 0x10, 0x00, 0x00, 'W', 'E', 'B', 'P'}},
+        {"zip", {'P', 'K', 0x03, 0x04}},
+        {"gzip", {0x1F, 0x8B, 0x08, 0x00}},
+        {"zstd", {0x28, 0xB5, 0x2F, 0xFD}},
+        {"xz", {0xFD, '7', 'z', 'X', 'Z', 0x00}},
+        {"bzip2", {'B', 'Z', 'h', '9'}},
+        {"lz4", {0x04, 0x22, 0x4D, 0x18}},
+        {"mp4_ftyp", {0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p'}},
+        {"ogg", {'O', 'g', 'g', 'S'}},
+        {"flac", {'f', 'L', 'a', 'C'}},
+        {"woff2", {'w', 'O', 'F', '2'}},
+        {"7z", {'7', 'z', 0xBC, 0xAF, 0x27, 0x1C}},
+        {"rar", {'R', 'a', 'r', '!'}},
+        {"cnrk_raw", {'C', 'N', 'R', 'K'}},
+    };
+
+    // Build highly repetitive payloads after each magic prefix: if Zstd were called,
+    // it would compress these from 8 KiB down to < 100 bytes. Fast-skip must leave them raw.
+    std::vector<std::pair<std::string, std::vector<std::byte>>> batchItems;
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        std::vector<std::byte> payload(8192, std::byte{0x41});
+        for (std::size_t j = 0; j < samples[i].prefix.size(); ++j) {
+            payload[samples[i].offset + j] = static_cast<std::byte>(samples[i].prefix[j]);
+        }
+
+        const auto hash = std::format("{:064x}", 0x1000 + i);
+        REQUIRE(engine.store(hash, payload).has_value());
+        const auto stored = capturing->captured(hash);
+        INFO("Format: " << samples[i].name);
+        CHECK((stored == payload));
+        CHECK_FALSE(CompressionHeader::parse(stored).has_value());
+
+        const auto roundTrip = engine.retrieve(hash);
+        REQUIRE(roundTrip.has_value());
+        CHECK((roundTrip.value() == payload));
+
+        batchItems.emplace_back(std::format("{:064x}", 0x2000 + i), payload);
+    }
+
+    // Also verify prepareBatch / storeBatch skips all incompressible items without compressing.
+    auto batchResults = engine.storeBatch(batchItems);
+    REQUIRE(batchResults.size() == batchItems.size());
+    for (std::size_t i = 0; i < batchItems.size(); ++i) {
+        REQUIRE(batchResults[i].has_value());
+        const auto stored = capturing->captured(batchItems[i].first);
+        CHECK((stored == batchItems[i].second));
+        CHECK_FALSE(CompressionHeader::parse(stored).has_value());
+    }
+
+    const auto stats = engine.getCompressionStats();
+    CHECK(stats.totalCompressedFiles.load() == 0);
+    CHECK(stats.onDemandCompressions.load() == 0);
+}
+
+TEST_CASE("CompressedStorageEngine atomic stats remain accurate under concurrent store/retrieve",
+          "[storage][compressed][stats][concurrency][catch2]") {
+    auto capturing = std::make_shared<CapturingStorageEngine>();
+
+    CompressedStorageEngine::Config config;
+    config.enableCompression = true;
+    config.asyncCompression = false;
+    config.compressionThreshold = 64;
+    config.policyRules.neverCompressBelow = 64;
+
+    CompressedStorageEngine engine(std::static_pointer_cast<IStorageEngine>(capturing), config);
+
+    constexpr std::size_t kThreads = 8;
+    constexpr std::size_t kItemsPerThread = 20;
+    constexpr std::size_t kPayloadSize = 4096;
+
+    std::vector<std::thread> workers;
+    std::atomic<std::size_t> failures{0};
+    workers.reserve(kThreads);
+
+    for (std::size_t t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            for (std::size_t i = 0; i < kItemsPerThread; ++i) {
+                std::vector<std::byte> payload(kPayloadSize,
+                                               static_cast<std::byte>((t + i) & 0x7F));
+                const auto hash = std::format("{:032x}{:032x}", t + 1, i + 1);
+                if (!engine.store(hash, payload).has_value()) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                auto retrieved = engine.retrieve(hash);
+                if (!retrieved.has_value() || retrieved.value() != payload) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                // Exercise concurrent stats snapshot reads alongside writes.
+                if (i % 5 == 0) {
+                    auto snap = engine.getCompressionStats();
+                    (void)snap.totalCompressedFiles.load();
+                }
+            }
+        });
+    }
+
+    for (auto& w : workers) {
+        w.join();
+    }
+
+    REQUIRE(failures.load() == 0);
+
+    constexpr std::size_t kTotalOps = kThreads * kItemsPerThread;
+    const auto stats = engine.getCompressionStats();
+    CHECK(stats.totalCompressedFiles.load() == kTotalOps);
+    CHECK(stats.onDemandCompressions.load() == kTotalOps);
+    CHECK(stats.totalUncompressedBytes.load() == kTotalOps * kPayloadSize);
+    CHECK(stats.totalCompressedBytes.load() > 0);
+    CHECK(stats.totalCompressedBytes.load() < stats.totalUncompressedBytes.load());
+    CHECK(stats.totalSpaceSaved.load() ==
+          stats.totalUncompressedBytes.load() - stats.totalCompressedBytes.load());
+
+    REQUIRE(stats.algorithmStats.contains(CompressionAlgorithm::Zstandard));
+    const auto& zstd = stats.algorithmStats.at(CompressionAlgorithm::Zstandard);
+    CHECK(zstd.filesCompressed.load() == kTotalOps);
+    CHECK(zstd.filesDecompressed.load() == kTotalOps);
+    CHECK(zstd.compressionErrors.load() == 0);
+    CHECK(zstd.decompressionErrors.load() == 0);
 }

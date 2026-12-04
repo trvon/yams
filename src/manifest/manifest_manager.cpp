@@ -365,20 +365,10 @@ Result<Manifest> ManifestManager::deserialize(std::span<const std::byte> data) c
             return Result<Manifest>(std::exchange(cached.value(), Manifest{}));
         }
 
-        // Try decompression if needed
-        std::vector<std::byte> processedData(data.begin(), data.end());
-        if (config_.enableCompression) {
-            auto decompressed = decompressData(data);
-            if (decompressed.has_value()) {
-                processedData.swap(decompressed.value());
-            }
-        }
-
-        const bool isBinaryManifest =
-            processedData.size() >= 4 && std::memcmp(processedData.data(), "YAMS", 4) == 0;
+        const bool isBinaryManifest = data.size() >= 4 && std::memcmp(data.data(), "YAMS", 4) == 0;
         Result<Manifest> parsed = ErrorCode::CorruptedData;
         if (isBinaryManifest) {
-            parsed = deserializeBinaryManifest(processedData, config_.maxChunksPerManifest);
+            parsed = deserializeBinaryManifest(data, config_.maxChunksPerManifest);
         }
         if (!parsed) {
             return parsed.error();

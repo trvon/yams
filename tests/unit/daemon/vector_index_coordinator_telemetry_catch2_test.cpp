@@ -238,3 +238,25 @@ TEST_CASE("snapshot: epoch is monotonic across BulkScope releases", "[coordinato
     REQUIRE(e2 == 2u);
     REQUIRE(e2 > e1);
 }
+
+TEST_CASE("requestRebuild publishes telemetry before resuming waiters",
+          "[coordinator][telemetry]") {
+    boost::asio::io_context io;
+    VectorIndexCoordinator coord(io.get_executor(), nullptr, nullptr);
+
+    VectorIndexTelemetry observedOnResume{};
+    auto fut = boost::asio::co_spawn(
+        io,
+        [&]() -> boost::asio::awaitable<void> {
+            (void)co_await coord.requestRebuild(RebuildReason::Manual);
+            observedOnResume = coord.snapshot();
+        },
+        boost::asio::use_future);
+
+    io.run();
+    fut.get();
+
+    CHECK(observedOnResume.rebuildEpoch == 1u);
+    CHECK(observedOnResume.rebuilding == false);
+    CHECK(observedOnResume.pendingReasons == 0u);
+}

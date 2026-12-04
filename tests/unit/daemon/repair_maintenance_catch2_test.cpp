@@ -6,10 +6,13 @@
 #include "../../common/test_helpers_catch2.h"
 
 #include <yams/app/services/session_service.hpp>
+#include <yams/compression/framed_payload.h>
+#include <yams/daemon/components/repair/repair_plan_builder.h>
 #include <yams/daemon/components/RepairService.h>
 #include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/components/sqlite_vacuum.h>
 #include <yams/daemon/components/StateComponent.h>
+#include <yams/manifest/manifest_manager.h>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/vector/vector_database.h>
@@ -595,4 +598,315 @@ TEST_CASE("RepairService maintenance restores missing path-tree nodes in batches
     repo.reset();
     pool->shutdown();
     yams::test::remove_sqlite_artifacts(dbPath);
+}
+
+TEST_CASE("RepairService: cleanOrphanedChunks decodes CNRK-compressed manifests and refuses on "
+          "corrupt manifests",
+          "[daemon][repair][chunks][invariants][catch2]") {
+    const auto dir = yams::test::make_temp_dir("yams_repair_chunks_cnrk_");
+    struct DirGuard {
+        fs::path path;
+        ~DirGuard() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } guard{dir};
+
+    const fs::path storageRoot = dir / "storage";
+    const fs::path objectsRoot = storageRoot / "objects";
+    const fs::path manifestsRoot = storageRoot / "manifests";
+    fs::create_directories(objectsRoot / "aa");
+    fs::create_directories(objectsRoot / "bb");
+    fs::create_directories(objectsRoot / "cc");
+    fs::create_directories(manifestsRoot / "11");
+    fs::create_directories(manifestsRoot / "22");
+
+    // Empty refs.db with valid schema (simulating refs.db drift so manifests are sole root).
+    {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open_v2((storageRoot / "refs.db").string().c_str(), &db,
+                                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+        execOrFail(db, "CREATE TABLE block_references ("
+                       "block_hash TEXT PRIMARY KEY, ref_count INTEGER NOT NULL)");
+        sqlite3_close_v2(db);
+    }
+
+    const std::string plainChunkHash = "aa" + std::string(62, '1');
+    const std::string cnrkChunkHash = "bb" + std::string(62, '2');
+    const std::string orphanChunkHash = "cc" + std::string(62, '3');
+    const std::string plainFileHash = "11" + std::string(62, 'a');
+    const std::string cnrkFileHash = "22" + std::string(62, 'b');
+
+    auto writeBytes = [](const fs::path& p, std::span<const std::byte> data) {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+        REQUIRE(out.good());
+    };
+    auto writeText = [](const fs::path& p, std::string_view text) {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        REQUIRE(out.good());
+    };
+
+    const fs::path plainChunkPath = objectsRoot / "aa" / plainChunkHash.substr(2);
+    const fs::path cnrkChunkPath = objectsRoot / "bb" / cnrkChunkHash.substr(2);
+    const fs::path orphanChunkPath = objectsRoot / "cc" / orphanChunkHash.substr(2);
+    writeText(plainChunkPath, "plain-chunk-data");
+    writeText(cnrkChunkPath, "cnrk-chunk-data");
+    writeText(orphanChunkPath, "orphan-chunk-data");
+
+    yams::manifest::ManifestManager manifests(yams::manifest::ManifestManager::Config{});
+    auto buildManifestBytes = [&](const std::string& fileHash, const std::string& chunkHash) {
+        yams::manifest::Manifest m;
+        m.version = yams::manifest::Manifest::CURRENT_VERSION;
+        m.fileHash = fileHash;
+        m.fileSize = 16;
+        m.originalName = "sample.bin";
+        m.mimeType = "application/octet-stream";
+        m.chunks.push_back(yams::manifest::ChunkRef{.hash = chunkHash, .offset = 0, .size = 16});
+        auto ser = manifests.serialize(m);
+        REQUIRE(ser.has_value());
+        return std::move(ser).value();
+    };
+
+    const auto plainManifestBytes = buildManifestBytes(plainFileHash, plainChunkHash);
+    const auto cnrkRawManifestBytes = buildManifestBytes(cnrkFileHash, cnrkChunkHash);
+    auto cnrkFramed = yams::compression::encodeFramedPayload(cnrkRawManifestBytes);
+    REQUIRE(cnrkFramed.has_value());
+
+    const fs::path plainManifestPath =
+        manifestsRoot / "11" / (plainFileHash.substr(2) + ".manifest");
+    const fs::path cnrkManifestPath = manifestsRoot / "22" / (cnrkFileHash.substr(2) + ".manifest");
+    writeBytes(plainManifestPath, plainManifestBytes);
+    writeBytes(cnrkManifestPath, cnrkFramed.value());
+
+    StateComponent state;
+    RepairServiceContext ctx{};
+    RepairService::Config cfg{};
+    cfg.dataDir = dir;
+    RepairService service(ctx, &state, []() -> std::size_t { return 0; }, cfg);
+
+    SECTION("decodes CNRK-compressed manifests, preserves referenced chunks, and deletes orphans") {
+        auto res = service.testing_cleanOrphanedChunks(false);
+        CHECK(res.failed == 0);
+        CHECK(res.succeeded == 1);
+        CHECK(fs::exists(plainChunkPath));
+        CHECK(fs::exists(cnrkChunkPath));
+        CHECK_FALSE(fs::exists(orphanChunkPath));
+    }
+
+    SECTION("refuses to delete any chunks when a CNRK manifest fails CRC verification") {
+        auto corrupted = cnrkFramed.value();
+        REQUIRE(!corrupted.empty());
+        corrupted.back() ^= std::byte{0xFF};
+        writeBytes(cnrkManifestPath, corrupted);
+
+        auto res = service.testing_cleanOrphanedChunks(false);
+        CHECK(res.failed == 1);
+        CHECK(res.succeeded == 0);
+        CHECK(res.message.find("Refused:") != std::string::npos);
+        CHECK(fs::exists(plainChunkPath));
+        CHECK(fs::exists(cnrkChunkPath));
+        CHECK(fs::exists(orphanChunkPath));
+    }
+
+    SECTION("preserves freshly written orphan chunks within the mtime grace period") {
+        // Fresh orphan chunk should be skipped when minAge is 300s.
+        auto freshRes = service.testing_cleanOrphanedChunks(false, std::chrono::seconds{300});
+        CHECK(freshRes.failed == 0);
+        CHECK(freshRes.succeeded == 0);
+        CHECK(freshRes.skipped >= 1);
+        CHECK(fs::exists(orphanChunkPath));
+
+        // Once the orphan chunk is older than minAge, it is cleaned up.
+        fs::last_write_time(orphanChunkPath, fs::file_time_type::clock::now() - 600s);
+        auto agedRes = service.testing_cleanOrphanedChunks(false, std::chrono::seconds{300});
+        CHECK(agedRes.failed == 0);
+        CHECK(agedRes.succeeded == 1);
+        CHECK_FALSE(fs::exists(orphanChunkPath));
+        CHECK(fs::exists(plainChunkPath));
+        CHECK(fs::exists(cnrkChunkPath));
+    }
+}
+
+TEST_CASE("RepairService optimizeDatabase prunes bloated refs.db audit logs and reclaims pages",
+          "[daemon][repair][maintenance][optimize][refsdb][catch2]") {
+    yams::test::TempDirGuard tmp("yams_repair_optimize_refsdb_");
+    const auto storageDir = tmp.path() / "storage";
+    fs::create_directories(storageDir);
+    const auto refsDbPath = storageDir / "refs.db";
+
+    auto queryCount = [&](const char* sql) -> std::int64_t {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open_v2(refsDbPath.string().c_str(), &db, SQLITE_OPEN_READONLY, nullptr) ==
+                SQLITE_OK);
+        sqlite3_stmt* stmt = nullptr;
+        REQUIRE(sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+        const auto val = sqlite3_column_int64(stmt, 0);
+        sqlite3_finalize(stmt);
+        sqlite3_close_v2(db);
+        return val;
+    };
+
+    {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open_v2(refsDbPath.string().c_str(), &db,
+                                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+        execOrFail(db, "PRAGMA auto_vacuum = INCREMENTAL");
+        execOrFail(db, "PRAGMA journal_mode = WAL");
+        execOrFail(db, R"(
+            CREATE TABLE block_references (
+                block_hash TEXT PRIMARY KEY,
+                ref_count INTEGER NOT NULL DEFAULT 0,
+                block_size INTEGER NOT NULL,
+                uncompressed_size INTEGER,
+                created_at INTEGER NOT NULL,
+                last_accessed INTEGER NOT NULL,
+                metadata TEXT
+            );
+            CREATE TABLE ref_transactions (
+                transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                start_timestamp INTEGER NOT NULL,
+                commit_timestamp INTEGER,
+                state TEXT NOT NULL DEFAULT 'PENDING',
+                description TEXT
+            );
+            CREATE TABLE ref_transaction_ops (
+                op_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                transaction_id INTEGER NOT NULL,
+                block_hash TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                delta INTEGER NOT NULL DEFAULT 1,
+                block_size INTEGER,
+                timestamp INTEGER NOT NULL,
+                FOREIGN KEY (transaction_id) REFERENCES ref_transactions(transaction_id)
+            );
+            CREATE TABLE ref_audit_log (
+                log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                operation TEXT NOT NULL,
+                block_hash TEXT,
+                old_value INTEGER,
+                new_value INTEGER,
+                transaction_id INTEGER,
+                details TEXT
+            );
+        )");
+        execOrFail(db, R"(
+            INSERT INTO block_references
+                (block_hash, ref_count, block_size, uncompressed_size, created_at, last_accessed)
+            VALUES ('hash_live_1', 2, 4096, 4096, 100, 100);
+            INSERT INTO ref_transactions (start_timestamp, commit_timestamp, state)
+            VALUES (100, 101, 'COMMITTED');
+            INSERT INTO ref_transaction_ops
+                (transaction_id, block_hash, operation, delta, block_size, timestamp)
+            VALUES (1, 'hash_live_1', 'INCREMENT', 1, 4096, 100);
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+            INSERT INTO ref_audit_log (timestamp, operation, block_hash, old_value, new_value, details)
+            SELECT i, 'UPDATE_REF_COUNT', 'hash_' || i, 0, 1, hex(zeroblob(2048)) FROM n;
+            PRAGMA wal_checkpoint(TRUNCATE);
+        )");
+        sqlite3_close_v2(db);
+    }
+
+    const auto sizeBefore = fileBytes(refsDbPath);
+    REQUIRE(queryCount("SELECT COUNT(*) FROM ref_audit_log") == 500);
+    REQUIRE(queryCount("SELECT COUNT(*) FROM ref_transactions") == 1);
+    REQUIRE(queryCount("SELECT COUNT(*) FROM ref_transaction_ops") == 1);
+
+    StateComponent state;
+    RepairServiceContext ctx{};
+    RepairService::Config cfg{};
+    cfg.dataDir = tmp.path();
+    RepairService service(ctx, &state, []() -> std::size_t { return 0; }, cfg);
+
+    SECTION("prunes ref_audit_log and committed ref_transactions/ops and shrinks file") {
+        RepairRequest req;
+        req.optimizeDb = true;
+        auto resp = service.executeRepair(req, {});
+        REQUIRE(resp.success);
+        REQUIRE(resp.operationResults.size() == 1);
+        CHECK(resp.operationResults[0].operation == "optimize");
+        CHECK(resp.operationResults[0].succeeded == 1);
+        CHECK(resp.operationResults[0].failed == 0);
+
+        CHECK(queryCount("SELECT COUNT(*) FROM ref_audit_log") == 0);
+        CHECK(queryCount("SELECT COUNT(*) FROM ref_transactions") == 0);
+        CHECK(queryCount("SELECT COUNT(*) FROM ref_transaction_ops") == 0);
+        CHECK(queryCount("SELECT COUNT(*) FROM block_references") == 1);
+        CHECK(queryCount("PRAGMA auto_vacuum") == 2);
+        CHECK(fileBytes(refsDbPath) < sizeBefore);
+    }
+
+    SECTION("preserves ref_transactions and ops when a PENDING transaction exists") {
+        {
+            sqlite3* db = nullptr;
+            REQUIRE(sqlite3_open_v2(refsDbPath.string().c_str(), &db, SQLITE_OPEN_READWRITE,
+                                    nullptr) == SQLITE_OK);
+            execOrFail(db, R"(
+                INSERT INTO ref_transactions (start_timestamp, state)
+                VALUES (200, 'PENDING');
+            )");
+            sqlite3_close_v2(db);
+        }
+
+        RepairRequest req;
+        req.optimizeDb = true;
+        auto resp = service.executeRepair(req, {});
+        REQUIRE(resp.success);
+        REQUIRE(resp.operationResults.size() == 1);
+        CHECK(resp.operationResults[0].succeeded == 1);
+        CHECK(resp.operationResults[0].failed == 0);
+
+        CHECK(queryCount("SELECT COUNT(*) FROM ref_audit_log") == 0);
+        CHECK(queryCount("SELECT COUNT(*) FROM ref_transactions WHERE state = 'PENDING'") == 1);
+        CHECK(queryCount("SELECT COUNT(*) FROM ref_transactions") == 2);
+        CHECK(queryCount("SELECT COUNT(*) FROM ref_transaction_ops") == 1);
+        CHECK(queryCount("SELECT COUNT(*) FROM block_references") == 1);
+        CHECK(fileBytes(refsDbPath) < sizeBefore);
+    }
+}
+
+TEST_CASE("RepairPlanBuilder tiers configure optimizeDb and dedupe correctly",
+          "[daemon][repair][plan][catch2]") {
+    repair::RepairHealthSnapshot health{};
+    health.graphIntegrityOk = false;
+    health.graphDocNodeGap = 3;
+    health.semanticNeighborEdgeGap = 5;
+
+    SECTION("buildFast keeps optimizeDb and repairDedupe disabled") {
+        auto req = repair::RepairPlanBuilder::buildFast(health);
+        CHECK(req.repairGraph);
+        CHECK_FALSE(req.optimizeDb);
+        CHECK_FALSE(req.repairDedupe);
+        CHECK(repair::RepairPlanBuilder::hasWork(req));
+    }
+
+    SECTION("buildWarm keeps optimizeDb and repairDedupe disabled") {
+        auto req = repair::RepairPlanBuilder::buildWarm(health, 3);
+        CHECK(req.repairGraph);
+        CHECK(req.repairTopology);
+        CHECK(req.repairStuckDocs);
+        CHECK(req.maxRetries == 3);
+        CHECK_FALSE(req.optimizeDb);
+        CHECK_FALSE(req.repairDedupe);
+        CHECK(repair::RepairPlanBuilder::hasWork(req));
+    }
+
+    SECTION("buildCold enables optimizeDb while keeping repairDedupe disabled") {
+        auto req = repair::RepairPlanBuilder::buildCold();
+        CHECK(req.repairOrphans);
+        CHECK(req.repairMime);
+        CHECK(req.repairDownloads);
+        CHECK(req.repairPathTree);
+        CHECK(req.repairChunks);
+        CHECK(req.repairBlockRefs);
+        CHECK(req.optimizeDb);
+        CHECK_FALSE(req.repairDedupe);
+        CHECK(repair::RepairPlanBuilder::hasWork(req));
+    }
 }

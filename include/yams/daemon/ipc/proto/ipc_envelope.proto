@@ -83,6 +83,7 @@ message GetRequest {
   bool include_content = 26;
   bool accept_compressed = 40;
   uint32 graph_limit = 27; // max related documents for show_graph (0 = default caps)
+  uint64 version = 28;     // 1-based version number (0 = unset)
 }
 
 message GetInitRequest {
@@ -165,6 +166,7 @@ message ListRequest {
   // Metadata key-value filters (e.g., pbi=PBI-080, task=hook-export)
   repeated KvPair metadata_filters = 36;
   bool match_all_metadata = 37;
+  bool latest_per_name = 38;
   string session_id = 99;
   string instance_id = 100;
 }
@@ -227,6 +229,8 @@ message AddDocumentRequest {
   bool no_embeddings = 15;
   bool wait_for_processing = 16;
   int32 wait_timeout_seconds = 17;
+  int64 ttl_seconds = 18;
+  string expect_hash = 19;
   string session_id = 99;
   string instance_id = 100;
 }
@@ -304,6 +308,7 @@ message UpdateDocumentRequest {
   bool atomic = 7;
   bool create_backup = 8;
   bool verbose = 9;
+  repeated KvPair expect_metadata = 10;
   string session_id = 99;
 }
 
@@ -363,6 +368,7 @@ message ErrorResponse {
   uint32 code = 1;
   string message = 2;
   RetryInfo retry = 3;
+  string details_json = 4;
 }
 message PongResponse { uint64 server_time_ns = 1; int64 round_trip_ms = 2; }
 
@@ -657,6 +663,7 @@ message FileVersion {
   string hash = 2;
   uint64 size = 3;
   int64 indexed_timestamp = 4;
+  int64 version = 5;
 }
 message FileHistoryResponse {
   string filepath = 1;
@@ -1140,6 +1147,7 @@ message RepairRequest {
   string embedding_model = 16;
   repeated string include_mime = 17;
   int32 max_retries = 18;
+  bool remove_corrupt = 22;
 }
 
 message RepairOperationResult {

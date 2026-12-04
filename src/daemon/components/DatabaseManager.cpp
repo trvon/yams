@@ -299,7 +299,7 @@ bool DatabaseManager::initializePools(const std::filesystem::path& dbPath) {
             return std::max<size_t>(1, hw / 2);
         }
     }();
-    size_t readPoolMin = std::min<size_t>(std::max<size_t>(2, readRecommended), 8);
+    size_t readPoolMin = std::min<size_t>(readRecommended, 2);
     size_t readPoolMax = 64;
     if (auto value = yams::config::read_env_size("YAMS_DB_POOL_MAX").value;
         value && *value >= readPoolMin) {
@@ -380,7 +380,8 @@ bool DatabaseManager::initializePools(const std::filesystem::path& dbPath) {
             readConnectionPool_.reset();
             readPool.reset();
         } else {
-            const size_t defaultPrewarm = std::min<size_t>(readCfg.maxConnections, 8);
+            const size_t defaultPrewarm =
+                std::min<size_t>(readCfg.maxConnections, readCfg.minConnections);
             prewarmReadPool(readPool, readPoolPrewarmTarget(defaultPrewarm));
             spdlog::info("[DatabaseManager] Dual DB pool mode enabled (write/work + read-only)");
         }

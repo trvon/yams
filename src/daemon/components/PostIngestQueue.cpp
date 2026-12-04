@@ -157,17 +157,31 @@ std::size_t PostIngestQueue::maxExtractionConcurrent() {
 }
 
 std::size_t PostIngestQueue::maxKgConcurrent() {
-    return static_cast<std::size_t>(TuneAdvisor::postKgConcurrent());
+    const uint32_t mask = TuneAdvisor::postIngestStageActiveMask();
+    if ((mask & (1u << static_cast<uint8_t>(TuneAdvisor::PostIngestStage::KnowledgeGraph))) == 0u) {
+        return 0;
+    }
+    // Guarantee forward progress for active KG pollers on low-budget (1-2 core) hosts;
+    // pausing KG is controlled by stagePaused_, not a 0 concurrency budget.
+    return std::max<std::size_t>(1u, static_cast<std::size_t>(TuneAdvisor::postKgConcurrent()));
 }
 
 std::size_t PostIngestQueue::maxEntityConcurrent() {
-    return static_cast<std::size_t>(TuneAdvisor::postEntityConcurrent());
+    const uint32_t mask = TuneAdvisor::postIngestStageActiveMask();
+    if ((mask & (1u << static_cast<uint8_t>(TuneAdvisor::PostIngestStage::Entity))) == 0u) {
+        return 0;
+    }
+    return std::max<std::size_t>(1u, static_cast<std::size_t>(TuneAdvisor::postEntityConcurrent()));
 }
 
 std::size_t PostIngestQueue::maxTitleConcurrent() {
+    const uint32_t mask = TuneAdvisor::postIngestStageActiveMask();
+    if ((mask & (1u << static_cast<uint8_t>(TuneAdvisor::PostIngestStage::Title))) == 0u) {
+        return 0;
+    }
     // Title extraction shares ONNX resources with embeddings, so limit concurrency
     // to allow both to run in parallel without starving each other
-    return static_cast<std::size_t>(TuneAdvisor::postTitleConcurrent());
+    return std::max<std::size_t>(1u, static_cast<std::size_t>(TuneAdvisor::postTitleConcurrent()));
 }
 
 PostIngestQueue::PostIngestQueue(
@@ -371,7 +385,13 @@ void PostIngestQueue::start() {
         return;
     }
 
-    stop_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(lifecycleMutex_);
+        stop_.store(false, std::memory_order_release);
+        for (auto& spawned : stageSpawned_) {
+            spawned.store(false, std::memory_order_release);
+        }
+    }
     refreshStageAvailability();
     logStageAvailabilitySnapshot();
     initializeGradientLimiters();
@@ -384,19 +404,41 @@ void PostIngestQueue::start() {
     }
     const bool startTitle = hasTitleExtractor();
 
-    spdlog::info("[PostIngestQueue] Spawning channelPoller coroutine...");
-    coordinator_->spawnDetached(coordinator_->makeStrand(), channelPoller());
-    if (startKg) {
+    bool spawnExtraction = false;
+    bool spawnKg = false;
+    bool spawnEntity = false;
+    bool spawnTitle = false;
+    {
+        std::lock_guard<std::mutex> lock(lifecycleMutex_);
+        if (!stop_.load(std::memory_order_acquire)) {
+            spawnExtraction = !stageSpawned_[0].exchange(true, std::memory_order_acq_rel);
+            if (startKg) {
+                spawnKg = !stageSpawned_[1].exchange(true, std::memory_order_acq_rel);
+            }
+            if (startEntity) {
+                spawnEntity = !stageSpawned_[3].exchange(true, std::memory_order_acq_rel);
+            }
+            if (startTitle) {
+                spawnTitle = !stageSpawned_[4].exchange(true, std::memory_order_acq_rel);
+            }
+        }
+    }
+
+    if (spawnExtraction) {
+        spdlog::info("[PostIngestQueue] Spawning channelPoller coroutine...");
+        coordinator_->spawnDetached(coordinator_->makeStrand(), channelPoller());
+    }
+    if (spawnKg) {
         spdlog::info("[PostIngestQueue] Spawning kgPoller coroutine...");
         coordinator_->spawnDetached(coordinator_->makeStrand(), kgPoller());
     }
-    if (startEntity) {
+    if (spawnEntity) {
         spdlog::info("[PostIngestQueue] Spawning entityPoller coroutine...");
         auto* entityCoordinator = entityCoordinator_ ? entityCoordinator_ : coordinator_;
         auto entityExec = entityCoordinator->makeStrand();
         entityCoordinator->spawnDetached(entityExec, entityPoller());
     }
-    if (startTitle) {
+    if (spawnTitle) {
         spdlog::info("[PostIngestQueue] Spawning titlePoller coroutine...");
         coordinator_->spawnDetached(coordinator_->makeStrand(), titlePoller());
     }
@@ -429,9 +471,9 @@ void PostIngestQueue::start() {
 
 void PostIngestQueue::stop() {
     {
-        // Share the KG admission lock so stop() has a strict boundary: an enqueue either
-        // linearizes before this store or observes stop_ and is rejected/accounted below.
-        std::lock_guard<std::mutex> lock(pendingKgMutex_);
+        // Share lifecycleMutex_ + pendingKgMutex_ so stop() has a strict boundary against both
+        // KG admission and late-bind poller spawning.
+        std::scoped_lock lock(lifecycleMutex_, pendingKgMutex_);
         stop_.store(true, std::memory_order_release);
     }
     cancelPendingKgJobs(true, "queue shutdown");
@@ -485,7 +527,13 @@ void PostIngestQueue::stop() {
     // clearWakeTimers() destroys the shared_ptr<steady_timer> instances.
     // This is safe only when all pollers have exited, because a suspended
     // coroutine referencing a destroyed timer will SIGSEGV.
-    startGuard_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(lifecycleMutex_);
+        for (auto& spawned : stageSpawned_) {
+            spawned.store(false, std::memory_order_release);
+        }
+        startGuard_.store(false, std::memory_order_release);
+    }
     clearWakeTimers();
 }
 
@@ -602,7 +650,23 @@ void PostIngestQueue::setEntityProviders(
     }
     refreshStageAvailability();
     if (!hadProviders && hasProviders) {
-        signalWakeTimer(Stage::Entity);
+        bool shouldSpawn = false;
+        {
+            std::lock_guard<std::mutex> lock(lifecycleMutex_);
+            if (startGuard_.load(std::memory_order_acquire) &&
+                !stop_.load(std::memory_order_acquire) && coordinator_ != nullptr) {
+                shouldSpawn = !stageSpawned_[3].exchange(true, std::memory_order_acq_rel);
+            }
+        }
+        if (shouldSpawn) {
+            spdlog::info(
+                "[PostIngestQueue] Spawning entityPoller coroutine (late provider bind)...");
+            auto* entityCoordinator = entityCoordinator_ ? entityCoordinator_ : coordinator_;
+            auto entityExec = entityCoordinator->makeStrand();
+            entityCoordinator->spawnDetached(entityExec, entityPoller());
+        } else {
+            signalWakeTimer(Stage::Entity);
+        }
     }
 
     if (!hadProviders && hasProviders && processed_.load(std::memory_order_relaxed) > 0) {
@@ -621,7 +685,21 @@ void PostIngestQueue::setTitleExtractor(search::EntityExtractionFunc extractor) 
     }
     refreshStageAvailability();
     if (!hadExtractor && hasExtractor) {
-        signalWakeTimer(Stage::Title);
+        bool shouldSpawn = false;
+        {
+            std::lock_guard<std::mutex> lock(lifecycleMutex_);
+            if (startGuard_.load(std::memory_order_acquire) &&
+                !stop_.load(std::memory_order_acquire) && coordinator_ != nullptr) {
+                shouldSpawn = !stageSpawned_[4].exchange(true, std::memory_order_acq_rel);
+            }
+        }
+        if (shouldSpawn) {
+            spdlog::info(
+                "[PostIngestQueue] Spawning titlePoller coroutine (late extractor bind)...");
+            coordinator_->spawnDetached(coordinator_->makeStrand(), titlePoller());
+        } else {
+            signalWakeTimer(Stage::Title);
+        }
     }
 }
 
@@ -1547,12 +1625,60 @@ void PostIngestQueue::processKnowledgeGraphBatch(std::vector<InternalEventBus::K
     std::vector<GraphComponent::DocumentGraphContext> contexts;
     contexts.reserve(jobs.size());
 
+    // Resolve snapshot_id and tree_root_hash for any documents belonging to a snapshot
+    std::unordered_map<int64_t, std::string> docSnapshotIds;
+    std::unordered_map<std::string, std::optional<std::string>> snapshotRootHashes;
+    if (meta_) {
+        std::vector<int64_t> docIds;
+        docIds.reserve(jobs.size());
+        for (const auto& job : jobs) {
+            if (job.documentId > 0) {
+                docIds.push_back(job.documentId);
+            }
+        }
+        if (!docIds.empty()) {
+            auto metaBatch = meta_->getMetadataForDocuments(std::span<const int64_t>(docIds));
+            if (metaBatch) {
+                for (const auto& [docId, mdMap] : metaBatch.value()) {
+                    auto it = mdMap.find("snapshot_id");
+                    if (it != mdMap.end()) {
+                        std::string sid = it->second.asString();
+                        if (!sid.empty()) {
+                            docSnapshotIds.emplace(docId, std::move(sid));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for (auto& job : jobs) {
+        std::optional<std::string> snapshotId;
+        std::optional<std::string> rootTreeHash;
+        if (job.documentId > 0) {
+            if (auto sit = docSnapshotIds.find(job.documentId); sit != docSnapshotIds.end()) {
+                snapshotId = sit->second;
+                auto rit = snapshotRootHashes.find(sit->second);
+                if (rit == snapshotRootHashes.end() && meta_) {
+                    std::optional<std::string> resolvedRoot;
+                    auto snapRes = meta_->getTreeSnapshot(sit->second);
+                    if (snapRes && snapRes.value().has_value() &&
+                        !snapRes.value()->rootTreeHash.empty()) {
+                        resolvedRoot = snapRes.value()->rootTreeHash;
+                    }
+                    rit = snapshotRootHashes.emplace(sit->second, std::move(resolvedRoot)).first;
+                }
+                if (rit != snapshotRootHashes.end()) {
+                    rootTreeHash = rit->second;
+                }
+            }
+        }
+
         GraphComponent::DocumentGraphContext ctx{
             .documentHash = std::move(job.hash),
             .filePath = std::move(job.filePath),
-            .snapshotId = std::nullopt,
-            .rootTreeHash = std::nullopt,
+            .snapshotId = std::move(snapshotId),
+            .rootTreeHash = std::move(rootTreeHash),
             .tags = std::move(job.tags),
             .documentDbId = job.documentId,
             .contentBytes = std::move(job.contentBytes),
@@ -1870,9 +1996,13 @@ boost::asio::awaitable<void> PostIngestQueue::entityPoller() {
         entityCoordinator_ ? entityCoordinator_->getExecutor() : coordinator_->getExecutor(),
         [](const InternalEventBus::EntityExtractionJob& job) { return job.hash; }, entityWakeTimer);
     cfg.batchMode = true;
+    cfg.batchLimiterPerTask = false;
     cfg.batchSizeFn = [this]() -> std::size_t {
         const std::size_t tuned = std::max<std::size_t>(1u, TuneAdvisor::postIngestBatchSize());
         return adaptiveStageBatchSize(entityQueueDepth(), tuned, 16u);
+    };
+    cfg.batchCoalesceWindowFn = [this]() {
+        return std::chrono::milliseconds(batchCoalesceMs_.load(std::memory_order_relaxed));
     };
     cfg.batchProcessFn = [this](std::vector<InternalEventBus::EntityExtractionJob>&& jobs) {
         processEntityExtractionBatch(std::move(jobs));
@@ -2194,6 +2324,15 @@ void PostIngestQueue::dispatchToTitleChannel(
             "[PostIngestQueue] Title channel full after retry, dropping async title for {}",
             hash.substr(0, 12));
         InternalEventBus::instance().incTitleDropped();
+        if (jobCopy.knowledgeGraphCompletion && !jobCopy.knowledgeGraphToken.empty() &&
+            writeCoordinator_) {
+            auto batch = std::make_unique<WriteBatch>();
+            batch->source = "PostIngestQueue::titleDispatch/dropAcknowledgement";
+            batch->ops.emplace_back(AcknowledgeKnowledgeGraphOp{
+                jobCopy.documentId, jobCopy.knowledgeGraphToken, jobCopy.knowledgeGraphCompletion});
+            enqueueWithBackpressure(*writeCoordinator_, std::move(batch),
+                                    "title+NL drop acknowledgement", stop_);
+        }
     } else {
         spdlog::debug("[PostIngestQueue] Dispatched title+NL extraction job for {}",
                       hash.substr(0, 12));
@@ -2215,9 +2354,13 @@ boost::asio::awaitable<void> PostIngestQueue::titlePoller() {
         [](const InternalEventBus::TitleExtractionJob& job) { return job.hash; }, titleWakeTimer);
     cfg.isCapableFn = [this]() -> bool { return hasTitleExtractor(); };
     cfg.batchMode = true;
+    cfg.batchLimiterPerTask = false;
     cfg.batchSizeFn = [this]() -> std::size_t {
         const std::size_t tuned = std::max<std::size_t>(1u, TuneAdvisor::postIngestBatchSize());
         return adaptiveStageBatchSize(titleQueueDepth(), tuned, 32u);
+    };
+    cfg.batchCoalesceWindowFn = [this]() {
+        return std::chrono::milliseconds(batchCoalesceMs_.load(std::memory_order_relaxed));
     };
     cfg.batchProcessFn = [this](std::vector<InternalEventBus::TitleExtractionJob>&& jobs) {
         processTitleExtractionBatch(std::move(jobs));
@@ -2231,14 +2374,63 @@ void PostIngestQueue::processTitleExtractionBatch(
     if (jobs.empty()) {
         return;
     }
+    constexpr std::size_t kMaxNlKgDocsPerWriteBatch = 8;
     std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>> pendingTitleUpdates;
     pendingTitleUpdates.reserve(jobs.size());
+    auto pendingNlKgBatch = std::make_unique<WriteBatch>();
+    pendingNlKgBatch->source = "PostIngestQueue::nlEntityKg/batch";
+    std::size_t nlKgDocsInBatch = 0;
+
+    auto flushNlKgBatch = [&]() {
+        if (!pendingNlKgBatch || pendingNlKgBatch->ops.empty()) {
+            return;
+        }
+        if (!writeCoordinator_) {
+            spdlog::warn("[PostIngestQueue] WriteCoordinator unavailable; dropping {} NL KG ops",
+                         pendingNlKgBatch->ops.size());
+            pendingNlKgBatch->ops.clear();
+            pendingNlKgBatch->extraKnowledgeGraphCompletions.clear();
+            nlKgDocsInBatch = 0;
+            return;
+        }
+        try {
+            enqueueWithBackpressure(*writeCoordinator_, std::move(pendingNlKgBatch),
+                                    "NL entity KG coalesced batch", stop_);
+        } catch (const std::exception& e) {
+            std::size_t failedDeferredEntities = 0;
+            if (pendingNlKgBatch) {
+                for (const auto& op : pendingNlKgBatch->ops) {
+                    if (const auto* deferred = std::get_if<AddDeferredDocEntitiesOp>(&op)) {
+                        failedDeferredEntities += deferred->entities.size();
+                    }
+                }
+            }
+            if (failedDeferredEntities > 0) {
+                deferredDocEntityQueueFailures_.fetch_add(failedDeferredEntities,
+                                                          std::memory_order_relaxed);
+            }
+            spdlog::warn("[PostIngestQueue] Failed to queue coalesced NL entity KG batch: {}",
+                         e.what());
+        }
+        pendingNlKgBatch = std::make_unique<WriteBatch>();
+        pendingNlKgBatch->source = "PostIngestQueue::nlEntityKg/batch";
+        nlKgDocsInBatch = 0;
+    };
+
     for (auto& job : jobs) {
+        const std::size_t opsBefore = pendingNlKgBatch->ops.size();
         processTitleExtractionStage(job.hash, job.documentId, job.textSnippet, job.fallbackTitle,
                                     job.filePath, job.language, job.mimeType, job.preserveTitle,
                                     job.knowledgeGraphToken, job.knowledgeGraphCompletion,
-                                    &pendingTitleUpdates);
+                                    &pendingTitleUpdates, pendingNlKgBatch.get());
+        if (pendingNlKgBatch->ops.size() > opsBefore) {
+            ++nlKgDocsInBatch;
+            if (nlKgDocsInBatch >= kMaxNlKgDocsPerWriteBatch) {
+                flushNlKgBatch();
+            }
+        }
     }
+    flushNlKgBatch();
     if (!pendingTitleUpdates.empty() && writeCoordinator_) {
         auto wb = std::make_unique<WriteBatch>();
         wb->source = "PostIngestQueue::titleExtraction/title";
@@ -2253,7 +2445,8 @@ void PostIngestQueue::processTitleExtractionStage(
     const std::string& fallbackTitle, const std::string& filePath, const std::string& language,
     const std::string& /*mimeType*/, bool preserveTitle, const std::string& knowledgeGraphToken,
     const std::shared_ptr<KnowledgeGraphCompletion>& knowledgeGraphCompletion,
-    std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>>* pendingTitleUpdates) {
+    std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>>* pendingTitleUpdates,
+    WriteBatch* pendingBatch) {
     const auto stageStart = std::chrono::steady_clock::now();
     struct StageTimingGuard {
         PostIngestQueue* self;
@@ -2485,15 +2678,26 @@ void PostIngestQueue::processTitleExtractionStage(
 
             const auto deferredEntityCount = graph.batch->deferredDocEntities.size();
             try {
-                auto source = "PostIngestQueue::nlEntityKg/" + graph.batch->sourceFile;
-                auto writeBatch =
-                    makeWriteBatchFromDeferredKGBatch(std::move(graph.batch), std::move(source));
-                writeBatch->knowledgeGraphDocumentId = docId;
-                writeBatch->knowledgeGraphToken = knowledgeGraphToken;
-                writeBatch->knowledgeGraphCompletionStage = KnowledgeGraphCompletionStage::TitleNl;
-                writeBatch->knowledgeGraphCompletion = knowledgeGraphCompletion;
-                enqueueWithBackpressure(*writeCoordinator_, std::move(writeBatch),
-                                        "NL entity KG batch", stop_);
+                if (pendingBatch != nullptr) {
+                    appendDeferredKGBatchOps(*pendingBatch, std::move(graph.batch));
+                    if (!knowledgeGraphToken.empty()) {
+                        pendingBatch->extraKnowledgeGraphCompletions.push_back(
+                            WriteBatch::KnowledgeGraphCompletionRecord{
+                                docId, knowledgeGraphToken, KnowledgeGraphCompletionStage::TitleNl,
+                                knowledgeGraphCompletion});
+                    }
+                } else {
+                    auto source = "PostIngestQueue::nlEntityKg/" + graph.batch->sourceFile;
+                    auto writeBatch = makeWriteBatchFromDeferredKGBatch(std::move(graph.batch),
+                                                                        std::move(source));
+                    writeBatch->knowledgeGraphDocumentId = docId;
+                    writeBatch->knowledgeGraphToken = knowledgeGraphToken;
+                    writeBatch->knowledgeGraphCompletionStage =
+                        KnowledgeGraphCompletionStage::TitleNl;
+                    writeBatch->knowledgeGraphCompletion = knowledgeGraphCompletion;
+                    enqueueWithBackpressure(*writeCoordinator_, std::move(writeBatch),
+                                            "NL entity KG batch", stop_);
+                }
                 spdlog::debug("[PostIngestQueue] Queued {} NL entities for KG from {}",
                               deltas.entities, hash.substr(0, 12));
             } catch (const std::exception& e) {
@@ -2747,7 +2951,7 @@ void PostIngestQueue::commitBatchResults(std::vector<PreparedMetadataEntry>& suc
         entries.reserve(successes.size());
 
         for (auto& prepared : successes) {
-            if (prepared.shouldDispatchKg &&
+            if (prepared.shouldDispatchKg && graphComponent_ != nullptr &&
                 knowledgeGraphEnabled_.load(std::memory_order_acquire) &&
                 prepared.knowledgeGraphToken.empty()) {
                 prepared.knowledgeGraphToken = yams::core::generateId("kg");
@@ -2853,6 +3057,18 @@ void PostIngestQueue::commitBatchResults(std::vector<PreparedMetadataEntry>& suc
     if (!failures.empty()) {
         recordTiming("commit_failures", failureWriteStart);
     }
+
+    const std::size_t completedDocs = successes.size() + failures.size();
+    if (completedDocs > 0) {
+        LexicalDeltaCommittedCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(drainCallbackMutex_);
+            cb = lexicalDeltaCommittedCallback_;
+        }
+        if (cb) {
+            cb(completedDocs);
+        }
+    }
 }
 
 PostIngestQueue::PreparedDispatchPlan
@@ -2926,12 +3142,15 @@ void PostIngestQueue::dispatchSuccesses(const std::vector<PreparedMetadataEntry>
         job.updateSemanticGraph = selectionCfg.updateSemanticGraphDuringIngest;
 
         constexpr auto kEnqueueTimeout = std::chrono::milliseconds(100);
+        constexpr uint32_t kMaxEmbedEnqueueWaits = 50u; // 5s cap to avoid starving WorkCoordinator
         uint32_t waits = 0;
+        bool pushed = false;
         const auto enqueueStart = std::chrono::steady_clock::now();
-        while (!stop_.load(std::memory_order_acquire)) {
+        while (!stop_.load(std::memory_order_acquire) && waits < kMaxEmbedEnqueueWaits) {
             // push_wait moves `job` only when it returns true.
             // NOLINTNEXTLINE(bugprone-use-after-move)
             if (embedQ->push_wait(std::move(job), kEnqueueTimeout)) {
+                pushed = true;
                 InternalEventBus::instance().incEmbedQueued(batchSize);
                 embedJobsEmitted_.fetch_add(1, std::memory_order_relaxed);
                 embedDocsEmitted_.fetch_add(batchSize, std::memory_order_relaxed);
@@ -2955,7 +3174,7 @@ void PostIngestQueue::dispatchSuccesses(const std::vector<PreparedMetadataEntry>
             }
         }
         dispatchTimings.embedEnqueue.add(std::chrono::steady_clock::now() - enqueueStart);
-        if (stop_.load(std::memory_order_acquire)) {
+        if (!pushed) {
             InternalEventBus::instance().incEmbedDropped(batchSize);
         }
         embedPreparedBatch.clear();

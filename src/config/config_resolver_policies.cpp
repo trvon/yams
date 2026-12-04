@@ -197,6 +197,8 @@ ConfigResolver::SimeonBm25Policy ConfigResolver::resolveSimeonBm25Policy() {
             if (auto it = kv.find("embeddings.simeon.bm25.router.preset");
                 it != kv.end() && !it->second.empty())
                 policy.routerPreset = it->second;
+            if (auto it = kv.find("embeddings.simeon.bm25.concept_mining.enabled"); it != kv.end())
+                policy.conceptMiningEnabled = parseTomlBool(it->second);
         }
     } catch (const std::exception& e) {
         spdlog::debug("Error reading config for simeon bm25 policy: {}", e.what());

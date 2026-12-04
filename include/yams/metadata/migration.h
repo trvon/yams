@@ -309,6 +309,14 @@ private:
     // Version 47: Rebuild v37 graph cleanup indexes left on the unguarded expression.
     static Migration rebuildUnguardedGraphCleanupIndexes();
     static Migration createGraphNamespaceIndexes();
+    // Version 49: Add optional expires_at TTL column to documents.
+    static Migration addDocumentExpiresAtColumn();
+    // Version 50: Add sort indexes on document_path_heads for top-K list pushdown.
+    static Migration addDocumentPathHeadsSortIndexes();
+    // Version 51: Convert documents_fts to contentless-delete FTS5 (drops documents_fts_content).
+    static Migration convertDocumentsFtsToContentless();
+    // Version 52: Add transparent Zstd content_blob + content_encoding columns to document_content.
+    static Migration addCompressedDocumentContentColumns();
 };
 
 /**

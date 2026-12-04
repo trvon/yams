@@ -73,6 +73,39 @@ MetadataInsertWriter::submit(BatchDocumentInsert record) {
     return future;
 }
 
+std::vector<std::future<Result<DocumentInsertOutcome>>>
+MetadataInsertWriter::submitBatch(std::vector<BatchDocumentInsert> records) {
+    std::vector<std::future<Result<DocumentInsertOutcome>>> futures;
+    if (records.empty()) {
+        return futures;
+    }
+    futures.reserve(records.size());
+
+    std::lock_guard lock(mutex_);
+    if (!accepting_) {
+        metrics_.rejectedItems.fetch_add(static_cast<std::uint64_t>(records.size()),
+                                         std::memory_order_relaxed);
+        for (std::size_t i = 0; i < records.size(); ++i) {
+            futures.push_back(readyFuture(Result<DocumentInsertOutcome>(ErrorCode::InvalidState)));
+        }
+        return futures;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    for (auto& record : records) {
+        QueueItem item;
+        item.sequence = nextSequence_++;
+        item.enqueuedAt = now;
+        item.record = std::move(record);
+        futures.push_back(item.promise.get_future());
+        queue_.push_back(std::move(item));
+    }
+    metrics_.submittedItems.fetch_add(static_cast<std::uint64_t>(records.size()),
+                                      std::memory_order_relaxed);
+    cv_.notify_one();
+    return futures;
+}
+
 std::vector<MetadataInsertWriter::QueueItem>
 MetadataInsertWriter::takeBatch(std::unique_lock<std::mutex>& lock) {
     if (queue_.empty()) {

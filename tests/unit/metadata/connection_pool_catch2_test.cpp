@@ -435,6 +435,49 @@ TEST_CASE("Connection pool shutdown while connection is leased does not crash",
     auto afterShutdown = pool.acquire(std::chrono::milliseconds(0));
     REQUIRE_FALSE(afterShutdown.has_value());
     CHECK((afterShutdown.error().code == yams::ErrorCode::InvalidState));
+
+    // The active borrower's PooledConnection must still own a live Database until released
+    // (shutdown interrupts rather than closing/freeing db_ out from under the borrower).
+    CHECK(conn.value()->isValid());
+}
+
+TEST_CASE("Connection pool return rolls back leaked raw BEGIN IMMEDIATE transactions",
+          "[metadata][connection_pool][transaction]") {
+    ConnectionPoolConfig cfg;
+    cfg.minConnections = 1;
+    cfg.maxConnections = 1;
+    cfg.enableWAL = false;
+
+    ConnectionPool pool(make_db_path("pool_raw_tx_rollback_").string(), cfg);
+    REQUIRE(pool.initialize().has_value());
+
+    {
+        auto conn = pool.acquire();
+        REQUIRE(conn.has_value());
+        REQUIRE(
+            (*conn.value())->execute("CREATE TABLE tx_probe(id INTEGER PRIMARY KEY)").has_value());
+        // Simulate repository::beginTransactionWithRetry executing BEGIN IMMEDIATE directly
+        // and returning early without an explicit ROLLBACK.
+        REQUIRE((*conn.value())->execute("BEGIN IMMEDIATE").has_value());
+        REQUIRE((*conn.value())->execute("INSERT INTO tx_probe(id) VALUES (1)").has_value());
+    }
+
+    // Re-acquiring the single connection must succeed cleanly and start a fresh transaction,
+    // with the uncommitted row rolled back.
+    {
+        auto conn = pool.acquire();
+        REQUIRE(conn.has_value());
+        REQUIRE((*conn.value())->execute("BEGIN IMMEDIATE").has_value());
+        auto stmtRes = (*conn.value())->prepare("SELECT COUNT(*) FROM tx_probe");
+        REQUIRE(stmtRes.has_value());
+        auto stepRes = stmtRes.value().step();
+        REQUIRE(stepRes.has_value());
+        REQUIRE(stepRes.value());
+        CHECK(stmtRes.value().getInt64(0) == 0);
+        REQUIRE((*conn.value())->execute("COMMIT").has_value());
+    }
+
+    pool.shutdown();
 }
 
 // ============================================================================
@@ -959,6 +1002,64 @@ TEST_CASE("Connection pool destruction does not wait out the maintenance sleep",
     pool.reset();
     const auto elapsed = std::chrono::steady_clock::now() - start;
     CHECK(elapsed < 250ms);
+
+    std::error_code ec;
+    fs::remove(dbPath, ec);
+}
+
+TEST_CASE("Connection pool releaseIdleMemory releases idle caches without breaking queries",
+          "[metadata][connection_pool][idle_memory]") {
+    const auto dbPath = make_db_path("pool_release_idle_");
+    ConnectionPoolConfig cfg;
+    cfg.minConnections = 2;
+    cfg.maxConnections = 3;
+    cfg.enableWAL = false;
+
+    ConnectionPool pool(dbPath.string(), cfg);
+    REQUIRE(pool.initialize().has_value());
+
+    // Populate and warm a connection, then return it to the idle queue.
+    {
+        auto conn = pool.acquire();
+        REQUIRE(conn.has_value());
+        REQUIRE((*conn.value())
+                    ->execute("CREATE TABLE IF NOT EXISTS idle_mem(id INTEGER PRIMARY KEY, v TEXT)")
+                    .has_value());
+        REQUIRE((*conn.value())->execute("INSERT INTO idle_mem VALUES (1, 'hello')").has_value());
+    }
+
+    // Hold one connection active while releasing idle memory: only idle connections are touched.
+    {
+        auto active = pool.acquire();
+        REQUIRE(active.has_value());
+        const auto releasedWhileOneActive = pool.releaseIdleMemory();
+        CHECK(releasedWhileOneActive >= 1u);
+        // Active connection continues serving queries normally.
+        auto stmt = (*active.value())->prepare("SELECT v FROM idle_mem WHERE id = 1");
+        REQUIRE(stmt.has_value());
+        auto stepRes = stmt.value().step();
+        REQUIRE(stepRes.has_value());
+        REQUIRE(stepRes.value());
+        CHECK(stmt.value().getString(0) == "hello");
+    }
+
+    // With all connections idle, releaseIdleMemory() releases all available connections and
+    // subsequent queries still succeed cleanly.
+    const auto releasedAllIdle = pool.releaseIdleMemory();
+    CHECK(releasedAllIdle >= cfg.minConnections);
+
+    auto after = pool.acquire();
+    REQUIRE(after.has_value());
+    auto stmt = (*after.value())->prepare("SELECT COUNT(*) FROM idle_mem");
+    REQUIRE(stmt.has_value());
+    auto stepRes = stmt.value().step();
+    REQUIRE(stepRes.has_value());
+    REQUIRE(stepRes.value());
+    CHECK(stmt.value().getInt(0) == 1);
+    after = {};
+
+    pool.shutdown();
+    CHECK(pool.releaseIdleMemory() == 0u);
 
     std::error_code ec;
     fs::remove(dbPath, ec);

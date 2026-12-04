@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 #include <cctype>
 #include <filesystem>
@@ -37,24 +38,38 @@ public:
         selector->require_option(1, 1);
         selector->add_option("target", target_, "Document hash or path to display")
             ->type_name("HASH|PATH");
-        selector->add_option("--hash", hash_, "Document hash or unambiguous hash prefix")
-            ->check(CLI::Validator(
-                [](const std::string& value) {
-                    return yams::common::looksLikePartialHashArgument(value)
-                               ? std::string{}
-                               : "Expected 6 to 64 hexadecimal characters";
-                },
-                "HASH"));
-        // Disambiguation flags: select newest/oldest when multiple matches exist
-        cmd->add_flag(
+        selector->add_option("--name", name_, "Document name or path to display");
+        auto* hashOpt =
+            selector->add_option("--hash", hash_, "Document hash or unambiguous hash prefix")
+                ->check(CLI::Validator(
+                    [](const std::string& value) {
+                        return yams::common::looksLikePartialHashArgument(value)
+                                   ? std::string{}
+                                   : "Expected 6 to 64 hexadecimal characters";
+                    },
+                    "HASH"));
+        // Disambiguation flags: select newest/oldest/specific version when multiple matches exist
+        auto* latestOpt = cmd->add_flag(
             "--latest", getLatest_,
             "Select the most recently indexed match when multiple documents share the same name");
-        cmd->add_flag(
-            "--oldest", getOldest_,
-            "Select the oldest indexed match when multiple documents share the same name");
+        auto* oldestOpt =
+            cmd->add_flag(
+                   "--oldest", getOldest_,
+                   "Select the oldest indexed match when multiple documents share the same name")
+                ->excludes(latestOpt);
+        cmd->add_option("--version", version_,
+                        "Select a specific 1-based version number of a named document")
+            ->check(CLI::PositiveNumber)
+            ->excludes(latestOpt)
+            ->excludes(oldestOpt)
+            ->excludes(hashOpt);
 
         // Add flag for raw content output
         cmd->add_flag("--raw", raw_, "Output raw content without text extraction");
+        cmd->add_flag("--json", jsonOutput_, "Output document content and metadata as JSON");
+        formatOpt_ = cmd->add_option("--format", format_, "Output format: raw, text, json")
+                         ->default_val("raw")
+                         ->check(CLI::IsMember({"raw", "text", "json"}));
         cmd->add_option("--max-bytes", maxBytes_, "Maximum content bytes to output (0: unlimited)")
             ->check(CLI::NonNegativeNumber);
         registerContentSliceOptions(*cmd, slice_);
@@ -72,7 +87,8 @@ public:
     }
 
     Result<void> execute() override {
-        OutputBudget outputBudget(std::cout, cli_ ? cli_->outputBudgetChars() : 0);
+        const bool jsonMode = jsonOutput_ || format_ == "json" || (cli_ && cli_->getJsonOutput());
+        OutputBudget outputBudget(std::cout, cli_ && !jsonMode ? cli_->outputBudgetChars() : 0);
         YAMS_ZONE_SCOPED_N("CatCommand::execute");
 
         try {
@@ -123,7 +139,17 @@ public:
                 } else {
                     content.assign(std::istreambuf_iterator<char>(file), {});
                 }
-                std::cout << sliceContent(content, slice_, maxBytes_);
+                const auto sliced = sliceContent(content, slice_, maxBytes_);
+                if (jsonMode) {
+                    nlohmann::json out{{"hash", ""},
+                                       {"name", name_},
+                                       {"content", sliced},
+                                       {"size", sliced.size()}};
+                    std::cout << out.dump(2, ' ', false, nlohmann::json::error_handler_t::replace)
+                              << '\n';
+                } else {
+                    std::cout << sliced;
+                }
                 return Result<void>();
             };
 
@@ -132,16 +158,44 @@ public:
                     return Error{ErrorCode::NotFound, "Document content not found"};
                 }
                 const auto content = sliceContent(resp.content, slice_, maxBytes_);
-                std::cout.write(content.data(), static_cast<std::streamsize>(content.size()));
-                noteOutputResult(std::cout);
+                if (jsonMode) {
+                    nlohmann::json out{{"hash", resp.hash},
+                                       {"name", resp.name.empty() ? name_ : resp.name},
+                                       {"content", content},
+                                       {"size", content.size()}};
+                    std::cout << out.dump(2, ' ', false, nlohmann::json::error_handler_t::replace)
+                              << '\n';
+                } else {
+                    std::cout.write(content.data(), static_cast<std::streamsize>(content.size()));
+                    noteOutputResult(std::cout);
+                }
                 return Result<void>();
             };
 
+            if (version_ > 0 && hashCandidate.has_value()) {
+                return Error{ErrorCode::InvalidArgument,
+                             "--version cannot be combined with a hash selector"};
+            }
+
+            const bool formatExplicit = formatOpt_ && formatOpt_->count() > 0;
+            bool effectiveRaw = raw_;
+            bool effectiveExtract = !raw_;
+            if (formatExplicit) {
+                if (format_ == "raw") {
+                    effectiveRaw = true;
+                    effectiveExtract = false;
+                } else if (format_ == "text" && !raw_) {
+                    effectiveRaw = false;
+                    effectiveExtract = true;
+                }
+            }
+
             yams::app::services::GetOptions dreq;
-            dreq.raw = raw_;
-            dreq.extract = !raw_;
+            dreq.raw = effectiveRaw;
+            dreq.extract = effectiveExtract;
             dreq.latest = getLatest_;
             dreq.oldest = getOldest_;
+            dreq.version = version_;
             dreq.maxBytes = slice_.active() ? 0 : maxBytes_;
 
             if (hashCandidate) {
@@ -162,28 +216,39 @@ public:
                 dreq.name = name_;
                 dreq.byName = true;
 
-                auto smart = rsvc.getByNameSmart(name_, getOldest_, !raw_, /*useSession=*/false,
-                                                 std::string{}, ropts);
-                if (smart) {
-                    return renderResponse(smart.value());
-                }
-                // A name that matched nothing or several documents is final; the
-                // generic by-name get would pick the newest of several matches.
-                if (!yams::cli::is_transport_failure(smart.error())) {
-                    if (smart.error().code == ErrorCode::NotFound &&
-                        std::filesystem::exists(name_)) {
-                        return catLocalFile();
+                if (version_ == 0) {
+                    const bool needExplicitGetMode =
+                        effectiveRaw || (formatExplicit && format_ == "text");
+                    auto smart = rsvc.getByNameSmart(name_, getOldest_, !needExplicitGetMode,
+                                                     /*useSession=*/false, std::string{}, ropts);
+                    if (smart) {
+                        if (!needExplicitGetMode) {
+                            return renderResponse(smart.value());
+                        }
+                        if (!smart.value().hash.empty()) {
+                            dreq.hash = smart.value().hash;
+                            dreq.byName = false;
+                        }
+                    } else if (!yams::cli::is_transport_failure(smart.error())) {
+                        // A name that matched nothing or several documents is final; the
+                        // generic by-name get would pick the newest of several matches.
+                        if (smart.error().code == ErrorCode::NotFound &&
+                            std::filesystem::exists(name_)) {
+                            return catLocalFile();
+                        }
+                        return smart.error();
+                    } else {
+                        spdlog::debug("cat: getByNameSmart transport failure ({})",
+                                      smart.error().message);
                     }
-                    return smart.error();
                 }
-                spdlog::debug("cat: getByNameSmart transport failure ({})", smart.error().message);
             } else {
                 return Error{ErrorCode::InvalidArgument, "No document specified"};
             }
 
             auto gres = rsvc.get(dreq, ropts);
             if (!gres) {
-                if (!name_.empty() && std::filesystem::exists(name_)) {
+                if (version_ == 0 && !name_.empty() && std::filesystem::exists(name_)) {
                     return catLocalFile();
                 }
                 return gres.error();
@@ -203,9 +268,13 @@ private:
     std::string target_;
     ContentSliceOptions slice_;
     std::uint64_t maxBytes_{0};
-    bool raw_ = false;       // Flag to output raw content without text extraction
+    bool raw_ = false; // Flag to output raw content without text extraction
+    CLI::Option* formatOpt_ = nullptr;
+    bool jsonOutput_ = false;
+    std::string format_ = "raw";
     bool getLatest_ = false; // When ambiguous, select newest
     bool getOldest_ = false; // When ambiguous, select oldest
+    uint64_t version_ = 0;   // 1-based version number (0 = unset)
 };
 
 // Factory function

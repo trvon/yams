@@ -48,6 +48,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -59,18 +60,26 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace yams::app::services {
 
 namespace {
 
-daemon::WriteBatchCoalescer& getVersioningCoalescer() {
-    static daemon::WriteBatchCoalescer instance("doc_svc/versioning");
-    return instance;
-}
-
 daemon::WriteBatchCoalescer& getKgSyncCoalescer() {
     static daemon::WriteBatchCoalescer instance("doc_svc/kg_sync");
     return instance;
+}
+
+std::mutex& pathVersioningMutexFor(const std::string& filePath) {
+    static constexpr std::size_t kStripes = 64;
+    static std::array<std::mutex, kStripes> stripes;
+    const std::size_t idx = std::hash<std::string>{}(filePath) % kStripes;
+    return stripes[idx];
 }
 
 } // namespace
@@ -229,22 +238,36 @@ public:
     Result<std::string> resolveToHash(const std::string& query, const ResolveOptions& opts = {}) {
         spdlog::info("[RESOLVE] Starting resolution for: '{}'", query);
 
-        // Strategy 1: FileName exact match (highest priority for --name documents)
-        if (auto hash = tryFileName(query)) {
+        const bool hasGlobWildcard =
+            query.find('*') != std::string::npos || query.find('?') != std::string::npos;
+
+        // Strategy 1: Exact path / path-head match (authoritative for logical paths and aliases
+        // tracked in document_path_heads, unless --oldest explicitly requests historical ordering)
+        if (!opts.oldest && !hasGlobWildcard) {
+            if (auto hash = tryExactPath(query)) {
+                spdlog::info("[RESOLVE] ✓ Resolved via exact path");
+                return *hash;
+            }
+        }
+
+        // Strategy 2: FileName exact match (basename lookups and --oldest ordering)
+        if (auto hash = tryFileName(query, opts)) {
             spdlog::info("[RESOLVE] ✓ Resolved via fileName exact match");
             return *hash;
         }
 
-        // Strategy 2: Tree-based lookup (PBI-053)
+        // Strategy 3: Tree-based lookup (PBI-053)
         if (auto hash = tryTreeLookup(query)) {
             spdlog::info("[RESOLVE] ✓ Resolved via path tree");
             return *hash;
         }
 
-        // Strategy 3: Exact path match
-        if (auto hash = tryExactPath(query)) {
-            spdlog::info("[RESOLVE] ✓ Resolved via exact path");
-            return *hash;
+        // Strategy 4: Exact path fallback (when --oldest skipped Strategy 1)
+        if (opts.oldest && !hasGlobWildcard) {
+            if (auto hash = tryExactPath(query)) {
+                spdlog::info("[RESOLVE] ✓ Resolved via exact path");
+                return *hash;
+            }
         }
 
         // Strategy 4: Path pattern matching (suffix/relative)
@@ -281,30 +304,78 @@ public:
     Result<std::vector<metadata::DocumentInfo>> resolveAll(const std::string& query,
                                                            const ResolveOptions& opts = {}) {
         std::vector<metadata::DocumentInfo> results;
-        std::unordered_set<std::string> seenHashes;
+        std::unordered_set<std::string> seenKeys;
 
         auto addUnique = [&](const std::vector<metadata::DocumentInfo>& docs) {
             for (const auto& doc : docs) {
-                if (seenHashes.insert(doc.sha256Hash).second) {
+                std::string key =
+                    doc.filePath.empty() ? doc.sha256Hash : (doc.filePath + '\0' + doc.sha256Hash);
+                if (seenKeys.insert(std::move(key)).second) {
                     results.push_back(doc);
                 }
             }
         };
 
-        // Try fileName match
+        const bool isPathSelector =
+            query.find('/') != std::string::npos || query.find('\\') != std::string::npos;
+
+        // Try exact fileName match even when query contains '/' so slash-qualified logical
+        // --name documents (e.g. "r19/swarm12/x") resolve symmetrically across read/update/delete.
         if (auto docs = tryFileNameAll(query); !docs.empty()) {
             addUnique(docs);
         }
 
-        // Try exact path
+        // Try exact path. An exact path selector identifies one concrete location and must not
+        // fall through to basename pattern matching that pulls in sibling paths.
         const auto exactRes = repo_.findDocumentByExactPath(query);
         if (exactRes && exactRes.value().has_value()) {
+            const bool hadFileNameMatches = !results.empty();
             std::vector<metadata::DocumentInfo> v = {exactRes.value().value()};
             addUnique(v);
+            if (!hadFileNameMatches || isPathSelector) {
+                return results;
+            }
         }
 
-        // Try path patterns
-        addUnique(tryPathPatterns(query));
+        const bool hasGlobWildcard =
+            query.find('*') != std::string::npos || query.find('?') != std::string::npos;
+        if (!results.empty() && isPathSelector && !hasGlobWildcard) {
+            return results;
+        }
+
+        // A non-glob path selector (contains '/' or '\') that missed exact lookup must not fall
+        // back to basename-only matching and hit an unrelated sibling with the same basename.
+        // Allow relative suffix matching ("%/<query>") to still locate legacy CWD-prefixed rows.
+        if (!isPathSelector || hasGlobWildcard) {
+            addUnique(tryPathPatterns(query));
+        } else {
+            std::string normalizedQuery = query;
+            std::replace(normalizedQuery.begin(), normalizedQuery.end(), '\\', '/');
+            if (!normalizedQuery.empty() && normalizedQuery.front() != '/') {
+                if (auto suffixRes =
+                        metadata::queryDocumentsByPattern(repo_, "%/" + normalizedQuery);
+                    suffixRes && !suffixRes.value().empty()) {
+                    const std::string requiredSuffix = "/" + normalizedQuery;
+                    std::vector<metadata::DocumentInfo> exactSuffixMatches;
+                    exactSuffixMatches.reserve(suffixRes.value().size());
+                    for (const auto& doc : suffixRes.value()) {
+                        std::string docPath = doc.filePath;
+                        std::replace(docPath.begin(), docPath.end(), '\\', '/');
+                        const bool matchesPath =
+                            doc.fileName == query || docPath == normalizedQuery ||
+                            (docPath.size() >= requiredSuffix.size() &&
+                             docPath.compare(docPath.size() - requiredSuffix.size(),
+                                             requiredSuffix.size(), requiredSuffix) == 0);
+                        if (matchesPath) {
+                            exactSuffixMatches.push_back(doc);
+                        }
+                    }
+                    if (!exactSuffixMatches.empty()) {
+                        addUnique(exactSuffixMatches);
+                    }
+                }
+            }
+        }
 
         // Try hash prefix if requested
         if (opts.tryHashPrefix && query.size() != 64 &&
@@ -322,12 +393,25 @@ public:
 private:
     // Strategy implementations
 
-    std::optional<std::string> tryFileName(const std::string& name) {
-        metadata::DocumentQueryOptions opts;
-        opts.fileName = name;
-        opts.limit = 1;
-        auto res = repo_.queryDocuments(opts);
+    std::optional<std::string> tryFileName(const std::string& name, const ResolveOptions& opts) {
+        metadata::DocumentQueryOptions qopts;
+        qopts.fileName = name;
+        qopts.currentPathsOnly = true;
+        qopts.orderByIndexedDesc = !opts.oldest;
+        auto res = repo_.queryDocuments(qopts);
+        if (!res || res.value().empty()) {
+            qopts.currentPathsOnly = false;
+            res = repo_.queryDocuments(qopts);
+        }
         if (res && !res.value().empty()) {
+            if (res.value().size() == 1) {
+                return res.value()[0].sha256Hash;
+            }
+            auto matches = res.value();
+            auto selected = selectFromMultiple(matches, opts);
+            if (selected) {
+                return selected.value();
+            }
             return res.value()[0].sha256Hash;
         }
         return std::nullopt;
@@ -336,7 +420,13 @@ private:
     std::vector<metadata::DocumentInfo> tryFileNameAll(const std::string& name) {
         metadata::DocumentQueryOptions opts;
         opts.fileName = name;
+        opts.currentPathsOnly = true;
         auto res = repo_.queryDocuments(opts);
+        if (res && !res.value().empty()) {
+            return res.value();
+        }
+        opts.currentPathsOnly = false;
+        res = repo_.queryDocuments(opts);
         if (res) {
             return res.value();
         }
@@ -383,23 +473,29 @@ private:
         }
 
         std::vector<std::string> patterns;
-        std::filesystem::path inputPath(name);
+        const bool isPathSelector =
+            name.find('/') != std::string::npos || name.find('\\') != std::string::npos;
+        std::string normalizedName = name;
+        std::replace(normalizedName.begin(), normalizedName.end(), '\\', '/');
+        std::filesystem::path inputPath(normalizedName);
         std::string basename = inputPath.filename().string();
 
-        // Basename with path prefix (for filename-only queries)
-        if (!basename.empty() && name.find('/') == std::string::npos &&
-            name.find('\\') == std::string::npos) {
+        // Basename patterns strictly for queries without path separators so sibling paths
+        // (e.g. a/x vs b/x) are never accidentally matched or deleted.
+        if (!isPathSelector && !basename.empty()) {
             patterns.push_back("%/" + basename);
+            if (basename != name) {
+                patterns.push_back(basename);
+            }
         }
 
-        // Just basename if different from input
-        if (!basename.empty() && basename != name) {
-            patterns.push_back(basename);
-        }
-
-        // Full path as suffix
-        if (name.find('/') != std::string::npos || name.find('\\') != std::string::npos) {
-            patterns.push_back("%" + name);
+        // Full path as suffix (for legacy CWD-prefixed rows like "<old_cwd>/r19/swarm12/x")
+        if (isPathSelector && !normalizedName.empty()) {
+            if (normalizedName.front() == '/') {
+                patterns.push_back("%" + normalizedName);
+            } else {
+                patterns.push_back("%/" + normalizedName);
+            }
         }
 
         // For absolute paths, try progressive suffix patterns
@@ -423,6 +519,22 @@ private:
             auto res = metadata::queryDocumentsByPattern(repo_, pattern);
             if (res) {
                 for (auto& doc : res.value()) {
+                    if (isPathSelector) {
+                        std::string docPath = doc.filePath;
+                        std::replace(docPath.begin(), docPath.end(), '\\', '/');
+                        const std::string requiredSuffix =
+                            (!normalizedName.empty() && normalizedName.front() == '/')
+                                ? normalizedName
+                                : ("/" + normalizedName);
+                        const bool matchesPath =
+                            doc.fileName == name || docPath == normalizedName ||
+                            (docPath.size() >= requiredSuffix.size() &&
+                             docPath.compare(docPath.size() - requiredSuffix.size(),
+                                             requiredSuffix.size(), requiredSuffix) == 0);
+                        if (!matchesPath) {
+                            continue;
+                        }
+                    }
                     if (seenHashes.insert(doc.sha256Hash).second) {
                         allMatches.push_back(std::move(doc));
                     }
@@ -449,8 +561,11 @@ private:
 
         std::sort(matches.begin(), matches.end(),
                   [&opts](const metadata::DocumentInfo& a, const metadata::DocumentInfo& b) {
-                      return opts.oldest ? (a.indexedTime < b.indexedTime)
-                                         : (a.indexedTime > b.indexedTime);
+                      if (a.indexedTime != b.indexedTime) {
+                          return opts.oldest ? (a.indexedTime < b.indexedTime)
+                                             : (a.indexedTime > b.indexedTime);
+                      }
+                      return opts.oldest ? (a.id < b.id) : (a.id > b.id);
                   });
 
         spdlog::info("[RESOLVE] ✓ Selected {}: {} (indexed: {})", strategy, matches[0].fileName,
@@ -543,10 +658,16 @@ inline std::string makeTempFilePathFor(const std::string& name) {
     std::string safe = name;
 #ifdef _WIN32
     std::replace(safe.begin(), safe.end(), '\\', '_');
+    const auto pid = static_cast<unsigned long long>(_getpid());
+#else
+    const auto pid = static_cast<unsigned long long>(getpid());
 #endif
     std::replace(safe.begin(), safe.end(), '/', '_');
     auto now = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-    fs::path tmp = tmpDir / (safe + "." + std::to_string(now) + ".yams.tmp");
+    static std::atomic<uint64_t> tempSeq{0};
+    const uint64_t seq = tempSeq.fetch_add(1, std::memory_order_relaxed);
+    fs::path tmp = tmpDir / (safe + "." + std::to_string(pid) + "." + std::to_string(now) + "." +
+                             std::to_string(seq) + ".yams.tmp");
     return tmp.string();
 }
 
@@ -686,6 +807,13 @@ buildDocumentInfo(const StoreDocumentRequest& req, const std::string& usePath,
     // When content is provided directly, use the logical name as the canonical path so
     // tree indexing and session diffs work for raw-text documents too.
     if (!req.path.empty()) {
+        std::error_code canonEc;
+        if (!p.is_absolute() && std::filesystem::exists(p, canonEc) && !canonEc) {
+            auto canonical = std::filesystem::weakly_canonical(p, canonEc);
+            if (!canonEc && !canonical.empty()) {
+                p = std::move(canonical);
+            }
+        }
         info.filePath = p.string();
         // Use explicit name if provided, otherwise derive from path
         if (!req.name.empty()) {
@@ -707,61 +835,66 @@ buildDocumentInfo(const StoreDocumentRequest& req, const std::string& usePath,
     info.fileSize = static_cast<int64_t>(
         std::filesystem::exists(p, ec) ? std::filesystem::file_size(p, ec) : req.content.size());
     info.sha256Hash = hash;
-    // Detect MIME when not provided or generic
+    // Detect MIME when not provided or generic (unless --no-auto-mime is requested)
     info.mimeType = !req.mimeType.empty() ? req.mimeType : "";
-    if (info.mimeType.empty() || info.mimeType == "application/octet-stream") {
-        bool triedDetection = false;
-        if (!info.fileExtension.empty()) {
-            info.mimeType =
-                yams::detection::FileTypeDetector::getMimeTypeFromExtension(info.fileExtension);
-            if (!info.mimeType.empty() && info.mimeType != "application/octet-stream") {
-                triedDetection = true;
+    if (!req.disableAutoMime) {
+        if (info.mimeType.empty() || info.mimeType == "application/octet-stream") {
+            bool triedDetection = false;
+            if (!info.fileExtension.empty()) {
+                info.mimeType =
+                    yams::detection::FileTypeDetector::getMimeTypeFromExtension(info.fileExtension);
+                if (!info.mimeType.empty() && info.mimeType != "application/octet-stream") {
+                    triedDetection = true;
+                }
+            }
+            if (!triedDetection) {
+                try {
+                    (void)yams::detection::FileTypeDetector::initializeWithMagicNumbers();
+                    auto& det = yams::detection::FileTypeDetector::instance();
+                    if (auto sig = det.detectFromFile(p)) {
+                        if (!sig.value().mimeType.empty())
+                            info.mimeType = sig.value().mimeType;
+                    }
+                    if (info.mimeType.empty()) {
+                        const auto& extForMime = info.fileExtension.empty() ? p.extension().string()
+                                                                            : info.fileExtension;
+                        info.mimeType =
+                            yams::detection::FileTypeDetector::getMimeTypeFromExtension(extForMime);
+                    }
+                } catch (const std::exception& e) {
+                    spdlog::debug("MIME file detection failed for {}: {}; using fallback",
+                                  p.string(), e.what());
+                } catch (...) {
+                    spdlog::debug("MIME file detection failed for {}; using fallback", p.string());
+                }
             }
         }
-        if (!triedDetection) {
-            try {
-                (void)yams::detection::FileTypeDetector::initializeWithMagicNumbers();
-                auto& det = yams::detection::FileTypeDetector::instance();
-                if (auto sig = det.detectFromFile(p)) {
-                    if (!sig.value().mimeType.empty())
+        if (info.mimeType.empty() || info.mimeType == "application/octet-stream") {
+            // For extensionless inline content, sniff the provided bytes instead of
+            // assuming everything piped on stdin is text.
+            if (!req.content.empty() && info.fileExtension.empty()) {
+                try {
+                    (void)yams::detection::FileTypeDetector::initializeWithMagicNumbers();
+                    auto& det = yams::detection::FileTypeDetector::instance();
+                    auto bytes = std::as_bytes(std::span(req.content.data(), req.content.size()));
+                    if (auto sig = det.detectFromBuffer(bytes)) {
                         info.mimeType = sig.value().mimeType;
+                    }
+                } catch (const std::exception& e) {
+                    spdlog::debug(
+                        "MIME buffer detection failed for {}: {}; retaining binary fallback",
+                        req.name, e.what());
+                    info.mimeType = "application/octet-stream";
+                } catch (...) {
+                    spdlog::debug("MIME buffer detection failed for {}; retaining binary fallback",
+                                  req.name);
+                    info.mimeType = "application/octet-stream";
                 }
-                if (info.mimeType.empty()) {
-                    const auto& extForMime =
-                        info.fileExtension.empty() ? p.extension().string() : info.fileExtension;
-                    info.mimeType =
-                        yams::detection::FileTypeDetector::getMimeTypeFromExtension(extForMime);
-                }
-            } catch (const std::exception& e) {
-                spdlog::debug("MIME file detection failed for {}: {}; using fallback", p.string(),
-                              e.what());
-            } catch (...) {
-                spdlog::debug("MIME file detection failed for {}; using fallback", p.string());
-            }
+            } else if (info.mimeType.empty())
+                info.mimeType = "application/octet-stream";
         }
-    }
-    if (info.mimeType.empty() || info.mimeType == "application/octet-stream") {
-        // For extensionless inline content, sniff the provided bytes instead of
-        // assuming everything piped on stdin is text.
-        if (!req.content.empty() && info.fileExtension.empty()) {
-            try {
-                (void)yams::detection::FileTypeDetector::initializeWithMagicNumbers();
-                auto& det = yams::detection::FileTypeDetector::instance();
-                auto bytes = std::as_bytes(std::span(req.content.data(), req.content.size()));
-                if (auto sig = det.detectFromBuffer(bytes)) {
-                    info.mimeType = sig.value().mimeType;
-                }
-            } catch (const std::exception& e) {
-                spdlog::debug("MIME buffer detection failed for {}: {}; retaining binary fallback",
-                              req.name, e.what());
-                info.mimeType = "application/octet-stream";
-            } catch (...) {
-                spdlog::debug("MIME buffer detection failed for {}; retaining binary fallback",
-                              req.name);
-                info.mimeType = "application/octet-stream";
-            }
-        } else if (info.mimeType.empty())
-            info.mimeType = "application/octet-stream";
+    } else if (info.mimeType.empty()) {
+        info.mimeType = "application/octet-stream";
     }
 
     // Clean up temp file after MIME detection (needs the file to exist)
@@ -776,6 +909,9 @@ buildDocumentInfo(const StoreDocumentRequest& req, const std::string& usePath,
     info.createdTime = now_s;
     info.modifiedTime = now_s;
     info.indexedTime = now_s;
+    if (req.ttlSeconds.has_value() && *req.ttlSeconds > 0) {
+        info.expiresAt = now_s + seconds{*req.ttlSeconds};
+    }
     info.contentExtracted = isTextMime(info.mimeType) && !req.skipInlineContentIndexing;
     info.extractionStatus = info.contentExtracted ? metadata::ExtractionStatus::Success
                                                   : metadata::ExtractionStatus::Pending;
@@ -815,10 +951,12 @@ private:
     using SnippetPreviewCache = std::unordered_map<int64_t, std::string>;
 
     static void addUniqueDeleteTargets(std::vector<DeleteTarget>& targets,
-                                       std::unordered_set<std::string>& seenHashes,
+                                       std::unordered_set<std::string>& seenKeys,
                                        const std::vector<metadata::DocumentInfo>& docs) {
         for (const auto& doc : docs) {
-            if (seenHashes.insert(doc.sha256Hash).second) {
+            std::string key =
+                doc.filePath.empty() ? doc.sha256Hash : (doc.filePath + '\0' + doc.sha256Hash);
+            if (seenKeys.insert(std::move(key)).second) {
                 DeleteTarget target;
                 target.doc = doc;
                 target.hash = doc.sha256Hash;
@@ -869,9 +1007,31 @@ private:
             return std::vector<DeleteTarget>{std::move(target)};
         }
 
+        if (req.exactPathOnly) {
+            if (req.name.empty()) {
+                return std::vector<DeleteTarget>{};
+            }
+            auto document = ctx_.metadataRepo->findDocumentByExactPath(req.name);
+            if (!document) {
+                return document.error();
+            }
+            auto& currentDocument = document.value();
+            if (!currentDocument) {
+                return Error{ErrorCode::NotFound, "Document path not indexed: " + req.name};
+            }
+            DeleteTarget target;
+            target.doc = std::move(*currentDocument);
+            target.hash = target.doc->sha256Hash;
+            target.name = target.doc->filePath;
+            return std::vector<DeleteTarget>{std::move(target)};
+        }
+
         DocumentResolver<metadata::IMetadataRepository> resolver(*ctx_.metadataRepo);
         DocumentResolver<metadata::IMetadataRepository>::ResolveOptions resolveOpts;
-        resolveOpts.tryHashPrefix = true;
+        // Hash-prefix matching is only enabled for explicit req.hash selectors above, never for
+        // req.name / req.names (which could accidentally match a document whose hex hash starts
+        // with a short filename).
+        resolveOpts.tryHashPrefix = false;
 
         std::vector<DeleteTarget> targets;
         std::unordered_set<std::string> seenHashes;
@@ -936,6 +1096,9 @@ private:
         }
 
         if (ctx_.kgStore) {
+            // documents_fts is a contentless_delete=1 FTS5 virtual table and does not cascade
+            // when deleteDocumentGraphData runs DELETE FROM documents WHERE id = ?.
+            (void)ctx_.metadataRepo->removeFromIndex(doc.id);
             auto cleanupResult =
                 ctx_.kgStore->deleteDocumentGraphData({{.documentHash = doc.sha256Hash,
                                                         .sourceFile = doc.filePath,
@@ -961,7 +1124,7 @@ private:
             r.error = "Failed to verify metadata deletion: " + lingering.error().message;
             return false;
         }
-        if (lingering.value().has_value()) {
+        if (lingering.value().has_value() && lingering.value()->id == doc.id) {
             auto retryDelete = ctx_.metadataRepo->deleteDocument(lingering.value()->id);
             if (!retryDelete) {
                 r.errorCode = retryDelete.error().code;
@@ -1367,12 +1530,48 @@ private:
             }
         }
 
+        sortListDocuments(docs, req);
+    }
+
+    static bool isListSortDescending(const ListDocumentsRequest& req) {
+        bool desc = (req.sortOrder != "asc");
+        if (req.reverse) {
+            desc = !desc;
+        }
+        return desc;
+    }
+
+    static void sortListDocuments(std::vector<metadata::DocumentInfo>& docs,
+                                  const ListDocumentsRequest& req) {
+        const bool desc = isListSortDescending(req);
         if (req.sortBy == "name") {
-            std::sort(docs.begin(), docs.end(),
-                      [](const auto& a, const auto& b) { return a.fileName < b.fileName; });
-            if (req.sortOrder == "desc") {
-                std::reverse(docs.begin(), docs.end());
-            }
+            std::sort(docs.begin(), docs.end(), [desc](const auto& a, const auto& b) {
+                if (a.fileName != b.fileName) {
+                    return desc ? (a.fileName > b.fileName) : (a.fileName < b.fileName);
+                }
+                return a.id < b.id;
+            });
+        } else if (req.sortBy == "size") {
+            std::sort(docs.begin(), docs.end(), [desc](const auto& a, const auto& b) {
+                if (a.fileSize != b.fileSize) {
+                    return desc ? (a.fileSize > b.fileSize) : (a.fileSize < b.fileSize);
+                }
+                return a.fileName < b.fileName;
+            });
+        } else if (req.sortBy == "hash") {
+            std::sort(docs.begin(), docs.end(), [desc](const auto& a, const auto& b) {
+                if (a.sha256Hash != b.sha256Hash) {
+                    return desc ? (a.sha256Hash > b.sha256Hash) : (a.sha256Hash < b.sha256Hash);
+                }
+                return a.fileName < b.fileName;
+            });
+        } else if (req.sortBy == "date" || req.sortBy == "indexed" || req.sortBy.empty()) {
+            std::sort(docs.begin(), docs.end(), [desc](const auto& a, const auto& b) {
+                if (a.indexedTime != b.indexedTime) {
+                    return desc ? (a.indexedTime > b.indexedTime) : (a.indexedTime < b.indexedTime);
+                }
+                return a.id < b.id;
+            });
         }
     }
 
@@ -1407,6 +1606,8 @@ private:
     DocumentEntry buildHydratedListEntry(const ListDocumentsRequest& req,
                                          const metadata::DocumentInfo& doc,
                                          const MetadataCache& metadataCache,
+                                         const std::optional<MetadataMap>* prefetchedPathMetadata,
+                                         bool pathMetadataFetchFailed,
                                          const SnippetPreviewCache& snippetPreviewCache,
                                          bool snippetFetchFailed) {
         DocumentEntry entry = makeBaseListEntry(doc);
@@ -1416,18 +1617,26 @@ private:
         }
         MetadataMap locationMetadata;
         if (req.showMetadata || req.showTags) {
-            auto location = ctx_.metadataRepo->getDocumentPathMetadata(doc.filePath, doc.id);
-            if (location) {
-                auto& pathMetadata = location.value();
-                if (pathMetadata) {
-                    locationMetadata = std::move(*pathMetadata);
-                    cachedMetadata = &locationMetadata;
-                }
-            } else {
+            if (pathMetadataFetchFailed) {
                 // Never leak a sibling location's metadata after a failed lookup.
                 cachedMetadata = nullptr;
-                spdlog::debug("Failed to hydrate path metadata for {}: {}", doc.filePath,
-                              location.error().message);
+            } else if (prefetchedPathMetadata) {
+                if (*prefetchedPathMetadata) {
+                    cachedMetadata = &(**prefetchedPathMetadata);
+                }
+            } else {
+                auto location = ctx_.metadataRepo->getDocumentPathMetadata(doc.filePath, doc.id);
+                if (location) {
+                    auto& pathMetadata = location.value();
+                    if (pathMetadata) {
+                        locationMetadata = std::move(*pathMetadata);
+                        cachedMetadata = &locationMetadata;
+                    }
+                } else {
+                    cachedMetadata = nullptr;
+                    spdlog::debug("Failed to hydrate path metadata for {}: {}", doc.filePath,
+                                  location.error().message);
+                }
             }
         }
 
@@ -1485,6 +1694,15 @@ public:
         }
         std::string usePath = std::move(input.value().usePath);
         std::optional<std::filesystem::path> tmpToRemove = std::move(input.value().tmpToRemove);
+        struct TempInputGuard {
+            std::optional<std::filesystem::path>* path;
+            ~TempInputGuard() {
+                if (path && path->has_value()) {
+                    std::error_code ec;
+                    std::filesystem::remove(**path, ec);
+                }
+            }
+        } tmpGuard{&tmpToRemove};
 
         const auto contentStoreStart = std::chrono::steady_clock::now();
         auto storeRes = ctx_.store->store(usePath, md);
@@ -1514,6 +1732,7 @@ public:
             const auto metadataPrepareStart = std::chrono::steady_clock::now();
             auto now = std::chrono::system_clock::now();
             auto info = buildDocumentInfo(req, usePath, out.hash, tmpToRemove, now);
+            tmpToRemove.reset();
 
             auto tagPairs = buildMetadataTagPairs(md);
             auto snapshotRecord = buildIngestSnapshotRecord(req, info, snapshotId, now);
@@ -1527,34 +1746,85 @@ public:
             // deadlock-free even when store() runs on the daemon io_context.
             metadata::MetadataOpScope metadataScope("app_store_document");
             const auto repoInsertStart = std::chrono::steady_clock::now();
-            if (!ctx_.metadataInsertWriter) {
-                return Error{ErrorCode::InternalError,
-                             "metadata insert writer unavailable in AppContext"};
-            }
-            metadata::BatchDocumentInsert insertRecord{.info = info,
-                                                       .tags = tagPairs,
-                                                       .snapshot = std::move(snapshotRecord),
-                                                       .updatePathTreeInTransaction =
-                                                           req.combineMetadataPathTree,
-                                                       .initializePathSeriesInTransaction = true};
-            auto ins = ctx_.metadataInsertWriter->submit(std::move(insertRecord)).get();
-            recordDocumentStorePhase("metadata_insert", repoInsertStart);
-            if (!ins)
-                return ins.error();
-            if (ins) {
-                const int64_t docId = ins.value().documentId;
-                out.documentId = docId;
-
-                if (!ins.value().pathSeriesInitialized) {
-                    applyStoreVersioning(info, docId);
+            const bool useCas = req.expectHash.has_value() && !req.expectHash->empty();
+            if (useCas) {
+                Result<int64_t> casIns =
+                    Error{ErrorCode::InternalError, "CAS metadata insert did not run"};
+                {
+                    // Serialize CAS head check + insert against concurrent non-CAS versioning
+                    // and path-head updates on the same logical path.
+                    std::lock_guard<std::mutex> pathLock(pathVersioningMutexFor(info.filePath));
+                    casIns = ctx_.metadataRepo->insertDocumentWithMetadataCas(
+                        info, tagPairs, *req.expectHash, &snapshotRecord,
+                        req.combineMetadataPathTree,
+                        /*initializePathSeriesInTransaction=*/true);
                 }
+                recordDocumentStorePhase("metadata_insert", repoInsertStart);
+                if (!casIns) {
+                    if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                        (void)ctx_.store->remove(out.hash);
+                    }
+                    return casIns.error();
+                }
+                const int64_t docId = casIns.value();
+                out.documentId = docId;
                 applyStorePathTree(req, info, docId);
                 syncStoreKnowledgeGraph(info, snapshotId);
-                auto pathStored = ctx_.metadataRepo->recordDocumentPath(info, docId, tagPairs);
-                if (!pathStored)
-                    return pathStored.error();
                 enqueueStoreFuzzyTerms(info);
                 applyStoreInlineContentIndex(req, info, docId, usePath);
+            } else {
+                if (!ctx_.metadataInsertWriter) {
+                    if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                        (void)ctx_.store->remove(out.hash);
+                    }
+                    return Error{ErrorCode::InternalError,
+                                 "metadata insert writer unavailable in AppContext"};
+                }
+                metadata::BatchDocumentInsert insertRecord{
+                    .info = info,
+                    .tags = tagPairs,
+                    .snapshot = std::move(snapshotRecord),
+                    .updatePathTreeInTransaction = req.combineMetadataPathTree,
+                    .initializePathSeriesInTransaction = true};
+                auto ins = ctx_.metadataInsertWriter->submit(std::move(insertRecord)).get();
+                recordDocumentStorePhase("metadata_insert", repoInsertStart);
+                if (!ins) {
+                    if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                        (void)ctx_.store->remove(out.hash);
+                    }
+                    return ins.error();
+                }
+                if (ins) {
+                    const int64_t docId = ins.value().documentId;
+                    out.documentId = docId;
+
+                    {
+                        // Serialize non-CAS head read, version metadata update, and path head
+                        // update per logical path so concurrent stores cannot interleave and
+                        // produce duplicate version numbers or duplicate is_latest=true rows.
+                        std::lock_guard<std::mutex> pathLock(pathVersioningMutexFor(info.filePath));
+                        if (!ins.value().pathSeriesInitialized) {
+                            applyStoreVersioning(info, docId, ins.value().insertedNewDocument);
+                        }
+                        auto pathStored =
+                            ctx_.metadataRepo->recordDocumentPath(info, docId, tagPairs);
+                        if (!pathStored) {
+                            if (ins.value().insertedNewDocument) {
+                                if (auto deleted = ctx_.metadataRepo->deleteDocument(docId);
+                                    deleted) {
+                                    if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                                        (void)ctx_.store->remove(out.hash);
+                                    }
+                                }
+                            }
+                            return pathStored.error();
+                        }
+                    }
+                    applyStorePathTree(req, info, docId);
+                    syncStoreKnowledgeGraph(info, snapshotId);
+                    enqueueStoreFuzzyTerms(info);
+                    applyStoreInlineContentIndex(req, info, docId, usePath);
+                }
             }
         }
 
@@ -1644,15 +1914,15 @@ public:
 
         struct PendingMetadata {
             std::size_t requestIndex{0};
-            std::chrono::steady_clock::time_point insertStartedAt;
             metadata::DocumentInfo info;
             std::string snapshotId;
             std::string usePath;
             std::vector<std::pair<std::string, metadata::MetadataValue>> pathMetadata;
-            std::future<Result<metadata::DocumentInsertOutcome>> future;
         };
         std::vector<PendingMetadata> pendingMetadata;
         pendingMetadata.reserve(prepared.size());
+        std::vector<metadata::BatchDocumentInsert> insertRecords;
+        insertRecords.reserve(prepared.size());
 
         metadata::MetadataOpScope metadataScope("app_store_document_batch");
         for (std::size_t i = 0; i < prepared.size(); ++i) {
@@ -1692,21 +1962,28 @@ public:
                 buildIngestSnapshotRecord(requests[item.requestIndex], info, item.snapshotId, now);
             recordDocumentStorePhase("metadata_prepare", metadataPrepareStart);
 
-            metadata::BatchDocumentInsert insertRecord{
+            insertRecords.push_back(metadata::BatchDocumentInsert{
                 .info = info,
                 .tags = tagPairs,
                 .snapshot = std::move(snapshotRecord),
                 .updatePathTreeInTransaction = requests[item.requestIndex].combineMetadataPathTree,
-                .initializePathSeriesInTransaction = true};
-            const auto insertStartedAt = std::chrono::steady_clock::now();
-            auto future = ctx_.metadataInsertWriter->submit(std::move(insertRecord));
+                .initializePathSeriesInTransaction = true});
             pendingMetadata.push_back({.requestIndex = item.requestIndex,
-                                       .insertStartedAt = insertStartedAt,
                                        .info = std::move(info),
                                        .snapshotId = item.snapshotId,
                                        .usePath = item.usePath,
-                                       .pathMetadata = std::move(tagPairs),
-                                       .future = std::move(future)});
+                                       .pathMetadata = std::move(tagPairs)});
+        }
+
+        const auto insertStartedAt = std::chrono::steady_clock::now();
+        std::vector<Result<metadata::DocumentInsertOutcome>> insertedResults;
+        if (!insertRecords.empty()) {
+            auto futures = ctx_.metadataInsertWriter->submitBatch(std::move(insertRecords));
+            insertedResults.reserve(futures.size());
+            for (auto& fut : futures) {
+                insertedResults.push_back(fut.get());
+            }
+            recordDocumentStorePhase("metadata_insert", insertStartedAt);
         }
 
         std::vector<std::string> batchFuzzyTerms;
@@ -1723,11 +2000,12 @@ public:
         pendingPathRecords.reserve(pendingMetadata.size());
         std::vector<std::pair<const metadata::DocumentInfo*, int64_t>> pendingPathTreeRecords;
         pendingPathTreeRecords.reserve(pendingMetadata.size());
+        std::vector<std::pair<const metadata::DocumentInfo*, std::string>> pendingKgSyncs;
+        pendingKgSyncs.reserve(pendingMetadata.size());
 
         for (std::size_t idx = 0; idx < pendingMetadata.size(); ++idx) {
             auto& pending = pendingMetadata[idx];
-            auto inserted = pending.future.get();
-            recordDocumentStorePhase("metadata_insert", pending.insertStartedAt);
+            const auto& inserted = insertedResults[idx];
             if (!inserted) {
                 spdlog::warn("Batch metadata insert failed for {}: {}", pending.info.filePath,
                              inserted.error().message);
@@ -1747,14 +2025,37 @@ public:
             auto& response = outcome->value();
             response.documentId = inserted.value().documentId;
             const auto& request = requests[pending.requestIndex];
+            bool pathRecordedInline = false;
             if (!inserted.value().pathSeriesInitialized) {
-                applyStoreVersioning(pending.info, response.documentId);
+                std::lock_guard<std::mutex> pathLock(pathVersioningMutexFor(pending.info.filePath));
+                applyStoreVersioning(pending.info, response.documentId,
+                                     inserted.value().insertedNewDocument);
+                auto pathRes = ctx_.metadataRepo->recordDocumentPath(
+                    pending.info, response.documentId, pending.pathMetadata);
+                if (!pathRes) {
+                    outcomes[pending.requestIndex] = pathRes.error();
+                    continue;
+                }
+                pathRecordedInline = true;
             }
             if (!request.combineMetadataPathTree) {
                 pendingPathTreeRecords.emplace_back(&pending.info, response.documentId);
             }
-            syncStoreKnowledgeGraph(pending.info, pending.snapshotId);
-            pendingPathRecords.push_back({idx, response.documentId});
+            pendingKgSyncs.emplace_back(&pending.info, pending.snapshotId);
+            if (pathRecordedInline) {
+                auto documentTerms = collectDocumentTermsForFuzzySearch(pending.info);
+                batchFuzzyTerms.insert(batchFuzzyTerms.end(),
+                                       std::make_move_iterator(documentTerms.begin()),
+                                       std::make_move_iterator(documentTerms.end()));
+                applyStoreInlineContentIndex(request, pending.info, response.documentId,
+                                             pending.usePath);
+            } else {
+                pendingPathRecords.push_back({idx, response.documentId});
+            }
+        }
+
+        if (!pendingKgSyncs.empty()) {
+            syncStoreKnowledgeGraphBatch(pendingKgSyncs);
         }
 
         if (!pendingPathTreeRecords.empty()) {
@@ -1822,109 +2123,78 @@ public:
 
     // --- store() side-effect helpers (behavior-preserving extractions) ---
 
-    void applyStoreVersioning(const metadata::DocumentInfo& info, int64_t docId) {
+    void applyStoreVersioning(const metadata::DocumentInfo& info, int64_t docId,
+                              bool insertedNewDocument = true) {
         const auto canonical = ctx_.metadataRepo->getDocument(docId);
         if (!canonical || !canonical.value() || canonical.value()->filePath != info.filePath) {
             // An alias has its own head/revision; never rewrite the canonical
-            // content row's series on behalf of a sibling location.
+            // content row's series on behalf of a sibling location. Still clear
+            // is_latest on any prior canonical row of info.filePath (whether live
+            // or previously retired), so the series has no stale is_latest=true row
+            // while its head points to an alias.
+            int64_t clearedPriorId = 0;
+            if (const auto priorDoc = ctx_.metadataRepo->findDocumentByExactPath(info.filePath);
+                priorDoc && priorDoc.value().has_value() && priorDoc.value()->id != docId) {
+                const auto priorCanon = ctx_.metadataRepo->getDocument(priorDoc.value()->id);
+                if (priorCanon && priorCanon.value() &&
+                    priorCanon.value()->filePath == info.filePath) {
+                    clearedPriorId = priorDoc.value()->id;
+                    (void)ctx_.metadataRepo->setMetadata(clearedPriorId, "is_latest",
+                                                         metadata::MetadataValue(false));
+                }
+            }
+            metadata::DocumentQueryOptions seriesOpts;
+            seriesOpts.metadataFilters.emplace_back("series_key", info.filePath);
+            seriesOpts.currentPathsOnly = false;
+            if (auto seriesDocs = ctx_.metadataRepo->queryDocuments(seriesOpts);
+                seriesDocs && !seriesDocs.value().empty()) {
+                std::vector<int64_t> ids;
+                ids.reserve(seriesDocs.value().size());
+                for (const auto& d : seriesDocs.value()) {
+                    if (d.id != docId && d.id != clearedPriorId) {
+                        ids.push_back(d.id);
+                    }
+                }
+                if (!ids.empty()) {
+                    if (auto metaMap = ctx_.metadataRepo->getMetadataForDocuments(ids); metaMap) {
+                        std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>>
+                            staleClears;
+                        for (const auto& [candId, kv] : metaMap.value()) {
+                            if (const auto it = kv.find("is_latest");
+                                it != kv.end() &&
+                                (it->second.asBoolean() || it->second.asString() == "true")) {
+                                staleClears.emplace_back(candId, "is_latest",
+                                                         metadata::MetadataValue(false));
+                            }
+                        }
+                        if (!staleClears.empty()) {
+                            (void)ctx_.metadataRepo->setMetadataBatch(staleClears);
+                        }
+                    }
+                }
+            }
             return;
         }
-        // Legacy content-row path-series versioning (best-effort).
+        // Legacy content-row path-series versioning (best-effort, synchronous so immediate
+        // post-store reads like `yams list <name>` and `--version N` see consistent metadata).
         const auto versioningStart = std::chrono::steady_clock::now();
         try {
-            auto* writeCoord = getWriteCoordinator();
-            if (writeCoord) {
-                int64_t maxVersion = 0;
-                std::optional<int64_t> prevLatestId;
-                const auto priorDoc = ctx_.metadataRepo->findDocumentByExactPath(info.filePath);
-                if (priorDoc && priorDoc.value().has_value()) {
-                    const auto& prior = priorDoc.value().value();
-                    if (prior.sha256Hash != info.sha256Hash) {
-                        prevLatestId = prior.id;
-                        const auto verRes = ctx_.metadataRepo->getMetadata(prior.id, "version");
-                        if (verRes && verRes.value().has_value()) {
-                            try {
-                                maxVersion = verRes.value().value().asInteger();
-                            } catch (const std::exception& ex) {
-                                spdlog::debug("Ignoring invalid prior version metadata for {}: {}",
-                                              prior.id, ex.what());
-                            } catch (...) {
-                                spdlog::debug("Ignoring invalid prior version metadata for {}",
-                                              prior.id);
-                            }
-                        }
-                    }
+            const auto priorDoc = ctx_.metadataRepo->findDocumentByExactPath(info.filePath);
+            if (priorDoc && priorDoc.value().has_value()) {
+                const auto& prior = priorDoc.value().value();
+                if (prior.sha256Hash != info.sha256Hash) {
+                    const auto priorCanon = ctx_.metadataRepo->getDocument(prior.id);
+                    const bool priorIsCanonical = priorCanon && priorCanon.value() &&
+                                                  priorCanon.value()->filePath == info.filePath;
+                    metadata::applyPathSeriesVersioning(
+                        *ctx_.metadataRepo, info.filePath, docId,
+                        priorIsCanonical ? std::optional<metadata::DocumentInfo>(prior)
+                                         : std::nullopt,
+                        insertedNewDocument);
                 }
-                if (!prevLatestId.has_value()) {
-                    auto prevListRes =
-                        metadata::queryDocumentsByPattern(*ctx_.metadataRepo, info.filePath);
-                    if (prevListRes) {
-                        for (const auto& d : prevListRes.value()) {
-                            if (d.id == docId)
-                                continue;
-                            const auto latestRes =
-                                ctx_.metadataRepo->getMetadata(d.id, "is_latest");
-                            if (latestRes && latestRes.value().has_value() &&
-                                latestRes.value().value().asBoolean()) {
-                                prevLatestId = d.id;
-                            }
-                            const auto verRes = ctx_.metadataRepo->getMetadata(d.id, "version");
-                            if (verRes && verRes.value().has_value()) {
-                                try {
-                                    int64_t v = verRes.value().value().asInteger();
-                                    if (v > maxVersion)
-                                        maxVersion = v;
-                                } catch (const std::exception& ex) {
-                                    spdlog::debug("Ignoring invalid candidate version "
-                                                  "metadata for {}: {}",
-                                                  d.id, ex.what());
-                                } catch (...) {
-                                    spdlog::debug("Ignoring invalid candidate version "
-                                                  "metadata for {}",
-                                                  d.id);
-                                }
-                            }
-                            if (prevLatestId.has_value())
-                                break;
-                        }
-                    }
-                }
-
-                int64_t newVersion = prevLatestId.has_value() ? maxVersion + 1 : 1;
-
-                auto& vc = getVersioningCoalescer();
-                if (prevLatestId.has_value()) {
-                    vc.addOp(daemon::SetMetadataBatchOp{{{*prevLatestId, "is_latest",
-                                                          metadata::MetadataValue(false)}}},
-                             *writeCoord);
-
-                    metadata::DocumentRelationship rel;
-                    rel.parentId = *prevLatestId;
-                    rel.childId = docId;
-                    rel.relationshipType = metadata::RelationshipType::VersionOf;
-                    rel.createdTime =
-                        std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
-                    vc.addOp(daemon::InsertRelationshipOp{std::move(rel)}, *writeCoord);
-                }
-
-                vc.addOp(
-                    daemon::SetMetadataBatchOp{
-                        {{docId, "version", metadata::MetadataValue(newVersion)},
-                         {docId, "is_latest", metadata::MetadataValue(true)},
-                         {docId, "series_key", metadata::MetadataValue(info.filePath)}}},
-                    *writeCoord);
             } else {
-                const auto priorDoc = ctx_.metadataRepo->findDocumentByExactPath(info.filePath);
-                if (priorDoc && priorDoc.value().has_value()) {
-                    const auto& prior = priorDoc.value().value();
-                    if (prior.sha256Hash != info.sha256Hash) {
-                        metadata::applyPathSeriesVersioning(*ctx_.metadataRepo, info.filePath,
-                                                            docId, prior);
-                    }
-                } else {
-                    metadata::applyPathSeriesVersioning(*ctx_.metadataRepo, info.filePath, docId,
-                                                        std::nullopt);
-                }
+                metadata::applyPathSeriesVersioning(*ctx_.metadataRepo, info.filePath, docId,
+                                                    std::nullopt, insertedNewDocument);
             }
         } catch (const std::exception& ex) {
             spdlog::debug("Failed to update versioning metadata for {}: {}", info.filePath,
@@ -2085,6 +2355,112 @@ public:
         recordDocumentStorePhase("kg_sync", kgSyncStart);
     }
 
+    void syncStoreKnowledgeGraphBatch(
+        const std::vector<std::pair<const metadata::DocumentInfo*, std::string>>& items) {
+        if (!ctx_.kgStore || items.empty()) {
+            return;
+        }
+        const auto kgSyncStart = std::chrono::steady_clock::now();
+        auto* writeCoord = getWriteCoordinator();
+        if (!writeCoord) {
+            for (const auto& [infoPtr, snapshotId] : items) {
+                if (infoPtr) {
+                    syncStoreKnowledgeGraph(*infoPtr, snapshotId);
+                }
+            }
+            return;
+        }
+
+        try {
+            std::vector<metadata::KGNode> allNodes;
+            allNodes.reserve(items.size() * 4);
+            std::vector<daemon::DeferredEdgeOp> allEdges;
+            allEdges.reserve(items.size() * 2);
+
+            for (const auto& [infoPtr, snapshotId] : items) {
+                if (!infoPtr) {
+                    continue;
+                }
+                const auto& info = *infoPtr;
+                const bool versionUnchanged = pathVersionUnchanged(info);
+
+                std::string blobNodeKey = std::string("blob:") + info.sha256Hash;
+                std::string docNodeKey = std::string("doc:") + info.sha256Hash;
+                std::string snapshotPathKey =
+                    std::string("path:") + snapshotId + ":" + info.filePath;
+                std::string logicalPathKey = std::string("path:logical:") + info.filePath;
+
+                metadata::KGNode blobNode;
+                blobNode.nodeKey = blobNodeKey;
+                blobNode.label = std::string(info.sha256Hash).substr(0, 16) + "...";
+                blobNode.type = "blob";
+                allNodes.push_back(std::move(blobNode));
+
+                metadata::KGNode docNode;
+                docNode.nodeKey = docNodeKey;
+                docNode.label = info.filePath;
+                docNode.type = "document";
+                allNodes.push_back(std::move(docNode));
+
+                if (!versionUnchanged) {
+                    metadata::KGNode snapshotPathNode;
+                    snapshotPathNode.nodeKey = snapshotPathKey;
+                    snapshotPathNode.label = info.filePath;
+                    snapshotPathNode.type = "path";
+                    snapshotPathNode.properties = std::string("{\"snapshot_id\":\"") + snapshotId +
+                                                  "\",\"path\":\"" + info.filePath +
+                                                  "\",\"is_directory\":false}";
+                    allNodes.push_back(std::move(snapshotPathNode));
+                }
+
+                metadata::KGNode logicalPathNode;
+                logicalPathNode.nodeKey = logicalPathKey;
+                logicalPathNode.label = info.filePath;
+                logicalPathNode.type = "path";
+                logicalPathNode.properties = std::string("{\"path\":\"") + info.filePath +
+                                             "\",\"is_directory\":false,\"logical\":true}";
+                allNodes.push_back(std::move(logicalPathNode));
+
+                if (!versionUnchanged) {
+                    daemon::DeferredEdgeOp pathVerEdge;
+                    pathVerEdge.srcNodeKey = logicalPathKey;
+                    pathVerEdge.dstNodeKey = snapshotPathKey;
+                    pathVerEdge.relation = "path_version";
+                    allEdges.push_back(std::move(pathVerEdge));
+
+                    daemon::DeferredEdgeOp hasVerEdge;
+                    hasVerEdge.srcNodeKey = snapshotPathKey;
+                    hasVerEdge.dstNodeKey = blobNodeKey;
+                    hasVerEdge.relation = "has_version";
+                    hasVerEdge.properties = "{\"diff_id\":0}";
+                    allEdges.push_back(std::move(hasVerEdge));
+                }
+            }
+
+            if (!allNodes.empty() || !allEdges.empty()) {
+                auto batch = std::make_unique<daemon::WriteBatch>();
+                batch->source = "doc_svc/kg_sync";
+                if (!allNodes.empty()) {
+                    batch->ops.emplace_back(daemon::UpsertNodesOp{std::move(allNodes)});
+                }
+                if (!allEdges.empty()) {
+                    batch->ops.emplace_back(daemon::AddDeferredEdgesOp{std::move(allEdges)});
+                }
+                if (!writeCoord->tryEnqueue(batch)) {
+                    for (const auto& [infoPtr, snapshotId] : items) {
+                        if (infoPtr) {
+                            syncStoreKnowledgeGraph(*infoPtr, snapshotId);
+                        }
+                    }
+                    return;
+                }
+            }
+        } catch (const std::exception& ex) {
+            spdlog::warn("Exception batch-syncing KG ({} docs): {}", items.size(), ex.what());
+        }
+        recordDocumentStorePhase("kg_sync", kgSyncStart);
+    }
+
     daemon::WriteCoordinator* getWriteCoordinator() const {
         return ctx_.writeCoordinatorProvider ? ctx_.writeCoordinatorProvider() : nullptr;
     }
@@ -2114,6 +2490,7 @@ public:
         if (!req.skipInlineContentIndexing && isTextMime(info.mimeType)) {
             std::string extractedText;
             std::string extractionMethod;
+            bool readOk = true;
             if (!req.content.empty()) {
                 extractedText = req.content;
                 extractionMethod = "inline_store_sync";
@@ -2124,12 +2501,25 @@ public:
                     oss << ifs.rdbuf();
                     extractedText = oss.str();
                     extractionMethod = "text_store_sync";
+                } else {
+                    readOk = false;
                 }
             }
-            if (!extractedText.empty()) {
-                (void)ingest::persist_content_and_index(*ctx_.metadataRepo, docId, info.fileName,
-                                                        extractedText, info.mimeType,
-                                                        extractionMethod);
+            bool indexedOk = readOk;
+            if (readOk && !extractedText.empty()) {
+                auto persistRes = ingest::persist_content_and_index(
+                    *ctx_.metadataRepo, docId, info.fileName, extractedText, info.mimeType,
+                    extractionMethod);
+                if (!persistRes) {
+                    indexedOk = false;
+                    spdlog::warn("Inline FTS5 indexing failed for doc {} ({}): {}; downgrading to "
+                                 "Pending",
+                                 docId, info.fileName, persistRes.error().message);
+                }
+            }
+            if (!indexedOk && ctx_.metadataRepo) {
+                (void)ctx_.metadataRepo->updateDocumentExtractionStatus(
+                    docId, false, metadata::ExtractionStatus::Pending, "inline_index_failed");
             }
         }
         recordDocumentStorePhase("inline_content_index", inlineContentStart);
@@ -2176,12 +2566,25 @@ public:
         // If name is provided but no hash, resolve name to hash first
         std::string resolvedHash = normalizeHashInput(req.hash);
         if (!req.name.empty() && req.hash.empty()) {
-            auto resolveResult = resolveNameToHash(req.name, req.oldest);
-            if (!resolveResult) {
-                return Error{ErrorCode::NotFound, "Document not found with name: " + req.name};
+            if (req.version > 0) {
+                if (!ctx_.metadataRepo) {
+                    return Error{ErrorCode::NotInitialized,
+                                 "Metadata repository not available for version resolution"};
+                }
+                auto resolveResult = metadata::resolveDocumentVersionHash(
+                    *ctx_.metadataRepo, req.name, static_cast<int64_t>(req.version));
+                if (!resolveResult) {
+                    return resolveResult.error();
+                }
+                resolvedHash = normalizeHashInput(resolveResult.value());
+            } else {
+                auto resolveResult = resolveNameToHash(req.name, req.oldest);
+                if (!resolveResult) {
+                    return Error{ErrorCode::NotFound, "Document not found with name: " + req.name};
+                }
+                resolvedHash = resolveResult.value();
+                resolvedHash = normalizeHashInput(resolvedHash);
             }
-            resolvedHash = resolveResult.value();
-            resolvedHash = normalizeHashInput(resolvedHash);
         }
 
         // Resolve hash (handle partial hashes)
@@ -2334,24 +2737,71 @@ public:
         // Retrieve actual content from CAS (compressed storage) - the source of truth
         if (req.includeContent) {
             if (req.acceptCompressed) {
-                auto bytesResult = ctx_.store->retrieveBytes(resolvedHash);
-                if (!bytesResult) {
-                    if (doc.size == 0) {
-                        doc.content.emplace();
-                        markUncompressed(doc, 0);
+                bool handled = false;
+                if (auto rawResult = ctx_.store->retrieveRaw(resolvedHash); rawResult) {
+                    auto raw = std::move(rawResult.value());
+                    std::optional<compression::CompressionHeader> header = raw.header;
+                    if (!header && raw.data.size() >= compression::CompressionHeader::SIZE) {
+                        if (auto parsed = compression::CompressionHeader::parse(
+                                std::span<const std::byte>(raw.data.data(), raw.data.size()));
+                            parsed) {
+                            header = parsed.value();
+                        }
+                    }
+
+                    if (header) {
+                        const auto& hdr = *header;
+                        const bool exactFrameSize =
+                            hdr.compressedSize <= std::numeric_limits<std::size_t>::max() -
+                                                      compression::CompressionHeader::SIZE &&
+                            compression::CompressionHeader::SIZE +
+                                    static_cast<std::size_t>(hdr.compressedSize) ==
+                                raw.data.size();
+                        const bool isPassthroughZstd =
+                            hdr.validate() && hdr.flags == 0 &&
+                            static_cast<compression::CompressionAlgorithm>(hdr.algorithm) ==
+                                compression::CompressionAlgorithm::Zstandard &&
+                            exactFrameSize;
+                        if (isPassthroughZstd) {
+                            doc.content.emplace(reinterpret_cast<const char*>(raw.data.data()),
+                                                raw.data.size());
+                            applyCompressionMetadata(doc, hdr);
+                            handled = true;
+                        }
                     } else {
-                        return Error{bytesResult.error().code, "Document content not found"};
+                        // Direct single-chunk uncompressed object: encode once without re-reading.
+                        auto payloadResult = makeCompressedPayload(
+                            std::span<const std::byte>(raw.data.data(), raw.data.size()));
+                        if (!payloadResult) {
+                            return payloadResult.error();
+                        }
+                        auto payload = std::move(payloadResult.value());
+                        doc.content.emplace(std::move(payload.blob));
+                        applyCompressionMetadata(doc, payload.header);
+                        handled = true;
                     }
-                } else {
-                    auto data = std::move(bytesResult.value());
-                    auto payloadResult =
-                        makeCompressedPayload(std::span<const std::byte>(data.data(), data.size()));
-                    if (!payloadResult) {
-                        return payloadResult.error();
+                }
+
+                if (!handled) {
+                    auto bytesResult = ctx_.store->retrieveBytes(resolvedHash);
+                    if (!bytesResult) {
+                        if (doc.size == 0) {
+                            doc.content.emplace();
+                            markUncompressed(doc, 0);
+                        } else {
+                            return Error{bytesResult.error().code, "Document content not found"};
+                        }
+                    } else {
+                        auto data = std::move(bytesResult.value());
+                        auto payloadResult = makeCompressedPayload(
+                            std::span<const std::byte>(data.data(), data.size()));
+                        if (!payloadResult) {
+                            return payloadResult.error();
+                        }
+                        auto payload = std::move(payloadResult.value());
+                        doc.content.emplace(std::move(payload.blob));
+                        applyCompressionMetadata(doc, payload.header);
                     }
-                    auto payload = std::move(payloadResult.value());
-                    doc.content.emplace(std::move(payload.blob));
-                    applyCompressionMetadata(doc, payload.header);
                 }
             } else {
                 auto bytesResult = ctx_.store->retrieveBytes(resolvedHash);
@@ -2728,6 +3178,7 @@ public:
 
         metadata::DocumentQueryOptions queryOpts;
         queryOpts.usePathLocations = true;
+        queryOpts.currentPathsOnly = req.latestPerName;
         queryOpts.limit = req.limit > 0 ? req.limit : 0;
         if (req.recent && *req.recent > 0)
             queryOpts.limit =
@@ -2765,6 +3216,13 @@ public:
                     return applied.error();
                 }
             }
+            if (req.changes && !queryOpts.changedSince.has_value()) {
+                const std::string window = req.changeWindow.empty() ? "24h" : req.changeWindow;
+                if (auto applied = bound(window, "change-window", queryOpts.changedSince);
+                    !applied) {
+                    return applied.error();
+                }
+            }
         }
         queryOpts.pathsOnly = req.pathsOnly;
 
@@ -2793,10 +3251,27 @@ public:
         requestMetadataFilters.insert(requestMetadataFilters.end(), req.metadataFilters.begin(),
                                       req.metadataFilters.end());
 
+        const bool sortDesc = isListSortDescending(req);
+        bool needsInMemorySort = false;
         if (req.sortBy == "name") {
-            queryOpts.orderByNameAsc = (req.sortOrder != "desc");
+            if (!sortDesc) {
+                queryOpts.orderByNameAsc = true;
+            } else {
+                needsInMemorySort = true;
+            }
+        } else if (req.sortBy == "size" || req.sortBy == "hash") {
+            needsInMemorySort = true;
         } else {
-            queryOpts.orderByIndexedDesc = (req.sortOrder != "asc");
+            if (sortDesc) {
+                queryOpts.orderByIndexedDesc = true;
+            } else {
+                needsInMemorySort = true;
+            }
+        }
+
+        if (needsInMemorySort) {
+            queryOpts.limit = 0;
+            queryOpts.offset = 0;
         }
 
         bool useFallback = false;
@@ -2871,7 +3346,29 @@ public:
                        docs.end());
         }
 
-        const auto totalFound = usedQuery ? totalFoundApprox : docs.size();
+        if (usedQuery && needsInMemorySort) {
+            sortListDocuments(docs, req);
+            usedQuery = false;
+        }
+
+        std::size_t totalFound = usedQuery ? totalFoundApprox : docs.size();
+        if (usedQuery) {
+            if (queryOpts.limit > 0 || queryOpts.offset > 0) {
+                auto countOpts = queryOpts;
+                countOpts.limit = 0;
+                countOpts.offset = 0;
+                countOpts.orderByIndexedDesc = false;
+                countOpts.orderByNameAsc = false;
+                countOpts.orderByIdAsc = false;
+                if (auto countRes = ctx_.metadataRepo->countDocuments(countOpts); countRes) {
+                    totalFound = static_cast<std::size_t>(std::max<int64_t>(0, countRes.value()));
+                } else {
+                    totalFound = static_cast<std::size_t>(std::max(0, req.offset)) + docs.size();
+                }
+            } else {
+                totalFound = docs.size();
+            }
+        }
 
         // Pagination: offset, limit
         std::vector<metadata::DocumentInfo> page;
@@ -2881,9 +3378,14 @@ public:
             const auto startIndex = static_cast<std::size_t>(std::max(0, req.offset));
             if (startIndex < docs.size()) {
                 const auto remaining = docs.size() - startIndex;
+                int effectiveLimit = req.limit > 0 ? req.limit : 0;
+                if (req.recent && *req.recent > 0) {
+                    effectiveLimit =
+                        effectiveLimit > 0 ? std::min(effectiveLimit, *req.recent) : *req.recent;
+                }
                 const auto pageSize =
-                    req.limit > 0
-                        ? std::min<std::size_t>(static_cast<std::size_t>(req.limit), remaining)
+                    effectiveLimit > 0
+                        ? std::min<std::size_t>(static_cast<std::size_t>(effectiveLimit), remaining)
                         : remaining;
                 page.reserve(pageSize);
                 for (std::size_t index = 0; index < pageSize; ++index) {
@@ -2895,6 +3397,8 @@ public:
         ListDocumentsResponse out;
         out.totalFound = totalFound;
         out.count = page.size();
+        out.hasMore =
+            (static_cast<std::size_t>(std::max(0, req.offset)) + page.size()) < out.totalFound;
         out.sortBy = req.sortBy;
         out.sortOrder = req.sortOrder;
         if (!req.pattern.empty())
@@ -2932,10 +3436,29 @@ public:
         }
         const std::vector<int64_t> docIds = collectDocumentIds(page);
         MetadataCache metadataCache;
+        std::vector<std::optional<MetadataMap>> pathMetadataCache;
+        bool hasPrefetchedPathMetadata = false;
+        bool pathMetadataFetchFailed = false;
         if (wantsMetadata) {
             metadataCache = hydrateListMetadata(docIds);
             if (listCanceled()) {
                 return canceledError();
+            }
+            if (ctx_.metadataRepo && !page.empty()) {
+                std::vector<std::pair<std::string, int64_t>> pathKeys;
+                pathKeys.reserve(page.size());
+                for (const auto& doc : page) {
+                    pathKeys.emplace_back(doc.filePath, doc.id);
+                }
+                auto batchLoc = ctx_.metadataRepo->getDocumentPathMetadataBatch(pathKeys);
+                if (batchLoc) {
+                    pathMetadataCache = std::move(batchLoc).value();
+                    hasPrefetchedPathMetadata = (pathMetadataCache.size() == page.size());
+                } else {
+                    pathMetadataFetchFailed = true;
+                    spdlog::debug("Failed to batch-hydrate path metadata ({} docs): {}",
+                                  page.size(), batchLoc.error().message);
+                }
             }
         }
 
@@ -2950,8 +3473,10 @@ public:
             }
         }
 
-        auto buildEntryForDoc = [&](const metadata::DocumentInfo& doc) -> DocumentEntry {
-            return buildHydratedListEntry(req, doc, metadataCache, snippetPreviewCache,
+        auto buildEntryAt = [&](size_t idx) -> DocumentEntry {
+            const auto* pathMetaPtr = hasPrefetchedPathMetadata ? &pathMetadataCache[idx] : nullptr;
+            return buildHydratedListEntry(req, page[idx], metadataCache, pathMetaPtr,
+                                          pathMetadataFetchFailed, snippetPreviewCache,
                                           snippetFetchFailed);
         };
 
@@ -2964,7 +3489,7 @@ public:
             size_t workers = concurrencyOverride.value_or(
                 std::max<size_t>(1, std::thread::hardware_concurrency()));
             workers = std::min(workers, page.size() > 0 ? page.size() : size_t{1});
-            auto buildOne = [&](size_t i) { tmp[i] = buildEntryForDoc(page[i]); };
+            auto buildOne = [&](size_t i) { tmp[i] = buildEntryAt(i); };
             std::vector<std::thread> ths;
             ths.reserve(workers);
             for (size_t t = 0; t < workers; ++t) {
@@ -2986,11 +3511,11 @@ public:
                 out.documents.push_back(std::move(tmp[i]));
             }
         } else {
-            for (const auto& d : page) {
+            for (size_t i = 0; i < page.size(); ++i) {
                 if (listCanceled()) {
                     return canceledError();
                 }
-                out.documents.push_back(buildEntryForDoc(d));
+                out.documents.push_back(buildEntryAt(i));
             }
         }
 
@@ -3085,6 +3610,7 @@ public:
 
         std::size_t count = 0;
         std::vector<std::string> errors;
+        bool pathMetadataSyncedInCas = false;
 
         std::unordered_set<std::string> currentTagSet;
         if (!req.removeTags.empty()) {
@@ -3094,7 +3620,7 @@ public:
             }
         }
 
-        if (req.atomic) {
+        if (req.atomic || !req.expectMetadata.empty()) {
             std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>> metadataEntries;
             metadataEntries.reserve(static_cast<std::size_t>(
                 req.keyValues.size() + req.pairs.size() + req.addTags.size() +
@@ -3128,7 +3654,25 @@ public:
                 resp.tagsRemoved++;
             }
 
-            if (!metadataEntries.empty()) {
+            if (!req.expectMetadata.empty()) {
+                metadata::MetadataOpScope metadataScope("app_document_update_metadata_cas");
+                std::vector<std::pair<std::string, metadata::MetadataValue>> casUpdates;
+                casUpdates.reserve(metadataEntries.size());
+                for (auto& [docId, key, val] : metadataEntries) {
+                    (void)docId;
+                    casUpdates.emplace_back(std::move(key), std::move(val));
+                }
+                auto metadataResult = ctx_.metadataRepo->setMetadataBatchCas(target.id, casUpdates,
+                                                                             req.expectMetadata);
+                if (!metadataResult) {
+                    if (metadataResult.error().code == ErrorCode::Conflict) {
+                        return metadataResult.error();
+                    }
+                    return Error{ErrorCode::InternalError, "Failed to apply metadata batch: " +
+                                                               metadataResult.error().message};
+                }
+                pathMetadataSyncedInCas = true;
+            } else if (!metadataEntries.empty()) {
                 metadata::MetadataOpScope metadataScope("app_document_update_metadata");
                 auto metadataResult = ctx_.metadataRepo->setMetadataBatch(metadataEntries);
                 if (!metadataResult) {
@@ -3184,8 +3728,7 @@ public:
                     if (!currentTagSet.contains(tag)) {
                         continue;
                     }
-                    auto u = ctx_.metadataRepo->setMetadata(target.id, "tag:" + tag,
-                                                            metadata::MetadataValue(""));
+                    auto u = ctx_.metadataRepo->removeMetadata(target.id, "tag:" + tag);
                     if (!u) {
                         errors.push_back("Failed to remove tag: " + tag);
                     } else {
@@ -3248,18 +3791,28 @@ public:
 
         // Path-aware tag and metadata filters read each location's own metadata, which is
         // authoritative there; mirror the update onto every live location of the document.
+        // When setMetadataBatchCas already synced all updates atomically in-transaction, only
+        // unapplied removeTags (absent from canonical metadata) still need location mirroring.
         {
             std::vector<std::pair<std::string, std::optional<std::string>>> locationChanges;
-            for (const auto& [k, v] : req.keyValues)
-                locationChanges.emplace_back(k, v);
-            for (const auto& p : req.pairs) {
-                if (const auto pos = p.find('='); pos != std::string::npos)
-                    locationChanges.emplace_back(p.substr(0, pos), p.substr(pos + 1));
+            if (!pathMetadataSyncedInCas) {
+                for (const auto& [k, v] : req.keyValues)
+                    locationChanges.emplace_back(k, v);
+                for (const auto& p : req.pairs) {
+                    if (const auto pos = p.find('='); pos != std::string::npos)
+                        locationChanges.emplace_back(p.substr(0, pos), p.substr(pos + 1));
+                }
+                for (const auto& tag : req.addTags)
+                    locationChanges.emplace_back("tag:" + tag, tag);
+                for (const auto& tag : req.removeTags)
+                    locationChanges.emplace_back("tag:" + tag, std::nullopt);
+            } else {
+                for (const auto& tag : req.removeTags) {
+                    if (!currentTagSet.contains(tag)) {
+                        locationChanges.emplace_back("tag:" + tag, std::nullopt);
+                    }
+                }
             }
-            for (const auto& tag : req.addTags)
-                locationChanges.emplace_back("tag:" + tag, tag);
-            for (const auto& tag : req.removeTags)
-                locationChanges.emplace_back("tag:" + tag, std::nullopt);
             if (!locationChanges.empty()) {
                 if (auto mirrored =
                         ctx_.metadataRepo->applyDocumentPathMetadata(target.id, locationChanges);

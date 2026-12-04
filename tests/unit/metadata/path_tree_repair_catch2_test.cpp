@@ -323,6 +323,35 @@ TEST_CASE("repairMissingPathTree matches the normalized leaf the upsert writes",
     (void)doc;
 }
 
+TEST_CASE("repairMissingPathTree is idempotent across relative and absolute paths with shared root",
+          "[unit][metadata][path-tree][repair]") {
+    PathTreeRepairFixture fix;
+    auto relDoc = fix.insertWithoutTree("src/foo.cpp");
+    // populatePathDerivedFields canonicalizes relative paths against cwd; set the raw relative
+    // file_path directly in SQL so this test exercises a legacy relative row alongside an
+    // absolute row sharing the same root segment.
+    auto setRelative = fix.pool->withConnection([&](Database& db) -> yams::Result<void> {
+        return db.execute("UPDATE documents SET file_path = 'src/foo.cpp' WHERE id = " +
+                          std::to_string(relDoc.id));
+    });
+    REQUIRE(setRelative.has_value());
+    auto absDoc = fix.insertWithoutTree("/src/foo.cpp");
+    REQUIRE(fix.missing() == 2);
+
+    auto first = repairMissingPathTree(*fix.repo);
+    REQUIRE_FALSE(first.error.has_value());
+    CHECK(first.documentsMissing == 2);
+    CHECK(fix.hasNode("src/foo.cpp"));
+    CHECK(fix.hasNode("/src/foo.cpp"));
+    CHECK(fix.missing() == 0);
+
+    auto second = repairMissingPathTree(*fix.repo);
+    REQUIRE_FALSE(second.error.has_value());
+    CHECK(second.documentsMissing == 0);
+    (void)relDoc;
+    (void)absDoc;
+}
+
 TEST_CASE("repairMissingPathTree links a document whose path already has a node",
           "[unit][metadata][path-tree][repair]") {
     PathTreeRepairFixture fix;

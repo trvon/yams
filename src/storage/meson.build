@@ -5,6 +5,7 @@ sqlite_dep = dependency('sqlite3', required: true)
 yams_core = dependency('yams_core', required: false)
 yams_crypto = dependency('yams_crypto', required: false)
 yams_compression = dependency('yams_compression', required: false)
+yams_manifest = dependency('yams_manifest', required: false)
 yams_config = dependency('yams_config', required: true)
 
 storage_testing_cpp_args = []
@@ -54,8 +55,8 @@ yams_reference_counter = static_library('yams_reference_counter',
     'block_reference_repair.cpp',
   ],
   include_directories: include_directories('../../include'),
-  dependencies: [spdlog_dep, threads_dep, yams_core, yams_compression, sqlite_dep, declare_dependency(link_with: yams_storage_engine)] + yams_tracy_deps,
-  cpp_args: yams_tracy_args,
+  dependencies: [spdlog_dep, threads_dep, yams_core, yams_compression, yams_manifest, sqlite_dep, declare_dependency(link_with: yams_storage_engine)] + yams_tracy_deps,
+  cpp_args: storage_testing_cpp_args + yams_tracy_args,
   install: false,
 )
 
@@ -69,5 +70,6 @@ meson.override_dependency('yams_storage_engine', yams_storage_engine_dep)
 yams_reference_counter_dep = declare_dependency(
   link_with: yams_reference_counter,
   include_directories: include_directories('../../include'),
+  dependencies: [yams_manifest],
 )
 meson.override_dependency('yams_reference_counter', yams_reference_counter_dep)

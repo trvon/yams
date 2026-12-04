@@ -174,14 +174,20 @@ constexpr const char* kDocumentColumnListNew =
     "id, file_path, file_name, file_extension, file_size, sha256_hash, mime_type, "
     "created_time, modified_time, indexed_time, content_extracted, extraction_status, "
     "extraction_error, path_prefix, reverse_path, path_hash, parent_hash, path_depth, "
-    "repair_status, repair_attempted_at, repair_attempts";
+    "repair_status, repair_attempted_at, repair_attempts, expires_at";
+
+constexpr const char* kDocumentColumnListNewNoExpires =
+    "id, file_path, file_name, file_extension, file_size, sha256_hash, mime_type, "
+    "created_time, modified_time, indexed_time, content_extracted, extraction_status, "
+    "extraction_error, path_prefix, reverse_path, path_hash, parent_hash, path_depth, "
+    "repair_status, repair_attempted_at, repair_attempts, NULL as expires_at";
 
 constexpr const char* kDocumentColumnListCompat =
     "id, file_path, file_name, file_extension, file_size, sha256_hash, mime_type, "
     "created_time, modified_time, indexed_time, content_extracted, extraction_status, "
     "extraction_error, NULL as path_prefix, '' as reverse_path, '' as path_hash, '' as "
     "parent_hash, 0 as path_depth, 'pending' as repair_status, NULL as repair_attempted_at, "
-    "0 as repair_attempts";
+    "0 as repair_attempts, NULL as expires_at";
 
 constexpr const char* kDocumentColumnListNewQualified =
     "documents.id, documents.file_path, documents.file_name, documents.file_extension, "
@@ -189,7 +195,17 @@ constexpr const char* kDocumentColumnListNewQualified =
     "documents.modified_time, documents.indexed_time, documents.content_extracted, "
     "documents.extraction_status, documents.extraction_error, documents.path_prefix, "
     "documents.reverse_path, documents.path_hash, documents.parent_hash, documents.path_depth, "
-    "documents.repair_status, documents.repair_attempted_at, documents.repair_attempts";
+    "documents.repair_status, documents.repair_attempted_at, documents.repair_attempts, "
+    "documents.expires_at";
+
+constexpr const char* kDocumentColumnListNewQualifiedNoExpires =
+    "documents.id, documents.file_path, documents.file_name, documents.file_extension, "
+    "documents.file_size, documents.sha256_hash, documents.mime_type, documents.created_time, "
+    "documents.modified_time, documents.indexed_time, documents.content_extracted, "
+    "documents.extraction_status, documents.extraction_error, documents.path_prefix, "
+    "documents.reverse_path, documents.path_hash, documents.parent_hash, documents.path_depth, "
+    "documents.repair_status, documents.repair_attempted_at, documents.repair_attempts, "
+    "NULL as expires_at";
 
 constexpr const char* kDocumentColumnListCompatQualified =
     "documents.id, documents.file_path, documents.file_name, documents.file_extension, "
@@ -197,14 +213,15 @@ constexpr const char* kDocumentColumnListCompatQualified =
     "documents.modified_time, documents.indexed_time, documents.content_extracted, "
     "documents.extraction_status, documents.extraction_error, NULL as path_prefix, '' as "
     "reverse_path, '' as path_hash, '' as parent_hash, 0 as path_depth, 'pending' as "
-    "repair_status, NULL as repair_attempted_at, 0 as repair_attempts";
+    "repair_status, NULL as repair_attempted_at, 0 as repair_attempts, NULL as expires_at";
 
 // Qualified with alias "d" for JOIN queries that alias documents as d
 constexpr const char* kDocumentColumnListAliasD =
     "d.id, d.file_path, d.file_name, d.file_extension, d.file_size, d.sha256_hash, "
     "d.mime_type, d.created_time, d.modified_time, d.indexed_time, d.content_extracted, "
     "d.extraction_status, d.extraction_error, d.path_prefix, d.reverse_path, d.path_hash, "
-    "d.parent_hash, d.path_depth, d.repair_status, d.repair_attempted_at, d.repair_attempts";
+    "d.parent_hash, d.path_depth, d.repair_status, d.repair_attempted_at, d.repair_attempts, "
+    "d.expires_at";
 
 std::string buildInList(size_t count) {
     std::string list;
@@ -382,10 +399,16 @@ void logBestEffortWriteTrace(bool acquireFailed, long long totalMs, bool ok,
 
 const char* MetadataRepository::documentColumnList(bool qualified) const {
     if (qualified) {
-        return hasPathIndexing_ ? kDocumentColumnListNewQualified
-                                : kDocumentColumnListCompatQualified;
+        if (!hasPathIndexing_) {
+            return kDocumentColumnListCompatQualified;
+        }
+        return hasExpiresAt_ ? kDocumentColumnListNewQualified
+                             : kDocumentColumnListNewQualifiedNoExpires;
     }
-    return hasPathIndexing_ ? kDocumentColumnListNew : kDocumentColumnListCompat;
+    if (!hasPathIndexing_) {
+        return kDocumentColumnListCompat;
+    }
+    return hasExpiresAt_ ? kDocumentColumnListNew : kDocumentColumnListNewNoExpires;
 }
 
 Result<std::optional<DocumentInfo>> MetadataRepository::getDocumentByCondition(
@@ -396,6 +419,10 @@ Result<std::optional<DocumentInfo>> MetadataRepository::getDocumentByCondition(
     spec.table = "documents";
     spec.columns = {documentColumnList(false)};
     spec.conditions = {std::string(condition)};
+    if (hasExpiresAt_) {
+        spec.conditions.emplace_back(
+            "(expires_at IS NULL OR expires_at > CAST(strftime('%s', 'now') AS INTEGER))");
+    }
 
     YAMS_TRY_UNWRAP(cachedStmt, db.prepareCached(yams::metadata::sql::buildSelect(spec)));
     auto& stmt = *cachedStmt;
@@ -445,6 +472,13 @@ MetadataRepository::lookupPathCache(const std::string& normalizedPath) const {
     if (!snap)
         return std::nullopt;
     if (auto it = snap->data.find(normalizedPath); it != snap->data.end()) {
+        if (it->second.doc.expiresAt.has_value()) {
+            const auto now = std::chrono::time_point_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now());
+            if (*it->second.doc.expiresAt <= now) {
+                return std::nullopt;
+            }
+        }
         // Record a hit approximately (lock-free ring), then return copy of doc
         recordPathHit(normalizedPath);
         return it->second.doc;
@@ -595,21 +629,16 @@ std::optional<std::vector<int64_t>> MetadataRepository::getCachedFtsIndexedIds()
     }
 
     std::shared_lock<std::shared_mutex> lock(ftsIndexedIdsCacheMutex_);
-    std::vector<int64_t> ids;
-    ids.reserve(ftsIndexedIdsCache_.size());
-    for (int64_t id : ftsIndexedIdsCache_) {
-        ids.push_back(id);
-    }
-    return ids;
+    return ftsIndexedIdsCache_;
 }
 
 void MetadataRepository::setCachedFtsIndexedIds(const std::vector<int64_t>& docIds) const {
     std::unique_lock<std::shared_mutex> lock(ftsIndexedIdsCacheMutex_);
-    ftsIndexedIdsCache_.clear();
-    ftsIndexedIdsCache_.reserve(docIds.size());
-    for (int64_t id : docIds) {
-        ftsIndexedIdsCache_.insert(id);
-    }
+    ftsIndexedIdsCache_ = docIds;
+    std::sort(ftsIndexedIdsCache_.begin(), ftsIndexedIdsCache_.end());
+    ftsIndexedIdsCache_.erase(std::unique(ftsIndexedIdsCache_.begin(), ftsIndexedIdsCache_.end()),
+                              ftsIndexedIdsCache_.end());
+    ftsIndexedIdsCache_.shrink_to_fit();
     ftsIndexedIdsCacheReady_.store(true, std::memory_order_release);
 }
 
@@ -618,7 +647,34 @@ void MetadataRepository::noteFtsIndexedId(int64_t docId) const {
         return;
     }
     std::unique_lock<std::shared_mutex> lock(ftsIndexedIdsCacheMutex_);
-    ftsIndexedIdsCache_.insert(docId);
+    auto it = std::lower_bound(ftsIndexedIdsCache_.begin(), ftsIndexedIdsCache_.end(), docId);
+    if (it == ftsIndexedIdsCache_.end() || *it != docId) {
+        ftsIndexedIdsCache_.insert(it, docId);
+    }
+}
+
+void MetadataRepository::noteFtsIndexedIds(std::span<const int64_t> docIds) const {
+    if (docIds.empty() || !ftsIndexedIdsCacheReady_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::vector<int64_t> sorted(docIds.begin(), docIds.end());
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+
+    std::unique_lock<std::shared_mutex> lock(ftsIndexedIdsCacheMutex_);
+    if (ftsIndexedIdsCache_.empty()) {
+        ftsIndexedIdsCache_ = std::move(sorted);
+        return;
+    }
+    if (sorted.front() > ftsIndexedIdsCache_.back()) {
+        ftsIndexedIdsCache_.insert(ftsIndexedIdsCache_.end(), sorted.begin(), sorted.end());
+        return;
+    }
+    std::vector<int64_t> merged;
+    merged.reserve(ftsIndexedIdsCache_.size() + sorted.size());
+    std::set_union(ftsIndexedIdsCache_.begin(), ftsIndexedIdsCache_.end(), sorted.begin(),
+                   sorted.end(), std::back_inserter(merged));
+    ftsIndexedIdsCache_.swap(merged);
 }
 
 void MetadataRepository::eraseFtsIndexedId(int64_t docId) const {
@@ -626,7 +682,52 @@ void MetadataRepository::eraseFtsIndexedId(int64_t docId) const {
         return;
     }
     std::unique_lock<std::shared_mutex> lock(ftsIndexedIdsCacheMutex_);
-    ftsIndexedIdsCache_.erase(docId);
+    auto it = std::lower_bound(ftsIndexedIdsCache_.begin(), ftsIndexedIdsCache_.end(), docId);
+    if (it != ftsIndexedIdsCache_.end() && *it == docId) {
+        ftsIndexedIdsCache_.erase(it);
+    }
+}
+
+void MetadataRepository::eraseFtsIndexedIds(std::span<const int64_t> docIds) const {
+    if (docIds.empty() || !ftsIndexedIdsCacheReady_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::vector<int64_t> sorted(docIds.begin(), docIds.end());
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+
+    std::unique_lock<std::shared_mutex> lock(ftsIndexedIdsCacheMutex_);
+    std::size_t write = 0;
+    std::size_t dropIdx = 0;
+    for (std::size_t read = 0; read < ftsIndexedIdsCache_.size(); ++read) {
+        const int64_t id = ftsIndexedIdsCache_[read];
+        while (dropIdx < sorted.size() && sorted[dropIdx] < id) {
+            ++dropIdx;
+        }
+        if (dropIdx < sorted.size() && sorted[dropIdx] == id) {
+            continue;
+        }
+        ftsIndexedIdsCache_[write++] = id;
+    }
+    ftsIndexedIdsCache_.resize(write);
+}
+
+std::size_t MetadataRepository::releaseIdleMemory() {
+    std::size_t released = pool_.releaseIdleMemory();
+    if (readPool_ != nullptr && readPool_ != &pool_) {
+        released += readPool_->releaseIdleMemory();
+    }
+    if (symspellInitialized_.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lock(symspellInitMutex_, std::try_to_lock);
+        if (lock.owns_lock() && symspellDb_) {
+            if (sqlite3* raw = symspellDb_->rawHandle()) {
+                if (sqlite3_db_release_memory(raw) == SQLITE_OK) {
+                    ++released;
+                }
+            }
+        }
+    }
+    return released;
 }
 
 void MetadataRepository::updateQueryCache(const std::string& key,
@@ -739,6 +840,7 @@ MetadataRepository::MetadataRepository(ConnectionPool& pool, ConnectionPool* rea
         const bool hasParent = columns.count("parent_hash") > 0;
         const bool hasDepth = columns.count("path_depth") > 0;
         hasPathIndexing_ = hasPrefix && hasReverse && hasHash && hasParent && hasDepth;
+        hasExpiresAt_ = columns.count("expires_at") > 0;
         if (auto paths = db.tableExists("document_path_heads"); paths)
             hasDocumentPaths_ = paths.value();
 
@@ -936,11 +1038,16 @@ MetadataRepository::getMetadataValueCounts(const std::vector<std::string>& keys,
                                       runResult.error().message, sql);
                         auto fallbackOpts = options;
                         fallbackOpts.containsUsesFts = false;
-                        return getMetadataValueCounts(keys, fallbackOpts);
+                        sql.clear();
+                        runResult =
+                            runMetadataValueCountQuery(db, keys, fallbackOpts, needsDocumentJoin,
+                                                       false, hasPathIndexing_, &sql);
                     }
-                    spdlog::error("MetadataRepository::getMetadataValueCounts query failed: "
-                                  "{}\nSQL: {}",
-                                  runResult.error().message, sql);
+                    if (!runResult) {
+                        spdlog::error("MetadataRepository::getMetadataValueCounts query failed: "
+                                      "{}\nSQL: {}",
+                                      runResult.error().message, sql);
+                    }
                 }
                 return runResult;
             });
@@ -1582,9 +1689,7 @@ MetadataRepository::removeFromIndexByHashBatch(const std::vector<std::string>& h
     });
 
     if (result) {
-        for (int64_t docId : removedDocIds) {
-            eraseFtsIndexedId(docId);
-        }
+        eraseFtsIndexedIds(removedDocIds);
         invalidateQueryCache();
     }
     return result;
@@ -1653,64 +1758,146 @@ Result<std::optional<DocumentInfo>>
 MetadataRepository::findDocumentByExactPath(const std::string& path) {
     YAMS_ZONE_SCOPED_N("MetadataRepo::findDocumentByExactPath");
     auto derived = computePathDerivedValues(path);
+    std::vector<std::string> candidatePaths;
+    candidatePaths.reserve(4);
+    auto addCandidate = [&](std::string candidate) {
+        if (candidate.empty()) {
+            return;
+        }
+        if (std::find(candidatePaths.begin(), candidatePaths.end(), candidate) ==
+            candidatePaths.end()) {
+            candidatePaths.push_back(std::move(candidate));
+        }
+    };
+    addCandidate(derived.normalizedPath);
+    addCandidate(path);
+    if (!derived.normalizedPath.empty() && derived.normalizedPath.front() != '/') {
+        addCandidate("/" + derived.normalizedPath);
+    }
+    if (!path.empty() && path.front() != '/') {
+        addCandidate("/" + path);
+    }
     // This lookup is authoritative for a path's version head. A cached document
     // is not a cached head: metadata writes or another process can move the head
     // to an older content hash without changing that document's path/timestamp.
     return executeReadQuery<std::optional<DocumentInfo>>(
         [&](Database& db) -> Result<std::optional<DocumentInfo>> {
+            const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
             if (hasDocumentPaths_ && hasPathIndexing_) {
                 // Fast O(log N) primary-key lookup on document_path_heads avoids materializing
                 // documentPathQueryCte(true), which SQLite cannot push path predicates through.
-                static constexpr const char* kPathHeadSql =
-                    "SELECT d.id, h.file_path, h.file_name, h.file_extension, d.file_size, "
-                    "d.sha256_hash, d.mime_type, d.created_time, h.modified_time, h.indexed_time, "
-                    "d.content_extracted, d.extraction_status, d.extraction_error, "
-                    "h.path_prefix, h.reverse_path, h.path_hash, h.parent_hash, h.path_depth, "
-                    "d.repair_status, d.repair_attempted_at, d.repair_attempts, h.deleted "
-                    "FROM document_path_heads h "
-                    "LEFT JOIN main.documents d ON d.id = h.document_id "
-                    "WHERE h.file_path = ? LIMIT 1";
-                YAMS_TRY_UNWRAP(headStmt, db.prepareCached(kPathHeadSql));
-                YAMS_TRY(headStmt->bind(1, derived.normalizedPath));
-                YAMS_TRY_UNWRAP(hasHead, headStmt->step());
-                if (hasHead) {
-                    if (headStmt->getInt(21) != 0 || headStmt->isNull(0)) {
-                        return std::optional<DocumentInfo>{};
+                const char* pathHeadSql =
+                    hasExpiresAt_
+                        ? "SELECT d.id, h.file_path, h.file_name, h.file_extension, d.file_size, "
+                          "d.sha256_hash, d.mime_type, d.created_time, h.modified_time, "
+                          "h.indexed_time, d.content_extracted, d.extraction_status, "
+                          "d.extraction_error, h.path_prefix, h.reverse_path, h.path_hash, "
+                          "h.parent_hash, h.path_depth, d.repair_status, d.repair_attempted_at, "
+                          "d.repair_attempts, d.expires_at, h.deleted "
+                          "FROM document_path_heads h "
+                          "LEFT JOIN main.documents d ON d.id = h.document_id "
+                          "WHERE h.file_path = ? LIMIT 1"
+                        : "SELECT d.id, h.file_path, h.file_name, h.file_extension, d.file_size, "
+                          "d.sha256_hash, d.mime_type, d.created_time, h.modified_time, "
+                          "h.indexed_time, d.content_extracted, d.extraction_status, "
+                          "d.extraction_error, h.path_prefix, h.reverse_path, h.path_hash, "
+                          "h.parent_hash, h.path_depth, d.repair_status, d.repair_attempted_at, "
+                          "d.repair_attempts, NULL as expires_at, h.deleted "
+                          "FROM document_path_heads h "
+                          "LEFT JOIN main.documents d ON d.id = h.document_id "
+                          "WHERE h.file_path = ? LIMIT 1";
+                for (const auto& candidate : candidatePaths) {
+                    YAMS_TRY_UNWRAP(headStmt, db.prepareCached(pathHeadSql));
+                    YAMS_TRY(headStmt->bind(1, candidate));
+                    YAMS_TRY_UNWRAP(hasHead, headStmt->step());
+                    if (hasHead) {
+                        if (headStmt->getInt(22) != 0 || headStmt->isNull(0)) {
+                            return std::optional<DocumentInfo>{};
+                        }
+                        if (hasExpiresAt_ && !headStmt->isNull(21) &&
+                            headStmt->getInt64(21) <= nowEpoch) {
+                            return std::optional<DocumentInfo>{};
+                        }
+                        auto doc = mapDocumentRow(*headStmt);
+                        storePathCache(doc);
+                        return std::optional<DocumentInfo>{std::move(doc)};
                     }
-                    auto doc = mapDocumentRow(*headStmt);
-                    storePathCache(doc);
-                    return std::optional<DocumentInfo>{std::move(doc)};
                 }
             }
 
             using yams::metadata::sql::QuerySpec;
-            QuerySpec spec{};
-            spec.table = hasDocumentPaths_ ? "main.documents" : "documents";
-            spec.columns = {documentColumnList(false)};
-            spec.conditions = {"path_hash = ?", "file_path = ?"};
-            spec.orderBy = "COALESCE((SELECT value FROM metadata WHERE document_id = documents.id "
-                           "AND key = 'is_latest'), '0') IN ('1', 'true') DESC, "
-                           "COALESCE((SELECT CAST(value AS INTEGER) FROM metadata "
-                           "WHERE document_id = documents.id AND key = 'version'), 0) DESC, "
-                           "indexed_time DESC, id DESC";
-            spec.groupBy = std::nullopt;
-            spec.having = std::nullopt;
-            spec.limit = 1;
-            spec.offset = std::nullopt;
-            YAMS_TRY_UNWRAP(cachedStmt, db.prepareCached(yams::metadata::sql::buildSelect(spec)));
-            auto& stmt = *cachedStmt;
-            if (auto bind = stmt.bindAll(derived.pathHash, derived.normalizedPath); !bind)
-                return bind.error();
+            const auto lookupInDocuments = [&](const std::string& candidate,
+                                               const std::optional<std::string>& pathHash)
+                -> Result<std::optional<DocumentInfo>> {
+                QuerySpec spec{};
+                spec.table = hasDocumentPaths_ ? "main.documents" : "documents";
+                spec.columns = {documentColumnList(false)};
+                if (pathHash) {
+                    spec.conditions = {"path_hash = ?", "file_path = ?"};
+                } else {
+                    spec.conditions = {"file_path = ?"};
+                }
+                if (hasExpiresAt_) {
+                    spec.conditions.emplace_back("(expires_at IS NULL OR expires_at > ?)");
+                }
+                spec.orderBy =
+                    "COALESCE((SELECT value FROM metadata WHERE document_id = documents.id "
+                    "AND key = 'is_latest'), '0') IN ('1', 'true') DESC, "
+                    "COALESCE((SELECT CAST(value AS INTEGER) FROM metadata "
+                    "WHERE document_id = documents.id AND key = 'version'), 0) DESC, "
+                    "indexed_time DESC, id DESC";
+                spec.groupBy = std::nullopt;
+                spec.having = std::nullopt;
+                spec.limit = 1;
+                spec.offset = std::nullopt;
+                YAMS_TRY_UNWRAP(cachedStmt,
+                                db.prepareCached(yams::metadata::sql::buildSelect(spec)));
+                auto& stmt = *cachedStmt;
+                if (pathHash) {
+                    if (hasExpiresAt_) {
+                        if (auto bind = stmt.bindAll(*pathHash, candidate, nowEpoch); !bind)
+                            return bind.error();
+                    } else {
+                        if (auto bind = stmt.bindAll(*pathHash, candidate); !bind)
+                            return bind.error();
+                    }
+                } else {
+                    if (hasExpiresAt_) {
+                        if (auto bind = stmt.bindAll(candidate, nowEpoch); !bind)
+                            return bind.error();
+                    } else {
+                        if (auto bind = stmt.bindAll(candidate); !bind)
+                            return bind.error();
+                    }
+                }
 
-            auto stepResult = stmt.step();
-            if (!stepResult)
-                return stepResult.error();
-            if (!stepResult.value())
-                return std::optional<DocumentInfo>{};
+                auto stepResult = stmt.step();
+                if (!stepResult)
+                    return stepResult.error();
+                if (!stepResult.value())
+                    return std::optional<DocumentInfo>{};
 
-            auto doc = mapDocumentRow(stmt);
-            storePathCache(doc);
-            return std::optional<DocumentInfo>{std::move(doc)};
+                auto doc = mapDocumentRow(stmt);
+                storePathCache(doc);
+                return std::optional<DocumentInfo>{std::move(doc)};
+            };
+
+            for (const auto& candidate : candidatePaths) {
+                const std::optional<std::string> pathHash =
+                    (candidate == derived.normalizedPath)
+                        ? std::optional<std::string>{derived.pathHash}
+                        : std::nullopt;
+                auto found = lookupInDocuments(candidate, pathHash);
+                if (!found) {
+                    return found.error();
+                }
+                if (found.value().has_value()) {
+                    return found;
+                }
+            }
+            return std::optional<DocumentInfo>{};
         });
 }
 
@@ -1720,9 +1907,60 @@ MetadataRepository::queryDocuments(const DocumentQueryOptions& requested) {
     auto options = requested;
     options.usePathLocations = requested.usePathLocations && hasDocumentPaths_;
     options.containsUsesFts = requested.containsUsesFts && !options.usePathLocations;
-    return executeReadQuery<std::vector<DocumentInfo>>(
-        [&](Database& db) -> Result<std::vector<DocumentInfo>> {
-            const bool joinFtsForContains = options.containsFragment && options.containsUsesFts &&
+    constexpr std::size_t kMaxDocumentIdChunkSize = 300;
+    if (options.documentIds.size() > kMaxDocumentIdChunkSize) {
+        std::vector<int64_t> uniqueIds = options.documentIds;
+        std::sort(uniqueIds.begin(), uniqueIds.end());
+        uniqueIds.erase(std::unique(uniqueIds.begin(), uniqueIds.end()), uniqueIds.end());
+        if (uniqueIds.size() <= kMaxDocumentIdChunkSize) {
+            options.documentIds = std::move(uniqueIds);
+        } else {
+            std::vector<DocumentInfo> merged;
+            merged.reserve(uniqueIds.size());
+            for (std::size_t start = 0; start < uniqueIds.size();
+                 start += kMaxDocumentIdChunkSize) {
+                const std::size_t end = std::min(uniqueIds.size(), start + kMaxDocumentIdChunkSize);
+                auto chunkOpts = options;
+                chunkOpts.limit = 0;
+                chunkOpts.offset = 0;
+                chunkOpts.documentIds.assign(uniqueIds.begin() + static_cast<std::ptrdiff_t>(start),
+                                             uniqueIds.begin() + static_cast<std::ptrdiff_t>(end));
+                auto chunkRes = queryDocuments(chunkOpts);
+                if (!chunkRes) {
+                    return chunkRes.error();
+                }
+                merged.insert(merged.end(), std::make_move_iterator(chunkRes.value().begin()),
+                              std::make_move_iterator(chunkRes.value().end()));
+            }
+            if (options.orderByIdAsc) {
+                std::sort(merged.begin(), merged.end(),
+                          [](const DocumentInfo& a, const DocumentInfo& b) { return a.id < b.id; });
+            } else if (options.orderByNameAsc) {
+                std::sort(merged.begin(), merged.end(),
+                          [](const DocumentInfo& a, const DocumentInfo& b) {
+                              return a.fileName < b.fileName;
+                          });
+            } else if (options.orderByIndexedDesc) {
+                std::sort(merged.begin(), merged.end(),
+                          [](const DocumentInfo& a, const DocumentInfo& b) {
+                              return a.indexedTime > b.indexedTime;
+                          });
+            }
+            if (options.offset > 0) {
+                const auto skip =
+                    std::min<std::size_t>(merged.size(), static_cast<std::size_t>(options.offset));
+                merged.erase(merged.begin(), merged.begin() + static_cast<std::ptrdiff_t>(skip));
+            }
+            if (options.limit > 0 && merged.size() > static_cast<std::size_t>(options.limit)) {
+                merged.resize(static_cast<std::size_t>(options.limit));
+            }
+            return merged;
+        }
+    }
+    return executeReadQuery<std::vector<DocumentInfo>>([&](Database& db)
+                                                           -> Result<std::vector<DocumentInfo>> {
+        const auto runOnce = [&](bool useFts) -> Result<std::vector<DocumentInfo>> {
+            const bool joinFtsForContains = useFts && options.containsFragment &&
                                             !options.containsFragment->empty() && pathFtsAvailable_;
 
             std::string sql = "SELECT ";
@@ -1735,10 +1973,17 @@ MetadataRepository::queryDocuments(const DocumentQueryOptions& requested) {
             if (joinFtsForContains)
                 sql += " JOIN documents_path_fts ON documents.id = documents_path_fts.rowid";
 
+            auto opts = options;
+            opts.containsUsesFts = useFts;
+            std::vector<int64_t> pushedDocumentIds;
+            if (opts.usePathLocations && !opts.documentIds.empty()) {
+                pushedDocumentIds = std::move(opts.documentIds);
+                opts.documentIds.clear();
+            }
             std::vector<std::string> conditions;
             std::vector<BindParam> params;
-            appendDocumentQueryFilters(options, joinFtsForContains, hasPathIndexing_, conditions,
-                                       params, true);
+            appendDocumentQueryFilters(opts, joinFtsForContains, hasPathIndexing_, conditions,
+                                       params, true, hasExpiresAt_);
 
             if (!conditions.empty()) {
                 sql += " WHERE ";
@@ -1749,44 +1994,190 @@ MetadataRepository::queryDocuments(const DocumentQueryOptions& requested) {
                 }
             }
 
-            if (options.orderByIdAsc) {
+            if (opts.orderByIdAsc) {
                 sql += " ORDER BY documents.id ASC";
-            } else if (options.orderByNameAsc) {
+            } else if (opts.orderByNameAsc) {
                 sql += " ORDER BY file_name ASC";
-            } else if (options.orderByIndexedDesc) {
+            } else if (opts.orderByIndexedDesc) {
                 sql += " ORDER BY indexed_time DESC";
             }
 
-            if (options.limit > 0) {
+            if (opts.limit > 0) {
                 sql += " LIMIT ?";
-                addIntParam(params, options.limit);
+                addIntParam(params, opts.limit);
             }
-            if (options.offset > 0) {
+            if (opts.offset > 0) {
                 sql += " OFFSET ?";
-                addIntParam(params, options.offset);
+                addIntParam(params, opts.offset);
             }
 
-            if (options.usePathLocations)
-                sql.insert(0, repository::documentPathQueryCte(options.currentPathsOnly));
+            if (opts.usePathLocations) {
+                std::vector<BindParam> cteParams;
+                sql.insert(0,
+                           repository::documentPathQueryCte(
+                               opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_, 0, false,
+                               false, nullptr, pushedDocumentIds.empty() ? nullptr : &cteParams,
+                               pushedDocumentIds));
+                if (!cteParams.empty()) {
+                    cteParams.insert(cteParams.end(), std::make_move_iterator(params.begin()),
+                                     std::make_move_iterator(params.end()));
+                    params = std::move(cteParams);
+                }
+            }
             auto execResult = executePreparedVectorQuery<DocumentInfo>(
                 db, sql, params, [&](const Statement& stmt) { return mapDocumentRow(stmt); },
                 [&](const DocumentInfo& doc) { storePathCache(doc); });
             if (!execResult) {
-                if (joinFtsForContains && options.containsUsesFts) {
+                if (joinFtsForContains) {
                     spdlog::debug("MetadataRepository::queryDocuments prepare failed (falling back "
                                   "to without FTS): {}\nSQL: {}",
                                   execResult.error().message, sql);
-                    auto fallbackOpts = options;
-                    fallbackOpts.containsUsesFts = false;
-                    return queryDocuments(fallbackOpts);
+                } else {
+                    spdlog::error("MetadataRepository::queryDocuments prepare failed: "
+                                  "{}\nSQL: {}",
+                                  execResult.error().message, sql);
                 }
-                spdlog::error("MetadataRepository::queryDocuments prepare failed: {}\nSQL: {}",
-                              execResult.error().message, sql);
-                return execResult.error();
+            }
+            return execResult;
+        };
+
+        const bool tryFts = options.containsFragment && options.containsUsesFts &&
+                            !options.containsFragment->empty() && pathFtsAvailable_;
+        auto execResult = runOnce(tryFts);
+        if (!execResult && tryFts) {
+            return runOnce(false);
+        }
+        return execResult;
+    });
+}
+
+Result<int64_t> MetadataRepository::countDocuments(const DocumentQueryOptions& requested) {
+    YAMS_ZONE_SCOPED_N("MetadataRepository::countDocuments");
+    DocumentQueryOptions options = requested;
+    options.usePathLocations = requested.usePathLocations && hasDocumentPaths_;
+    options.containsUsesFts = requested.containsUsesFts && !options.usePathLocations;
+    options.limit = 0;
+    options.offset = 0;
+    options.orderByIndexedDesc = false;
+    options.orderByNameAsc = false;
+    options.orderByIdAsc = false;
+
+    constexpr std::size_t kMaxDocumentIdChunkSize = 300;
+    if (options.documentIds.size() > kMaxDocumentIdChunkSize) {
+        std::vector<int64_t> uniqueIds = options.documentIds;
+        std::sort(uniqueIds.begin(), uniqueIds.end());
+        uniqueIds.erase(std::unique(uniqueIds.begin(), uniqueIds.end()), uniqueIds.end());
+        if (uniqueIds.size() <= kMaxDocumentIdChunkSize) {
+            options.documentIds = std::move(uniqueIds);
+        } else {
+            int64_t totalCount = 0;
+            for (std::size_t start = 0; start < uniqueIds.size();
+                 start += kMaxDocumentIdChunkSize) {
+                const std::size_t end = std::min(uniqueIds.size(), start + kMaxDocumentIdChunkSize);
+                auto chunkOpts = options;
+                chunkOpts.documentIds.assign(uniqueIds.begin() + static_cast<std::ptrdiff_t>(start),
+                                             uniqueIds.begin() + static_cast<std::ptrdiff_t>(end));
+                auto chunkRes = countDocuments(chunkOpts);
+                if (!chunkRes) {
+                    return chunkRes.error();
+                }
+                totalCount += chunkRes.value();
+            }
+            return totalCount;
+        }
+    }
+
+    return executeReadQuery<int64_t>([&](Database& db) -> Result<int64_t> {
+        const auto runOnce = [&](bool useFts) -> Result<int64_t> {
+            const bool joinFtsForContains = useFts && options.containsFragment &&
+                                            !options.containsFragment->empty() && pathFtsAvailable_;
+
+            std::string sql = "SELECT COUNT(*) FROM documents";
+            if (joinFtsForContains)
+                sql += " JOIN documents_path_fts ON documents.id = documents_path_fts.rowid";
+
+            auto opts = options;
+            opts.containsUsesFts = useFts;
+            std::vector<int64_t> pushedDocumentIds;
+            std::vector<std::pair<std::string, std::string>> pushedMetadataFilters;
+            if (opts.usePathLocations) {
+                if (!opts.documentIds.empty()) {
+                    pushedDocumentIds = std::move(opts.documentIds);
+                    opts.documentIds.clear();
+                }
+                if (!opts.metadataFilters.empty()) {
+                    pushedMetadataFilters = std::move(opts.metadataFilters);
+                    opts.metadataFilters.clear();
+                }
+            }
+            std::vector<std::string> conditions;
+            std::vector<BindParam> params;
+            appendDocumentQueryFilters(opts, joinFtsForContains, hasPathIndexing_, conditions,
+                                       params, false, hasExpiresAt_);
+
+            if (!conditions.empty()) {
+                sql += " WHERE ";
+                for (size_t i = 0; i < conditions.size(); ++i) {
+                    if (i > 0)
+                        sql += " AND ";
+                    sql += conditions[i];
+                }
             }
 
-            return execResult;
-        });
+            if (opts.usePathLocations) {
+                std::vector<BindParam> cteParams;
+                const bool hasCteParams =
+                    !pushedMetadataFilters.empty() || !pushedDocumentIds.empty();
+                sql.insert(0, repository::documentPathQueryCte(
+                                  opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_, 0,
+                                  false, false,
+                                  pushedMetadataFilters.empty() ? nullptr : &pushedMetadataFilters,
+                                  hasCteParams ? &cteParams : nullptr, pushedDocumentIds));
+                if (!cteParams.empty()) {
+                    cteParams.insert(cteParams.end(), std::make_move_iterator(params.begin()),
+                                     std::make_move_iterator(params.end()));
+                    params = std::move(cteParams);
+                }
+            }
+
+            auto stmtResult = db.prepare(sql);
+            if (!stmtResult) {
+                return stmtResult.error();
+            }
+
+            Statement stmt = std::move(stmtResult).value();
+            int index = 1;
+            for (const auto& param : params) {
+                Result<void> bindResult;
+                if (param.type == BindParam::Type::Text) {
+                    bindResult = stmt.bind(index, param.text);
+                } else {
+                    bindResult = stmt.bind(index, param.integer);
+                }
+                if (!bindResult) {
+                    return bindResult.error();
+                }
+                ++index;
+            }
+
+            auto stepResult = stmt.step();
+            if (!stepResult) {
+                return stepResult.error();
+            }
+            if (!stepResult.value()) {
+                return int64_t{0};
+            }
+            return stmt.getInt64(0);
+        };
+
+        const bool tryFts = options.containsFragment && options.containsUsesFts &&
+                            !options.containsFragment->empty() && pathFtsAvailable_;
+        auto execResult = runOnce(tryFts);
+        if (!execResult && tryFts) {
+            return runOnce(false);
+        }
+        return execResult;
+    });
 }
 
 Result<std::vector<DocumentInfo>>
@@ -1814,6 +2205,53 @@ MetadataRepository::findDocumentsByHashPrefix(const std::string& hashPrefix, std
             spec.offset = std::nullopt;
             return queryDocumentsBySpec(
                 db, spec, [&](Statement& stmt) { return stmt.bind(1, lowered + "%"); });
+        });
+}
+
+Result<std::vector<std::string>>
+MetadataRepository::findDistinctHashesByPrefix(const std::string& hashPrefix, std::size_t limit) {
+    return executeReadQuery<std::vector<std::string>>(
+        [&](Database& db) -> Result<std::vector<std::string>> {
+            if (hashPrefix.empty() || limit == 0) {
+                return std::vector<std::string>{};
+            }
+
+            // SHA-256 hashes are strictly hexadecimal; reject non-hex input so LIKE wildcards
+            // ('%', '_') or unexpected characters cannot match unrelated hashes.
+            for (unsigned char c : hashPrefix) {
+                if (!std::isxdigit(c)) {
+                    return std::vector<std::string>{};
+                }
+            }
+
+            std::string lowered = hashPrefix;
+            std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+            auto stmtRes =
+                db.prepare("SELECT DISTINCT sha256_hash FROM documents WHERE sha256_hash LIKE ? "
+                           "ORDER BY sha256_hash ASC LIMIT ?");
+            if (!stmtRes) {
+                return stmtRes.error();
+            }
+            auto stmt = std::move(stmtRes.value());
+            if (auto bindRes = stmt.bindAll(lowered + "%", static_cast<int64_t>(limit)); !bindRes) {
+                return bindRes.error();
+            }
+
+            std::vector<std::string> hashes;
+            hashes.reserve(std::min<std::size_t>(limit, 16));
+            while (true) {
+                auto stepRes = stmt.step();
+                if (!stepRes) {
+                    return stepRes.error();
+                }
+                if (!stepRes.value()) {
+                    break;
+                }
+                hashes.push_back(stmt.getString(0));
+            }
+            return hashes;
         });
 }
 
@@ -2266,57 +2704,93 @@ MetadataRepository::queryDocumentsForListProjection(const DocumentQueryOptions& 
     YAMS_PLOT("metadata_repo::list_offset", static_cast<int64_t>(options.offset));
     auto result = executeReadQuery<std::vector<ListDocumentProjection>>(
         [&](Database& db) -> Result<std::vector<ListDocumentProjection>> {
-            const bool joinFtsForContains = options.containsFragment && options.containsUsesFts &&
-                                            !options.containsFragment->empty() && pathFtsAvailable_;
+            const auto runOnce = [&](bool useFts) -> Result<std::vector<ListDocumentProjection>> {
+                const bool joinFtsForContains = useFts && options.containsFragment &&
+                                                !options.containsFragment->empty() &&
+                                                pathFtsAvailable_;
 
-            std::string sql =
-                "SELECT documents.id, documents.file_path, documents.file_name, "
-                "documents.file_extension, documents.file_size, documents.sha256_hash, "
-                "documents.mime_type, documents.created_time, documents.modified_time, "
-                "documents.indexed_time, documents.extraction_status FROM documents";
-            if (joinFtsForContains)
-                sql += " JOIN documents_path_fts ON documents.id = documents_path_fts.rowid";
+                std::string sql =
+                    "SELECT documents.id, documents.file_path, documents.file_name, "
+                    "documents.file_extension, documents.file_size, documents.sha256_hash, "
+                    "documents.mime_type, documents.created_time, documents.modified_time, "
+                    "documents.indexed_time, documents.extraction_status FROM documents";
+                if (joinFtsForContains)
+                    sql += " JOIN documents_path_fts ON documents.id = documents_path_fts.rowid";
 
-            std::vector<std::string> conditions;
-            std::vector<BindParam> params;
-            appendDocumentQueryFilters(options, joinFtsForContains, hasPathIndexing_, conditions,
-                                       params, false);
-
-            if (!conditions.empty()) {
-                sql += " WHERE ";
-                for (size_t i = 0; i < conditions.size(); ++i) {
-                    if (i > 0)
-                        sql += " AND ";
-                    sql += conditions[i];
+                auto opts = options;
+                opts.containsUsesFts = useFts;
+                std::vector<std::pair<std::string, std::string>> pushedMetadataFilters;
+                if (opts.usePathLocations && !opts.metadataFilters.empty()) {
+                    pushedMetadataFilters = std::move(opts.metadataFilters);
+                    opts.metadataFilters.clear();
                 }
-            }
+                std::vector<std::string> conditions;
+                std::vector<BindParam> params;
+                appendDocumentQueryFilters(opts, joinFtsForContains, hasPathIndexing_, conditions,
+                                           params, false, hasExpiresAt_);
 
-            if (options.orderByNameAsc) {
-                sql += " ORDER BY file_name ASC";
-            } else if (options.orderByIndexedDesc) {
-                sql += " ORDER BY indexed_time DESC, id DESC";
-            }
-
-            if (options.limit > 0) {
-                sql += " LIMIT ?";
-                addIntParam(params, options.limit);
-            }
-            if (options.offset > 0) {
-                sql += " OFFSET ?";
-                addIntParam(params, options.offset);
-            }
-
-            if (options.usePathLocations)
-                sql.insert(0, repository::documentPathQueryCte(options.currentPathsOnly));
-            auto execResult = executePreparedVectorQuery<ListDocumentProjection>(
-                db, sql, params, [&](const Statement& stmt) { return mapListProjectionRow(stmt); });
-            if (!execResult) {
-                if (joinFtsForContains && options.containsUsesFts) {
-                    auto fallbackOpts = options;
-                    fallbackOpts.containsUsesFts = false;
-                    return queryDocumentsForListProjection(fallbackOpts);
+                if (!conditions.empty()) {
+                    sql += " WHERE ";
+                    for (size_t i = 0; i < conditions.size(); ++i) {
+                        if (i > 0)
+                            sql += " AND ";
+                        sql += conditions[i];
+                    }
                 }
-                return execResult.error();
+
+                if (opts.orderByNameAsc) {
+                    sql += " ORDER BY file_name ASC";
+                } else if (opts.orderByIndexedDesc) {
+                    sql += " ORDER BY indexed_time DESC, id DESC";
+                }
+
+                if (opts.limit > 0) {
+                    sql += " LIMIT ?";
+                    addIntParam(params, opts.limit);
+                }
+                if (opts.offset > 0) {
+                    sql += " OFFSET ?";
+                    addIntParam(params, opts.offset);
+                }
+
+                if (opts.usePathLocations) {
+                    const std::size_t baseConditions =
+                        (!opts.includeExpired && hasExpiresAt_) ? 1U : 0U;
+                    const bool unfilteredForTopK = (conditions.size() == baseConditions) &&
+                                                   !joinFtsForContains &&
+                                                   pushedMetadataFilters.empty();
+                    int topKLimit = 0;
+                    if (unfilteredForTopK && opts.limit > 0 &&
+                        (opts.orderByIndexedDesc || opts.orderByNameAsc)) {
+                        const int64_t combined = static_cast<int64_t>(opts.limit) +
+                                                 static_cast<int64_t>(std::max(0, opts.offset));
+                        if (combined > 0 && combined <= std::numeric_limits<int>::max()) {
+                            topKLimit = static_cast<int>(combined);
+                        }
+                    }
+                    std::vector<BindParam> cteParams;
+                    sql.insert(0,
+                               repository::documentPathQueryCte(
+                                   opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_,
+                                   topKLimit, opts.orderByIndexedDesc, opts.orderByNameAsc,
+                                   pushedMetadataFilters.empty() ? nullptr : &pushedMetadataFilters,
+                                   pushedMetadataFilters.empty() ? nullptr : &cteParams));
+                    if (!cteParams.empty()) {
+                        cteParams.insert(cteParams.end(), std::make_move_iterator(params.begin()),
+                                         std::make_move_iterator(params.end()));
+                        params = std::move(cteParams);
+                    }
+                }
+                return executePreparedVectorQuery<ListDocumentProjection>(
+                    db, sql, params,
+                    [&](const Statement& stmt) { return mapListProjectionRow(stmt); });
+            };
+
+            const bool tryFts = options.containsFragment && options.containsUsesFts &&
+                                !options.containsFragment->empty() && pathFtsAvailable_;
+            auto execResult = runOnce(tryFts);
+            if (!execResult && tryFts) {
+                return runOnce(false);
             }
             return execResult;
         });
@@ -2335,69 +2809,149 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
     options.containsUsesFts = requested.containsUsesFts && !options.usePathLocations;
     YAMS_PLOT("metadata_repo::grep_candidates_limit", static_cast<int64_t>(options.limit));
     YAMS_PLOT("metadata_repo::grep_candidates_offset", static_cast<int64_t>(options.offset));
+
+    constexpr std::size_t kMaxDocumentIdChunkSize = 300;
+    if (options.documentIds.size() > kMaxDocumentIdChunkSize) {
+        std::vector<int64_t> uniqueIds = options.documentIds;
+        std::sort(uniqueIds.begin(), uniqueIds.end());
+        uniqueIds.erase(std::unique(uniqueIds.begin(), uniqueIds.end()), uniqueIds.end());
+        if (uniqueIds.size() <= kMaxDocumentIdChunkSize) {
+            options.documentIds = std::move(uniqueIds);
+        } else {
+            std::vector<GrepCandidateProjection> merged;
+            merged.reserve(uniqueIds.size());
+            for (std::size_t start = 0; start < uniqueIds.size();
+                 start += kMaxDocumentIdChunkSize) {
+                const std::size_t end = std::min(uniqueIds.size(), start + kMaxDocumentIdChunkSize);
+                auto chunkOpts = options;
+                chunkOpts.limit = 0;
+                chunkOpts.offset = 0;
+                chunkOpts.documentIds.assign(uniqueIds.begin() + static_cast<std::ptrdiff_t>(start),
+                                             uniqueIds.begin() + static_cast<std::ptrdiff_t>(end));
+                auto chunkRes = queryDocumentsForGrepCandidates(chunkOpts);
+                if (!chunkRes) {
+                    return chunkRes.error();
+                }
+                merged.insert(merged.end(), std::make_move_iterator(chunkRes.value().begin()),
+                              std::make_move_iterator(chunkRes.value().end()));
+            }
+            std::sort(merged.begin(), merged.end(),
+                      [](const GrepCandidateProjection& a, const GrepCandidateProjection& b) {
+                          if (a.indexedTime != b.indexedTime) {
+                              return a.indexedTime > b.indexedTime;
+                          }
+                          return a.id > b.id;
+                      });
+            if (options.offset > 0) {
+                const auto skip =
+                    std::min<std::size_t>(merged.size(), static_cast<std::size_t>(options.offset));
+                merged.erase(merged.begin(), merged.begin() + static_cast<std::ptrdiff_t>(skip));
+            }
+            if (options.limit > 0 && merged.size() > static_cast<std::size_t>(options.limit)) {
+                merged.resize(static_cast<std::size_t>(options.limit));
+            }
+            YAMS_PLOT("metadata_repo::grep_candidates_results",
+                      static_cast<int64_t>(merged.size()));
+            return merged;
+        }
+    }
+
     auto result = executeReadQuery<std::vector<GrepCandidateProjection>>(
         [&](Database& db) -> Result<std::vector<GrepCandidateProjection>> {
-            const bool joinFtsForContains = options.containsFragment && options.containsUsesFts &&
-                                            !options.containsFragment->empty() && pathFtsAvailable_;
+            const auto runOnce = [&](bool useFts) -> Result<std::vector<GrepCandidateProjection>> {
+                const bool joinFtsForContains = useFts && options.containsFragment &&
+                                                !options.containsFragment->empty() &&
+                                                pathFtsAvailable_;
 
-            // Lightweight projection: what grep needs for candidate discovery and hot/cold
-            // classification, plus the index time the CLI freshness check compares against.
-            std::string sql =
-                "SELECT documents.id, documents.file_path, documents.file_size, "
-                "documents.sha256_hash, documents.mime_type, documents.content_extracted, "
-                "documents.indexed_time "
-                "FROM documents";
-            if (joinFtsForContains)
-                sql += " JOIN documents_path_fts ON documents.id = documents_path_fts.rowid";
+                // Lightweight projection: what grep needs for candidate discovery and hot/cold
+                // classification, plus the index time the CLI freshness check compares against.
+                std::string sql =
+                    "SELECT documents.id, documents.file_path, documents.file_size, "
+                    "documents.sha256_hash, documents.mime_type, documents.content_extracted, "
+                    "documents.indexed_time "
+                    "FROM documents";
+                if (joinFtsForContains)
+                    sql += " JOIN documents_path_fts ON documents.id = documents_path_fts.rowid";
 
-            std::vector<std::string> conditions;
-            std::vector<BindParam> params;
-            appendDocumentQueryFilters(options, joinFtsForContains, hasPathIndexing_, conditions,
-                                       params, false);
-
-            if (!conditions.empty()) {
-                sql += " WHERE ";
-                for (size_t i = 0; i < conditions.size(); ++i) {
-                    if (i > 0)
-                        sql += " AND ";
-                    sql += conditions[i];
+                auto opts = options;
+                opts.containsUsesFts = useFts;
+                std::vector<int64_t> pushedDocumentIds;
+                if (opts.usePathLocations && !opts.documentIds.empty()) {
+                    pushedDocumentIds = std::move(opts.documentIds);
+                    opts.documentIds.clear();
                 }
-            }
+                std::vector<std::string> conditions;
+                std::vector<BindParam> params;
+                appendDocumentQueryFilters(opts, joinFtsForContains, hasPathIndexing_, conditions,
+                                           params, false, hasExpiresAt_);
 
-            // Grep should prefer the freshest indexed snapshot when candidate caps apply,
-            // especially for path-scoped queries that may have multiple historical versions.
-            sql += " ORDER BY documents.indexed_time DESC, documents.id DESC";
-
-            if (options.limit > 0) {
-                sql += " LIMIT ?";
-                addIntParam(params, options.limit);
-            }
-            if (options.offset > 0) {
-                sql += " OFFSET ?";
-                addIntParam(params, options.offset);
-            }
-
-            if (options.usePathLocations)
-                sql.insert(0, repository::documentPathQueryCte(options.currentPathsOnly));
-            auto execResult = executePreparedVectorQuery<GrepCandidateProjection>(
-                db, sql, params, [&](const Statement& stmt) {
-                    GrepCandidateProjection p;
-                    p.id = stmt.getInt64(0);
-                    p.filePath = stmt.getString(1);
-                    p.fileSize = stmt.getInt64(2);
-                    p.sha256Hash = stmt.getString(3);
-                    p.mimeType = stmt.getString(4);
-                    p.contentExtracted = stmt.getInt(5) != 0;
-                    p.indexedTime = stmt.getInt64(6);
-                    return p;
-                });
-            if (!execResult) {
-                if (joinFtsForContains && options.containsUsesFts) {
-                    auto fallbackOpts = options;
-                    fallbackOpts.containsUsesFts = false;
-                    return queryDocumentsForGrepCandidates(fallbackOpts);
+                if (!conditions.empty()) {
+                    sql += " WHERE ";
+                    for (size_t i = 0; i < conditions.size(); ++i) {
+                        if (i > 0)
+                            sql += " AND ";
+                        sql += conditions[i];
+                    }
                 }
-                return execResult.error();
+
+                // Grep should prefer the freshest indexed snapshot when candidate caps apply,
+                // especially for path-scoped queries that may have multiple historical versions.
+                sql += " ORDER BY documents.indexed_time DESC, documents.id DESC";
+
+                if (opts.limit > 0) {
+                    sql += " LIMIT ?";
+                    addIntParam(params, opts.limit);
+                }
+                if (opts.offset > 0) {
+                    sql += " OFFSET ?";
+                    addIntParam(params, opts.offset);
+                }
+
+                if (opts.usePathLocations) {
+                    const std::size_t baseConditions =
+                        (!opts.includeExpired && hasExpiresAt_) ? 1U : 0U;
+                    const bool unfilteredForTopK = (conditions.size() == baseConditions) &&
+                                                   !joinFtsForContains && pushedDocumentIds.empty();
+                    int topKLimit = 0;
+                    if (unfilteredForTopK && opts.limit > 0 &&
+                        (opts.orderByIndexedDesc || opts.orderByNameAsc)) {
+                        const int64_t combined = static_cast<int64_t>(opts.limit) +
+                                                 static_cast<int64_t>(std::max(0, opts.offset));
+                        if (combined > 0 && combined <= std::numeric_limits<int>::max()) {
+                            topKLimit = static_cast<int>(combined);
+                        }
+                    }
+                    std::vector<BindParam> cteParams;
+                    sql.insert(0, repository::documentPathQueryCte(
+                                      opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_,
+                                      topKLimit, opts.orderByIndexedDesc, opts.orderByNameAsc,
+                                      nullptr, pushedDocumentIds.empty() ? nullptr : &cteParams,
+                                      pushedDocumentIds));
+                    if (!cteParams.empty()) {
+                        cteParams.insert(cteParams.end(), std::make_move_iterator(params.begin()),
+                                         std::make_move_iterator(params.end()));
+                        params = std::move(cteParams);
+                    }
+                }
+                return executePreparedVectorQuery<GrepCandidateProjection>(
+                    db, sql, params, [&](const Statement& stmt) {
+                        GrepCandidateProjection p;
+                        p.id = stmt.getInt64(0);
+                        p.filePath = stmt.getString(1);
+                        p.fileSize = stmt.getInt64(2);
+                        p.sha256Hash = stmt.getString(3);
+                        p.mimeType = stmt.getString(4);
+                        p.contentExtracted = stmt.getInt(5) != 0;
+                        p.indexedTime = stmt.getInt64(6);
+                        return p;
+                    });
+            };
+
+            const bool tryFts = options.containsFragment && options.containsUsesFts &&
+                                !options.containsFragment->empty() && pathFtsAvailable_;
+            auto execResult = runOnce(tryFts);
+            if (!execResult && tryFts) {
+                return runOnce(false);
             }
             return execResult;
         });
@@ -3154,30 +3708,34 @@ MetadataRepository::getTermIDFBatch(const std::vector<std::string>& terms) {
 }
 
 Result<void> MetadataRepository::checkpointWal() {
-    return executeQuery<void>([](Database& db) -> Result<void> {
-        // Use PASSIVE checkpoint — non-blocking, only checkpoints pages not
-        // held by active readers. When readers hold pages open, PASSIVE silently
-        // checkpoints zero frames; we read the return counts and log a warning
-        // so the periodic CheckpointManager can escalate to TRUNCATE.
-        int nLog = 0;
-        int nCkpt = 0;
-        int rc = sqlite3_wal_checkpoint_v2(db.rawHandle(), nullptr, SQLITE_CHECKPOINT_PASSIVE,
-                                           &nLog, &nCkpt);
-        if (rc != SQLITE_OK) {
-            return Error{ErrorCode::DatabaseError, std::string("wal_checkpoint(PASSIVE) failed: ") +
-                                                       sqlite3_errmsg(db.rawHandle())};
-        }
+    auto connRes = pool_.acquire(std::chrono::milliseconds(500));
+    if (!connRes) {
+        return connRes.error();
+    }
+    auto& db = **connRes.value();
 
-        if (nCkpt == 0 && nLog > 0) {
-            spdlog::warn("[MetadataRepo] PASSIVE checkpoint checked 0 of {} WAL frames "
-                         "(readers holding locks — TRUNCATE needed)",
-                         nLog);
-        } else if (nCkpt > 0) {
-            spdlog::debug("[MetadataRepo] PASSIVE checkpoint: {}/{} frames", nCkpt, nLog);
-        }
+    // Use PASSIVE checkpoint — non-blocking, only checkpoints pages not
+    // held by active readers. When readers hold pages open, PASSIVE silently
+    // checkpoints zero frames; we read the return counts and log a warning
+    // so the periodic CheckpointManager can escalate to TRUNCATE.
+    int nLog = 0;
+    int nCkpt = 0;
+    int rc = sqlite3_wal_checkpoint_v2(db.rawHandle(), nullptr, SQLITE_CHECKPOINT_PASSIVE, &nLog,
+                                       &nCkpt);
+    if (rc != SQLITE_OK) {
+        return Error{ErrorCode::DatabaseError, std::string("wal_checkpoint(PASSIVE) failed: ") +
+                                                   sqlite3_errmsg(db.rawHandle())};
+    }
 
-        return db.execute("PRAGMA optimize");
-    });
+    if (nCkpt == 0 && nLog > 0) {
+        spdlog::warn("[MetadataRepo] PASSIVE checkpoint checked 0 of {} WAL frames "
+                     "(readers holding locks — TRUNCATE needed)",
+                     nLog);
+    } else if (nCkpt > 0) {
+        spdlog::debug("[MetadataRepo] PASSIVE checkpoint: {}/{} frames", nCkpt, nLog);
+    }
+
+    return db.execute("PRAGMA optimize");
 }
 
 // Path 1b: TRUNCATE-mode checkpoint for watermark-triggered or shutdown flushes.
@@ -3186,14 +3744,20 @@ Result<void> MetadataRepository::checkpointWal() {
 // Call sparingly: (a) when WAL size exceeds a watermark (unbounded growth
 // stalls query latency anyway, so a brief block is better than the alternative),
 // (b) at shutdown when no readers are expected.
+// Uses a bounded pool acquire timeout so shutdown never blocks waiting on a
+// saturated write pool.
 Result<void> MetadataRepository::checkpointWalTruncate() {
-    return executeQuery<void>([](Database& db) -> Result<void> {
-        auto result = db.execute("PRAGMA wal_checkpoint(TRUNCATE)");
-        if (!result) {
-            return result;
-        }
-        return db.execute("PRAGMA optimize");
-    });
+    auto connRes = pool_.acquire(std::chrono::milliseconds(500));
+    if (!connRes) {
+        return connRes.error();
+    }
+    auto& db = **connRes.value();
+
+    auto result = db.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+    if (!result) {
+        return result;
+    }
+    return db.execute("PRAGMA optimize");
 }
 
 // -----------------------------------------------------------------------------
@@ -3667,6 +4231,9 @@ DocumentInfo MetadataRepository::mapDocumentRow(const Statement& stmt) const {
         info.repairAttemptedAt = std::chrono::sys_seconds{std::chrono::seconds{stmt.getInt64(19)}};
     }
     info.repairAttempts = stmt.getInt(20);
+    if (stmt.columnCount() > 21 && !stmt.isNull(21)) {
+        info.expiresAt = std::chrono::sys_seconds{std::chrono::seconds{stmt.getInt64(21)}};
+    }
     return info;
 }
 
@@ -4204,7 +4771,7 @@ Result<void> MetadataRepository::removeSessionIdFromDocuments(const std::string&
 }
 
 Result<int64_t> MetadataRepository::deleteDocumentsBySessionId(const std::string& sessionId) {
-    return executeQuery<int64_t>([&](Database& db) -> Result<int64_t> {
+    auto res = executeQuery<int64_t>([&](Database& db) -> Result<int64_t> {
         auto countResult = db.prepare(R"(
             SELECT COUNT(DISTINCT document_id)
             FROM metadata
@@ -4223,6 +4790,29 @@ Result<int64_t> MetadataRepository::deleteDocumentsBySessionId(const std::string
             return stepCount.error();
 
         int64_t count = countStmt.getInt64(0);
+        if (count == 0) {
+            return int64_t{0};
+        }
+
+        auto beginRes = db.beginTransaction();
+        if (!beginRes)
+            return beginRes.error();
+
+        // Remove matching FTS5 index entries before deleting documents (which cascades metadata).
+        auto ftsDeleteResult = db.prepare(R"(
+            DELETE FROM documents_fts
+            WHERE rowid IN (
+                SELECT DISTINCT document_id
+                FROM metadata
+                WHERE key = 'session_id' AND value = ?
+            )
+        )");
+        if (ftsDeleteResult) {
+            Statement ftsDeleteStmt = std::move(ftsDeleteResult).value();
+            if (auto bindFts = ftsDeleteStmt.bind(1, sessionId)) {
+                (void)ftsDeleteStmt.execute();
+            }
+        }
 
         auto deleteResult = db.prepare(R"(
             DELETE FROM documents
@@ -4232,20 +4822,36 @@ Result<int64_t> MetadataRepository::deleteDocumentsBySessionId(const std::string
                 WHERE key = 'session_id' AND value = ?
             )
         )");
-        if (!deleteResult)
+        if (!deleteResult) {
+            (void)db.rollback();
             return deleteResult.error();
+        }
 
         Statement deleteStmt = std::move(deleteResult).value();
         auto bindDelete = deleteStmt.bind(1, sessionId);
-        if (!bindDelete)
+        if (!bindDelete) {
+            (void)db.rollback();
             return bindDelete.error();
+        }
 
         auto execResult = deleteStmt.execute();
-        if (!execResult)
+        if (!execResult) {
+            (void)db.rollback();
             return execResult.error();
+        }
+
+        auto commitRes = db.commit();
+        if (!commitRes) {
+            (void)db.rollback();
+            return commitRes.error();
+        }
 
         return count;
     });
+    if (res && res.value() > 0) {
+        invalidateQueryCache();
+    }
+    return res;
 }
 
 Result<std::vector<DocumentInfo>>

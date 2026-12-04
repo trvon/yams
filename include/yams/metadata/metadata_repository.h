@@ -222,6 +222,7 @@ struct DocumentQueryOptions {
     // Local path identity is separate from deduplicated content identity.
     bool usePathLocations{false};
     bool currentPathsOnly{false};
+    bool includeExpired{false};
     bool prefixIsDirectory{false};
     bool includeSubdirectories{true};
     bool containsUsesFts{false};
@@ -253,6 +254,10 @@ struct DocumentQueryOptions {
     /// Exclude obviously-ungrepable MIME types (image/*, video/*, audio/*, archives, PDF, etc.)
     /// at the SQL level to reduce candidate set before C++ processing.
     bool excludeBinaryMimeTypes{false};
+
+    /// Restrict results to documents whose `documents.id` is in this set.
+    /// Empty means no ID filter (default).
+    std::vector<int64_t> documentIds{};
 };
 
 struct ListDocumentProjection {
@@ -424,6 +429,11 @@ public:
     grepTrigramMatches(std::span<const std::string> /*literals*/) {
         return std::optional<std::vector<int64_t>>{};
     }
+    /// Up to `limit` non-binary, non-expired document IDs not covered in `grep_trigram_coverage`
+    /// at their current `sha256_hash` (including large text files skipped by `grepTrigramPending`).
+    virtual Result<std::vector<int64_t>> grepTrigramUncoveredIds(std::size_t /*limit*/) {
+        return Error{ErrorCode::NotSupported, "grep trigram uncovered query unavailable"};
+    }
     virtual Result<size_t> removeFromIndexByHashBatch(const std::vector<std::string>& hashes) = 0;
     virtual Result<bool> hasFtsEntry(int64_t documentId) = 0;
     virtual Result<std::unordered_set<int64_t>> getFts5IndexedRowIdSet() = 0;
@@ -462,6 +472,12 @@ public:
     findDocumentByExactPath(const std::string& path) = 0;
     virtual Result<std::vector<DocumentInfo>>
     queryDocuments(const DocumentQueryOptions& options) = 0;
+    /// Count documents matching the given query options (ignoring limit/offset/order).
+    /// Defaults to NotSupported so mock implementations do not need to override.
+    virtual Result<int64_t> countDocuments(const DocumentQueryOptions& options) {
+        (void)options;
+        return Error{ErrorCode::NotSupported, "countDocuments not implemented"};
+    }
     /// Lightweight grep candidate query — returns only the 7 projected fields
     /// (id, file_path, file_size, sha256_hash, mime_type, content_extracted, indexed_time).
     /// Falls back to queryDocuments() by default for implementations that don't override.
@@ -701,6 +717,21 @@ public:
         bool initializePathSeriesInTransaction = false);
 
     /**
+     * @brief Atomic compare-and-swap document + metadata + path-head insert in ONE transaction.
+     *
+     * Checks the current live (unexpired) head for @p info.filePath inside BEGIN IMMEDIATE:
+     * - If @p expectHash == "none", fails with ErrorCode::Conflict when a live head exists.
+     * - Otherwise fails with ErrorCode::Conflict when no live head exists or its sha256_hash
+     *   differs from @p expectHash.
+     * On match, inserts/updates the document row (refreshing expires_at even on content dedup),
+     * writes metadata, and updates document_path_heads atomically before committing.
+     */
+    Result<int64_t> insertDocumentWithMetadataCas(
+        const DocumentInfo& info, const std::vector<std::pair<std::string, MetadataValue>>& tags,
+        const std::string& expectHash, TreeSnapshotRecord* snapshot = nullptr,
+        bool updatePathTreeInTransaction = false, bool initializePathSeriesInTransaction = false);
+
+    /**
      * @brief Insert multiple documents (+metadata/+snapshot/+path-tree) in ONE transaction.
      *
      * Coalesces N insertDocumentWithMetadata operations into a single BEGIN IMMEDIATE
@@ -737,6 +768,20 @@ public:
     Result<void> deleteContent(int64_t documentId) override;
     Result<void> batchInsertContentAndIndex(const std::vector<BatchContentEntry>& entries) override;
 
+    struct ContentCompressionStats {
+        std::size_t rowsScanned{0};
+        std::size_t rowsCompressed{0};
+        std::uint64_t bytesBefore{0};
+        std::uint64_t bytesAfter{0};
+        bool cancelled{false};
+    };
+
+    /// Compress legacy uncompressed document_content rows (content_encoding = 0) in
+    /// keyset-paginated batches. Preserves existing embeddings via the v52 trigger guard.
+    Result<ContentCompressionStats>
+    compressUncompressedContent(std::size_t batchSize = 500,
+                                const std::function<bool()>& cancelRequested = {});
+
     /// Acknowledge actual KG completion only for the matching pending admission token.
     /// False means stale, missing, untracked, or already acknowledged; errors leave it pending.
     Result<bool> completeKnowledgeGraphEnrichment(int64_t documentId, const std::string& token);
@@ -750,6 +795,17 @@ public:
                              const MetadataValue& value) override;
     Result<void> setMetadataBatch(
         const std::vector<std::tuple<int64_t, std::string, MetadataValue>>& entries) override;
+    /**
+     * @brief Atomic compare-and-swap metadata batch update inside BEGIN IMMEDIATE.
+     *
+     * Verifies every (key, expectedValue) pair in @p expectMetadata matches the current
+     * metadata table rows for @p documentId before upserting @p updates. Fails with
+     * ErrorCode::Conflict and rolls back if any expectation fails.
+     */
+    Result<void>
+    setMetadataBatchCas(int64_t documentId,
+                        const std::vector<std::pair<std::string, MetadataValue>>& updates,
+                        const std::vector<std::pair<std::string, std::string>>& expectMetadata);
     Result<std::optional<MetadataValue>> getMetadata(int64_t documentId,
                                                      const std::string& key) override;
     Result<std::unordered_map<std::string, MetadataValue>>
@@ -812,6 +868,7 @@ public:
     Result<std::unordered_map<int64_t, std::string>> grepTrigramCoverage() override;
     Result<std::optional<std::vector<int64_t>>>
     grepTrigramMatches(std::span<const std::string> literals) override;
+    Result<std::vector<int64_t>> grepTrigramUncoveredIds(std::size_t limit) override;
     Result<size_t> removeFromIndexByHashBatch(const std::vector<std::string>& hashes) override;
     Result<bool> hasFtsEntry(int64_t documentId) override;
     Result<std::unordered_set<int64_t>> getFts5IndexedRowIdSet() override;
@@ -877,6 +934,8 @@ public:
     // Bulk operations
     Result<std::vector<DocumentInfo>> findDocumentsByHashPrefix(const std::string& hashPrefix,
                                                                 std::size_t limit = 100) override;
+    Result<std::vector<std::string>> findDistinctHashesByPrefix(const std::string& hashPrefix,
+                                                                std::size_t limit = 2);
     Result<std::vector<DocumentInfo>>
     findDocumentsByExtension(const std::string& extension) override;
     Result<std::vector<DocumentInfo>>
@@ -892,6 +951,7 @@ public:
 
     Result<std::optional<DocumentInfo>> findDocumentByExactPath(const std::string& path) override;
     Result<std::vector<DocumentInfo>> queryDocuments(const DocumentQueryOptions& options) override;
+    Result<int64_t> countDocuments(const DocumentQueryOptions& options) override;
     Result<std::vector<GrepCandidateProjection>>
     queryDocumentsForGrepCandidates(const DocumentQueryOptions& options) override;
     Result<std::vector<ListDocumentProjection>>
@@ -958,6 +1018,10 @@ public:
 
     /// Warm the metadata value counts cache for common keys (best-effort, non-critical path)
     void warmValueCountsCache();
+
+    /// Release idle SQLite page caches across write/read connection pools and SymSpell DB.
+    /// Returns the number of SQLite handles whose page cache was released.
+    std::size_t releaseIdleMemory();
 
     // Batch operations for search/grep performance (eliminates N queries → 1 query)
     Result<std::unordered_map<std::string, DocumentInfo>>
@@ -1159,9 +1223,12 @@ public:
                        const std::vector<std::pair<std::string, MetadataValue>>& metadata);
     Result<void> recordDocumentPathsBatch(std::span<const DocumentPathRecordInput> entries);
     Result<void> retireDocumentPath(const std::string& path);
+    Result<std::optional<int64_t>> getPathHeadRevision(const std::string& path);
     Result<std::vector<DocumentInfo>> getDocumentPathReferences(int64_t documentId);
     Result<std::optional<std::unordered_map<std::string, MetadataValue>>>
     getDocumentPathMetadata(const std::string& path, int64_t documentId);
+    Result<std::vector<std::optional<std::unordered_map<std::string, MetadataValue>>>>
+    getDocumentPathMetadataBatch(const std::vector<std::pair<std::string, int64_t>>& items);
     /// Apply metadata changes to every live location of a document. A location's metadata is
     /// authoritative for path-aware tag and metadata filters, so updates written only to the
     /// metadata table stay invisible there. A value sets the key; nullopt removes it.
@@ -1185,6 +1252,7 @@ private:
     ConnectionPool* readPool_{nullptr};
     bool hasPathIndexing_{false};
     bool hasDocumentPaths_{false};
+    bool hasExpiresAt_{false};
     bool pathFtsAvailable_{false};
     std::shared_ptr<KnowledgeGraphStore> kgStore_;    // PBI-043: tree diff KG integration
     TreeDiffAppliedCallback treeDiffAppliedCallback_; // PBI-009: centralized graph ops hook
@@ -1355,10 +1423,12 @@ private:
     std::optional<std::vector<int64_t>> getCachedFtsIndexedIds() const;
     void setCachedFtsIndexedIds(const std::vector<int64_t>& docIds) const;
     void noteFtsIndexedId(int64_t docId) const;
+    void noteFtsIndexedIds(std::span<const int64_t> docIds) const;
     void eraseFtsIndexedId(int64_t docId) const;
+    void eraseFtsIndexedIds(std::span<const int64_t> docIds) const;
 
     mutable std::shared_mutex ftsIndexedIdsCacheMutex_;
-    mutable std::unordered_set<int64_t> ftsIndexedIdsCache_;
+    mutable std::vector<int64_t> ftsIndexedIdsCache_;
     mutable std::atomic<bool> ftsIndexedIdsCacheReady_{false};
 
     // Helper method to execute queries on a pool with retry for lock errors.

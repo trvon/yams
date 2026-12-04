@@ -10,6 +10,8 @@
 #include <yams/metadata/document_metadata.h>
 
 #include <yams/compat/thread_stop_compat.h>
+#include <yams/compression/compression_header.h>
+#include <yams/compression/framed_payload.h>
 #include <yams/config/config_helpers.h>
 #include <yams/daemon/components/GraphComponent.h>
 #include <yams/daemon/components/InternalEventBus.h>
@@ -398,18 +400,24 @@ void RepairService::start() {
 
 void RepairService::stop() {
     YAMS_ZONE_SCOPED_N("RepairSvc::stop");
-    if (!running_.exchange(false))
-        return;
+    const bool wasRunning = running_.exchange(false);
     if (state_) {
         state_->stats.repairRunning.store(false, std::memory_order_relaxed);
         state_->stats.repairInProgress.store(false, std::memory_order_relaxed);
     }
-    shutdownState_->running.store(false, std::memory_order_release);
+    if (shutdownState_) {
+        shutdownState_->running.store(false, std::memory_order_release);
+    }
     queueCv_.notify_all();
-    {
+    if (wasRunning && shutdownState_) {
         std::unique_lock<std::mutex> lk(shutdownState_->mutex);
         shutdownState_->cv.wait_for(lk, std::chrono::milliseconds(2000),
                                     [this] { return shutdownState_->finished.load(); });
+    }
+    {
+        std::unique_lock<std::mutex> lk(activeScanMutex_);
+        activeScanCv_.wait_for(lk, std::chrono::milliseconds(5000),
+                               [this] { return activeScans_ == 0; });
     }
     {
         std::unique_lock<std::mutex> lk(activeRepairMutex_);
@@ -580,9 +588,25 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
                 recoverOrphanedProcessingOnce();
                 auto scanExec = RepairThreadPool::instance().get_executor();
                 const std::int64_t startAfterId = scanCursor_.begin();
+                {
+                    std::lock_guard<std::mutex> slk(activeScanMutex_);
+                    ++activeScans_;
+                }
                 boost::asio::co_spawn(
                     scanExec,
                     [this, startAfterId]() -> boost::asio::awaitable<void> {
+                        struct ScanGuard {
+                            RepairService* self;
+                            ~ScanGuard() {
+                                std::lock_guard<std::mutex> slk(self->activeScanMutex_);
+                                if (self->activeScans_ > 0) {
+                                    --self->activeScans_;
+                                }
+                                if (self->activeScans_ == 0) {
+                                    self->activeScanCv_.notify_all();
+                                }
+                            }
+                        } guard{this};
                         co_await spawnInitialScan(startAfterId);
                     },
                     boost::asio::detached);
@@ -591,10 +615,11 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
         }
 
         // Drain pending batch
+        const std::size_t maxBatch = std::max<std::size_t>(1, shutdownState->config.maxBatch);
         std::vector<std::string> batch;
         {
             std::lock_guard<std::mutex> lk(queueMutex_);
-            while (!pendingDocuments_.empty() && batch.size() < shutdownState->config.maxBatch) {
+            while (!pendingDocuments_.empty() && batch.size() < maxBatch) {
                 auto hash = std::move(pendingDocuments_.front());
                 pendingDocuments_.pop();
                 pendingSet_.erase(hash);
@@ -682,9 +707,30 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
             }
         }
 
+        // Queue FTS5 jobs — also gated by governor admission control.
+        // FTS5 indexing is less resource-intensive than embedding but still adds
+        // I/O pressure; re-enqueue under Critical/Emergency rather than dropping work.
+        bool allowFts5 = (pressureLevel < ResourcePressureLevel::Critical) &&
+                         (maintenanceAllowed() ||
+                          (shutdownState->config.allowDegraded && activeConnFn_ &&
+                           activeConnFn_() <= shutdownState->config.maxActiveDuringDegraded));
+        std::size_t requeuedFts5 = 0;
+        if (!missingFts5.empty() && !allowFts5) {
+            std::lock_guard<std::mutex> lk(queueMutex_);
+            for (const auto& hash : missingFts5) {
+                if (pendingSet_.insert(hash).second) {
+                    pendingDocuments_.push(hash);
+                    ++requeuedFts5;
+                }
+            }
+            if (state_)
+                state_->stats.repairQueueDepth.store(
+                    static_cast<uint64_t>(pendingDocuments_.size()));
+        }
+
         // Every document taken off the queue is handled from here on: dispatched, or found to
         // need nothing.
-        noteRepairResolved(batch.size() - std::min(requeued, batch.size()));
+        noteRepairResolved(batch.size() - std::min(requeued + requeuedFts5, batch.size()));
 
         // Queue embedding repair jobs
         if (!missingEmbeddings.empty()) {
@@ -695,12 +741,15 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
                                      yams::metadata::RepairStatus::Processing,
                                      "RepairService::queueEmbeddings/processing");
 
-            InternalEventBus::EmbedJob job{
-                missingEmbeddings, static_cast<uint32_t>(shutdownState->config.maxBatch), true,
-                std::string{},     std::vector<InternalEventBus::EmbedPreparedDoc>{},     nullptr};
+            InternalEventBus::EmbedJob job{missingEmbeddings,
+                                           static_cast<uint32_t>(maxBatch),
+                                           true,
+                                           std::string{},
+                                           std::vector<InternalEventBus::EmbedPreparedDoc>{},
+                                           nullptr};
             job.updateSemanticGraph = false;
             job.fromRepair = true; // counted into repair_embeddings_generated as it commits
-            static std::shared_ptr<SpscQueue<InternalEventBus::EmbedJob>> embedQ =
+            auto embedQ =
                 InternalEventBus::instance().get_or_create_channel<InternalEventBus::EmbedJob>(
                     "embed_jobs", TuneAdvisor::embedJobChannelCapacity());
             bool queued = co_await queueWithBackoff(embedQ, std::move(job), timer, running_,
@@ -716,23 +765,16 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
             }
         }
 
-        // Queue FTS5 jobs — also gated by governor admission control.
-        // FTS5 indexing is less resource-intensive than embedding but still adds
-        // I/O pressure; skip under Critical/Emergency to let ingestion proceed.
-        bool allowFts5 = (pressureLevel < ResourcePressureLevel::Critical) &&
-                         (maintenanceAllowed() ||
-                          (shutdownState->config.allowDegraded && activeConnFn_ &&
-                           activeConnFn_() <= shutdownState->config.maxActiveDuringDegraded));
         if (!missingFts5.empty() && allowFts5) {
             // Rejected when the embedding dispatch already failed the cycle; the FTS5 dispatch
             // is independent of it and still runs.
             fsm.advance(core::RepairFsm::State::Reindex);
-            InternalEventBus::Fts5Job ftsJob{
-                .hashes = missingFts5,
-                .ids = {},
-                .batchSize = static_cast<uint32_t>(shutdownState->config.maxBatch),
-                .operation = InternalEventBus::Fts5Operation::ExtractAndIndex};
-            static std::shared_ptr<SpscQueue<InternalEventBus::Fts5Job>> fts5Q =
+            InternalEventBus::Fts5Job ftsJob{.hashes = missingFts5,
+                                             .ids = {},
+                                             .batchSize = static_cast<uint32_t>(maxBatch),
+                                             .operation =
+                                                 InternalEventBus::Fts5Operation::ExtractAndIndex};
+            auto fts5Q =
                 InternalEventBus::instance().get_or_create_channel<InternalEventBus::Fts5Job>(
                     "fts5_jobs", 512);
             bool queued = co_await queueWithBackoff(fts5Q, std::move(ftsJob), timer, running_,
@@ -743,6 +785,13 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
                 InternalEventBus::instance().incFts5Dropped();
                 fsm.fail();
             }
+        }
+
+        if (requeuedFts5 > 0 && missingEmbeddings.empty()) {
+            fsm.reset();
+            timer.expires_after(500ms);
+            co_await timer.async_wait(boost::asio::use_awaitable);
+            continue;
         }
 
         fsm.advance(core::RepairFsm::State::Complete); // rejected after a failed dispatch
@@ -947,7 +996,8 @@ boost::asio::awaitable<void> RepairService::spawnInitialScan(std::int64_t startA
                         break;
                     }
                     if (needsWork[i]) {
-                        if (pendingDocuments_.size() >= cfg_.maxPendingRepairs) {
+                        if (cfg_.maxPendingRepairs > 0 &&
+                            pendingDocuments_.size() >= cfg_.maxPendingRepairs) {
                             queueAtCapacity = true;
                             end = End::Stopped; // resume at this document after the drain
                             break;
@@ -1350,11 +1400,6 @@ RepairService::MissingWorkFlags RepairService::analyzeMissingWorkForHash(
         return flags;
     }
 
-    if (checkEmbeddings) {
-        auto hasEmbedRes = metaRepo->hasDocumentEmbeddingByHash(hash);
-        flags.missingEmbedding = !hasEmbedRes || !hasEmbedRes.value();
-    }
-
     auto docRes = metaRepo->getDocumentByHash(hash);
     if (!(docRes && docRes.value().has_value())) {
         return flags;
@@ -1364,6 +1409,11 @@ RepairService::MissingWorkFlags RepairService::analyzeMissingWorkForHash(
     const auto& d = docRes.value().value();
     if (d.repairStatus == yams::metadata::RepairStatus::Processing) {
         return flags;
+    }
+
+    if (checkEmbeddings) {
+        auto hasEmbedRes = metaRepo->hasDocumentEmbeddingByHash(hash);
+        flags.missingEmbedding = !hasEmbedRes || !hasEmbedRes.value();
     }
 
     flags.missingFts5 = ftsRepairNeeded(
@@ -1800,7 +1850,7 @@ RepairOperationResult RepairService::runRepairOperation(OnDemandRepairOperation 
         case OnDemandRepairOperation::Topology:
             return rebuildTopologyArtifacts(request, progress);
         case OnDemandRepairOperation::Optimize:
-            return optimizeDatabase(request.dryRun, request.verbose, progress);
+            return optimizeDatabase(request.dryRun, request.verbose, progress, cancelRequested);
     }
     RepairOperationResult result;
     result.operation = "unknown";
@@ -1888,6 +1938,12 @@ RepairService::detectStuckDocuments(int32_t maxRetries) {
             .count();
 
     // Use targeted SQL queries for each stuck category instead of loading all docs.
+    std::unordered_set<int64_t> seenDocIds;
+    auto addUnique = [&](StuckDocumentInfo::Category cat, const metadata::DocumentInfo& d) {
+        if (seenDocIds.insert(d.id).second) {
+            stuck.push_back({cat, d.id, d.sha256Hash, d.filePath, d.repairAttempts});
+        }
+    };
 
     // Category 1: Failed extraction
     {
@@ -1898,8 +1954,7 @@ RepairService::detectStuckDocuments(int32_t maxRetries) {
         auto docsResult = meta->queryDocuments(opts);
         if (docsResult) {
             for (const auto& d : docsResult.value()) {
-                stuck.push_back({StuckDocumentInfo::FailedExtraction, d.id, d.sha256Hash,
-                                 d.filePath, d.repairAttempts});
+                addUnique(StuckDocumentInfo::FailedExtraction, d);
             }
         }
     }
@@ -1914,8 +1969,7 @@ RepairService::detectStuckDocuments(int32_t maxRetries) {
         auto docsResult = meta->queryDocuments(opts);
         if (docsResult) {
             for (const auto& d : docsResult.value()) {
-                stuck.push_back({StuckDocumentInfo::GhostSuccess, d.id, d.sha256Hash, d.filePath,
-                                 d.repairAttempts});
+                addUnique(StuckDocumentInfo::GhostSuccess, d);
             }
         }
     }
@@ -1930,8 +1984,7 @@ RepairService::detectStuckDocuments(int32_t maxRetries) {
         auto docsResult = meta->queryDocuments(opts);
         if (docsResult) {
             for (const auto& d : docsResult.value()) {
-                stuck.push_back({StuckDocumentInfo::StalledPending, d.id, d.sha256Hash, d.filePath,
-                                 d.repairAttempts});
+                addUnique(StuckDocumentInfo::StalledPending, d);
             }
         }
     }
@@ -1946,8 +1999,7 @@ RepairService::detectStuckDocuments(int32_t maxRetries) {
         auto docsResult = meta->queryDocuments(opts);
         if (docsResult) {
             for (const auto& d : docsResult.value()) {
-                stuck.push_back({StuckDocumentInfo::StalledProcessing, d.id, d.sha256Hash,
-                                 d.filePath, d.repairAttempts});
+                addUnique(StuckDocumentInfo::StalledProcessing, d);
             }
         }
     }
@@ -1967,6 +2019,7 @@ RepairService::recoverStuckDocumentsAsync(const RepairRequest& req, const Progre
 
     auto meta = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr;
     if (!meta) {
+        result.failed = 1;
         result.message = "Metadata repository not available";
         co_return result;
     }
@@ -2022,11 +2075,9 @@ RepairService::recoverStuckDocumentsAsync(const RepairRequest& req, const Progre
             event.message = "Waiting for post-ingest queue capacity";
             progress(event);
         };
-        const bool pushed =
-            co_await queueWithBackoff(postIngestChannel, std::move(task), timer, running_, jobLabel,
-                                      1, 500, 500, isCanceled, notifyQueueFull);
-        if (pushed) {
-            TuningManager::notifyWakeup();
+        // Reset status before enqueuing so a fast PostIngest worker cannot race ahead and have
+        // its ExtractionStatus::Success overwritten back to Pending.
+        {
             auto docRes = meta->getDocument(s.docId);
             if (docRes && docRes.value().has_value()) {
                 // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
@@ -2037,12 +2088,19 @@ RepairService::recoverStuckDocumentsAsync(const RepairRequest& req, const Progre
                 metadata::MetadataOpScope opScope("repair_attempt_update");
                 (void)meta->updateDocument(doc);
             }
-
             metaFacade.updateExtractionStatus(s.docId, false, metadata::ExtractionStatus::Pending,
                                               "RepairService: recovery attempt");
+            metaFacade.flush();
             submitRepairStatusUpdate(ctx_, meta, std::vector<std::string>{s.hash},
                                      metadata::RepairStatus::Pending,
                                      "RepairService::recovery/single");
+        }
+        const bool pushed =
+            co_await queueWithBackoff(postIngestChannel, std::move(task), timer,
+                                      shutdownState_ ? shutdownState_->running : running_, jobLabel,
+                                      1, 500, 500, isCanceled, notifyQueueFull);
+        if (pushed) {
+            TuningManager::notifyWakeup();
             ++result.succeeded;
         } else if (isCanceled()) {
             result.failed += (stuckDocs.size() - i);
@@ -2083,6 +2141,7 @@ RepairOperationResult RepairService::recoverStuckDocuments(const RepairRequest& 
 
     auto meta = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr;
     if (!meta) {
+        result.failed = 1;
         result.message = "Metadata repository not available";
         return result;
     }
@@ -2121,7 +2180,28 @@ RepairOperationResult RepairService::recoverStuckDocuments(const RepairRequest& 
     for (size_t i = 0; i < stuckDocs.size(); ++i) {
         const auto& s = stuckDocs[i];
 
-        // Re-enqueue for extraction (do not mutate metadata unless enqueue succeeds).
+        // Reset status before enqueuing so a fast PostIngest worker cannot race ahead and have
+        // its ExtractionStatus::Success overwritten back to Pending.
+        {
+            auto docRes = meta->getDocument(s.docId);
+            if (docRes && docRes.value().has_value()) {
+                // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+                auto doc = docRes.value().value();
+                doc.repairAttempts = s.repairAttempts + 1;
+                doc.repairAttemptedAt = std::chrono::time_point_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now());
+                metadata::MetadataOpScope opScope("repair_attempt_update");
+                (void)meta->updateDocument(doc);
+            }
+            metaFacade.updateExtractionStatus(s.docId, false, metadata::ExtractionStatus::Pending,
+                                              "RepairService: recovery attempt");
+            metaFacade.flush();
+            submitRepairStatusUpdate(ctx_, meta, std::vector<std::string>{s.hash},
+                                     metadata::RepairStatus::Pending,
+                                     "RepairService::repairAttempt/reset");
+        }
+
+        // Re-enqueue for extraction
         InternalEventBus::PostIngestTask task;
         task.hash = s.hash;
         task.mime = ""; // will be re-detected
@@ -2138,26 +2218,6 @@ RepairOperationResult RepairService::recoverStuckDocuments(const RepairRequest& 
 
         if (pushed) {
             TuningManager::notifyWakeup();
-            // Increment repair attempts
-            auto docRes = meta->getDocument(s.docId);
-            if (docRes && docRes.value().has_value()) {
-                // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-                auto doc = docRes.value().value();
-                doc.repairAttempts = s.repairAttempts + 1;
-                doc.repairAttemptedAt = std::chrono::time_point_cast<std::chrono::seconds>(
-                    std::chrono::system_clock::now());
-                metadata::MetadataOpScope opScope("repair_attempt_update");
-                (void)meta->updateDocument(doc);
-            }
-
-            // Reset extraction status to Pending
-            metaFacade.updateExtractionStatus(s.docId, false, metadata::ExtractionStatus::Pending,
-                                              "RepairService: recovery attempt");
-
-            submitRepairStatusUpdate(ctx_, meta, std::vector<std::string>{s.hash},
-                                     metadata::RepairStatus::Pending,
-                                     "RepairService::repairAttempt/reset");
-
             ++result.succeeded;
         } else {
             ++result.failed;
@@ -2454,15 +2514,14 @@ RepairOperationResult RepairService::repairDownloads(bool dryRun, bool verbose,
 
     auto meta = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr;
     if (!meta) {
+        result.failed = 1;
         result.message = "Metadata not available";
         return result;
     }
 
-    auto* wc = ctx_.getWriteCoordinator ? ctx_.getWriteCoordinator() : nullptr;
-    MetadataWriteFacade metaFacade(wc, meta.get());
-
     auto docsResult = metadata::queryDocumentsByPattern(*meta, "%://%");
     if (!docsResult) {
+        result.failed = 1;
         result.message = "Failed to query";
         return result;
     }
@@ -2559,30 +2618,29 @@ RepairOperationResult RepairService::repairDownloads(bool dryRun, bool verbose,
             continue;
         }
 
-        // source_url marks the document repaired, so it is written only after the updates above
-        // succeeded, and last; a failed document is retried by the next run.
-        try {
-            metaFacade.setMetadata(doc.id, "tag:downloaded", metadata::MetadataValue("downloaded"));
-            if (!host.empty())
-                metaFacade.setMetadata(doc.id, "tag:host:" + host,
-                                       metadata::MetadataValue("host:" + host));
-            if (!scheme.empty())
-                metaFacade.setMetadata(doc.id, "tag:scheme:" + scheme,
-                                       metadata::MetadataValue("scheme:" + scheme));
-            metaFacade.setMetadata(doc.id, "source_url", metadata::MetadataValue(sourceUrl));
-            result.succeeded++;
-        } catch (const std::exception& e) {
+        // source_url marks the document repaired, so write all tags + source_url synchronously
+        // and verify persistence before counting success.
+        std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>> batchEntries;
+        batchEntries.emplace_back(doc.id, "tag:downloaded", metadata::MetadataValue("downloaded"));
+        if (!host.empty()) {
+            batchEntries.emplace_back(doc.id, "tag:host:" + host,
+                                      metadata::MetadataValue("host:" + host));
+        }
+        if (!scheme.empty()) {
+            batchEntries.emplace_back(doc.id, "tag:scheme:" + scheme,
+                                      metadata::MetadataValue("scheme:" + scheme));
+        }
+        batchEntries.emplace_back(doc.id, "source_url", metadata::MetadataValue(sourceUrl));
+        if (auto batchRes = meta->setMetadataBatch(batchEntries); !batchRes) {
             spdlog::debug("RepairService: failed to persist download metadata for {}: {}",
-                          sourceUrl, e.what());
+                          sourceUrl, batchRes.error().message);
             result.failed++;
-        } catch (...) {
-            spdlog::debug("RepairService: failed to persist download metadata for {}", sourceUrl);
-            result.failed++;
+        } else {
+            result.succeeded++;
         }
     }
 
     result.message = "Updated " + std::to_string(result.succeeded) + " download documents";
-    metaFacade.flush();
     return result;
 }
 
@@ -2593,12 +2651,14 @@ RepairOperationResult RepairService::applySemanticDedupe(const RepairRequest& re
 
     auto meta = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr;
     if (!meta) {
+        result.failed = 1;
         result.message = "Metadata not available";
         return result;
     }
 
     auto groupsResult = meta->listSemanticDuplicateGroups(1000);
     if (!groupsResult) {
+        result.failed = 1;
         result.message =
             "Failed to load semantic duplicate groups: " + groupsResult.error().message;
         return result;
@@ -2628,6 +2688,7 @@ RepairOperationResult RepairService::applySemanticDedupe(const RepairRequest& re
 
     auto detailsResult = meta->getSemanticDuplicateGroupsForDocuments(canonicalIds);
     if (!detailsResult) {
+        result.failed = 1;
         result.message =
             "Failed to load semantic duplicate members: " + detailsResult.error().message;
         return result;
@@ -2657,27 +2718,34 @@ RepairOperationResult RepairService::applySemanticDedupe(const RepairRequest& re
             result.skipped += toDelete.size();
         } else {
             metadata::MetadataOpScope opScope("repair_dedupe_delete");
+            bool groupDeleteFailed = false;
             if (!toDelete.empty()) {
                 auto batchDelete = meta->deleteDocumentsBatch(toDelete);
                 if (batchDelete) {
                     result.succeeded += batchDelete.value();
                     if (batchDelete.value() < toDelete.size()) {
                         result.failed += (toDelete.size() - batchDelete.value());
+                        groupDeleteFailed = true;
                     }
                 } else {
                     for (int64_t docId : toDelete) {
                         auto del = meta->deleteDocument(docId);
                         if (del)
                             result.succeeded++;
-                        else
+                        else {
                             result.failed++;
+                            groupDeleteFailed = true;
+                        }
                     }
                 }
             }
 
-            auto statusResult = meta->updateSemanticDuplicateGroupStatus(group.groupKey, "applied");
-            if (!statusResult) {
-                result.failed++;
+            if (!groupDeleteFailed) {
+                auto statusResult =
+                    meta->updateSemanticDuplicateGroupStatus(group.groupKey, "applied");
+                if (!statusResult) {
+                    result.failed++;
+                }
             }
         }
 
@@ -2822,11 +2890,21 @@ RepairOperationResult RepairService::repairKnowledgeGraph(const RepairRequest& r
     }
 
     const auto& stats = repairRes.value();
-    result.processed += stats.nodesCreated + stats.nodesUpdated + stats.edgesCreated;
-    result.succeeded += stats.nodesCreated + stats.nodesUpdated + stats.edgesCreated;
+    const auto graphOps = stats.nodesCreated + stats.nodesUpdated + stats.edgesCreated;
+    result.processed += graphOps;
+    if (req.dryRun) {
+        result.skipped += graphOps;
+    } else {
+        result.succeeded += graphOps;
+    }
     result.failed += stats.errors;
     for (const auto& issue : stats.issues) {
         spdlog::warn("[RepairService] graph repair issue: {}", issue);
+    }
+
+    if (cancelRequested && cancelRequested->load(std::memory_order_relaxed)) {
+        result.message = "Graph repair canceled before orphan cleanup";
+        return result;
     }
 
     auto cleanup = cleanOrphanedKgEntries(req.dryRun, req.verbose, progress);
@@ -3028,7 +3106,9 @@ RepairService::KgCleanupStats RepairService::cleanOrphanedKgEntries(bool dryRun,
                             continue;
                         }
                     }
-                    ++stats.nodesDeleted;
+                    if (!orphanDeleteBatch) {
+                        ++stats.nodesDeleted;
+                    }
                     ++deletedNodesInBatch;
                 }
 
@@ -3041,21 +3121,15 @@ RepairService::KgCleanupStats RepairService::cleanOrphanedKgEntries(bool dryRun,
             if (nodes.size() < kBatchSize)
                 break;
 
-            // Rewind only when the deletes already happened. Batched deletes are applied after the
-            // scan, so the rows are still there; rewinding would re-read a page of orphans
-            // forever, appending the same deletes without bound.
-            if (!dryRun && deletedNodesInBatch > 0 && !orphanDeleteBatch) {
-                if (offset >= deletedNodesInBatch) {
-                    offset -= deletedNodesInBatch;
-                } else {
-                    offset = 0;
-                }
-            }
-            offset += nodes.size();
+            // Advance by remaining non-deleted rows when deletes happened inline; batched deletes
+            // are applied after the scan so advance by the full page size.
+            offset += (!dryRun && !orphanDeleteBatch) ? (nodes.size() - deletedNodesInBatch)
+                                                      : nodes.size();
         }
 
         // Flush accumulated orphan node deletes as a single batch.
         if (orphanDeleteBatch && !orphanDeleteBatch->ops.empty()) {
+            const std::size_t pendingDeletes = orphanDeleteBatch->ops.size();
             auto* coord = ctx_.getWriteCoordinator ? ctx_.getWriteCoordinator() : nullptr;
             if (coord) {
                 coord->enqueue(std::move(orphanDeleteBatch));
@@ -3064,7 +3138,13 @@ RepairService::KgCleanupStats RepairService::cleanOrphanedKgEntries(bool dryRun,
                     ++stats.errors;
                     stats.issues.push_back("orphan KG node delete batch flush failed: " +
                                            flushRes.error().message);
+                } else {
+                    stats.nodesDeleted += pendingDeletes;
                 }
+            } else {
+                ++stats.errors;
+                stats.issues.push_back(
+                    "orphan KG node delete batch skipped: WriteCoordinator unavailable");
             }
         }
     };
@@ -3113,13 +3193,15 @@ RepairService::KgCleanupStats RepairService::cleanOrphanedKgEntries(bool dryRun,
 }
 
 RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbose,
-                                                         const ProgressFn& progress) {
+                                                         const ProgressFn& progress,
+                                                         std::chrono::seconds minAge) {
     RepairOperationResult result;
     result.operation = "chunks";
 
     namespace fs = std::filesystem;
     fs::path refsDbPath = cfg_.dataDir / "storage" / "refs.db";
     fs::path objectsPath = cfg_.dataDir / "storage" / "objects";
+    const auto scanStartTime = fs::file_time_type::clock::now();
 
     if (!fs::exists(refsDbPath) || !fs::exists(objectsPath)) {
         result.message = "No refs.db or objects directory found";
@@ -3128,35 +3210,14 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
 
     sqlite3* db = nullptr;
     if (sqlite3_open(refsDbPath.string().c_str(), &db) != SQLITE_OK) {
+        if (db) {
+            sqlite3_close(db);
+        }
+        result.failed = 1;
         result.message = "Failed to open refs.db";
         return result;
     }
-
-    // Quick-check: count unreferenced block_references entries.
-    // If zero, the common case (no orphans expected) can skip the expensive FS walk.
-    {
-        sqlite3_stmt* countStmt = nullptr;
-        const char* countSql = "SELECT COUNT(*) FROM block_references WHERE ref_count = 0";
-        int zeroRefCount = 0;
-        if (sqlite3_prepare_v2(db, countSql, -1, &countStmt, nullptr) == SQLITE_OK) {
-            if (sqlite3_step(countStmt) == SQLITE_ROW)
-                zeroRefCount = sqlite3_column_int(countStmt, 0);
-            sqlite3_finalize(countStmt);
-        }
-
-        if (zeroRefCount == 0) {
-            // Also do a quick FS sanity check: count prefix dirs. If the count matches
-            // the number of referenced hashes' unique prefixes, no orphans are possible.
-            // For now, if refs.db tracks no zero-ref entries, trust it and skip the walk.
-            sqlite3_close(db);
-            result.message = "No orphaned chunks (quick-check: 0 unreferenced blocks)";
-            return result;
-        }
-
-        spdlog::info("[RepairService] chunks: {} unreferenced block_references, proceeding "
-                     "with filesystem scan",
-                     zeroRefCount);
-    }
+    sqlite3_busy_timeout(db, 5000);
 
     // Get referenced hashes. A failed query leaves the set incomplete, and everything outside it
     // would look orphaned: refuse to delete anything.
@@ -3210,8 +3271,33 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
                 std::ifstream in(it->path(), std::ios::binary);
                 std::vector<char> raw((std::istreambuf_iterator<char>(in)),
                                       std::istreambuf_iterator<char>());
-                auto parsed = in.bad() ? Result<manifest::Manifest>(ErrorCode::IOError)
-                                       : manifests.deserialize(std::as_bytes(std::span(raw)));
+                Result<manifest::Manifest> parsed = Error{ErrorCode::IOError, "read failed"};
+                if (!in.bad()) {
+                    const auto rawBytes = std::as_bytes(std::span(raw));
+                    std::vector<std::byte> decodedPayload;
+                    auto manifestBytes = rawBytes;
+                    bool decodeOk = true;
+                    // CompressedStorageEngine wraps manifests larger than compressionThreshold in
+                    // a 64-byte CNRK CompressionHeader envelope; decode and CRC-verify it before
+                    // deserializing so compressed manifests are recognized while corrupt ones
+                    // still refuse chunk deletion.
+                    if (rawBytes.size() >= compression::CompressionHeader::SIZE &&
+                        compression::CompressionHeader::parse(
+                            rawBytes.first(compression::CompressionHeader::SIZE))
+                            .has_value()) {
+                        auto decoded = compression::decodeFramedPayload(rawBytes);
+                        if (!decoded) {
+                            parsed = decoded.error();
+                            decodeOk = false;
+                        } else {
+                            decodedPayload = std::move(decoded).value();
+                            manifestBytes = decodedPayload;
+                        }
+                    }
+                    if (decodeOk) {
+                        parsed = manifests.deserialize(manifestBytes);
+                    }
+                }
                 if (!parsed) {
                     ++manifestFailures;
                     spdlog::warn("[RepairService] chunks: cannot read manifest {}: {}",
@@ -3240,6 +3326,7 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
     // Find orphaned chunks
     std::vector<std::pair<std::string, fs::path>> orphanedChunks;
     size_t dirsScanned = 0;
+    const auto nowFileTime = fs::file_time_type::clock::now();
     if (fs::exists(objectsPath)) {
         for (const auto& dirEntry : fs::directory_iterator(objectsPath)) {
             if (!fs::is_directory(dirEntry))
@@ -3262,6 +3349,14 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
                     continue;
                 std::string fullHash = dirName + fn;
                 if (referencedHashes.find(fullHash) == referencedHashes.end()) {
+                    if (minAge > std::chrono::seconds{0}) {
+                        std::error_code mtimeEc;
+                        const auto mtime = fileEntry.last_write_time(mtimeEc);
+                        if (mtimeEc || mtime + minAge > nowFileTime) {
+                            result.skipped++;
+                            continue;
+                        }
+                    }
                     orphanedChunks.push_back({fullHash, fileEntry.path()});
                 }
             }
@@ -3277,23 +3372,168 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
     }
 
     if (dryRun) {
-        result.skipped = orphanedChunks.size();
+        result.skipped += orphanedChunks.size();
         result.message = "Would delete " + std::to_string(orphanedChunks.size()) + " chunks";
         sqlite3_close(db);
         return result;
     }
 
-    for (const auto& [hash, path] : orphanedChunks) {
-        try {
-            fs::remove(path);
-            result.succeeded++;
-        } catch (...) {
-            result.failed++;
+    // Re-scan any manifest written or updated since the pass started so chunks referenced by a
+    // concurrent ingest are never deleted.
+    {
+        manifest::ManifestManager manifests(manifest::ManifestManager::Config{});
+        std::size_t refreshFailures = 0;
+        const auto refreshCutoff = scanStartTime - std::chrono::seconds{2};
+        const auto refreshRecent = [&](const fs::path& root) {
+            std::error_code ec;
+            if (!fs::exists(root, ec))
+                return;
+            for (fs::recursive_directory_iterator it(root, ec), endIt; !ec && it != endIt;
+                 it.increment(ec)) {
+                if (!it->is_regular_file(ec) || it->path().extension() != ".manifest")
+                    continue;
+                std::error_code mtimeEc;
+                const auto mtime = it->last_write_time(mtimeEc);
+                if (!mtimeEc && mtime < refreshCutoff) {
+                    continue;
+                }
+                std::ifstream in(it->path(), std::ios::binary);
+                std::vector<char> raw((std::istreambuf_iterator<char>(in)),
+                                      std::istreambuf_iterator<char>());
+                Result<manifest::Manifest> parsed = Error{ErrorCode::IOError, "read failed"};
+                if (!in.bad()) {
+                    const auto rawBytes = std::as_bytes(std::span(raw));
+                    std::vector<std::byte> decodedPayload;
+                    auto manifestBytes = rawBytes;
+                    bool decodeOk = true;
+                    if (rawBytes.size() >= compression::CompressionHeader::SIZE &&
+                        compression::CompressionHeader::parse(
+                            rawBytes.first(compression::CompressionHeader::SIZE))
+                            .has_value()) {
+                        auto decoded = compression::decodeFramedPayload(rawBytes);
+                        if (!decoded) {
+                            parsed = decoded.error();
+                            decodeOk = false;
+                        } else {
+                            decodedPayload = std::move(decoded).value();
+                            manifestBytes = decodedPayload;
+                        }
+                    }
+                    if (decodeOk) {
+                        parsed = manifests.deserialize(manifestBytes);
+                    }
+                }
+                if (!parsed) {
+                    ++refreshFailures;
+                    continue;
+                }
+                referencedHashes.insert(parsed.value().fileHash);
+                for (const auto& chunk : parsed.value().chunks)
+                    referencedHashes.insert(chunk.hash);
+            }
+            if (ec)
+                ++refreshFailures;
+        };
+        refreshRecent(cfg_.dataDir / "storage" / "manifests");
+        refreshRecent(objectsPath);
+        if (refreshFailures > 0) {
+            sqlite3_close(db);
+            result.failed = refreshFailures;
+            result.message = "Refused: " + std::to_string(refreshFailures) +
+                             " recent manifest(s) could not be read; no chunks deleted";
+            return result;
         }
     }
 
-    // Clean zero-ref entries from refs.db
-    sqlite3_exec(db, "DELETE FROM block_references WHERE ref_count = 0", nullptr, nullptr, nullptr);
+    sqlite3_stmt* recheckStmt = nullptr;
+    const char* recheckSql = "SELECT ref_count FROM block_references WHERE block_hash = ?";
+    if (sqlite3_prepare_v2(db, recheckSql, -1, &recheckStmt, nullptr) != SQLITE_OK) {
+        sqlite3_close(db);
+        result.failed = 1;
+        result.message = "Refused: could not prepare refs.db recheck; no chunks deleted";
+        return result;
+    }
+
+    sqlite3_stmt* delStmt = nullptr;
+    const char* delSql = "DELETE FROM block_references WHERE block_hash = ? AND ref_count = 0";
+    if (sqlite3_prepare_v2(db, delSql, -1, &delStmt, nullptr) != SQLITE_OK) {
+        sqlite3_finalize(recheckStmt);
+        sqlite3_close(db);
+        result.failed = 1;
+        result.message = "Refused: could not prepare refs.db prune; no chunks deleted";
+        return result;
+    }
+
+    for (const auto& [hash, path] : orphanedChunks) {
+        if (referencedHashes.find(hash) != referencedHashes.end()) {
+            result.skipped++;
+            continue;
+        }
+        // Serialize re-check, mtime check, unlink, and row prune under BEGIN IMMEDIATE so a
+        // concurrent store() committing references on refs.db cannot resurrect this chunk
+        // between our ref_count == 0 check and fs::remove(path).
+        if (sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) {
+            result.failed++;
+            continue;
+        }
+        auto rollbackTxn = [&]() { (void)sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr); };
+
+        sqlite3_reset(recheckStmt);
+        sqlite3_clear_bindings(recheckStmt);
+        sqlite3_bind_text(recheckStmt, 1, hash.c_str(), static_cast<int>(hash.size()),
+                          SQLITE_TRANSIENT);
+        const int rc = sqlite3_step(recheckStmt);
+        const bool stillReferenced = (rc == SQLITE_ROW && sqlite3_column_int64(recheckStmt, 0) > 0);
+        sqlite3_reset(recheckStmt);
+
+        if (stillReferenced) {
+            rollbackTxn();
+            result.skipped++;
+            continue;
+        }
+        if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+            rollbackTxn();
+            result.failed++;
+            continue;
+        }
+
+        if (minAge > std::chrono::seconds{0}) {
+            std::error_code mtimeEc;
+            const auto mtime = fs::last_write_time(path, mtimeEc);
+            if (mtimeEc || mtime + minAge > fs::file_time_type::clock::now()) {
+                rollbackTxn();
+                result.skipped++;
+                continue;
+            }
+        }
+
+        bool removed = false;
+        try {
+            fs::remove(path);
+            removed = true;
+        } catch (...) {
+            removed = false;
+        }
+        if (!removed) {
+            rollbackTxn();
+            result.failed++;
+            continue;
+        }
+
+        sqlite3_reset(delStmt);
+        sqlite3_clear_bindings(delStmt);
+        sqlite3_bind_text(delStmt, 1, hash.c_str(), static_cast<int>(hash.size()),
+                          SQLITE_TRANSIENT);
+        (void)sqlite3_step(delStmt);
+        sqlite3_reset(delStmt);
+
+        if (sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
+            rollbackTxn();
+        }
+        result.succeeded++;
+    }
+    sqlite3_finalize(delStmt);
+    sqlite3_finalize(recheckStmt);
 
     sqlite3_close(db);
     result.message = "Deleted " + std::to_string(result.succeeded) + " chunks";
@@ -3310,27 +3550,39 @@ RepairOperationResult RepairService::repairBlockReferences(bool dryRun, bool ver
     fs::path objectsPath = cfg_.dataDir / "storage" / "objects";
     fs::path refsDbPath = cfg_.dataDir / "storage" / "refs.db";
 
-    if (!fs::exists(objectsPath) || !fs::exists(refsDbPath)) {
-        result.message = "No objects directory or refs.db";
+    if (!fs::exists(objectsPath)) {
+        result.message = "No objects directory";
         return result;
     }
 
-    auto repairResult = yams::storage::repairBlockReferences(
-        objectsPath, refsDbPath, dryRun,
-        [&progress](uint64_t processed, uint64_t total) {
-            if (!progress)
-                return;
-            RepairEvent ev;
-            ev.phase = "repairing";
-            ev.operation = "block_refs";
-            ev.processed = processed;
-            ev.total = total;
-            ev.message = "Scanning block references";
-            progress(ev);
-        },
-        [cancelRequested]() {
-            return !(cancelRequested && cancelRequested->load(std::memory_order_relaxed));
-        });
+    const bool refsMissing = !fs::exists(refsDbPath);
+    if (refsMissing && dryRun) {
+        result.skipped = 1;
+        result.message = "refs.db missing; would rebuild from manifests and CAS objects";
+        return result;
+    }
+
+    yams::storage::BlockRefsRepairOptions options;
+    options.dryRun = dryRun;
+    options.rebuildIfMissing = true;
+    options.manifestsPath = cfg_.dataDir / "storage" / "manifests";
+    options.metadataDbPath = cfg_.dataDir / "yams.db";
+    options.progress = [&progress](uint64_t processed, uint64_t total) {
+        if (!progress)
+            return;
+        RepairEvent ev;
+        ev.phase = "repairing";
+        ev.operation = "block_refs";
+        ev.processed = processed;
+        ev.total = total;
+        ev.message = "Scanning block references";
+        progress(ev);
+    };
+    options.shouldContinue = [cancelRequested]() {
+        return !(cancelRequested && cancelRequested->load(std::memory_order_relaxed));
+    };
+
+    auto repairResult = yams::storage::repairBlockReferences(objectsPath, refsDbPath, options);
     if (!repairResult && repairResult.error().code == ErrorCode::OperationCancelled) {
         result.message = repairResult.error().message;
         return result;
@@ -3346,8 +3598,13 @@ RepairOperationResult RepairService::repairBlockReferences(bool dryRun, bool ver
     result.succeeded = stats.blocksUpdated;
     result.skipped = stats.blocksSkipped;
     result.failed = stats.errors;
-    result.message = "Scanned " + std::to_string(stats.blocksScanned) + ", updated " +
-                     std::to_string(stats.blocksUpdated);
+    if (stats.rebuilt) {
+        result.message = "Rebuilt refs.db; scanned " + std::to_string(stats.blocksScanned) +
+                         ", updated " + std::to_string(stats.blocksUpdated);
+    } else {
+        result.message = "Scanned " + std::to_string(stats.blocksScanned) + ", updated " +
+                         std::to_string(stats.blocksUpdated);
+    }
     return result;
 }
 
@@ -3447,6 +3704,7 @@ RepairOperationResult RepairService::rebuildFts5Index(const RepairRequest& req,
             auto hasContentBatchRes = meta->batchHasContent(successDocIds);
             const auto* hasContentSet = hasContentBatchRes ? &hasContentBatchRes.value() : nullptr;
 
+            bool brokeEarly = false;
             for (const auto& d : docs.value()) {
                 if (isCanceled()) {
                     result.message = "FTS5 rebuild canceled after scanning " +
@@ -3485,9 +3743,11 @@ RepairOperationResult RepairService::rebuildFts5Index(const RepairRequest& req,
                         successHasContent = contentRes && contentRes.value().has_value();
                     }
                     if (!successHasContent) {
-                        metaFacade.updateExtractionStatus(d.id, false,
-                                                          metadata::ExtractionStatus::Pending,
-                                                          "Missing content row; reset by repair");
+                        if (!dryRun) {
+                            metaFacade.updateExtractionStatus(
+                                d.id, false, metadata::ExtractionStatus::Pending,
+                                "Missing content row; reset by repair");
+                        }
                         extractionStatus = metadata::ExtractionStatus::Pending;
                     }
                 }
@@ -3498,10 +3758,12 @@ RepairOperationResult RepairService::rebuildFts5Index(const RepairRequest& req,
                 std::string effectiveMime = d.mimeType;
                 if (shouldRedetectMime(d)) {
                     effectiveMime = bestEffortMimeForDocument(d, store);
-                    auto updated = d;
-                    updated.mimeType = effectiveMime;
-                    metadata::MetadataOpScope opScope("repair_mime_update");
-                    (void)meta->updateDocument(updated);
+                    if (!dryRun && effectiveMime != d.mimeType) {
+                        auto updated = d;
+                        updated.mimeType = effectiveMime;
+                        metadata::MetadataOpScope opScope("repair_mime_update");
+                        (void)meta->updateDocument(updated);
+                    }
                 }
 
                 if (dryRun) {
@@ -3571,11 +3833,13 @@ RepairOperationResult RepairService::rebuildFts5Index(const RepairRequest& req,
                     result.failed++;
                 }
 
-                if (slice.exhausted(budget))
+                if (slice.exhausted(budget)) {
+                    brokeEarly = true;
                     break;
+                }
             }
 
-            if (docs.value().size() < static_cast<std::size_t>(opts.limit)) {
+            if (!brokeEarly && docs.value().size() < static_cast<std::size_t>(opts.limit)) {
                 finished = true;
                 break;
             }
@@ -3600,7 +3864,9 @@ RepairOperationResult RepairService::rebuildFts5Index(const RepairRequest& req,
     result.message = "FTS5 rebuild: " + std::to_string(result.succeeded) + " ok, " +
                      std::to_string(result.failed) + " failed, " + std::to_string(result.skipped) +
                      " skipped";
-    metaFacade.flush();
+    if (!dryRun) {
+        metaFacade.flush();
+    }
     return result;
 }
 
@@ -3759,8 +4025,9 @@ RepairService::generateMissingEmbeddingsAsync(const RepairRequest& req, const Pr
 
         const std::string jobLabel =
             "embed batch " + std::to_string(batchIndex) + "/" + std::to_string(totalBatches);
-        const bool queued = co_await queueWithBackoff(embedQ, std::move(job), timer, running_,
-                                                      jobLabel, batch.size(), 50, 1000, isCanceled);
+        const bool queued = co_await queueWithBackoff(
+            embedQ, std::move(job), timer, shutdownState_ ? shutdownState_->running : running_,
+            jobLabel, batch.size(), 50, 1000, isCanceled);
         if (!queued) {
             submitRepairStatusUpdate(ctx_, meta, batch, metadata::RepairStatus::Pending,
                                      "RepairService::executeBatch/rollback");
@@ -3952,9 +4219,14 @@ RepairOperationResult RepairService::generateMissingEmbeddings(const RepairReque
         // Per-job corpus scans cause large transient heap spikes during repair.
         job.updateSemanticGraph = false;
 
+        auto isStopping = [&]() {
+            return isCanceled() ||
+                   (shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire));
+        };
+
         int retries = 0;
         bool pushed = false;
-        while (!pushed && retries < 20) {
+        while (!pushed && retries < 20 && !isStopping()) {
             pushed = embedQ->try_push(job);
             if (!pushed) {
                 std::this_thread::sleep_for(
@@ -3964,10 +4236,15 @@ RepairOperationResult RepairService::generateMissingEmbeddings(const RepairReque
         }
 
         if (!pushed) {
+            failedDocs += batch.size();
             result.failed += batch.size();
             submitRepairStatusUpdate(ctx_, meta, batch, metadata::RepairStatus::Pending,
                                      "RepairService::executeBatchMonitored/rollback");
             InternalEventBus::instance().incEmbedDropped();
+            if (isStopping()) {
+                result.message = "Repair canceled";
+                return result;
+            }
             continue;
         }
 
@@ -3993,7 +4270,7 @@ RepairOperationResult RepairService::generateMissingEmbeddings(const RepairReque
         std::size_t lastReportedProcessed = static_cast<std::size_t>(-1);
         auto lastReport = std::chrono::steady_clock::time_point{};
         while (true) {
-            if (isCanceled()) {
+            if (isStopping()) {
                 if (monitor) {
                     monitor->cancelRequested.store(true, std::memory_order_relaxed);
                     monitor->cv.notify_all();
@@ -4107,18 +4384,23 @@ RepairOperationResult RepairService::generateMissingEmbeddings(const RepairReque
 }
 
 RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
-                                                      ProgressFn progress) {
+                                                      ProgressFn progress,
+                                                      std::atomic<bool>* cancelRequested) {
+    (void)verbose;
     RepairOperationResult result;
     result.operation = "optimize";
 
     namespace fs = std::filesystem;
     fs::path dbPath = cfg_.dataDir / "yams.db";
     fs::path vecDbPath = cfg_.dataDir / "vectors.db";
+    fs::path refsDbPath = cfg_.dataDir / "storage" / "refs.db";
 
     int dbCount = 0;
     if (fs::exists(dbPath))
         dbCount++;
     if (fs::exists(vecDbPath))
+        dbCount++;
+    if (fs::exists(refsDbPath))
         dbCount++;
 
     if (dbCount == 0) {
@@ -4195,10 +4477,353 @@ RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
         return ok;
     };
 
-    if (fs::exists(dbPath) && optimizeOne(dbPath, "yams.db")) {
-        succeeded++;
+    auto optimizeRefsDb = [&](const fs::path& path) {
+        constexpr const char* label = "storage/refs.db";
+        sqlite3* db = nullptr;
+        if (sqlite3_open_v2(path.string().c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) !=
+            SQLITE_OK) {
+            failMsg += std::string(label) + ": failed to open; ";
+            if (db)
+                sqlite3_close(db);
+            return false;
+        }
+        struct DbGuard {
+            sqlite3* handle;
+            ~DbGuard() {
+                if (handle) {
+                    sqlite3_progress_handler(handle, 0, nullptr, nullptr);
+                    sqlite3_close_v2(handle);
+                }
+            }
+        } dbGuard{db};
+        sqlite3_busy_timeout(db, 5000);
+
+        auto emit = [&](std::string phase, std::string message) {
+            if (!progress)
+                return;
+            RepairEvent ev;
+            ev.operation = "optimize";
+            ev.phase = std::move(phase);
+            ev.processed = result.processed;
+            ev.succeeded = succeeded;
+            ev.failed = result.failed;
+            ev.message = std::string(label) + ": " + message;
+            progress(ev);
+        };
+
+        auto queryInt64 = [&](const char* sql) -> std::optional<std::int64_t> {
+            sqlite3_stmt* stmt = nullptr;
+            if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+                return std::nullopt;
+            }
+            std::optional<std::int64_t> out;
+            if (sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) != SQLITE_NULL) {
+                out = sqlite3_column_int64(stmt, 0);
+            }
+            sqlite3_finalize(stmt);
+            return out;
+        };
+
+        auto tableExists = [&](const char* name) -> bool {
+            sqlite3_stmt* stmt = nullptr;
+            if (sqlite3_prepare_v2(
+                    db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", -1,
+                    &stmt, nullptr) != SQLITE_OK) {
+                return false;
+            }
+            sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC);
+            const bool exists = (sqlite3_step(stmt) == SQLITE_ROW);
+            sqlite3_finalize(stmt);
+            return exists;
+        };
+
+        auto hasAnyRow = [&](const char* sql) -> bool {
+            sqlite3_stmt* stmt = nullptr;
+            if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+                return false;
+            }
+            const bool found = (sqlite3_step(stmt) == SQLITE_ROW);
+            sqlite3_finalize(stmt);
+            return found;
+        };
+
+        auto execSql = [&](const char* sql, bool recordFailure = true,
+                           const char* errLabel = nullptr) -> bool {
+            char* errMsg = nullptr;
+            const int rc = sqlite3_exec(db, sql, nullptr, nullptr, &errMsg);
+            if (rc == SQLITE_OK) {
+                return true;
+            }
+            std::string error = errMsg ? errMsg : sqlite3_errmsg(db);
+            sqlite3_free(errMsg);
+            if (recordFailure) {
+                failMsg += std::string(label) + ": " + (errLabel ? errLabel : sql) +
+                           " failed: " + error + "; ";
+            }
+            return false;
+        };
+
+        // 1. Prune bloated ref_audit_log and committed ref_transaction_ops/ref_transactions
+        //    via DROP+CREATE inside a transaction (never DELETE over millions of rows).
+        const bool hasAuditLog = tableExists("ref_audit_log");
+        const bool hasTxns = tableExists("ref_transactions");
+        const bool hasTxnOps = tableExists("ref_transaction_ops");
+
+        const bool preHasAudit = hasAuditLog && hasAnyRow("SELECT 1 FROM ref_audit_log LIMIT 1");
+        const bool preHasTxns = hasTxns && hasAnyRow("SELECT 1 FROM ref_transactions LIMIT 1");
+        const bool preHasOps = hasTxnOps && hasAnyRow("SELECT 1 FROM ref_transaction_ops LIMIT 1");
+        const bool preHasPending =
+            preHasTxns &&
+            hasAnyRow("SELECT 1 FROM ref_transactions WHERE state = 'PENDING' LIMIT 1");
+
+        bool pruneOk = true;
+        if (preHasAudit || (!preHasPending && (preHasTxns || preHasOps))) {
+            emit("repairing", "pruning audit and transaction logs");
+            const bool fkWasOn = queryInt64("PRAGMA foreign_keys").value_or(1) != 0;
+            struct ForeignKeysRestore {
+                sqlite3* handle;
+                bool restore;
+                ~ForeignKeysRestore() {
+                    if (restore && handle) {
+                        sqlite3_exec(handle, "PRAGMA foreign_keys = ON", nullptr, nullptr, nullptr);
+                    }
+                }
+            } fkRestore{db, fkWasOn};
+
+            if (fkWasOn) {
+                execSql("PRAGMA foreign_keys = OFF", false);
+            }
+
+            if (execSql("BEGIN IMMEDIATE", true, "begin prune transaction")) {
+                bool prunedAudit = false;
+                bool prunedTxns = false;
+
+                if (hasAuditLog && hasAnyRow("SELECT 1 FROM ref_audit_log LIMIT 1")) {
+                    pruneOk = execSql(
+                        R"(
+                            DROP TABLE IF EXISTS ref_audit_log;
+                            CREATE TABLE ref_audit_log (
+                                log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                timestamp INTEGER NOT NULL,
+                                operation TEXT NOT NULL,
+                                block_hash TEXT,
+                                old_value INTEGER,
+                                new_value INTEGER,
+                                transaction_id INTEGER,
+                                details TEXT
+                            );
+                            CREATE INDEX IF NOT EXISTS idx_audit_timestamp
+                                ON ref_audit_log(timestamp);
+                            CREATE INDEX IF NOT EXISTS idx_audit_block
+                                ON ref_audit_log(block_hash);
+                        )",
+                        true, "prune ref_audit_log");
+                    prunedAudit = pruneOk;
+                }
+
+                if (pruneOk && (hasTxns || hasTxnOps)) {
+                    const bool txnNonEmpty =
+                        hasTxns && hasAnyRow("SELECT 1 FROM ref_transactions LIMIT 1");
+                    const bool opsNonEmpty =
+                        hasTxnOps && hasAnyRow("SELECT 1 FROM ref_transaction_ops LIMIT 1");
+                    const bool hasPending =
+                        txnNonEmpty &&
+                        hasAnyRow("SELECT 1 FROM ref_transactions WHERE state = 'PENDING' LIMIT 1");
+                    if (!hasPending && (txnNonEmpty || opsNonEmpty)) {
+                        pruneOk = execSql(
+                            R"(
+                                DROP TABLE IF EXISTS ref_transaction_ops;
+                                DROP TABLE IF EXISTS ref_transactions;
+                                CREATE TABLE ref_transactions (
+                                    transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                    start_timestamp INTEGER NOT NULL,
+                                    commit_timestamp INTEGER,
+                                    state TEXT NOT NULL DEFAULT 'PENDING',
+                                    description TEXT,
+                                    CHECK (state IN ('PENDING', 'COMMITTED', 'ROLLED_BACK'))
+                                );
+                                CREATE TABLE ref_transaction_ops (
+                                    op_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                    transaction_id INTEGER NOT NULL,
+                                    block_hash TEXT NOT NULL,
+                                    operation TEXT NOT NULL,
+                                    delta INTEGER NOT NULL DEFAULT 1,
+                                    block_size INTEGER,
+                                    timestamp INTEGER NOT NULL,
+                                    FOREIGN KEY (transaction_id)
+                                        REFERENCES ref_transactions(transaction_id),
+                                    CHECK (operation IN ('INCREMENT', 'DECREMENT')),
+                                    CHECK (delta > 0)
+                                );
+                                CREATE INDEX IF NOT EXISTS idx_transaction_ops
+                                    ON ref_transaction_ops(transaction_id);
+                            )",
+                            true, "prune ref_transactions/ref_transaction_ops");
+                        prunedTxns = pruneOk;
+                    }
+                }
+
+                if (pruneOk) {
+                    if (execSql("COMMIT", true, "commit prune transaction")) {
+                        spdlog::info("[Optimize] {} pruned audit_log={} transaction_logs={}", label,
+                                     prunedAudit, prunedTxns);
+                    } else {
+                        if (sqlite3_get_autocommit(db) == 0) {
+                            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+                        }
+                        pruneOk = false;
+                    }
+                } else if (sqlite3_get_autocommit(db) == 0) {
+                    sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+                }
+            } else {
+                pruneOk = false;
+            }
+        }
+
+        // 2. Reclaim freed space: incremental_vacuum when auto_vacuum == INCREMENTAL (2);
+        //    otherwise upgrade to INCREMENTAL + VACUUM when shouldVacuumSqlite & space checks pass.
+        const auto autoVacuum = queryInt64("PRAGMA auto_vacuum").value_or(0);
+        if (autoVacuum == 2) {
+            emit("repairing", "reclaiming free pages (incremental_vacuum)");
+            execSql("PRAGMA incremental_vacuum(4096)", false);
+            execSql("PRAGMA wal_checkpoint(TRUNCATE)", false);
+            spdlog::info("[Optimize] {} incremental_vacuum + WAL truncate completed", label);
+        } else {
+            std::error_code sizeEc;
+            const auto fileBytes = static_cast<std::uint64_t>(fs::file_size(path, sizeEc));
+            const auto pageCount = queryInt64("PRAGMA page_count");
+            const auto freePageCount = queryInt64("PRAGMA freelist_count");
+            const auto pageSize = queryInt64("PRAGMA page_size");
+            const bool canCheckVacuum = !sizeEc && pageCount && freePageCount && pageSize &&
+                                        *pageCount > 0 && *freePageCount >= 0 && *pageSize > 0;
+            bool vacuumed = false;
+            if (canCheckVacuum &&
+                shouldVacuumSqlite(fileBytes, static_cast<std::uint64_t>(*pageCount),
+                                   static_cast<std::uint64_t>(*freePageCount),
+                                   static_cast<std::uint64_t>(*pageSize))) {
+                std::error_code spaceEc;
+                const auto dirSpace = fs::space(path.parent_path(), spaceEc);
+                const std::uint64_t availableBytes =
+                    spaceEc ? 0 : static_cast<std::uint64_t>(dirSpace.available);
+                const std::uint64_t liveBytes =
+                    static_cast<std::uint64_t>(*pageCount - *freePageCount) *
+                    static_cast<std::uint64_t>(*pageSize);
+                std::error_code tempEc;
+                const auto tempDir = fs::temp_directory_path(tempEc);
+                const auto tempSpace = tempEc ? dirSpace : fs::space(tempDir, tempEc);
+                const std::uint64_t tempAvailable =
+                    tempEc ? availableBytes : static_cast<std::uint64_t>(tempSpace.available);
+
+                if (hasSpaceForSqliteVacuum(fileBytes, availableBytes) &&
+                    tempAvailable > liveBytes) {
+                    emit("repairing", "enabling incremental auto_vacuum and compacting");
+                    execSql("PRAGMA temp_store = FILE", false);
+                    execSql("PRAGMA auto_vacuum = INCREMENTAL", false);
+
+                    bool aborted = false;
+                    const auto shouldAbort = [this, cancelRequested]() {
+                        return (cancelRequested &&
+                                cancelRequested->load(std::memory_order_relaxed)) ||
+                               (shutdownState_ &&
+                                !shutdownState_->running.load(std::memory_order_acquire));
+                    };
+                    struct AbortContext {
+                        const decltype(shouldAbort)* shouldAbortFn;
+                        bool* abortedFlag;
+                    } abortCtx{&shouldAbort, &aborted};
+
+                    sqlite3_progress_handler(
+                        db, 1000,
+                        [](void* raw) -> int {
+                            auto* ctx = static_cast<AbortContext*>(raw);
+                            if ((*ctx->shouldAbortFn)()) {
+                                *ctx->abortedFlag = true;
+                                return 1;
+                            }
+                            return 0;
+                        },
+                        &abortCtx);
+
+                    char* errMsg = nullptr;
+                    const int rc = sqlite3_exec(db, "VACUUM", nullptr, nullptr, &errMsg);
+                    sqlite3_progress_handler(db, 0, nullptr, nullptr);
+                    if (rc == SQLITE_OK) {
+                        vacuumed = true;
+                        execSql("PRAGMA wal_checkpoint(TRUNCATE)", false);
+                        spdlog::info("[Optimize] {} upgraded to auto_vacuum=INCREMENTAL and "
+                                     "compacted",
+                                     label);
+                    } else {
+                        std::string error = errMsg ? errMsg : sqlite3_errmsg(db);
+                        sqlite3_free(errMsg);
+                        if (aborted || rc == SQLITE_INTERRUPT) {
+                            spdlog::info("[Optimize] {} VACUUM interrupted by cancellation", label);
+                        } else {
+                            spdlog::warn("[Optimize] {} VACUUM skipped/failed: {}", label, error);
+                        }
+                    }
+                } else {
+                    spdlog::info("[Optimize] {} skipping VACUUM: insufficient free disk space",
+                                 label);
+                }
+            }
+            if (!vacuumed) {
+                emit("repairing", "checkpointing WAL");
+                int walLog = 0, walCkpt = 0;
+                sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_PASSIVE, &walLog,
+                                          &walCkpt);
+                spdlog::info("[Optimize] {} WAL checkpoint: log={} checkpointed={}", label, walLog,
+                             walCkpt);
+            }
+        }
+
+        emit("repairing", "running PRAGMA optimize");
+        const bool ok =
+            pruneOk && execSql("PRAGMA analysis_limit=1000") && execSql("PRAGMA optimize");
+        if (ok) {
+            spdlog::info("[Optimize] {} PRAGMA optimize completed", label);
+            emit("repairing", "optimized");
+        }
+        return ok;
+    };
+
+    if (fs::exists(dbPath)) {
+        if (auto metaRepo = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr) {
+            if (progress) {
+                RepairEvent ev;
+                ev.operation = "optimize";
+                ev.phase = "repairing";
+                ev.processed = result.processed;
+                ev.succeeded = succeeded;
+                ev.failed = result.failed;
+                ev.message = "yams.db: compressing legacy document_content rows";
+                progress(ev);
+            }
+            const auto shouldCancel = [this, cancelRequested]() {
+                return (cancelRequested && cancelRequested->load(std::memory_order_relaxed)) ||
+                       (shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire));
+            };
+            auto compressRes = metaRepo->compressUncompressedContent(500, shouldCancel);
+            if (!compressRes) {
+                spdlog::warn("[Optimize] yams.db content compression backfill failed: {}",
+                             compressRes.error().message);
+            } else if (compressRes.value().rowsCompressed > 0) {
+                const auto& st = compressRes.value();
+                spdlog::info("[Optimize] yams.db compressed {}/{} legacy document_content rows "
+                             "({} -> {} bytes, cancelled={})",
+                             st.rowsCompressed, st.rowsScanned, st.bytesBefore, st.bytesAfter,
+                             st.cancelled);
+            }
+        }
+        if (optimizeOne(dbPath, "yams.db")) {
+            succeeded++;
+        }
     }
     if (fs::exists(vecDbPath) && optimizeOne(vecDbPath, "vectors.db")) {
+        succeeded++;
+    }
+    if (fs::exists(refsDbPath) && optimizeRefsDb(refsDbPath)) {
         succeeded++;
     }
 

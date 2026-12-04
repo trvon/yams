@@ -102,6 +102,13 @@ struct VectorDatabaseConfig {
     double simeon_pq_incremental_growth_ratio = 0.5;
     uint64_t simeon_pq_seed = 0xC0FFEE5EED5EEDC0ULL;
     bool suppress_search_index_builds = false;
+    /// Optional SQLite page cache size in KiB (applied as PRAGMA cache_size = -N).
+    /// When unset, SqliteVecBackend uses its desktop default (-16384 = 16 MiB).
+    std::optional<int> sqlite_cache_size_kb;
+    /// Optional SQLite WAL auto-checkpoint threshold in pages.
+    std::optional<int> sqlite_wal_autocheckpoint_pages;
+    /// Optional SQLite journal_size_limit in bytes.
+    std::optional<int64_t> sqlite_journal_size_limit_bytes;
 };
 
 struct VectorRecord {

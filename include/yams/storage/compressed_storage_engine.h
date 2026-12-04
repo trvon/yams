@@ -49,6 +49,8 @@ public:
     // StorageEngine implementation
     [[nodiscard]] Result<void> store(std::string_view hash,
                                      std::span<const std::byte> data) override;
+    [[nodiscard]] Result<void> replace(std::string_view hash,
+                                       std::span<const std::byte> data) override;
 
     [[nodiscard]] Result<std::vector<std::byte>> retrieve(std::string_view hash) const override;
     [[nodiscard]] Result<IStorageEngine::RawObject>
@@ -69,11 +71,15 @@ public:
     // Batch operations
     std::vector<Result<void>>
     storeBatch(const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) override;
+    std::vector<Result<uint64_t>> storeBatchWithSizes(
+        const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) override;
 
     // Statistics and maintenance
     StorageStats getStats() const noexcept override;
     Result<uint64_t> getStorageSize() const override;
     Result<std::vector<std::string>> list(std::string_view prefix = "") const override;
+    [[nodiscard]] Result<void> verify() const override;
+    [[nodiscard]] Result<void> compact() override;
 
     // Compression-specific methods
 

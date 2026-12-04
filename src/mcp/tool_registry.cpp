@@ -720,6 +720,13 @@ MCPStoreDocumentRequest MCPStoreDocumentRequest::fromJson(const json& j) {
     if (params.contains("metadata")) {
         req.metadata = params["metadata"];
     }
+    if (const auto it = params.find("expect_hash"); it != params.end() && it->is_string()) {
+        auto val = it->get<std::string>();
+        if (!val.empty()) {
+            req.expectHash = std::move(val);
+        }
+    }
+    req.ifNotExists = detail::jsonValueOr(params, "if_not_exists", false);
 
     return req;
 }
@@ -738,7 +745,11 @@ json MCPStoreDocumentRequest::toJson() const {
               {"disable_auto_mime", disableAutoMime},
               {"no_embeddings", noEmbeddings},
               {"tags", tags},
-              {"metadata", metadata}};
+              {"metadata", metadata},
+              {"if_not_exists", ifNotExists}};
+    if (expectHash.has_value() && !expectHash->empty()) {
+        j["expect_hash"] = *expectHash;
+    }
     return j;
 }
 
@@ -766,18 +777,32 @@ MCPRetrieveDocumentRequest MCPRetrieveDocumentRequest::fromJson(const json& j) {
     req.includeContent = j.value("include_content", true);
     req.useSession = j.value("use_session", false);
     req.sessionName = j.value("session", std::string{});
+    if (j.contains("version") && !j["version"].is_null()) {
+        if (j["version"].is_number_integer()) {
+            req.version = j["version"].get<int64_t>();
+        } else if (j["version"].is_number_unsigned()) {
+            const auto u = j["version"].get<uint64_t>();
+            req.version = u <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
+                              ? static_cast<int64_t>(u)
+                              : std::numeric_limits<int64_t>::max();
+        }
+    }
     return req;
 }
 
 json MCPRetrieveDocumentRequest::toJson() const {
-    return json{{"hash", hash},
-                {"name", name},
-                {"output_path", outputPath},
-                {"graph", graph},
-                {"depth", depth},
-                {"include_content", includeContent},
-                {"use_session", useSession},
-                {"session", sessionName}};
+    json j = {{"hash", hash},
+              {"name", name},
+              {"output_path", outputPath},
+              {"graph", graph},
+              {"depth", depth},
+              {"include_content", includeContent},
+              {"use_session", useSession},
+              {"session", sessionName}};
+    if (version.has_value()) {
+        j["version"] = *version;
+    }
+    return j;
 }
 
 // MCPRetrieveDocumentResponse implementation
@@ -885,6 +910,18 @@ MCPListDocumentsRequest MCPListDocumentsRequest::fromJson(const json& j) {
     req.includeDiff = j.value("include_diff", false);
     req.useSession = j.value("use_session", true);
     req.sessionName = j.value("session", std::string{});
+    req.changes = detail::jsonValueOr(j, "changes", false);
+    req.changeWindow = detail::jsonValueOr(j, "change_window", std::string{});
+    req.since = detail::jsonValueOr(j, "since", std::string{});
+    if (const auto it = j.find("metadata_filters"); it != j.end() && it->is_object()) {
+        for (const auto& [k, v] : it->items()) {
+            if (v.is_string()) {
+                req.metadataFilters[k] = v.get<std::string>();
+            } else if (!v.is_null()) {
+                req.metadataFilters[k] = v.dump();
+            }
+        }
+    }
     return req;
 }
 
@@ -935,14 +972,29 @@ json MCPSessionUnpinResponse::toJson() const {
 }
 
 json MCPListDocumentsRequest::toJson() const {
-    return json{{"pattern", pattern},     {"name", name},
-                {"tags", tags},           {"match_all_tags", matchAllTags},
-                {"type", type},           {"mime", mime},
-                {"extension", extension}, {"binary", binary},
-                {"text", text},           {"recent", recent},
-                {"limit", limit},         {"offset", offset},
-                {"sort_by", sortBy},      {"sort_order", sortOrder},
-                {"paths_only", pathsOnly}};
+    json j{{"pattern", pattern},
+           {"name", name},
+           {"tags", tags},
+           {"match_all_tags", matchAllTags},
+           {"type", type},
+           {"mime", mime},
+           {"extension", extension},
+           {"binary", binary},
+           {"text", text},
+           {"recent", recent},
+           {"limit", limit},
+           {"offset", offset},
+           {"sort_by", sortBy},
+           {"sort_order", sortOrder},
+           {"paths_only", pathsOnly},
+           {"include_diff", includeDiff},
+           {"use_session", useSession},
+           {"session", sessionName},
+           {"changes", changes},
+           {"change_window", changeWindow},
+           {"since", since},
+           {"metadata_filters", metadataFilters}};
+    return j;
 }
 
 // MCPListDocumentsResponse implementation
@@ -970,6 +1022,133 @@ json MCPListDocumentsResponse::toJson() const {
     if (!listStats.empty())
         j["list_stats"] = listStats;
     return j;
+}
+
+// MCPFileHistoryRequest implementation
+MCPFileHistoryRequest MCPFileHistoryRequest::fromJson(const json& j) {
+    MCPFileHistoryRequest req;
+    req.filepath = detail::jsonValueOr(j, "filepath", std::string{});
+    if (req.filepath.empty()) {
+        req.filepath = detail::jsonValueOr(j, "name", std::string{});
+    }
+    if (req.filepath.empty()) {
+        req.filepath = detail::jsonValueOr(j, "path", std::string{});
+    }
+    return req;
+}
+
+json MCPFileHistoryRequest::toJson() const {
+    return json{{"filepath", filepath}};
+}
+
+// MCPFileHistoryResponse implementation
+MCPFileHistoryResponse MCPFileHistoryResponse::fromJson(const json& j) {
+    MCPFileHistoryResponse resp;
+    resp.filepath = detail::jsonValueOr(j, "filepath", std::string{});
+    resp.found = detail::jsonValueOr(j, "found", false);
+    resp.totalVersions = detail::jsonValueOr(j, "total_versions", uint32_t{0});
+    resp.message = detail::jsonValueOr(j, "message", std::string{});
+    if (const auto it = j.find("versions"); it != j.end() && it->is_array()) {
+        resp.versions.reserve(it->size());
+        for (const auto& item : *it) {
+            if (!item.is_object()) {
+                continue;
+            }
+            VersionEntry entry;
+            entry.version = detail::jsonValueOr(item, "version", int64_t{0});
+            entry.hash = detail::jsonValueOr(item, "hash", std::string{});
+            entry.snapshotId = detail::jsonValueOr(item, "snapshot_id", std::string{});
+            entry.size = detail::jsonValueOr(item, "size", uint64_t{0});
+            entry.indexed = detail::jsonValueOr(item, "indexed", int64_t{0});
+            resp.versions.push_back(std::move(entry));
+        }
+    }
+    return resp;
+}
+
+json MCPFileHistoryResponse::toJson() const {
+    json versionsArr = json::array();
+    for (const auto& v : versions) {
+        versionsArr.push_back(json{{"version", v.version},
+                                   {"hash", v.hash},
+                                   {"snapshot_id", v.snapshotId},
+                                   {"size", v.size},
+                                   {"indexed", v.indexed}});
+    }
+    json j{{"filepath", filepath},
+           {"found", found},
+           {"total_versions", totalVersions},
+           {"versions", std::move(versionsArr)}};
+    if (!message.empty()) {
+        j["message"] = message;
+    }
+    return j;
+}
+
+// MCPDiffRequest implementation
+MCPDiffRequest MCPDiffRequest::fromJson(const json& j) {
+    MCPDiffRequest req;
+    req.name = detail::jsonValueOr(j, "name", std::string{});
+    if (req.name.empty()) {
+        req.name = detail::jsonValueOr(j, "filepath", std::string{});
+    }
+    if (const auto it = j.find("from_version");
+        it != j.end() && (it->is_number_integer() || it->is_number_unsigned())) {
+        req.fromVersion = it->get<int64_t>();
+    }
+    if (const auto it = j.find("to_version");
+        it != j.end() && (it->is_number_integer() || it->is_number_unsigned())) {
+        req.toVersion = it->get<int64_t>();
+    }
+    req.hashA = detail::jsonValueOr(j, "hash_a", std::string{});
+    req.hashB = detail::jsonValueOr(j, "hash_b", std::string{});
+    req.contextLines = detail::jsonValueOr(j, "context_lines", 3);
+    req.maxBytes = detail::jsonValueOr(j, "max_bytes", int64_t{32768});
+    return req;
+}
+
+json MCPDiffRequest::toJson() const {
+    json j{{"name", name},
+           {"hash_a", hashA},
+           {"hash_b", hashB},
+           {"context_lines", contextLines},
+           {"max_bytes", maxBytes}};
+    if (fromVersion.has_value()) {
+        j["from_version"] = *fromVersion;
+    }
+    if (toVersion.has_value()) {
+        j["to_version"] = *toVersion;
+    }
+    return j;
+}
+
+// MCPDiffResponse implementation
+MCPDiffResponse MCPDiffResponse::fromJson(const json& j) {
+    MCPDiffResponse resp;
+    resp.mode = detail::jsonValueOr(j, "mode", std::string{});
+    if (const auto it = j.find("from"); it != j.end() && it->is_object()) {
+        resp.from = *it;
+    }
+    if (const auto it = j.find("to"); it != j.end() && it->is_object()) {
+        resp.to = *it;
+    }
+    resp.identical = detail::jsonValueOr(j, "identical", false);
+    resp.binary = detail::jsonValueOr(j, "binary", false);
+    resp.additions = detail::jsonValueOr(j, "additions", size_t{0});
+    resp.deletions = detail::jsonValueOr(j, "deletions", size_t{0});
+    resp.truncated = detail::jsonValueOr(j, "truncated", false);
+    resp.unified = detail::jsonValueOr(j, "unified", std::string{});
+    if (const auto it = j.find("hunks"); it != j.end() && it->is_array()) {
+        resp.hunks = it->get<std::vector<json>>();
+    }
+    return resp;
+}
+
+json MCPDiffResponse::toJson() const {
+    return json{{"mode", mode},           {"from", from},           {"to", to},
+                {"identical", identical}, {"binary", binary},       {"additions", additions},
+                {"deletions", deletions}, {"truncated", truncated}, {"unified", unified},
+                {"hunks", hunks}};
 }
 
 // MCPStatsRequest implementation

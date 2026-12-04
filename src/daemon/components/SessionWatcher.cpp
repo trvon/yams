@@ -263,8 +263,30 @@ bool SessionWatcher::walk(const Target& target, TargetState& state, WalkResult& 
             const auto relative = relativeDirectory.empty() ? name : relativeDirectory + '/' + name;
             yams::common::detail::split_path_segments(relative, segments);
 
+            auto isMissingError = [](const std::error_code& ec) {
+                return !ec || ec == std::errc::no_such_file_or_directory ||
+                       ec == std::errc::not_a_directory;
+            };
+            auto isSkippedSymlinkTargetError = [](const std::error_code& ec) {
+                return ec == std::errc::too_many_symbolic_link_levels ||
+                       ec == std::errc::permission_denied;
+            };
             std::error_code statError;
-            if (entry.is_directory(statError) && !entry.is_symlink(statError)) {
+            const bool isLink = entry.is_symlink(statError);
+            if (!isMissingError(statError)) {
+                result.error = statError;
+                return false;
+            }
+            statError.clear();
+            const bool isDir = entry.is_directory(statError);
+            if (!isMissingError(statError)) {
+                if (isLink && isSkippedSymlinkTargetError(statError)) {
+                    continue;
+                }
+                result.error = statError;
+                return false;
+            }
+            if (isDir && !isLink) {
                 if (name == ".git" || ignore.ignored(segments, true)) {
                     continue;
                 }
@@ -273,7 +295,16 @@ bool SessionWatcher::walk(const Target& target, TargetState& state, WalkResult& 
                 }
                 continue;
             }
-            if (!entry.is_regular_file(statError)) {
+            statError.clear();
+            const bool isReg = entry.is_regular_file(statError);
+            if (!isMissingError(statError)) {
+                if (isLink && isSkippedSymlinkTargetError(statError)) {
+                    continue;
+                }
+                result.error = statError;
+                return false;
+            }
+            if (!isReg) {
                 continue; // sockets, devices, dangling links
             }
             if (ignore.ignored(segments, false)) {
@@ -378,6 +409,19 @@ SessionWatcher::ScanOutcome SessionWatcher::scan(app::services::IIndexingService
         return finish(ScanOutcome::Incomplete, false);
     }
 
+    constexpr std::size_t kMassDisappearanceThreshold = 10;
+    if (state.files.size() >= kMassDisappearanceThreshold && walked.current.empty()) {
+        static yams::common::LogRateLimiter massDisappearanceLog{kWarnInterval};
+        if (auto held = massDisappearanceLog.admit()) {
+            spdlog::warn("[SessionWatcher] refusing to delete {} tracked files from '{}' after "
+                         "walk returned 0 files (possible unmounted filesystem or empty "
+                         "mountpoint){}",
+                         state.files.size(), target.directory.string(),
+                         yams::common::LogRateLimiter::suppressedSuffix(*held));
+        }
+        return finish(ScanOutcome::Incomplete, false);
+    }
+
     const auto absoluteOf = [&](const std::string& relative) {
         return (target.directory / relative).string();
     };
@@ -423,13 +467,17 @@ SessionWatcher::ScanOutcome SessionWatcher::scan(app::services::IIndexingService
     bool active = false;
     if (!changed.empty()) {
         active = true;
-        auto indexed =
-            indexing.addDirectory(makeRequest(target.session, target.directory, changed));
+        auto req = makeRequest(target.session, target.directory, changed);
+        req.shouldCancel = [this]() { return stopRequested(); };
+        auto indexed = indexing.addDirectory(req);
         if (!indexed) {
             for (const auto& relative : changed) {
                 holdBack(relative);
             }
             allSucceeded = false;
+            if (indexed.error().code == ErrorCode::OperationCancelled || stopRequested()) {
+                return finish(ScanOutcome::Incomplete, active);
+            }
             static yams::common::LogRateLimiter indexFailureLog{kWarnInterval};
             if (auto held = indexFailureLog.admit()) {
                 spdlog::warn("[SessionWatcher] indexing failed for '{}': {}{}",
@@ -465,7 +513,14 @@ SessionWatcher::ScanOutcome SessionWatcher::scan(app::services::IIndexingService
             continue;
         }
         std::error_code existsError;
-        if (fs::exists(target.directory / relative, existsError)) {
+        const bool stillExists = fs::exists(target.directory / relative, existsError);
+        if (existsError && existsError != std::errc::no_such_file_or_directory &&
+            existsError != std::errc::not_a_directory) {
+            next[relative] = previous;
+            noteFailure(relative, "stat", existsError.message());
+            continue;
+        }
+        if (stillExists) {
             continue; // still there but ignored now: leave its documents alone
         }
         auto missing = previous;
@@ -487,6 +542,8 @@ SessionWatcher::ScanOutcome SessionWatcher::scan(app::services::IIndexingService
         // The file is gone, so every document stored at this path is stale. Without force,
         // a path indexed more than once ("Multiple documents match") could never be removed.
         request.force = true;
+        // Exact-path lookup only: avoid full-table LIKE scans and sibling-basename over-deletion.
+        request.exactPathOnly = true;
         auto deleted = documents->deleteByName(request);
         std::string failure;
         if (!deleted) {

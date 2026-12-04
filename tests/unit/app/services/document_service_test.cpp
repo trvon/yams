@@ -15,6 +15,8 @@
 #include <yams/app/services/services.hpp>
 #include <yams/app/services/session_service.hpp>
 #include <yams/compat/unistd.h>
+#include <yams/compression/compression_header.h>
+#include <yams/compression/framed_payload.h>
 #include <yams/core/cpp23_features.hpp>
 #include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/metadata/connection_pool.h>
@@ -1171,6 +1173,80 @@ TEST_CASE("DocumentService - Listing stops when the host cancels",
     CHECK_FALSE(resumed.value().documents.empty());
 }
 
+TEST_CASE("DocumentService - Listing sorts by size and hash and honors changes",
+          "[document][service][listing][sort]") {
+    DocumentFixture fixture;
+
+    auto storeNamed = [&](const std::string& filename, const std::string& content) {
+        const auto path = fixture.testDir_ / filename;
+        std::ofstream{path} << content;
+        StoreDocumentRequest req;
+        req.path = path.string();
+        auto res = fixture.documentService_->store(req);
+        REQUIRE(res);
+        return res.value().hash;
+    };
+
+    storeNamed("sort_small.txt", "12345");
+    storeNamed("sort_medium.txt", std::string(64, 'm'));
+    storeNamed("sort_large.txt", std::string(256, 'L'));
+
+    SECTION("sort by size descending and ascending") {
+        ListDocumentsRequest req;
+        req.pattern = "sort_*.txt";
+        req.sortBy = "size";
+        req.sortOrder = "desc";
+        auto descRes = fixture.documentService_->list(req);
+        REQUIRE(descRes);
+        REQUIRE(descRes.value().documents.size() == 3);
+        CHECK(descRes.value().documents[0].size >= descRes.value().documents[1].size);
+        CHECK(descRes.value().documents[1].size >= descRes.value().documents[2].size);
+        CHECK(descRes.value().documents[0].fileName == "sort_large.txt");
+        CHECK(descRes.value().documents[2].fileName == "sort_small.txt");
+
+        req.reverse = true;
+        auto ascRes = fixture.documentService_->list(req);
+        REQUIRE(ascRes);
+        REQUIRE(ascRes.value().documents.size() == 3);
+        CHECK(ascRes.value().documents[0].fileName == "sort_small.txt");
+        CHECK(ascRes.value().documents[2].fileName == "sort_large.txt");
+    }
+
+    SECTION("sort by hash ascending and descending") {
+        ListDocumentsRequest req;
+        req.pattern = "sort_*.txt";
+        req.sortBy = "hash";
+        req.sortOrder = "asc";
+        auto ascRes = fixture.documentService_->list(req);
+        REQUIRE(ascRes);
+        REQUIRE(ascRes.value().documents.size() == 3);
+        CHECK(ascRes.value().documents[0].hash <= ascRes.value().documents[1].hash);
+        CHECK(ascRes.value().documents[1].hash <= ascRes.value().documents[2].hash);
+
+        req.reverse = true;
+        auto descRes = fixture.documentService_->list(req);
+        REQUIRE(descRes);
+        REQUIRE(descRes.value().documents.size() == 3);
+        CHECK(descRes.value().documents[0].hash >= descRes.value().documents[1].hash);
+        CHECK(descRes.value().documents[1].hash >= descRes.value().documents[2].hash);
+    }
+
+    SECTION("changes flag applies changeWindow cutoff") {
+        ListDocumentsRequest req;
+        req.pattern = "sort_*.txt";
+        req.changes = true;
+        req.changeWindow = "1h";
+        auto res = fixture.documentService_->list(req);
+        REQUIRE(res);
+        CHECK(res.value().documents.size() == 3);
+
+        req.changeWindow = "not-a-valid-window";
+        auto bad = fixture.documentService_->list(req);
+        REQUIRE_FALSE(bad);
+        CHECK(bad.error().code == ErrorCode::InvalidArgument);
+    }
+}
+
 TEST_CASE("DocumentService - Retrieval", "[document][service][retrieval]") {
     DocumentFixture fixture;
 
@@ -2109,5 +2185,331 @@ TEST_CASE("DocumentService - Integration", "[document][service][integration]") {
         REQUIRE(doc.value().has_value());
         CHECK((doc.value()->mimeType == "application/octet-stream"));
         CHECK_FALSE(doc.value()->contentExtracted);
+    }
+
+    SECTION("Retrieve with acceptCompressed passes through single-chunk CNRK frame without "
+            "recompression") {
+        // 8 KiB compressible payload: fits in a single 64 KiB chunk and exceeds the 1 KiB
+        // compression floor, so it is stored as a CNRK Zstd frame on disk.
+        std::string payload;
+        payload.reserve(8192);
+        for (int i = 0; i < 256; ++i) {
+            payload += "yams-passthrough-line-0123456789\n";
+        }
+
+        StoreDocumentRequest storeReq;
+        storeReq.name = "passthrough.txt";
+        storeReq.content = payload;
+        auto stored = fixture.documentService_->store(storeReq);
+        REQUIRE(stored);
+
+        // Verify the on-disk raw object is a CNRK Zstd frame.
+        auto rawDisk = fixture.contentStore_->retrieveRaw(stored.value().hash);
+        REQUIRE(rawDisk);
+        REQUIRE(rawDisk.value().header.has_value());
+        CHECK(rawDisk.value().header->algorithm ==
+              static_cast<uint8_t>(yams::compression::CompressionAlgorithm::Zstandard));
+
+        RetrieveDocumentRequest getReq;
+        getReq.hash = stored.value().hash;
+        getReq.includeContent = true;
+        getReq.acceptCompressed = true;
+
+        auto retrieved = fixture.documentService_->retrieve(getReq);
+        REQUIRE(retrieved);
+        REQUIRE(retrieved.value().document.has_value());
+        const auto& doc = *retrieved.value().document;
+        REQUIRE(doc.content.has_value());
+        CHECK(doc.compressed);
+        REQUIRE(doc.compressionAlgorithm.has_value());
+        CHECK(*doc.compressionAlgorithm ==
+              static_cast<uint8_t>(yams::compression::CompressionAlgorithm::Zstandard));
+        REQUIRE(doc.uncompressedSize.has_value());
+        CHECK(*doc.uncompressedSize == payload.size());
+
+        // Zero-recompression passthrough: wire bytes must match the on-disk CNRK frame exactly.
+        const std::string rawDiskStr(reinterpret_cast<const char*>(rawDisk.value().data.data()),
+                                     rawDisk.value().data.size());
+        CHECK(*doc.content == rawDiskStr);
+
+        // Must decode cleanly via DaemonClient's decodeFramedPayload() to the exact original bytes.
+        auto decoded = yams::compression::decodeFramedPayload(std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(doc.content->data()), doc.content->size()));
+        REQUIRE(decoded);
+        const std::string decodedStr(reinterpret_cast<const char*>(decoded.value().data()),
+                                     decoded.value().size());
+        CHECK(decodedStr == payload);
+    }
+
+    SECTION("Retrieve with acceptCompressed falls back cleanly for small uncompressed and "
+            "multi-chunk documents") {
+        // 1) Small uncompressed document (< 1 KiB threshold)
+        const std::string smallPayload = "small uncompressed document payload";
+        StoreDocumentRequest smallReq;
+        smallReq.name = "small.txt";
+        smallReq.content = smallPayload;
+        auto smallStored = fixture.documentService_->store(smallReq);
+        REQUIRE(smallStored);
+
+        RetrieveDocumentRequest getSmall;
+        getSmall.hash = smallStored.value().hash;
+        getSmall.includeContent = true;
+        getSmall.acceptCompressed = true;
+        auto smallRes = fixture.documentService_->retrieve(getSmall);
+        REQUIRE(smallRes);
+        REQUIRE(smallRes.value().document.has_value());
+        REQUIRE(smallRes.value().document->content.has_value());
+        CHECK(smallRes.value().document->compressed);
+        auto smallDecoded = yams::compression::decodeFramedPayload(std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(smallRes.value().document->content->data()),
+            smallRes.value().document->content->size()));
+        REQUIRE(smallDecoded);
+        CHECK(std::string(reinterpret_cast<const char*>(smallDecoded.value().data()),
+                          smallDecoded.value().size()) == smallPayload);
+
+        // 2) Multi-chunk document (> 256 KiB with 64 KiB target chunk size)
+        std::string largePayload;
+        largePayload.reserve(300 * 1024);
+        for (int i = 0; i < 9600; ++i) {
+            largePayload += "chunk-" + std::to_string(i) + "-abcdefghijklmnopqrstuvwxyz\n";
+        }
+        StoreDocumentRequest largeReq;
+        largeReq.name = "large.txt";
+        largeReq.content = largePayload;
+        auto largeStored = fixture.documentService_->store(largeReq);
+        REQUIRE(largeStored);
+
+        RetrieveDocumentRequest getLarge;
+        getLarge.hash = largeStored.value().hash;
+        getLarge.includeContent = true;
+        getLarge.acceptCompressed = true;
+        auto largeRes = fixture.documentService_->retrieve(getLarge);
+        REQUIRE(largeRes);
+        REQUIRE(largeRes.value().document.has_value());
+        REQUIRE(largeRes.value().document->content.has_value());
+        CHECK(largeRes.value().document->compressed);
+        auto largeDecoded = yams::compression::decodeFramedPayload(std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(largeRes.value().document->content->data()),
+            largeRes.value().document->content->size()));
+        REQUIRE(largeDecoded);
+        CHECK(std::string(reinterpret_cast<const char*>(largeDecoded.value().data()),
+                          largeDecoded.value().size()) == largePayload);
+    }
+}
+
+TEST_CASE("DocumentService - Slash-qualified logical --name round-trip",
+          "[document][service][name-resolution]") {
+    DocumentFixture fixture;
+
+    // Store two inline documents with slash-qualified logical names that share a basename.
+    StoreDocumentRequest reqA;
+    reqA.name = "r19/swarm12/x";
+    reqA.content = "alpha slash-qualified payload";
+    auto storedA = fixture.documentService_->store(reqA);
+    REQUIRE(storedA);
+
+    StoreDocumentRequest reqB;
+    reqB.name = "r19/other/x";
+    reqB.content = "beta sibling payload";
+    auto storedB = fixture.documentService_->store(reqB);
+    REQUIRE(storedB);
+
+    // Inline logical names must NOT have process CWD prepended.
+    auto docA = fixture.metadataRepo_->getDocumentByHash(storedA.value().hash);
+    REQUIRE(docA);
+    REQUIRE(docA.value().has_value());
+    CHECK(docA.value()->fileName == "r19/swarm12/x");
+    CHECK(docA.value()->filePath == "r19/swarm12/x");
+
+    // Exact path lookup finds the logical name directly.
+    auto exactA = fixture.metadataRepo_->findDocumentByExactPath("r19/swarm12/x");
+    REQUIRE(exactA);
+    REQUIRE(exactA.value().has_value());
+    CHECK(exactA.value()->sha256Hash == storedA.value().hash);
+
+    // resolveNameToHash resolves the slash-qualified name unambiguously.
+    auto resolvedA = fixture.documentService_->resolveNameToHash("r19/swarm12/x");
+    REQUIRE(resolvedA);
+    CHECK(resolvedA.value() == storedA.value().hash);
+
+    // updateMetadata by slash-qualified name succeeds on the exact document.
+    UpdateMetadataRequest updateReq;
+    updateReq.name = "r19/swarm12/x";
+    updateReq.keyValues["owner"] = "swarm12";
+    auto updated = fixture.documentService_->updateMetadata(updateReq);
+    REQUIRE(updated);
+    CHECK(updated.value().success);
+    CHECK(updated.value().hash == storedA.value().hash);
+
+    // deleteByName deletes ONLY r19/swarm12/x and leaves sibling r19/other/x intact.
+    DeleteByNameRequest delReq;
+    delReq.name = "r19/swarm12/x";
+    auto deleted = fixture.documentService_->deleteByName(delReq);
+    REQUIRE(deleted);
+    CHECK(deleted.value().count == 1);
+    REQUIRE(deleted.value().deleted.size() == 1);
+    CHECK(deleted.value().deleted.front().hash == storedA.value().hash);
+
+    auto afterDeleteA = fixture.documentService_->resolveNameToHash("r19/swarm12/x");
+    CHECK_FALSE(afterDeleteA.has_value());
+
+    auto stillPresentB = fixture.documentService_->resolveNameToHash("r19/other/x");
+    REQUIRE(stillPresentB);
+    CHECK(stillPresentB.value() == storedB.value().hash);
+
+    // SQL LIKE '_' in a missing slash-qualified selector must never over-match a sibling via
+    // suffix fallback (e.g. deleting "r19/swarm_12/x" must not delete "/legacy/r19/swarmX12/x").
+    StoreDocumentRequest reqWildcardSibling;
+    reqWildcardSibling.name = "/legacy/r19/swarmX12/x";
+    reqWildcardSibling.content = "underscore wildcard sibling payload";
+    auto storedSibling = fixture.documentService_->store(reqWildcardSibling);
+    REQUIRE(storedSibling);
+
+    DeleteByNameRequest delWildcard;
+    delWildcard.name = "r19/swarm_12/x";
+    auto delWildcardRes = fixture.documentService_->deleteByName(delWildcard);
+    if (delWildcardRes) {
+        CHECK(delWildcardRes.value().count == 0);
+    }
+
+    auto siblingStillPresent =
+        fixture.documentService_->resolveNameToHash("/legacy/r19/swarmX12/x");
+    REQUIRE(siblingStillPresent);
+    CHECK(siblingStillPresent.value() == storedSibling.value().hash);
+}
+
+TEST_CASE("DocumentService::list returns true totalFound and hasMore across pages",
+          "[app][document_service][list][pagination][catch2]") {
+    DocumentFixture fixture;
+
+    for (int i = 0; i < 5; ++i) {
+        StoreDocumentRequest req;
+        req.name = "page_doc_" + std::to_string(i) + ".txt";
+        req.content = "pagination content payload number " + std::to_string(i);
+        auto stored = fixture.documentService_->store(req);
+        REQUIRE(stored.has_value());
+    }
+
+    {
+        ListDocumentsRequest req;
+        req.pattern = "page_doc_*.txt";
+        req.limit = 2;
+        req.offset = 0;
+        auto res = fixture.documentService_->list(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().documents.size() == 2);
+        CHECK(res.value().count == 2);
+        CHECK(res.value().totalFound == 5);
+        CHECK(res.value().hasMore);
+    }
+
+    {
+        ListDocumentsRequest req;
+        req.pattern = "page_doc_*.txt";
+        req.limit = 2;
+        req.offset = 2;
+        auto res = fixture.documentService_->list(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().documents.size() == 2);
+        CHECK(res.value().count == 2);
+        CHECK(res.value().totalFound == 5);
+        CHECK(res.value().hasMore);
+    }
+
+    {
+        ListDocumentsRequest req;
+        req.pattern = "page_doc_*.txt";
+        req.limit = 2;
+        req.offset = 4;
+        auto res = fixture.documentService_->list(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().documents.size() == 1);
+        CHECK(res.value().count == 1);
+        CHECK(res.value().totalFound == 5);
+        CHECK_FALSE(res.value().hasMore);
+    }
+
+    {
+        ListDocumentsRequest req;
+        req.pattern = "page_doc_*.txt";
+        req.limit = 0;
+        req.offset = 0;
+        auto res = fixture.documentService_->list(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().documents.size() == 5);
+        CHECK(res.value().count == 5);
+        CHECK(res.value().totalFound == 5);
+        CHECK_FALSE(res.value().hasMore);
+    }
+}
+
+TEST_CASE("DocumentService updateMetadata removes tag rows across non-atomic, atomic, and CAS",
+          "[document][service][tags][update]") {
+    DocumentFixture fixture;
+
+    auto runCase = [&](const std::string& name, bool atomic, bool useCas) {
+        StoreDocumentRequest storeReq;
+        storeReq.name = name;
+        storeReq.content = "tag persistence payload for " + name;
+        storeReq.tags = {"draft", "keep"};
+        storeReq.metadata = {{"status", "open"}};
+
+        auto stored = fixture.documentService_->store(storeReq);
+        REQUIRE(stored.has_value());
+        const auto& hash = stored.value().hash;
+
+        UpdateMetadataRequest updReq;
+        updReq.hash = hash;
+        updReq.atomic = atomic;
+        updReq.addTags = {"verified"};
+        updReq.removeTags = {"draft"};
+        if (useCas) {
+            updReq.expectMetadata = {{"status", "open"}};
+            updReq.keyValues = {{"status", "reviewed"}};
+        }
+
+        auto updated = fixture.documentService_->updateMetadata(updReq);
+        REQUIRE(updated.has_value());
+        REQUIRE(updated.value().success);
+        REQUIRE(updated.value().documentId.has_value());
+        CHECK(updated.value().tagsAdded == 1);
+        CHECK(updated.value().tagsRemoved == 1);
+
+        const auto docId = *updated.value().documentId;
+        auto tagsRes = fixture.metadataRepo_->getDocumentTags(docId);
+        REQUIRE(tagsRes.has_value());
+        const auto& tags = tagsRes.value();
+        CHECK(std::find(tags.begin(), tags.end(), "verified") != tags.end());
+        CHECK(std::find(tags.begin(), tags.end(), "keep") != tags.end());
+        CHECK(std::find(tags.begin(), tags.end(), "draft") == tags.end());
+
+        auto removedRow = fixture.metadataRepo_->getMetadata(docId, "tag:draft");
+        REQUIRE(removedRow.has_value());
+        CHECK_FALSE(removedRow.value().has_value());
+
+        ListDocumentsRequest listVerified;
+        listVerified.pattern = name;
+        listVerified.tags = {"verified"};
+        auto verifiedRes = fixture.documentService_->list(listVerified);
+        REQUIRE(verifiedRes.has_value());
+        REQUIRE(verifiedRes.value().documents.size() == 1);
+        CHECK(verifiedRes.value().documents[0].hash == hash);
+
+        ListDocumentsRequest listDraft;
+        listDraft.pattern = name;
+        listDraft.tags = {"draft"};
+        auto draftRes = fixture.documentService_->list(listDraft);
+        REQUIRE(draftRes.has_value());
+        CHECK(draftRes.value().documents.empty());
+    };
+
+    SECTION("non-atomic path") {
+        runCase("tag_non_atomic.txt", /*atomic=*/false, /*useCas=*/false);
+    }
+    SECTION("atomic path") {
+        runCase("tag_atomic.txt", /*atomic=*/true, /*useCas=*/false);
+    }
+    SECTION("CAS expect-meta path") {
+        runCase("tag_cas.txt", /*atomic=*/false, /*useCas=*/true);
     }
 }

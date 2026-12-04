@@ -52,6 +52,10 @@ struct AddOptions {
     // Sync extraction wait options
     bool waitForProcessing{false}; // Wait for text extraction to complete before returning
     int waitTimeoutSeconds{30};    // Max seconds to wait for extraction (0 = no timeout)
+
+    // Scratchpad / TTL / CAS options
+    std::optional<int64_t> ttlSeconds;
+    std::optional<std::string> expectHash;
 };
 
 namespace detail {
@@ -79,6 +83,7 @@ struct UpdateOptions {
     std::vector<std::string> removeTags;
     std::map<std::string, std::string> setMetadata;
     std::vector<std::string> removeMetadata;
+    std::vector<std::pair<std::string, std::string>> expectMetadata;
     std::string sessionId;
     int timeoutMs = 30000;
 };

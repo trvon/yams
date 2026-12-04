@@ -24,6 +24,9 @@
 #include <thread>
 #include <vector>
 
+#include <yams/compression/framed_payload.h>
+#include <yams/crypto/hasher.h>
+#include <yams/manifest/manifest_manager.h>
 #include <yams/storage/reference_counter.h>
 #include <yams/storage/reference_counter_writer.h>
 #include <yams/storage/storage_engine.h>
@@ -2220,7 +2223,7 @@ TEST_CASE("rebuildReferenceDatabase scans storage and populates refs.db",
     std::filesystem::create_directories(shardDir);
 
     std::string testHash = std::string(62, 'a') + "bb";
-    std::ofstream block(shardDir / (std::string(62, 'a') + "bb"));
+    std::ofstream block(shardDir / testHash.substr(2));
     block.write("test_block_content", 18);
     block.close();
 
@@ -2269,6 +2272,207 @@ TEST_CASE("rebuildReferenceDatabase handles empty storage gracefully",
     REQUIRE(result.has_value());
 
     cleanup();
+}
+
+TEST_CASE("rebuildReferenceDatabase counts manifest multiplicity, handles 0-byte objects, and "
+          "fails closed on corrupt manifests",
+          "[storage][gc][rebuild][manifest][catch2]") {
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
+    const auto rootDir = fs::temp_directory_path() / std::format("yams_rebuild_manifest_{}", stamp);
+    const auto storageDir = rootDir / "storage";
+    const auto objectsDir = storageDir / "objects";
+    const auto manifestsDir = storageDir / "manifests";
+    const auto dbPath = storageDir / "refs.db";
+    const auto metaDbPath = rootDir / "yams.db";
+    fs::create_directories(objectsDir);
+    fs::create_directories(manifestsDir);
+
+    struct CleanupGuard {
+        fs::path dir;
+        ~CleanupGuard() {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } guard{rootDir};
+
+    auto bytesOf = [](std::string_view s) {
+        std::vector<std::byte> out(s.size());
+        std::memcpy(out.data(), s.data(), s.size());
+        return out;
+    };
+    auto writeObj = [&](const std::string& hash, std::span<const std::byte> data) {
+        auto p = objectsDir / hash.substr(0, 2) / hash.substr(2);
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        if (!data.empty()) {
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        }
+        out.close();
+        REQUIRE(out.good());
+    };
+    auto writeManifest = [&](const std::string& docHash, std::span<const std::byte> data) {
+        auto p = manifestsDir / docHash.substr(0, 2) / (docHash.substr(2) + ".manifest");
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+        out.close();
+        REQUIRE(out.good());
+    };
+
+    const auto sharedChunk = bytesOf(std::string(1024, 's'));
+    const auto uniqueChunk1 = bytesOf(std::string(1024, 'u'));
+    const auto uniqueChunk2 = bytesOf(std::string(1024, 'v'));
+    const auto directBlob = bytesOf("direct-non-manifested-document-payload");
+    const auto zeroBlob = std::vector<std::byte>{};
+
+    const auto sharedHash = yams::crypto::SHA256Hasher::hash(sharedChunk);
+    const auto unique1Hash = yams::crypto::SHA256Hasher::hash(uniqueChunk1);
+    const auto unique2Hash = yams::crypto::SHA256Hasher::hash(uniqueChunk2);
+    const auto directHash = yams::crypto::SHA256Hasher::hash(directBlob);
+    const auto zeroHash = yams::crypto::SHA256Hasher::hash(zeroBlob);
+
+    writeObj(sharedHash, sharedChunk);
+    writeObj(unique1Hash, uniqueChunk1);
+    writeObj(unique2Hash, uniqueChunk2);
+    writeObj(directHash, directBlob);
+    writeObj(zeroHash, zeroBlob);
+
+    std::vector<std::byte> doc1Bytes;
+    doc1Bytes.insert(doc1Bytes.end(), sharedChunk.begin(), sharedChunk.end());
+    doc1Bytes.insert(doc1Bytes.end(), uniqueChunk1.begin(), uniqueChunk1.end());
+    const auto doc1Hash = yams::crypto::SHA256Hasher::hash(doc1Bytes);
+
+    std::vector<std::byte> doc2Bytes;
+    doc2Bytes.insert(doc2Bytes.end(), sharedChunk.begin(), sharedChunk.end());
+    doc2Bytes.insert(doc2Bytes.end(), uniqueChunk2.begin(), uniqueChunk2.end());
+    const auto doc2Hash = yams::crypto::SHA256Hasher::hash(doc2Bytes);
+
+    yams::manifest::ManifestManager::Config mCfg;
+    mCfg.enableCaching = false;
+    yams::manifest::ManifestManager manifestManager(mCfg);
+
+    // Doc 1: plain manifest referencing sharedHash + unique1Hash
+    {
+        yams::FileInfo info{};
+        info.hash = doc1Hash;
+        info.size = doc1Bytes.size();
+        info.originalName = "doc1.bin";
+        info.mimeType = "application/octet-stream";
+        std::vector<yams::manifest::ChunkRef> chunks{
+            {.hash = sharedHash, .offset = 0, .size = static_cast<uint32_t>(sharedChunk.size())},
+            {.hash = unique1Hash,
+             .offset = sharedChunk.size(),
+             .size = static_cast<uint32_t>(uniqueChunk1.size())},
+        };
+        auto m = manifestManager.createManifest(info, chunks);
+        REQUIRE(m.has_value());
+        auto ser = manifestManager.serialize(m.value());
+        REQUIRE(ser.has_value());
+        writeManifest(doc1Hash, ser.value());
+    }
+
+    // Doc 2: CNRK-framed manifest referencing sharedHash + unique2Hash
+    {
+        yams::FileInfo info{};
+        info.hash = doc2Hash;
+        info.size = doc2Bytes.size();
+        info.originalName = "doc2.bin";
+        info.mimeType = "application/octet-stream";
+        std::vector<yams::manifest::ChunkRef> chunks{
+            {.hash = sharedHash, .offset = 0, .size = static_cast<uint32_t>(sharedChunk.size())},
+            {.hash = unique2Hash,
+             .offset = sharedChunk.size(),
+             .size = static_cast<uint32_t>(uniqueChunk2.size())},
+        };
+        auto m = manifestManager.createManifest(info, chunks);
+        REQUIRE(m.has_value());
+        auto ser = manifestManager.serialize(m.value());
+        REQUIRE(ser.has_value());
+        auto framed = yams::compression::encodeFramedPayload(ser.value());
+        REQUIRE(framed.has_value());
+        writeManifest(doc2Hash, framed.value());
+    }
+
+    // Without yams.db: shared chunk has ref_count == 2, unique chunks == 1, 0-byte object tracked
+    {
+        auto res = rebuildReferenceDatabase(dbPath, objectsDir);
+        REQUIRE(res.has_value());
+
+        ReferenceCounter::Config cfg{
+            .databasePath = dbPath, .enableWAL = false, .enableStatistics = true};
+        auto rc = createReferenceCounter(cfg);
+        REQUIRE(rc->getRefCount(sharedHash).value() == 2u);
+        REQUIRE(rc->getRefCount(unique1Hash).value() == 1u);
+        REQUIRE(rc->getRefCount(unique2Hash).value() == 1u);
+        REQUIRE(rc->getRefCount(directHash).value() == 1u);
+        REQUIRE(rc->getRefCount(zeroHash).value() == 1u);
+    }
+
+    // With yams.db containing directHash (and doc1Hash/doc2Hash), directHash == 1, zeroHash == 0
+    {
+        sqlite3* metaDb = nullptr;
+        REQUIRE(sqlite3_open(metaDbPath.string().c_str(), &metaDb) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(metaDb,
+                             "CREATE TABLE documents(id INTEGER PRIMARY KEY, sha256_hash TEXT);",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        const std::string insertSql = "INSERT INTO documents(sha256_hash) VALUES('" + doc1Hash +
+                                      "'),('" + doc2Hash + "'),('" + directHash + "');";
+        REQUIRE(sqlite3_exec(metaDb, insertSql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(metaDb);
+
+        auto res = rebuildReferenceDatabase(dbPath, objectsDir);
+        REQUIRE(res.has_value());
+
+        ReferenceCounter::Config cfg{
+            .databasePath = dbPath, .enableWAL = false, .enableStatistics = true};
+        auto rc = createReferenceCounter(cfg);
+        REQUIRE(rc->getRefCount(sharedHash).value() == 2u);
+        REQUIRE(rc->getRefCount(unique1Hash).value() == 1u);
+        REQUIRE(rc->getRefCount(unique2Hash).value() == 1u);
+        REQUIRE(rc->getRefCount(directHash).value() == 1u);
+        REQUIRE(rc->getRefCount(zeroHash).value() == 0u);
+    }
+
+    // Duplicate manifest in objectsDir + trailing slash on objectsDir must not double-count
+    {
+        auto srcManifest =
+            manifestsDir / doc1Hash.substr(0, 2) / (doc1Hash.substr(2) + ".manifest");
+        auto dupManifest = objectsDir / doc1Hash.substr(0, 2) / (doc1Hash.substr(2) + ".manifest");
+        fs::create_directories(dupManifest.parent_path());
+        fs::copy_file(srcManifest, dupManifest, fs::copy_options::overwrite_existing);
+
+        auto res = rebuildReferenceDatabase(dbPath, objectsDir / "");
+        REQUIRE(res.has_value());
+
+        ReferenceCounter::Config cfg{
+            .databasePath = dbPath, .enableWAL = false, .enableStatistics = true};
+        auto rc = createReferenceCounter(cfg);
+        REQUIRE(rc->getRefCount(sharedHash).value() == 2u);
+        REQUIRE(rc->getRefCount(unique1Hash).value() == 1u);
+        fs::remove(dupManifest);
+    }
+
+    // Corrupt manifest must fail closed and preserve existing refs.db
+    {
+        const std::string badDocHash(64, 'e');
+        const auto badPayload = bytesOf("corrupted-manifest-garbage");
+        writeManifest(badDocHash, badPayload);
+
+        auto res = rebuildReferenceDatabase(dbPath, objectsDir);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == yams::ErrorCode::CorruptedData);
+
+        // Existing refs.db must remain intact with sharedHash == 2
+        ReferenceCounter::Config cfg{
+            .databasePath = dbPath, .enableWAL = false, .enableStatistics = true};
+        auto rc = createReferenceCounter(cfg);
+        REQUIRE(rc->getRefCount(sharedHash).value() == 2u);
+    }
 }
 
 TEST_CASE("ReferenceCounter recovery after forced close preserves committed data",
@@ -2579,4 +2783,232 @@ TEST_CASE("ReferenceCounter init retries when the database is transiently locked
     REQUIRE_NOTHROW(refCounter = std::make_unique<ReferenceCounter>(std::move(config)));
 
     releaser.join();
+}
+
+TEST_CASE_METHOD(ReferenceCounterFixture,
+                 "ReferenceCounter commitTransactionBatches handles Prune and Transaction move",
+                 "[storage][refcount][prune][catch2]") {
+    SECTION("commitTransactionBatches succeeds with Prune op without CHECK violation") {
+        const std::string hash = generateHash(9001);
+        REQUIRE(refCounter->increment(hash, 256, 256).has_value());
+        REQUIRE(refCounter->decrement(hash).has_value());
+
+        RefTransactionBatch batch;
+        batch.operations.push_back(RefDelta{.type = RefDelta::Type::Prune, .blockHash = hash});
+        std::array<RefTransactionBatch, 1> batches{std::move(batch)};
+        auto res = refCounter->commitTransactionBatches(batches);
+        REQUIRE(res.has_value());
+
+        auto unref = refCounter->getUnreferencedBlocks(10, std::chrono::seconds(0));
+        REQUIRE(unref.has_value());
+        CHECK(unref.value().empty());
+    }
+
+    SECTION("Transaction move preserves queued pruneReference calls") {
+        const std::string hash = generateHash(9002);
+        REQUIRE(refCounter->increment(hash, 128, 128).has_value());
+        REQUIRE(refCounter->decrement(hash).has_value());
+
+        auto txnBase = refCounter->beginTransaction();
+        REQUIRE(txnBase != nullptr);
+        auto* rawTxn = dynamic_cast<ReferenceCounter::Transaction*>(txnBase.get());
+        REQUIRE(rawTxn != nullptr);
+        rawTxn->pruneReference(hash);
+
+        ReferenceCounter::Transaction movedTxn(std::move(*rawTxn));
+        REQUIRE(movedTxn.commit().has_value());
+
+        auto unref = refCounter->getUnreferencedBlocks(10, std::chrono::seconds(0));
+        REQUIRE(unref.has_value());
+        CHECK(unref.value().empty());
+    }
+}
+
+TEST_CASE("ReferenceCounter gates audit/transaction logs behind enableAuditLog",
+          "[storage][refcount][audit][catch2]") {
+    yams::test::TempDirGuard tempDir("yams_refcount_audit_gate_");
+
+    SECTION("default enableAuditLog=false writes zero audit/txn rows and uses INCREMENTAL "
+            "auto_vacuum") {
+        const auto dbPath = tempDir.path() / "refs_default.db";
+        ReferenceCounter::Config config{.databasePath = dbPath,
+                                        .enableWAL = true,
+                                        .enableStatistics = true,
+                                        .cacheSize = 1000,
+                                        .busyTimeout = 1000};
+        REQUIRE_FALSE(config.enableAuditLog);
+
+        ReferenceCounter counter(std::move(config));
+
+        const std::string h1 = std::format("{:064x}", 1001);
+        const std::string h2 = std::format("{:064x}", 1002);
+        const std::string h3 = std::format("{:064x}", 1003);
+
+        REQUIRE(counter.increment(h1, 1024, 2048).has_value());
+        REQUIRE(counter.increment(h1, 1024, 2048).has_value());
+        REQUIRE(counter.decrement(h1).has_value());
+
+        {
+            auto txn = counter.beginTransaction();
+            REQUIRE(txn != nullptr);
+            txn->increment(h2, 512, 1024);
+            txn->decrement(h1);
+            REQUIRE(txn->commit().has_value());
+        }
+        {
+            auto txn = counter.beginTransaction();
+            REQUIRE(txn != nullptr);
+            txn->increment(h3, 256, 256);
+            txn->rollback();
+        }
+        {
+            RefTransactionBatch batch;
+            batch.operations.push_back({.type = RefDelta::Type::Increment,
+                                        .blockHash = h3,
+                                        .compressedSize = 256,
+                                        .uncompressedSize = 512});
+            std::array<RefTransactionBatch, 1> batches{std::move(batch)};
+            REQUIRE(counter.commitTransactionBatches(batches).has_value());
+        }
+
+        CHECK(queryInt64(dbPath, "PRAGMA auto_vacuum") == 2);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_audit_log") == 0);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transactions") == 0);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transaction_ops") == 0);
+
+        auto stats = counter.getStats();
+        REQUIRE(stats.has_value());
+        CHECK(stats.value().totalBlocks == 3u);
+        CHECK(stats.value().totalReferences == 2u);
+        CHECK(stats.value().unreferencedBlocks == 1u);
+        CHECK(stats.value().transactions == 2u);
+        CHECK(stats.value().rollbacks == 1u);
+    }
+
+    SECTION("enableAuditLog=true records ref_transactions and ref_transaction_ops") {
+        const auto dbPath = tempDir.path() / "refs_audit_on.db";
+        ReferenceCounter::Config config{.databasePath = dbPath,
+                                        .enableWAL = true,
+                                        .enableStatistics = true,
+                                        .cacheSize = 1000,
+                                        .busyTimeout = 1000,
+                                        .enableAuditLog = true};
+        ReferenceCounter counter(std::move(config));
+
+        const std::string h1 = std::format("{:064x}", 2001);
+        const std::string h2 = std::format("{:064x}", 2002);
+
+        {
+            auto txn = counter.beginTransaction();
+            REQUIRE(txn != nullptr);
+            txn->increment(h1, 1024, 1024);
+            REQUIRE(txn->commit().has_value());
+        }
+        {
+            RefTransactionBatch batch;
+            batch.operations.push_back({.type = RefDelta::Type::Increment,
+                                        .blockHash = h2,
+                                        .compressedSize = 512,
+                                        .uncompressedSize = 512});
+            std::array<RefTransactionBatch, 1> batches{std::move(batch)};
+            REQUIRE(counter.commitTransactionBatches(batches).has_value());
+        }
+
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transactions") == 2);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transaction_ops") == 2);
+    }
+}
+
+TEST_CASE("ReferenceCounter pruneAuditHistory drops/recreates audit tables safely",
+          "[storage][refcount][audit][prune][catch2]") {
+    yams::test::TempDirGuard tempDir("yams_refcount_prune_audit_");
+    const auto dbPath = tempDir.path() / "refs_prune.db";
+
+    ReferenceCounter::Config config{.databasePath = dbPath,
+                                    .enableWAL = true,
+                                    .enableStatistics = true,
+                                    .cacheSize = 1000,
+                                    .busyTimeout = 1000,
+                                    .enableAuditLog = true};
+    ReferenceCounter counter(std::move(config));
+
+    const std::string h1 = std::format("{:064x}", 3001);
+    const std::string h2 = std::format("{:064x}", 3002);
+
+    {
+        auto txn = counter.beginTransaction();
+        REQUIRE(txn != nullptr);
+        txn->increment(h1, 1024, 2048);
+        txn->increment(h2, 512, 1024);
+        REQUIRE(txn->commit().has_value());
+    }
+
+    // Seed ref_audit_log rows directly to simulate legacy trigger bloat.
+    {
+        SqliteHandle db(dbPath);
+        execSql(db.db, R"(
+            INSERT INTO ref_audit_log (timestamp, operation, block_hash, old_value, new_value)
+            VALUES (1, 'UPDATE_REF_COUNT', 'a', 0, 1),
+                   (2, 'UPDATE_REF_COUNT', 'b', 1, 2),
+                   (3, 'DELETE_BLOCK', 'c', 0, NULL);
+        )");
+    }
+
+    auto statsBefore = counter.getStats();
+    REQUIRE(statsBefore.has_value());
+
+    SECTION("prunes ref_audit_log, ref_transactions, and ref_transaction_ops when no PENDING") {
+        auto pruned = counter.pruneAuditHistory();
+        REQUIRE(pruned.has_value());
+        // 3 audit rows + 1 committed transaction + 2 transaction ops = 6 rows.
+        CHECK(pruned.value() == 6u);
+
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_audit_log") == 0);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transactions") == 0);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transaction_ops") == 0);
+
+        // Live block references and statistics are preserved.
+        CHECK(counter.getRefCount(h1).value() == 1u);
+        CHECK(counter.getRefCount(h2).value() == 1u);
+        auto statsAfter = counter.getStats();
+        REQUIRE(statsAfter.has_value());
+        CHECK(statsAfter.value().totalBlocks == statsBefore.value().totalBlocks);
+        CHECK(statsAfter.value().totalReferences == statsBefore.value().totalReferences);
+        CHECK(statsAfter.value().totalBytes == statsBefore.value().totalBytes);
+        CHECK(statsAfter.value().transactions == statsBefore.value().transactions);
+
+        // Subsequent operations still work against recreated tables (and FK enforcement is intact).
+        auto txn2 = counter.beginTransaction();
+        REQUIRE(txn2 != nullptr);
+        txn2->increment(h1, 1024, 2048);
+        REQUIRE(txn2->commit().has_value());
+        CHECK(counter.getRefCount(h1).value() == 2u);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transactions") == 1);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transaction_ops") == 1);
+    }
+
+    SECTION("preserves ref_transactions when a PENDING transaction exists") {
+        auto pendingTxn = counter.beginTransaction();
+        REQUIRE(pendingTxn != nullptr);
+
+        auto pruned = counter.pruneAuditHistory();
+        REQUIRE(pruned.has_value());
+        // Only the 3 ref_audit_log rows are pruned; ref_transactions/ops are preserved.
+        CHECK(pruned.value() == 3u);
+
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_audit_log") == 0);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transactions WHERE state = 'PENDING'") ==
+              1);
+        CHECK(queryInt64(dbPath, "SELECT COUNT(*) FROM ref_transaction_ops") == 2);
+
+        pendingTxn->rollback();
+    }
+}
+
+TEST_CASE("ReferenceCounter opens refs.db with PRAGMA synchronous = FULL",
+          "[storage][reference][durability][catch2]") {
+    ReferenceCounterFixture fixture;
+    auto syncMode = fixture.refCounter->testing_querySynchronousMode();
+    REQUIRE(syncMode.has_value());
+    CHECK(syncMode.value() == 2); // 2 == FULL
 }

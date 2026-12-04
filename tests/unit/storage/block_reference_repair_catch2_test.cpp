@@ -371,3 +371,28 @@ TEST_CASE("Block reference repair leaves the row of an unreadable object unchang
           kDrifted);
 #endif
 }
+
+TEST_CASE("Block reference repair rebuilds missing refs.db when rebuildIfMissing is enabled",
+          "[storage][repair][block-refs][rebuild]") {
+    BlockRefsStore s;
+    const auto missingRefs = s.root / "rebuilt_refs.db";
+    REQUIRE_FALSE(std::filesystem::exists(missingRefs));
+
+    yams::storage::BlockRefsRepairOptions dryOpts;
+    dryOpts.dryRun = true;
+    dryOpts.rebuildIfMissing = true;
+    auto dryRes = yams::storage::repairBlockReferences(s.objects(), missingRefs, dryOpts);
+    REQUIRE(dryRes);
+    CHECK(dryRes.value().rebuilt);
+    CHECK_FALSE(std::filesystem::exists(missingRefs));
+
+    yams::storage::BlockRefsRepairOptions realOpts;
+    realOpts.dryRun = false;
+    realOpts.rebuildIfMissing = true;
+    auto realRes = yams::storage::repairBlockReferences(s.objects(), missingRefs, realOpts);
+    REQUIRE(realRes);
+    CHECK(realRes.value().rebuilt);
+    CHECK(realRes.value().blocksScanned >= 2);
+    CHECK(realRes.value().errors == 0);
+    CHECK(std::filesystem::exists(missingRefs));
+}

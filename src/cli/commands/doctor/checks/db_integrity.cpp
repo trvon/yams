@@ -62,9 +62,11 @@ DbIntegrityCheck::Result DbIntegrityCheck::execute(const DoctorContext& ctx) {
         r.metadataWalBytes = DoctorContext::walFileSize(dataDir, "yams.db-wal");
         r.vectorWalBytes = DoctorContext::walFileSize(dataDir, "vectors.db-wal");
     }
+    r.refsWalBytes = DoctorContext::walFileSize(dataDir / "storage", "refs.db-wal");
 
     constexpr uint64_t kWarnBytes = 128ULL * 1024ULL * 1024ULL;
-    if (r.metadataWalBytes >= kWarnBytes || r.vectorWalBytes >= kWarnBytes)
+    if (r.metadataWalBytes >= kWarnBytes || r.vectorWalBytes >= kWarnBytes ||
+        r.refsWalBytes >= kWarnBytes)
         r.ok = false;
 
     // ── Corrupt artifacts ──
@@ -122,9 +124,11 @@ DbIntegrityCheck::Result DbIntegrityCheck::execute(const DoctorContext& ctx) {
         };
         checkDb("yams.db", r.metadataIntegrityOk, r.metadataIntegrityDetail);
         checkDb("vectors.db", r.vectorIntegrityOk, r.vectorIntegrityDetail);
+        checkDb((fs::path("storage") / "refs.db").string(), r.refsIntegrityOk,
+                r.refsIntegrityDetail);
     }
 
-    if (!r.metadataIntegrityOk || !r.vectorIntegrityOk)
+    if (!r.metadataIntegrityOk || !r.vectorIntegrityOk || !r.refsIntegrityOk)
         r.ok = false;
     return r;
 }
@@ -150,6 +154,10 @@ void DbIntegrityCheck::render(std::ostream& os, const Result& r) {
     if (r.vectorWalBytes > 0 && r.vectorWalBytes < 1024ULL * 1024ULL)
         os << " (" << r.vectorWalBytes << " B)";
     os << "\n";
+    os << "  refs.db-wal:    " << walStatus(r.refsWalBytes, kWarnBytes);
+    if (r.refsWalBytes > 0 && r.refsWalBytes < 1024ULL * 1024ULL)
+        os << " (" << r.refsWalBytes << " B)";
+    os << "\n";
 
     for (const auto& artifact : r.corruptArtifacts)
         os << "\n  " << status_warning(artifact) << "\n";
@@ -169,6 +177,10 @@ void DbIntegrityCheck::render(std::ostream& os, const Result& r) {
            << (r.vectorIntegrityOk ? colorize("OK", Ansi::GREEN) : colorize("FAILED", Ansi::RED));
         if (!r.vectorIntegrityDetail.empty())
             os << " (" << r.vectorIntegrityDetail << ")";
+        os << "\n  " << status_ok("Integrity check: storage/refs.db — ")
+           << (r.refsIntegrityOk ? colorize("OK", Ansi::GREEN) : colorize("FAILED", Ansi::RED));
+        if (!r.refsIntegrityDetail.empty())
+            os << " (" << r.refsIntegrityDetail << ")";
         os << "\n";
     }
 

@@ -1541,6 +1541,14 @@ if catch2_dep.found()
   )
 
   catch2_test_table += [{
+    'name': 'daemon_client_rpc_transport',
+    'sources': files('unit/daemon/daemon_client_rpc_transport_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
     'name': 'tune_advisor_threshold',
     'sources': files('unit/daemon/tune_advisor_threshold_test.cpp'),
     'deps': test_deps,
@@ -1846,6 +1854,17 @@ if catch2_dep.found()
     install: false,
   )
 
+  compressed_corpus_invariants_catch2_test = executable('compressed_corpus_invariants_catch2_test',
+    files(
+      'unit/storage/compressed_corpus_invariants_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
 #Search submodule tests
 #Migrated from GTest as part of yams - 3s4 / yams - 1yq
   catch2_test_table += [{
@@ -2094,6 +2113,17 @@ if catch2_dep.found()
     install: false,
   )
 
+  mcp_handlers_transport_exe = executable('mcp_handlers_transport',
+    files(
+      'unit/mcp/mcp_handlers_transport_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
 #CLI submodule tests split by behavior cluster to improve Meson parallelism
 #and keep failures localized without dropping coverage.
 #Migrated from GTest as part of yams - 3s4 / yams - cli
@@ -2157,11 +2187,25 @@ if catch2_dep.found()
     install: false,
   )
 
+  catch2_unified_diff_exe = executable('catch2_unified_diff',
+    version_header,
+    files(
+      'unit/cli/cli_test_cleanup_listener.cpp',
+      'unit/diff/unified_diff_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: cli_test_deps + [dependency('yams_diff')],
+    cpp_args: cli_test_cpp_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
   catch2_cli_commands_exe = executable('catch2_cli_commands',
     version_header,
     files(
       'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/add_command_stdin_catch2_test.cpp',
+      'unit/cli/agent_ux_cli_flags_and_list_pagination_catch2_test.cpp',
       'unit/cli/graph_ingest_cli_catch2_test.cpp',
       'unit/cli/command_registry_catch2_test.cpp',
       'unit/cli/content_roundtrip_catch2_test.cpp',
@@ -2381,6 +2425,14 @@ if catch2_dep.found()
   catch2_test_table += [{
     'name': 'versioning_submodule',
     'sources': files('unit/metadata/versioning_util_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'versioning'],
+    'timeout': 180,
+  }]
+
+  catch2_test_table += [{
+    'name': 'versioning_invariants',
+    'sources': files('unit/metadata/versioning_invariants_catch2_test.cpp'),
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'versioning'],
     'timeout': 180,
@@ -3683,6 +3735,12 @@ if catch2_dep.found()
     timeout: 300
   )
 
+  test('compressed_corpus_invariants', compressed_corpus_invariants_catch2_test,
+    suite: ['catch2', 'unit', 'storage', 'concurrency'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 180
+  )
+
   test('storage_submodule_slow', catch2_storage_submodule_exe,
     suite: ['catch2', 'slow', 'storage', 'concurrency'],
     args: ['[slow]'],
@@ -3712,6 +3770,12 @@ if catch2_dep.found()
     timeout: 180
   )
 
+  test('mcp_handlers_transport', mcp_handlers_transport_exe,
+    suite: ['catch2', 'unit', 'mcp'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 60
+  )
+
   test('mcp_submodule_slow', catch2_mcp_submodule_exe,
     suite: ['catch2', 'slow', 'mcp', 'concurrency'],
     args: ['[slow]'],
@@ -3738,6 +3802,13 @@ if catch2_dep.found()
 
   test('cli_config', catch2_cli_config_exe,
     suite: ['catch2', 'unit', 'cli', 'config'],
+    env: cli_test_env,
+    depends: [yams_cli_exe, version_header],
+    timeout: 180
+  )
+
+  test('unified_diff', catch2_unified_diff_exe,
+    suite: ['catch2', 'unit', 'diff', 'cli'],
     env: cli_test_env,
     depends: [yams_cli_exe, version_header],
     timeout: 180

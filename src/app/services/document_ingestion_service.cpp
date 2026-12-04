@@ -186,8 +186,14 @@ yams::daemon::AddDocumentRequest DocumentIngestionService::buildRequest(const Ad
     dreq.excludePatterns = opts.excludePatterns;
     dreq.noGitignore = opts.noGitignore;
     dreq.tags = opts.tags;
-    dreq.waitForProcessing = opts.waitForProcessing;
+    dreq.waitForProcessing = opts.waitForProcessing || opts.verify;
     dreq.waitTimeoutSeconds = opts.waitTimeoutSeconds;
+    if (opts.ttlSeconds && *opts.ttlSeconds > 0) {
+        dreq.ttlSeconds = *opts.ttlSeconds;
+    }
+    if (opts.expectHash && !opts.expectHash->empty()) {
+        dreq.expectHash = *opts.expectHash;
+    }
     for (const auto& [k, v] : opts.metadata) {
         dreq.metadata[k] = v;
     }
@@ -229,7 +235,7 @@ addViaDaemonWithClient(std::shared_ptr<yams::daemon::DaemonClient> client, AddOp
             spdlog::debug("[addViaDaemonAsync] got result in {}ms", elapsed);
 
             if (res) {
-                // Optional strong verification for single-file adds
+                // Optional strong verification for single-file and inline/stdin adds
                 if (opts.verify) {
                     try {
                         std::error_code fec;
@@ -242,10 +248,33 @@ addViaDaemonWithClient(std::shared_ptr<yams::daemon::DaemonClient> client, AddOp
                             auto fsize = std::filesystem::file_size(dreq.path);
                             bool ok = true;
                             std::string why;
-                            if (!expected.empty() && !ar.hash.empty() && expected != ar.hash) {
+                            if (ar.hash.empty()) {
+                                ok = false;
+                                why = "missing hash in response";
+                            } else if (!expected.empty() && expected != ar.hash) {
                                 ok = false;
                                 why = "hash mismatch";
                             } else if (ar.size != 0 && ar.size != fsize) {
+                                ok = false;
+                                why = "size mismatch";
+                            }
+                            if (!ok) {
+                                co_return Error{ErrorCode::InvalidData,
+                                                std::string("verification failed: ") + why};
+                            }
+                        } else if (!dreq.content.empty()) {
+                            auto hasher = yams::crypto::createSHA256Hasher();
+                            std::string expected = hasher->hash(dreq.content);
+                            const auto& ar = res.value();
+                            bool ok = true;
+                            std::string why;
+                            if (ar.hash.empty()) {
+                                ok = false;
+                                why = "missing hash in response";
+                            } else if (!expected.empty() && expected != ar.hash) {
+                                ok = false;
+                                why = "hash mismatch";
+                            } else if (ar.size != 0 && ar.size != dreq.content.size()) {
                                 ok = false;
                                 why = "size mismatch";
                             }
@@ -262,6 +291,10 @@ addViaDaemonWithClient(std::shared_ptr<yams::daemon::DaemonClient> client, AddOp
                     }
                 }
                 co_return res;
+            }
+            if (res.error().code == ErrorCode::Conflict ||
+                res.error().code == ErrorCode::InvalidArgument) {
+                co_return res.error();
             }
             lastError = res.error().message;
         } catch (const std::exception& e) {
@@ -397,6 +430,7 @@ DocumentIngestionService::updateDocument(const UpdateOptions& opts) const {
     dreq.addTags = opts.addTags;
     dreq.removeTags = opts.removeTags;
     dreq.metadata = opts.setMetadata;
+    dreq.expectMetadata = opts.expectMetadata;
 
     auto client = getOrCreateClient(opts);
     return yams::daemon::detail::awaitResultSync<yams::daemon::UpdateDocumentResponse>(

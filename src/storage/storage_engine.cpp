@@ -21,15 +21,20 @@ namespace yamsfmt = fmt;
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <random>
 #include <shared_mutex>
 #include <span>
 #include <system_error>
+#include <thread>
+#include <unordered_set>
 #include <yams/compat/unistd.h>
 #ifdef _WIN32
 #include <windows.h> // CreateFileW / FlushFileBuffers (NOMINMAX/WIN32_LEAN_AND_MEAN set project-wide)
@@ -43,27 +48,108 @@ std::string errnoMessage(int err) {
     return std::error_code(err, std::generic_category()).message();
 }
 
-std::optional<compression::CompressionHeader>
+#ifndef _WIN32
+bool writeAllFd(int targetFd, const std::byte* ptr, size_t len) noexcept {
+    size_t written = 0;
+    while (written < len) {
+        const ssize_t n = ::write(targetFd, ptr + written, len - written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            errno = EIO;
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool syncFileDescriptor(int fd) noexcept {
+#if defined(__APPLE__) && defined(F_BARRIERFSYNC)
+    // F_BARRIERFSYNC enforces write-before-rename barrier ordering on APFS without flushing the
+    // entire NVMe drive cache on every single chunk/manifest write. Fall back to F_FULLFSYNC /
+    // fsync on filesystems that do not support barrier sync.
+    if (::fcntl(fd, F_BARRIERFSYNC) == 0) {
+        return true;
+    }
+    return ::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0;
+#elif defined(__APPLE__)
+    return ::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0;
+#else
+    return ::fsync(fd) == 0;
+#endif
+}
+
+bool fsyncDirectory(const std::filesystem::path& dir) {
+    const std::filesystem::path targetDir = dir.empty() ? std::filesystem::path(".") : dir;
+    int flags = O_RDONLY;
+#ifdef O_DIRECTORY
+    flags |= O_DIRECTORY;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const int dirFd = ::open(targetDir.c_str(), flags);
+    if (dirFd < 0) {
+        const int err = errno;
+        if (err == EINVAL || err == EROFS || err == ENOSYS || err == EOPNOTSUPP) {
+            return true;
+        }
+        spdlog::warn("Failed to open directory {} for fsync: {}", targetDir.string(),
+                     errnoMessage(err));
+        return false;
+    }
+
+    const int rc = ::fsync(dirFd);
+    const int syncErr = rc == 0 ? 0 : errno;
+    ::close(dirFd);
+
+    if (rc != 0 && syncErr != EINVAL && syncErr != EROFS && syncErr != ENOSYS &&
+        syncErr != EOPNOTSUPP) {
+        spdlog::warn("Directory fsync failed on {}: {}", targetDir.string(), errnoMessage(syncErr));
+        return false;
+    }
+    return true;
+}
+#else
+bool fsyncDirectory(const std::filesystem::path&) {
+    return true;
+}
+#endif
+
+Result<std::optional<compression::CompressionHeader>>
 parseExactCompressionHeader(std::span<const std::byte> data) {
     auto parsed = compression::CompressionHeader::parse(data);
     if (!parsed) {
-        return std::nullopt;
+        return std::optional<compression::CompressionHeader>{std::nullopt};
     }
     const auto& header = parsed.value();
+    if (header.version != compression::CompressionHeader::VERSION ||
+        header.algorithm == static_cast<uint8_t>(compression::CompressionAlgorithm::None)) {
+        return std::optional<compression::CompressionHeader>{std::nullopt};
+    }
     if (header.compressedSize >
         std::numeric_limits<size_t>::max() - compression::CompressionHeader::SIZE) {
-        return std::nullopt;
+        return Error{ErrorCode::CorruptedData, "Truncated or malformed compressed object"};
     }
     const auto expectedSize =
         compression::CompressionHeader::SIZE + static_cast<size_t>(header.compressedSize);
     if (data.size() != expectedSize) {
-        return std::nullopt;
+        return Error{ErrorCode::CorruptedData, "Truncated or malformed compressed object"};
     }
-    return header;
+    return std::optional<compression::CompressionHeader>{header};
 }
 
 Result<std::vector<std::byte>> bytesForContentHash(std::span<const std::byte> storedBytes) {
-    auto header = parseExactCompressionHeader(storedBytes);
+    auto headerResult = parseExactCompressionHeader(storedBytes);
+    if (!headerResult) {
+        return headerResult.error();
+    }
+    const auto& header = headerResult.value();
     if (!header) {
         return std::vector<std::byte>(storedBytes.begin(), storedBytes.end());
     }
@@ -203,7 +289,146 @@ constexpr size_t TEMP_NAME_LENGTH = 16;
 struct StorageEngine::Impl {
     StorageConfig config;
     mutable std::shared_mutex globalMutex;
+    mutable std::shared_mutex dirCacheMutex;
+    mutable std::unordered_set<std::filesystem::path::string_type> knownDirs;
     mutable StorageStats stats;
+
+    bool ensureDirCached(const std::filesystem::path& dir, std::error_code& ec) const {
+        const auto& key = dir.native();
+        {
+            std::shared_lock<std::shared_mutex> lock(dirCacheMutex);
+            if (knownDirs.contains(key)) {
+                return true;
+            }
+        }
+        if (!yams::common::ensureDirectories(dir, ec)) {
+            return false;
+        }
+        std::unique_lock<std::shared_mutex> lock(dirCacheMutex);
+        knownDirs.insert(key);
+        return true;
+    }
+
+    void invalidateDir(const std::filesystem::path& dir) const {
+        std::unique_lock<std::shared_mutex> lock(dirCacheMutex);
+        knownDirs.erase(dir.native());
+    }
+
+    void invalidateDirCache() const {
+        std::unique_lock<std::shared_mutex> lock(dirCacheMutex);
+        knownDirs.clear();
+    }
+
+    // Persistent lazy worker pool for storeBatch() so every chunk/manifest batch does not spawn
+    // and join fresh OS threads.
+    struct BatchWritePool {
+        using TaskFn = std::function<void()>;
+        // Cap persistent pool helpers at 7 (8 total concurrent writers including the caller thread)
+        // to bound idle thread footprint even when StorageConfig::maxConcurrentWriters is larger.
+        static constexpr std::size_t kMaxBatchPoolWorkers = 7;
+
+        std::mutex dispatchMutex;
+        std::mutex stateMutex;
+        std::condition_variable workCv;
+        std::condition_variable doneCv;
+        std::vector<yams::compat::jthread> workers;
+        TaskFn currentTask;
+        std::uint64_t generation{0};
+        std::size_t activeWorkers{0};
+        bool stop{false};
+
+        ~BatchWritePool() {
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                stop = true;
+            }
+            workCv.notify_all();
+            workers.clear();
+        }
+
+        void ensureStartedLocked(std::size_t desiredWorkers) {
+            if (!workers.empty() || desiredWorkers == 0) {
+                return;
+            }
+            workers.reserve(desiredWorkers);
+            const std::uint64_t startGen = generation;
+            for (std::size_t i = 0; i < desiredWorkers; ++i) {
+                workers.emplace_back([this, startGen]() {
+                    std::uint64_t seenGen = startGen;
+                    for (;;) {
+                        TaskFn task;
+                        {
+                            std::unique_lock<std::mutex> lock(stateMutex);
+                            workCv.wait(lock, [&]() { return stop || generation != seenGen; });
+                            if (stop) {
+                                return;
+                            }
+                            seenGen = generation;
+                            task = currentTask;
+                        }
+                        struct ActiveGuard {
+                            BatchWritePool* pool;
+                            ~ActiveGuard() {
+                                std::lock_guard<std::mutex> lock(pool->stateMutex);
+                                if (pool->activeWorkers > 0 && --pool->activeWorkers == 0) {
+                                    pool->doneCv.notify_one();
+                                }
+                            }
+                        } guard{this};
+                        if (task) {
+                            try {
+                                task();
+                            } catch (const std::exception& e) {
+                                spdlog::error("StorageEngine::BatchWritePool worker threw: {}",
+                                              e.what());
+                            } catch (...) {
+                                spdlog::error(
+                                    "StorageEngine::BatchWritePool worker threw unknown exception");
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        void run(std::size_t maxConfiguredWriters, const TaskFn& fn) {
+            if (maxConfiguredWriters <= 1) {
+                fn();
+                return;
+            }
+            std::unique_lock<std::mutex> dispatchLock(dispatchMutex, std::try_to_lock);
+            if (!dispatchLock.owns_lock()) {
+                // Another caller currently owns the batch pool; execute inline rather than
+                // spawning extra OS threads or blocking behind an unrelated batch.
+                fn();
+                return;
+            }
+            const std::size_t poolWorkers =
+                std::min<std::size_t>(maxConfiguredWriters - 1, kMaxBatchPoolWorkers);
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                ensureStartedLocked(poolWorkers);
+                if (workers.empty()) {
+                    dispatchLock.unlock();
+                    fn();
+                    return;
+                }
+                currentTask = fn;
+                activeWorkers = workers.size();
+                ++generation;
+            }
+            struct DrainGuard {
+                BatchWritePool* pool;
+                ~DrainGuard() {
+                    std::unique_lock<std::mutex> lock(pool->stateMutex);
+                    pool->doneCv.wait(lock, [&]() { return pool->activeWorkers == 0; });
+                    pool->currentTask = nullptr;
+                }
+            } drainGuard{this};
+            workCv.notify_all();
+            fn();
+        }
+    } batchWritePool;
 
     // Mutex pool for per-hash write synchronization
     struct MutexPool {
@@ -283,10 +508,10 @@ std::filesystem::path StorageEngine::getObjectPath(std::string_view hash) const 
 
 std::filesystem::path StorageEngine::getTempPath() const {
     // Temp directories can disappear under external cleanup of ephemeral stores (for example
-    // /tmp cleanup between construction and a later write). Recreate it here instead of treating
-    // that as a process-fatal invariant.
+    // /tmp cleanup between construction and a later write). Cache known dirs on the hot path and
+    // retry with cache invalidation if open() later reports ENOENT.
     std::error_code ec;
-    if (!yams::common::ensureDirectories(pImpl->config.basePath / "temp", ec)) {
+    if (!pImpl->ensureDirCached(pImpl->config.basePath / "temp", ec)) {
         throw std::runtime_error(
             yamsfmt::format("Failed to create temp directory: {}", ec.message()));
     }
@@ -311,7 +536,7 @@ std::filesystem::path StorageEngine::getTempPath() const {
 
 Result<void> StorageEngine::ensureDirectoryExists(const std::filesystem::path& path) const {
     std::error_code ec;
-    if (!yams::common::ensureDirectories(path.parent_path(), ec)) {
+    if (!pImpl->ensureDirCached(path.parent_path(), ec)) {
         spdlog::error("Failed to create directory {}: {}", path.parent_path().string(),
                       ec.message());
         return Result<void>(ErrorCode::PermissionDenied);
@@ -321,7 +546,8 @@ Result<void> StorageEngine::ensureDirectoryExists(const std::filesystem::path& p
 }
 
 Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
-                                        std::span<const std::byte> data) {
+                                        std::span<const std::byte> data,
+                                        bool treatExistingAsSuccess) {
     // Ensure parent directory exists
     if (auto result = ensureDirectoryExists(path); !result) {
         return result;
@@ -336,8 +562,22 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
     }
 #endif
 
+    auto removeTempQuiet = [&tempPath]() {
+        std::error_code rmEc;
+        std::filesystem::remove(tempPath, rmEc);
+    };
+
+#ifdef _WIN32
     {
         std::ofstream file(tempPath, std::ios::binary);
+        if (!file) {
+            pImpl->invalidateDir(tempPath.parent_path());
+            std::error_code dirEc;
+            if (pImpl->ensureDirCached(tempPath.parent_path(), dirEc)) {
+                file.clear();
+                file.open(tempPath, std::ios::binary);
+            }
+        }
         if (!file) {
             spdlog::error("Failed to create temp file: {}", tempPath.string());
             return Result<void>(ErrorCode::PermissionDenied);
@@ -350,7 +590,7 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
                        static_cast<std::streamsize>(failAfter));
             file.flush();
             file.close();
-            std::filesystem::remove(tempPath);
+            removeTempQuiet();
             return Error{ErrorCode::WriteError, "Injected partial atomic write failure"};
         }
 #endif
@@ -358,95 +598,175 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
         file.write(reinterpret_cast<const char*>(data.data()),
                    static_cast<std::streamsize>(data.size()));
         if (!file) {
-            std::filesystem::remove(tempPath);
+            removeTempQuiet();
             return Result<void>(ErrorCode::Unknown);
         }
     }
 
-    // fsync temp file before rename: guarantees written data is durable
-    // before the atomic rename commits. Without this, a crash between rename
-    // and OS writeback loses data. SquirrelFS (2024) validates that
-    // write→fsync→rename is crash-consistent on modern filesystems.
     if (pImpl->config.fsyncBeforeRename) {
-#ifdef _WIN32
-        // Windows has no fsync(); open the temp file and FlushFileBuffers to
-        // force its contents to stable storage before the rename commits.
         HANDLE h = ::CreateFileW(tempPath.wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             spdlog::warn("Failed to open temp file for fsync: {}", tempPath.string());
-            std::filesystem::remove(tempPath);
+            removeTempQuiet();
             return Result<void>(ErrorCode::PermissionDenied);
         }
         if (!::FlushFileBuffers(h)) {
             spdlog::warn("FlushFileBuffers failed on {}", tempPath.string());
             ::CloseHandle(h);
-            std::filesystem::remove(tempPath);
+            removeTempQuiet();
             return Result<void>(ErrorCode::IOError);
         }
         ::CloseHandle(h);
+    }
 #else
-        int fd = ::open(tempPath.c_str(), O_RDONLY);
-        if (fd < 0) {
-            spdlog::warn("Failed to open temp file for fsync: {} ({})", tempPath.string(),
-                         errnoMessage(errno));
-            std::filesystem::remove(tempPath);
-            return Result<void>(ErrorCode::PermissionDenied);
+    // Single-fd POSIX write + sync avoids double open/close and std::ofstream overhead.
+    constexpr int kOpenFlags = O_WRONLY | O_CREAT | O_TRUNC
+#ifdef O_CLOEXEC
+                               | O_CLOEXEC
+#endif
+        ;
+    int fd = ::open(tempPath.c_str(), kOpenFlags, 0644);
+    if (fd < 0 && errno == ENOENT) {
+        const int origErr = errno;
+        pImpl->invalidateDir(tempPath.parent_path());
+        std::error_code dirEc;
+        if (pImpl->ensureDirCached(tempPath.parent_path(), dirEc)) {
+            fd = ::open(tempPath.c_str(), kOpenFlags, 0644);
+        } else {
+            spdlog::error("Failed to recreate temp directory {}: {}",
+                          tempPath.parent_path().string(), dirEc.message());
+            errno = origErr;
         }
-#if __APPLE__
-        // F_FULLFSYNC is required on macOS for durable writes —
-        // fsync() alone only flushes to the drive cache, not to
-        // physical media. See Apple TN2250 and man fcntl.
-        if (::fcntl(fd, F_FULLFSYNC) != 0) {
-            spdlog::warn("F_FULLFSYNC failed on {}: {}", tempPath.string(), errnoMessage(errno));
-            // Fall through to fsync as best-effort.
-            if (::fsync(fd) != 0) {
-                spdlog::warn("fsync failed on {}: {}", tempPath.string(), errnoMessage(errno));
-                ::close(fd);
-                std::filesystem::remove(tempPath);
-                return Result<void>(ErrorCode::IOError);
-            }
-        }
-#else
-        if (::fsync(fd) != 0) {
-            spdlog::warn("fsync failed on {}: {}", tempPath.string(), errnoMessage(errno));
+    }
+    if (fd < 0) {
+        spdlog::error("Failed to create temp file: {} ({})", tempPath.string(),
+                      errnoMessage(errno));
+        return Result<void>(ErrorCode::PermissionDenied);
+    }
+
+#ifdef YAMS_TESTING
+    const auto failAfter = gAtomicWriteFailureAfterBytes.load(std::memory_order_relaxed);
+    if (failAfter != std::numeric_limits<size_t>::max() && failAfter < data.size()) {
+        (void)writeAllFd(fd, data.data(), failAfter);
+        ::close(fd);
+        removeTempQuiet();
+        return Error{ErrorCode::WriteError, "Injected partial atomic write failure"};
+    }
+#endif
+
+    if (!writeAllFd(fd, data.data(), data.size())) {
+        const int writeErr = errno;
+        spdlog::error("Failed to write temp file {}: {}", tempPath.string(),
+                      errnoMessage(writeErr));
+        ::close(fd);
+        removeTempQuiet();
+        return Result<void>(ErrorCode::IOError);
+    }
+
+    // Sync temp file before rename: guarantees written data is ordered before the atomic rename
+    // commits so a crash cannot expose a zero-byte or partial object.
+    if (pImpl->config.fsyncBeforeRename) {
+        if (!syncFileDescriptor(fd)) {
+            const int syncErr = errno;
+            spdlog::warn("fsync failed on {}: {}", tempPath.string(), errnoMessage(syncErr));
             ::close(fd);
-            std::filesystem::remove(tempPath);
+            removeTempQuiet();
             return Result<void>(ErrorCode::IOError);
         }
-#endif
-        ::close(fd);
-#endif
     }
+
+    if (::close(fd) != 0) {
+        const int closeErr = errno;
+        spdlog::warn("close failed on {}: {}", tempPath.string(), errnoMessage(closeErr));
+        removeTempQuiet();
+        return Result<void>(ErrorCode::IOError);
+    }
+#endif
 
     // Temp file must exist and contain data before rename.
     YAMS_DCHECK(std::filesystem::exists(tempPath), "Temp file must exist after successful write");
 
     // Atomic rename
     std::error_code ec;
+    auto doRename = [&]() {
+        auto attemptRename = [&]() {
+            ec.clear();
+            std::filesystem::rename(tempPath, path, ec);
+            if (ec == std::errc::no_such_file_or_directory) {
+                pImpl->invalidateDir(path.parent_path());
+                std::error_code dirEc;
+                if (pImpl->ensureDirCached(path.parent_path(), dirEc)) {
+                    ec.clear();
+                    std::filesystem::rename(tempPath, path, ec);
+                }
+            }
+        };
+
+        attemptRename();
+#ifdef _WIN32
+        // On Windows, MoveFileExW (used by std::filesystem::rename) can fail with
+        // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION while a concurrent reader has the
+        // target open. Retry briefly with bounded backoff so concurrent retrieve() + replace()
+        // converges cleanly.
+        constexpr int kMaxWinRenameRetries = 16;
+        auto isTransientWinShareError = [](const std::error_code& err) {
+            if (!err) {
+                return false;
+            }
+            if (err == std::errc::permission_denied || err == std::errc::device_or_resource_busy) {
+                return true;
+            }
+            if (err.category() == std::system_category()) {
+                const int val = err.value();
+                return val == ERROR_ACCESS_DENIED || val == ERROR_SHARING_VIOLATION ||
+                       val == ERROR_LOCK_VIOLATION;
+            }
+            return false;
+        };
+        std::chrono::milliseconds backoff{1};
+        for (int attempt = 0; attempt < kMaxWinRenameRetries && isTransientWinShareError(ec);
+             ++attempt) {
+            if (treatExistingAsSuccess) {
+                std::error_code existsEc;
+                if (std::filesystem::exists(path, existsEc) && !existsEc) {
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(backoff);
+            backoff = std::min(backoff * 2, std::chrono::milliseconds{5});
+            attemptRename();
+        }
+#endif
+    };
 #ifdef YAMS_TESTING
     if (gRenameFailure.load(std::memory_order_relaxed)) {
         ec = std::make_error_code(std::errc::permission_denied);
     } else {
-        std::filesystem::rename(tempPath, path, ec);
+        doRename();
     }
 #else
-    std::filesystem::rename(tempPath, path, ec);
+    doRename();
 #endif
 
     if (ec) {
         // Clean up temp file
-        std::filesystem::remove(tempPath);
+        removeTempQuiet();
 
-        // Check if file already exists (not an error for content-addressed storage)
-        if (std::filesystem::exists(path)) {
+        // Check if file already exists (not an error for insert-only content-addressed store,
+        // but must remain an error for replace() overwrites).
+        if (treatExistingAsSuccess && std::filesystem::exists(path)) {
             return {};
         }
 
         spdlog::error("Failed to rename {} to {}: {}", tempPath.string(), path.string(),
                       ec.message());
         return Result<void>(ErrorCode::Unknown);
+    }
+
+    if (pImpl->config.fsyncBeforeRename) {
+        (void)fsyncDirectory(path.parent_path());
     }
 
     YAMS_DCHECK(std::filesystem::exists(path),
@@ -470,12 +790,6 @@ Result<void> StorageEngine::store(std::string_view hash, std::span<const std::by
 
     auto objectPath = getObjectPath(hash);
 
-    // Quick existence check without locking
-    if (std::filesystem::exists(objectPath)) {
-        spdlog::debug("Object {} already exists", hash);
-        return {};
-    }
-
     // Block compaction from pruning shard directories while a write is in flight.
     std::shared_lock<std::shared_mutex> storageLock(pImpl->globalMutex);
 
@@ -496,11 +810,59 @@ Result<void> StorageEngine::store(std::string_view hash, std::span<const std::by
         pImpl->stats.totalObjects.fetch_add(1);
         pImpl->stats.totalBytes.fetch_add(data.size());
         pImpl->stats.writeOperations.fetch_add(1);
-        YAMS_DCHECK(std::filesystem::exists(objectPath),
-                    "Stored object must exist on disk after successful write");
         spdlog::debug("Stored object {} ({} bytes)", hash, data.size());
     } else {
         pImpl->stats.failedOperations.fetch_add(1);
+    }
+
+    return result;
+}
+
+Result<void> StorageEngine::replace(std::string_view hash, std::span<const std::byte> data) {
+    if (!isValidStorageKey(hash)) {
+        spdlog::error(
+            "Invalid storage key for replace: expected hex hash or hex hash manifest, got '{}'",
+            hash);
+        return Result<void>(ErrorCode::InvalidArgument);
+    }
+
+    auto objectPath = getObjectPath(hash);
+
+    // Block compaction from pruning shard directories while a write is in flight.
+    std::shared_lock<std::shared_mutex> storageLock(pImpl->globalMutex);
+
+    // Acquire per-hash write lock
+    auto& hashMutex = pImpl->writeMutexPool.getMutex(hash);
+    std::lock_guard<std::mutex> lock(hashMutex);
+
+    std::error_code szEc;
+    const bool existed = std::filesystem::exists(objectPath, szEc) && !szEc;
+    uint64_t oldSize = 0;
+    if (existed) {
+        oldSize = std::filesystem::file_size(objectPath, szEc);
+        if (szEc) {
+            oldSize = 0;
+        }
+    }
+
+    auto result = atomicWrite(objectPath, data, /*treatExistingAsSuccess=*/false);
+    if (result) {
+        if (!existed) {
+            pImpl->stats.totalObjects.fetch_add(1, std::memory_order_relaxed);
+            pImpl->stats.totalBytes.fetch_add(data.size(), std::memory_order_relaxed);
+        } else if (data.size() >= oldSize) {
+            pImpl->stats.totalBytes.fetch_add(data.size() - oldSize, std::memory_order_relaxed);
+        } else {
+            const uint64_t delta = oldSize - data.size();
+            uint64_t cur = pImpl->stats.totalBytes.load(std::memory_order_relaxed);
+            while (!pImpl->stats.totalBytes.compare_exchange_weak(
+                cur, cur > delta ? cur - delta : 0, std::memory_order_relaxed)) {
+            }
+        }
+        pImpl->stats.writeOperations.fetch_add(1, std::memory_order_relaxed);
+        spdlog::debug("Replaced object {} ({} -> {} bytes)", hash, oldSize, data.size());
+    } else {
+        pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
     }
 
     return result;
@@ -511,11 +873,17 @@ std::vector<Result<void>> StorageEngine::storeBatch(
     if (items.empty())
         return {};
 
-    // Reuse the caller and a bounded set of workers. Per-item std::async calls copy every payload
-    // and create one thread per object even when the concurrency cap forces them into waves.
-    const std::size_t workerCount =
-        std::min(items.size(), std::max<std::size_t>(1, pImpl->config.maxConcurrentWriters));
     std::vector<Result<void>> results(items.size());
+    const std::size_t maxConfiguredWriters =
+        std::max<std::size_t>(1, pImpl->config.maxConcurrentWriters);
+    if (maxConfiguredWriters <= 1 || items.size() <= 2) {
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const auto& [hash, data] = items[i];
+            results[i] = store(hash, std::span<const std::byte>(data.data(), data.size()));
+        }
+        return results;
+    }
+
     std::atomic<std::size_t> next{0};
     auto writeNext = [&]() {
         for (;;) {
@@ -528,16 +896,23 @@ std::vector<Result<void>> StorageEngine::storeBatch(
         }
     };
 
-    {
-        std::vector<yams::compat::jthread> workers;
-        workers.reserve(workerCount - 1);
-        for (std::size_t i = 1; i < workerCount; ++i) {
-            workers.emplace_back(writeNext);
-        }
-        writeNext();
-    } // Join before results can be moved to the caller.
-
+    pImpl->batchWritePool.run(maxConfiguredWriters, writeNext);
     return results;
+}
+
+std::vector<Result<uint64_t>> StorageEngine::storeBatchWithSizes(
+    const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) {
+    auto results = storeBatch(items);
+    std::vector<Result<uint64_t>> sized;
+    sized.reserve(results.size());
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (!results[i]) {
+            sized.emplace_back(results[i].error());
+        } else {
+            sized.emplace_back(static_cast<uint64_t>(items[i].second.size()));
+        }
+    }
+    return sized;
 }
 
 Result<IStorageEngine::RawObject> StorageEngine::retrieveRaw(std::string_view hash) const {
@@ -554,10 +929,43 @@ Result<IStorageEngine::RawObject> StorageEngine::retrieveRaw(std::string_view ha
 
     // Open directly without a separate stat() call on the hot path; distinguish NotFound
     // vs PermissionDenied only when opening fails.
+#ifdef _WIN32
+    errno = 0;
+    ::SetLastError(ERROR_SUCCESS);
+#endif
     std::ifstream file(objectPath, std::ios::binary | std::ios::ate);
+#ifdef _WIN32
+    if (!file) {
+        // Retry briefly on Windows in case an atomic replace (MoveFileExW) is in flight and
+        // caused a transient sharing/access violation. Only retry when the file exists so
+        // missing-chunk lookups stay fast.
+        constexpr int kMaxWinOpenRetries = 10;
+        std::chrono::milliseconds backoff{1};
+        for (int attempt = 0; attempt < kMaxWinOpenRetries && !file; ++attempt) {
+            const int openErr = errno;
+            const DWORD winErr = ::GetLastError();
+            const bool transientShare = openErr == EACCES || winErr == ERROR_SHARING_VIOLATION ||
+                                        winErr == ERROR_ACCESS_DENIED ||
+                                        winErr == ERROR_LOCK_VIOLATION;
+            if (!transientShare) {
+                break;
+            }
+            std::error_code existsEc;
+            if (!std::filesystem::exists(objectPath, existsEc) && !existsEc) {
+                break;
+            }
+            std::this_thread::sleep_for(backoff);
+            backoff = std::min(backoff * 2, std::chrono::milliseconds{5});
+            file.clear();
+            errno = 0;
+            ::SetLastError(ERROR_SUCCESS);
+            file.open(objectPath, std::ios::binary | std::ios::ate);
+        }
+    }
+#endif
     if (!file) {
         std::error_code ec;
-        if (!std::filesystem::exists(objectPath, ec)) {
+        if (!std::filesystem::exists(objectPath, ec) && !ec) {
             return Result<IStorageEngine::RawObject>(ErrorCode::ChunkNotFound);
         }
         pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
@@ -602,8 +1010,17 @@ Result<std::vector<std::byte>> StorageEngine::retrieve(std::string_view hash) co
     auto& data = rawResult.value().data;
 
     // Optional content-integrity verification: recompute hash and compare.
-    if (pImpl->config.verifyReads) {
-        auto computed = crypto::SHA256Hasher::hash(data);
+    // Manifest keys are keyed by the file hash they describe, not by the hash of the
+    // serialized manifest bytes. Compressed objects are decoded via bytesForContentHash().
+    if (pImpl->config.verifyReads && !isManifestKey(hash)) {
+        auto contentBytes = bytesForContentHash(data);
+        if (!contentBytes) {
+            spdlog::error("Retrieve integrity decode failed for {}: {}", hash,
+                          contentBytes.error().message);
+            return contentBytes.error();
+        }
+        auto computed = crypto::SHA256Hasher::hash(
+            std::span<const std::byte>(contentBytes.value().data(), contentBytes.value().size()));
         if (computed != hash) {
             spdlog::error("Retrieve hash mismatch for {}: computed={}", hash, computed);
             return Result<std::vector<std::byte>>(ErrorCode::HashMismatch);
@@ -932,11 +1349,15 @@ Result<void> StorageEngine::compact() {
          {pImpl->config.basePath / "objects", pImpl->config.basePath / "manifests"}) {
         auto pruned = pruneEmptyDirectories(root);
         if (!pruned) {
+            pImpl->invalidateDirCache();
             spdlog::error("Storage compaction directory pruning failed for {}: {}", root.string(),
                           pruned.error().message);
             return pruned.error();
         }
         prunedDirectories += pruned.value();
+    }
+    if (prunedDirectories > 0) {
+        pImpl->invalidateDirCache();
     }
 
     spdlog::debug(
@@ -987,7 +1408,8 @@ auto AtomicFileWriter::writeImpl(const std::filesystem::path& path, std::span<co
         }
     } guard{.path = tempPath};
 
-    // Write to temp file
+    // Write and sync temp file before rename
+#ifdef _WIN32
     {
         std::ofstream file(tempPath, std::ios::binary);
         if (!file) {
@@ -997,10 +1419,51 @@ auto AtomicFileWriter::writeImpl(const std::filesystem::path& path, std::span<co
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): Required by ofstream::write
         file.write(reinterpret_cast<const char*>(data.data()),
                    static_cast<std::streamsize>(data.size()));
+        file.flush();
         if (!file) {
-            return {ErrorCode::Unknown};
+            return {ErrorCode::IOError};
         }
     }
+    {
+        HANDLE h = ::CreateFileW(tempPath.wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            return Result<void>(ErrorCode::PermissionDenied);
+        }
+        const bool flushed = ::FlushFileBuffers(h) != 0;
+        ::CloseHandle(h);
+        if (!flushed) {
+            return {ErrorCode::IOError};
+        }
+    }
+#else
+    constexpr int kOpenFlags = O_WRONLY | O_CREAT | O_TRUNC
+#ifdef O_CLOEXEC
+                               | O_CLOEXEC
+#endif
+        ;
+    const int fd = ::open(tempPath.c_str(), kOpenFlags, 0644);
+    if (fd < 0) {
+        return Result<void>(ErrorCode::PermissionDenied);
+    }
+
+    if (!writeAllFd(fd, data.data(), data.size())) {
+        ::close(fd);
+        return {ErrorCode::IOError};
+    }
+
+    if (!syncFileDescriptor(fd)) {
+        const int syncErr = errno;
+        spdlog::warn("fsync failed on {}: {}", tempPath.string(), errnoMessage(syncErr));
+        ::close(fd);
+        return {ErrorCode::IOError};
+    }
+
+    if (::close(fd) != 0) {
+        return {ErrorCode::IOError};
+    }
+#endif
 
     // Atomic rename
     std::error_code renameError;
@@ -1009,6 +1472,8 @@ auto AtomicFileWriter::writeImpl(const std::filesystem::path& path, std::span<co
     if (renameError) {
         return {ErrorCode::Unknown};
     }
+
+    (void)fsyncDirectory(path.parent_path());
 
     guard.success = true;
     return {};

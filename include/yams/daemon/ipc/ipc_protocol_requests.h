@@ -315,8 +315,9 @@ struct GetRequest {
     std::string indexedBefore;
 
     // Selection options
-    bool latest = false; // get most recent matching document
-    bool oldest = false; // get oldest matching document
+    bool latest = false;  // get most recent matching document
+    bool oldest = false;  // get oldest matching document
+    uint64_t version = 0; // 1-based version number (0 = unset)
 
     // Output options
     std::string outputPath;      // output file path (empty = stdout)
@@ -368,7 +369,7 @@ struct GetRequest {
         ser << verbose << acceptCompressed;
 
         // Appended after the original fields; older readers stop before it.
-        ser << graphLimit;
+        ser << graphLimit << version;
     }
 
     template <typename Deserializer>
@@ -522,6 +523,8 @@ struct GetRequest {
         // Appended for backward compatibility with the original request layout.
         if (auto r = deser.template read<uint32_t>(); r)
             req.graphLimit = r.value();
+        if (auto v = deser.template read<uint64_t>(); v)
+            req.version = v.value();
 
         return req;
     }
@@ -790,6 +793,7 @@ struct ListRequest {
     bool showDeleted = false;
     bool matchAllTags = false;    // require all tags vs any tag
     bool matchAllMetadata = true; // AND vs OR for metadata filters (default AND)
+    bool latestPerName = false;   // collapse versions per path to current live head
 
     template <typename Serializer>
     requires IsSerializer<Serializer>
@@ -816,7 +820,7 @@ struct ListRequest {
         ser << tags << filterTags << matchAllTags;
 
         // Name pattern and session filtering
-        ser << namePattern << sessionId << instanceId;
+        ser << namePattern << sessionId << instanceId << latestPerName;
     }
 
     template <typename Deserializer>
@@ -1009,6 +1013,9 @@ struct ListRequest {
 
         if (auto ii = deser.readString(); ii)
             req.instanceId = std::move(ii.value());
+
+        if (auto lpn = deser.template read<bool>(); lpn)
+            req.latestPerName = lpn.value();
 
         return req;
     }
@@ -1330,13 +1337,17 @@ struct AddDocumentRequest {
     bool waitForProcessing = false; // Wait for text extraction to complete before returning
     int waitTimeoutSeconds = 30;    // Max seconds to wait for extraction (0 = no timeout)
 
+    // Scratchpad / TTL / CAS options
+    int64_t ttlSeconds = 0; // Optional TTL in seconds (0 = never expires)
+    std::string expectHash; // Optional CAS precondition ("none" or expected head sha256)
+
     template <typename Serializer>
     requires IsSerializer<Serializer>
     void serialize(Serializer& ser) const {
         ser << path << content << name << tags << metadata << recursive << includeHidden
             << includePatterns << excludePatterns << collection << snapshotId << snapshotLabel
             << sessionId << mimeType << disableAutoMime << noEmbeddings << noGitignore
-            << waitForProcessing << waitTimeoutSeconds << instanceId;
+            << waitForProcessing << waitTimeoutSeconds << instanceId << ttlSeconds << expectHash;
     }
 
     template <typename Deserializer>
@@ -1436,6 +1447,12 @@ struct AddDocumentRequest {
 
         if (auto ii = deser.readString(); ii)
             req.instanceId = std::move(ii.value());
+
+        if (auto ttl = deser.template read<int64_t>(); ttl)
+            req.ttlSeconds = ttl.value();
+
+        if (auto eh = deser.readString(); eh)
+            req.expectHash = std::move(eh.value());
 
         return req;
     }
@@ -1637,12 +1654,16 @@ struct UpdateDocumentRequest {
     bool atomic{true};
     bool createBackup{false};
     bool verbose{false};
+    std::vector<std::pair<std::string, std::string>> expectMetadata;
 
     template <typename Serializer>
     requires IsSerializer<Serializer>
     void serialize(Serializer& ser) const {
         ser << hash << name << newContent << addTags << removeTags << metadata << atomic
-            << createBackup << verbose;
+            << createBackup << verbose << static_cast<uint32_t>(expectMetadata.size());
+        for (const auto& [k, v] : expectMetadata) {
+            ser << k << v;
+        }
     }
 
     template <typename Deserializer>
@@ -1685,6 +1706,18 @@ struct UpdateDocumentRequest {
             req.verbose = vb.value();
         else
             return vb.error();
+        if (auto count = deser.template read<uint32_t>(); count) {
+            req.expectMetadata.reserve(count.value());
+            for (uint32_t i = 0; i < count.value(); ++i) {
+                auto k = deser.readString();
+                if (!k)
+                    return k.error();
+                auto v = deser.readString();
+                if (!v)
+                    return v.error();
+                req.expectMetadata.emplace_back(std::move(k.value()), std::move(v.value()));
+            }
+        }
         return req;
     }
 };

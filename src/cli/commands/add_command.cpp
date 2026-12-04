@@ -17,6 +17,7 @@
 #include <yams/api/content_metadata.h>
 #include <yams/cli/command.h>
 #include <yams/cli/error_hints.h>
+#include <yams/cli/metadata_arg_parser.h>
 #include <yams/cli/progress_indicator.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
@@ -230,15 +231,14 @@ Result<std::vector<std::string>> sanitizeStringList(const std::vector<std::strin
 
 Result<std::map<std::string, std::string>>
 sanitizeMetadata(const std::vector<std::string>& metadataRaw) {
+    auto parsedRes = parseMetadataArgs(metadataRaw, "--metadata");
+    if (!parsedRes) {
+        return parsedRes.error();
+    }
     std::map<std::string, std::string> out;
-    for (const auto& kv : metadataRaw) {
-        auto pos = kv.find('=');
-        if (pos == std::string::npos) {
-            return Error{ErrorCode::InvalidArgument,
-                         "Metadata entries must be formatted as key=value"};
-        }
-        std::string key = yams::common::trimCopy(std::string_view(kv).substr(0, pos));
-        std::string value = yams::common::trimCopy(std::string_view(kv).substr(pos + 1));
+    for (const auto& [rawKey, rawValue] : parsedRes.value()) {
+        std::string key = yams::common::trimCopy(rawKey);
+        std::string value = yams::common::trimCopy(rawValue);
         if (key.empty()) {
             return Error{ErrorCode::InvalidArgument, "Metadata key cannot be empty"};
         }
@@ -255,6 +255,80 @@ sanitizeMetadata(const std::vector<std::string>& metadataRaw) {
         out[key] = value;
     }
     return out;
+}
+
+void emitAddJsonOutput(json jsonResults, json summary) {
+    json output;
+    if (jsonResults.size() == 1 && jsonResults[0].is_object()) {
+        if (jsonResults[0].value("success", false) && jsonResults[0].contains("hash") &&
+            jsonResults[0]["hash"].is_string()) {
+            const auto hash = jsonResults[0]["hash"].get<std::string>();
+            if (!hash.empty()) {
+                output["hash"] = hash;
+            }
+        } else if (jsonResults[0].contains("current_hash")) {
+            output["current_hash"] = jsonResults[0]["current_hash"];
+            if (jsonResults[0].contains("current_version")) {
+                output["current_version"] = jsonResults[0]["current_version"];
+            }
+            if (jsonResults[0].contains("current_metadata")) {
+                output["current_metadata"] = jsonResults[0]["current_metadata"];
+            }
+        }
+    }
+    output["results"] = std::move(jsonResults);
+    output["summary"] = std::move(summary);
+    std::cout << output.dump(2) << std::endl;
+}
+
+Result<int64_t> parseTtlDurationSeconds(std::string_view raw) {
+    std::string s = yams::common::trimCopy(raw);
+    if (s.empty()) {
+        return Error{ErrorCode::InvalidArgument, "TTL duration cannot be empty"};
+    }
+    int64_t multiplier = 1;
+    const char tail = s.back();
+    if (!std::isdigit(static_cast<unsigned char>(tail))) {
+        switch (std::tolower(static_cast<unsigned char>(tail))) {
+            case 's':
+                multiplier = 1;
+                break;
+            case 'm':
+                multiplier = 60;
+                break;
+            case 'h':
+                multiplier = 3600;
+                break;
+            case 'd':
+                multiplier = 86400;
+                break;
+            default:
+                return Error{ErrorCode::InvalidArgument,
+                             "Invalid TTL unit in '" + s + "' (use s, m, h, d, or raw seconds)"};
+        }
+        s.pop_back();
+    }
+    if (s.empty()) {
+        return Error{ErrorCode::InvalidArgument, "Missing numeric value in TTL duration"};
+    }
+    for (unsigned char ch : s) {
+        if (!std::isdigit(ch)) {
+            return Error{ErrorCode::InvalidArgument,
+                         "Invalid TTL duration '" + std::string(raw) + "'"};
+        }
+    }
+    int64_t value = 0;
+    try {
+        value = std::stoll(s);
+    } catch (const std::exception&) {
+        return Error{ErrorCode::InvalidArgument,
+                     "TTL duration out of range: '" + std::string(raw) + "'"};
+    }
+    if (value <= 0 || value > std::numeric_limits<int64_t>::max() / multiplier) {
+        return Error{ErrorCode::InvalidArgument,
+                     "TTL duration must be a positive duration: '" + std::string(raw) + "'"};
+    }
+    return value * multiplier;
 }
 
 // Helper to get active session ID (returns empty string if no active session or bypassed)
@@ -318,8 +392,8 @@ public:
                         "Name for the document (especially useful for stdin)");
         cmd->add_option("-t,--tags", tags_, "Tags for the document (comma-separated)")
             ->delimiter(',');
-        cmd->add_option("-m,--metadata", metadata_, "Metadata key=value pairs (comma-separated)")
-            ->delimiter(',');
+        cmd->add_option("-m,--metadata", metadata_,
+                        "Metadata key=value pairs (comma-separated or repeatable)");
         cmd->add_option("--mime-type", mimeType_, "MIME type of the document");
         cmd->add_flag("--no-auto-mime", disableAutoMime_, "Disable automatic MIME type detection");
         cmd->add_flag("--no-embeddings", noEmbeddings_,
@@ -375,7 +449,27 @@ public:
         cmd->add_flag("--global,--no-session", bypassSession_,
                       "Add to global memory (bypass active session)");
 
-        cmd->callback([this]() { cli_->setPendingCommand(this); });
+        // Scratchpad / TTL / CAS options
+        cmd->add_option("--ttl", ttlRaw_,
+                        "Time-to-live duration (seconds or suffix s/m/h/d, e.g., 600, 10m, 1h)");
+        cmd->add_option("--expect-hash", expectHash_,
+                        "CAS precondition: require current path head to match hash (or 'none')");
+        cmd->add_flag("--if-not-exists", ifNotExists_,
+                      "CAS precondition: fail with conflict if live document already exists at "
+                      "path (alias for --expect-hash none)");
+
+        cmd->add_option("--format", format_, "Output format: text, json")
+            ->default_val("text")
+            ->check(CLI::IsMember({"text", "json"}));
+        cmd->add_flag("--hash-only,-q,--quiet", hashOnly_,
+                      "Print only stored document SHA-256 hash(es), one per line");
+
+        cmd->callback([this]() {
+            if (format_ == "json" && cli_) {
+                cli_->setJsonOutput(true);
+            }
+            cli_->setPendingCommand(this);
+        });
     }
 
     Result<void> execute() override {
@@ -387,6 +481,21 @@ public:
         try {
             if (changedOption_ && changedOption_->count() > 0)
                 co_return co_await executeChanged();
+
+            if (ifNotExists_ && !expectHash_.empty()) {
+                co_return Error{ErrorCode::InvalidArgument,
+                                "--if-not-exists and --expect-hash are mutually exclusive"};
+            }
+            std::optional<int64_t> parsedTtlSeconds;
+            if (!ttlRaw_.empty()) {
+                auto ttlRes = parseTtlDurationSeconds(ttlRaw_);
+                if (!ttlRes) {
+                    co_return ttlRes.error();
+                }
+                parsedTtlSeconds = ttlRes.value();
+            }
+            const std::string effectiveExpectHash =
+                ifNotExists_ ? std::string("none") : yams::common::trimCopy(expectHash_);
             // Attempt daemon-first add; fall back to service-based local execution
             {
                 // Determine effective paths list (prefer multi-path if provided)
@@ -411,7 +520,7 @@ public:
                 }
 
                 SpinnerThread daemonSpinner;
-                if (!cli_->getJsonOutput() && isStdoutTty()) {
+                if (!cli_->getJsonOutput() && !hashOnly_ && isStdoutTty()) {
                     daemonSpinner.start("Preparing add", false);
                 }
 
@@ -460,7 +569,7 @@ public:
                     spdlog::info(
                         "add: socket transport unavailable; using in-process transport: {}",
                         reason);
-                    if (!cli_->getJsonOutput() && cli_->getVerbose()) {
+                    if (!cli_->getJsonOutput() && !hashOnly_ && cli_->getVerbose()) {
                         daemonSpinner.pause();
                         std::cout << "Using in-process transport (socket daemon not ready)"
                                   << std::endl;
@@ -570,10 +679,7 @@ public:
                 };
                 auto recordJsonFailure = [&](const std::filesystem::path& path,
                                              const yams::Error& err) {
-                    jsonResults.push_back(json{{"path", path.string()},
-                                               {"success", false},
-                                               {"error", err.message},
-                                               {"code", static_cast<int>(err.code)}});
+                    jsonResults.push_back(makeAddFailureJson(path.string(), err));
                 };
 
                 auto render = [&](const yams::daemon::AddDocumentResponse& resp,
@@ -586,6 +692,12 @@ public:
                     }
                     if (cli_->getJsonOutput()) {
                         recordJsonSuccess(resp, path);
+                        return;
+                    }
+                    if (hashOnly_) {
+                        if (!resp.hash.empty()) {
+                            std::cout << resp.hash << '\n';
+                        }
                         return;
                     }
                     pauseProgress();
@@ -650,7 +762,8 @@ public:
                     // teardown can clear PostIngestQueue before the queued task reaches indexing.
                     // Force the dispatcher's synchronous single-file path so the command returns
                     // only after the document is stored.
-                    aopts.waitForProcessing = waitForProcessing_ || forceSyncForInProcess;
+                    aopts.waitForProcessing =
+                        waitForProcessing_ || forceSyncForInProcess || verify_;
                     aopts.waitTimeoutSeconds = waitTimeoutSeconds_;
                     if (cli_->hasExplicitDataDir())
                         aopts.explicitDataDir = cli_->getDataPath();
@@ -659,6 +772,10 @@ public:
                     aopts.backoffMs = daemonBackoffMs_;
                     aopts.verify = verify_;
                     aopts.noGitignore = noGitignore_;
+                    aopts.ttlSeconds = parsedTtlSeconds;
+                    if (!effectiveExpectHash.empty()) {
+                        aopts.expectHash = effectiveExpectHash;
+                    }
                     return aopts;
                 };
 
@@ -703,7 +820,8 @@ public:
                             spdlog::warn("Daemon add failed for file '{}': {}",
                                          singleFiles[i].string(), msg);
                             resumeProgress();
-                            const auto renderedErr = Error{err.code, msg};
+                            auto renderedErr = Error{err.code, msg};
+                            renderedErr.detailsJson = err.detailsJson;
                             daemonFailures.emplace_back(singleFiles[i], renderedErr);
                             if (cli_->getJsonOutput()) {
                                 recordJsonFailure(singleFiles[i], renderedErr);
@@ -738,10 +856,13 @@ public:
                             totalSkipped += result.value().documentsSkipped;
                             render(result.value(), std::filesystem::path("-"));
                             successfulRequests++;
-                        } else if (auto appContext = cli_->getAppContext()) {
+                        } else if (result.error().code != ErrorCode::Conflict &&
+                                   result.error().code != ErrorCode::InvalidArgument &&
+                                   cli_->getAppContext()) {
                             // Socket-only client builds cannot fall back to embedded daemon mode.
                             // Stdin is already buffered here, so preserve `yams add -` usability by
                             // storing through local services when daemon IPC is unavailable.
+                            auto appContext = cli_->getAppContext();
                             app::services::StoreDocumentRequest req;
                             req.content = aopts.content;
                             req.name = aopts.name.empty() ? "stdin" : aopts.name;
@@ -753,6 +874,10 @@ public:
                             req.sessionId = getActiveSessionId(cli_, bypassSession_);
                             req.mimeType = mimeType_;
                             req.disableAutoMime = disableAutoMime_;
+                            req.ttlSeconds = parsedTtlSeconds;
+                            if (!effectiveExpectHash.empty()) {
+                                req.expectHash = effectiveExpectHash;
+                            }
                             for (const auto& [key, value] : aopts.metadata) {
                                 req.metadata[key] = value;
                             }
@@ -769,6 +894,10 @@ public:
                                     jsonResults.push_back(json{{"path", "-"},
                                                                {"hash", local.value().hash},
                                                                {"success", true}});
+                                } else if (hashOnly_) {
+                                    if (!local.value().hash.empty()) {
+                                        std::cout << local.value().hash << '\n';
+                                    }
                                 } else {
                                     std::cout
                                         << "Added document: " << local.value().hash.substr(0, 16)
@@ -785,7 +914,8 @@ public:
                         } else {
                             const auto err = result.error();
                             const auto msg = scrubDaemonLoadMessage(err.message);
-                            const auto renderedErr = Error{err.code, msg};
+                            auto renderedErr = Error{err.code, msg};
+                            renderedErr.detailsJson = err.detailsJson;
                             daemonFailures.emplace_back(std::filesystem::path("-"), renderedErr);
                             if (cli_->getJsonOutput()) {
                                 recordJsonFailure(std::filesystem::path("-"), renderedErr);
@@ -821,7 +951,8 @@ public:
                             spdlog::warn("Daemon add failed for directory '{}': {}",
                                          dirPaths[i].string(), msg);
                             resumeProgress();
-                            const auto renderedErr = Error{err.code, msg};
+                            auto renderedErr = Error{err.code, msg};
+                            renderedErr.detailsJson = err.detailsJson;
                             daemonFailures.emplace_back(dirPaths[i], renderedErr);
                             if (cli_->getJsonOutput()) {
                                 recordJsonFailure(dirPaths[i], renderedErr);
@@ -837,15 +968,13 @@ public:
                 const size_t daemonRequestsAttempted = successfulRequests + daemonFailures.size();
                 if (daemonRequestsAttempted > 0) {
                     if (cli_->getJsonOutput()) {
-                        json output;
-                        output["results"] = std::move(jsonResults);
-                        output["summary"] = json{{"added", totalAdded},
-                                                 {"updated", totalUpdated},
-                                                 {"skipped", totalSkipped},
-                                                 {"queued", totalQueued},
-                                                 {"failed", daemonFailures.size()}};
-                        std::cout << output.dump(2) << std::endl;
-                    } else {
+                        emitAddJsonOutput(std::move(jsonResults),
+                                          json{{"added", totalAdded},
+                                               {"updated", totalUpdated},
+                                               {"skipped", totalSkipped},
+                                               {"queued", totalQueued},
+                                               {"failed", daemonFailures.size()}});
+                    } else if (!hashOnly_) {
                         if (totalAdded == 0 && totalUpdated == 0 && totalSkipped == 0 &&
                             totalQueued > 0) {
                             std::cout << "Summary: queued=" << totalQueued
@@ -868,7 +997,9 @@ public:
                     const auto& [failedPath, failure] = daemonFailures.front();
                     std::ostringstream oss;
                     oss << "Failed to add '" << failedPath.string() << "': " << failure.message;
-                    co_return Error{failure.code, oss.str()};
+                    Error outErr{failure.code, oss.str()};
+                    outErr.detailsJson = failure.detailsJson;
+                    co_return outErr;
                 }
 
                 if (daemonRequestsAttempted > 0) {
@@ -885,6 +1016,29 @@ public:
     }
 
 private:
+    static json makeAddFailureJson(const std::string& pathStr, const yams::Error& err) {
+        json item{{"path", pathStr},
+                  {"success", false},
+                  {"error", err.message},
+                  {"code", static_cast<int>(err.code)}};
+        if (err.code == ErrorCode::Conflict && err.detailsJson.has_value() &&
+            !err.detailsJson->empty()) {
+            const auto parsed = json::parse(*err.detailsJson, nullptr, false);
+            if (parsed.is_object()) {
+                if (parsed.contains("current_hash")) {
+                    item["current_hash"] = parsed["current_hash"];
+                }
+                if (parsed.contains("current_version")) {
+                    item["current_version"] = parsed["current_version"];
+                }
+                if (parsed.contains("current_metadata")) {
+                    item["current_metadata"] = parsed["current_metadata"];
+                }
+            }
+        }
+        return item;
+    }
+
     boost::asio::awaitable<Result<void>> executeChanged() {
         if (!targetPaths_.empty() || !legacyTargetPath_.empty() || !documentName_.empty())
             co_return Error{
@@ -955,6 +1109,9 @@ private:
                 co_return Error{ErrorCode::InvalidState,
                                 "Changed-file ingestion was queued, not committed; check status "
                                 "--repo before retrying"};
+            if (hashOnly_ && !cli_->getJsonOutput()) {
+                std::cout << result.value().hash << '\n';
+            }
             ++added;
         }
         // Retire only missing snapshot locations. The distinct operation fails closed on
@@ -982,7 +1139,7 @@ private:
                               {"removed", removed}}
                              .dump()
                       << '\n';
-        } else {
+        } else if (!hashOnly_) {
             std::cout << "Changed index: " << added << " added/updated, " << removed
                       << " removed (worktree=" << files.worktree << ", branch=" << files.branch
                       << ")\n";
@@ -1043,10 +1200,7 @@ private:
                                                    {"hash", r.value().hash}});
                     } else {
                         ++failed;
-                        jsonResults.push_back(json{{"path", "-"},
-                                                   {"success", false},
-                                                   {"error", r.error().message},
-                                                   {"code", static_cast<int>(r.error().code)}});
+                        jsonResults.push_back(makeAddFailureJson("-", r.error()));
                     }
                     continue;
                 }
@@ -1087,10 +1241,7 @@ private:
                                  {"filesFailed", r.value().filesFailed + indexFailures}});
                     } else {
                         ++failed;
-                        jsonResults.push_back(json{{"path", p.string()},
-                                                   {"success", false},
-                                                   {"error", r.error().message},
-                                                   {"code", static_cast<int>(r.error().code)}});
+                        jsonResults.push_back(makeAddFailureJson(p.string(), r.error()));
                     }
                     continue;
                 }
@@ -1100,11 +1251,7 @@ private:
                     auto indexResult = lightIndexForLocalSearch(*appContext, r.value().hash);
                     if (!indexResult) {
                         ++failed;
-                        jsonResults.push_back(
-                            json{{"path", p.string()},
-                                 {"success", false},
-                                 {"error", indexResult.error().message},
-                                 {"code", static_cast<int>(indexResult.error().code)}});
+                        jsonResults.push_back(makeAddFailureJson(p.string(), indexResult.error()));
                         continue;
                     }
                     ++added;
@@ -1116,21 +1263,101 @@ private:
                                                {"hash", r.value().hash}});
                 } else {
                     ++failed;
-                    jsonResults.push_back(json{{"path", p.string()},
-                                               {"success", false},
-                                               {"error", r.error().message},
-                                               {"code", static_cast<int>(r.error().code)}});
+                    jsonResults.push_back(makeAddFailureJson(p.string(), r.error()));
                 }
             }
 
-            json output;
-            output["results"] = std::move(jsonResults);
-            output["summary"] = json{{"added", added},
-                                     {"updated", 0},
-                                     {"skipped", skipped},
-                                     {"queued", 0},
-                                     {"failed", failed}};
-            std::cout << output.dump(2) << std::endl;
+            emitAddJsonOutput(std::move(jsonResults), json{{"added", added},
+                                                           {"updated", 0},
+                                                           {"skipped", skipped},
+                                                           {"queued", 0},
+                                                           {"failed", failed}});
+            return Result<void>();
+        }
+
+        if (hashOnly_) {
+            std::size_t failed = 0;
+            std::string firstError;
+            for (const auto& p : paths) {
+                if (p.string() == "-") {
+                    auto r = storeFromStdinWithServicesRaw(*appContext);
+                    if (!r) {
+                        ++failed;
+                        if (firstError.empty()) {
+                            firstError = r.error().message;
+                        }
+                        continue;
+                    }
+                    auto indexResult = lightIndexForLocalSearch(*appContext, r.value().hash);
+                    if (!indexResult) {
+                        ++failed;
+                        if (firstError.empty()) {
+                            firstError = indexResult.error().message;
+                        }
+                        continue;
+                    }
+                    if (!r.value().hash.empty()) {
+                        std::cout << r.value().hash << '\n';
+                    }
+                    continue;
+                }
+                if (!std::filesystem::exists(p)) {
+                    ++failed;
+                    if (firstError.empty()) {
+                        firstError = "Path not found: " + p.string();
+                    }
+                    continue;
+                }
+                if (std::filesystem::is_directory(p)) {
+                    auto r = storeDirectoryWithServicesRaw(*appContext, p);
+                    if (!r) {
+                        ++failed;
+                        if (firstError.empty()) {
+                            firstError = r.error().message;
+                        }
+                        continue;
+                    }
+                    failed += r.value().filesFailed;
+                    for (const auto& file : r.value().results) {
+                        if (file.success && !file.hash.empty()) {
+                            auto indexResult = lightIndexForLocalSearch(*appContext, file.hash);
+                            if (!indexResult) {
+                                ++failed;
+                                if (firstError.empty()) {
+                                    firstError = indexResult.error().message;
+                                }
+                                continue;
+                            }
+                            std::cout << file.hash << '\n';
+                        }
+                    }
+                    continue;
+                }
+                auto r = storeFileWithServicesRaw(*appContext, p);
+                if (!r) {
+                    ++failed;
+                    if (firstError.empty()) {
+                        firstError = r.error().message;
+                    }
+                    continue;
+                }
+                auto indexResult = lightIndexForLocalSearch(*appContext, r.value().hash);
+                if (!indexResult) {
+                    ++failed;
+                    if (firstError.empty()) {
+                        firstError = indexResult.error().message;
+                    }
+                    continue;
+                }
+                if (!r.value().hash.empty()) {
+                    std::cout << r.value().hash << '\n';
+                }
+            }
+            if (failed > 0) {
+                return Error{ErrorCode::IOError, firstError.empty()
+                                                     ? "Failed to add one or more documents"
+                                                     : firstError};
+            }
             return Result<void>();
         }
 
@@ -1305,20 +1532,35 @@ private:
         req.snapshotLabel = snapshotLabel_;
         req.sessionId = getActiveSessionId(cli_, bypassSession_);
 
-        // Parse metadata key=value pairs
-        for (const auto& kv : metadata_) {
-            auto pos = kv.find('=');
-            if (pos != std::string::npos) {
-                std::string key = kv.substr(0, pos);
-                std::string value = kv.substr(pos + 1);
-                req.metadata[key] = value;
-            }
+        // Parse metadata key=value pairs using shared comma-aware parser
+        auto parsedMeta = sanitizeMetadata(metadata_);
+        if (!parsedMeta) {
+            return parsedMeta.error();
+        }
+        for (const auto& [key, value] : parsedMeta.value()) {
+            req.metadata[key] = value;
         }
 
         if (!mimeType_.empty()) {
             req.mimeType = mimeType_;
         }
         req.disableAutoMime = disableAutoMime_;
+        if (!ttlRaw_.empty()) {
+            auto ttlRes = parseTtlDurationSeconds(ttlRaw_);
+            if (!ttlRes) {
+                return ttlRes.error();
+            }
+            req.ttlSeconds = ttlRes.value();
+        }
+        if (ifNotExists_ && !expectHash_.empty()) {
+            return Error{ErrorCode::InvalidArgument,
+                         "--if-not-exists and --expect-hash are mutually exclusive"};
+        }
+        if (ifNotExists_) {
+            req.expectHash = "none";
+        } else if (!expectHash_.empty()) {
+            req.expectHash = yams::common::trimCopy(expectHash_);
+        }
 
         return documentService->store(req);
     }
@@ -1356,20 +1598,35 @@ private:
         req.snapshotLabel = snapshotLabel_;
         req.sessionId = getActiveSessionId(cli_, bypassSession_);
 
-        // Parse metadata key=value pairs
-        for (const auto& kv : metadata_) {
-            auto pos = kv.find('=');
-            if (pos != std::string::npos) {
-                std::string key = kv.substr(0, pos);
-                std::string value = kv.substr(pos + 1);
-                req.metadata[key] = value;
-            }
+        // Parse metadata key=value pairs using shared comma-aware parser
+        auto parsedMeta = sanitizeMetadata(metadata_);
+        if (!parsedMeta) {
+            return parsedMeta.error();
+        }
+        for (const auto& [key, value] : parsedMeta.value()) {
+            req.metadata[key] = value;
         }
 
         if (!mimeType_.empty()) {
             req.mimeType = mimeType_;
         }
         req.disableAutoMime = disableAutoMime_;
+        if (!ttlRaw_.empty()) {
+            auto ttlRes = parseTtlDurationSeconds(ttlRaw_);
+            if (!ttlRes) {
+                return ttlRes.error();
+            }
+            req.ttlSeconds = ttlRes.value();
+        }
+        if (ifNotExists_ && !expectHash_.empty()) {
+            return Error{ErrorCode::InvalidArgument,
+                         "--if-not-exists and --expect-hash are mutually exclusive"};
+        }
+        if (ifNotExists_) {
+            req.expectHash = "none";
+        } else if (!expectHash_.empty()) {
+            req.expectHash = yams::common::trimCopy(expectHash_);
+        }
 
         return documentService->store(req);
     }
@@ -1452,14 +1709,13 @@ private:
         // Session-isolated memory (PBI-082): tag documents with active session
         req.sessionId = getActiveSessionId(cli_, bypassSession_);
 
-        // Parse metadata key=value pairs
-        for (const auto& kv : metadata_) {
-            auto pos = kv.find('=');
-            if (pos != std::string::npos) {
-                std::string key = kv.substr(0, pos);
-                std::string value = kv.substr(pos + 1);
-                req.metadata[key] = value;
-            }
+        // Parse metadata key=value pairs using shared comma-aware parser
+        auto parsedMeta = sanitizeMetadata(metadata_);
+        if (!parsedMeta) {
+            return parsedMeta.error();
+        }
+        for (const auto& [key, value] : parsedMeta.value()) {
+            req.metadata[key] = value;
         }
 
         return indexingService->addDirectory(req);
@@ -1516,6 +1772,13 @@ private:
 
     // Session isolation options (PBI-082)
     bool bypassSession_ = false;
+
+    // Scratchpad / TTL / CAS options
+    std::string ttlRaw_;
+    std::string expectHash_;
+    bool ifNotExists_ = false;
+    std::string format_ = "text";
+    bool hashOnly_ = false;
 
     // Daemon interaction controls
     int daemonTimeoutMs_ = 5000; // Raised automatically for --sync / wait-for-processing paths

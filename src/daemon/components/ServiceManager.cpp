@@ -657,14 +657,24 @@ ServiceManager::ServiceManager(const DaemonConfig& config, StateComponent& state
             checkpointDeps.vectorSystemManager = vectorSystemManager_.get();
             checkpointDeps.vectorIndexCoordinator = vectorIndexCoordinator_.get();
             checkpointDeps.state = &state_;
-            if (auto metadataRepository = getMetadataRepo()) {
-                checkpointDeps.checkpointWal = [metadataRepository]() {
-                    return metadataRepository->checkpointWal();
-                };
-                checkpointDeps.checkpointWalTruncate = [metadataRepository]() {
-                    return metadataRepository->checkpointWalTruncate();
-                };
-            }
+            // Resolve MetadataRepository dynamically on each checkpoint tick/shutdown because
+            // initializeMetadataDatabaseAt() populates databaseManager_ after construction.
+            // Lifetime: ServiceManager::shutdown() stops CheckpointManager (Phase 3.6) before
+            // tearing down databaseManager_.
+            checkpointDeps.checkpointWal = [this]() -> Result<void> {
+                auto metadataRepository = getMetadataRepo();
+                if (!metadataRepository) {
+                    return {};
+                }
+                return metadataRepository->checkpointWal();
+            };
+            checkpointDeps.checkpointWalTruncate = [this]() -> Result<void> {
+                auto metadataRepository = getMetadataRepo();
+                if (!metadataRepository) {
+                    return {};
+                }
+                return metadataRepository->checkpointWalTruncate();
+            };
             checkpointDeps.executor = workCoordinator_->getExecutor();
             checkpointDeps.stopRequested = std::make_shared<std::atomic<bool>>(false);
 
@@ -1156,7 +1166,9 @@ void ServiceManager::quiesceServicesBeforeWorkerShutdown(
         try {
             requestExecutor_->stop();
             requestExecutor_->join();
-            requestExecutor_.reset();
+            // Keep the stopped io_context alive until Phase 5 joins WorkCoordinator so any
+            // in-flight offload_to_worker() job posting its completion back to requestExecutor_
+            // cannot dereference a destroyed scheduler.
             spdlog::info("[ServiceManager] Phase 3.5: Request executor stopped");
         } catch (const std::exception& e) {
             spdlog::warn("[ServiceManager] Phase 3.5: Request executor stop failed: {}", e.what());
@@ -1168,6 +1180,22 @@ void ServiceManager::quiesceServicesBeforeWorkerShutdown(
         checkpointManager_->stop();
         checkpointManagerHold.swap(checkpointManager_);
         spdlog::info("[ServiceManager] Phase 3.6: CheckpointManager stopped");
+    }
+
+    // Stop producer (IngestService) before consumer (PostIngestQueue -> EmbeddingService)
+    // so in-flight store batches finish enqueuing post-ingest work before the queue tears down.
+    spdlog::info("[ServiceManager] Phase 3.6.2: Quiescing ingest service");
+    if (ingestService_) {
+        try {
+            ingestService_->stop();
+            ingestService_.reset();
+            spdlog::info("[ServiceManager] Phase 3.6.2: Ingest service quiesced");
+        } catch (const std::exception& e) {
+            spdlog::warn("[ServiceManager] Phase 3.6.2: IngestService quiesce failed: {}",
+                         e.what());
+        }
+    } else {
+        spdlog::info("[ServiceManager] Phase 3.6.2: No ingest service to quiesce");
     }
 
     spdlog::info("[ServiceManager] Phase 3.6.5: Quiescing post-ingest queue");
@@ -1208,19 +1236,6 @@ void ServiceManager::quiesceServicesBeforeWorkerShutdown(
         }
     } else {
         spdlog::info("[ServiceManager] Phase 3.7: No embedding service to quiesce");
-    }
-
-    spdlog::info("[ServiceManager] Phase 3.8: Quiescing ingest service");
-    if (ingestService_) {
-        try {
-            ingestService_->stop();
-            ingestService_.reset();
-            spdlog::info("[ServiceManager] Phase 3.8: Ingest service quiesced");
-        } catch (const std::exception& e) {
-            spdlog::warn("[ServiceManager] Phase 3.8: IngestService quiesce failed: {}", e.what());
-        }
-    } else {
-        spdlog::info("[ServiceManager] Phase 3.8: No ingest service to quiesce");
     }
 
     spdlog::info("[ServiceManager] Phase 3.9: Stopping blocking I/O pool");
@@ -1328,6 +1343,20 @@ void ServiceManager::stopWorkCoordinatorForShutdown(
     if (checkpointManagerHold) {
         checkpointManagerHold.reset();
         spdlog::info("[ServiceManager] Phase 5.1: CheckpointManager destroyed");
+    }
+
+    if (requestExecutor_) {
+        if (workersQuiesced) {
+            requestExecutor_.reset();
+            spdlog::info("[ServiceManager] Phase 5.2: Request executor destroyed");
+        } else {
+            // Abandoned workers may still complete offload_to_worker() callbacks that
+            // reference requestExecutor_. Intentionally park/leak the stopped executor
+            // until process exit so a late completion cannot use-after-free it.
+            [[maybe_unused]] auto* leaked = requestExecutor_.release();
+            spdlog::warn("[ServiceManager] Phase 5.2: Keeping RequestExecutor alive until process "
+                         "exit because WorkCoordinator workers did not quiesce");
+        }
     }
 }
 
@@ -2353,6 +2382,11 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
                     spdlog::debug(
                         "[ServiceManager] PostIngestQueue drained, signaling SearchEngineManager");
                     searchEngineManager_.signalIndexingDrained();
+                });
+                piq->setLexicalDeltaCommittedCallback([this](std::size_t completedDocs) {
+                    if (completedDocs > 0) {
+                        searchEngineManager_.noteLexicalDeltaPublished(completedDocs);
+                    }
                 });
             }
         }

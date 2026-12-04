@@ -16,10 +16,10 @@
 #include <yams/cli/command.h>
 #include <yams/cli/content_slice_options.h>
 #include <yams/cli/daemon_helpers.h>
+#include <yams/cli/result_helpers.h>
 #include <yams/cli/time_filters.h>
 #include <yams/cli/time_parser.h>
 #include <yams/cli/ui_helpers.hpp>
-#include <yams/cli/result_helpers.h>
 #include <yams/cli/yams_cli.h>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/compressor_interface.h>
@@ -65,9 +65,11 @@ public:
         positional->type_name("HASH|PATH");
         group->add_option("--name", name_, "Name of the document to retrieve (explicit flag form)")
             ->excludes(positional);
-        group->add_option("--hash", hash_, "Hash of the document to retrieve (explicit flag form)")
-            ->excludes(positional)
-            ->excludes("--name");
+        auto* hashOpt = group
+                            ->add_option("--hash", hash_,
+                                         "Hash of the document to retrieve (explicit flag form)")
+                            ->excludes(positional)
+                            ->excludes("--name");
 
         // File type filters
         group->add_option("--type", fileType_,
@@ -100,11 +102,22 @@ public:
             ->default_val(262144)
             ->check(CLI::PositiveNumber);
         cmd->add_flag("-v,--verbose", verbose_, "Enable verbose output");
-        cmd->add_flag("--latest", getLatest_,
-                      "Get the most recently indexed matching document (default when multiple "
-                      "matches exist)");
-        cmd->add_flag("--oldest", getOldest_, "Get the oldest indexed matching document")
-            ->excludes("--latest");
+        cmd->add_option("--format", format_, "Output format: text, json")
+            ->default_val("text")
+            ->check(CLI::IsMember({"text", "json"}));
+        auto* latestOpt =
+            cmd->add_flag("--latest", getLatest_,
+                          "Get the most recently indexed matching document (default when multiple "
+                          "matches exist)");
+        auto* oldestOpt =
+            cmd->add_flag("--oldest", getOldest_, "Get the oldest indexed matching document")
+                ->excludes(latestOpt);
+        cmd->add_option("--version", version_,
+                        "Get a specific 1-based version number of a named document")
+            ->check(CLI::PositiveNumber)
+            ->excludes(latestOpt)
+            ->excludes(oldestOpt)
+            ->excludes(hashOpt);
 
         // Text extraction options
         cmd->add_flag("--raw", raw_, "Output raw content without text extraction");
@@ -118,6 +131,9 @@ public:
             ->check(CLI::Range(1, 5));
 
         cmd->callback([this]() {
+            if (format_ == "json" && cli_) {
+                cli_->setJsonOutput(true);
+            }
             auto result = execute();
             if (!result)
                 failCommand(result.error());
@@ -138,13 +154,25 @@ public:
                 } else {
                     name_ = target_;
                     if (!name_.empty() && name_[0] != '/' && !isValidHashPrefix(name_)) {
-                        try {
-                            name_ = std::filesystem::weakly_canonical(name_).string();
-                        } catch (const std::filesystem::filesystem_error& e) {
-                            spdlog::debug("get: treating selector as a name: {}", e.what());
+                        std::error_code ec;
+                        if (std::filesystem::exists(name_, ec) && !ec) {
+                            try {
+                                name_ = std::filesystem::weakly_canonical(name_).string();
+                            } catch (const std::filesystem::filesystem_error& e) {
+                                spdlog::debug("get: treating selector as a name: {}", e.what());
+                            }
                         }
                     }
                 }
+            }
+
+            if (version_ > 0 && !hash_.empty()) {
+                return Error{ErrorCode::InvalidArgument,
+                             "--version cannot be combined with a hash selector"};
+            }
+            if (version_ > 0 && name_.empty()) {
+                return Error{ErrorCode::InvalidArgument,
+                             "--version requires a document name or path"};
             }
 
             // Validate hash format if provided (prevent paths being used as hashes)
@@ -264,6 +292,7 @@ public:
             // Selection options
             dreq.latest = getLatest_;
             dreq.oldest = getOldest_;
+            dreq.version = version_;
 
             // Output options
             // JSON output is written by the renderer, not as raw bytes by the service.
@@ -396,7 +425,7 @@ public:
             };
 
             // If name-based retrieval was requested, prefer smart name resolution first
-            if (!name_.empty() && !resolvedHash) {
+            if (!name_.empty() && !resolvedHash && version_ == 0) {
                 auto smart = rsvc.getByNameSmart(name_, /*oldest*/ getOldest_,
                                                  /*includeContent*/ !metadataOnly_,
                                                  /*useSession*/ false, std::string{}, ropts);
@@ -1109,9 +1138,11 @@ private:
     std::string name_;
     std::string target_;
     std::filesystem::path outputPath_;
+    std::string format_ = "text";
     bool verbose_ = false;
     bool getLatest_ = false;
     bool getOldest_ = false;
+    uint64_t version_ = 0;
 
     // File type filters
     std::string fileType_;

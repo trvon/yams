@@ -9,6 +9,7 @@
 #include <yams/metadata/metadata_repository.h>
 #include <yams/profiling.h>
 
+#include "content_codec.hpp"
 #include "crud_ops.hpp"
 #include "transaction_helpers.hpp"
 
@@ -38,6 +39,48 @@ Result<bool> mutateContent(Database& db, int64_t documentId, Mutation&& mutation
     return wasReady && !isReady;
 }
 
+// A same-length tail edit past byte 2048 on a legacy (content_encoding = 0) row transitioning
+// to content_encoding = 1 can match the v52 trigger's backfill-preservation guard. Explicitly
+// invalidate both embedding tables when the existing legacy plain text differs from the new text.
+Result<void> invalidateLegacyPlainContentChange(Database& db, int64_t documentId,
+                                                std::string_view newFullText,
+                                                std::string_view extractionMethod,
+                                                std::string_view language) {
+    YAMS_TRY_UNWRAP(derivationStmt, db.prepareCached(R"(
+        UPDATE document_embedding_derivations
+        SET generation = lower(hex(randomblob(16))), completed = 0
+        WHERE document_id = ?
+          AND EXISTS (
+            SELECT 1 FROM document_content
+            WHERE document_id = document_embedding_derivations.document_id
+              AND content_encoding = 0
+              AND (content_text IS NOT ? OR extraction_method IS NOT ? OR language IS NOT ?)
+          )
+    )"));
+    YAMS_TRY(derivationStmt->bind(1, documentId));
+    YAMS_TRY(derivationStmt->bind(2, newFullText));
+    YAMS_TRY(derivationStmt->bind(3, extractionMethod));
+    YAMS_TRY(derivationStmt->bind(4, language));
+    YAMS_TRY(derivationStmt->execute());
+
+    YAMS_TRY_UNWRAP(readinessStmt, db.prepareCached(R"(
+        UPDATE document_embeddings_status
+        SET has_embedding = 0, model_id = NULL, updated_at = unixepoch()
+        WHERE document_id = ? AND has_embedding = 1
+          AND EXISTS (
+            SELECT 1 FROM document_content
+            WHERE document_id = document_embeddings_status.document_id
+              AND content_encoding = 0
+              AND (content_text IS NOT ? OR extraction_method IS NOT ? OR language IS NOT ?)
+          )
+    )"));
+    YAMS_TRY(readinessStmt->bind(1, documentId));
+    YAMS_TRY(readinessStmt->bind(2, newFullText));
+    YAMS_TRY(readinessStmt->bind(3, extractionMethod));
+    YAMS_TRY(readinessStmt->bind(4, language));
+    return readinessStmt->execute();
+}
+
 } // namespace
 
 // Content operations
@@ -45,13 +88,41 @@ Result<void> MetadataRepository::insertContent(const DocumentContent& content) {
     YAMS_ZONE_SCOPED_N("MetadataRepo::insertContent");
     YAMS_PLOT("metadata_repo::insert_content_bytes",
               static_cast<int64_t>(content.contentText.size()));
+    std::string sanitizedText = common::sanitizeUtf8(content.contentText);
+    const int64_t contentLength = static_cast<int64_t>(sanitizedText.length());
+    const auto encoded = repository::encodeContentForStorage(sanitizedText);
     auto result = executeWriteQuery<bool>([&](Database& db) -> Result<bool> {
-        DocumentContent sanitized = content;
-        sanitized.contentText = common::sanitizeUtf8(content.contentText);
-        sanitized.contentLength = static_cast<int64_t>(sanitized.contentText.length());
-        return mutateContent(db, content.documentId, [&]() {
-            repository::CrudOps<DocumentContent> ops;
-            return ops.upsertOnConflict(db, sanitized, "document_id");
+        return mutateContent(db, content.documentId, [&]() -> Result<void> {
+            if (encoded.encoding != repository::kContentEncodingPlain) {
+                YAMS_TRY(invalidateLegacyPlainContentChange(db, content.documentId, sanitizedText,
+                                                            content.extractionMethod,
+                                                            content.language));
+            }
+            YAMS_TRY_UNWRAP(stmt, db.prepareCached(R"(
+                INSERT INTO document_content (
+                    document_id, content_text, content_length,
+                    extraction_method, language, content_blob, content_encoding
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(document_id) DO UPDATE SET
+                    content_text = excluded.content_text,
+                    content_length = excluded.content_length,
+                    extraction_method = excluded.extraction_method,
+                    language = excluded.language,
+                    content_blob = excluded.content_blob,
+                    content_encoding = excluded.content_encoding
+            )"));
+            YAMS_TRY(stmt->bind(1, content.documentId));
+            YAMS_TRY(stmt->bind(2, encoded.contentText));
+            YAMS_TRY(stmt->bind(3, contentLength));
+            YAMS_TRY(stmt->bind(4, content.extractionMethod));
+            YAMS_TRY(stmt->bind(5, content.language));
+            if (encoded.contentBlob.empty()) {
+                YAMS_TRY(stmt->bind(6, nullptr));
+            } else {
+                YAMS_TRY(stmt->bind(6, std::span<const std::byte>(encoded.contentBlob)));
+            }
+            YAMS_TRY(stmt->bind(7, encoded.encoding));
+            return stmt->execute();
         });
     });
     if (!result) {
@@ -68,8 +139,34 @@ Result<std::optional<DocumentContent>> MetadataRepository::getContent(int64_t do
     YAMS_ZONE_SCOPED_N("MetadataRepo::getContent");
     auto result = executeReadQuery<std::optional<DocumentContent>>(
         [&](Database& db) -> Result<std::optional<DocumentContent>> {
-            repository::CrudOps<DocumentContent> ops;
-            return ops.getById(db, documentId);
+            YAMS_TRY_UNWRAP(stmt, db.prepareCached(R"(
+                SELECT document_id, content_text, content_length,
+                       extraction_method, language, content_blob, content_encoding
+                FROM document_content
+                WHERE document_id = ?
+            )"));
+            YAMS_TRY(stmt->bind(1, documentId));
+            YAMS_TRY_UNWRAP(hasRow, stmt->step());
+            if (!hasRow) {
+                return std::optional<DocumentContent>{};
+            }
+
+            DocumentContent content;
+            content.documentId = stmt->getInt64(0);
+            std::string storedText = stmt->getString(1);
+            content.contentLength = stmt->getInt64(2);
+            content.extractionMethod = stmt->getString(3);
+            content.language = stmt->getString(4);
+            const int encoding = stmt->getInt(6);
+            if (encoding != repository::kContentEncodingPlain) {
+                const auto blob = stmt->getBlob(5);
+                YAMS_TRY_UNWRAP(decoded,
+                                repository::decodeContentFromStorage(storedText, blob, encoding));
+                content.contentText = std::move(decoded);
+            } else {
+                content.contentText = std::move(storedText);
+            }
+            return std::optional<DocumentContent>{std::move(content)};
         });
     if (result && result.value().has_value()) {
         YAMS_PLOT("metadata_repo::get_content_bytes",
@@ -120,13 +217,38 @@ Result<void> MetadataRepository::updateContent(const DocumentContent& content) {
     YAMS_ZONE_SCOPED_N("MetadataRepo::updateContent");
     YAMS_PLOT("metadata_repo::update_content_bytes",
               static_cast<int64_t>(content.contentText.size()));
+    std::string sanitizedText = common::sanitizeUtf8(content.contentText);
+    const int64_t contentLength = static_cast<int64_t>(sanitizedText.length());
+    const auto encoded = repository::encodeContentForStorage(sanitizedText);
     auto result = executeWriteQuery<bool>([&](Database& db) -> Result<bool> {
-        DocumentContent sanitized = content;
-        sanitized.contentText = common::sanitizeUtf8(content.contentText);
-        sanitized.contentLength = static_cast<int64_t>(sanitized.contentText.length());
-        return mutateContent(db, content.documentId, [&]() {
-            repository::CrudOps<DocumentContent> ops;
-            return ops.update(db, sanitized);
+        return mutateContent(db, content.documentId, [&]() -> Result<void> {
+            if (encoded.encoding != repository::kContentEncodingPlain) {
+                YAMS_TRY(invalidateLegacyPlainContentChange(db, content.documentId, sanitizedText,
+                                                            content.extractionMethod,
+                                                            content.language));
+            }
+            YAMS_TRY_UNWRAP(stmt, db.prepareCached(R"(
+                UPDATE document_content
+                SET content_text = ?,
+                    content_length = ?,
+                    extraction_method = ?,
+                    language = ?,
+                    content_blob = ?,
+                    content_encoding = ?
+                WHERE document_id = ?
+            )"));
+            YAMS_TRY(stmt->bind(1, encoded.contentText));
+            YAMS_TRY(stmt->bind(2, contentLength));
+            YAMS_TRY(stmt->bind(3, content.extractionMethod));
+            YAMS_TRY(stmt->bind(4, content.language));
+            if (encoded.contentBlob.empty()) {
+                YAMS_TRY(stmt->bind(5, nullptr));
+            } else {
+                YAMS_TRY(stmt->bind(5, std::span<const std::byte>(encoded.contentBlob)));
+            }
+            YAMS_TRY(stmt->bind(6, encoded.encoding));
+            YAMS_TRY(stmt->bind(7, content.documentId));
+            return stmt->execute();
         });
     });
     if (!result) {

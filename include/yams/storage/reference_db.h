@@ -61,6 +61,7 @@ public:
     int64_t lastInsertRowId() const;
     int changes() const;
     void checkpoint();
+    bool releaseMemory();
     void vacuum();
     void analyze();
     void backup(const std::filesystem::path& destPath);

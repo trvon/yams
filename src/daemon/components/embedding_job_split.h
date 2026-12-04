@@ -18,6 +18,11 @@ inline InternalEventBus::EmbedJob takeJobPrefix(InternalEventBus::EmbedJob& job,
         return std::exchange(job, {});
     }
     const auto take = std::min(std::max<std::size_t>(1, docCap), job.hashes.size());
+    if (take >= job.hashes.size()) {
+        auto full = std::exchange(job, {});
+        full.batchSize = static_cast<uint32_t>(full.hashes.size());
+        return full;
+    }
     InternalEventBus::EmbedJob split;
     split.modelName = job.modelName;
     split.skipExisting = job.skipExisting;

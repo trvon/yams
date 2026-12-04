@@ -1,3 +1,4 @@
+#include <sqlite3.h>
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <atomic>
@@ -145,28 +146,27 @@ PooledConnection::PooledConnection(std::unique_ptr<Database> db,
       generation_(generation) {}
 
 PooledConnection::~PooledConnection() {
-    if (db_ && returnFunc_ && !returned_) {
+    if (db_ && returnFunc_ && !returned_.exchange(true, std::memory_order_acq_rel)) {
         returnFunc_(this);
     }
 }
 
 PooledConnection::PooledConnection(PooledConnection&& other) noexcept
     : db_(std::move(other.db_)), returnFunc_(std::move(other.returnFunc_)),
-      lastAccessed_(other.lastAccessed_), returned_(other.returned_),
-      generation_(other.generation_) {
-    other.returned_ = true; // Prevent double return
-}
+      lastAccessed_(other.lastAccessed_),
+      returned_(other.returned_.exchange(true, std::memory_order_acq_rel)),
+      generation_(other.generation_) {}
 
 PooledConnection& PooledConnection::operator=(PooledConnection&& other) noexcept {
     if (this != &other) {
-        if (db_ && returnFunc_ && !returned_) {
+        if (db_ && returnFunc_ && !returned_.exchange(true, std::memory_order_acq_rel)) {
             returnFunc_(this);
         }
         db_ = std::move(other.db_);
         returnFunc_ = std::move(other.returnFunc_);
         lastAccessed_ = other.lastAccessed_;
-        returned_ = other.returned_;
-        other.returned_ = true;
+        returned_.store(other.returned_.exchange(true, std::memory_order_acq_rel),
+                        std::memory_order_release);
     }
     return *this;
 }
@@ -247,11 +247,13 @@ void ConnectionPool::shutdown() {
         if (conn == nullptr) {
             continue;
         }
-        conn->returned_ = true;
+        // Interrupt any running SQLite statement BEFORE setting returned_ = true while we still
+        // hold mutex_: any concurrent ~PooledConnection() observing returned_ == false will block
+        // on mutex_ in returnConnection(), keeping conn and db_ alive across interrupt().
         if (conn->db_) {
-            conn->db_->close();
-            conn->db_.reset();
+            conn->db_->interrupt();
         }
+        conn->returned_.store(true, std::memory_order_release);
     }
     leased_.clear();
 
@@ -701,6 +703,34 @@ void ConnectionPool::pruneIdleConnections() {
     }
 }
 
+std::size_t ConnectionPool::releaseIdleMemory() {
+    if (shutdown_.load(std::memory_order_acquire)) {
+        return 0;
+    }
+
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || shutdown_.load(std::memory_order_relaxed) || available_.empty()) {
+        return 0;
+    }
+
+    std::queue<std::unique_ptr<PooledConnection>> kept;
+    std::size_t released = 0;
+    while (!available_.empty()) {
+        auto conn = std::move(available_.front());
+        available_.pop();
+        if (conn && conn->isValid()) {
+            if (sqlite3* raw = (*conn)->rawHandle()) {
+                if (sqlite3_db_release_memory(raw) == SQLITE_OK) {
+                    ++released;
+                }
+            }
+        }
+        kept.push(std::move(conn));
+    }
+    available_ = std::move(kept);
+    return released;
+}
+
 Result<std::unique_ptr<Database>>
 ConnectionPool::createConnectionOutsideLock(std::unique_lock<std::mutex>& lock) {
     ++pendingCreations_;
@@ -777,11 +807,15 @@ Result<void> ConnectionPool::configureConnection(Database& db) {
     }
 
     // Additional pragmas for performance (more relaxed when running tests)
+#ifdef YAMS_TESTING
     if (!yams::config::getenv_copy("YAMS_TEST_TMPDIR").empty()) {
         db.execute("PRAGMA synchronous = OFF");
     } else {
         db.execute("PRAGMA synchronous = NORMAL");
     }
+#else
+    db.execute("PRAGMA synchronous = NORMAL");
+#endif
     db.execute("PRAGMA temp_store = MEMORY");
 
     // mmap_size: both read and write connections use mmap to leverage the OS page cache.
@@ -818,30 +852,45 @@ Result<void> ConnectionPool::configureConnection(Database& db) {
     // FTS5 inverted-index nodes and hot B-tree pages resident across long-running transactions.
     //
     // Both are overridable: YAMS_DB_CACHE_SIZE_MB (write pool), YAMS_DB_READ_CACHE_SIZE_MB.
-    int defaultCacheMB = config_.readOnly ? 32 : 256;
-    const char* envName = config_.readOnly ? "YAMS_DB_READ_CACHE_SIZE_MB" : "YAMS_DB_CACHE_SIZE_MB";
-    if (auto value = yams::config::read_env_int(envName).value; value && *value > 0) {
-        defaultCacheMB = *value;
-    }
-    // Also check the generic env var as fallback for read pool
-    if (config_.readOnly) {
-        const auto generic = yams::config::read_env_int("YAMS_DB_CACHE_SIZE_MB");
-        if (generic.value && *generic.value > 0 &&
-            !yams::config::getenv_optional("YAMS_DB_READ_CACHE_SIZE_MB").has_value()) {
-            defaultCacheMB = *generic.value;
+    if (config_.cacheSizeKb.has_value() && *config_.cacheSizeKb > 0) {
+        const long long cacheSizeKB = -static_cast<long long>(*config_.cacheSizeKb);
+        db.execute("PRAGMA cache_size = " +
+                   std::to_string(cacheSizeKB)); // nosemgrep: yams.cpp.dynamic-sql-execute
+    } else {
+        int defaultCacheMB = config_.readOnly ? 32 : 256;
+        const char* envName =
+            config_.readOnly ? "YAMS_DB_READ_CACHE_SIZE_MB" : "YAMS_DB_CACHE_SIZE_MB";
+        if (auto value = yams::config::read_env_int(envName).value; value && *value > 0) {
+            defaultCacheMB = *value;
         }
+        // Also check the generic env var as fallback for read pool
+        if (config_.readOnly) {
+            const auto generic = yams::config::read_env_int("YAMS_DB_CACHE_SIZE_MB");
+            if (generic.value && *generic.value > 0 &&
+                !yams::config::getenv_optional("YAMS_DB_READ_CACHE_SIZE_MB").has_value()) {
+                defaultCacheMB = *generic.value;
+            }
+        }
+        constexpr int kMaxCacheSizeMB = std::numeric_limits<int>::max() / 1024;
+        defaultCacheMB = std::clamp(defaultCacheMB, 1, kMaxCacheSizeMB);
+        const long long cacheSizeKB =
+            -static_cast<long long>(defaultCacheMB) * 1024LL; // negative = KiB for SQLite
+        db.execute("PRAGMA cache_size = " +
+                   std::to_string(cacheSizeKB)); // nosemgrep: yams.cpp.dynamic-sql-execute
     }
-    constexpr int kMaxCacheSizeMB = std::numeric_limits<int>::max() / 1024;
-    defaultCacheMB = std::clamp(defaultCacheMB, 1, kMaxCacheSizeMB);
-    const long long cacheSizeKB =
-        -static_cast<long long>(defaultCacheMB) * 1024LL; // negative = KiB for SQLite
-    db.execute("PRAGMA cache_size = " +
-               std::to_string(cacheSizeKB)); // nosemgrep: yams.cpp.dynamic-sql-execute
-    // Auto-checkpoint WAL after 10000 pages (≈40 MB) to prevent unbounded
-    // WAL growth during normal operation.  The default SQLite value is 1000
-    // pages; we use a larger threshold to reduce checkpoint frequency on
-    // large databases while keeping the WAL bounded and restart times short.
-    db.execute("PRAGMA wal_autocheckpoint = 10000");
+    // Auto-checkpoint WAL after 10000 pages (≈40 MB) by default to prevent unbounded
+    // WAL growth during normal operation. Callers (e.g., mobile) can override via config.
+    const int walAutocheckpoint =
+        (config_.walAutocheckpointPages.has_value() && *config_.walAutocheckpointPages >= 0)
+            ? *config_.walAutocheckpointPages
+            : 10000;
+    db.execute("PRAGMA wal_autocheckpoint = " +
+               std::to_string(walAutocheckpoint)); // nosemgrep: yams.cpp.dynamic-sql-execute
+    if (config_.journalSizeLimitBytes.has_value() && *config_.journalSizeLimitBytes >= 0) {
+        db.execute("PRAGMA journal_size_limit = " +
+                   std::to_string(
+                       *config_.journalSizeLimitBytes)); // nosemgrep: yams.cpp.dynamic-sql-execute
+    }
 
     if (sqlite_profile_trace_enabled()) {
         sqlite3_trace_v2(db.rawHandle(), SQLITE_TRACE_PROFILE, sqlite_profile_trace_callback,

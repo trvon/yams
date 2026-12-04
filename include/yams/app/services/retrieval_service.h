@@ -53,6 +53,7 @@ struct GetOptions {
     std::string indexedBefore;
     bool latest = false;
     bool oldest = false;
+    uint64_t version = 0;
     std::string outputPath;
     bool metadataOnly = false;
     uint64_t maxBytes = 0;
@@ -137,6 +138,7 @@ struct ListOptions {
     bool showDeleted = false;
     bool matchAllTags = false;
     bool matchAllMetadata = true; // AND vs OR for metadata filters
+    bool latestPerName = false;   // Collapse versions per path to current live head
 };
 
 struct GetInitOptions {

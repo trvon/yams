@@ -394,6 +394,8 @@ public:
     /// the extraction policy version. Recorded after a finished startup sweep.
     static std::string extractorFingerprint(
         const std::vector<std::shared_ptr<extraction::IContentExtractor>>& extractors);
+    /// Default grace period before an unreferenced chunk file is eligible for orphan deletion.
+    static constexpr std::chrono::seconds kDefaultOrphanChunkGracePeriod{300};
 #if defined(YAMS_TESTING)
     /// Run the orphaned knowledge-graph cleanup; returns {nodesScanned, nodesDeleted, errors}.
     std::tuple<std::uint64_t, std::uint64_t, std::uint64_t> testing_cleanOrphanedKgEntries() {
@@ -405,8 +407,10 @@ public:
         return repairDownloads(dryRun, false, {});
     }
     /// Run the orphaned-chunk cleanup (`yams repair --chunks`).
-    RepairOperationResult testing_cleanOrphanedChunks(bool dryRun) {
-        return cleanOrphanedChunks(dryRun, false, {});
+    RepairOperationResult
+    testing_cleanOrphanedChunks(bool dryRun,
+                                std::chrono::seconds minAge = std::chrono::seconds{0}) {
+        return cleanOrphanedChunks(dryRun, false, {}, minAge);
     }
     /// Run the orphaned-metadata cleanup (`yams repair --orphans`).
     RepairOperationResult testing_cleanOrphanedMetadata(bool dryRun) {
@@ -582,8 +586,9 @@ private:
     RepairOperationResult repairDownloads(bool dryRun, bool verbose, ProgressFn progress);
     RepairOperationResult rebuildPathTree(bool dryRun, const ProgressFn& progress,
                                           std::atomic<bool>* cancelRequested = nullptr);
-    RepairOperationResult cleanOrphanedChunks(bool dryRun, bool verbose,
-                                              const ProgressFn& progress);
+    RepairOperationResult
+    cleanOrphanedChunks(bool dryRun, bool verbose, const ProgressFn& progress,
+                        std::chrono::seconds minAge = kDefaultOrphanChunkGracePeriod);
     RepairOperationResult repairBlockReferences(bool dryRun, bool verbose,
                                                 const ProgressFn& progress,
                                                 std::atomic<bool>* cancelRequested = nullptr);
@@ -600,7 +605,8 @@ private:
     boost::asio::awaitable<RepairOperationResult>
     generateMissingEmbeddingsAsync(const RepairRequest& req, const ProgressFn& progress,
                                    std::atomic<bool>* cancelRequested = nullptr);
-    RepairOperationResult optimizeDatabase(bool dryRun, bool verbose, ProgressFn progress);
+    RepairOperationResult optimizeDatabase(bool dryRun, bool verbose, ProgressFn progress,
+                                           std::atomic<bool>* cancelRequested = nullptr);
 
     // ── NEW: stuck document recovery ──
     RepairOperationResult recoverStuckDocuments(const RepairRequest& req,
@@ -675,6 +681,9 @@ private:
     std::mutex activeRepairMutex_;
     std::condition_variable activeRepairCv_;
     std::uint32_t activeRepairExecutions_{0};
+    std::mutex activeScanMutex_;
+    std::condition_variable activeScanCv_;
+    std::uint32_t activeScans_{0};
 };
 
 } // namespace yams::daemon

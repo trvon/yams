@@ -19,6 +19,8 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include "../../common/test_helpers_catch2.h"
+
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 #include <boost/asio/io_context.hpp>
@@ -5521,6 +5523,62 @@ TEST_CASE("MetadataInsertWriter coalesces concurrent submits into correct per-do
     std::filesystem::remove(dbPath, ec);
 }
 
+TEST_CASE("MetadataInsertWriter submitBatch enqueues atomically into one batch and rejects after "
+          "shutdown",
+          "[metadata][batch][writer]") {
+    auto dbPath = tempDbPath("metadata_insert_writer_submit_batch_test_");
+    ConnectionPoolConfig config;
+    config.minConnections = 1;
+    config.maxConnections = 2;
+    auto pool = std::make_shared<ConnectionPool>(dbPath.string(), config);
+    REQUIRE(pool->initialize().has_value());
+    auto repo = std::make_shared<MetadataRepository>(
+        *pool, nullptr, MetadataRepository::SchemaBootstrapMode::AssumeReady);
+
+    constexpr int kDocs = 16;
+    {
+        // Zero maxDelay: atomic enqueue must still land all kDocs in a single batch.
+        MetadataInsertWriter writer(
+            repo, MetadataInsertWriter::Options{.maxBatchCount = kDocs,
+                                                .maxDelay = std::chrono::microseconds{0}});
+
+        std::vector<BatchDocumentInsert> batch;
+        batch.reserve(kDocs);
+        for (int i = 0; i < kDocs; ++i) {
+            batch.push_back(makeIndexedBatchInsert(i));
+        }
+
+        auto futures = writer.submitBatch(std::move(batch));
+        REQUIRE(futures.size() == static_cast<std::size_t>(kDocs));
+        for (auto& fut : futures) {
+            auto r = fut.get();
+            REQUIRE(r.has_value());
+            CHECK(r.value().documentId > 0);
+            CHECK(r.value().insertedNewDocument);
+        }
+
+        REQUIRE(writer.flush());
+        const auto metrics = writer.metricsSnapshot();
+        CHECK(metrics.submittedItems == kDocs);
+        CHECK(metrics.completedItems == kDocs);
+        CHECK(metrics.batches == 1);
+        CHECK(metrics.maxBatchSize == kDocs);
+
+        writer.shutdown();
+        std::vector<BatchDocumentInsert> afterShutdown;
+        afterShutdown.push_back(makeIndexedBatchInsert(kDocs));
+        auto rejected = writer.submitBatch(std::move(afterShutdown));
+        REQUIRE(rejected.size() == 1);
+        auto rejectedRes = rejected.front().get();
+        REQUIRE_FALSE(rejectedRes.has_value());
+        CHECK(rejectedRes.error().code == ErrorCode::InvalidState);
+    }
+
+    pool->shutdown();
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
+}
+
 TEST_CASE("ContentIndexWriter commits content-index chunks from concurrent submits",
           "[metadata][batch][writer][content]") {
     auto dbPath = tempDbPath("content_index_writer_test_");
@@ -5798,4 +5856,1175 @@ TEST_CASE("MetadataRepository reconcile keeps an open derivation unembedded",
     auto completed = fix.repository_->hasDocumentEmbeddingByHash(hash);
     REQUIRE(completed.has_value());
     CHECK(completed.value());
+}
+
+TEST_CASE("MetadataRepository: v49 expires_at TTL hides expired documents by default",
+          "[unit][metadata][ttl]") {
+    MetadataRepositoryFixture fix;
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+
+    auto expiredDoc = makeDocumentWithPath("/tmp/ttl/expired.md", "hash-ttl-expired");
+    expiredDoc.expiresAt = now - std::chrono::seconds(30);
+    auto expiredId = fix.repository_->insertDocumentWithMetadata(expiredDoc, {}, nullptr);
+    REQUIRE(expiredId.has_value());
+    REQUIRE(fix.repository_->recordDocumentPath(expiredDoc, expiredId.value(), {}).has_value());
+
+    auto liveDoc = makeDocumentWithPath("/tmp/ttl/live.md", "hash-ttl-live");
+    liveDoc.expiresAt = now + std::chrono::seconds(3600);
+    auto liveId = fix.repository_->insertDocumentWithMetadata(liveDoc, {}, nullptr);
+    REQUIRE(liveId.has_value());
+    REQUIRE(fix.repository_->recordDocumentPath(liveDoc, liveId.value(), {}).has_value());
+
+    auto foreverDoc = makeDocumentWithPath("/tmp/ttl/forever.md", "hash-ttl-forever");
+    auto foreverId = fix.repository_->insertDocumentWithMetadata(foreverDoc, {}, nullptr);
+    REQUIRE(foreverId.has_value());
+    REQUIRE(fix.repository_->recordDocumentPath(foreverDoc, foreverId.value(), {}).has_value());
+
+    // findDocumentByExactPath hides expired, returns live and forever
+    auto foundExpiredPath = fix.repository_->findDocumentByExactPath("/tmp/ttl/expired.md");
+    REQUIRE(foundExpiredPath.has_value());
+    CHECK_FALSE(foundExpiredPath.value().has_value());
+
+    auto foundLivePath = fix.repository_->findDocumentByExactPath("/tmp/ttl/live.md");
+    REQUIRE(foundLivePath.has_value());
+    REQUIRE(foundLivePath.value().has_value());
+    CHECK(foundLivePath.value()->sha256Hash == "hash-ttl-live");
+    REQUIRE(foundLivePath.value()->expiresAt.has_value());
+
+    auto foundForeverPath = fix.repository_->findDocumentByExactPath("/tmp/ttl/forever.md");
+    REQUIRE(foundForeverPath.has_value());
+    REQUIRE(foundForeverPath.value().has_value());
+    CHECK_FALSE(foundForeverPath.value()->expiresAt.has_value());
+
+    // getDocumentByHash hides expired, returns live
+    auto foundExpiredHash = fix.repository_->getDocumentByHash("hash-ttl-expired");
+    REQUIRE(foundExpiredHash.has_value());
+    CHECK_FALSE(foundExpiredHash.value().has_value());
+
+    auto foundLiveHash = fix.repository_->getDocumentByHash("hash-ttl-live");
+    REQUIRE(foundLiveHash.has_value());
+    REQUIRE(foundLiveHash.value().has_value());
+    CHECK(foundLiveHash.value()->id == liveId.value());
+
+    // queryDocuments hides expired by default (both raw and path-location modes)
+    for (bool usePaths : {false, true}) {
+        DocumentQueryOptions opts;
+        opts.pathPrefix = "/tmp/ttl/";
+        opts.usePathLocations = usePaths;
+        auto docs = fix.repository_->queryDocuments(opts);
+        REQUIRE(docs.has_value());
+        CHECK(docs.value().size() == 2);
+
+        opts.includeExpired = true;
+        auto allDocs = fix.repository_->queryDocuments(opts);
+        REQUIRE(allDocs.has_value());
+        CHECK(allDocs.value().size() == 3);
+    }
+}
+
+TEST_CASE("MetadataRepository: insertDocumentWithMetadataCas enforces if-not-exists and head hash",
+          "[unit][metadata][cas]") {
+    MetadataRepositoryFixture fix;
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+
+    // 1. --if-not-exists ("none") succeeds on empty path
+    auto doc1 = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-v1");
+    doc1.expiresAt = now + std::chrono::seconds(600);
+    auto id1 = fix.repository_->insertDocumentWithMetadataCas(
+        doc1, {{"owner", MetadataValue("agent-a")}}, "none");
+    REQUIRE(id1.has_value());
+
+    // 2. Second --if-not-exists conflicts and reports current hash + owner + structured head state
+    auto docConflict = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-v1b");
+    auto resConflict = fix.repository_->insertDocumentWithMetadataCas(
+        docConflict, {{"owner", MetadataValue("agent-b")}}, "none");
+    REQUIRE_FALSE(resConflict.has_value());
+    CHECK(resConflict.error().code == ErrorCode::Conflict);
+    CHECK(resConflict.error().message.find("hash-cas-v1") != std::string::npos);
+    CHECK(resConflict.error().message.find("owner=agent-a") != std::string::npos);
+    REQUIRE(resConflict.error().detailsJson.has_value());
+    {
+        const auto details = nlohmann::json::parse(*resConflict.error().detailsJson);
+        CHECK(details.at("current_hash").get<std::string>() == "hash-cas-v1");
+        CHECK(details.at("current_version").get<int64_t>() >= 1);
+        CHECK(details.at("current_metadata").at("owner").get<std::string>() == "agent-a");
+    }
+
+    // 3. Stale --expect-hash conflicts
+    auto docStale = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-stale");
+    auto resStale = fix.repository_->insertDocumentWithMetadataCas(
+        docStale, {{"owner", MetadataValue("agent-b")}}, "wrong-hash");
+    REQUIRE_FALSE(resStale.has_value());
+    CHECK(resStale.error().code == ErrorCode::Conflict);
+    REQUIRE(resStale.error().detailsJson.has_value());
+    {
+        const auto details = nlohmann::json::parse(*resStale.error().detailsJson);
+        CHECK(details.at("current_hash").get<std::string>() == "hash-cas-v1");
+        CHECK(details.at("current_metadata").at("owner").get<std::string>() == "agent-a");
+    }
+
+    // 4. Matching --expect-hash advances head
+    auto doc2 = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-v2");
+    doc2.expiresAt = now - std::chrono::seconds(5); // immediately expired
+    auto id2 = fix.repository_->insertDocumentWithMetadataCas(
+        doc2, {{"owner", MetadataValue("agent-b")}}, "hash-cas-v1");
+    REQUIRE(id2.has_value());
+
+    // 5. After head expires, --if-not-exists ("none") succeeds and reclaims the path
+    auto doc3 = makeDocumentWithPath("/tmp/cas/lease.md", "hash-cas-v3");
+    doc3.expiresAt = now + std::chrono::seconds(600);
+    auto id3 = fix.repository_->insertDocumentWithMetadataCas(
+        doc3, {{"owner", MetadataValue("agent-c")}}, "none");
+    REQUIRE(id3.has_value());
+
+    auto head = fix.repository_->findDocumentByExactPath("/tmp/cas/lease.md");
+    REQUIRE(head.has_value());
+    REQUIRE(head.value().has_value());
+    CHECK(head.value()->sha256Hash == "hash-cas-v3");
+}
+
+TEST_CASE("MetadataRepository: setMetadataBatchCas enforces expected metadata atomically",
+          "[unit][metadata][cas]") {
+    MetadataRepositoryFixture fix;
+    auto doc = makeDocumentWithPath("/tmp/cas/task.md", "hash-meta-cas-1");
+    auto id = fix.repository_->insertDocumentWithMetadata(
+        doc, {{"status", MetadataValue("open")}, {"owner", MetadataValue("agent-a")}}, nullptr);
+    REQUIRE(id.has_value());
+
+    // Matching expectations succeed
+    auto ok = fix.repository_->setMetadataBatchCas(
+        id.value(), {{"status", MetadataValue("claimed")}, {"owner", MetadataValue("agent-b")}},
+        {{"status", "open"}, {"owner", "agent-a"}});
+    REQUIRE(ok.has_value());
+
+    auto status1 = fix.repository_->getMetadata(id.value(), "status");
+    REQUIRE(status1.has_value());
+    REQUIRE(status1.value().has_value());
+    CHECK(status1.value()->asString() == "claimed");
+
+    // Mismatched expectation fails with Conflict, returns current head state, and leaves metadata
+    // unchanged
+    auto conflict = fix.repository_->setMetadataBatchCas(
+        id.value(), {{"status", MetadataValue("done")}, {"owner", MetadataValue("agent-c")}},
+        {{"status", "open"}});
+    REQUIRE_FALSE(conflict.has_value());
+    CHECK(conflict.error().code == ErrorCode::Conflict);
+    REQUIRE(conflict.error().detailsJson.has_value());
+    {
+        const auto details = nlohmann::json::parse(*conflict.error().detailsJson);
+        CHECK(details.at("current_hash").get<std::string>() == "hash-meta-cas-1");
+        CHECK(details.contains("current_version"));
+        CHECK(details.at("current_metadata").at("status").get<std::string>() == "claimed");
+        CHECK(details.at("current_metadata").at("owner").get<std::string>() == "agent-b");
+    }
+
+    auto statusAfter = fix.repository_->getMetadata(id.value(), "status");
+    REQUIRE(statusAfter.has_value());
+    REQUIRE(statusAfter.value().has_value());
+    CHECK(statusAfter.value()->asString() == "claimed");
+
+    auto ownerAfter = fix.repository_->getMetadata(id.value(), "owner");
+    REQUIRE(ownerAfter.has_value());
+    REQUIRE(ownerAfter.value().has_value());
+    CHECK(ownerAfter.value()->asString() == "agent-b");
+}
+
+TEST_CASE(
+    "MetadataRepository: currentPathsOnly collapses multiple versions per path to one live row",
+    "[unit][metadata][latest-per-name]") {
+    MetadataRepositoryFixture fix;
+    auto v1 = makeDocumentWithPath("/tmp/versions/note.md", "hash-ver-1");
+    auto id1 = fix.repository_->insertDocumentWithMetadata(v1, {}, nullptr);
+    REQUIRE(id1.has_value());
+    REQUIRE(fix.repository_->recordDocumentPath(v1, id1.value(), {}).has_value());
+
+    auto v2 = makeDocumentWithPath("/tmp/versions/note.md", "hash-ver-2");
+    auto id2 = fix.repository_->insertDocumentWithMetadata(v2, {}, nullptr);
+    REQUIRE(id2.has_value());
+    REQUIRE(fix.repository_->recordDocumentPath(v2, id2.value(), {}).has_value());
+
+    DocumentQueryOptions historyOpts;
+    historyOpts.pathPrefix = "/tmp/versions/";
+    historyOpts.usePathLocations = true;
+    historyOpts.currentPathsOnly = false;
+    auto allVersions = fix.repository_->queryDocuments(historyOpts);
+    REQUIRE(allVersions.has_value());
+    CHECK(allVersions.value().size() == 2);
+
+    DocumentQueryOptions latestOpts = historyOpts;
+    latestOpts.currentPathsOnly = true;
+    auto latestOnly = fix.repository_->queryDocuments(latestOpts);
+    REQUIRE(latestOnly.has_value());
+    REQUIRE(latestOnly.value().size() == 1);
+    CHECK(latestOnly.value()[0].sha256Hash == "hash-ver-2");
+}
+
+TEST_CASE("MetadataRepository: top-K list projection matches full ordering across path heads and "
+          "legacy rows and batches path metadata",
+          "[unit][metadata][list][topk]") {
+    MetadataRepositoryFixture fix;
+    const auto base = std::chrono::sys_seconds{std::chrono::seconds{1700000000}};
+
+    // Mix legacy rows (no document_path_heads) and path-head rows with explicit metadata.
+    for (int i = 0; i < 6; ++i) {
+        auto doc = makeDocumentWithPath("/tmp/topk/doc_" + std::to_string(i) + ".txt",
+                                        "topk-hash-" + std::to_string(i));
+        doc.indexedTime = base + std::chrono::seconds{i * 10};
+        doc.modifiedTime = doc.indexedTime;
+        auto id = fix.repository_->insertDocumentWithMetadata(doc, {}, nullptr);
+        REQUIRE(id.has_value());
+        if (i % 2 == 0) {
+            std::vector<std::pair<std::string, MetadataValue>> meta = {
+                {"slot", MetadataValue("even-" + std::to_string(i))}};
+            REQUIRE(fix.repository_->recordDocumentPath(doc, id.value(), meta).has_value());
+        }
+    }
+
+    DocumentQueryOptions opts;
+    opts.usePathLocations = true;
+    opts.orderByIndexedDesc = true;
+    opts.limit = 3;
+    opts.offset = 1;
+    auto paged = fix.repository_->queryDocumentsForListProjection(opts);
+    REQUIRE(paged.has_value());
+    REQUIRE(paged.value().size() == 3);
+    CHECK(paged.value()[0].sha256Hash == "topk-hash-4");
+    CHECK(paged.value()[1].sha256Hash == "topk-hash-3");
+    CHECK(paged.value()[2].sha256Hash == "topk-hash-2");
+
+    DocumentQueryOptions nameOpts;
+    nameOpts.usePathLocations = true;
+    nameOpts.orderByIndexedDesc = false;
+    nameOpts.orderByNameAsc = true;
+    nameOpts.limit = 2;
+    nameOpts.offset = 1;
+    auto byName = fix.repository_->queryDocumentsForListProjection(nameOpts);
+    REQUIRE(byName.has_value());
+    REQUIRE(byName.value().size() == 2);
+    CHECK(byName.value()[0].fileName == "doc_1.txt");
+    CHECK(byName.value()[1].fileName == "doc_2.txt");
+
+    // Verify batched path metadata hydration returns per-path metadata for path-head rows
+    // and std::nullopt for legacy rows.
+    std::vector<std::pair<std::string, int64_t>> keys;
+    for (const auto& row : paged.value()) {
+        keys.emplace_back(row.filePath, row.id);
+    }
+    auto batchMeta = fix.repository_->getDocumentPathMetadataBatch(keys);
+    REQUIRE(batchMeta.has_value());
+    REQUIRE(batchMeta.value().size() == 3);
+    REQUIRE(batchMeta.value()[0].has_value());
+    CHECK(batchMeta.value()[0]->at("slot").asString() == "even-4");
+    CHECK_FALSE(batchMeta.value()[1].has_value());
+    REQUIRE(batchMeta.value()[2].has_value());
+    CHECK(batchMeta.value()[2]->at("slot").asString() == "even-2");
+}
+
+namespace yams::metadata {
+void testingResetSearchQueryHelperCaches();
+} // namespace yams::metadata
+
+TEST_CASE("Migration v51: documents_fts uses contentless_delete=1 without documents_fts_content",
+          "[unit][metadata][migration][fts5][v51]") {
+    SECTION("fresh migrated database creates contentless_delete documents_fts") {
+        MetadataRepositoryFixture fix;
+
+        auto schemaSql = fix.pool_->withConnection([](Database& db) -> Result<std::string> {
+            auto stmt = db.prepare(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='documents_fts'");
+            if (!stmt)
+                return stmt.error();
+            auto step = stmt.value().step();
+            if (!step)
+                return step.error();
+            if (!step.value())
+                return Error{ErrorCode::NotFound, "documents_fts missing"};
+            return stmt.value().getString(0);
+        });
+        REQUIRE(schemaSql.has_value());
+        CHECK(schemaSql.value().find("content=''") != std::string::npos);
+        CHECK(schemaSql.value().find("contentless_delete=1") != std::string::npos);
+
+        auto hasContentShadow = fix.pool_->withConnection(
+            [](Database& db) -> Result<bool> { return db.tableExists("documents_fts_content"); });
+        REQUIRE(hasContentShadow.has_value());
+        CHECK_FALSE(hasContentShadow.value());
+
+        // Verify MATCH, bm25(), INSERT OR REPLACE, DELETE WHERE rowid = ?, COUNT(*),
+        // and integrity-check/optimize all succeed on contentless_delete documents_fts.
+        auto doc1 = makeDocumentWithPath("/tmp/v51/alpha.txt", "v51-hash-alpha");
+        auto doc2 = makeDocumentWithPath("/tmp/v51/beta.txt", "v51-hash-beta");
+        auto id1 = fix.repository_->insertDocument(doc1);
+        auto id2 = fix.repository_->insertDocument(doc2);
+        REQUIRE(id1.has_value());
+        REQUIRE(id2.has_value());
+
+        REQUIRE(fix.repository_
+                    ->indexDocumentContent(id1.value(), "Alpha Title",
+                                           "quantum entanglement photon interference", "text/plain")
+                    .has_value());
+        REQUIRE(fix.repository_
+                    ->indexDocumentContent(id2.value(), "Beta Title",
+                                           "classical thermodynamics entropy", "text/plain")
+                    .has_value());
+
+        auto searchAlpha = fix.repository_->search("quantum", 10, 0);
+        REQUIRE(searchAlpha.has_value());
+        REQUIRE(searchAlpha.value().results.size() == 1);
+        CHECK(searchAlpha.value().results[0].document.id == id1.value());
+        CHECK(searchAlpha.value().results[0].score < 0.0);
+
+        // Verify search() and fuzzySearch() handle NULL snippet() safely when
+        // YAMS_SEARCH_INCLUDE_SNIPPET=1 on contentless documents_fts.
+        {
+            struct SnippetCacheResetGuard {
+                ~SnippetCacheResetGuard() { yams::metadata::testingResetSearchQueryHelperCaches(); }
+            };
+            SnippetCacheResetGuard cacheResetGuard;
+            yams::test::ScopedEnvVar snippetEnv("YAMS_SEARCH_INCLUDE_SNIPPET");
+            snippetEnv.set("1");
+            yams::metadata::testingResetSearchQueryHelperCaches();
+
+            auto snippetSearch = fix.repository_->search("quantum", 10, 0);
+            REQUIRE(snippetSearch.has_value());
+            REQUIRE(snippetSearch.value().results.size() == 1);
+            CHECK(snippetSearch.value().results[0].document.id == id1.value());
+            CHECK(snippetSearch.value().results[0].snippet.empty());
+
+            auto snippetFuzzy = fix.repository_->fuzzySearch("quantum", 0.6f, 10);
+            REQUIRE(snippetFuzzy.has_value());
+            REQUIRE(snippetFuzzy.value().results.size() == 1);
+            CHECK(snippetFuzzy.value().results[0].document.id == id1.value());
+            CHECK(snippetFuzzy.value().results[0].snippet.empty());
+        }
+
+        // Replace row via INSERT OR REPLACE and confirm old token disappears and new token matches.
+        REQUIRE(fix.repository_
+                    ->indexDocumentContent(id1.value(), "Alpha Replaced",
+                                           "superconducting qubit coherence", "text/plain")
+                    .has_value());
+        auto searchOld = fix.repository_->search("entanglement", 10, 0);
+        REQUIRE(searchOld.has_value());
+        CHECK(searchOld.value().results.empty());
+        auto searchNew = fix.repository_->search("superconducting", 10, 0);
+        REQUIRE(searchNew.has_value());
+        REQUIRE(searchNew.value().results.size() == 1);
+        CHECK(searchNew.value().results[0].document.id == id1.value());
+
+        // DELETE WHERE rowid = ? and COUNT(*)
+        REQUIRE(fix.repository_->removeFromIndex(id2.value()).has_value());
+        auto countRes = fix.pool_->withConnection([](Database& db) -> Result<int64_t> {
+            auto stmt = db.prepare("SELECT COUNT(*) FROM documents_fts");
+            if (!stmt)
+                return stmt.error();
+            auto step = stmt.value().step();
+            if (!step || !step.value())
+                return Error{ErrorCode::DatabaseError, "count failed"};
+            return stmt.value().getInt64(0);
+        });
+        REQUIRE(countRes.has_value());
+        CHECK(countRes.value() == 1);
+
+        // Integrity check and optimize
+        auto maintRes = fix.pool_->withConnection([](Database& db) -> Result<void> {
+            if (auto r = db.execute(
+                    "INSERT INTO documents_fts(documents_fts) VALUES('integrity-check')");
+                !r) {
+                return r;
+            }
+            return db.execute("INSERT INTO documents_fts(documents_fts) VALUES('optimize')");
+        });
+        REQUIRE(maintRes.has_value());
+    }
+
+    SECTION("upgrading pre-v51 regular documents_fts preserves tokens and drops shadow content") {
+        const auto dbPath =
+            std::filesystem::temp_directory_path() /
+            ("yams_v51_upgrade_" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".db");
+        std::error_code ec;
+        std::filesystem::remove(dbPath, ec);
+
+        {
+            Database db;
+            REQUIRE(db.open(dbPath.string(), ConnectionMode::Create).has_value());
+            MigrationManager mm(db);
+            REQUIRE(mm.initialize().has_value());
+            mm.registerMigrations(YamsMetadataMigrations::getAllMigrations());
+
+            // Migrate up to v50 (regular own-content documents_fts).
+            REQUIRE(mm.migrateTo(50).has_value());
+
+            auto hasShadowBefore = db.tableExists("documents_fts_content");
+            REQUIRE(hasShadowBefore.has_value());
+            CHECK(hasShadowBefore.value());
+
+            // Seed documents + regular documents_fts rows (including boosted tokens in content
+            // and rows with NULL content or title to exercise COALESCE).
+            REQUIRE(db.execute(R"(
+                INSERT INTO documents (id, file_path, file_name, file_size, sha256_hash,
+                                       content_extracted, extraction_status)
+                VALUES (1, '/tmp/pre51_a.txt', 'pre51_a.txt', 100, 'hash-pre51-a', 1, 'success'),
+                       (2, '/tmp/pre51_b.txt', 'pre51_b.txt', 200, 'hash-pre51-b', 1, 'success'),
+                       (3, '/tmp/pre51_c.txt', 'pre51_c.txt', 150, 'hash-pre51-c', 1, 'success'),
+                       (4, '/tmp/pre51_d.txt', 'pre51_d.txt', 150, 'hash-pre51-d', 1, 'success');
+                INSERT INTO documents_fts (rowid, content, title)
+                VALUES (1, 'boosted_symbol_alpha obsidian_mineral', 'Pre51 Alpha Title'),
+                       (2, 'boosted_symbol_beta basalt_volcanic', 'Pre51 Beta Title'),
+                       (3, NULL, 'NullContentTitleToken'),
+                       (4, 'null_title_content_token', NULL);
+            )")
+                        .has_value());
+
+            // Apply v51 migration.
+            REQUIRE(mm.migrateTo(51).has_value());
+
+            // Verify documents_fts_content is gone and schema has contentless_delete=1.
+            auto hasShadowAfter = db.tableExists("documents_fts_content");
+            REQUIRE(hasShadowAfter.has_value());
+            CHECK_FALSE(hasShadowAfter.value());
+
+            auto sqlStmt = db.prepare(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='documents_fts'");
+            REQUIRE(sqlStmt.has_value());
+            REQUIRE(sqlStmt.value().step().value());
+            const auto afterSql = sqlStmt.value().getString(0);
+            CHECK(afterSql.find("content=''") != std::string::npos);
+            CHECK(afterSql.find("contentless_delete=1") != std::string::npos);
+
+            // Verify both rows' content and title tokens survived the migration.
+            auto checkMatch = [&](const std::string& q) -> int64_t {
+                auto s = db.prepare("SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?");
+                REQUIRE(s.has_value());
+                REQUIRE(s.value().bind(1, q).has_value());
+                auto st = s.value().step();
+                REQUIRE(st.has_value());
+                return st.value() ? s.value().getInt64(0) : -1;
+            };
+            CHECK(checkMatch("boosted_symbol_alpha") == 1);
+            CHECK(checkMatch("title:Alpha") == 1);
+            CHECK(checkMatch("basalt_volcanic") == 2);
+            CHECK(checkMatch("title:Beta") == 2);
+            CHECK(checkMatch("title:NullContentTitleToken") == 3);
+            CHECK(checkMatch("null_title_content_token") == 4);
+
+            // Verify integrity-check passes after migration.
+            REQUIRE(db.execute("INSERT INTO documents_fts(documents_fts) VALUES('integrity-check')")
+                        .has_value());
+
+            // Verify v51 upFunc is idempotent if invoked again.
+            auto allMigrations = YamsMetadataMigrations::getAllMigrations();
+            auto it = std::find_if(allMigrations.begin(), allMigrations.end(),
+                                   [](const Migration& m) { return m.version == 51; });
+            REQUIRE(it != allMigrations.end());
+            REQUIRE(it->upFunc(db).has_value());
+            CHECK(checkMatch("obsidian_mineral") == 1);
+        }
+
+        yams::test::remove_sqlite_artifacts(dbPath);
+    }
+}
+
+TEST_CASE("MetadataRepository: list latest-per-name metadata filter matches legacy rows and "
+          "path-head overrides",
+          "[unit][metadata][list][latest-per-name]") {
+    MetadataRepositoryFixture fix;
+    const auto base = std::chrono::sys_seconds{std::chrono::seconds{1700000000}};
+
+    // 1. Legacy row (location_metadata IS NULL) with status=open -> MUST match
+    auto legacyOpen = makeDocumentWithPath("/tmp/meta_list/legacy_open.md", "ml-hash-legacy-open");
+    legacyOpen.indexedTime = base + std::chrono::seconds{10};
+    auto legacyOpenId = fix.repository_->insertDocumentWithMetadata(
+        legacyOpen, {{"status", MetadataValue("open")}}, nullptr);
+    REQUIRE(legacyOpenId.has_value());
+
+    // 2. Legacy row (location_metadata IS NULL) with status=corroborated -> MUST NOT match
+    auto legacyClosed =
+        makeDocumentWithPath("/tmp/meta_list/legacy_closed.md", "ml-hash-legacy-closed");
+    legacyClosed.indexedTime = base + std::chrono::seconds{20};
+    auto legacyClosedId = fix.repository_->insertDocumentWithMetadata(
+        legacyClosed, {{"status", MetadataValue("corroborated")}}, nullptr);
+    REQUIRE(legacyClosedId.has_value());
+
+    // 3. Path-head row (location_metadata IS NOT NULL) with status=open -> MUST match
+    auto headOpen = makeDocumentWithPath("/tmp/meta_list/head_open.md", "ml-hash-head-open");
+    headOpen.indexedTime = base + std::chrono::seconds{30};
+    const std::vector<std::pair<std::string, MetadataValue>> openMeta = {
+        {"status", MetadataValue("open")}};
+    auto headOpenId = fix.repository_->insertDocumentWithMetadata(headOpen, openMeta, nullptr);
+    REQUIRE(headOpenId.has_value());
+    REQUIRE(
+        fix.repository_->recordDocumentPath(headOpen, headOpenId.value(), openMeta).has_value());
+
+    // 4. Path-head override: canonical metadata has status=open, but path-head has
+    // status=corroborated -> MUST NOT match (location_metadata is authoritative)
+    auto headOverrideClosed = makeDocumentWithPath("/tmp/meta_list/head_override_closed.md",
+                                                   "ml-hash-head-override-closed");
+    headOverrideClosed.indexedTime = base + std::chrono::seconds{40};
+    auto headOverrideClosedId =
+        fix.repository_->insertDocumentWithMetadata(headOverrideClosed, openMeta, nullptr);
+    REQUIRE(headOverrideClosedId.has_value());
+    const std::vector<std::pair<std::string, MetadataValue>> closedMeta = {
+        {"status", MetadataValue("corroborated")}};
+    REQUIRE(fix.repository_
+                ->recordDocumentPath(headOverrideClosed, headOverrideClosedId.value(), closedMeta)
+                .has_value());
+
+    // 5. Path-head override: canonical metadata has status=corroborated, but path-head has
+    // status=open -> MUST match
+    auto headOverrideOpen =
+        makeDocumentWithPath("/tmp/meta_list/head_override_open.md", "ml-hash-head-override-open");
+    headOverrideOpen.indexedTime = base + std::chrono::seconds{50};
+    auto headOverrideOpenId =
+        fix.repository_->insertDocumentWithMetadata(headOverrideOpen, closedMeta, nullptr);
+    REQUIRE(headOverrideOpenId.has_value());
+    REQUIRE(
+        fix.repository_->recordDocumentPath(headOverrideOpen, headOverrideOpenId.value(), openMeta)
+            .has_value());
+
+    DocumentQueryOptions opts;
+    opts.usePathLocations = true;
+    opts.currentPathsOnly = true;
+    opts.metadataFilters = {{"status", "open"}};
+    opts.orderByIndexedDesc = true;
+    opts.limit = 20;
+
+    auto listed = fix.repository_->queryDocumentsForListProjection(opts);
+    REQUIRE(listed.has_value());
+    REQUIRE(listed.value().size() == 3);
+    CHECK(listed.value()[0].sha256Hash == "ml-hash-head-override-open");
+    CHECK(listed.value()[1].sha256Hash == "ml-hash-head-open");
+    CHECK(listed.value()[2].sha256Hash == "ml-hash-legacy-open");
+
+    // 6. setMetadataBatchCas atomically updates both metadata and document_path_heads.metadata_json
+    auto casFlip = fix.repository_->setMetadataBatchCas(
+        headOpenId.value(), {{"status", MetadataValue("corroborated")}}, {{"status", "open"}});
+    REQUIRE(casFlip.has_value());
+
+    auto listedAfterFlip = fix.repository_->queryDocumentsForListProjection(opts);
+    REQUIRE(listedAfterFlip.has_value());
+    REQUIRE(listedAfterFlip.value().size() == 2);
+    CHECK(listedAfterFlip.value()[0].sha256Hash == "ml-hash-head-override-open");
+    CHECK(listedAfterFlip.value()[1].sha256Hash == "ml-hash-legacy-open");
+}
+
+TEST_CASE("Migration v52: transparent Zstd document_content compression, previews, and triggers",
+          "[unit][metadata][migration][zstd][v52]") {
+    MetadataRepositoryFixture fix;
+
+    auto readStorageRow = [&](int64_t docId) -> std::tuple<std::string, int64_t, bool, int> {
+        Database db;
+        REQUIRE(db.open(fix.dbPath_.string(), ConnectionMode::ReadOnly).has_value());
+        auto stmtRes = db.prepare(
+            "SELECT content_text, content_length, content_blob IS NOT NULL, content_encoding "
+            "FROM document_content WHERE document_id = ?");
+        REQUIRE(stmtRes.has_value());
+        auto& stmt = stmtRes.value();
+        REQUIRE(stmt.bind(1, docId).has_value());
+        REQUIRE(stmt.step().value());
+        return {stmt.getString(0), stmt.getInt64(1), stmt.getInt(2) != 0, stmt.getInt(3)};
+    };
+
+    SECTION("round-trip compression with UTF-8 boundary around 2048 bytes, small, and "
+            "incompressible payloads") {
+        // 1. Compressible payload > 2048 bytes with 3-byte UTF-8 (€) and 4-byte emoji (🚀)
+        //    straddling byte 2048.
+        std::string utf8BoundaryText(2046, 'a');
+        utf8BoundaryText += "\xE2\x82\xAC";     // 3 bytes: spans [2046, 2049)
+        utf8BoundaryText += "\xF0\x9F\x9A\x80"; // 4 bytes: rocket emoji
+        for (int i = 0; i < 200; ++i) {
+            utf8BoundaryText += " repeated compressible corpus paragraph for zstd level 3. ";
+        }
+
+        auto docLarge = makeDocumentWithPath("/tmp/v52/large_utf8.txt", "v52-hash-large");
+        auto docLargeIdRes = fix.repository_->insertDocument(docLarge);
+        REQUIRE(docLargeIdRes.has_value());
+        const int64_t docLargeId = docLargeIdRes.value();
+
+        DocumentContent largeContent;
+        largeContent.documentId = docLargeId;
+        largeContent.contentText = utf8BoundaryText;
+        largeContent.extractionMethod = "text";
+        largeContent.language = "en";
+        REQUIRE(fix.repository_->insertContent(largeContent).has_value());
+
+        const auto [storedPreview, storedLen, hasBlob, encoding] = readStorageRow(docLargeId);
+        CHECK(encoding == 1);
+        CHECK(hasBlob);
+        CHECK(storedLen == static_cast<int64_t>(utf8BoundaryText.size()));
+        CHECK(storedPreview.size() <= 2048);
+        // Must have backed off before the 3-byte '€' at offset 2046 rather than splitting it.
+        CHECK(storedPreview.size() == 2046);
+        CHECK(storedPreview == std::string(2046, 'a'));
+
+        // Transparent read-back via getContent and batchGetContent.
+        auto got = fix.repository_->getContent(docLargeId);
+        REQUIRE(got.has_value());
+        REQUIRE(got.value().has_value());
+        CHECK(got.value()->contentText == utf8BoundaryText);
+        CHECK(got.value()->contentLength == static_cast<int64_t>(utf8BoundaryText.size()));
+
+        auto batchGot = fix.repository_->batchGetContent({docLargeId});
+        REQUIRE(batchGot.has_value());
+        REQUIRE(batchGot.value().count(docLargeId) == 1);
+        CHECK(batchGot.value().at(docLargeId).contentText == utf8BoundaryText);
+
+        // 2. Preview <= 2048 chars (pure SQL fast path) and > 2048 chars (decompresses blob).
+        auto smallPreview = fix.repository_->batchGetContentPreview({docLargeId}, 256);
+        REQUIRE(smallPreview.has_value());
+        CHECK(smallPreview.value().at(docLargeId) == std::string(256, 'a'));
+
+        auto largePreview = fix.repository_->batchGetContentPreview({docLargeId}, 2100);
+        REQUIRE(largePreview.has_value());
+        const auto& lp = largePreview.value().at(docLargeId);
+        CHECK(lp.size() > 2048);
+        CHECK(utf8BoundaryText.starts_with(lp));
+
+        auto docsByHashSmall =
+            fix.repository_->batchGetDocumentsWithContentPreview({"v52-hash-large"}, 512);
+        REQUIRE(docsByHashSmall.has_value());
+        CHECK(docsByHashSmall.value().at("v52-hash-large").second == std::string(512, 'a'));
+
+        auto docsByHashLarge =
+            fix.repository_->batchGetDocumentsWithContentPreview({"v52-hash-large"}, 2500);
+        REQUIRE(docsByHashLarge.has_value());
+        CHECK(docsByHashLarge.value().at("v52-hash-large").second.size() > 2048);
+        CHECK(utf8BoundaryText.starts_with(docsByHashLarge.value().at("v52-hash-large").second));
+
+        auto docsByIdLarge =
+            fix.repository_->batchGetDocumentsWithContentPreviewByIds({docLargeId}, 2500);
+        REQUIRE(docsByIdLarge.has_value());
+        CHECK(docsByIdLarge.value().at(docLargeId).second ==
+              docsByHashLarge.value().at("v52-hash-large").second);
+
+        // 3. Small text (< 512 bytes) stays plain (content_encoding = 0).
+        auto docSmall = makeDocumentWithPath("/tmp/v52/small.txt", "v52-hash-small");
+        const int64_t docSmallId = fix.repository_->insertDocument(docSmall).value();
+        DocumentContent smallContent;
+        smallContent.documentId = docSmallId;
+        smallContent.contentText = "short plain text under threshold";
+        smallContent.extractionMethod = "text";
+        smallContent.language = "en";
+        REQUIRE(fix.repository_->insertContent(smallContent).has_value());
+
+        const auto [smallText, smallLen, smallHasBlob, smallEnc] = readStorageRow(docSmallId);
+        CHECK(smallEnc == 0);
+        CHECK_FALSE(smallHasBlob);
+        CHECK(smallText == smallContent.contentText);
+        CHECK(smallLen == static_cast<int64_t>(smallContent.contentText.size()));
+
+        // 4. Incompressible payload (> 2048 bytes) stays plain when compressed + preview >= raw.
+        std::string incompressible;
+        incompressible.reserve(3000);
+        uint32_t rng = 0x12345678u;
+        for (int i = 0; i < 3000; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            incompressible.push_back(static_cast<char>(33 + (rng >> 24) % 94));
+        }
+        auto docRand = makeDocumentWithPath("/tmp/v52/rand.txt", "v52-hash-rand");
+        const int64_t docRandId = fix.repository_->insertDocument(docRand).value();
+        DocumentContent randContent;
+        randContent.documentId = docRandId;
+        randContent.contentText = incompressible;
+        randContent.extractionMethod = "text";
+        randContent.language = "en";
+        REQUIRE(fix.repository_->insertContent(randContent).has_value());
+
+        const auto [randText, randLen, randHasBlob, randEnc] = readStorageRow(docRandId);
+        CHECK(randEnc == 0);
+        CHECK_FALSE(randHasBlob);
+        CHECK(randText == incompressible);
+        CHECK(randLen == static_cast<int64_t>(incompressible.size()));
+    }
+
+    SECTION("backfill compression preserves embeddings while edits past byte 2048 invalidate") {
+        auto doc = makeDocumentWithPath("/tmp/v52/embed_doc.txt", "v52-hash-embed");
+        const int64_t docId = fix.repository_->insertDocument(doc).value();
+
+        std::string legacyText(2500, 'x');
+        for (int i = 0; i < 150; ++i) {
+            legacyText += " legacy uncompressed paragraph content for backfill testing. ";
+        }
+
+        // Seed a legacy uncompressed row (content_encoding = 0) + active embedding status.
+        {
+            Database db;
+            REQUIRE(db.open(fix.dbPath_.string(), ConnectionMode::ReadWrite).has_value());
+            auto ins = db.prepare(
+                "INSERT INTO document_content "
+                "(document_id, content_text, content_length, extraction_method, language, "
+                " content_blob, content_encoding) VALUES (?, ?, ?, 'text', 'en', NULL, 0)");
+            REQUIRE(ins.has_value());
+            REQUIRE(ins.value()
+                        .bindAll(docId, legacyText, static_cast<int64_t>(legacyText.size()))
+                        .has_value());
+            REQUIRE(ins.value().execute().has_value());
+
+            REQUIRE(db.execute("INSERT INTO document_embeddings_status "
+                               "(document_id, has_embedding, model_id, chunk_count, updated_at) "
+                               "VALUES (" +
+                               std::to_string(docId) + ", 1, 'test-model', 1, unixepoch())")
+                        .has_value());
+            REQUIRE(db.execute("INSERT INTO document_embedding_derivations "
+                               "(document_id, generation, recipe, completed) "
+                               "VALUES (" +
+                               std::to_string(docId) + ", 'gen-1', 'recipe-1', 1)")
+                        .has_value());
+        }
+
+        auto readEmbedState = [&]() -> std::pair<int, int> {
+            Database db;
+            REQUIRE(db.open(fix.dbPath_.string(), ConnectionMode::ReadOnly).has_value());
+            auto s1 = db.prepare(
+                "SELECT has_embedding FROM document_embeddings_status WHERE document_id = ?");
+            REQUIRE(s1.has_value());
+            REQUIRE(s1.value().bind(1, docId).has_value());
+            REQUIRE(s1.value().step().value());
+            const int hasEmb = s1.value().getInt(0);
+
+            auto s2 = db.prepare(
+                "SELECT completed FROM document_embedding_derivations WHERE document_id = ?");
+            REQUIRE(s2.has_value());
+            REQUIRE(s2.value().bind(1, docId).has_value());
+            REQUIRE(s2.value().step().value());
+            const int completed = s2.value().getInt(0);
+            return {hasEmb, completed};
+        };
+
+        // Format-only backfill compression MUST preserve has_embedding = 1 and completed = 1.
+        auto compressRes = fix.repository_->compressUncompressedContent(10);
+        REQUIRE(compressRes.has_value());
+        CHECK(compressRes.value().rowsScanned == 1);
+        CHECK(compressRes.value().rowsCompressed == 1);
+        CHECK(compressRes.value().bytesAfter < compressRes.value().bytesBefore);
+        CHECK_FALSE(compressRes.value().cancelled);
+
+        const auto [previewAfter, lenAfter, blobAfter, encAfter] = readStorageRow(docId);
+        CHECK(encAfter == 1);
+        CHECK(blobAfter);
+        CHECK(previewAfter.size() == 2048);
+        CHECK(lenAfter == static_cast<int64_t>(legacyText.size()));
+
+        const auto [hasEmbAfterBackfill, completedAfterBackfill] = readEmbedState();
+        CHECK(hasEmbAfterBackfill == 1);
+        CHECK(completedAfterBackfill == 1);
+
+        auto gotAfterBackfill = fix.repository_->getContent(docId);
+        REQUIRE(gotAfterBackfill.has_value());
+        REQUIRE(gotAfterBackfill.value().has_value());
+        CHECK(gotAfterBackfill.value()->contentText == legacyText);
+
+        // Now edit ONLY bytes past 2048 (first 2500 bytes identical, same total length).
+        std::string editedTail = legacyText;
+        for (std::size_t i = 2600; i < 2700; ++i) {
+            editedTail[i] = 'Z';
+        }
+        REQUIRE(editedTail.substr(0, 2500) == legacyText.substr(0, 2500));
+        REQUIRE(editedTail.size() == legacyText.size());
+
+        DocumentContent upd;
+        upd.documentId = docId;
+        upd.contentText = editedTail;
+        upd.extractionMethod = "text";
+        upd.language = "en";
+        REQUIRE(fix.repository_->updateContent(upd).has_value());
+
+        const auto [hasEmbAfterEdit, completedAfterEdit] = readEmbedState();
+        CHECK(hasEmbAfterEdit == 0);
+        CHECK(completedAfterEdit == 0);
+
+        // Re-mark embedded, then test batchInsertContentAndIndex editing past byte 2048.
+        {
+            Database db;
+            REQUIRE(db.open(fix.dbPath_.string(), ConnectionMode::ReadWrite).has_value());
+            REQUIRE(db.execute("UPDATE document_embeddings_status SET has_embedding = 1 "
+                               "WHERE document_id = " +
+                               std::to_string(docId))
+                        .has_value());
+            REQUIRE(db.execute("UPDATE document_embedding_derivations SET completed = 1 "
+                               "WHERE document_id = " +
+                               std::to_string(docId))
+                        .has_value());
+        }
+
+        std::string editedTail2 = editedTail;
+        for (std::size_t i = 2800; i < 2900; ++i) {
+            editedTail2[i] = 'Q';
+        }
+        BatchContentEntry batchEntry;
+        batchEntry.documentId = docId;
+        batchEntry.title = "embed_doc.txt";
+        batchEntry.contentText = editedTail2;
+        batchEntry.extractionMethod = "text";
+        batchEntry.language = "en";
+        REQUIRE(fix.repository_->batchInsertContentAndIndex({batchEntry}).has_value());
+
+        const auto [hasEmbAfterBatchEdit, completedAfterBatchEdit] = readEmbedState();
+        CHECK(hasEmbAfterBatchEdit == 0);
+        CHECK(completedAfterBatchEdit == 0);
+
+        auto gotFinal = fix.repository_->getContent(docId);
+        REQUIRE(gotFinal.has_value());
+        REQUIRE(gotFinal.value().has_value());
+        CHECK(gotFinal.value()->contentText == editedTail2);
+    }
+
+    SECTION("multi-byte CJK preview between 512 and 2048 code points decompresses cleanly") {
+        // 1500 repetitions of 3-byte CJK char '漢' (0xE6 0xBC 0xA2) = 4500 bytes.
+        // Inline preview fits at most floor(2048 / 3) = 682 code points, so requesting 1000 chars
+        // MUST decompress content_blob and return all 1000 characters (3000 bytes).
+        std::string cjkText;
+        cjkText.reserve(1500 * 3);
+        for (int i = 0; i < 1500; ++i) {
+            cjkText += "\xE6\xBC\xA2";
+        }
+        std::string expected1000;
+        expected1000.reserve(1000 * 3);
+        for (int i = 0; i < 1000; ++i) {
+            expected1000 += "\xE6\xBC\xA2";
+        }
+
+        auto docCjk = makeDocumentWithPath("/tmp/v52/cjk.txt", "v52-hash-cjk");
+        const int64_t docCjkId = fix.repository_->insertDocument(docCjk).value();
+        DocumentContent cjkContent;
+        cjkContent.documentId = docCjkId;
+        cjkContent.contentText = cjkText;
+        cjkContent.extractionMethod = "text";
+        cjkContent.language = "zh";
+        REQUIRE(fix.repository_->insertContent(cjkContent).has_value());
+
+        const auto [cjkPreview, cjkLen, cjkHasBlob, cjkEnc] = readStorageRow(docCjkId);
+        CHECK(cjkEnc == 1);
+        CHECK(cjkHasBlob);
+        CHECK(cjkLen == 4500);
+        CHECK(cjkPreview.size() == 682 * 3);
+
+        auto preview1000 = fix.repository_->batchGetContentPreview({docCjkId}, 1000);
+        REQUIRE(preview1000.has_value());
+        CHECK(preview1000.value().at(docCjkId) == expected1000);
+
+        auto byHash1000 =
+            fix.repository_->batchGetDocumentsWithContentPreview({"v52-hash-cjk"}, 1000);
+        REQUIRE(byHash1000.has_value());
+        CHECK(byHash1000.value().at("v52-hash-cjk").second == expected1000);
+
+        auto byId1000 = fix.repository_->batchGetDocumentsWithContentPreviewByIds({docCjkId}, 1000);
+        REQUIRE(byId1000.has_value());
+        CHECK(byId1000.value().at(docCjkId).second == expected1000);
+    }
+
+    SECTION("same-length tail edit past byte 2048 on legacy content_encoding=0 row invalidates "
+            "both embedding status and derivations") {
+        std::string baseText(2500, 'm');
+        for (int i = 0; i < 150; ++i) {
+            baseText += " legacy uncompressed body for same-length tail edit check. ";
+        }
+        std::string editedTail = baseText;
+        for (std::size_t i = 2600; i < 2700; ++i) {
+            editedTail[i] = 'W';
+        }
+        REQUIRE(editedTail.size() == baseText.size());
+        REQUIRE(editedTail.substr(0, 2500) == baseText.substr(0, 2500));
+
+        auto seedLegacyEmbedded = [&](const std::string& path, const std::string& hash) -> int64_t {
+            auto d = makeDocumentWithPath(path, hash);
+            const int64_t id = fix.repository_->insertDocument(d).value();
+            Database db;
+            REQUIRE(db.open(fix.dbPath_.string(), ConnectionMode::ReadWrite).has_value());
+            auto ins = db.prepare(
+                "INSERT INTO document_content "
+                "(document_id, content_text, content_length, extraction_method, language, "
+                " content_blob, content_encoding) VALUES (?, ?, ?, 'text', 'en', NULL, 0)");
+            REQUIRE(ins.has_value());
+            REQUIRE(ins.value()
+                        .bindAll(id, baseText, static_cast<int64_t>(baseText.size()))
+                        .has_value());
+            REQUIRE(ins.value().execute().has_value());
+            REQUIRE(db.execute("INSERT INTO document_embeddings_status "
+                               "(document_id, has_embedding, model_id, chunk_count, updated_at) "
+                               "VALUES (" +
+                               std::to_string(id) + ", 1, 'test-model', 1, unixepoch())")
+                        .has_value());
+            REQUIRE(db.execute("INSERT INTO document_embedding_derivations "
+                               "(document_id, generation, recipe, completed) "
+                               "VALUES (" +
+                               std::to_string(id) + ", 'gen-legacy', 'recipe-1', 1)")
+                        .has_value());
+            return id;
+        };
+
+        auto readEmbed = [&](int64_t id) -> std::pair<int, int> {
+            Database db;
+            REQUIRE(db.open(fix.dbPath_.string(), ConnectionMode::ReadOnly).has_value());
+            auto s1 = db.prepare(
+                "SELECT has_embedding FROM document_embeddings_status WHERE document_id = ?");
+            REQUIRE(s1.has_value());
+            REQUIRE(s1.value().bind(1, id).has_value());
+            REQUIRE(s1.value().step().value());
+            auto s2 = db.prepare(
+                "SELECT completed FROM document_embedding_derivations WHERE document_id = ?");
+            REQUIRE(s2.has_value());
+            REQUIRE(s2.value().bind(1, id).has_value());
+            REQUIRE(s2.value().step().value());
+            return {s1.value().getInt(0), s2.value().getInt(0)};
+        };
+
+        // 1. Via updateContent()
+        const int64_t idUpdate = seedLegacyEmbedded("/tmp/v52/legacy_upd.txt", "v52-legacy-upd");
+        DocumentContent upd{idUpdate, editedTail, static_cast<int64_t>(editedTail.size()), "text",
+                            "en"};
+        REQUIRE(fix.repository_->updateContent(upd).has_value());
+        CHECK(readEmbed(idUpdate) == std::pair<int, int>{0, 0});
+
+        // 2. Via insertContent() (upsert on conflict)
+        const int64_t idUpsert = seedLegacyEmbedded("/tmp/v52/legacy_ins.txt", "v52-legacy-ins");
+        DocumentContent insUpd{idUpsert, editedTail, static_cast<int64_t>(editedTail.size()),
+                               "text", "en"};
+        REQUIRE(fix.repository_->insertContent(insUpd).has_value());
+        CHECK(readEmbed(idUpsert) == std::pair<int, int>{0, 0});
+
+        // 3. Via batchInsertContentAndIndex()
+        const int64_t idBatch = seedLegacyEmbedded("/tmp/v52/legacy_batch.txt", "v52-legacy-batch");
+        BatchContentEntry entry;
+        entry.documentId = idBatch;
+        entry.title = "legacy_batch.txt";
+        entry.contentText = editedTail;
+        entry.extractionMethod = "text";
+        entry.language = "en";
+        REQUIRE(fix.repository_->batchInsertContentAndIndex({entry}).has_value());
+        CHECK(readEmbed(idBatch) == std::pair<int, int>{0, 0});
+    }
+
+    SECTION("upgrading from v51 to v52 is idempotent and preserves existing rows") {
+        const auto dbPath =
+            std::filesystem::temp_directory_path() /
+            ("yams_v52_upgrade_" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".db");
+        std::error_code ec;
+        std::filesystem::remove(dbPath, ec);
+
+        {
+            Database db;
+            REQUIRE(db.open(dbPath.string(), ConnectionMode::Create).has_value());
+            MigrationManager mm(db);
+            REQUIRE(mm.initialize().has_value());
+            mm.registerMigrations(YamsMetadataMigrations::getAllMigrations());
+
+            REQUIRE(mm.migrateTo(51).has_value());
+            REQUIRE(mm.migrateTo(52).has_value());
+
+            auto allMigrations = YamsMetadataMigrations::getAllMigrations();
+            auto it = std::find_if(allMigrations.begin(), allMigrations.end(),
+                                   [](const Migration& m) { return m.version == 52; });
+            REQUIRE(it != allMigrations.end());
+            REQUIRE(it->upFunc(db).has_value());
+        }
+
+        yams::test::remove_sqlite_artifacts(dbPath);
+    }
+}
+
+TEST_CASE("MetadataRepository shared-hash expires_at never expires permanent documents",
+          "[metadata][repository][ttl][catch2]") {
+    MetadataRepositoryFixture fix;
+
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+    const auto shortExpiry = now + std::chrono::seconds(60);
+    const auto longExpiry = now + std::chrono::seconds(3600);
+
+    auto makeDoc = [&](const std::string& path, const std::string& hash,
+                       std::optional<std::chrono::sys_seconds> expiresAt) {
+        DocumentInfo doc;
+        doc.filePath = path;
+        doc.fileName = std::filesystem::path(path).filename().string();
+        doc.fileExtension = ".txt";
+        doc.fileSize = 32;
+        doc.sha256Hash = hash;
+        doc.mimeType = "text/plain";
+        doc.createdTime = now;
+        doc.modifiedTime = now;
+        doc.indexedTime = now;
+        doc.expiresAt = expiresAt;
+        return doc;
+    };
+
+    SECTION("permanent document + TTL CAS alias preserves expires_at IS NULL") {
+        const std::string hash(64, 'a');
+        auto permanent = makeDoc("/perm/doc.txt", hash, std::nullopt);
+        auto permId = fix.repository_->insertDocumentWithMetadata(permanent, {});
+        REQUIRE(permId.has_value());
+
+        auto ttlAlias = makeDoc("/ttl/cas_alias.txt", hash, shortExpiry);
+        auto casId = fix.repository_->insertDocumentWithMetadataCas(ttlAlias, {}, "none");
+        REQUIRE(casId.has_value());
+        CHECK(casId.value() == permId.value());
+
+        auto loaded = fix.repository_->getDocument(permId.value());
+        REQUIRE(loaded.has_value());
+        REQUIRE(loaded.value().has_value());
+        CHECK_FALSE(loaded.value()->expiresAt.has_value());
+    }
+
+    SECTION("TTL document + permanent alias upgrades expires_at to NULL") {
+        const std::string hash(64, 'b');
+        auto ttlDoc = makeDoc("/ttl/first.txt", hash, shortExpiry);
+        auto ttlId = fix.repository_->insertDocumentWithMetadata(ttlDoc, {});
+        REQUIRE(ttlId.has_value());
+
+        auto before = fix.repository_->getDocument(ttlId.value());
+        REQUIRE(before.has_value());
+        REQUIRE(before.value().has_value());
+        REQUIRE(before.value()->expiresAt.has_value());
+
+        auto permanentAlias = makeDoc("/perm/second.txt", hash, std::nullopt);
+        auto permId = fix.repository_->insertDocumentWithMetadata(permanentAlias, {});
+        REQUIRE(permId.has_value());
+        CHECK(permId.value() == ttlId.value());
+
+        auto after = fix.repository_->getDocument(ttlId.value());
+        REQUIRE(after.has_value());
+        REQUIRE(after.value().has_value());
+        CHECK_FALSE(after.value()->expiresAt.has_value());
+    }
+
+    SECTION("TTL document + another TTL alias takes MAX(expires_at)") {
+        const std::string hash(64, 'c');
+        auto first = makeDoc("/ttl/short.txt", hash, shortExpiry);
+        auto id = fix.repository_->insertDocumentWithMetadata(first, {});
+        REQUIRE(id.has_value());
+
+        // Extending to longer TTL works.
+        auto extended = makeDoc("/ttl/long.txt", hash, longExpiry);
+        auto extId = fix.repository_->insertDocumentWithMetadataCas(extended, {}, "none");
+        REQUIRE(extId.has_value());
+        auto afterExtend = fix.repository_->getDocument(id.value());
+        REQUIRE(afterExtend.has_value());
+        REQUIRE(afterExtend.value().has_value());
+        REQUIRE(afterExtend.value()->expiresAt.has_value());
+        CHECK(*afterExtend.value()->expiresAt == longExpiry);
+
+        // Shorter TTL alias must not shorten the existing longer TTL.
+        auto shorter = makeDoc("/ttl/shorter.txt", hash, shortExpiry);
+        auto shortId = fix.repository_->insertDocumentWithMetadata(shorter, {});
+        REQUIRE(shortId.has_value());
+        auto afterShorter = fix.repository_->getDocument(id.value());
+        REQUIRE(afterShorter.has_value());
+        REQUIRE(afterShorter.value().has_value());
+        REQUIRE(afterShorter.value()->expiresAt.has_value());
+        CHECK(*afterShorter.value()->expiresAt == longExpiry);
+    }
+}
+
+TEST_CASE("MetadataRepository::countDocuments matches filtered queryDocuments",
+          "[metadata][repository][count][catch2]") {
+    MetadataRepositoryFixture fix;
+
+    auto makeDoc = [](const std::string& path, const std::string& name, const std::string& mime,
+                      const std::string& hash) {
+        DocumentInfo doc;
+        doc.filePath = path;
+        doc.fileName = name;
+        doc.fileExtension = ".txt";
+        doc.fileSize = 42;
+        doc.sha256Hash = hash;
+        doc.mimeType = mime;
+        const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+        doc.createdTime = now;
+        doc.modifiedTime = now;
+        doc.indexedTime = now;
+        populatePathDerivedFields(doc);
+        return doc;
+    };
+
+    auto id1 = fix.repository_->insertDocumentWithMetadata(
+        makeDoc("/docs/alpha.txt", "alpha.txt", "text/plain", std::string(64, '1')),
+        {{"tag:work", MetadataValue("work")},
+         {"tag:urgent", MetadataValue("urgent")},
+         {"owner", MetadataValue("alice")}});
+    REQUIRE(id1.has_value());
+
+    auto id2 = fix.repository_->insertDocumentWithMetadata(
+        makeDoc("/docs/beta.md", "beta.md", "text/markdown", std::string(64, '2')),
+        {{"tag:work", MetadataValue("work")}, {"owner", MetadataValue("bob")}});
+    REQUIRE(id2.has_value());
+
+    auto id3 = fix.repository_->insertDocumentWithMetadata(
+        makeDoc("/notes/gamma.txt", "gamma.txt", "text/plain", std::string(64, '3')),
+        {{"tag:personal", MetadataValue("personal")}, {"owner", MetadataValue("alice")}});
+    REQUIRE(id3.has_value());
+
+    // Add a second version at the same path /docs/alpha.txt to test currentPathsOnly
+    auto id4 = fix.repository_->insertDocumentWithMetadata(
+        makeDoc("/docs/alpha.txt", "alpha.txt", "text/plain", std::string(64, '4')),
+        {{"tag:work", MetadataValue("work")}, {"owner", MetadataValue("alice")}});
+    REQUIRE(id4.has_value());
+
+    auto checkMatchesQuery = [&](const DocumentQueryOptions& opts) {
+        auto fullOpts = opts;
+        fullOpts.limit = 0;
+        fullOpts.offset = 0;
+        auto docsRes = fix.repository_->queryDocuments(fullOpts);
+        REQUIRE(docsRes.has_value());
+
+        auto pagedOpts = opts;
+        pagedOpts.limit = 1;
+        pagedOpts.offset = 1;
+        auto countRes = fix.repository_->countDocuments(pagedOpts);
+        REQUIRE(countRes.has_value());
+        CHECK(countRes.value() == static_cast<int64_t>(docsRes.value().size()));
+        return countRes.value();
+    };
+
+    SECTION("Unfiltered and path prefix") {
+        DocumentQueryOptions all;
+        CHECK(checkMatchesQuery(all) >= 4);
+
+        DocumentQueryOptions prefix;
+        prefix.pathPrefix = "/docs";
+        prefix.prefixIsDirectory = true;
+        CHECK(checkMatchesQuery(prefix) == 3);
+    }
+
+    SECTION("MIME filter") {
+        DocumentQueryOptions mimeOpts;
+        mimeOpts.mimeType = "text/markdown";
+        CHECK(checkMatchesQuery(mimeOpts) == 1);
+    }
+
+    SECTION("Tag filters") {
+        DocumentQueryOptions oneTag;
+        oneTag.tags = {"work"};
+        CHECK(checkMatchesQuery(oneTag) == 3);
+
+        DocumentQueryOptions allTags;
+        allTags.tags = {"work", "urgent"};
+        CHECK(checkMatchesQuery(allTags) == 1);
+    }
+
+    SECTION("Metadata filters") {
+        DocumentQueryOptions metaOpts;
+        metaOpts.metadataFilters = {{"owner", "alice"}};
+        CHECK(checkMatchesQuery(metaOpts) == 3);
+    }
+
+    SECTION("Latest-per-name (currentPathsOnly)") {
+        DocumentQueryOptions latest;
+        latest.usePathLocations = true;
+        latest.currentPathsOnly = true;
+        latest.pathPrefix = "/docs";
+        latest.prefixIsDirectory = true;
+        CHECK(checkMatchesQuery(latest) == 2);
+    }
+
+    SECTION("Chunked documentIds (>350) deduplicates and sums across chunks") {
+        DocumentQueryOptions chunked;
+        chunked.usePathLocations = true;
+        chunked.documentIds.push_back(id1.value());
+        chunked.documentIds.push_back(id2.value());
+        chunked.documentIds.push_back(id1.value()); // duplicate
+        for (int64_t fakeId = 100000; fakeId < 100360; ++fakeId) {
+            chunked.documentIds.push_back(fakeId);
+        }
+        CHECK(checkMatchesQuery(chunked) == 2);
+    }
 }

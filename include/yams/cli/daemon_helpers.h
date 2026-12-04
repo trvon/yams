@@ -662,7 +662,8 @@ inline Result<void> ensure_socket_daemon_ready(
         return Result<void>();
     }
 
-    if (!yams::daemon::DaemonClient::isDaemonRunning(*effectiveSocket)) {
+    const bool wasRunning = yams::daemon::DaemonClient::isDaemonRunning(*effectiveSocket);
+    if (!wasRunning) {
         if (!cfg.autoStart) {
             return Error{ErrorCode::NotInitialized, "Daemon is not running"};
         }
@@ -689,12 +690,56 @@ inline Result<void> ensure_socket_daemon_ready(
 
     const auto deadline = std::chrono::steady_clock::now() + readyTimeout;
     auto sleepFor = std::chrono::milliseconds(50);
+    bool socketListening = wasRunning;
     while (std::chrono::steady_clock::now() < deadline) {
-        if (yams::daemon::DaemonClient::isDaemonRunning(*effectiveSocket)) {
-            cli_perf_trace("daemon_ready.success",
-                           std::chrono::duration_cast<std::chrono::microseconds>(
-                               std::chrono::steady_clock::now() - start));
-            return Result<void>();
+        if (!socketListening) {
+            socketListening = yams::daemon::DaemonClient::isDaemonRunning(*effectiveSocket);
+        }
+        if (socketListening) {
+            if (wasRunning) {
+                cli_perf_trace("daemon_ready.success",
+                               std::chrono::duration_cast<std::chrono::microseconds>(
+                                   std::chrono::steady_clock::now() - start));
+                return Result<void>();
+            }
+            // Newly spawned daemon: wait briefly for core readiness (content_store + metadata_repo)
+            // so the very first CLI request doesn't hit an immediate initializing error.
+            try {
+                yams::daemon::ClientConfig pollCfg;
+                pollCfg.socketPath = *effectiveSocket;
+                pollCfg.autoStart = false;
+                pollCfg.requestTimeout = std::chrono::milliseconds(1500);
+                pollCfg.headerTimeout = std::chrono::milliseconds(1500);
+                pollCfg.bodyTimeout = std::chrono::milliseconds(1500);
+                pollCfg.initializingRetryBudgetMs = std::chrono::milliseconds(0);
+                auto pollClient = std::make_shared<yams::daemon::DaemonClient>(pollCfg);
+                auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now());
+                auto callTimeout = std::min(std::chrono::milliseconds(1500),
+                                            std::max(remaining, std::chrono::milliseconds(100)));
+                auto statusRes =
+                    yams::daemon::detail::awaitResultSync<yams::daemon::StatusResponse>(
+                        yams::daemon::GlobalIOContext::global_executor(),
+                        [pollClient]() { return pollClient->status(); }, callTimeout,
+                        "daemon_ready.status");
+                if (statusRes) {
+                    const auto& st = statusRes.value();
+                    const auto csIt = st.readinessStates.find("content_store");
+                    const auto mrIt = st.readinessStates.find("metadata_repo");
+                    const bool coreReady = st.ready || st.overallStatus == "ready" ||
+                                           st.overallStatus == "degraded" ||
+                                           (csIt != st.readinessStates.end() && csIt->second &&
+                                            mrIt != st.readinessStates.end() && mrIt->second);
+                    if (coreReady) {
+                        cli_perf_trace("daemon_ready.success",
+                                       std::chrono::duration_cast<std::chrono::microseconds>(
+                                           std::chrono::steady_clock::now() - start));
+                        return Result<void>();
+                    }
+                }
+            } catch (...) {
+                // Retry until deadline
+            }
         }
         auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
@@ -702,7 +747,16 @@ inline Result<void> ensure_socket_daemon_ready(
         }
         auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
         std::this_thread::sleep_for(std::min(sleepFor, remaining));
-        sleepFor = std::min(sleepFor * 2, std::chrono::milliseconds(500));
+        sleepFor = std::min(sleepFor * 2, std::chrono::milliseconds(250));
+    }
+
+    if (socketListening) {
+        // Socket is up even if core readiness didn't finish within readyTimeout; let DaemonClient's
+        // initializing retry loop handle any remaining startup tail.
+        cli_perf_trace("daemon_ready.socket_only",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - start));
+        return Result<void>();
     }
 
     cli_perf_trace("daemon_ready.timeout", std::chrono::duration_cast<std::chrono::microseconds>(

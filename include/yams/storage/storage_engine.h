@@ -32,10 +32,11 @@ struct StorageConfig {
     bool enableCompression = false;
     size_t maxConcurrentReaders = 1000;
     size_t maxConcurrentWriters = 16;
-    /// When true (default), fsync the temp file before atomic rename() in
-    /// store(). Guarantees written data survives a crash. Disable only when
-    /// the caller accepts best-effort durability (e.g., test fixtures).
-    /// On macOS this uses F_FULLFSYNC via fcntl (see Apple TN2250).
+    /// When true (default), sync the temp file before atomic rename() in
+    /// store(). Guarantees write-before-rename crash consistency (no zero-byte
+    /// or torn files after rename). Disable only when the caller accepts
+    /// best-effort durability (e.g., test fixtures).
+    /// On macOS APFS this uses F_BARRIERFSYNC with fallback to F_FULLFSYNC/fsync.
     bool fsyncBeforeRename = true;
     /// When true, verify SHA-256(content) matches the requested hash key on
     /// every retrieve() call. Catches bit-rot in long-lived archives.
@@ -90,6 +91,9 @@ public:
 
     // Core operations
     virtual Result<void> store(std::string_view hash, std::span<const std::byte> data) = 0;
+    virtual Result<void> replace(std::string_view hash, std::span<const std::byte> data) {
+        return store(hash, data);
+    }
     virtual Result<std::vector<std::byte>> retrieve(std::string_view hash) const = 0;
     virtual Result<RawObject> retrieveRaw(std::string_view hash) const = 0;
     virtual Result<bool> exists(std::string_view hash) const noexcept = 0;
@@ -108,6 +112,21 @@ public:
     // Batch operations
     virtual std::vector<Result<void>>
     storeBatch(const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) = 0;
+    virtual std::vector<Result<uint64_t>>
+    storeBatchWithSizes(const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) {
+        auto results = storeBatch(items);
+        std::vector<Result<uint64_t>> sized;
+        sized.reserve(results.size());
+        for (std::size_t i = 0; i < results.size(); ++i) {
+            if (!results[i]) {
+                sized.emplace_back(results[i].error());
+            } else {
+                auto sz = getBlockSize(items[i].first);
+                sized.emplace_back(sz ? sz.value() : static_cast<uint64_t>(items[i].second.size()));
+            }
+        }
+        return sized;
+    }
 
     // Statistics
     virtual StorageStats getStats() const noexcept = 0;
@@ -129,6 +148,7 @@ public:
 
     // Core operations
     Result<void> store(std::string_view hash, std::span<const std::byte> data) override;
+    Result<void> replace(std::string_view hash, std::span<const std::byte> data) override;
     Result<std::vector<std::byte>> retrieve(std::string_view hash) const override;
     Result<RawObject> retrieveRaw(std::string_view hash) const override;
     Result<bool> exists(std::string_view hash) const noexcept override;
@@ -142,9 +162,11 @@ public:
     std::future<Result<std::vector<std::byte>>> retrieveAsync(std::string_view hash) const override;
     std::future<Result<RawObject>> retrieveRawAsync(std::string_view hash) const override;
 
-    // Batch operations implementation — parallelized via storeAsync
+    // Batch operations implementation — parallelized via bounded persistent worker pool
     std::vector<Result<void>>
     storeBatch(const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) override;
+    std::vector<Result<uint64_t>> storeBatchWithSizes(
+        const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) override;
     // Expose base storage path (useful for wrappers to log the true root)
     std::filesystem::path getBasePath() const;
 
@@ -154,10 +176,10 @@ public:
     Result<std::vector<std::string>> list(std::string_view prefix = "") const override;
 
     // Maintenance operations
-    Result<void> verify() const;
+    virtual Result<void> verify() const;
     // Filesystem-backed compaction is intentionally narrow: clean stale temp files and prune
     // empty shard directories. It does not rewrite live objects or replace garbage collection.
-    Result<void> compact();
+    virtual Result<void> compact();
     Result<void> cleanupTempFiles();
 
 #ifdef YAMS_TESTING
@@ -177,7 +199,8 @@ private:
 
     // Internal operations
     Result<void> ensureDirectoryExists(const std::filesystem::path& path) const;
-    Result<void> atomicWrite(const std::filesystem::path& path, std::span<const std::byte> data);
+    Result<void> atomicWrite(const std::filesystem::path& path, std::span<const std::byte> data,
+                             bool treatExistingAsSuccess = true);
 };
 
 // Atomic file writer for safe concurrent writes

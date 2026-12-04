@@ -920,6 +920,7 @@ if wasi_enabled
   # Keep this intentionally small so cross-compilers don't need system libs like
   # OpenSSL/libcurl/sqlite/onnx.
   subdir('src/core')
+  subdir('src/diff')
 
   if get_option('build-mcp-server')
     subdir('src/mcp')
@@ -928,13 +929,14 @@ if wasi_enabled
 else
   # Core libraries (ordered by dependency)
   subdir('src/core')
+  subdir('src/diff')
   subdir('src/config')
   subdir('src/crypto')
   subdir('src/chunking')
   subdir('src/compression')
+  subdir('src/manifest')
   subdir('src/storage')
   subdir('src/memory_sync')
-  subdir('src/manifest')
   subdir('src/metadata')
   subdir('src/extraction')
   subdir('src/detection')
