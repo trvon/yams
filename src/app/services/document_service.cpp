@@ -238,23 +238,36 @@ public:
     Result<std::string> resolveToHash(const std::string& query, const ResolveOptions& opts = {}) {
         spdlog::info("[RESOLVE] Starting resolution for: '{}'", query);
 
-        // Strategy 1: FileName exact match (highest priority for --name documents, including
-        // slash-qualified logical names like "r19/swarm12/x")
+        const bool hasGlobWildcard =
+            query.find('*') != std::string::npos || query.find('?') != std::string::npos;
+
+        // Strategy 1: Exact path / path-head match (authoritative for logical paths and aliases
+        // tracked in document_path_heads, unless --oldest explicitly requests historical ordering)
+        if (!opts.oldest && !hasGlobWildcard) {
+            if (auto hash = tryExactPath(query)) {
+                spdlog::info("[RESOLVE] ✓ Resolved via exact path");
+                return *hash;
+            }
+        }
+
+        // Strategy 2: FileName exact match (basename lookups and --oldest ordering)
         if (auto hash = tryFileName(query, opts)) {
             spdlog::info("[RESOLVE] ✓ Resolved via fileName exact match");
             return *hash;
         }
 
-        // Strategy 2: Tree-based lookup (PBI-053)
+        // Strategy 3: Tree-based lookup (PBI-053)
         if (auto hash = tryTreeLookup(query)) {
             spdlog::info("[RESOLVE] ✓ Resolved via path tree");
             return *hash;
         }
 
-        // Strategy 3: Exact path match
-        if (auto hash = tryExactPath(query)) {
-            spdlog::info("[RESOLVE] ✓ Resolved via exact path");
-            return *hash;
+        // Strategy 4: Exact path fallback (when --oldest skipped Strategy 1)
+        if (opts.oldest && !hasGlobWildcard) {
+            if (auto hash = tryExactPath(query)) {
+                spdlog::info("[RESOLVE] ✓ Resolved via exact path");
+                return *hash;
+            }
         }
 
         // Strategy 4: Path pattern matching (suffix/relative)
@@ -2116,14 +2129,48 @@ public:
         if (!canonical || !canonical.value() || canonical.value()->filePath != info.filePath) {
             // An alias has its own head/revision; never rewrite the canonical
             // content row's series on behalf of a sibling location. Still clear
-            // is_latest on the superseded canonical head of info.filePath, if any.
+            // is_latest on any prior canonical row of info.filePath (whether live
+            // or previously retired), so the series has no stale is_latest=true row
+            // while its head points to an alias.
+            int64_t clearedPriorId = 0;
             if (const auto priorDoc = ctx_.metadataRepo->findDocumentByExactPath(info.filePath);
                 priorDoc && priorDoc.value().has_value() && priorDoc.value()->id != docId) {
                 const auto priorCanon = ctx_.metadataRepo->getDocument(priorDoc.value()->id);
                 if (priorCanon && priorCanon.value() &&
                     priorCanon.value()->filePath == info.filePath) {
-                    (void)ctx_.metadataRepo->setMetadata(priorDoc.value()->id, "is_latest",
+                    clearedPriorId = priorDoc.value()->id;
+                    (void)ctx_.metadataRepo->setMetadata(clearedPriorId, "is_latest",
                                                          metadata::MetadataValue(false));
+                }
+            }
+            metadata::DocumentQueryOptions seriesOpts;
+            seriesOpts.metadataFilters.emplace_back("series_key", info.filePath);
+            seriesOpts.currentPathsOnly = false;
+            if (auto seriesDocs = ctx_.metadataRepo->queryDocuments(seriesOpts);
+                seriesDocs && !seriesDocs.value().empty()) {
+                std::vector<int64_t> ids;
+                ids.reserve(seriesDocs.value().size());
+                for (const auto& d : seriesDocs.value()) {
+                    if (d.id != docId && d.id != clearedPriorId) {
+                        ids.push_back(d.id);
+                    }
+                }
+                if (!ids.empty()) {
+                    if (auto metaMap = ctx_.metadataRepo->getMetadataForDocuments(ids); metaMap) {
+                        std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>>
+                            staleClears;
+                        for (const auto& [candId, kv] : metaMap.value()) {
+                            if (const auto it = kv.find("is_latest");
+                                it != kv.end() &&
+                                (it->second.asBoolean() || it->second.asString() == "true")) {
+                                staleClears.emplace_back(candId, "is_latest",
+                                                         metadata::MetadataValue(false));
+                            }
+                        }
+                        if (!staleClears.empty()) {
+                            (void)ctx_.metadataRepo->setMetadataBatch(staleClears);
+                        }
+                    }
                 }
             }
             return;
