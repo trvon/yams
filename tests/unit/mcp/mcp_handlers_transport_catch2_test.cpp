@@ -1253,6 +1253,8 @@ TEST_CASE("MCP transport: diff hash mode, document version mode, gaps, truncatio
                         "\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\n"},
         {"hash_bin_a", std::string("\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16)},
         {"hash_bin_b", std::string("\x89PNG\r\n\x1a\n\0\0\0\rIEND", 16)},
+        {"hash_multi_a", "h1_old\nc1\nc2\nc3\nc4\nc5\nc6\nc7\nc8\nc9\nc10\nh2_old\n"},
+        {"hash_multi_b", "h1_new\nc1\nc2\nc3\nc4\nc5\nc6\nc7\nc8\nc9\nc10\nh2_new\n"},
     };
     TestHarness h;
 
@@ -1310,6 +1312,27 @@ TEST_CASE("MCP transport: diff hash mode, document version mode, gaps, truncatio
             v1.hash = "hash_same";
             v1.indexedTimestamp = 100;
             resp.versions = {v2, v1};
+            return Response{std::move(resp)};
+        }
+        if (req.filepath == "docs/multi-snap.md") {
+            resp.found = true;
+            resp.totalVersions = 3;
+            FileVersion v2Snap3;
+            v2Snap3.version = 2;
+            v2Snap3.hash = "hash_v2";
+            v2Snap3.snapshotId = "snap-3";
+            v2Snap3.indexedTimestamp = 200;
+            FileVersion v2Snap2;
+            v2Snap2.version = 2;
+            v2Snap2.hash = "hash_v2";
+            v2Snap2.snapshotId = "snap-2";
+            v2Snap2.indexedTimestamp = 200;
+            FileVersion v1Snap1;
+            v1Snap1.version = 1;
+            v1Snap1.hash = "hash_v1";
+            v1Snap1.snapshotId = "snap-1";
+            v1Snap1.indexedTimestamp = 100;
+            resp.versions = {v2Snap3, v2Snap2, v1Snap1};
             return Response{std::move(resp)};
         }
         resp.found = true;
@@ -1444,6 +1467,104 @@ TEST_CASE("MCP transport: diff hash mode, document version mode, gaps, truncatio
         auto binData = extractData(bin);
         CHECK(binData["binary"] == true);
         CHECK(binData["identical"] == false);
+    }
+
+    SECTION(
+        "multi-snapshot duplicate (version, hash) rows deduplicate before default prev->latest") {
+        auto res = h.callQueryStep("diff", json{{"name", "docs/multi-snap.md"}});
+        REQUIRE_FALSE(isQueryStepError(res));
+        auto data = extractData(res);
+        CHECK(data["mode"] == "version");
+        CHECK(data["from"]["version"] == 1);
+        CHECK(data["from"]["hash"] == "hash_v1");
+        CHECK(data["to"]["version"] == 2);
+        CHECK(data["to"]["hash"] == "hash_v2");
+        CHECK(data["identical"] == false);
+        CHECK(data["additions"] == 2);
+        CHECK(data["deletions"] == 1);
+    }
+
+    SECTION("truncated hunks never emit mismatched old_count/new_count vs lines") {
+        // Two 5-line hunks (~180 bytes estimated each); max_bytes=240 fits hunk 1 only.
+        auto partial = h.callQueryStep(
+            "diff",
+            json{{"hash_a", "hash_multi_a"}, {"hash_b", "hash_multi_b"}, {"max_bytes", 240}});
+        REQUIRE_FALSE(isQueryStepError(partial));
+        auto partialData = extractData(partial);
+        CHECK(partialData["truncated"] == true);
+        REQUIRE(partialData["hunks"].size() == 1);
+        for (const auto& hunk : partialData["hunks"]) {
+            std::size_t oldLines = 0;
+            std::size_t newLines = 0;
+            for (const auto& line : hunk["lines"]) {
+                const auto kind = line["kind"].get<std::string>();
+                if (kind == "context") {
+                    ++oldLines;
+                    ++newLines;
+                } else if (kind == "removed") {
+                    ++oldLines;
+                } else if (kind == "added") {
+                    ++newLines;
+                }
+            }
+            CHECK(hunk["old_count"].get<std::size_t>() == oldLines);
+            CHECK(hunk["new_count"].get<std::size_t>() == newLines);
+        }
+
+        // Budget smaller than a single hunk drops it rather than emitting a partial hunk.
+        auto midFirst = h.callQueryStep(
+            "diff",
+            json{{"hash_a", "hash_multi_a"}, {"hash_b", "hash_multi_b"}, {"max_bytes", 100}});
+        REQUIRE_FALSE(isQueryStepError(midFirst));
+        auto midFirstData = extractData(midFirst);
+        CHECK(midFirstData["truncated"] == true);
+        CHECK(midFirstData["hunks"].empty());
+    }
+
+    SECTION("bare basename collision returns InvalidArgument with candidate paths") {
+        h.transport->on<ListRequest>([](const ListRequest& req) -> Result<Response> {
+            ListResponse resp;
+            if (req.namePattern == "spec.md") {
+                ListEntry e1;
+                e1.path = "a/spec.md";
+                e1.name = "spec.md";
+                ListEntry e2;
+                e2.path = "b/spec.md";
+                e2.name = "spec.md";
+                resp.items = {e1, e2};
+                resp.totalCount = 2;
+            } else if (req.namePattern == "unique.md") {
+                ListEntry e1;
+                e1.path = "a/unique.md";
+                e1.name = "unique.md";
+                resp.items = {e1};
+                resp.totalCount = 1;
+            } else if (req.namePattern == "exact.md") {
+                ListEntry e1;
+                e1.path = "exact.md";
+                e1.name = "exact.md";
+                ListEntry e2;
+                e2.path = "sub/exact.md";
+                e2.name = "exact.md";
+                resp.items = {e1, e2};
+                resp.totalCount = 2;
+            }
+            return Response{std::move(resp)};
+        });
+
+        auto ambig = h.callQueryStep("diff", json{{"name", "spec.md"}});
+        CHECK(isQueryStepError(ambig));
+        const std::string ambigDump = ambig.dump();
+        CHECK(ambigDump.find("Ambiguous document name 'spec.md'") != std::string::npos);
+        CHECK(ambigDump.find("a/spec.md") != std::string::npos);
+        CHECK(ambigDump.find("b/spec.md") != std::string::npos);
+        CHECK(h.transport->recordedOf<FileHistoryRequest>().empty());
+
+        auto unique = h.callQueryStep("diff", json{{"name", "unique.md"}});
+        REQUIRE_FALSE(isQueryStepError(unique));
+
+        auto exact = h.callQueryStep("diff", json{{"name", "exact.md"}});
+        REQUIRE_FALSE(isQueryStepError(exact));
     }
 
     SECTION("invalid argument combinations rejected before contacting daemon") {

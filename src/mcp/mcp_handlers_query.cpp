@@ -56,6 +56,7 @@
 #include <memory>
 #include <optional>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -1179,6 +1180,52 @@ MCPServer::handleSearchDocuments(const MCPSearchRequest& req) {
         toMeta = json{{"hash", hashB}};
     } else {
         mode = "version";
+        const bool isBareBasename =
+            name.find('/') == std::string::npos && name.find('\\') == std::string::npos;
+        if (isBareBasename) {
+            daemon::ListRequest listReq;
+            listReq.namePattern = name;
+            listReq.pathsOnly = true;
+            listReq.limit = 500;
+            auto listRes = co_await daemon_client_->list(listReq);
+            if (listRes) {
+                std::set<std::string> distinctPaths;
+                bool hasExactMatch = false;
+                for (const auto& item : listRes.value().items) {
+                    std::string normPath = !item.path.empty() ? item.path : item.name;
+                    std::replace(normPath.begin(), normPath.end(), '\\', '/');
+                    while (normPath.size() > 2 && normPath[0] == '.' && normPath[1] == '/') {
+                        normPath.erase(0, 2);
+                    }
+                    if (normPath.empty()) {
+                        continue;
+                    }
+                    if (normPath == name) {
+                        hasExactMatch = true;
+                        distinctPaths.insert(std::move(normPath));
+                    } else if (normPath.size() > name.size() &&
+                               normPath[normPath.size() - name.size() - 1] == '/' &&
+                               normPath.compare(normPath.size() - name.size(), name.size(), name) ==
+                                   0) {
+                        distinctPaths.insert(std::move(normPath));
+                    }
+                }
+                if (distinctPaths.size() > 1 && !hasExactMatch) {
+                    std::string pathList;
+                    for (const auto& p : distinctPaths) {
+                        if (!pathList.empty()) {
+                            pathList += ", ";
+                        }
+                        pathList += p;
+                    }
+                    co_return Error{ErrorCode::InvalidArgument,
+                                    "Ambiguous document name '" + name +
+                                        "' matches multiple paths: " + pathList +
+                                        ". Specify an exact path."};
+                }
+            }
+        }
+
         daemon::FileHistoryRequest hreq;
         hreq.filepath = name;
         auto hres = co_await daemon_client_->fileHistory(hreq);
@@ -1221,6 +1268,29 @@ MCPServer::handleSearchDocuments(const MCPSearchRequest& req) {
                                      return a.indexedTimestamp < b.indexedTimestamp;
                                  });
             }
+        }
+
+        // Deduplicate multi-snapshot rows that refer to the same (version, hash) so default
+        // prev -> latest selection never diffs a version against itself.
+        {
+            std::vector<daemon::FileVersion> deduped;
+            deduped.reserve(versions.size());
+            if (hasExplicitVersions) {
+                std::set<std::pair<int64_t, std::string>> seen;
+                for (auto& v : versions) {
+                    if (seen.emplace(v.version, v.hash).second) {
+                        deduped.push_back(std::move(v));
+                    }
+                }
+            } else {
+                for (auto& v : versions) {
+                    if (!deduped.empty() && deduped.back().hash == v.hash) {
+                        continue;
+                    }
+                    deduped.push_back(std::move(v));
+                }
+            }
+            versions = std::move(deduped);
         }
 
         auto effectiveVersion = [&](std::size_t idx) -> int64_t {
@@ -1367,18 +1437,17 @@ MCPServer::handleSearchDocuments(const MCPSearchRequest& req) {
     bool hunksTruncated = false;
     out.hunks.reserve(diffRes.hunks.size());
     for (const auto& hunk : diffRes.hunks) {
-        if (hunkBytes >= maxBytes) {
+        std::size_t hunkCost = 0;
+        for (const auto& line : hunk.lines) {
+            hunkCost += line.text.size() + 32;
+        }
+        if (hunkCost > maxBytes || hunkBytes > maxBytes - hunkCost) {
             hunksTruncated = true;
             break;
         }
+        hunkBytes += hunkCost;
         json linesArr = json::array();
         for (const auto& line : hunk.lines) {
-            const std::size_t lineCost = line.text.size() + 32;
-            if (hunkBytes + lineCost > maxBytes) {
-                hunksTruncated = true;
-                break;
-            }
-            hunkBytes += lineCost;
             const char* kindStr = "context";
             if (line.kind == yams::diff::DiffLine::Kind::Added) {
                 kindStr = "added";
@@ -1396,9 +1465,6 @@ MCPServer::handleSearchDocuments(const MCPSearchRequest& req) {
                                      {"new_start", hunk.newStart},
                                      {"new_count", hunk.newCount},
                                      {"lines", std::move(linesArr)}});
-        }
-        if (hunksTruncated) {
-            break;
         }
     }
     if (hunksTruncated) {
