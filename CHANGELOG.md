@@ -1,16 +1,32 @@
 # Changelog
 
-## Unreleased
+## [0.25.0](https://github.com/trvon/yams/compare/v0.24.0...v0.25.0) (2026-12-04)
 
 ### Added
 
-* **cli:** shared text-output budgets, compact retrieval, inclusive content slices, and global grep result caps. See [bounded CLI retrieval](docs/cli-retrieval.md).
-* **cli:** Git-worktree freshness checks and incremental ingestion with exact path retirement, preserving shared content and graph history. Older daemons fail closed on the distinct unlink operation.
+* **diff,cli,mcp:** linear-space Myers unified diff engine (`yams_diff`) powering `yams diff` across document versions (`--from`/`--to`, `--stats`, `--json`, `-U`), hash prefixes, and Merkle snapshot-to-snapshot diffs (`TreeBuilder` wired into directory indexing and KG context), plus MCP `diff` and `file_history` read-only ops (#696, #698, #699, #703).
+* **versioning,cli:** full CAS version lineage (`--expect-hash` / `--if-not-exists`), full `FileHistory` support for slash-qualified logical names, and `--version N` retrieval on `yams cat`, `yams get`, and MCP `get` (#695, #698, #699).
+* **scratchpad,cas,ttl:** atomic CAS/TTL scratchpad coordination (`--if-not-exists`, `--expect-hash`, `--expect-meta`, `--ttl`, `--latest-per-name`), structured CAS conflict head-state JSON (`current_hash`, `current_version`, `current_metadata`), and MCP `add` CAS (`expect_hash`/`if_not_exists`) (#662, #689, #703).
+* **cli:** uniform `--format json` and `--hash-only`, shared comma-aware `-m`/`--expect-meta` parsing, true `yams list` pagination (`total`, `has_more`, `next_offset`, `--compact`), `--sort size|hash|name`, `--changes`/`--change-window`, `--snapshot-id`/`--compare-to`, and `yams cat --format raw|text|json` (#687, #688, #699).
+* **cli:** shared text-output budgets, compact retrieval, inclusive content slices, global grep result caps (see [bounded CLI retrieval](docs/cli-retrieval.md)), and Git-worktree freshness checks with incremental ingestion and exact path retirement.
+* **mobile:** in-process Simeon embeddings and vector search with mobile SQLite WAL/cache bounds and Zstd level-5 tuning (#667).
+
+### Performance
+
+* **storage,metadata:** contentless-delete FTS5 (`documents_fts` v51) and transparent Zstd compression with inline previews for `document_content` (v52), plus `refs.db` audit-log gating, drop+recreate prune, and incremental vacuum (#670, #675, #677).
+* **search,grep:** trigram-first candidate discovery with chunked `documentIds` pushdown in `GrepService` (4–12× faster unscoped `yams grep`) and `list` top-K pushdown (#665, #684).
+* **daemon:** idle RSS reduction via SQLite cache release and flat caches, KG batching with topology pressure checks, sync `add` offload to `WorkCoordinator` with `PostIngestQueue` enqueue, and skipping eager `kgStore_->healthCheck()` on CLI startup (#661, #681, #694, #700).
+
+### Changed
+
+* **mcp:** split monolithic `mcp_server_handlers.cpp` into 4 domain translation units (`query`, `write`, `graph_session`, `ops`), derived code-mode `describeOp` schemas directly from `internalRegistry_`, exposed `suggest_context`/`semantic_dedupe` and full `list` filters, and added socket-free `IClientTransport` handler tests (#702, #703).
 
 ### Fixed
 
-* **daemon:** `daemon start` with `--socket` or `--data-dir` no longer stops or takes over a daemon serving another store. The explicit socket wins over config and discovery; the PID file and log follow a non-default socket or data dir (new `daemon start --log-file`); start refuses, naming both data dirs, when the target socket belongs to another store.
-* **retrieval:** apply basename and location-metadata filters before pagination; retain distinct current locations for shared-content grep candidates and enforce worktree scope after FTS/semantic projection.
+* **cli,update:** fixed `yams update --name --latest` executor hang / eager local storage init, forwarded `--tags`/`--remove-tags` in `executeAsync()` with tag counts in JSON output, and deleted removed `tag:<name>` rows from `metadata` with exact tag-delta accounting (#706).
+* **versioning:** fixed alias `resolveNameToHash` to consult `document_path_heads` first, cleared stale `is_latest=true` on prior canonical rows on alias writes, serialized concurrent non-CAS versioning per path, and reconciled path-head revisions after head deletes (#698, #701, #707).
+* **daemon,doctor:** surfaced vector/model dimension mismatches in `yams status`/`daemon status`, added PID-aware `--stop-daemon` to `yams doctor --recreate-vectors`, guarded `requestExecutor_` reset on abandoned-worker shutdown, and fixed `daemon start --socket`/`--data-dir` isolation (#683, #686, #692, #694, #698).
+* **storage,repair,search:** hardened CNRK frame integrity and manifest-aware ref rebuilds, fixed KG orphan cleanup cursor, FTS5 cache invalidation, lexical delta publish on commit, and Windows atomic replace retries (#654, #657, #664, #676).
 
 ## [0.24.0](https://github.com/trvon/yams/compare/v0.23.1...v0.24.0) (2026-11-26)
 
