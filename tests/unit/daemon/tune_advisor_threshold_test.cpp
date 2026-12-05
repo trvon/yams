@@ -682,7 +682,7 @@ TEST_CASE("detectAppleSiliconGpu populates all fields", "[daemon][gpu][catch2]")
     // Cross-check: read hw.memsize via sysctl, verify vramBytes ≈ 75% of memsize
     uint64_t memsize = 0;
     size_t len = sizeof(memsize);
-    REQUIRE(detail::sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0);
+    REQUIRE(::sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0);
     REQUIRE(memsize > 0);
 
     uint64_t expected = static_cast<uint64_t>(static_cast<double>(memsize) * 0.75);
