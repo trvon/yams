@@ -411,7 +411,9 @@ TEST_CASE("ProtoSerializer roundtrip: Document CRUD, chunked get, cat, list, del
         resp.centroidDims = 384;
         resp.centroidPreview = {0.1F, -0.2F, 0.3F};
         resp.hasContent = true;
-        resp.content = std::string("\x00\x01binary-body\xFF", 15);
+        resp.content = std::string("\x00\x01"
+                                   "binary-body\xFF",
+                                   14);
         resp.metadata = {{"author", "alice"}, {"topic", "ipc"}};
         resp.fileName = "notes.md";
         resp.size = 512;
@@ -1719,6 +1721,7 @@ TEST_CASE("ProtoSerializer roundtrip: GetStats and detailed StatusResponse",
         badJsonResp.additionalStats["json"] = "{not-json";
         badJsonResp.additionalStats["plugins_json"] = "{also-not-json";
         auto badOut = roundtripResponse(badJsonResp);
+        CHECK(badOut.additionalStats.at("json") == R"({"plugins_json":"{also-not-json"})");
         CHECK(badOut.additionalStats.at("plugins_json") == "{also-not-json");
     }
 
