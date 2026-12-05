@@ -83,6 +83,63 @@ void releaseFreedSlabsToOs() noexcept {
     (void)malloc_trim(0);
 #endif
 }
+
+struct PoolResizePolicy {
+    const char* poolName;
+    const char* logLabel;
+    int32_t minSize;
+    int32_t maxSize;
+    int32_t scaleStep;
+    double highThreshold;
+    double lowThreshold;
+    uint32_t hysteresisTicks;
+};
+
+void resizeGovernorPool(ResourceGovernor& governor, const PoolResizePolicy& policy,
+                        uint32_t currentSize, double util, uint32_t& highTicks,
+                        uint32_t& lowTicks) {
+    if (util > policy.highThreshold) {
+        highTicks++;
+        lowTicks = 0;
+        if (highTicks >= policy.hysteresisTicks) {
+            int32_t target = static_cast<int32_t>(currentSize) + policy.scaleStep;
+            int32_t maxSize = policy.maxSize;
+            // Check with ResourceGovernor if scaling is allowed
+            if (TuneAdvisor::enableResourceGovernor() &&
+                !governor.canScaleUp(policy.poolName, policy.scaleStep)) {
+                maxSize = static_cast<int32_t>(currentSize); // Don't grow
+            }
+            target = std::min(target, maxSize);
+            int32_t delta = target - static_cast<int32_t>(currentSize);
+            if (delta > 0) {
+                const auto newSize = governor.applyPoolDelta(
+                    {policy.poolName, delta, "tuning_load_grow", TuneAdvisor::poolCooldownMs()});
+                spdlog::debug("TuningManager: {} pool grown by {} to {} (util={:.1f}%)",
+                              policy.logLabel, delta, newSize, util * 100.0);
+            }
+            highTicks = 0;
+        }
+    } else if (util < policy.lowThreshold) {
+        lowTicks++;
+        highTicks = 0;
+        if (lowTicks >= policy.hysteresisTicks) {
+            int32_t target = static_cast<int32_t>(currentSize) - policy.scaleStep;
+            target = std::max(target, policy.minSize);
+            int32_t delta = target - static_cast<int32_t>(currentSize);
+            if (delta < 0) {
+                const auto newSize = governor.applyPoolDelta(
+                    {policy.poolName, delta, "tuning_load_shrink", TuneAdvisor::poolCooldownMs()});
+                spdlog::debug("TuningManager: {} pool shrunk by {} to {} (util={:.1f}%)",
+                              policy.logLabel, -delta, newSize, util * 100.0);
+            }
+            lowTicks = 0;
+        }
+    } else {
+        // Reset hysteresis counters when in middle range
+        highTicks = 0;
+        lowTicks = 0;
+    }
+}
 } // namespace
 
 RepairHoldHints computeRepairHoldHints(ResourcePressureLevel level, std::uint64_t repairBacklog,
@@ -529,6 +586,24 @@ bool TuningManager::tick_once() {
         return true; // Not ready yet → treat as idle
     }
 
+    // Phase 1: ResourceGovernor & ONNX cap clamping, tick metrics, ingest & poll cadence
+    const TickMetrics metrics = updateGovernorAndMetrics(governor, govSnap);
+
+    // Phase 2: PostIngestQueue dynamic concurrency scaling
+    tunePostIngestConcurrency(governor, govSnap, metrics);
+
+    // Phase 3: Writer budget, dynamic IPC/IO pool & connection-slot resizing
+    const std::size_t writerBudget = tunePoolsAndConnections(governor, metrics);
+
+    // Phase 4: FSM metrics, TuningSnapshot publish, repair control & idle maintenance
+    publishMetricsAndRunMaintenance(governor, govSnap, metrics, writerBudget);
+
+    return metrics.daemonIdle;
+}
+
+TuningManager::TickMetrics
+TuningManager::updateGovernorAndMetrics(ResourceGovernor& governor,
+                                        const ResourceSnapshot& govSnap) {
     // =========================================================================
     // Resource Governor: collect metrics and respond to memory pressure
     // =========================================================================
@@ -695,6 +770,23 @@ bool TuningManager::tick_once() {
     } catch (...) {
         logIgnoredTuningException("Adaptive worker poll tuning failed");
     }
+
+    return TickMetrics{
+        .activeConns = activeConns,
+        .activeNonHealthRequests = activeNonHealthRequests,
+        .workerThreads = workerThreads,
+        .workerQueued = workerQueued,
+        .muxQueuedBytes = muxQueuedBytes,
+        .daemonIdle = daemonIdle,
+    };
+}
+
+void TuningManager::tunePostIngestConcurrency(ResourceGovernor& governor,
+                                              const ResourceSnapshot& govSnap,
+                                              const TickMetrics& metrics) {
+    const std::uint64_t activeNonHealthRequests = metrics.activeNonHealthRequests;
+    const std::uint64_t workerQueued = metrics.workerQueued;
+    const std::uint64_t muxQueuedBytes = metrics.muxQueuedBytes;
 
     // PBI-05a: PostIngestQueue dynamic concurrency scaling
     // Scale up when there's a large backlog, scale down when idle
@@ -1163,6 +1255,12 @@ bool TuningManager::tick_once() {
     } catch (...) {
         logIgnoredTuningException("Post-ingest dynamic scaling failed");
     }
+}
+
+std::size_t TuningManager::tunePoolsAndConnections(ResourceGovernor& governor,
+                                                   const TickMetrics& metrics) {
+    const std::uint64_t activeConns = metrics.activeConns;
+    const std::uint64_t muxQueuedBytes = metrics.muxQueuedBytes;
 
     // Writer budget observability: ensure a non-zero budget is published
     std::size_t writerBudget = TuneAdvisor::serverWriterBudgetBytesPerTurn();
@@ -1199,100 +1297,36 @@ bool TuningManager::tick_once() {
         // Hysteresis: only resize if utilization has been high/low for multiple ticks
         // NOTE: These are member variables (not static locals) so they reset on stop/start.
         // See ipcHighTicks_, ipcLowTicks_, ioHighTicks_, ioLowTicks_ in TuningManager.h
-
         const double highThreshold = 0.80;  // Grow when >80% utilized
         const double lowThreshold = 0.20;   // Shrink when <20% utilized
         const uint32_t hysteresisTicks = 3; // Require 3 consecutive ticks
         const int32_t scaleStep = static_cast<int32_t>(TuneAdvisor::poolScaleStep());
 
-        // IPC pool sizing
-        if (ipcUtil > highThreshold) {
-            ipcHighTicks_++;
-            ipcLowTicks_ = 0;
-            if (ipcHighTicks_ >= hysteresisTicks) {
-                // Grow pool
-                int32_t target = static_cast<int32_t>(ipcStats.current_size) + scaleStep;
-                int32_t maxSize = static_cast<int32_t>(TuneAdvisor::poolMaxSizeIpc());
-                // Check with ResourceGovernor if scaling is allowed
-                if (TuneAdvisor::enableResourceGovernor() &&
-                    !governor.canScaleUp("ipc", scaleStep)) {
-                    maxSize = static_cast<int32_t>(ipcStats.current_size); // Don't grow
-                }
-                target = std::min(target, maxSize);
-                int32_t delta = target - static_cast<int32_t>(ipcStats.current_size);
-                if (delta > 0) {
-                    const auto newSize = governor.applyPoolDelta(
-                        {"ipc", delta, "tuning_load_grow", TuneAdvisor::poolCooldownMs()});
-                    spdlog::debug("TuningManager: IPC pool grown by {} to {} (util={:.1f}%)", delta,
-                                  newSize, ipcUtil * 100.0);
-                }
-                ipcHighTicks_ = 0;
-            }
-        } else if (ipcUtil < lowThreshold) {
-            ipcLowTicks_++;
-            ipcHighTicks_ = 0;
-            if (ipcLowTicks_ >= hysteresisTicks) {
-                // Shrink pool
-                int32_t target = static_cast<int32_t>(ipcStats.current_size) - scaleStep;
-                int32_t minSize = static_cast<int32_t>(TuneAdvisor::poolMinSizeIpc());
-                target = std::max(target, minSize);
-                int32_t delta = target - static_cast<int32_t>(ipcStats.current_size);
-                if (delta < 0) {
-                    const auto newSize = governor.applyPoolDelta(
-                        {"ipc", delta, "tuning_load_shrink", TuneAdvisor::poolCooldownMs()});
-                    spdlog::debug("TuningManager: IPC pool shrunk by {} to {} (util={:.1f}%)",
-                                  -delta, newSize, ipcUtil * 100.0);
-                }
-                ipcLowTicks_ = 0;
-            }
-        } else {
-            // Reset hysteresis counters when in middle range
-            ipcHighTicks_ = 0;
-            ipcLowTicks_ = 0;
-        }
+        resizeGovernorPool(governor,
+                           PoolResizePolicy{
+                               .poolName = "ipc",
+                               .logLabel = "IPC",
+                               .minSize = static_cast<int32_t>(TuneAdvisor::poolMinSizeIpc()),
+                               .maxSize = static_cast<int32_t>(TuneAdvisor::poolMaxSizeIpc()),
+                               .scaleStep = scaleStep,
+                               .highThreshold = highThreshold,
+                               .lowThreshold = lowThreshold,
+                               .hysteresisTicks = hysteresisTicks,
+                           },
+                           ipcStats.current_size, ipcUtil, ipcHighTicks_, ipcLowTicks_);
 
-        // IO pool sizing (similar logic)
-        if (ioUtil > highThreshold) {
-            ioHighTicks_++;
-            ioLowTicks_ = 0;
-            if (ioHighTicks_ >= hysteresisTicks) {
-                int32_t target = static_cast<int32_t>(ioStats.current_size) + scaleStep;
-                int32_t maxSize = static_cast<int32_t>(TuneAdvisor::poolMaxSizeIpcIo());
-                // Check with ResourceGovernor if scaling is allowed
-                if (TuneAdvisor::enableResourceGovernor() &&
-                    !governor.canScaleUp("ipc_io", scaleStep)) {
-                    maxSize = static_cast<int32_t>(ioStats.current_size); // Don't grow
-                }
-                target = std::min(target, maxSize);
-                int32_t delta = target - static_cast<int32_t>(ioStats.current_size);
-                if (delta > 0) {
-                    const auto newSize = governor.applyPoolDelta(
-                        {"ipc_io", delta, "tuning_load_grow", TuneAdvisor::poolCooldownMs()});
-                    spdlog::debug("TuningManager: IO pool grown by {} to {} (util={:.1f}%)", delta,
-                                  newSize, ioUtil * 100.0);
-                }
-                ioHighTicks_ = 0;
-            }
-        } else if (ioUtil < lowThreshold) {
-            ioLowTicks_++;
-            ioHighTicks_ = 0;
-            if (ioLowTicks_ >= hysteresisTicks) {
-                int32_t target = static_cast<int32_t>(ioStats.current_size) - scaleStep;
-                int32_t minSize = static_cast<int32_t>(TuneAdvisor::poolMinSizeIpcIo());
-                target = std::max(target, minSize);
-                int32_t delta = target - static_cast<int32_t>(ioStats.current_size);
-                if (delta < 0) {
-                    const auto newSize = governor.applyPoolDelta(
-                        {"ipc_io", delta, "tuning_load_shrink", TuneAdvisor::poolCooldownMs()});
-                    spdlog::debug("TuningManager: IO pool shrunk by {} to {} (util={:.1f}%)",
-                                  -delta, newSize, ioUtil * 100.0);
-                }
-                ioLowTicks_ = 0;
-            }
-        } else {
-            ioHighTicks_ = 0;
-            ioLowTicks_ = 0;
-        }
+        resizeGovernorPool(governor,
+                           PoolResizePolicy{
+                               .poolName = "ipc_io",
+                               .logLabel = "IO",
+                               .minSize = static_cast<int32_t>(TuneAdvisor::poolMinSizeIpcIo()),
+                               .maxSize = static_cast<int32_t>(TuneAdvisor::poolMaxSizeIpcIo()),
+                               .scaleStep = scaleStep,
+                               .highThreshold = highThreshold,
+                               .lowThreshold = lowThreshold,
+                               .hysteresisTicks = hysteresisTicks,
+                           },
+                           ioStats.current_size, ioUtil, ioHighTicks_, ioLowTicks_);
     } catch (const std::exception& e) {
         logIgnoredTuningException("Dynamic pool resizing failed", e);
     } catch (...) {
@@ -1387,7 +1421,17 @@ bool TuningManager::tick_once() {
         logIgnoredTuningException("Connection slot resizing failed");
     }
 
-    // Expose pool sizes and writer budget to FSM metrics for downstream visibility
+    return writerBudget;
+}
+
+void TuningManager::publishMetricsAndRunMaintenance(ResourceGovernor& governor,
+                                                    const ResourceSnapshot& govSnap,
+                                                    const TickMetrics& metrics,
+                                                    std::size_t writerBudget) {
+    const std::uint64_t activeConns = metrics.activeConns;
+    const std::uint64_t activeNonHealthRequests = metrics.activeNonHealthRequests;
+    const std::uint64_t muxQueuedBytes = metrics.muxQueuedBytes;
+    const bool daemonIdle = metrics.daemonIdle;
 
     // Expose pool sizes and writer budget to FSM metrics for downstream visibility
     try {
@@ -1595,8 +1639,6 @@ bool TuningManager::tick_once() {
             releaseFreedSlabsToOs();
         }
     }
-
-    return daemonIdle;
 }
 
 } // namespace yams::daemon
