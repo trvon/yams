@@ -202,11 +202,11 @@ class ReleaseCandidateTests(unittest.TestCase):
         start = lines.index("permissions:") + 1
         scopes = {}
         for line in lines[start:]:
-            if not line.startswith("  "):
-                break
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
+            if not line.startswith("  "):
+                break
             key, _, value = stripped.partition(":")
             scopes[key.strip()] = value.strip()
         self.assertEqual({"contents": "write", "pull-requests": "read"}, scopes)
