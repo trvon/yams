@@ -383,7 +383,10 @@ TEST_CASE_METHOD(VectorDbEdgeFixture,
         CHECK(db1.createTable());
         CHECK(db1.createTableChecked().has_value());
 
+        auto ent =
+            makeEntity("node_m1", "d1", EntityEmbeddingType::SIGNATURE, {1.0f, 0.0f, 0.0f, 0.0f});
         REQUIRE(db1.insertVector(makeRecord("m1", "d1", {1.0f, 0.0f, 0.0f, 0.0f})));
+        REQUIRE(db1.insertEntityVector(ent).has_value());
         db1.dropTable(); // intentional safety no-op, preserves schema
 
         // Move construct and move assign
@@ -395,9 +398,91 @@ TEST_CASE_METHOD(VectorDbEdgeFixture,
         db3 = std::move(db2);
         CHECK(db3.isInitialized());
         CHECK(db3.getVector("m1").has_value());
+        CHECK(db3.hasEntityEmbedding("node_m1"));
 
         db3.close();
         CHECK_FALSE(db3.isInitialized());
+
+        // Post-close search error and empty-result paths
+        const std::vector<float> query{1.0f, 0.0f, 0.0f, 0.0f};
+        auto closedSearchRes = db3.searchSimilarChecked(query);
+        REQUIRE_FALSE(closedSearchRes.has_value());
+        CHECK(closedSearchRes.error().code == yams::ErrorCode::NotInitialized);
+        CHECK(db3.searchSimilar(query).empty());
+        CHECK(db3.search(query).empty());
+        CHECK(db3.searchSimilarToDocument("d1").empty());
+
+        auto closedBatchSearchRes = db3.searchSimilarBatchChecked({query});
+        REQUIRE_FALSE(closedBatchSearchRes.has_value());
+        CHECK(closedBatchSearchRes.error().code == yams::ErrorCode::NotInitialized);
+        CHECK(db3.searchSimilarBatch({query}).empty());
+
+        // Post-close pagination and read paths
+        auto closedPageRes = db3.getVectorsPage("", "", 10);
+        REQUIRE_FALSE(closedPageRes.has_value());
+        CHECK(closedPageRes.error().code == yams::ErrorCode::NotInitialized);
+        CHECK_FALSE(db3.getVector("m1").has_value());
+        CHECK(db3.getVectorsBatch({"m1"}).empty());
+        CHECK(db3.getVectorsByDocument("d1").empty());
+        CHECK(db3.getDocumentLevelVectorsAll().empty());
+
+        auto closedHasEmbRes = db3.hasEmbeddingChecked("d1");
+        REQUIRE_FALSE(closedHasEmbRes.has_value());
+        CHECK(closedHasEmbRes.error().code == yams::ErrorCode::NotInitialized);
+        CHECK_FALSE(db3.hasEmbedding("d1"));
+
+        auto closedHashesRes = db3.getEmbeddedDocumentHashesChecked();
+        REQUIRE_FALSE(closedHashesRes.has_value());
+        CHECK(closedHashesRes.error().code == yams::ErrorCode::NotInitialized);
+        CHECK(db3.getEmbeddedDocumentHashes().empty());
+
+        // Post-close entity error and empty-result paths
+        auto closedInsertEntRes = db3.insertEntityVector(ent);
+        REQUIRE_FALSE(closedInsertEntRes.has_value());
+        CHECK(closedInsertEntRes.error().code == yams::ErrorCode::NotInitialized);
+
+        auto closedUpdateEntRes =
+            db3.updateEntityVector("node_m1", EntityEmbeddingType::SIGNATURE, ent);
+        REQUIRE_FALSE(closedUpdateEntRes.has_value());
+        CHECK(closedUpdateEntRes.error().code == yams::ErrorCode::NotInitialized);
+
+        auto closedDeleteNodeRes = db3.deleteEntityVectorsByNode("node_m1");
+        REQUIRE_FALSE(closedDeleteNodeRes.has_value());
+        CHECK(closedDeleteNodeRes.error().code == yams::ErrorCode::NotInitialized);
+
+        auto closedDeleteDocRes = db3.deleteEntityVectorsByDocument("d1");
+        REQUIRE_FALSE(closedDeleteDocRes.has_value());
+        CHECK(closedDeleteDocRes.error().code == yams::ErrorCode::NotInitialized);
+
+        auto closedMarkStaleRes = db3.markEntityAsStale("node_m1");
+        REQUIRE_FALSE(closedMarkStaleRes.has_value());
+        CHECK(closedMarkStaleRes.error().code == yams::ErrorCode::NotInitialized);
+
+        auto closedSearchEntRes = db3.searchEntitiesChecked(query);
+        REQUIRE_FALSE(closedSearchEntRes.has_value());
+        CHECK(closedSearchEntRes.error().code == yams::ErrorCode::NotInitialized);
+        CHECK(db3.searchEntities(query).empty());
+
+        auto closedNodeEntRes = db3.getEntityVectorsByNodeChecked("node_m1");
+        REQUIRE_FALSE(closedNodeEntRes.has_value());
+        CHECK(closedNodeEntRes.error().code == yams::ErrorCode::NotInitialized);
+        CHECK(db3.getEntityVectorsByNode("node_m1").empty());
+
+        auto closedDocEntRes = db3.getEntityVectorsByDocumentChecked("d1");
+        REQUIRE_FALSE(closedDocEntRes.has_value());
+        CHECK(closedDocEntRes.error().code == yams::ErrorCode::NotInitialized);
+        CHECK(db3.getEntityVectorsByDocument("d1").empty());
+
+        auto closedHasEntRes = db3.hasEntityEmbeddingChecked("node_m1");
+        REQUIRE_FALSE(closedHasEntRes.has_value());
+        CHECK(closedHasEntRes.error().code == yams::ErrorCode::NotInitialized);
+        CHECK_FALSE(db3.hasEntityEmbedding("node_m1"));
+
+        auto closedEntCountRes = db3.getEntityVectorCountChecked();
+        REQUIRE_FALSE(closedEntCountRes.has_value());
+        CHECK(closedEntCountRes.error().code == yams::ErrorCode::NotInitialized);
+        CHECK(db3.getEntityVectorCount() == 0);
+
         REQUIRE(db3.initialize());
         CHECK(db3.isInitialized());
     }
