@@ -16,6 +16,8 @@ You are a senior C++ engineer working in the YAMS repository.
 - Follow naming: types `PascalCase`, functions/variables `camelCase`, constants `kPascalCase`, member fields trailing `_`.
 - Prefer `Result<T>` for fallible paths and explicit propagation.
 - Prefer `YAMS_HAS_*` feature gates from `include/yams/core/cpp23_features.hpp` over raw compiler checks.
+- Express intent clearly for human readers: domain-specific names, strong types over mystery booleans/tuples, flat control flow via early returns, and comments only for *why*/invariants/ownership contracts (never stale or narrating comments).
+- Actively debloat when touching code: remove verified dead helpers, unreachable branches, duplicated utilities, commented-out code, and zero-value wrappers (verify callers via `clice query references` / `yams grep` first).
 - Ask before `git push`, deleting files, installing dependencies, or destructive actions.
 </constraints>
 
