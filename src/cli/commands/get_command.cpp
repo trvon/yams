@@ -21,6 +21,7 @@
 #include <yams/cli/time_parser.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
+#include <yams/common/hash_predicates.h>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/compressor_interface.h>
 #include <yams/daemon/client/daemon_client.h>
@@ -149,11 +150,12 @@ public:
 
         try {
             if (hash_.empty() && name_.empty() && !target_.empty()) {
-                if (isValidHashPrefix(target_)) {
+                if (yams::common::looksLikePartialHashArgument(target_)) {
                     hash_ = target_;
                 } else {
                     name_ = target_;
-                    if (!name_.empty() && name_[0] != '/' && !isValidHashPrefix(name_)) {
+                    if (!name_.empty() && name_[0] != '/' &&
+                        !yams::common::looksLikePartialHashArgument(name_)) {
                         std::error_code ec;
                         if (std::filesystem::exists(name_, ec) && !ec) {
                             try {
@@ -579,7 +581,7 @@ private:
         }
 
         // Try as partial hash first (if it looks like hex and is 6+ characters)
-        if (isValidHashPrefix(name)) {
+        if (yams::common::looksLikePartialHashArgument(name)) {
             auto hashResult = resolvePartialHash(name);
             if (hashResult) {
                 return hashResult.value();
@@ -698,16 +700,6 @@ private:
         }
 
         return Error{ErrorCode::NotFound, "No document found with name: " + name};
-    }
-
-    bool isValidHashPrefix(const std::string& input) const {
-        // Must be at least 6 characters for unambiguous hash prefixes
-        if (input.length() < 6 || input.length() > 64) {
-            return false;
-        }
-
-        // Must contain only hexadecimal characters (case insensitive)
-        return std::all_of(input.begin(), input.end(), [](char c) { return std::isxdigit(c); });
     }
 
     Result<std::string> resolvePartialHash(const std::string& hashPrefix) {

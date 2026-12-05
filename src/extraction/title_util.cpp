@@ -1,3 +1,4 @@
+#include <yams/common/string_utils.h>
 #include <yams/extraction/title_util.h>
 
 #include <algorithm>
@@ -12,17 +13,7 @@ namespace {
 
 constexpr size_t kMaxTitleLen = 120;
 
-std::string trimCopy(std::string_view input) {
-    size_t start = 0;
-    size_t end = input.size();
-    while (start < end && std::isspace(static_cast<unsigned char>(input[start]))) {
-        ++start;
-    }
-    while (end > start && std::isspace(static_cast<unsigned char>(input[end - 1]))) {
-        --end;
-    }
-    return std::string(input.substr(start, end - start));
-}
+using yams::common::trimCopy;
 
 std::string collapseWhitespace(std::string s) {
     std::string out;
