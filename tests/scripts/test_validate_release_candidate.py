@@ -187,15 +187,30 @@ class ReleaseCandidateTests(unittest.TestCase):
         self.assertIn("if-no-files-found: warn", workflow)
         self.assertNotIn("continue-on-error:", workflow)
 
-    def test_workflow_is_read_only_and_uses_pinned_release_please_dry_run(self) -> None:
+    def test_workflow_has_least_privilege_and_uses_pinned_release_please_dry_run(
+        self,
+    ) -> None:
         workflow = (ROOT / ".github/workflows/release-candidate.yml").read_text(
             encoding="utf-8"
         )
 
-        self.assertIn("contents: read", workflow)
-        self.assertIn("pull-requests: read", workflow)
-        self.assertNotIn("contents: write", workflow)
-        self.assertNotIn("pull-requests: write", workflow)
+        # release-please --dry-run calls POST /releases/generate-notes, which
+        # needs contents: write. That is the only write scope allowed, and the
+        # token must never reach fork code (no pull_request_target, same-repo
+        # guard below).
+        lines = workflow.splitlines()
+        start = lines.index("permissions:") + 1
+        scopes = {}
+        for line in lines[start:]:
+            if not line.startswith("  "):
+                break
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            key, _, value = stripped.partition(":")
+            scopes[key.strip()] = value.strip()
+        self.assertEqual({"contents": "write", "pull-requests": "read"}, scopes)
+        self.assertNotIn("pull_request_target", workflow)
         self.assertIn("release-please@17.11.2", workflow)
         self.assertIn("--dry-run", workflow)
         self.assertIn("--target-branch=experimental", workflow)
