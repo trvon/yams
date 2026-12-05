@@ -41,22 +41,10 @@ std::string_view pool_role(const ConnectionPoolConfig& config) {
     return "mixed";
 }
 
-bool db_lifetime_trace_enabled() {
-    static std::atomic<int> cached{-1};
-    int cachedValue = cached.load(std::memory_order_relaxed);
-    if (cachedValue >= 0) {
-        return cachedValue == 1;
-    }
-
-    const bool enabled = yams::config::read_env_bool("YAMS_TRACE_DB_LIFETIME").valueOr(false);
-    cached.store(enabled ? 1 : 0, std::memory_order_relaxed);
-    return enabled;
-}
-
 void trace_pool_lifetime(const char* event, const ConnectionPool* pool, std::string_view dbPath,
                          size_t availableCount, size_t leasedCount, size_t totalConnections,
                          size_t activeConnections) {
-    if (!db_lifetime_trace_enabled()) {
+    if (!yams::config::db_lifetime_trace_enabled()) {
         return;
     }
     std::fprintf(stderr,

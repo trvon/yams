@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace yams::metadata {
@@ -9,6 +10,22 @@ namespace yams::metadata {
 struct DocumentQueryOptions;
 
 namespace repository {
+
+/// True when `key` can be safely interpolated into a SQLite JSON path expression `$.\"<key>\"`.
+[[nodiscard]] inline bool isSafeJsonPathKey(std::string_view key) noexcept {
+    if (key.empty()) {
+        return false;
+    }
+    for (unsigned char c : key) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == ':' ||
+                        c == '/';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
 
 struct BindParam {
     enum class Type { Text, Int } type;

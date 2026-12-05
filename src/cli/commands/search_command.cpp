@@ -20,6 +20,7 @@
 #include <yams/cli/session_store.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
+#include <yams/common/string_utils.h>
 #include <yams/common/utf8_utils.h>
 #include <yams/config/config_helpers.h>
 #include <yams/metadata/kg_relation_summary.h>
@@ -820,19 +821,13 @@ private:
         }
     }
 
-    static std::string trim(const std::string& s) {
-        std::string copy = s;
-        yams::config::trim(copy);
-        return copy;
-    }
-
     static std::vector<std::string> splitCommaPatterns(const std::vector<std::string>& inputs) {
         std::vector<std::string> out;
         for (const auto& entry : inputs) {
             std::stringstream ss(entry);
             std::string tok;
             while (std::getline(ss, tok, ',')) {
-                auto t = trim(tok);
+                auto t = yams::common::trimCopy(tok);
                 if (!t.empty())
                     out.push_back(t);
             }
@@ -848,7 +843,7 @@ private:
         std::stringstream ss(filterTags_);
         std::string tag;
         while (std::getline(ss, tag, ',')) {
-            auto s = trim(tag);
+            auto s = yams::common::trimCopy(tag);
             if (!s.empty()) {
                 tags.push_back(std::move(s));
             }
@@ -1132,11 +1127,11 @@ public:
                     }
                     std::ostringstream ss;
                     ss << fin.rdbuf();
-                    query_ = trim(ss.str());
+                    query_ = yams::common::trimCopy(ss.str());
                 } else if (readStdin_ || (!queryFile_.empty() && queryFile_ == "-")) {
                     std::ostringstream ss;
                     ss << std::cin.rdbuf();
-                    query_ = trim(ss.str());
+                    query_ = yams::common::trimCopy(ss.str());
                 }
             }
             // Fold any extra positional tokens into the final query
@@ -1147,7 +1142,7 @@ public:
                         joiner << ' ';
                     joiner << extraArgs_[i];
                 }
-                auto extras = trim(joiner.str());
+                auto extras = yams::common::trimCopy(joiner.str());
                 if (!extras.empty()) {
                     if (query_.empty()) {
                         query_ = extras;
@@ -1427,11 +1422,11 @@ public:
                 }
                 std::ostringstream ss;
                 ss << fin.rdbuf();
-                query_ = trim(ss.str());
+                query_ = yams::common::trimCopy(ss.str());
             } else if (readStdin_ || (!queryFile_.empty() && queryFile_ == "-")) {
                 std::ostringstream ss;
                 ss << std::cin.rdbuf();
-                query_ = trim(ss.str());
+                query_ = yams::common::trimCopy(ss.str());
             }
         }
         // Fold extra positional tokens already captured in callback
@@ -1442,7 +1437,7 @@ public:
                     joiner << ' ';
                 joiner << extraArgs_[i];
             }
-            auto extras = trim(joiner.str());
+            auto extras = yams::common::trimCopy(joiner.str());
             if (!extras.empty()) {
                 if (query_.empty())
                     query_ = extras;

@@ -26,16 +26,6 @@ namespace yams::app::services::utils {
 // Pattern is matched against the entire text.
 namespace {
 
-std::string trimCopy(const std::string& value) {
-    const auto isSpace = [](unsigned char c) { return std::isspace(c) != 0; };
-    auto begin = std::find_if_not(value.begin(), value.end(), isSpace);
-    auto end = std::find_if_not(value.rbegin(), value.rend(), isSpace).base();
-    if (begin >= end) {
-        return {};
-    }
-    return std::string(begin, end);
-}
-
 std::int64_t nowEpochSeconds() {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -91,7 +81,7 @@ Result<std::int64_t> parseIso8601ish(std::string value) {
     // YYYY-MM-DD
     // YYYY-MM-DD HH:MM:SS
     // YYYY-MM-DDTHH:MM:SS[Z]
-    value = trimCopy(value);
+    value = yams::common::trimCopy(value);
     if (!value.empty() && (value.back() == 'Z' || value.back() == 'z')) {
         value.pop_back();
     }
@@ -187,7 +177,7 @@ std::string collapseDoubleStarDir(const std::string& pattern) {
 } // namespace
 
 Result<std::int64_t> parseTimeExpression(const std::string& timeExpr) {
-    const std::string trimmed = trimCopy(timeExpr);
+    const std::string trimmed = yams::common::trimCopy(timeExpr);
     if (trimmed.empty()) {
         return Error{ErrorCode::InvalidArgument, "Time expression is empty"};
     }

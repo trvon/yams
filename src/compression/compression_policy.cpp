@@ -6,20 +6,13 @@
 #include <filesystem>
 #include <mutex>
 #include <thread>
+#include <yams/common/string_utils.h>
 #include <yams/compression/compression_policy.h>
 #include <yams/compression/compression_utils.h>
 
 namespace yams::compression {
 
 namespace {
-/**
- * @brief Convert string to lowercase
- */
-std::string toLowerCase(std::string str) {
-    std::ranges::transform(str, str.begin(), [](unsigned char c) { return std::tolower(c); });
-    return str;
-}
-
 /**
  * @brief Get current CPU usage (simplified)
  */
@@ -195,7 +188,7 @@ uint8_t CompressionPolicy::selectLevel(CompressionAlgorithm algo,
 bool CompressionPolicy::isCompressibleType(const std::string& mimeType,
                                            std::string_view filename) const {
     // First check excluded types
-    if (rules_.excludedTypes.count(toLowerCase(mimeType)) > 0) {
+    if (rules_.excludedTypes.count(yams::common::asciiToLowerCopy(mimeType)) > 0) {
         return false;
     }
 
@@ -206,7 +199,7 @@ bool CompressionPolicy::isCompressibleType(const std::string& mimeType,
     }
 
     // Check if explicitly compressible
-    if (rules_.compressibleTypes.count(toLowerCase(mimeType)) > 0) {
+    if (rules_.compressibleTypes.count(yams::common::asciiToLowerCopy(mimeType)) > 0) {
         return true;
     }
 
@@ -216,7 +209,7 @@ bool CompressionPolicy::isCompressibleType(const std::string& mimeType,
     }
 
     // Default: check if it's a text-based MIME type
-    auto lowerMime = toLowerCase(mimeType);
+    auto lowerMime = yams::common::asciiToLowerCopy(mimeType);
     return lowerMime.find("text/") == 0 || lowerMime.find("application/") == 0;
 }
 
@@ -228,14 +221,14 @@ bool CompressionPolicy::hasSystemResources() const {
 std::string CompressionPolicy::getExtension(const std::string& filename) {
     auto pos = filename.rfind('.');
     if (pos != std::string::npos && pos > 0 && pos < filename.length() - 1) {
-        return toLowerCase(filename.substr(pos));
+        return yams::common::asciiToLowerCopy(filename.substr(pos));
     }
     return "";
 }
 
 bool CompressionPolicy::isAlreadyCompressed(const api::ContentMetadata& metadata) const {
     // Check MIME type
-    auto lowerMime = toLowerCase(metadata.mimeType);
+    auto lowerMime = yams::common::asciiToLowerCopy(metadata.mimeType);
     if (lowerMime.find("compressed") != std::string::npos ||
         lowerMime.find("zip") != std::string::npos || lowerMime.find("gzip") != std::string::npos) {
         return true;

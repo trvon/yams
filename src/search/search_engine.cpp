@@ -12,6 +12,7 @@
 #include "search_lexical_pipeline_internal.h"
 #include "search_vector_pipeline_internal.h"
 #include "search_vector_stage.h"
+#include <yams/common/string_utils.h>
 #include <yams/config/detail/config_parse_utils.h>
 #include <yams/core/assert.hpp>
 #include <yams/core/cpp23_features.hpp>
@@ -845,25 +846,6 @@ PreFusionSignalMap buildPreFusionSignalMap(const std::vector<ComponentResult>& c
 
 // ── Path-seed helpers (merged from CorpusAdapter) ────────────────────────
 
-std::string lowerCopy(std::string_view in) {
-    std::string out;
-    out.reserve(in.size());
-    for (unsigned char ch : in) {
-        out.push_back(static_cast<char>(std::tolower(ch)));
-    }
-    return out;
-}
-
-std::string trimCopy(std::string_view in) {
-    while (!in.empty() && std::isspace(static_cast<unsigned char>(in.front()))) {
-        in.remove_prefix(1);
-    }
-    while (!in.empty() && std::isspace(static_cast<unsigned char>(in.back()))) {
-        in.remove_suffix(1);
-    }
-    return std::string(in);
-}
-
 bool looksStructured(std::string_view query) {
     return query.find('=') != std::string_view::npos || query.find('/') != std::string_view::npos ||
            query.find('\\') != std::string_view::npos ||
@@ -900,7 +882,7 @@ std::vector<std::string> tokenizeQueryTerms(std::string_view query) {
             ++pos;
         }
         if (pos > start) {
-            std::string term = lowerCopy(query.substr(start, pos - start));
+            std::string term = yams::common::asciiToLowerCopy(query.substr(start, pos - start));
             while (!term.empty() &&
                    (term.front() == '.' || term.front() == '-' || term.front() == '#')) {
                 term.erase(term.begin());
@@ -924,10 +906,10 @@ struct PathQuerySeed {
 
 void addUniquePathSeed(std::vector<PathQuerySeed>& seeds, std::unordered_set<std::string>& seen,
                        std::string text, std::string kind, float weight) {
-    text = trimCopy(text);
+    text = yams::common::trimCopy(text);
     if (text.size() < 2)
         return;
-    std::string key = lowerCopy(text);
+    std::string key = yams::common::asciiToLowerCopy(text);
     if (!seen.insert(key).second)
         return;
     seeds.push_back(PathQuerySeed{std::move(text), std::move(kind), weight});
@@ -939,7 +921,7 @@ std::vector<PathQuerySeed> buildPathSeedsFromQuery(std::string_view query,
     std::unordered_set<std::string> seen;
     seeds.reserve(maxSeeds);
 
-    const std::string whole = trimCopy(query);
+    const std::string whole = yams::common::trimCopy(query);
     if ((looksStructured(query) || query.size() <= 64) && !whole.empty()) {
         addUniquePathSeed(seeds, seen, whole, "whole_query", looksStructured(query) ? 1.0f : 0.82f);
     }
@@ -4549,7 +4531,7 @@ Result<std::vector<ComponentResult>> SearchEngine::Impl::queryPathTree(const std
             if (!docResults)
                 continue;
 
-            const std::string lowerSeed = lowerCopy(seed.text);
+            const std::string lowerSeed = yams::common::asciiToLowerCopy(seed.text);
             for (std::size_t rank = 0; rank < docResults.value().size(); ++rank) {
                 const auto& doc = docResults.value()[rank];
                 if (doc.sha256Hash.empty() && doc.filePath.empty())
@@ -4562,7 +4544,7 @@ Result<std::vector<ComponentResult>> SearchEngine::Impl::queryPathTree(const std
                 item.rank = rank;
                 item.snippet = doc.filePath;
 
-                const std::string lowerPath = lowerCopy(doc.filePath);
+                const std::string lowerPath = yams::common::asciiToLowerCopy(doc.filePath);
                 const auto seedPos = lowerPath.find(lowerSeed);
                 float score = 0.48f * seed.weight;
                 if (seedPos != std::string::npos && !lowerPath.empty()) {

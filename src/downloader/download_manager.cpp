@@ -16,6 +16,7 @@
  */
 
 #include <yams/common/fs_utils.h>
+#include <yams/common/string_utils.h>
 #include <yams/crypto/hasher.h>
 #include <yams/downloader/downloader.hpp>
 
@@ -646,7 +647,8 @@ public:
             if (request.checksum.has_value()) {
                 const auto& exp = *request.checksum;
                 const bool algoOk = (exp.algo == digest.algo);
-                const bool hexOk = algoOk && (to_lower(exp.hex) == to_lower(digest.hex));
+                const bool hexOk = algoOk && (yams::common::asciiToLowerCopy(exp.hex) ==
+                                              yams::common::asciiToLowerCopy(digest.hex));
                 if (!algoOk || !hexOk) {
                     disk_->cleanup(stagingFile);
                     return Error{ErrorCode::ChecksumMismatch, "Checksum mismatch (expected " +
@@ -795,16 +797,6 @@ public:
 
     [[nodiscard]] StorageConfig storageConfig() const override { return storage_; }
     [[nodiscard]] DownloaderConfig config() const override { return config_; }
-
-private:
-    static std::string to_lower(const std::string& s) {
-        std::string out;
-        out.reserve(s.size());
-        for (unsigned char c : s) {
-            out.push_back(static_cast<char>(std::tolower(c)));
-        }
-        return out;
-    }
 
 private:
     StorageConfig storage_;

@@ -5,6 +5,7 @@
 #include <yams/app/services/graph_query_service.hpp>
 #include <yams/app/services/services.hpp>
 #include <yams/common/fs_utils.h>
+#include <yams/common/string_utils.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
@@ -207,12 +208,6 @@ thread_local std::string g_temp_string;
 
 void set_last_error(const std::string& message) {
     g_last_error = message;
-}
-
-std::string to_lower_copy(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return value;
 }
 
 std::string iso_timestamp_now() {
@@ -1035,7 +1030,7 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_context_create(
 
         if (config->telemetry_sink && *config->telemetry_sink) {
             std::string sink = config->telemetry_sink;
-            auto lower = to_lower_copy(sink);
+            auto lower = yams::common::asciiToLowerCopy(sink);
             if (lower == "console") {
                 ctx->state.config.telemetry_sink = TelemetrySinkType::Console;
             } else if (lower == "stderr") {

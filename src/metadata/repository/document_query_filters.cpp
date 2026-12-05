@@ -27,21 +27,6 @@ std::string qcol(const CommonFilterSqlFlavor& flavor, std::string_view name) {
     return out;
 }
 
-bool isSafeJsonPathKey(std::string_view key) {
-    if (key.empty()) {
-        return false;
-    }
-    for (unsigned char c : key) {
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == ':' ||
-                        c == '/';
-        if (!ok) {
-            return false;
-        }
-    }
-    return true;
-}
-
 std::string appendMetadataPredicate(bool locations, std::string_view documentId,
                                     const std::string& key, const std::string& value,
                                     std::vector<BindParam>& params) {

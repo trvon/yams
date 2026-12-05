@@ -2,6 +2,7 @@
 #include <yams/cli/doctor/doctor_context.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
+#include <yams/common/hash_predicates.h>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/framed_payload.h>
 #include <yams/crypto/hasher.h>
@@ -126,11 +127,6 @@ ManifestLoadResult loadManifestChunkHashes(const std::filesystem::path& manifest
     return {ManifestLoadResult::Status::Loaded, std::move(chunkHashes)};
 }
 
-bool isHexSha256(std::string_view hash) noexcept {
-    return hash.size() == 64 &&
-           std::ranges::all_of(hash, [](unsigned char c) { return std::isxdigit(c) != 0; });
-}
-
 std::optional<std::string> verifyBlobContent(const std::filesystem::path& objectPath,
                                              const std::string& expectedHash) {
     std::ifstream file(objectPath, std::ios::binary | std::ios::ate);
@@ -213,7 +209,7 @@ StorageBlobCheck::Result StorageBlobCheck::execute(const DoctorContext& ctx, boo
                     r.storageBytes += sz;
                 const std::string objHash = reconstructObjectHash(objectsDir, entry.path());
                 objectHashes.insert(objHash);
-                if (doVerify && isHexSha256(objHash)) {
+                if (doVerify && yams::common::isSha256Hex(objHash)) {
                     if (auto err = verifyBlobContent(entry.path(), objHash)) {
                         r.corruptedBlobs++;
                         if (r.corruptedBlobDetails.size() < 50) {
