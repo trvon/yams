@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstddef>
@@ -79,6 +80,19 @@ ParsedEnvironmentValue<std::uint32_t> read_env_u32(std::string_view key);
 ParsedEnvironmentValue<float> read_env_float(std::string_view key);
 ParsedEnvironmentValue<double> read_env_double(std::string_view key);
 ParsedEnvironmentValue<std::chrono::milliseconds> read_env_milliseconds(std::string_view key);
+
+/// Whether DB lifetime tracing is enabled via `YAMS_TRACE_DB_LIFETIME` (process-cached).
+[[nodiscard]] inline bool db_lifetime_trace_enabled() {
+    static std::atomic<int> cached{-1};
+    const int cachedValue = cached.load(std::memory_order_relaxed);
+    if (cachedValue >= 0) {
+        return cachedValue == 1;
+    }
+
+    const bool enabled = read_env_bool("YAMS_TRACE_DB_LIFETIME").valueOr(false);
+    cached.store(enabled ? 1 : 0, std::memory_order_relaxed);
+    return enabled;
+}
 
 /// Effective vector compatibility policy. A valid true value from any disable alias wins
 /// conservatively; false and invalid aliases do not override a disabled typed default.

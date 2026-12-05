@@ -12,6 +12,7 @@
  * - Depends on spdlog for logging.
  */
 
+#include <yams/common/string_utils.h>
 #include <yams/downloader/downloader.hpp>
 
 #include <spdlog/spdlog.h>
@@ -28,26 +29,6 @@
 #include <string_view>
 
 namespace yams::downloader {
-
-// Local helper: lowercase copy
-static std::string to_lower(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (unsigned char c : s)
-        out.push_back(static_cast<char>(std::tolower(c)));
-    return out;
-}
-
-// Local helper: trim whitespace
-static std::string trim(std::string_view s) {
-    size_t b = 0;
-    size_t e = s.size();
-    while (b < e && std::isspace(static_cast<unsigned char>(s[b])))
-        ++b;
-    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1])))
-        --e;
-    return std::string{s.substr(b, e - b)};
-}
 
 // Map CURLcode to Error
 static Error makeCurlError(CURLcode code, std::string_view where) {
@@ -118,16 +99,16 @@ static size_t header_cb(char* buffer, size_t size, size_t nitems, void* userdata
     if (colon == std::string_view::npos)
         return total;
 
-    auto key = to_lower(trim(line.substr(0, colon)));
-    auto val = trim(line.substr(colon + 1));
+    auto key = yams::common::asciiToLowerCopy(yams::common::trimCopy(line.substr(0, colon)));
+    auto val = yams::common::trimCopy(line.substr(colon + 1));
 
     if (key == "accept-ranges") {
-        if (to_lower(val) == "bytes") {
+        if (yams::common::asciiToLowerCopy(val) == "bytes") {
             ctx->acceptRangesBytes = true;
         }
     } else if (key == "content-length") {
         // Parse uint64 content length (portable implementation)
-        auto sv = trim(val);
+        auto sv = yams::common::trimCopy(val);
         if (!sv.empty()) {
             try {
                 std::uint64_t tmp = std::stoull(sv);
@@ -139,29 +120,30 @@ static size_t header_cb(char* buffer, size_t size, size_t nitems, void* userdata
         }
     } else if (key == "etag") {
         // Strip surrounding quotes if present
-        auto v = trim(val);
+        auto v = yams::common::trimCopy(val);
         if (v.size() >= 2 &&
             ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\''))) {
             v = v.substr(1, v.size() - 2);
         }
         ctx->etag = std::move(v);
     } else if (key == "last-modified") {
-        ctx->lastModified = trim(val);
+        ctx->lastModified = yams::common::trimCopy(val);
     } else if (key == "content-type") {
-        ctx->contentType = trim(val);
+        ctx->contentType = yams::common::trimCopy(val);
     } else if (key == "content-disposition") {
         // Parse filename or filename* parameter
         std::string s = std::string(val);
         size_t pos = 0;
         while (pos < s.size()) {
             size_t semi = s.find(';', pos);
-            std::string part = trim(std::string_view(s).substr(
+            std::string part = yams::common::trimCopy(std::string_view(s).substr(
                 pos, (semi == std::string::npos ? s.size() : semi) - pos));
             if (!part.empty()) {
                 auto eq = part.find('=');
                 if (eq != std::string::npos) {
-                    auto pkey = to_lower(trim(std::string_view(part).substr(0, eq)));
-                    auto pval = trim(std::string_view(part).substr(eq + 1));
+                    auto pkey = yams::common::asciiToLowerCopy(
+                        yams::common::trimCopy(std::string_view(part).substr(0, eq)));
+                    auto pval = yams::common::trimCopy(std::string_view(part).substr(eq + 1));
                     // strip quotes if present
                     if (pval.size() >= 2 && ((pval.front() == '"' && pval.back() == '"') ||
                                              (pval.front() == '\'' && pval.back() == '\''))) {

@@ -6,8 +6,8 @@
 #include <iostream>
 #include <regex>
 #include <yams/cli/command.h>
-#include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/result_helpers.h>
+#include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
 #include <yams/common/fs_utils.h>
 #include <yams/common/pattern_utils.h>
@@ -232,6 +232,7 @@ private:
             output["output_directory"] = outputDir_.string();
             output["layout_template"] = layoutTemplate_;
 
+            auto metadataRepo = cli_->getMetadataRepository();
             json fileList = json::array();
             for (const auto& doc : documents) {
                 json fileInfo;
@@ -240,13 +241,14 @@ private:
                 fileInfo["size"] = doc.fileSize;
 
                 // Get metadata for layout expansion
-                auto metadataRepo = cli_->getMetadataRepository();
-                auto metadataResult = metadataRepo->getAllMetadata(doc.id);
-                if (metadataResult) {
-                    auto layoutResult = expandLayoutTemplate(doc, metadataResult.value());
-                    if (layoutResult) {
-                        auto outputPath = outputDir_ / layoutResult.value();
-                        fileInfo["output_path"] = outputPath.string();
+                if (metadataRepo) {
+                    auto metadataResult = metadataRepo->getAllMetadata(doc.id);
+                    if (metadataResult) {
+                        auto layoutResult = expandLayoutTemplate(doc, metadataResult.value());
+                        if (layoutResult) {
+                            auto outputPath = outputDir_ / layoutResult.value();
+                            fileInfo["output_path"] = outputPath.string();
+                        }
                     }
                 }
 

@@ -839,6 +839,8 @@ private:
             const auto& snap = snapRes.value().value();
             if (!snap.rootTreeHash.empty() && contentStore) {
                 std::unordered_set<std::string> visitedTreeHashes;
+                std::unordered_set<std::string> seenDocHashes;
+                std::vector<std::string> docHashes;
                 bool loadedRoot = false;
 
                 std::function<void(const std::string&, const std::string&)> collectTree =
@@ -874,20 +876,8 @@ private:
                             entry.hash = te.hash;
                             entry.size = te.size;
                             entry.indexedTime = snap.createdTime;
-                            if (!te.hash.empty()) {
-                                auto docRes = metaRepo->getDocumentByHash(te.hash);
-                                if (docRes && docRes.value().has_value()) {
-                                    const auto& doc = docRes.value().value();
-                                    entry.size = doc.fileSize;
-                                    entry.mimeType = doc.mimeType;
-                                    const auto ts =
-                                        std::chrono::duration_cast<std::chrono::seconds>(
-                                            doc.indexedTime.time_since_epoch())
-                                            .count();
-                                    if (ts > 0) {
-                                        entry.indexedTime = ts;
-                                    }
-                                }
+                            if (!te.hash.empty() && seenDocHashes.insert(te.hash).second) {
+                                docHashes.push_back(te.hash);
                             }
                             entries.push_back(std::move(entry));
                         }
@@ -895,6 +885,30 @@ private:
 
                 collectTree(snap.rootTreeHash, "");
                 if (loadedRoot) {
+                    if (!docHashes.empty()) {
+                        auto docsRes = metaRepo->batchGetDocumentsByHash(docHashes);
+                        if (docsRes) {
+                            const auto& docsByHash = docsRes.value();
+                            for (auto& entry : entries) {
+                                if (entry.hash.empty()) {
+                                    continue;
+                                }
+                                auto it = docsByHash.find(entry.hash);
+                                if (it == docsByHash.end()) {
+                                    continue;
+                                }
+                                const auto& doc = it->second;
+                                entry.size = doc.fileSize;
+                                entry.mimeType = doc.mimeType;
+                                const auto ts = std::chrono::duration_cast<std::chrono::seconds>(
+                                                    doc.indexedTime.time_since_epoch())
+                                                    .count();
+                                if (ts > 0) {
+                                    entry.indexedTime = ts;
+                                }
+                            }
+                        }
+                    }
                     return entries;
                 }
             }

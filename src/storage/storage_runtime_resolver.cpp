@@ -25,25 +25,15 @@ namespace yams::storage {
 
 namespace {
 
-std::string trim(std::string_view value) {
-    const auto first = value.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) {
-        return {};
-    }
-    const auto last = value.find_last_not_of(" \t\r\n");
-    return std::string(value.substr(first, last - first + 1));
-}
-
-std::string toLower(std::string value) {
-    return yams::common::asciiToLowerCopy(std::move(value));
-}
+using yams::common::asciiToLowerCopy;
+using yams::common::trimCopy;
 
 std::string expandTilde(std::string_view value) {
     return yams::config::expand_tilde(std::string(value)).string();
 }
 
 std::string normalizeS3Endpoint(std::string endpoint) {
-    endpoint = trim(endpoint);
+    endpoint = trimCopy(endpoint);
     if (endpoint.empty()) {
         return endpoint;
     }
@@ -81,7 +71,7 @@ bool isHexAccountId(std::string_view value) {
 }
 
 std::optional<std::string> parseS3BucketFromUrl(std::string_view url) {
-    std::string value = trim(std::string(url));
+    std::string value = trimCopy(std::string(url));
     if (value.rfind("s3://", 0) != 0) {
         return std::nullopt;
     }
@@ -91,7 +81,7 @@ std::optional<std::string> parseS3BucketFromUrl(std::string_view url) {
     }
     const auto slash = rest.find('/');
     std::string bucket = (slash == std::string::npos) ? rest : rest.substr(0, slash);
-    bucket = trim(bucket);
+    bucket = trimCopy(bucket);
     if (bucket.empty()) {
         return std::nullopt;
     }
@@ -99,11 +89,11 @@ std::optional<std::string> parseS3BucketFromUrl(std::string_view url) {
 }
 
 std::string stripBearerPrefix(std::string value) {
-    value = trim(value);
+    value = trimCopy(value);
     if (value.size() >= 7) {
-        std::string prefix = toLower(value.substr(0, 7));
+        std::string prefix = asciiToLowerCopy(value.substr(0, 7));
         if (prefix == "bearer ") {
-            return trim(value.substr(7));
+            return trimCopy(value.substr(7));
         }
     }
     return value;
@@ -315,7 +305,7 @@ std::string getOrDefault(const std::map<std::string, std::string>& cfg, const st
     if (it == cfg.end()) {
         return fallback;
     }
-    return trim(it->second);
+    return trimCopy(it->second);
 }
 
 } // namespace
@@ -326,7 +316,7 @@ std::size_t testingWriteResponse(char* ptr, std::size_t size, std::size_t nmemb,
 
 Result<std::string> loadCloudflareApiTokenFromKeychain(std::string_view accountIdView) {
 #if defined(__APPLE__) && TARGET_OS_OSX
-    const std::string accountId = trim(std::string(accountIdView));
+    const std::string accountId = trimCopy(std::string(accountIdView));
     if (accountId.empty()) {
         return Error{ErrorCode::InvalidArgument,
                      "Account id is required for keychain token lookup"};
@@ -355,7 +345,7 @@ Result<std::string> loadCloudflareApiTokenFromKeychain(std::string_view accountI
         SecKeychainItemFreeContent(nullptr, passwordData);
     }
 
-    token = trim(token);
+    token = trimCopy(token);
     if (token.empty()) {
         return Error{ErrorCode::InvalidData,
                      "Keychain token entry is empty for account id " + accountId};
@@ -370,8 +360,8 @@ Result<std::string> loadCloudflareApiTokenFromKeychain(std::string_view accountI
 Result<void> storeCloudflareApiTokenInKeychain(std::string_view accountIdView,
                                                std::string_view apiTokenView) {
 #if defined(__APPLE__) && TARGET_OS_OSX
-    const std::string accountId = trim(std::string(accountIdView));
-    const std::string apiToken = trim(std::string(apiTokenView));
+    const std::string accountId = trimCopy(std::string(accountIdView));
+    const std::string apiToken = trimCopy(std::string(apiTokenView));
     if (accountId.empty()) {
         return Error{ErrorCode::InvalidArgument,
                      "Account id is required for keychain token storage"};
@@ -413,12 +403,12 @@ Result<void> storeCloudflareApiTokenInKeychain(std::string_view accountIdView,
 }
 
 bool looksLikeCloudflareApiBearerToken(std::string_view value) {
-    std::string raw = trim(std::string(value));
+    std::string raw = trimCopy(std::string(value));
     if (raw.empty()) {
         return false;
     }
 
-    std::string lowered = toLower(raw);
+    std::string lowered = asciiToLowerCopy(raw);
     if (lowered.rfind("bearer ", 0) == 0) {
         return true;
     }
@@ -440,7 +430,7 @@ bool looksLikeCloudflareApiBearerToken(std::string_view value) {
 }
 
 std::string extractCloudflareR2AccountId(std::string_view endpointHost) {
-    std::string host = toLower(normalizeS3Endpoint(std::string(endpointHost)));
+    std::string host = asciiToLowerCopy(normalizeS3Endpoint(std::string(endpointHost)));
     if (host.empty()) {
         return {};
     }
@@ -471,7 +461,7 @@ bool isCloudflareR2EndpointHost(std::string_view endpointHost) {
 }
 
 std::optional<RemoteFallbackPolicy> parseRemoteFallbackPolicy(std::string value) {
-    value = toLower(trim(value));
+    value = asciiToLowerCopy(trimCopy(value));
     if (value.empty() || value == "strict") {
         return RemoteFallbackPolicy::Strict;
     }
@@ -500,9 +490,9 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
     decision.activeDataDir = requestedDataDir;
 
     const auto cfg = yams::config::parse_simple_toml(configPath);
-    std::string configuredEngine = engineOverride
-                                       ? toLower(*engineOverride)
-                                       : toLower(getOrDefault(cfg, "storage.engine", "local"));
+    std::string configuredEngine =
+        engineOverride ? asciiToLowerCopy(*engineOverride)
+                       : asciiToLowerCopy(getOrDefault(cfg, "storage.engine", "local"));
     if (configuredEngine.empty()) {
         configuredEngine = "local";
     }
@@ -537,7 +527,7 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
     backendConfig.url = getOrDefault(cfg, "storage.s3.url", "");
     backendConfig.region = getOrDefault(cfg, "storage.s3.region", "us-east-1");
     backendConfig.usePathStyle = parseBool(getOrDefault(cfg, "storage.s3.use_path_style", "false"));
-    const auto endpointRaw = trim(getOrDefault(cfg, "storage.s3.endpoint", ""));
+    const auto endpointRaw = trimCopy(getOrDefault(cfg, "storage.s3.endpoint", ""));
     const auto endpointHost = normalizeS3Endpoint(endpointRaw);
     backendConfig.credentials["endpoint"] = endpointRaw.empty() ? endpointHost : endpointRaw;
 
@@ -567,7 +557,7 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
 
     const auto r2AuthModeRaw = getOrDefault(cfg, "storage.s3.r2.auth_mode",
                                             getOrDefault(cfg, "storage.s3.r2_auth_mode", "direct"));
-    std::string r2AuthMode = toLower(trim(r2AuthModeRaw));
+    std::string r2AuthMode = asciiToLowerCopy(trimCopy(r2AuthModeRaw));
     if (r2AuthMode.empty()) {
         r2AuthMode = "direct";
     }
@@ -599,7 +589,7 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
 
         std::string accountId = getOrDefault(cfg, "storage.s3.r2.account_id",
                                              getOrDefault(cfg, "storage.s3.r2_account_id", ""));
-        accountId = trim(accountId);
+        accountId = trimCopy(accountId);
         const std::string endpointAccountId = extractCloudflareR2AccountId(endpointHost);
         if (!accountId.empty() && !endpointAccountId.empty() && accountId != endpointAccountId) {
             return failWithOrFallback(
@@ -638,7 +628,7 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
                                           keychainToken.error().message);
             }
         }
-        apiToken = trim(apiToken);
+        apiToken = trimCopy(apiToken);
         if (apiToken.empty()) {
             return failWithOrFallback(
                 "storage.s3.r2.auth_mode is 'temp_credentials' but no API token is configured "
@@ -649,7 +639,7 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
         std::string parentAccessKeyId =
             getOrDefault(cfg, "storage.s3.r2.parent_access_key_id",
                          getOrDefault(cfg, "storage.s3.r2_parent_access_key_id", ""));
-        parentAccessKeyId = trim(parentAccessKeyId);
+        parentAccessKeyId = trimCopy(parentAccessKeyId);
         if (parentAccessKeyId.empty()) {
             auto parentId = resolveCloudflareTokenId(accountId, apiToken);
             if (!parentId) {
@@ -660,9 +650,9 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
             parentAccessKeyId = parentId.value();
         }
 
-        std::string permission = toLower(
-            trim(getOrDefault(cfg, "storage.s3.r2.permission",
-                              getOrDefault(cfg, "storage.s3.r2_permission", "object-read-write"))));
+        std::string permission = asciiToLowerCopy(trimCopy(
+            getOrDefault(cfg, "storage.s3.r2.permission",
+                         getOrDefault(cfg, "storage.s3.r2_permission", "object-read-write"))));
         if (permission.empty()) {
             permission = "object-read-write";
         }
@@ -674,7 +664,7 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
 
         std::string ttlRaw = getOrDefault(cfg, "storage.s3.r2.ttl_seconds",
                                           getOrDefault(cfg, "storage.s3.r2_ttl_seconds", "3600"));
-        ttlRaw = trim(ttlRaw);
+        ttlRaw = trimCopy(ttlRaw);
         if (ttlRaw.empty()) {
             ttlRaw = "3600";
         }
@@ -693,7 +683,7 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
         backendConfig.credentials["access_key"] = tempCreds.value().accessKeyId;
         backendConfig.credentials["secret_key"] = tempCreds.value().secretAccessKey;
         backendConfig.credentials["session_token"] = tempCreds.value().sessionToken;
-        if (toLower(backendConfig.region) == "us-east-1") {
+        if (asciiToLowerCopy(backendConfig.region) == "us-east-1") {
             backendConfig.region = "auto";
         }
     } else {

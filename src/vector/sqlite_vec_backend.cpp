@@ -341,21 +341,9 @@ std::uint64_t stableStringKey(std::string_view value) noexcept {
     return hash;
 }
 
-bool db_lifetime_trace_enabled() {
-    static std::atomic<int> cached{-1};
-    int cachedValue = cached.load(std::memory_order_relaxed);
-    if (cachedValue >= 0) {
-        return cachedValue == 1;
-    }
-
-    const bool enabled = yams::config::read_env_bool("YAMS_TRACE_DB_LIFETIME").valueOr(false);
-    cached.store(enabled ? 1 : 0, std::memory_order_relaxed);
-    return enabled;
-}
-
 void trace_vector_db_lifetime(const char* event, const void* self, std::string_view path,
                               sqlite3* db, int rc = SQLITE_OK, int liveStatements = -1) {
-    if (!db_lifetime_trace_enabled()) {
+    if (!yams::config::db_lifetime_trace_enabled()) {
         return;
     }
     std::fprintf(stderr, "[VectorDB:%s] this=%p sqlite=%p rc=%d stmts=%d path=%.*s\n", event, self,
@@ -3621,24 +3609,6 @@ private:
 
         if (sqlite3_step(stmt_select_by_chunk_id_) == SQLITE_ROW) {
             return recordFromStatement(stmt_select_by_chunk_id_);
-        }
-
-        return std::nullopt;
-    }
-
-    // Get vector by rowid (assumes lock held)
-    std::optional<VectorRecord> getVectorByRowidUnlocked(int64_t rowid) const {
-        std::lock_guard stmt_lock(stmt_mutex_);
-        if (!stmt_select_by_rowid_) {
-            return std::nullopt;
-        }
-
-        sqlite3_reset(stmt_select_by_rowid_);
-        StmtResetGuard guard(stmt_select_by_rowid_);
-        sqlite3_bind_int64(stmt_select_by_rowid_, 1, rowid);
-
-        if (sqlite3_step(stmt_select_by_rowid_) == SQLITE_ROW) {
-            return recordFromStatement(stmt_select_by_rowid_);
         }
 
         return std::nullopt;

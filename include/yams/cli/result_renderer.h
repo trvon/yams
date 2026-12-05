@@ -12,8 +12,9 @@
 #include <string>
 #include <string_view>
 #include <vector>
-#include <yams/metadata/document_metadata.h>
 #include <yams/cli/content_reference.h>
+#include <yams/cli/ui_helpers.hpp>
+#include <yams/metadata/document_metadata.h>
 #include <yams/search/search_results.h>
 
 namespace yams::cli {
@@ -276,22 +277,7 @@ private:
 
 public:
     [[nodiscard]] static std::string formatSize(int64_t bytes) {
-        constexpr std::array<std::string_view, 5> units = {"B", "KB", "MB", "GB", "TB"};
-
-        if (bytes == 0)
-            return "0 B";
-
-        double size = static_cast<double>(bytes);
-        size_t unitIndex = 0;
-
-        while (size >= 1024.0 && unitIndex < units.size() - 1) {
-            size /= 1024.0;
-            ++unitIndex;
-        }
-
-        std::ostringstream oss;
-        oss << std::fixed << std::setprecision(1) << size << " " << units[unitIndex];
-        return oss.str();
+        return ui::format_bytes(bytes > 0 ? static_cast<uint64_t>(bytes) : 0);
     }
 
     [[nodiscard]] static std::string formatTimestamp(std::chrono::system_clock::time_point tp) {

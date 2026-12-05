@@ -102,6 +102,31 @@ Keep physical-device claims separate and reproducible.
   non-installed implementation headers or explicit test/bootstrap exceptions.
 - Prefer `YAMS_HAS_*` gates from `include/yams/core/cpp23_features.hpp`.
 
+## Readability, Intent & Debloat
+
+Code is read far more often than it is written. Express ideas and intent clearly
+for human readers, and actively remove bloat rather than layering around it.
+
+- **Express intent in names, types, and control flow:** name types, functions,
+  and variables for what they mean in the domain (avoid generic `process`,
+  `handle`, `helper`, `data` when a concrete name exists). Prefer strong types,
+  `enum class`, and small named structs over mystery booleans or positional
+  tuples. Flatten deep nesting with early returns and small, well-named helpers.
+- **Comments explain *why* and invariants, not *what*:** document non-obvious
+  invariants, ownership/lifetime/thread contracts (e.g., which strand/lock owns
+  state), wire/format constraints, and deliberate trade-offs. Delete stale
+  comments, commented-out code, and narrating comments that restate the next
+  line.
+- **Debloat when touching code (net-negative is a win):** delete verified dead
+  helpers, unreachable branches, duplicate formatters/parsers (reuse canonical
+  utilities like `ui::format_bytes`), speculative knobs, and pass-through
+  wrappers that add indirection without clarifying ownership or invariants.
+  Verify zero callers via `clice query references` / `yams grep` (including
+  plugins, tests, and platform paths) before deleting.
+- **Keep seams real and functions scoped:** split oversized TUs or multi-hundred-
+  line functions along genuine domain/ownership boundaries (auditing with
+  `cpp-seam-audit` first), not into trivial one-line indirections.
+
 ## Engineering Quality Loop (C++)
 
 1. Design the seam first: observable behavior, boundary, smallest testable seam.

@@ -799,8 +799,6 @@ public:
 
     boost::asio::awaitable<void> co_enableEmbeddingsAndRebuild();
 
-    Result<void> ensureEmbeddingGeneratorFor(const std::string& modelName);
-
     boost::asio::awaitable<Result<void>> initializeAsyncAwaitable(yams::compat::stop_token token);
 
 #ifdef YAMS_TESTING

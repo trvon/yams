@@ -287,12 +287,6 @@ private:
         return iequals(s.substr(0, prefix.size()), prefix);
     }
 
-    static std::string toLower(std::string s) {
-        // Thin delegate — kept for internal toLowerInPlace calls.
-        toLowerInPlace(s);
-        return s;
-    }
-
     static void toLowerInPlace(std::string& s) {
         // Prefer yams::common::asciiToLowerCopy for copy-and-lowercase;
         // this in-place variant is preserved for hot loops that reuse a buffer.

@@ -843,6 +843,15 @@ if catch2_dep.found()
     'is_parallel': false,
   }]
 
+  catch2_test_table += [{
+    'name': 'proto_serializer_roundtrip',
+    'sources': files('unit/daemon/proto_serializer_roundtrip_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'ipc'],
+    'timeout': 30,
+    'is_parallel': true,
+  }]
+
   catch2_daemon_background_exe = executable('catch2_daemon_background',
     files('unit/daemon/daemon_background_processing_test.cpp'),
     include_directories: incs,
@@ -2103,6 +2112,7 @@ if catch2_dep.found()
       'unit/mcp/mcp_composite_dispatch_catch2_test.cpp',
       'unit/mcp/mcp_mode_router_catch2_test.cpp',
       'unit/mcp/mcp_tool_registry_wrappers_catch2_test.cpp',
+      'unit/mcp/tool_registry_edge_catch2_test.cpp',
       'unit/mcp/mcp_tools_schema_and_smoke_catch2_test.cpp',
       'unit/mcp/stdio_transport_catch2_test.cpp',
     ),
@@ -2348,6 +2358,14 @@ if catch2_dep.found()
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'vector', 'memory-sync'],
     'timeout': 120,
+  }]
+
+  catch2_test_table += [{
+    'name': 'vector_database_edge',
+    'sources': files('unit/vector/vector_database_edge_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'vector'],
+    'timeout': 60,
   }]
 
 #Tokenizer Tests(Catch2) - HuggingFaceTokenizer WordPiece, Unigram, special token injection

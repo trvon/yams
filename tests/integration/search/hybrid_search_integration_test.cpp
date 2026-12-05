@@ -154,10 +154,10 @@ public:
             output.close();
             REQUIRE(output.good());
 
+            // File-backed add without an explicit logical --name override preserves the
+            // canonical filesystem path in filePath and derives fileName from it.
             AddDocumentRequest request;
             request.path = path.string();
-            request.name = fixture.name;
-            request.content = fixture.content;
             request.tags = fixture.tags;
             request.noEmbeddings = true;
             request.waitForProcessing = true;
@@ -463,10 +463,10 @@ TEST_CASE("HybridSearch - workspace scope filters engine and path-pattern result
     };
     for (const auto& [path, content] : files) {
         std::ofstream(path, std::ios::binary | std::ios::trunc) << content;
+        // File-backed add without an explicit logical --name override preserves the
+        // canonical filesystem path so workspace scopePathPrefix filtering matches it.
         AddDocumentRequest add;
         add.path = path.string();
-        add.name = path.filename().string();
-        add.content = content;
         add.noEmbeddings = true;
         add.waitForProcessing = true;
         auto added = cli::run_sync(fixture.client()->streamingAddDocument(add), 10s);
@@ -474,8 +474,10 @@ TEST_CASE("HybridSearch - workspace scope filters engine and path-pattern result
         auto document = metadataRepo->getDocumentByHash(added.value().hash);
         REQUIRE(document);
         REQUIRE(document.value().has_value());
+        REQUIRE(document.value()->filePath == std::filesystem::canonical(path).string());
         REQUIRE(metadataRepo
-                    ->indexDocumentContent(document.value()->id, add.name, content, "text/plain")
+                    ->indexDocumentContent(document.value()->id, path.filename().string(), content,
+                                           "text/plain")
                     .has_value());
     }
     const auto canonicalScope = std::filesystem::canonical(inScope).string();

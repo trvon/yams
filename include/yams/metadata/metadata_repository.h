@@ -1392,8 +1392,6 @@ private:
     queryDocumentsBySpec(Database& db, const sql::QuerySpec& spec,
                          const std::function<Result<void>(Statement&)>& binder) const;
 
-    Result<void> ensureFuzzyIndexInitialized();
-
     Result<int64_t> queryTotalSizeBytesForInitialization();
     Result<std::unordered_map<std::string, int64_t>> queryExtensionCountsForInitialization();
     Result<std::pair<int64_t, int64_t>> queryPathDepthStatsForInitialization();

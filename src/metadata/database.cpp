@@ -11,6 +11,7 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include <yams/config/config_helpers.h>
 #include <yams/metadata/database.h>
 #include <yams/metadata/db_lock_telemetry.h>
 #include <yams/storage/sqlite_retry.h>
@@ -19,23 +20,10 @@ namespace yams::metadata {
 
 namespace {
 
-bool db_lifetime_trace_enabled() {
-    static std::atomic<int> cached{-1};
-    int cachedValue = cached.load(std::memory_order_relaxed);
-    if (cachedValue >= 0) {
-        return cachedValue == 1;
-    }
-
-    const char* env = std::getenv("YAMS_TRACE_DB_LIFETIME"); // NOLINT(concurrency-mt-unsafe)
-    bool enabled = env && *env && std::string_view(env) != "0";
-    cached.store(enabled ? 1 : 0, std::memory_order_relaxed);
-    return enabled;
-}
-
 void trace_db_lifetime(const char* event, const Database* db, std::string_view path,
                        sqlite3* sqliteDb, size_t cacheSize, int rc = SQLITE_OK,
                        int liveStatements = -1) {
-    if (!db_lifetime_trace_enabled()) {
+    if (!yams::config::db_lifetime_trace_enabled()) {
         return;
     }
     std::fprintf(stderr, "[Database:%s] this=%p sqlite=%p rc=%d stmts=%d path=%.*s cache=%zu\n",
