@@ -2359,6 +2359,14 @@ if catch2_dep.found()
     'timeout': 120,
   }]
 
+  catch2_test_table += [{
+    'name': 'vector_database_edge',
+    'sources': files('unit/vector/vector_database_edge_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'vector'],
+    'timeout': 60,
+  }]
+
 #Tokenizer Tests(Catch2) - HuggingFaceTokenizer WordPiece, Unigram, special token injection
 #Always - on : uses synthetic tokenizer.json files, no model downloads or sqlite - vec required.
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
