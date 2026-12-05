@@ -843,6 +843,15 @@ if catch2_dep.found()
     'is_parallel': false,
   }]
 
+  catch2_test_table += [{
+    'name': 'proto_serializer_roundtrip',
+    'sources': files('unit/daemon/proto_serializer_roundtrip_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'ipc'],
+    'timeout': 30,
+    'is_parallel': true,
+  }]
+
   catch2_daemon_background_exe = executable('catch2_daemon_background',
     files('unit/daemon/daemon_background_processing_test.cpp'),
     include_directories: incs,
