@@ -616,3 +616,80 @@ TEST_CASE("UpdateCommand executeAsync persists --tags/--remove-tags and resolves
         CHECK(updJson.at("metadata_updated") == true);
     }
 }
+
+TEST_CASE("Mixing stdin add and file add with the same --name shares one version series",
+          "[cli][add][diff][list][versioning][catch2]") {
+    TempCliWorkspace ws;
+    yams::test::ScopedEnvVar versioningEnv("YAMS_ENABLE_VERSIONING",
+                                           std::optional<std::string>{"1"});
+
+    const std::string logicalName = "r25/finding-foo";
+    const auto otherFile = ws.writeFile("other.md", "v2 injected\n");
+
+    const auto [add1Rc, add1Out] =
+        runCli({"yams", "--data-dir", ws.dataDir.string(), "add", "-", "--name", logicalName,
+                "--no-embeddings", "--format", "json"},
+               "v1 canonical\n");
+    INFO(add1Out);
+    REQUIRE(add1Rc == 0);
+    const auto add1Json = parseJsonPayload(add1Out);
+    const auto v1Hash = add1Json.at("hash").get<std::string>();
+    REQUIRE(v1Hash.size() == 64);
+
+    const auto [add2Rc, add2Out] =
+        runCli({"yams", "--data-dir", ws.dataDir.string(), "add", otherFile.string(), "--name",
+                logicalName, "--no-embeddings", "--format", "json"});
+    INFO(add2Out);
+    REQUIRE(add2Rc == 0);
+    const auto add2Json = parseJsonPayload(add2Out);
+    const auto v2Hash = add2Json.at("hash").get<std::string>();
+    REQUIRE(v2Hash.size() == 64);
+    CHECK(v2Hash != v1Hash);
+
+    const auto [catLatestRc, catLatestOut] =
+        runCli({"yams", "--data-dir", ws.dataDir.string(), "cat", logicalName, "--format", "raw"});
+    INFO(catLatestOut);
+    REQUIRE(catLatestRc == 0);
+    CHECK(catLatestOut == "v2 injected\n");
+
+    const auto [catV1Rc, catV1Out] = runCli({"yams", "--data-dir", ws.dataDir.string(), "cat",
+                                             logicalName, "--version", "1", "--format", "raw"});
+    INFO(catV1Out);
+    REQUIRE(catV1Rc == 0);
+    CHECK(catV1Out == "v1 canonical\n");
+
+    const auto [diffRc, diffOut] = runCli({"yams", "--data-dir", ws.dataDir.string(), "diff",
+                                           logicalName, "--from", "1", "--to", "2"});
+    INFO(diffOut);
+    REQUIRE(diffRc == 0);
+    CHECK(diffOut.find("-v1 canonical") != std::string::npos);
+    CHECK(diffOut.find("+v2 injected") != std::string::npos);
+
+    const auto [listRc, listOut] = runCli({"yams", "--data-dir", ws.dataDir.string(), "list",
+                                           "--latest-per-name", "--format", "json"});
+    INFO(listOut);
+    REQUIRE(listRc == 0);
+    const auto listJson = parseJsonPayload(listOut);
+    REQUIRE(listJson.at("documents").size() == 1);
+    CHECK(listJson["documents"][0].at("name") == logicalName);
+    CHECK(listJson["documents"][0].at("hash") == v2Hash);
+}
+
+TEST_CASE("yams add rejects --name when adding multiple files", "[cli][add][catch2]") {
+    TempCliWorkspace ws;
+    const auto fileA = ws.writeFile("fileA.md", "alpha\n");
+    const auto fileB = ws.writeFile("fileB.md", "beta\n");
+
+    std::ostringstream errBuf;
+    auto* prevCerr = std::cerr.rdbuf(errBuf.rdbuf());
+    const auto [rc, out] = [&]() {
+        auto result = runCli({"yams", "--data-dir", ws.dataDir.string(), "add", fileA.string(),
+                              fileB.string(), "--name", "shared/doc", "--no-embeddings"});
+        std::cerr.rdbuf(prevCerr);
+        return result;
+    }();
+    const std::string combined = out + errBuf.str();
+    INFO(combined);
+    CHECK(rc != 0);
+    CHECK(combined.find("--name") != std::string::npos);
+}

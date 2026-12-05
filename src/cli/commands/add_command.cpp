@@ -517,6 +517,10 @@ public:
                                             "Stdin '-' cannot be combined with other paths"};
                         }
                     }
+                    if (!yams::common::trimCopy(documentName_).empty()) {
+                        co_return Error{ErrorCode::InvalidArgument,
+                                        "--name cannot be used when adding multiple files"};
+                    }
                 }
 
                 SpinnerThread daemonSpinner;
@@ -788,6 +792,10 @@ public:
                 if (hasUnsupportedControlChars(sanitizedName)) {
                     co_return Error{ErrorCode::InvalidArgument,
                                     "Document name contains unsupported control characters"};
+                }
+                if (!sanitizedName.empty() && singleFiles.size() > 1) {
+                    co_return Error{ErrorCode::InvalidArgument,
+                                    "--name cannot be used when adding multiple files"};
                 }
 
                 // Build batch of AddOptions for single files
@@ -1170,6 +1178,10 @@ private:
         } else {
             paths.push_back(std::filesystem::path("-"));
         }
+        if (!yams::common::trimCopy(documentName_).empty() && paths.size() > 1) {
+            return Error{ErrorCode::InvalidArgument,
+                         "--name cannot be used when adding multiple files"};
+        }
 
         if (cli_->getJsonOutput()) {
             json jsonResults = json::array();
@@ -1524,7 +1536,8 @@ private:
         // Build service request
         app::services::StoreDocumentRequest req;
         req.content = content;
-        req.name = documentName_.empty() ? "stdin" : documentName_;
+        const auto trimmedName = yams::common::trimCopy(documentName_);
+        req.name = trimmedName.empty() ? "stdin" : trimmedName;
         req.tags = tags_;
         req.noEmbeddings = noEmbeddings_;
         req.collection = collection_;
@@ -1591,6 +1604,10 @@ private:
         // Build service request
         app::services::StoreDocumentRequest req;
         req.path = filePath.string();
+        const auto trimmedName = yams::common::trimCopy(documentName_);
+        if (!trimmedName.empty()) {
+            req.name = trimmedName;
+        }
         req.tags = tags_;
         req.noEmbeddings = noEmbeddings_;
         req.collection = collection_;

@@ -1,6 +1,7 @@
 #include <yams/app/services/services.hpp>
 #include <yams/common/fs_utils.h>
 #include <yams/common/hash_predicates.h>
+#include <yams/common/string_utils.h>
 #include <yams/common/time_utils.h>
 #include <yams/core/assert.hpp>
 #include <yams/core/checked_arithmetic.h>
@@ -814,13 +815,18 @@ buildDocumentInfo(const StoreDocumentRequest& req, const std::string& usePath,
                 p = std::move(canonical);
             }
         }
-        info.filePath = p.string();
-        // Use explicit name if provided, otherwise derive from path
-        if (!req.name.empty()) {
-            info.fileName = req.name;
-            std::filesystem::path np = req.name;
+        // When an explicit logical name is provided, use it as the canonical filePath
+        // (matching stdin/inline adds) so series_key, document_path_heads, is_latest,
+        // CAS, list --latest-per-name, diff, and cat --version share a single series.
+        // Keep `p` as the real filesystem path for fileSize and FileTypeDetector below.
+        const std::string trimmedName = yams::common::trimCopy(req.name);
+        if (!trimmedName.empty()) {
+            info.filePath = trimmedName;
+            info.fileName = trimmedName;
+            std::filesystem::path np = trimmedName;
             info.fileExtension = np.extension().string();
         } else {
+            info.filePath = p.string();
             info.fileName = p.filename().string();
             info.fileExtension = p.extension().string();
         }
@@ -2003,6 +2009,13 @@ public:
         std::vector<std::pair<const metadata::DocumentInfo*, std::string>> pendingKgSyncs;
         pendingKgSyncs.reserve(pendingMetadata.size());
 
+        std::unordered_map<std::string, std::size_t> batchPathCounts;
+        batchPathCounts.reserve(pendingMetadata.size());
+        for (const auto& pending : pendingMetadata) {
+            ++batchPathCounts[metadata::computePathDerivedValues(pending.info.filePath)
+                                  .normalizedPath];
+        }
+
         for (std::size_t idx = 0; idx < pendingMetadata.size(); ++idx) {
             auto& pending = pendingMetadata[idx];
             const auto& inserted = insertedResults[idx];
@@ -2025,11 +2038,16 @@ public:
             auto& response = outcome->value();
             response.documentId = inserted.value().documentId;
             const auto& request = requests[pending.requestIndex];
+            const auto normalizedPath =
+                metadata::computePathDerivedValues(pending.info.filePath).normalizedPath;
+            const bool duplicatePathInBatch = batchPathCounts[normalizedPath] > 1;
             bool pathRecordedInline = false;
-            if (!inserted.value().pathSeriesInitialized) {
+            if (!inserted.value().pathSeriesInitialized || duplicatePathInBatch) {
                 std::lock_guard<std::mutex> pathLock(pathVersioningMutexFor(pending.info.filePath));
-                applyStoreVersioning(pending.info, response.documentId,
-                                     inserted.value().insertedNewDocument);
+                if (!inserted.value().pathSeriesInitialized) {
+                    applyStoreVersioning(pending.info, response.documentId,
+                                         inserted.value().insertedNewDocument);
+                }
                 auto pathRes = ctx_.metadataRepo->recordDocumentPath(
                     pending.info, response.documentId, pending.pathMetadata);
                 if (!pathRes) {
