@@ -380,7 +380,8 @@ private:
     }
 
     // Hydrate full metadata for a KG node
-    Result<GraphNodeMetadata> hydrateNodeMetadata(std::int64_t nodeId, bool hydrateFully) {
+    Result<GraphNodeMetadata> hydrateNodeMetadata(std::int64_t nodeId, bool hydrateFully,
+                                                  bool hydrateDocuments = true) {
         GraphNodeMetadata metadata;
 
         // Get base node info
@@ -411,35 +412,43 @@ private:
             std::string hash = node.nodeKey.substr(5); // Remove "blob:" prefix
             metadata.documentHash = hash;
 
-            auto docIdResult = kgStore_->getDocumentIdByHash(hash);
-            if (docIdResult && docIdResult.value().has_value()) {
-                metadata.documentId = docIdResult.value();
-
-                // Get document metadata from repository
+            if (hydrateDocuments) {
                 if (metadataRepo_) {
                     auto docResult = metadataRepo_->getDocumentByHash(hash);
                     if (docResult && docResult.value().has_value()) {
                         // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
                         const auto& doc = docResult.value().value();
+                        metadata.documentId = doc.id;
                         metadata.documentPath = doc.filePath;
-
-                        // Tags are stored separately in metadata, not in DocumentInfo
-                        // For now, leave tags empty - they would need to be fetched via
-                        // a separate query if MetadataRepository exposes that API
-                        // TODO: Add tag fetching when API is available
+                    }
+                }
+                if (!metadata.documentId.has_value()) {
+                    auto docIdResult = kgStore_->getDocumentIdByHash(hash);
+                    if (docIdResult && docIdResult.value().has_value()) {
+                        metadata.documentId = docIdResult.value();
+                    }
+                }
+                if (metadataRepo_ && metadata.documentId.has_value()) {
+                    auto tagsRes = metadataRepo_->getDocumentTags(*metadata.documentId);
+                    if (tagsRes) {
+                        metadata.tags = std::move(tagsRes.value());
                     }
                 }
             }
         } else if (node.nodeKey.starts_with("doc:")) {
             // Document node: the key carries the content hash.
             std::string hash = node.nodeKey.substr(4);
-            if (metadataRepo_) {
+            if (hydrateDocuments && metadataRepo_) {
                 auto docResult = metadataRepo_->getDocumentByHash(hash);
                 if (docResult && docResult.value().has_value()) {
                     // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
                     metadata.documentId = docResult.value()->id;
                     // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
                     metadata.documentPath = docResult.value()->filePath;
+                    auto tagsRes = metadataRepo_->getDocumentTags(*metadata.documentId);
+                    if (tagsRes) {
+                        metadata.tags = std::move(tagsRes.value());
+                    }
                 }
             }
             metadata.documentHash = std::move(hash);
@@ -474,6 +483,82 @@ private:
         }
 
         return metadata;
+    }
+
+    // Batch-hydrate document metadata and tags for all collected blob:/doc: nodes
+    void batchHydrateDocumentMetadata(
+        std::unordered_map<int, std::vector<GraphConnectedNode>>& nodesByDistance) {
+        if (!metadataRepo_) {
+            return;
+        }
+
+        std::unordered_set<std::string> seenHashes;
+        std::vector<std::string> hashes;
+        for (const auto& [_, bucket] : nodesByDistance) {
+            for (const auto& connected : bucket) {
+                const auto& meta = connected.nodeMetadata;
+                if (meta.documentHash.has_value() && !meta.documentHash->empty() &&
+                    seenHashes.insert(*meta.documentHash).second) {
+                    hashes.push_back(*meta.documentHash);
+                }
+            }
+        }
+
+        if (hashes.empty()) {
+            return;
+        }
+
+        std::unordered_map<std::string, metadata::DocumentInfo> docsByHash;
+        auto docsRes = metadataRepo_->batchGetDocumentsByHash(hashes);
+        if (docsRes) {
+            docsByHash = std::move(docsRes.value());
+        }
+
+        std::unordered_set<std::int64_t> seenDocIds;
+        std::vector<std::int64_t> docIds;
+        for (auto& [_, bucket] : nodesByDistance) {
+            for (auto& connected : bucket) {
+                auto& meta = connected.nodeMetadata;
+                if (!meta.documentHash.has_value() || meta.documentHash->empty()) {
+                    continue;
+                }
+                auto docIt = docsByHash.find(*meta.documentHash);
+                if (docIt != docsByHash.end()) {
+                    meta.documentId = docIt->second.id;
+                    meta.documentPath = docIt->second.filePath;
+                } else if (meta.node.nodeKey.starts_with("blob:")) {
+                    auto docIdResult = kgStore_->getDocumentIdByHash(*meta.documentHash);
+                    if (docIdResult && docIdResult.value().has_value()) {
+                        meta.documentId = docIdResult.value();
+                    }
+                }
+                if (meta.documentId.has_value() && seenDocIds.insert(*meta.documentId).second) {
+                    docIds.push_back(*meta.documentId);
+                }
+            }
+        }
+
+        if (docIds.empty()) {
+            return;
+        }
+
+        auto tagsRes = metadataRepo_->batchGetDocumentTags(docIds);
+        if (!tagsRes) {
+            return;
+        }
+        const auto& tagsByDocId = tagsRes.value();
+        for (auto& [_, bucket] : nodesByDistance) {
+            for (auto& connected : bucket) {
+                auto& meta = connected.nodeMetadata;
+                if (!meta.documentId.has_value()) {
+                    continue;
+                }
+                auto tagIt = tagsByDocId.find(*meta.documentId);
+                if (tagIt != tagsByDocId.end()) {
+                    meta.tags = tagIt->second;
+                }
+            }
+        }
     }
 
     // Edge cache type: nodeId -> vector of all edges (both incoming and outgoing)
@@ -618,7 +703,16 @@ private:
                 continue;
             }
 
-            auto nodeMetadataResult = hydrateNodeMetadata(currentNodeId, req.hydrateFully);
+            auto existingBucketIt = response.nodesByDistance.find(distance);
+            if (req.maxResultsPerDepth == 0 ||
+                (existingBucketIt != response.nodesByDistance.end() &&
+                 existingBucketIt->second.size() >= req.maxResultsPerDepth)) {
+                response.truncated = true;
+                continue;
+            }
+
+            auto nodeMetadataResult =
+                hydrateNodeMetadata(currentNodeId, req.hydrateFully, /*hydrateDocuments=*/false);
             if (!nodeMetadataResult) {
                 spdlog::warn("Failed to hydrate node {}: {}", currentNodeId,
                              nodeMetadataResult.error().message);
@@ -647,14 +741,14 @@ private:
             }
 
             auto& depthBucket = response.nodesByDistance[distance];
-            if (depthBucket.size() >= req.maxResultsPerDepth) {
-                response.truncated = true;
-                continue;
-            }
             depthBucket.push_back(std::move(connectedNode));
             totalNodes++;
 
             response.maxDepthReached = std::max(response.maxDepthReached, distance);
+        }
+
+        if (req.hydrateFully) {
+            batchHydrateDocumentMetadata(response.nodesByDistance);
         }
 
         auto nodeOrder = [](const GraphConnectedNode& lhs, const GraphConnectedNode& rhs) {

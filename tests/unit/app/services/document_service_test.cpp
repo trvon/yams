@@ -2513,3 +2513,75 @@ TEST_CASE("DocumentService updateMetadata removes tag rows across non-atomic, at
         runCase("tag_cas.txt", /*atomic=*/false, /*useCas=*/true);
     }
 }
+
+TEST_CASE("StatsService::getStats reports fileTypes and verbose counts",
+          "[app][stats_service][catch2]") {
+    DocumentFixture fixture;
+
+    auto storeDoc = [&](const std::string& name, const std::string& content,
+                        bool markExtracted) -> std::string {
+        StoreDocumentRequest req;
+        req.name = name;
+        req.content = content;
+        auto res = fixture.documentService_->store(req);
+        REQUIRE(res.has_value());
+        if (markExtracted) {
+            auto docInfo = fixture.metadataRepo_->getDocumentByHash(res.value().hash);
+            REQUIRE(docInfo.has_value());
+            REQUIRE(docInfo.value().has_value());
+            auto updated = docInfo.value().value();
+            updated.contentExtracted = true;
+            updated.extractionStatus = ExtractionStatus::Success;
+            REQUIRE(fixture.metadataRepo_->updateDocument(updated).has_value());
+        }
+        return res.value().hash;
+    };
+
+    const std::string hash1 = storeDoc("alpha.txt", "alpha text payload", true);
+    const std::string hash2 = storeDoc("beta.txt", "beta text payload longer", true);
+    (void)storeDoc("gamma.md", "# gamma markdown", false);
+
+    vector::VectorDatabaseConfig vcfg;
+    vcfg.database_path = (fixture.testDir_ / "stats_vectors.db").string();
+    vcfg.embedding_dim = 4;
+    vcfg.use_in_memory = true;
+    auto vectorDb = std::make_shared<vector::VectorDatabase>(vcfg);
+    REQUIRE(vectorDb->initialize());
+
+    vector::VectorRecord rec1("chunk_1", hash1, {0.1f, 0.2f, 0.3f, 0.4f}, "alpha");
+    vector::VectorRecord rec2("chunk_2", hash2, {0.4f, 0.3f, 0.2f, 0.1f}, "beta");
+    REQUIRE(vectorDb->insertVector(rec1));
+    REQUIRE(vectorDb->insertVector(rec2));
+
+    auto ctx = fixture.appContext_;
+    ctx.vectorDatabase = vectorDb;
+    auto statsService = makeStatsService(ctx);
+    REQUIRE(statsService != nullptr);
+
+    StatsRequest req;
+    req.fileTypes = true;
+    req.verbose = true;
+
+    auto statsRes = statsService->getStats(req);
+    REQUIRE(statsRes.has_value());
+    const auto& stats = statsRes.value();
+
+    CHECK(stats.uniqueHashes == 6);
+    REQUIRE(stats.fileTypes.size() == 3);
+    CHECK(stats.fileTypes[0].extension == ".txt");
+    CHECK(stats.fileTypes[0].count == 3);
+    CHECK(stats.fileTypes[1].extension == ".md");
+    CHECK(stats.fileTypes[1].count == 2);
+    CHECK(stats.fileTypes[2].extension == ".so");
+    CHECK(stats.fileTypes[2].count == 1);
+
+    REQUIRE(stats.additionalStats.contains("search_indexed_documents"));
+    CHECK(stats.additionalStats.at("search_indexed_documents") >= 2);
+    auto expectedIndexed =
+        fixture.metadataRepo_->getDocumentCountByExtractionStatus(ExtractionStatus::Success);
+    REQUIRE(expectedIndexed.has_value());
+    CHECK(stats.additionalStats.at("search_indexed_documents") ==
+          static_cast<std::uint64_t>(expectedIndexed.value()));
+    REQUIRE(stats.additionalStats.contains("vector_embeddings"));
+    CHECK(stats.additionalStats.at("vector_embeddings") == 2);
+}

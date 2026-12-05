@@ -1,7 +1,9 @@
 #include <spdlog/spdlog.h>
+#include <algorithm>
 #include <unordered_set>
 #include <yams/app/services/services.hpp>
 #include <yams/metadata/query_helpers.h>
+#include <yams/vector/vector_database.h>
 #ifdef YAMS_ENABLE_DAEMON_FEATURES
 #include <yams/daemon/components/ResourceGovernor.h>
 #endif
@@ -24,55 +26,58 @@ public:
                 response.deduplicationSavings = storeStats.deduplicatedBytes;
             }
 
-            // Get unique hash count from metadata repository
+            // Single scan of metadata repository for unique hashes and optional file type stats
             if (ctx_.metadataRepo) {
                 auto docsResult = metadata::queryDocumentsByPattern(*ctx_.metadataRepo, "%");
                 if (docsResult) {
+                    const auto& docs = docsResult.value();
                     std::unordered_set<std::string> uniqueHashes;
-                    for (const auto& doc : docsResult.value()) {
-                        uniqueHashes.insert(doc.sha256Hash);
-                    }
-                    response.uniqueHashes = uniqueHashes.size();
-                }
-            }
-
-            // Collect file type statistics if requested
-            if (req.fileTypes && ctx_.metadataRepo) {
-                auto docsResult = metadata::queryDocumentsByPattern(*ctx_.metadataRepo, "%");
-                if (docsResult) {
+                    uniqueHashes.reserve(docs.size());
                     std::unordered_map<std::string, FileTypeStats> typeMap;
 
-                    for (const auto& doc : docsResult.value()) {
-                        std::string extension = getFileExtension(doc.fileName);
-                        if (extension.empty()) {
-                            extension = "(no extension)";
+                    for (const auto& doc : docs) {
+                        uniqueHashes.insert(doc.sha256Hash);
+                        if (req.fileTypes) {
+                            std::string extension = getFileExtension(doc.fileName);
+                            if (extension.empty()) {
+                                extension = "(no extension)";
+                            }
+
+                            auto& stats = typeMap[extension];
+                            stats.extension = extension;
+                            stats.count++;
+                            stats.totalBytes += doc.fileSize;
+                        }
+                    }
+                    response.uniqueHashes = uniqueHashes.size();
+
+                    if (req.fileTypes) {
+                        response.fileTypes.reserve(typeMap.size());
+                        for (auto& [ext, stats] : typeMap) {
+                            response.fileTypes.push_back(std::move(stats));
                         }
 
-                        auto& stats = typeMap[extension];
-                        stats.extension = extension;
-                        stats.count++;
-                        stats.totalBytes += doc.fileSize;
+                        std::sort(response.fileTypes.begin(), response.fileTypes.end(),
+                                  [](const FileTypeStats& a, const FileTypeStats& b) {
+                                      return a.count > b.count;
+                                  });
                     }
-
-                    // Convert to vector and sort by count
-                    for (auto& [ext, stats] : typeMap) {
-                        response.fileTypes.push_back(std::move(stats));
-                    }
-
-                    std::sort(response.fileTypes.begin(), response.fileTypes.end(),
-                              [](const FileTypeStats& a, const FileTypeStats& b) {
-                                  return a.count > b.count;
-                              });
                 }
             }
 
             // Add additional verbose stats if requested
             if (req.verbose) {
-                if (ctx_.searchEngine) {
-                    // Could add search index stats here
-                    response.additionalStats["search_indexed_documents"] = 0; // placeholder
-                    // Could add vector database stats here
-                    response.additionalStats["vector_embeddings"] = 0; // placeholder
+                if (ctx_.metadataRepo) {
+                    auto indexedRes = ctx_.metadataRepo->getDocumentCountByExtractionStatus(
+                        metadata::ExtractionStatus::Success);
+                    if (indexedRes) {
+                        response.additionalStats["search_indexed_documents"] =
+                            static_cast<std::uint64_t>(std::max<int64_t>(0, indexedRes.value()));
+                    }
+                }
+                if (ctx_.vectorDatabase) {
+                    response.additionalStats["vector_embeddings"] =
+                        static_cast<std::uint64_t>(ctx_.vectorDatabase->getVectorCount());
                 }
 #ifdef YAMS_ENABLE_DAEMON_FEATURES
                 // ResourceGovernor dynamic pool stats (IPC component)

@@ -1150,15 +1150,21 @@ public:
                                                 std::cout << "Documents:        "
                                                           << corpusJson.value("doc_count", 0)
                                                           << "\n";
-                                                std::cout << "Total Size:       "
-                                                          << formatSize(corpusJson.value(
-                                                                 "total_size_bytes", int64_t{0}))
-                                                          << "\n";
-                                                std::cout << "Avg Doc Size:     "
-                                                          << formatSize(static_cast<uint64_t>(
-                                                                 corpusJson.value(
-                                                                     "avg_doc_length_bytes", 0.0)))
-                                                          << "\n\n";
+                                                std::cout
+                                                    << "Total Size:       "
+                                                    << ui::format_bytes(
+                                                           static_cast<uint64_t>(std::max<int64_t>(
+                                                               0,
+                                                               corpusJson.value("total_size_bytes",
+                                                                                int64_t{0}))))
+                                                    << "\n";
+                                                std::cout
+                                                    << "Avg Doc Size:     "
+                                                    << ui::format_bytes(static_cast<uint64_t>(
+                                                           std::max(0.0, corpusJson.value(
+                                                                             "avg_doc_length_bytes",
+                                                                             0.0))))
+                                                    << "\n\n";
 
                                                 std::cout << "Content Types:\n";
                                                 double codeRatio =
@@ -1306,13 +1312,13 @@ public:
                             std::cout << "\n== CORPUS STATISTICS ==\n";
                             std::cout << "Documents:        " << corpusJson.value("doc_count", 0)
                                       << "\n";
-                            std::cout
-                                << "Total Size:       "
-                                << formatSize(corpusJson.value("total_size_bytes", int64_t{0}))
-                                << "\n";
+                            std::cout << "Total Size:       "
+                                      << ui::format_bytes(static_cast<uint64_t>(std::max<int64_t>(
+                                             0, corpusJson.value("total_size_bytes", int64_t{0}))))
+                                      << "\n";
                             std::cout << "Avg Doc Size:     "
-                                      << formatSize(static_cast<uint64_t>(
-                                             corpusJson.value("avg_doc_length_bytes", 0.0)))
+                                      << ui::format_bytes(static_cast<uint64_t>(std::max(
+                                             0.0, corpusJson.value("avg_doc_length_bytes", 0.0))))
                                       << "\n\n";
 
                             std::cout << "Content Types:\n";
@@ -1775,7 +1781,7 @@ private:
         std::vector<Row> overview;
         overview.push_back(
             {severityLabel("Storage", storageOk ? Ansi::GREEN : Ansi::RED, storageOk ? "✓" : "✗"),
-             storageOk ? ("Healthy · " + formatSize(info.totalSize) + " · " +
+             storageOk ? ("Healthy · " + ui::format_bytes(info.totalSize) + " · " +
                           humanCount(info.totalDocuments) + " docs")
                        : std::string("Check logs for storage errors"),
              info.storagePath.empty() ? std::string{} : std::string{"path: " + info.storagePath}});
@@ -1903,25 +1909,6 @@ private:
             std::cout << colorize("→ For configuration issues run 'yams doctor'", Ansi::YELLOW)
                       << "\n";
         }
-    }
-
-    std::string formatSize(uint64_t bytes) const {
-        const char* units[] = {"B", "KB", "MB", "GB", "TB"};
-        int unitIndex = 0;
-        auto size = static_cast<double>(bytes);
-
-        while (size >= 1024 && unitIndex < 4) {
-            size /= 1024;
-            unitIndex++;
-        }
-
-        std::ostringstream oss;
-        if (unitIndex == 0) {
-            oss << bytes << " B";
-        } else {
-            oss << std::fixed << std::setprecision(1) << size << " " << units[unitIndex];
-        }
-        return oss.str();
     }
 };
 
