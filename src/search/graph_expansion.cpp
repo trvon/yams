@@ -728,6 +728,10 @@ std::vector<GraphExpansionTerm> generateGraphExpansionTermsFromDocuments(
                         continue;
                     }
                     for (const auto& ent : neighborEnts.value()) {
+                        const float confidence = ent.confidence.value_or(0.5f);
+                        if (confidence < 0.35f) {
+                            continue;
+                        }
                         if (!ent.nodeId.has_value()) {
                             continue;
                         }
@@ -740,7 +744,6 @@ std::vector<GraphExpansionTerm> generateGraphExpansionTermsFromDocuments(
                         if (nodeWeight <= 0.0f) {
                             continue;
                         }
-                        const float confidence = ent.confidence.value_or(0.5f);
                         auto neighborDocNode =
                             kgStore->getNodeByKey("doc:" + neighborDoc.documentHash);
                         std::optional<std::int64_t> neighborDocNodeId;

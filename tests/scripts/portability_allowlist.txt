@@ -285,7 +285,6 @@ tests/unit/repair/embedding_repair_scan_catch2_test.cpp:63:portability/env-read 
 tests/unit/repair/embedding_repair_scan_catch2_test.cpp:121:portability/env-read # reviewed raw environment read
 tests/unit/repair/embedding_repair_scan_catch2_test.cpp:187:portability/env-read # reviewed raw environment read
 tests/unit/repair/embedding_repair_scan_catch2_test.cpp:229:portability/env-read # reviewed raw environment read
-tests/unit/search/graph_expansion_catch2_test.cpp:18:portability/env-read # reviewed raw environment read
 tests/unit/search/hybrid_search_comprehensive_test.cpp:272:portability/env-read # reviewed raw environment read
 tests/unit/search/kg_scorer_simple_catch2_test.cpp:35:portability/env-read # reviewed raw environment read
 tests/unit/search/search_engine_simeon_lexical_catch2_test.cpp:27:portability/env-read # reviewed raw environment read
