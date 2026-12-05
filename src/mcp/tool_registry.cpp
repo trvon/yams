@@ -477,10 +477,10 @@ MCPDownloadRequest MCPDownloadRequest::fromJson(const json& j) {
             const std::string key = it.key();
             if (it.value().is_string()) {
                 req.metadata[key] = it.value().get<std::string>();
-            } else if (it.value().is_number_integer()) {
-                req.metadata[key] = std::to_string(it.value().get<long long>());
             } else if (it.value().is_number_unsigned()) {
                 req.metadata[key] = std::to_string(it.value().get<unsigned long long>());
+            } else if (it.value().is_number_integer()) {
+                req.metadata[key] = std::to_string(it.value().get<long long>());
             } else if (it.value().is_number_float()) {
                 req.metadata[key] = std::to_string(it.value().get<double>());
             } else if (it.value().is_boolean()) {
@@ -778,13 +778,13 @@ MCPRetrieveDocumentRequest MCPRetrieveDocumentRequest::fromJson(const json& j) {
     req.useSession = j.value("use_session", false);
     req.sessionName = j.value("session", std::string{});
     if (j.contains("version") && !j["version"].is_null()) {
-        if (j["version"].is_number_integer()) {
-            req.version = j["version"].get<int64_t>();
-        } else if (j["version"].is_number_unsigned()) {
+        if (j["version"].is_number_unsigned()) {
             const auto u = j["version"].get<uint64_t>();
             req.version = u <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
                               ? static_cast<int64_t>(u)
                               : std::numeric_limits<int64_t>::max();
+        } else if (j["version"].is_number_integer()) {
+            req.version = j["version"].get<int64_t>();
         }
     }
     return req;
