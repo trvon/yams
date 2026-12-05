@@ -38,9 +38,20 @@ std::filesystem::path tempDbPath(const char* prefix) {
     return p;
 }
 
+struct ScopedLogLevel {
+    explicit ScopedLogLevel(spdlog::level::level_enum level) : prev_(spdlog::get_level()) {
+        spdlog::set_level(level);
+    }
+    ~ScopedLogLevel() { spdlog::set_level(prev_); }
+    ScopedLogLevel(const ScopedLogLevel&) = delete;
+    ScopedLogLevel& operator=(const ScopedLogLevel&) = delete;
+
+private:
+    spdlog::level::level_enum prev_;
+};
+
 struct GraphExpansionFixture {
-    GraphExpansionFixture() : prevLogLevel(spdlog::get_level()) {
-        spdlog::set_level(spdlog::level::warn);
+    GraphExpansionFixture() {
         dbPath = tempDbPath("graph_expansion_catch2_test_");
         KnowledgeGraphStoreConfig cfg{};
         auto storeRes = makeSqliteKnowledgeGraphStore(dbPath.string(), cfg);
@@ -55,10 +66,9 @@ struct GraphExpansionFixture {
         std::filesystem::remove(dbPath, ec);
         std::filesystem::remove(dbPath.string() + "-wal", ec);
         std::filesystem::remove(dbPath.string() + "-shm", ec);
-        spdlog::set_level(prevLogLevel);
     }
 
-    spdlog::level::level_enum prevLogLevel;
+    ScopedLogLevel logLevelGuard{spdlog::level::warn};
     std::shared_ptr<KnowledgeGraphStore> store;
     std::filesystem::path dbPath;
 };
@@ -717,6 +727,20 @@ TEST_CASE("generateGraphExpansionTerms scores all relation types, anchor hints, 
     REQUIRE(top3.size() == 3);
     CHECK(top3[0].score >= top3[1].score);
     CHECK(top3[1].score >= top3[2].score);
+
+    // Truncation by maxNeighbors limits outgoing edges fetched from the seed (ordered by edge
+    // weight DESC, so only "relmenin" with edgeWeight=2.0f is selected when maxNeighbors=1).
+    auto limitedNeighbors = generateGraphExpansionTerms(
+        fixture.store, "seedprotein", {},
+        GraphExpansionConfig{.maxTerms = 32, .maxSeeds = 4, .maxNeighbors = 1});
+    REQUIRE(limitedNeighbors.size() == 2);
+    CHECK(findTermScore(limitedNeighbors, "seedprotein").has_value());
+    CHECK(findTermScore(limitedNeighbors, "relmenin").has_value());
+    for (const auto& rc : cases) {
+        if (rc.label != "relmenin") {
+            CHECK_FALSE(findTermScore(limitedNeighbors, rc.label).has_value());
+        }
+    }
 }
 
 TEST_CASE("generateGraphExpansionTerms handles cycles, seed tie-breaks, and maxSeeds cap",
@@ -1104,6 +1128,9 @@ TEST_CASE("generateGraphExpansionTermsFromDocuments expands semantic_neighbor do
                                                           .type = std::string("protein")});
     auto neighZeroWeight = fixture.store->upsertNode(KGNode{
         .nodeKey = "ent:n_zero", .label = std::string("dopamine"), .type = std::string("number")});
+    auto neighLowConf = fixture.store->upsertNode(KGNode{.nodeKey = "ent:n_lowconf",
+                                                         .label = std::string("dopamine lowconf"),
+                                                         .type = std::string("protein")});
     // Entity only on doc2Id (which should be truncated when maxSeeds=1, tie-break seed_a < seed_b)
     auto doc2OnlyEnt = fixture.store->upsertNode(KGNode{.nodeKey = "ent:doc2_only",
                                                         .label = std::string("dopamine agonist"),
@@ -1123,6 +1150,7 @@ TEST_CASE("generateGraphExpansionTermsFromDocuments expands semantic_neighbor do
     REQUIRE(neighUnanchored.has_value());
     REQUIRE(neighNonMatch.has_value());
     REQUIRE(neighZeroWeight.has_value());
+    REQUIRE(neighLowConf.has_value());
     REQUIRE(doc2OnlyEnt.has_value());
 
     // Also link neighPrimary onto doc1Id so nodeMatchCache is hit on the second lookup!
@@ -1168,6 +1196,10 @@ TEST_CASE("generateGraphExpansionTermsFromDocuments expands semantic_neighbor do
                               .entityText = "unrelated",
                               .nodeId = neighNonMatch.value(),
                               .confidence = 0.9f},
+                    DocEntity{.documentId = neighborDocId,
+                              .entityText = "dopamine lowconf",
+                              .nodeId = neighLowConf.value(),
+                              .confidence = 0.2f},
                 })
                 .has_value());
 
@@ -1221,6 +1253,10 @@ TEST_CASE("generateGraphExpansionTermsFromDocuments expands semantic_neighbor do
                            .dstNodeId = neighDocNode.value(),
                            .relation = "primary_topic_of",
                            .weight = 1.0f},
+                    KGEdge{.srcNodeId = neighLowConf.value(),
+                           .dstNodeId = neighDocNode.value(),
+                           .relation = "primary_topic_of",
+                           .weight = 1.0f},
                 })
                 .has_value());
 
@@ -1236,6 +1272,7 @@ TEST_CASE("generateGraphExpansionTermsFromDocuments expands semantic_neighbor do
         QueryConcept{.text = "dopamine receptor", .type = "protein", .confidence = 0.9f},
         QueryConcept{.text = "dopamine transporter", .type = "protein", .confidence = 0.9f},
         QueryConcept{.text = "dopamine beta", .type = "protein", .confidence = 0.9f},
+        QueryConcept{.text = "dopamine lowconf", .type = "protein", .confidence = 0.9f},
         QueryConcept{.text = "dopamine", .type = "chemical", .confidence = 0.9f},
     };
 
@@ -1250,6 +1287,7 @@ TEST_CASE("generateGraphExpansionTermsFromDocuments expands semantic_neighbor do
     CHECK_FALSE(
         findTermScore(terms, "dopamine agonist").has_value()); // seed_b truncated by maxSeeds=1
     CHECK_FALSE(findTermScore(terms, "unrelated entity").has_value());
+    CHECK_FALSE(findTermScore(terms, "dopamine lowconf").has_value());
 
     // "dopamine" and "dopamine beta" have identical score (0.8 * 1.20 * neighborDoc.score);
     // verify lexicographical tie-breaking ("dopamine" < "dopamine beta").
