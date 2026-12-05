@@ -68,8 +68,7 @@ public:
             // Add additional verbose stats if requested
             if (req.verbose) {
                 if (ctx_.metadataRepo) {
-                    auto indexedRes = ctx_.metadataRepo->getDocumentCountByExtractionStatus(
-                        metadata::ExtractionStatus::Success);
+                    auto indexedRes = ctx_.metadataRepo->getIndexedDocumentCount();
                     if (indexedRes) {
                         response.additionalStats["search_indexed_documents"] =
                             static_cast<std::uint64_t>(std::max<int64_t>(0, indexedRes.value()));

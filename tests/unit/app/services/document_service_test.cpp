@@ -2518,28 +2518,40 @@ TEST_CASE("StatsService::getStats reports fileTypes and verbose counts",
           "[app][stats_service][catch2]") {
     DocumentFixture fixture;
 
-    auto storeDoc = [&](const std::string& name, const std::string& content,
-                        bool markExtracted) -> std::string {
+    auto baselineIndexedRes = fixture.metadataRepo_->getIndexedDocumentCount();
+    REQUIRE(baselineIndexedRes.has_value());
+    const int64_t baselineIndexed = baselineIndexedRes.value();
+
+    auto storeDoc = [&](const std::string& name, const std::string& content, bool markExtracted,
+                        bool indexInFts) -> std::string {
         StoreDocumentRequest req;
         req.name = name;
         req.content = content;
         auto res = fixture.documentService_->store(req);
         REQUIRE(res.has_value());
-        if (markExtracted) {
-            auto docInfo = fixture.metadataRepo_->getDocumentByHash(res.value().hash);
-            REQUIRE(docInfo.has_value());
-            REQUIRE(docInfo.value().has_value());
-            auto updated = docInfo.value().value();
-            updated.contentExtracted = true;
-            updated.extractionStatus = ExtractionStatus::Success;
-            REQUIRE(fixture.metadataRepo_->updateDocument(updated).has_value());
+        auto docInfo = fixture.metadataRepo_->getDocumentByHash(res.value().hash);
+        REQUIRE(docInfo.has_value());
+        REQUIRE(docInfo.value().has_value());
+        auto updated = docInfo.value().value();
+        updated.contentExtracted = markExtracted;
+        updated.extractionStatus =
+            markExtracted ? ExtractionStatus::Success : ExtractionStatus::Pending;
+        REQUIRE(fixture.metadataRepo_->updateDocument(updated).has_value());
+        if (indexInFts) {
+            REQUIRE(
+                fixture.metadataRepo_->indexDocumentContent(updated.id, name, content, "text/plain")
+                    .has_value());
+        } else {
+            REQUIRE(fixture.metadataRepo_->removeFromIndex(updated.id).has_value());
         }
         return res.value().hash;
     };
 
-    const std::string hash1 = storeDoc("alpha.txt", "alpha text payload", true);
-    const std::string hash2 = storeDoc("beta.txt", "beta text payload longer", true);
-    (void)storeDoc("gamma.md", "# gamma markdown", false);
+    // Both alpha.txt and beta.txt have ExtractionStatus::Success, but only alpha.txt is
+    // FTS-indexed.
+    const std::string hash1 = storeDoc("alpha.txt", "alpha text payload", true, true);
+    const std::string hash2 = storeDoc("beta.txt", "beta text payload longer", true, false);
+    (void)storeDoc("gamma.md", "# gamma markdown", false, false);
 
     vector::VectorDatabaseConfig vcfg;
     vcfg.database_path = (fixture.testDir_ / "stats_vectors.db").string();
@@ -2575,13 +2587,19 @@ TEST_CASE("StatsService::getStats reports fileTypes and verbose counts",
     CHECK(stats.fileTypes[2].extension == ".so");
     CHECK(stats.fileTypes[2].count == 1);
 
-    REQUIRE(stats.additionalStats.contains("search_indexed_documents"));
-    CHECK(stats.additionalStats.at("search_indexed_documents") >= 2);
-    auto expectedIndexed =
-        fixture.metadataRepo_->getDocumentCountByExtractionStatus(ExtractionStatus::Success);
+    auto expectedIndexed = fixture.metadataRepo_->getIndexedDocumentCount();
     REQUIRE(expectedIndexed.has_value());
+    CHECK(expectedIndexed.value() == baselineIndexed + 1);
+    auto extractedCount =
+        fixture.metadataRepo_->getDocumentCountByExtractionStatus(ExtractionStatus::Success);
+    REQUIRE(extractedCount.has_value());
+    REQUIRE(extractedCount.value() > expectedIndexed.value());
+
+    REQUIRE(stats.additionalStats.contains("search_indexed_documents"));
     CHECK(stats.additionalStats.at("search_indexed_documents") ==
           static_cast<std::uint64_t>(expectedIndexed.value()));
+    CHECK(stats.additionalStats.at("search_indexed_documents") !=
+          static_cast<std::uint64_t>(extractedCount.value()));
     REQUIRE(stats.additionalStats.contains("vector_embeddings"));
     CHECK(stats.additionalStats.at("vector_embeddings") == 2);
 }
