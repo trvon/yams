@@ -1,0 +1,27 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - skip-changelog
+  categories:
+    - title: Features & Agent UX
+      labels:
+        - feat
+        - enhancement
+        - mcp
+        - cli
+    - title: Performance & Storage
+      labels:
+        - perf
+        - performance
+        - storage
+    - title: Bug Fixes
+      labels:
+        - fix
+        - bug
+    - title: Security
+      labels:
+        - security
+    - title: Other Changes
+      labels:
+        - "*"
