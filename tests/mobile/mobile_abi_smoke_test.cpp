@@ -373,7 +373,17 @@ TEST_CASE("Embedded mobile cat and diff return stored document content", "[mobil
         yams_mobile_cat_result_destroy(&content);
     }
 
-    SECTION("diff reports changed and appended lines") {
+    auto activeStringViews = [&]() -> std::uint64_t {
+        yams_mobile_string_view report{};
+        REQUIRE(yams_mobile_doctor(ctx, &report) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(report.data != nullptr);
+        const auto parsed = nlohmann::json::parse(std::string(report.data, report.length));
+        const auto count = parsed.at("activeStringViews").template get<std::uint64_t>();
+        yams_mobile_doctor_result_destroy(&report);
+        return count;
+    };
+
+    SECTION("diff reports changed and appended lines as unified diff") {
         yams_mobile_diff_request diffReq{};
         diffReq.header = yams_mobile_request_header_default();
         diffReq.hash_a = hashA.c_str();
@@ -381,9 +391,95 @@ TEST_CASE("Embedded mobile cat and diff return stored document content", "[mobil
         yams_mobile_string_view diff{};
         REQUIRE(yams_mobile_diff(ctx, &diffReq, &diff) == YAMS_MOBILE_STATUS_OK);
         REQUIRE(diff.data != nullptr);
-        CHECK(std::string(diff.data, diff.length) ==
-              "2c2\n< bravo\n> bravo-changed\n4a4\n> delta\n");
+        CHECK(activeStringViews() == 1U);
+        const std::string expected = "--- " + hashA.substr(0, 12) + "\n+++ " + hashB.substr(0, 12) +
+                                     "\n@@ -1,3 +1,4 @@\n"
+                                     " alpha\n"
+                                     "-bravo\n"
+                                     "+bravo-changed\n"
+                                     " charlie\n"
+                                     "+delta\n";
+        CHECK(std::string(diff.data, diff.length) == expected);
         yams_mobile_string_view_destroy(&diff);
+        CHECK(diff.data == nullptr);
+        CHECK(diff.length == 0U);
+        CHECK(activeStringViews() == 0U);
+    }
+
+    SECTION("diff uses Myers unified hunks for shifted insertions and deletions") {
+        const std::string rev1 = "line1\nline2\nline3\nline4\nline5\n"
+                                 "line6\nline7\nline8\nline9\nline10\n";
+        const std::string rev2 = "line1\ninserted-a\ninserted-b\nline2\nline3\nline4\nline5\n"
+                                 "line6\nline7\nline8\nline10\n";
+        const auto rev1Path = (docsDir / "myers_v1.txt").string();
+        const auto rev2Path = (docsDir / "myers_v2.txt").string();
+        std::ofstream(rev1Path, std::ios::binary) << rev1;
+        std::ofstream(rev2Path, std::ios::binary) << rev2;
+        const auto hash1 = storeFile(rev1Path);
+        const auto hash2 = storeFile(rev2Path);
+
+        yams_mobile_diff_request diffReq{};
+        diffReq.header = yams_mobile_request_header_default();
+        diffReq.hash_a = hash1.c_str();
+        diffReq.hash_b = hash2.c_str();
+        yams_mobile_string_view diff{};
+        REQUIRE(yams_mobile_diff(ctx, &diffReq, &diff) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(diff.data != nullptr);
+        CHECK(activeStringViews() == 1U);
+
+        const std::string text(diff.data, diff.length);
+        CHECK(text.find("--- " + hash1.substr(0, 12) + "\n") == 0U);
+        CHECK(text.find("+++ " + hash2.substr(0, 12) + "\n") != std::string::npos);
+        CHECK(text.find("@@ -1,4 +1,6 @@\n") != std::string::npos);
+        CHECK(text.find("+inserted-a\n+inserted-b\n") != std::string::npos);
+        CHECK(text.find("@@ -6,5 +8,4 @@\n") != std::string::npos);
+        CHECK(text.find("-line9\n") != std::string::npos);
+        // Unchanged interior line must not be spuriously marked deleted/added.
+        CHECK(text.find("-line5\n") == std::string::npos);
+        CHECK(text.find("+line5\n") == std::string::npos);
+
+        yams_mobile_string_view_destroy(&diff);
+        CHECK(diff.data == nullptr);
+        CHECK(diff.length == 0U);
+        CHECK(activeStringViews() == 0U);
+    }
+
+    SECTION("binary content returns unified binary diff notice") {
+        const std::string binA("BIN\0\x01\x02\x03", 7);
+        const std::string binB("BIN\0\x01\x02\x04", 7);
+        const auto binAPath = (docsDir / "blob_a.bin").string();
+        const auto binBPath = (docsDir / "blob_b.bin").string();
+        {
+            std::ofstream outA(binAPath, std::ios::binary);
+            outA.write(binA.data(), static_cast<std::streamsize>(binA.size()));
+            std::ofstream outB(binBPath, std::ios::binary);
+            outB.write(binB.data(), static_cast<std::streamsize>(binB.size()));
+        }
+        const auto hashBinA = storeFile(binAPath);
+        const auto hashBinB = storeFile(binBPath);
+
+        yams_mobile_diff_request diffReq{};
+        diffReq.header = yams_mobile_request_header_default();
+        diffReq.hash_a = hashBinA.c_str();
+        diffReq.hash_b = hashBinB.c_str();
+        yams_mobile_string_view diff{};
+        REQUIRE(yams_mobile_diff(ctx, &diffReq, &diff) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(diff.data != nullptr);
+        CHECK(activeStringViews() == 1U);
+        CHECK(std::string(diff.data, diff.length) == "Binary files " + hashBinA.substr(0, 12) +
+                                                         " and " + hashBinB.substr(0, 12) +
+                                                         " differ\n");
+        yams_mobile_string_view_destroy(&diff);
+        CHECK(diff.data == nullptr);
+        CHECK(activeStringViews() == 0U);
+
+        // Identical binary payloads return an empty diff.
+        diffReq.hash_b = hashBinA.c_str();
+        yams_mobile_string_view sameBin{};
+        REQUIRE(yams_mobile_diff(ctx, &diffReq, &sameBin) == YAMS_MOBILE_STATUS_OK);
+        CHECK(sameBin.length == 0U);
+        yams_mobile_string_view_destroy(&sameBin);
+        CHECK(activeStringViews() == 0U);
     }
 
     SECTION("identical documents produce an empty diff") {
@@ -393,7 +489,11 @@ TEST_CASE("Embedded mobile cat and diff return stored document content", "[mobil
         diffReq.hash_b = hashA.c_str();
         yams_mobile_string_view diff{};
         REQUIRE(yams_mobile_diff(ctx, &diffReq, &diff) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(diff.data != nullptr);
         CHECK(diff.length == 0U);
+        yams_mobile_string_view_destroy(&diff);
+        CHECK(diff.data == nullptr);
+        CHECK(activeStringViews() == 0U);
     }
 
     SECTION("missing hashes map to not_found") {

@@ -7,6 +7,7 @@ mobile_sources = [
 # we need to ensure the TSAN runtime is explicitly linked.
 mobile_deps = [
   dependency('yams_app_services'),
+  dependency('yams_diff'),
   dependency('yams_metadata'),
   dependency('yams_api'),
   dependency('yams_search'),
