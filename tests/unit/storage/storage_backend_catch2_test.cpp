@@ -1630,6 +1630,20 @@ TEST_CASE("URLBackend - HEAD exists with 2xx returns true", "[storage][backend][
     CHECK(server.requestCount() == 2);
 }
 
+TEST_CASE("URLBackend - list on unsupported scheme", "[storage][backend][url][list]") {
+    SECTION("non-HTTP(S) scheme returns NotImplemented") {
+        URLBackend backend;
+        BackendConfig config;
+        config.type = "ftp";
+        config.url = "ftp://example.com/objects";
+        REQUIRE(backend.initialize(config).has_value());
+
+        auto res = backend.list("prefix/");
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::NotImplemented);
+    }
+}
+
 // =============================================================================
 // StorageBackendFactory - URL Parsing
 // =============================================================================

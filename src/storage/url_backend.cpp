@@ -596,7 +596,9 @@ auto URLBackend::remove(std::string_view key) -> Result<void> {
 auto URLBackend::list(std::string_view prefix) const -> Result<std::vector<std::string>> {
     if (pImpl->scheme != "http" && pImpl->scheme != "https") {
         spdlog::warn("List operation not implemented for URL backend scheme '{}'", pImpl->scheme);
-        return std::vector<std::string>{};
+        return Error{ErrorCode::NotImplemented,
+                     "List operation not implemented for URL backend scheme '" + pImpl->scheme +
+                         "'"};
     }
 
     std::string url = pImpl->scheme + "://" + pImpl->host + pImpl->basePath;
