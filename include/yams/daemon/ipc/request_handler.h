@@ -1,11 +1,11 @@
 #pragma once
 
 #include <yams/core/types.h>
+#include <yams/daemon/ipc/fair_writer.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
 #include <yams/daemon/ipc/message_framing.h>
 
 #include <atomic>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -79,7 +79,7 @@ public:
         bool enable_streaming = true; // Use streaming response model
         bool enable_multiplexing =
             true; // Default: allow multiple concurrent requests per connection
-        size_t chunk_size = 512 * 1024;         // Default chunk size (512KB, increased)
+        size_t chunk_size = 512ULL * 1024;      // Default chunk size (512KB, increased)
         std::chrono::seconds write_timeout{30}; // Timeout for write operations
         std::chrono::seconds read_timeout{30};  // Timeout for read operations
         std::chrono::milliseconds stream_chunk_timeout{
@@ -87,14 +87,14 @@ public:
         std::chrono::milliseconds post_response_reuse_grace{
             250}; // Short grace window to detect session reuse
         // Maximum allowed frame size (bytes) for inbound messages; must align with server limits
-        size_t max_frame_size = 10 * 1024 * 1024; // 10MB default
+        size_t max_frame_size = 10ULL * 1024 * 1024; // 10MB default
         // Multiplexing limits (when enable_multiplexing=true)
         size_t max_inflight_per_connection = 2048; // Higher concurrency per connection
         size_t per_request_queue_cap = 1024;       // More frames queued per request
         size_t total_queued_bytes_cap =
-            256 * 1024 * 1024; // Max bytes queued per connection (256MB)
+            256ULL * 1024 * 1024; // Max bytes queued per connection (256MB)
         size_t writer_budget_bytes_per_turn =
-            256 * 1024; // Fair-writer byte budget per request turn (fallback)
+            256ULL * 1024; // Fair-writer byte budget per request turn (fallback)
         std::shared_ptr<std::atomic<std::size_t>> writer_budget_ref{};
 
         // Executor for offloading CPU-bound work (worker pool)
@@ -146,31 +146,20 @@ public:
 #if defined(YAMS_TESTING)
     // Test-only hooks for deterministic mux queue/writer repro.
     // These avoid preprocessor hacks (e.g., redefining private/public) that can break STL headers.
-    struct TestingMuxSnapshot {
-        size_t active{0};
-        size_t queues{0};
-        size_t total_queued_bytes{0};
-        bool writer_running{false};
-    };
-
-    [[nodiscard]] TestingMuxSnapshot testing_mux_snapshot() const {
-        std::lock_guard<std::mutex> lock(rr_mutex_);
-        return TestingMuxSnapshot{
-            .active = rr_active_.size(),
-            .queues = rr_queues_.size(),
-            .total_queued_bytes = total_queued_bytes_,
-            .writer_running = writer_running_,
-        };
+    [[nodiscard]] FairWriter::Snapshot testing_mux_snapshot() const {
+        return fair_writer_->snapshot();
     }
 
     [[nodiscard]] Result<bool> testing_enqueue_frame_sync(uint64_t request_id,
-                                                          std::vector<uint8_t> frame, bool last) {
-        return enqueue_frame_sync(request_id, std::move(frame), last, nullptr);
+                                                          std::vector<uint8_t> frame, bool last,
+                                                          ConnectionFsm* fsm = nullptr) {
+        return enqueue_frame_sync(request_id, std::move(frame), last, fsm);
     }
 
     [[nodiscard]] boost::asio::awaitable<void>
-    testing_writer_drain(boost::asio::local::stream_protocol::socket& socket) {
-        co_await writer_drain(socket, nullptr);
+    testing_writer_drain(boost::asio::local::stream_protocol::socket& socket,
+                         ConnectionFsm* fsm = nullptr) {
+        co_await fair_writer_->drain(socket, fsm);
     }
 #endif
 
@@ -187,7 +176,8 @@ private:
                 ConnectionFsm* fsm = nullptr);
 
     // Bypass path: send a small typed error immediately even under saturation caps.
-    // Writes a classic unary error frame correlated to request_id without using rr_queues_.
+    // Writes a classic unary error frame correlated to request_id without using
+    // the fair-writer queues.
     [[nodiscard]] boost::asio::awaitable<Result<void>>
     write_error_immediate(boost::asio::local::stream_protocol::socket& socket, uint64_t request_id,
                           ErrorCode code, const std::string& message,
@@ -292,17 +282,10 @@ private:
     // Set to true before close(), checked before is_open() in concurrent coroutines
     std::atomic<bool> connection_closing_{false};
 
-    // Fair writer (multiplexing): per-request queues and round-robin scheduler
-    struct FrameItem {
-        std::vector<uint8_t> data;
-        bool last{false};
-    };
-    mutable std::mutex
-        rr_mutex_; // Protects rr_queues_, rr_active_, writer_running_, total_queued_bytes_
-    std::unordered_map<uint64_t, std::deque<FrameItem>> rr_queues_; // reqId -> frames
-    std::deque<uint64_t> rr_active_;                                // rotation of active reqIds
-    bool writer_running_{false};
-    size_t total_queued_bytes_{0};
+    // Fair writer (multiplexing): per-request queues and round-robin scheduler.
+    // Owns its own locking. Created in both constructors after config_ is
+    // final (the dispatcher ctor tunes caps from TuneAdvisor before it).
+    std::unique_ptr<FairWriter> fair_writer_;
 
     std::mutex activity_mutex_;
     std::function<void()> activity_callback_;
@@ -316,14 +299,15 @@ private:
     void set_activity_callback(std::function<void()> on_activity);
     void notify_write_activity();
 
-    // Queue a frame for fair writing; must be called on write strand when present
+    // Queue a frame for fair writing; must be called on write strand when present.
+    // Delegates to fair_writer_->enqueue, then bumps the per-request context
+    // counters (RequestHandler state; FairWriter knows nothing about contexts_).
     Result<bool> enqueue_frame_sync(uint64_t request_id, std::vector<uint8_t> frame, bool last,
                                     ConnectionFsm* fsm = nullptr);
-    boost::asio::awaitable<Result<bool>> enqueue_frame(uint64_t request_id,
-                                                       std::vector<uint8_t> frame, bool last,
-                                                       ConnectionFsm* fsm = nullptr);
-    boost::asio::awaitable<void> writer_drain(boost::asio::local::stream_protocol::socket& socket,
-                                              ConnectionFsm* fsm = nullptr);
+
+    // Maps config_'s mux knobs onto FairWriter::Config. Called once config_ is
+    // final (the dispatcher ctor tunes caps from TuneAdvisor in its body).
+    [[nodiscard]] FairWriter::Config make_writer_config() const;
 };
 
 inline RequestHandler::Config::Config() = default;
