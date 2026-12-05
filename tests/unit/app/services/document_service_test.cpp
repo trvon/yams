@@ -6,6 +6,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <thread>
@@ -2552,6 +2553,14 @@ TEST_CASE("StatsService::getStats reports fileTypes and verbose counts",
     const std::string hash1 = storeDoc("alpha.txt", "alpha text payload", true, true);
     const std::string hash2 = storeDoc("beta.txt", "beta text payload longer", true, false);
     (void)storeDoc("gamma.md", "# gamma markdown", false, false);
+
+    // CI runs unit tests with vector init bypassed; clear those overrides for this test's
+    // in-memory VectorDatabase so tables are created and vector_embeddings is exercised.
+    yams::test::ScopedEnvVar clearDisableVectors("YAMS_DISABLE_VECTORS", std::nullopt);
+    yams::test::ScopedEnvVar clearDisableVector("YAMS_DISABLE_VECTOR", std::nullopt);
+    yams::test::ScopedEnvVar clearDisableVectorDb("YAMS_DISABLE_VECTOR_DB", std::nullopt);
+    yams::test::ScopedEnvVar clearSkipVecInit("YAMS_SQLITE_VEC_SKIP_INIT", std::nullopt);
+    yams::test::ScopedEnvVar clearVdbInMemory("YAMS_VDB_IN_MEMORY", std::nullopt);
 
     vector::VectorDatabaseConfig vcfg;
     vcfg.database_path = (fixture.testDir_ / "stats_vectors.db").string();
