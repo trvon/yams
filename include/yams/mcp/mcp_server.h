@@ -39,7 +39,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <regex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -518,70 +517,7 @@ private:
     json describeOp(const std::string& target) const;
     json describeAllOps() const;
 
-    // Helper methods
-
-    // Name resolution helpers (similar to CLI commands)
-    Result<std::string> resolveNameToHash(const std::string& name);
-    Result<std::vector<std::pair<std::string, std::string>>>
-    resolveNameToHashes(const std::string& name);
-    Result<std::vector<std::pair<std::string, std::string>>>
-    resolveNamesToHashes(const std::vector<std::string>& names);
-    Result<std::vector<std::pair<std::string, std::string>>>
-    resolvePatternToHashes(const std::string& pattern);
-
 #if !defined(YAMS_WASI)
-    // Collection and snapshot helpers
-    json performRestore(const std::vector<metadata::DocumentInfo>& documents,
-                        const std::string& outputDir, const std::string& layoutTemplate,
-                        bool overwrite, bool createDirs, bool dryRun, const std::string& scope);
-    std::string
-    expandLayoutTemplate(const std::string& layoutTemplate, const metadata::DocumentInfo& doc,
-                         const std::unordered_map<std::string, metadata::MetadataValue>& metadata);
-#endif
-
-    // Helper methods for hash search
-    bool isValidHash(const std::string& str);
-    json searchByHash(const std::string& hash, size_t limit);
-
-    // Helper method for formatting search results with context
-    std::string formatSnippetWithContext(const std::string& content, const std::string& query,
-                                         int beforeContext, int afterContext, bool showLineNumbers,
-                                         const std::string& colorMode);
-
-    // Helper structures and methods for grep functionality
-    struct GrepMatch {
-        size_t lineNumber;
-        size_t columnStart;
-        size_t columnEnd;
-        std::string line;
-    };
-
-    std::vector<GrepMatch> processGrepFile(const std::string& filename, const std::string& content,
-                                           const std::regex& pattern, bool invertMatch,
-                                           int maxCount);
-    std::string formatGrepContext(const std::string& content, size_t lineNumber, int beforeContext,
-                                  int afterContext);
-
-#if !defined(YAMS_WASI)
-    // Helper structures and methods for knowledge graph functionality
-    struct RelatedDocument {
-        std::string hash;
-        std::string path;
-        std::string relationship;
-        int distance;
-        json metadata;
-    };
-
-    std::vector<RelatedDocument> findRelatedDocuments(const metadata::DocumentInfo& baseDoc,
-                                                      int depth, int maxResults = 20);
-    json buildKnowledgeGraphResponse(const metadata::DocumentInfo& baseDoc,
-                                     const std::vector<RelatedDocument>& related,
-                                     bool includeContent, const std::string& outputPath = "");
-
-    // Helper methods for file type classification
-    std::string getFileTypeFromMime(const std::string& mimeType);
-    bool isBinaryMimeType(const std::string& mimeType);
-
     // Core services
     std::shared_ptr<api::IContentStore> store_;
     std::shared_ptr<metadata::MetadataRepository> metadataRepo_;

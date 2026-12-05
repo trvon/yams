@@ -3626,24 +3626,6 @@ private:
         return std::nullopt;
     }
 
-    // Get vector by rowid (assumes lock held)
-    std::optional<VectorRecord> getVectorByRowidUnlocked(int64_t rowid) const {
-        std::lock_guard stmt_lock(stmt_mutex_);
-        if (!stmt_select_by_rowid_) {
-            return std::nullopt;
-        }
-
-        sqlite3_reset(stmt_select_by_rowid_);
-        StmtResetGuard guard(stmt_select_by_rowid_);
-        sqlite3_bind_int64(stmt_select_by_rowid_, 1, rowid);
-
-        if (sqlite3_step(stmt_select_by_rowid_) == SQLITE_ROW) {
-            return recordFromStatement(stmt_select_by_rowid_);
-        }
-
-        return std::nullopt;
-    }
-
     // Batch-fetch VectorRecords by rowid in sorted 64-rowid chunks (assumes lock held).
     // When snippetOnly is true, fetches only (rowid, chunk_id, document_hash, content snippet,
     // level) to avoid reading 4 KB embedding blobs and parsing metadata JSON during search.
