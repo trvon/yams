@@ -50,14 +50,17 @@ yams graph --name <file>       # Related documents of a file
 yams graph --list-types        # List node types with counts
 yams graph --relations         # List relation types with counts
 yams graph --search "pattern"  # Search nodes by label
+yams graph link <src> <dst> -r <rel> [--ns <ns>] [--note "..."] --json # Typed provenance edge (supports, contradicts, supersedes, implements, reviews, cites)
 yams graph ingest --file g.json --json      # Upsert external nodes/edges (properties.ns)
 yams graph remove --ns <ns> [--relation r] [--include-foreign-edges]  # Remove one caller namespace
 # graph owns path/tree/topology inspection; retired tree is not top-level
 
-# Agent storage & scratchpad state (CAS + TTL + Tags)
-yams list --format json --latest-per-name        # 1 live head row per key (excludes expired TTL rows)
-yams list --show-metadata --metadata "status=open" # Filter active work items
-yams add - --name "slice:auth" --if-not-exists --ttl 15m --global --hash-only --metadata "owner=agent-1"
+# Agent storage & scratchpad state (Collections + CAS + TTL + Metadata + Tags)
+yams list --format json --latest-per-name        # 1 live head row per key (includes full metadata object, excludes expired TTL rows)
+yams list -c <collection> --latest-per-name --no-truncate              # Collection-scoped list without 21-char name truncation
+yams list --show-metadata -m "status=open" -m "task=<slug>"            # Filter by metadata (AND by default; --match-any-metadata for OR)
+yams list --metadata-values "intent,status,pbi"                        # Inspect unique metadata values with counts
+yams add - --name "slice:auth" -c <collection> --if-not-exists --verify --ttl 15m --global --format json --metadata "owner=agent-1"
 yams add - --name "board/r16" --expect-hash <prev|none> --global --sync --hash-only           # Optimistic CAS ref
 yams update --hash <h> --expect-meta status=open --metadata "status=corroborated"             # Atomic state flip
 yams update --name "board/r16" --latest --tags verified --remove-tags draft --format json     # Fast tag transition
