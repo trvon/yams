@@ -118,6 +118,7 @@ TopologyManager::RebuildStats makePressureDeferredStats(const std::string& reaso
     deferred.dryRun = dryRun;
     deferred.fullRebuild = fullRebuild;
     deferred.reason = reason;
+    deferred.deferredStage = phase;
     deferred.issues.push_back(std::string("deferred topology rebuild during ") + phase +
                               " under resource pressure (" + std::string(pressureLevelName(level)) +
                               ")");
@@ -460,66 +461,92 @@ TopologyManager::rebuildArtifacts(const std::string& reason, bool dryRun,
     return result;
 }
 
-Result<TopologyManager::RebuildStats>
-TopologyManager::runRebuild(const std::string& reason, bool dryRun,
-                            const std::vector<std::string>& documentHashes,
-                            const std::string& topologyAlgorithm) {
-    YAMS_ZONE_SCOPED_N("TopologyManager::runRebuild");
-    ResourcePressureLevel pressureLevel = ResourcePressureLevel::Normal;
-    if (shouldDeferRebuildForPressure(pressureLevel)) {
-        spdlog::info("[topology] deferring rebuild before loadLatest under {} pressure (reason={})",
-                     pressureLevelName(pressureLevel), reason);
-        return makePressureDeferredStats(reason, dryRun, documentHashes.empty(), "pre_load",
-                                         pressureLevel);
-    }
+struct TopologyManager::RebuildContext {
+    const std::string& reason;
+    bool dryRun{false};
+    const std::vector<std::string>& documentHashes;
+    std::string_view algorithmKey;
+    std::shared_ptr<metadata::MetadataRepository> metadataRepo;
+    std::shared_ptr<vector::VectorDatabase> vectorDb;
+    topology::MetadataKgTopologyArtifactStore store;
+    std::shared_ptr<topology::TopologyInputExtractor> extractor;
+    std::shared_ptr<topology::ITopologyEngine> engine;
+};
 
-    auto metadataRepo = deps_.getMetadataRepo();
-    auto kgStore = deps_.getKgStore();
-    auto vectorDb = deps_.getVectorDatabase();
-    if (!metadataRepo || !kgStore || !vectorDb) {
-        return Result<RebuildStats>(
-            Error{ErrorCode::InvalidState,
-                  "topology rebuild requires metadata, KG store, and vector database"});
-    }
-
-    auto metadataIface = std::static_pointer_cast<metadata::IMetadataRepository>(metadataRepo);
-    topology::MetadataKgTopologyArtifactStore store(metadataIface, kgStore);
-    auto extractor =
-        std::make_shared<topology::TopologyInputExtractor>(metadataIface, kgStore, vectorDb);
-
-    const std::string_view algorithmKey = topology::resolveFactoryKey(topologyAlgorithm);
-    auto engine = topology::makeEngine(algorithmKey);
-    if (algorithmKey != topologyAlgorithm) {
-        spdlog::info("[topology] requested algorithm '{}' not registered; using '{}'",
-                     topologyAlgorithm, algorithmKey);
-    }
-
+struct TopologyManager::RebuildScopePlan {
     std::optional<topology::TopologyArtifactBatch> latestBatch;
+    bool replacingStaleSnapshot{false};
+    bool noPriorSnapshot{false};
+    bool widerRebuild{false};
+    std::vector<std::string> rebuildHashes;
+    topology::TopologyDirtyRegion dirtyRegion;
+    topology::TopologyExtractionStats seedExtractionStats;
+
+    [[nodiscard]] bool
+    isFullRebuild(const std::vector<std::string>& requestedHashes) const noexcept {
+        return requestedHashes.empty() || replacingStaleSnapshot || widerRebuild || noPriorSnapshot;
+    }
+};
+
+struct TopologyManager::RebuildExtractionResult {
+    std::vector<topology::TopologyDocumentInput> documents;
+    topology::TopologyExtractionStats stats;
+    topology::TopologyBuildConfig buildConfig;
+};
+
+struct TopologyManager::RebuildBuildResult {
+    topology::TopologyArtifactBatch artifacts;
+    topology::TopologyUpdateStats updateStats;
+    bool builtFromExtractedOnly{true};
+    RebuildStats stats;
+};
+
+void TopologyManager::notifyRebuildPhaseForTesting(std::string_view phase) const {
+    std::function<void(std::string_view)> hook;
+    {
+        std::lock_guard<std::mutex> lock(testingHookMutex_);
+        hook = afterRebuildPhaseForTesting_;
+    }
+    if (hook) {
+        hook(phase);
+    }
+}
+
+Result<std::optional<TopologyManager::RebuildStats>>
+TopologyManager::planRebuildScope(RebuildContext& ctx, RebuildScopePlan& planOut) {
     {
         YAMS_ZONE_SCOPED_N("TopologyManager::loadLatest");
-        auto latestResult = store.loadLatest();
+        auto latestResult = ctx.store.loadLatest();
         if (!latestResult) {
-            return Result<RebuildStats>(latestResult.error());
+            return Result<std::optional<RebuildStats>>(latestResult.error());
         }
-        latestBatch = std::move(latestResult.value());
+        planOut.latestBatch = std::move(latestResult.value());
+    }
+    notifyRebuildPhaseForTesting("load_latest");
+
+    ResourcePressureLevel pressureLevel = ResourcePressureLevel::Normal;
+    if (shouldDeferRebuildForPressure(pressureLevel)) {
+        spdlog::info("[topology] deferring rebuild during plan_scope under {} pressure (reason={})",
+                     pressureLevelName(pressureLevel), ctx.reason);
+        return std::optional<RebuildStats>{makePressureDeferredStats(
+            ctx.reason, ctx.dryRun, ctx.documentHashes.empty(), "plan_scope", pressureLevel)};
     }
 
     // Incremental engines retain untouched prior clusters. A deleted member outside the
     // dirty region (or a deleted-only seed omitted by extraction) would otherwise survive
     // every retry. Rebuild the complete artifact from current metadata, not a filtered batch
     // with stale cluster representatives. This is not a substitute for store-time validation.
-    bool replacingStaleSnapshot = false;
-    if (latestBatch.has_value() && !documentHashes.empty()) {
+    if (planOut.latestBatch.has_value() && !ctx.documentHashes.empty()) {
         std::vector<std::string> priorHashes;
-        priorHashes.reserve(latestBatch->memberships.size());
-        for (const auto& membership : latestBatch->memberships) {
+        priorHashes.reserve(planOut.latestBatch->memberships.size());
+        for (const auto& membership : planOut.latestBatch->memberships) {
             priorHashes.push_back(membership.documentHash);
         }
-        auto existingHashes = metadataRepo->getExistingDocumentHashes(priorHashes);
+        auto existingHashes = ctx.metadataRepo->getExistingDocumentHashes(priorHashes);
         if (!existingHashes) {
-            return Result<RebuildStats>(existingHashes.error());
+            return Result<std::optional<RebuildStats>>(existingHashes.error());
         }
-        replacingStaleSnapshot =
+        planOut.replacingStaleSnapshot =
             std::any_of(priorHashes.begin(), priorHashes.end(),
                         [&](const auto& hash) { return !existingHashes.value().contains(hash); });
     }
@@ -527,22 +554,30 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
     // With no snapshot there is nothing to update: a dirty set covers only recent documents, and
     // building from it alone would publish a topology of those. This is a fresh store, or one
     // whose snapshot was removed (migration 47 drops snapshots too large to read).
-    const bool noPriorSnapshot = !latestBatch.has_value() && !documentHashes.empty();
-    std::vector<std::string> rebuildHashes =
-        (replacingStaleSnapshot || noPriorSnapshot) ? std::vector<std::string>{} : documentHashes;
-    topology::TopologyDirtyRegion dirtyRegion;
-    bool widerRebuild = false;
-    topology::TopologyExtractionStats seedExtractionStats;
-    topology::TopologyUpdateStats updateStats;
-    if (!rebuildHashes.empty()) {
+    planOut.noPriorSnapshot = !planOut.latestBatch.has_value() && !ctx.documentHashes.empty();
+    planOut.rebuildHashes = (planOut.replacingStaleSnapshot || planOut.noPriorSnapshot)
+                                ? std::vector<std::string>{}
+                                : ctx.documentHashes;
+
+    if (!planOut.rebuildHashes.empty()) {
+        if (shouldDeferRebuildForPressure(pressureLevel)) {
+            spdlog::info(
+                "[topology] deferring rebuild before seed extract under {} pressure (reason={})",
+                pressureLevelName(pressureLevel), ctx.reason);
+            return std::optional<RebuildStats>{makePressureDeferredStats(
+                ctx.reason, ctx.dryRun, planOut.isFullRebuild(ctx.documentHashes), "plan_scope",
+                pressureLevel)};
+        }
+
         topology::TopologyExtractionConfig seedConfig;
-        seedConfig.documentHashes = documentHashes;
-        seedConfig.limit = static_cast<int>(documentHashes.size());
+        seedConfig.documentHashes = ctx.documentHashes;
+        seedConfig.limit = static_cast<int>(ctx.documentHashes.size());
         seedConfig.maxNeighborsPerDocument = 32;
         seedConfig.includeEmbeddings = true;
         seedConfig.includeMetadata = false;
         seedConfig.requireEmbeddings = false;
         seedConfig.requireGraphNode = false;
+        seedConfig.shouldCancel = [&]() { return shouldDeferRebuildForPressure(pressureLevel); };
 
         topology::TopologyBuildConfig regionConfig;
         regionConfig.mode = topology::TopologyBuildMode::Incremental;
@@ -551,33 +586,57 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
         regionConfig.maxNeighborsPerDocument = seedConfig.maxNeighborsPerDocument;
         regionConfig.dirtyRegionExpansion = dirtyRegionExpansion();
 
-        auto seedExtracted = extractor->extract(seedConfig, &seedExtractionStats);
+        auto seedExtracted = ctx.extractor->extract(seedConfig, &planOut.seedExtractionStats);
         if (!seedExtracted) {
-            return Result<RebuildStats>(seedExtracted.error());
+            if (seedExtracted.error().code == ErrorCode::OperationCancelled) {
+                spdlog::info(
+                    "[topology] deferring rebuild mid-seed-extract under {} pressure (reason={})",
+                    pressureLevelName(pressureLevel), ctx.reason);
+                return std::optional<RebuildStats>{makePressureDeferredStats(
+                    ctx.reason, ctx.dryRun, planOut.isFullRebuild(ctx.documentHashes), "plan_scope",
+                    pressureLevel)};
+            }
+            return Result<std::optional<RebuildStats>>(seedExtracted.error());
         }
 
-        if (latestBatch.has_value()) {
-            auto dirtyRegionResult =
-                engine->defineDirtyRegion(*latestBatch, seedExtracted.value(), regionConfig);
-            if (!dirtyRegionResult) {
-                return Result<RebuildStats>(dirtyRegionResult.error());
+        if (planOut.latestBatch.has_value()) {
+            if (shouldDeferRebuildForPressure(pressureLevel)) {
+                spdlog::info("[topology] deferring rebuild before dirty-region expansion under {} "
+                             "pressure (reason={})",
+                             pressureLevelName(pressureLevel), ctx.reason);
+                return std::optional<RebuildStats>{makePressureDeferredStats(
+                    ctx.reason, ctx.dryRun, planOut.isFullRebuild(ctx.documentHashes), "plan_scope",
+                    pressureLevel)};
             }
-            dirtyRegion = std::move(dirtyRegionResult.value());
-            if (dirtyRegion.requiresWiderRebuild) {
+
+            auto dirtyRegionResult = ctx.engine->defineDirtyRegion(
+                *planOut.latestBatch, seedExtracted.value(), regionConfig);
+            if (!dirtyRegionResult) {
+                return Result<std::optional<RebuildStats>>(dirtyRegionResult.error());
+            }
+            planOut.dirtyRegion = std::move(dirtyRegionResult.value());
+            if (planOut.dirtyRegion.requiresWiderRebuild) {
                 // The engine cannot update this region in place: it has no incremental path,
                 // or the region exceeded its budget. Its update would cover only the region,
                 // and publishing that would drop every document outside it. Rebuild the corpus.
-                widerRebuild = true;
-                rebuildHashes.clear();
-            } else if (!dirtyRegion.expandedDocumentHashes.empty()) {
-                rebuildHashes = dirtyRegion.expandedDocumentHashes;
+                planOut.widerRebuild = true;
+                planOut.rebuildHashes.clear();
+            } else if (!planOut.dirtyRegion.expandedDocumentHashes.empty()) {
+                planOut.rebuildHashes = planOut.dirtyRegion.expandedDocumentHashes;
             }
         }
     }
 
+    return std::optional<RebuildStats>{std::nullopt};
+}
+
+Result<std::optional<TopologyManager::RebuildStats>>
+TopologyManager::extractRebuildInputs(RebuildContext& ctx, const RebuildScopePlan& scopePlan,
+                                      RebuildExtractionResult& extractionOut) {
     topology::TopologyExtractionConfig extractionConfig;
-    extractionConfig.documentHashes = rebuildHashes;
-    extractionConfig.limit = rebuildHashes.empty() ? 0 : static_cast<int>(rebuildHashes.size());
+    extractionConfig.documentHashes = scopePlan.rebuildHashes;
+    extractionConfig.limit =
+        scopePlan.rebuildHashes.empty() ? 0 : static_cast<int>(scopePlan.rebuildHashes.size());
     extractionConfig.maxNeighborsPerDocument = 32;
     extractionConfig.includeEmbeddings = true;
     extractionConfig.includeMetadata = true;
@@ -589,7 +648,7 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
         extractionConfig.featureComposition = featureComposition_;
     }
 
-    topology::TopologyBuildConfig buildConfig;
+    auto& buildConfig = extractionOut.buildConfig;
     buildConfig.mode = topology::TopologyBuildMode::Approximate;
     buildConfig.inputKind = topology::TopologyInputKind::Hybrid;
     buildConfig.reciprocalOnly = true;
@@ -609,113 +668,135 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
     buildConfig.roadOrder = roadOrder();
     applyConstructionPurityDefaults(buildConfig);
 
+    ResourcePressureLevel pressureLevel = ResourcePressureLevel::Normal;
     if (shouldDeferRebuildForPressure(pressureLevel)) {
         spdlog::info("[topology] deferring rebuild before extract under {} pressure (reason={})",
-                     pressureLevelName(pressureLevel), reason);
-        return makePressureDeferredStats(reason, dryRun,
-                                         documentHashes.empty() || replacingStaleSnapshot ||
-                                             widerRebuild || noPriorSnapshot,
-                                         "extract", pressureLevel);
+                     pressureLevelName(pressureLevel), ctx.reason);
+        return std::optional<RebuildStats>{makePressureDeferredStats(
+            ctx.reason, ctx.dryRun, scopePlan.isFullRebuild(ctx.documentHashes), "extract",
+            pressureLevel)};
     }
 
     extractionConfig.shouldCancel = [&]() { return shouldDeferRebuildForPressure(pressureLevel); };
 
-    topology::TopologyExtractionStats extractionStats;
     auto extracted = [&]() {
         YAMS_ZONE_SCOPED_N("TopologyManager::extractInputs");
-        return extractor->extract(extractionConfig, &extractionStats);
+        return ctx.extractor->extract(extractionConfig, &extractionOut.stats);
     }();
     if (!extracted) {
         if (extracted.error().code == ErrorCode::OperationCancelled) {
             spdlog::info("[topology] deferring rebuild mid-extract under {} pressure (reason={})",
-                         pressureLevelName(pressureLevel), reason);
-            return makePressureDeferredStats(reason, dryRun,
-                                             documentHashes.empty() || replacingStaleSnapshot ||
-                                                 widerRebuild || noPriorSnapshot,
-                                             "extract", pressureLevel);
+                         pressureLevelName(pressureLevel), ctx.reason);
+            return std::optional<RebuildStats>{makePressureDeferredStats(
+                ctx.reason, ctx.dryRun, scopePlan.isFullRebuild(ctx.documentHashes), "extract",
+                pressureLevel)};
         }
-        return Result<RebuildStats>(extracted.error());
+        return Result<std::optional<RebuildStats>>(extracted.error());
     }
-    buildConfig.embeddingSpaceIdentity = extractionStats.embeddingSpaceIdentity;
+    buildConfig.embeddingSpaceIdentity = extractionOut.stats.embeddingSpaceIdentity;
 
-    if (!documentHashes.empty() && !replacingStaleSnapshot && extracted.value().empty()) {
+    if (!ctx.documentHashes.empty() && !scopePlan.replacingStaleSnapshot &&
+        extracted.value().empty()) {
         RebuildStats skipped;
         skipped.skipped = true;
-        skipped.dryRun = dryRun;
-        skipped.fullRebuild = widerRebuild;
-        skipped.reason = reason;
-        skipped.documentsRequested = extractionStats.documentsRequested;
+        skipped.dryRun = ctx.dryRun;
+        skipped.fullRebuild = scopePlan.widerRebuild;
+        skipped.reason = ctx.reason;
+        skipped.documentsRequested = extractionOut.stats.documentsRequested;
         skipped.documentsProcessed = 0;
-        skipped.documentsMissingEmbeddings = extractionStats.documentsMissingEmbeddings;
-        skipped.documentsMissingGraphNodes = extractionStats.documentsMissingGraphNodes;
-        skipped.neighborEdgesScanned = extractionStats.neighborEdgesScanned;
-        skipped.neighborsReturned = extractionStats.neighborsReturned;
-        skipped.dirtySeedCount = seedExtractionStats.seedDocuments;
-        skipped.dirtyRegionDocs = extractionStats.regionDocuments;
+        skipped.documentsMissingEmbeddings = extractionOut.stats.documentsMissingEmbeddings;
+        skipped.documentsMissingGraphNodes = extractionOut.stats.documentsMissingGraphNodes;
+        skipped.neighborEdgesScanned = extractionOut.stats.neighborEdgesScanned;
+        skipped.neighborsReturned = extractionOut.stats.neighborsReturned;
+        skipped.dirtySeedCount = scopePlan.seedExtractionStats.seedDocuments;
+        skipped.dirtyRegionDocs = extractionOut.stats.regionDocuments;
         skipped.issues.push_back(
             "dirty-region extraction returned no ready docs; deferring topology rebuild");
-        return skipped;
+        return std::optional<RebuildStats>{std::move(skipped)};
     }
 
+    extractionOut.documents = std::move(extracted.value());
+    return std::optional<RebuildStats>{std::nullopt};
+}
+
+Result<std::optional<TopologyManager::RebuildStats>>
+TopologyManager::buildRebuildArtifacts(RebuildContext& ctx, const RebuildScopePlan& scopePlan,
+                                       const RebuildExtractionResult& extraction,
+                                       RebuildBuildResult& buildOut) {
+    ResourcePressureLevel pressureLevel = ResourcePressureLevel::Normal;
     if (shouldDeferRebuildForPressure(pressureLevel)) {
         spdlog::info(
             "[topology] deferring rebuild before artifact build under {} pressure (reason={})",
-            pressureLevelName(pressureLevel), reason);
-        return makePressureDeferredStats(reason, dryRun,
-                                         documentHashes.empty() || replacingStaleSnapshot ||
-                                             widerRebuild || noPriorSnapshot,
-                                         "build", pressureLevel);
+            pressureLevelName(pressureLevel), ctx.reason);
+        return std::optional<RebuildStats>{makePressureDeferredStats(
+            ctx.reason, ctx.dryRun, scopePlan.isFullRebuild(ctx.documentHashes), "build",
+            pressureLevel)};
     }
 
     // True when the snapshot is built from the extracted documents alone, with nothing carried
     // over: an explicit full rebuild, or the first snapshot of a corpus even though that one is
     // requested by document hash.
-    const bool builtFromExtractedOnly = !(latestBatch.has_value() && !rebuildHashes.empty());
+    buildOut.builtFromExtractedOnly =
+        !(scopePlan.latestBatch.has_value() && !scopePlan.rebuildHashes.empty());
     Result<topology::TopologyArtifactBatch> artifactResult = [&]() {
         YAMS_ZONE_SCOPED_N("TopologyManager::buildOrUpdateArtifacts");
-        if (!builtFromExtractedOnly) {
-            return engine->updateArtifacts(*latestBatch, extracted.value(), buildConfig,
-                                           &updateStats);
+        if (!buildOut.builtFromExtractedOnly) {
+            return ctx.engine->updateArtifacts(*scopePlan.latestBatch, extraction.documents,
+                                               extraction.buildConfig, &buildOut.updateStats);
         }
-        return engine->buildArtifacts(extracted.value(), buildConfig);
+        return ctx.engine->buildArtifacts(extraction.documents, extraction.buildConfig);
     }();
     if (!artifactResult) {
-        return Result<RebuildStats>(artifactResult.error());
+        return Result<std::optional<RebuildStats>>(artifactResult.error());
     }
 
-    auto& artifacts = artifactResult.value();
+    buildOut.artifacts = std::move(artifactResult.value());
+    auto& artifacts = buildOut.artifacts;
     if (artifacts.topologyEpoch == 0) {
-        artifacts.topologyEpoch = latestBatch.has_value() ? latestBatch->topologyEpoch + 1 : 1;
+        artifacts.topologyEpoch =
+            scopePlan.latestBatch.has_value() ? scopePlan.latestBatch->topologyEpoch + 1 : 1;
     }
     YAMS_POSTCONDITION(artifacts.topologyEpoch > 0,
                        "topology rebuild must assign a positive topologyEpoch");
-    YAMS_PLOT("Topology.DocsProcessed", extractionStats.documentsReturned);
+    YAMS_PLOT("Topology.DocsProcessed", extraction.stats.documentsReturned);
     YAMS_PLOT("Topology.ClustersBuilt", artifacts.clusters.size());
+    notifyRebuildPhaseForTesting("build");
 
-    RebuildStats stats;
-    stats.reason = reason;
-    stats.dryRun = dryRun;
-    stats.fullRebuild =
-        documentHashes.empty() || replacingStaleSnapshot || widerRebuild || noPriorSnapshot;
+    if (shouldDeferRebuildForPressure(pressureLevel)) {
+        spdlog::info(
+            "[topology] deferring rebuild before centroid analysis under {} pressure (reason={})",
+            pressureLevelName(pressureLevel), ctx.reason);
+        return std::optional<RebuildStats>{makePressureDeferredStats(
+            ctx.reason, ctx.dryRun, scopePlan.isFullRebuild(ctx.documentHashes), "centroids",
+            pressureLevel)};
+    }
+
+    auto& stats = buildOut.stats;
+    stats.reason = ctx.reason;
+    stats.dryRun = ctx.dryRun;
+    stats.fullRebuild = scopePlan.isFullRebuild(ctx.documentHashes);
     stats.snapshotId = artifacts.snapshotId;
     stats.algorithm = artifacts.algorithm;
-    stats.documentsRequested = extractionStats.documentsRequested;
-    stats.documentsProcessed = extractionStats.documentsReturned;
-    stats.documentsMissingEmbeddings = extractionStats.documentsMissingEmbeddings;
-    stats.documentsMissingGraphNodes = extractionStats.documentsMissingGraphNodes;
-    stats.neighborEdgesScanned = extractionStats.neighborEdgesScanned;
-    stats.neighborsReturned = extractionStats.neighborsReturned;
+    stats.documentsRequested = extraction.stats.documentsRequested;
+    stats.documentsProcessed = extraction.stats.documentsReturned;
+    stats.documentsMissingEmbeddings = extraction.stats.documentsMissingEmbeddings;
+    stats.documentsMissingGraphNodes = extraction.stats.documentsMissingGraphNodes;
+    stats.neighborEdgesScanned = extraction.stats.neighborEdgesScanned;
+    stats.neighborsReturned = extraction.stats.neighborsReturned;
     stats.clustersBuilt = artifacts.clusters.size();
     stats.membershipsBuilt = artifacts.memberships.size();
-    stats.dirtySeedCount = updateStats.dirtySeedCount > 0 ? updateStats.dirtySeedCount
-                                                          : seedExtractionStats.seedDocuments;
-    stats.dirtyRegionDocs = updateStats.dirtyRegionDocs > 0 ? updateStats.dirtyRegionDocs
-                                                            : extractionStats.regionDocuments;
-    stats.coalescedDirtySets = updateStats.coalescedDirtySets;
+    stats.dirtySeedCount = buildOut.updateStats.dirtySeedCount > 0
+                               ? buildOut.updateStats.dirtySeedCount
+                               : scopePlan.seedExtractionStats.seedDocuments;
+    stats.dirtyRegionDocs = buildOut.updateStats.dirtyRegionDocs > 0
+                                ? buildOut.updateStats.dirtyRegionDocs
+                                : extraction.stats.regionDocuments;
+    stats.coalescedDirtySets = buildOut.updateStats.coalescedDirtySets;
     stats.fallbackFullRebuilds =
-        updateStats.fallbackFullRebuilds + ((replacingStaleSnapshot || widerRebuild) ? 1 : 0);
-    if (replacingStaleSnapshot) {
-        stats.dirtySeedCount = documentHashes.size();
+        buildOut.updateStats.fallbackFullRebuilds +
+        ((scopePlan.replacingStaleSnapshot || scopePlan.widerRebuild) ? 1 : 0);
+    if (scopePlan.replacingStaleSnapshot) {
+        stats.dirtySeedCount = ctx.documentHashes.size();
     }
 
     if (!artifacts.clusters.empty()) {
@@ -782,10 +863,10 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
         // the clustering does. Skip clusters with < 2 members (singletons
         // would give a centroid == the doc itself, biasing toward dispersed
         // shapes regardless of arm).
+        bool centroidDeferred = false;
         try {
             std::vector<std::vector<float>> centroids;
             centroids.reserve(artifacts.clusters.size());
-            bool centroidDeferred = false;
             std::size_t clusterIdx = 0;
             for (const auto& cluster : artifacts.clusters) {
                 if ((clusterIdx++ & 15U) == 0 && shouldDeferRebuildForPressure(pressureLevel)) {
@@ -798,7 +879,7 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
                 std::vector<float> centroid;
                 std::size_t accumCount = 0;
                 for (const auto& hash : cluster.memberDocumentHashes) {
-                    auto recs = vectorDb->getVectorsByDocument(hash);
+                    auto recs = ctx.vectorDb->getVectorsByDocument(hash);
                     if (recs.empty()) {
                         continue;
                     }
@@ -823,6 +904,9 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
                     centroids.push_back(std::move(centroid));
                 }
             }
+            if (!centroidDeferred && shouldDeferRebuildForPressure(pressureLevel)) {
+                centroidDeferred = true;
+            }
             if (!centroidDeferred) {
                 stats.clusterCentroidCount = centroids.size();
                 if (centroids.size() >= 2) {
@@ -833,34 +917,40 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
         } catch (const std::exception& e) {
             spdlog::debug("[TopologyManager] centroid persistence failed: {}", e.what());
         }
+        if (centroidDeferred) {
+            spdlog::info("[topology] deferring rebuild mid-centroids under {} pressure (reason={})",
+                         pressureLevelName(pressureLevel), ctx.reason);
+            return std::optional<RebuildStats>{makePressureDeferredStats(
+                ctx.reason, ctx.dryRun, stats.fullRebuild, "centroids", pressureLevel)};
+        }
     }
 
-    const auto processed = static_cast<std::uint64_t>(extractionStats.documentsReturned);
+    const auto processed = static_cast<std::uint64_t>(extraction.stats.documentsReturned);
     const auto membershipCount = static_cast<std::uint64_t>(artifacts.memberships.size());
     stats.orphanDocCount = processed > membershipCount ? processed - membershipCount : 0;
 
-    stats.issues.push_back(std::string{"topology_algorithm="} + std::string{algorithmKey});
+    stats.issues.push_back(std::string{"topology_algorithm="} + std::string{ctx.algorithmKey});
 
-    if (replacingStaleSnapshot) {
+    if (scopePlan.replacingStaleSnapshot) {
         stats.issues.push_back("prior topology members are missing from metadata; rebuilding from "
                                "the current corpus");
-    } else if (noPriorSnapshot) {
+    } else if (scopePlan.noPriorSnapshot) {
         stats.issues.push_back("no prior topology snapshot; rebuilding from the current corpus");
-    } else if (!documentHashes.empty()) {
-        if (widerRebuild) {
+    } else if (!ctx.documentHashes.empty()) {
+        if (scopePlan.widerRebuild) {
             stats.issues.push_back("incremental topology rebuild of " +
-                                   std::to_string(documentHashes.size()) +
+                                   std::to_string(ctx.documentHashes.size()) +
                                    " seed docs fell back to a full rebuild");
         } else {
             stats.issues.push_back("incremental topology rebuild expanded " +
-                                   std::to_string(documentHashes.size()) + " seed docs to " +
-                                   std::to_string(rebuildHashes.size()) + " docs");
+                                   std::to_string(ctx.documentHashes.size()) + " seed docs to " +
+                                   std::to_string(scopePlan.rebuildHashes.size()) + " docs");
         }
         stats.issues.push_back(
             std::string{"dirty-region expansion="} +
-            (dirtyRegion.includedPriorClusterMembers ? "prior_cluster+" : "") +
-            (dirtyRegion.includedSemanticNeighbors ? "neighbors" : "seeds_only"));
-        if (dirtyRegion.requiresWiderRebuild) {
+            (scopePlan.dirtyRegion.includedPriorClusterMembers ? "prior_cluster+" : "") +
+            (scopePlan.dirtyRegion.includedSemanticNeighbors ? "neighbors" : "seeds_only"));
+        if (scopePlan.dirtyRegion.requiresWiderRebuild) {
             stats.issues.push_back("dirty-region requested wider rebuild fallback");
         }
     }
@@ -868,24 +958,41 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
     // A confirmed empty corpus must retire deleted members. Zero ready inputs alone is not
     // sufficient: live documents may still be awaiting embeddings or graph nodes.
     const bool replacingWithEmptyCorpus =
-        replacingStaleSnapshot && extractionStats.documentsLoaded == 0;
+        scopePlan.replacingStaleSnapshot && extraction.stats.documentsLoaded == 0;
     if (artifacts.memberships.empty() && !replacingWithEmptyCorpus) {
         stats.skipped = true;
         stats.issues.push_back(
             "topology rebuild produced no memberships; graph nodes or embeddings may be missing");
-        return stats;
+        return std::optional<RebuildStats>{std::move(stats)};
     }
+
+    return std::optional<RebuildStats>{std::nullopt};
+}
+
+Result<TopologyManager::RebuildStats> TopologyManager::commitAndFitArtifacts(
+    RebuildContext& ctx, const RebuildExtractionResult& extraction, RebuildBuildResult& build) {
+    auto& artifacts = build.artifacts;
+    auto& stats = build.stats;
+    ResourcePressureLevel pressureLevel = ResourcePressureLevel::Normal;
 
     // Query-aware routing vectors, fitted before the snapshot is stored so they persist with
     // it. Only when the snapshot was built from the extracted documents alone, because the fit
     // needs every clustered document: an incremental update extracts just the changed ones, and
     // the clusters it leaves alone keep the vectors loaded with the previous snapshot.
-    if (!dryRun && builtFromExtractedOnly && routeFitEnabled() && deps_.embedTexts) {
+    if (!ctx.dryRun && build.builtFromExtractedOnly && routeFitEnabled() && deps_.embedTexts) {
+        if (shouldDeferRebuildForPressure(pressureLevel)) {
+            spdlog::info(
+                "[topology] deferring rebuild before route fit under {} pressure (reason={})",
+                pressureLevelName(pressureLevel), ctx.reason);
+            return makePressureDeferredStats(ctx.reason, ctx.dryRun, stats.fullRebuild, "route_fit",
+                                             pressureLevel);
+        }
+
         const auto fitStart = std::chrono::steady_clock::now();
         std::vector<std::string> logged;
         if (const auto maxLogged = routeFitMaxLoggedQueries_.load(std::memory_order_acquire);
             maxLogged > 0) {
-            auto recent = metadataRepo->getRecentSearches(static_cast<int>(
+            auto recent = ctx.metadataRepo->getRecentSearches(static_cast<int>(
                 std::min<std::size_t>(maxLogged, std::numeric_limits<int>::max())));
             if (recent) {
                 logged.reserve(recent.value().size());
@@ -898,7 +1005,7 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
         std::vector<std::string> titles;
         const auto maxGenerated = routeFitMaxGeneratedQueries_.load(std::memory_order_acquire);
         if (maxGenerated > 0) {
-            for (const auto& document : extracted.value()) {
+            for (const auto& document : extraction.documents) {
                 if (const auto it = document.metadata.find("title");
                     it != document.metadata.end() && it->second.size() >= 8) {
                     titles.push_back(it->second);
@@ -913,18 +1020,42 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
                 titles = std::move(sampled);
             }
         }
+
+        if (shouldDeferRebuildForPressure(pressureLevel)) {
+            spdlog::info("[topology] deferring rebuild before route fit execution under {} "
+                         "pressure (reason={})",
+                         pressureLevelName(pressureLevel), ctx.reason);
+            return makePressureDeferredStats(ctx.reason, ctx.dryRun, stats.fullRebuild, "route_fit",
+                                             pressureLevel);
+        }
+
         topology::RouteFitStageInput fitInput;
-        fitInput.documents = extracted.value();
+        fitInput.documents = extraction.documents;
         fitInput.loggedQueries = logged;
         fitInput.generatedQueries = titles;
         fitInput.embed = deps_.embedTexts;
         topology::RouteFitOptions fitOptions;
-        fitOptions.cancelled = [this] { return deps_.underPressure && deps_.underPressure(); };
+        bool cancelledByGovernor = false;
+        fitOptions.cancelled = [this, &pressureLevel, &cancelledByGovernor] {
+            if (shouldDeferRebuildForPressure(pressureLevel)) {
+                cancelledByGovernor = true;
+                return true;
+            }
+            return deps_.underPressure && deps_.underPressure();
+        };
         auto fitted = topology::runRouteFitStage(artifacts, fitInput, fitOptions);
         stats.routeFitMillis =
             static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                            std::chrono::steady_clock::now() - fitStart)
                                            .count());
+        if (!fitted && cancelledByGovernor &&
+            fitted.error().code == ErrorCode::OperationCancelled) {
+            spdlog::info("[topology] deferring rebuild mid-route_fit under {} pressure (reason={})",
+                         pressureLevelName(pressureLevel), ctx.reason);
+            return makePressureDeferredStats(ctx.reason, ctx.dryRun, stats.fullRebuild, "route_fit",
+                                             pressureLevel);
+        }
+
         double centroidRecall = 0.0;
         double fittedRecall = 0.0;
         if (fitted) {
@@ -948,17 +1079,18 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
                      logged.size(), titles.size(), centroidRecall, fittedRecall,
                      stats.routeFitMillis,
                      stats.routeFitSkipReason.empty() ? "" : " skipped=", stats.routeFitSkipReason);
+        notifyRebuildPhaseForTesting("route_fit");
     }
 
-    if (!dryRun) {
+    if (!ctx.dryRun) {
         if (shouldDeferRebuildForPressure(pressureLevel)) {
             spdlog::info(
                 "[topology] deferring rebuild before artifact store under {} pressure (reason={})",
-                pressureLevelName(pressureLevel), reason);
-            return makePressureDeferredStats(reason, dryRun, stats.fullRebuild, "store",
+                pressureLevelName(pressureLevel), ctx.reason);
+            return makePressureDeferredStats(ctx.reason, ctx.dryRun, stats.fullRebuild, "store",
                                              pressureLevel);
         }
-        auto storeResult = store.storeBatch(artifacts);
+        auto storeResult = ctx.store.storeBatch(artifacts);
         if (!storeResult) {
             return Result<RebuildStats>(storeResult.error());
         }
@@ -968,14 +1100,89 @@ TopologyManager::runRebuild(const std::string& reason, bool dryRun,
 
     // An incremental request owns only its supplied seeds, even when recovery rebuilt the
     // whole corpus. Leave other/newly queued dirty hashes for the scheduler's next drain.
-    if (stats.stored && stats.fullRebuild && documentHashes.empty()) {
+    if (stats.stored && stats.fullRebuild && ctx.documentHashes.empty()) {
         std::lock_guard<std::mutex> lock(dirtyMutex_);
         dirtyHashes_.clear();
         std::lock_guard<std::mutex> telemetryLock(telemetryMutex_);
         telemetry_.dirtySinceUnixMillis = 0;
     }
 
-    return stats;
+    return std::move(stats);
+}
+
+Result<TopologyManager::RebuildStats>
+TopologyManager::runRebuild(const std::string& reason, bool dryRun,
+                            const std::vector<std::string>& documentHashes,
+                            const std::string& topologyAlgorithm) {
+    YAMS_ZONE_SCOPED_N("TopologyManager::runRebuild");
+    ResourcePressureLevel pressureLevel = ResourcePressureLevel::Normal;
+    if (shouldDeferRebuildForPressure(pressureLevel)) {
+        spdlog::info("[topology] deferring rebuild before loadLatest under {} pressure (reason={})",
+                     pressureLevelName(pressureLevel), reason);
+        return makePressureDeferredStats(reason, dryRun, documentHashes.empty(), "pre_load",
+                                         pressureLevel);
+    }
+
+    auto metadataRepo = deps_.getMetadataRepo();
+    auto kgStore = deps_.getKgStore();
+    auto vectorDb = deps_.getVectorDatabase();
+    if (!metadataRepo || !kgStore || !vectorDb) {
+        return Result<RebuildStats>(
+            Error{ErrorCode::InvalidState,
+                  "topology rebuild requires metadata, KG store, and vector database"});
+    }
+
+    auto metadataIface = std::static_pointer_cast<metadata::IMetadataRepository>(metadataRepo);
+    const std::string_view algorithmKey = topology::resolveFactoryKey(topologyAlgorithm);
+    if (algorithmKey != topologyAlgorithm) {
+        spdlog::info("[topology] requested algorithm '{}' not registered; using '{}'",
+                     topologyAlgorithm, algorithmKey);
+    }
+
+    RebuildContext ctx{
+        .reason = reason,
+        .dryRun = dryRun,
+        .documentHashes = documentHashes,
+        .algorithmKey = algorithmKey,
+        .metadataRepo = metadataRepo,
+        .vectorDb = vectorDb,
+        .store = topology::MetadataKgTopologyArtifactStore(metadataIface, kgStore),
+        .extractor =
+            std::make_shared<topology::TopologyInputExtractor>(metadataIface, kgStore, vectorDb),
+        .engine = topology::makeEngine(algorithmKey),
+    };
+
+    RebuildScopePlan scopePlan;
+    auto scopeResult = planRebuildScope(ctx, scopePlan);
+    if (!scopeResult) {
+        return Result<RebuildStats>(scopeResult.error());
+    }
+    if (scopeResult.value().has_value()) {
+        return std::move(*scopeResult.value());
+    }
+    notifyRebuildPhaseForTesting("plan_scope");
+
+    RebuildExtractionResult extraction;
+    auto extractResult = extractRebuildInputs(ctx, scopePlan, extraction);
+    if (!extractResult) {
+        return Result<RebuildStats>(extractResult.error());
+    }
+    if (extractResult.value().has_value()) {
+        return std::move(*extractResult.value());
+    }
+    notifyRebuildPhaseForTesting("extract");
+
+    RebuildBuildResult build;
+    auto buildResult = buildRebuildArtifacts(ctx, scopePlan, extraction, build);
+    if (!buildResult) {
+        return Result<RebuildStats>(buildResult.error());
+    }
+    if (buildResult.value().has_value()) {
+        return std::move(*buildResult.value());
+    }
+    notifyRebuildPhaseForTesting("centroids");
+
+    return commitAndFitArtifacts(ctx, extraction, build);
 }
 
 std::uint64_t TopologyManager::nowUnixSeconds() {

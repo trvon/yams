@@ -891,32 +891,252 @@ TEST_CASE("TopologyManager fits route vectors on a full rebuild and stores them 
     }
 }
 
+namespace {
+
+struct GovernorPressureGuard {
+    std::chrono::steady_clock::time_point prevStartup;
+
+    explicit GovernorPressureGuard(
+        ResourcePressureLevel initialLevel = ResourcePressureLevel::Normal)
+        : prevStartup(ResourceGovernor::instance().testing_endStartupGrace()) {
+        setLevel(initialLevel);
+    }
+
+    void setLevel(ResourcePressureLevel level) {
+        ResourceGovernor::instance().testing_setPressureState(level,
+                                                              std::chrono::steady_clock::now());
+    }
+
+    ~GovernorPressureGuard() {
+        ResourceGovernor::instance().testing_setPressureState(ResourcePressureLevel::Normal,
+                                                              std::chrono::steady_clock::now());
+        ResourceGovernor::instance().testing_restoreStartupTime(prevStartup);
+    }
+};
+
+} // namespace
+
 TEST_CASE("TopologyManager runRebuild defers under critical resource pressure",
           "[daemon][topology-manager][catch2]") {
-    struct GovernorPressureGuard {
-        std::chrono::steady_clock::time_point prevStartup;
-        GovernorPressureGuard()
-            : prevStartup(ResourceGovernor::instance().testing_endStartupGrace()) {
-            ResourceGovernor::instance().testing_setPressureState(ResourcePressureLevel::Critical,
-                                                                  std::chrono::steady_clock::now());
-        }
-        ~GovernorPressureGuard() {
-            ResourceGovernor::instance().testing_setPressureState(ResourcePressureLevel::Normal,
-                                                                  std::chrono::steady_clock::now());
-            ResourceGovernor::instance().testing_restoreStartupTime(prevStartup);
-        }
-    };
-
     RebuildFixture fixture(RouteFitCorpus::kDim);
     RouteFitCorpus corpus(fixture);
-    GovernorPressureGuard guard;
+    GovernorPressureGuard guard(ResourcePressureLevel::Critical);
 
     TopologyManager manager(corpus.dependencies(fixture));
     auto rebuilt = manager.rebuildArtifacts("pressure_defer_test", false, {}, "connected");
     REQUIRE(rebuilt.has_value());
     CHECK(rebuilt.value().skipped);
     CHECK_FALSE(rebuilt.value().stored);
+    CHECK(rebuilt.value().deferredStage == "pre_load");
     REQUIRE_FALSE(rebuilt.value().issues.empty());
     CHECK(rebuilt.value().issues.front().find("resource pressure") != std::string::npos);
     CHECK(manager.publishedEpoch() == 0);
+}
+
+TEST_CASE("TopologyManager runRebuild defers at plan_scope when pressure rises after pre_load",
+          "[daemon][topology-manager][pressure][catch2]") {
+    RebuildFixture fixture;
+    addTwoGroupCorpus(fixture);
+    GovernorPressureGuard guard(ResourcePressureLevel::Normal);
+
+    bool escalateNextRebuild = false;
+    auto deps = fixture.dependencies();
+    deps.getVectorDatabase = [&escalateNextRebuild, &guard,
+                              baseGetVectors = std::move(deps.getVectorDatabase)]() {
+        if (escalateNextRebuild) {
+            guard.setLevel(ResourcePressureLevel::Critical);
+        }
+        return baseGetVectors();
+    };
+
+    TopologyManager manager(std::move(deps));
+    auto initial = manager.rebuildArtifacts("initial", false, {}, "connected");
+    REQUIRE(initial.has_value());
+    REQUIRE(initial.value().stored);
+    CHECK(initial.value().deferredStage.empty());
+    const auto previous = fixture.latest();
+    REQUIRE(manager.publishedEpoch() == previous.topologyEpoch);
+
+    manager.markDirty("aaa1");
+    auto drained = manager.drainDirtyHashes();
+    REQUIRE(drained == std::vector<std::string>{"aaa1"});
+
+    escalateNextRebuild = true;
+    auto deferred = manager.rebuildArtifacts("post_ingest_drain", false, drained, "connected");
+    REQUIRE(deferred.has_value());
+    CHECK(deferred.value().skipped);
+    CHECK_FALSE(deferred.value().stored);
+    CHECK(deferred.value().deferredStage == "plan_scope");
+    REQUIRE_FALSE(deferred.value().issues.empty());
+    CHECK(deferred.value().issues.front().find("during plan_scope") != std::string::npos);
+    CHECK(manager.publishedEpoch() == previous.topologyEpoch);
+    CHECK(fixture.latest().snapshotId == previous.snapshotId);
+
+    const auto deferredTelemetry = manager.getTelemetrySnapshot();
+    CHECK(deferredTelemetry.rebuildsTotal == 2u);
+    CHECK(deferredTelemetry.rebuildFailuresTotal == 0u);
+    CHECK(deferredTelemetry.lastRunSkipped);
+    CHECK_FALSE(deferredTelemetry.lastRunSucceeded);
+    CHECK_FALSE(deferredTelemetry.lastRunStored);
+
+    // Caller restores drained dirty hashes on skip, then retries once pressure clears.
+    manager.restoreDirtyHashes(drained);
+    CHECK(manager.hasDirtyHashes());
+
+    escalateNextRebuild = false;
+    guard.setLevel(ResourcePressureLevel::Normal);
+    auto retryHashes = manager.drainDirtyHashes();
+    auto retried = manager.rebuildArtifacts("post_ingest_drain", false, retryHashes, "connected");
+    REQUIRE(retried.has_value());
+    CHECK_FALSE(retried.value().skipped);
+    CHECK(retried.value().stored);
+    CHECK(retried.value().deferredStage.empty());
+    CHECK(manager.publishedEpoch() == previous.topologyEpoch + 1);
+
+    const auto okTelemetry = manager.getTelemetrySnapshot();
+    CHECK(okTelemetry.rebuildsTotal == 3u);
+    CHECK(okTelemetry.rebuildFailuresTotal == 0u);
+    CHECK_FALSE(okTelemetry.lastRunSkipped);
+    CHECK(okTelemetry.lastRunSucceeded);
+    CHECK(okTelemetry.lastRunStored);
+    CHECK(okTelemetry.lastClustersBuilt == 2u);
+    CHECK(okTelemetry.lastMembershipsBuilt == 6u);
+    CHECK(okTelemetry.dirtyDocumentCount == 0u);
+    CHECK(okTelemetry.artifactsFresh);
+}
+
+TEST_CASE("TopologyManager runRebuild yields mid-route_fit under ResourceGovernor pressure",
+          "[daemon][topology-manager][pressure][catch2]") {
+    RebuildFixture fixture(RouteFitCorpus::kDim);
+    RouteFitCorpus corpus(fixture);
+    GovernorPressureGuard guard(ResourcePressureLevel::Normal);
+
+    std::size_t embedCalls = 0;
+    auto deps = corpus.dependencies(fixture);
+    deps.embedTexts = [&embedCalls, &guard,
+                       baseEmbed = std::move(deps.embedTexts)](std::span<const std::string> texts) {
+        ++embedCalls;
+        if (embedCalls == 1) {
+            guard.setLevel(ResourcePressureLevel::Critical);
+        }
+        return baseEmbed(texts);
+    };
+
+    TopologyManager manager(std::move(deps));
+    manager.setRouteFitPolicy(true, 4000, 2000);
+    manager.markDirtyBatch({"g0m0", "g1m0"});
+
+    auto deferred = manager.rebuildArtifacts("mid_route_fit_pressure", false, {}, "connected");
+    REQUIRE(deferred.has_value());
+    CHECK(deferred.value().skipped);
+    CHECK_FALSE(deferred.value().stored);
+    CHECK(deferred.value().deferredStage == "route_fit");
+    // Must stop immediately after the first embed batch rather than burning all remaining batches.
+    CHECK(embedCalls == 1u);
+    REQUIRE_FALSE(deferred.value().issues.empty());
+    CHECK(deferred.value().issues.front().find("during route_fit") != std::string::npos);
+    CHECK(manager.publishedEpoch() == 0);
+    // Full-rebuild deferral must never clear pending dirty hashes.
+    CHECK(manager.hasDirtyHashes());
+    CHECK(manager.getOverlayHashes().size() == 2u);
+
+    yams::topology::MetadataKgTopologyArtifactStore store(fixture.repository, fixture.kg);
+    auto latest = store.loadLatest();
+    REQUIRE(latest.has_value());
+    CHECK_FALSE(latest.value().has_value());
+}
+
+TEST_CASE("TopologyManager runRebuild enforces ResourceGovernor yield across every phase boundary",
+          "[daemon][topology-manager][pressure][catch2]") {
+    struct PhaseExpectation {
+        std::string triggerAfterPhase;
+        std::string expectedDeferredStage;
+        bool dryRun{false};
+        bool enableRouteFit{false};
+    };
+
+    const auto scenario = GENERATE(PhaseExpectation{"load_latest", "plan_scope", false, false},
+                                   PhaseExpectation{"plan_scope", "extract", false, false},
+                                   PhaseExpectation{"extract", "build", false, false},
+                                   PhaseExpectation{"build", "centroids", false, false},
+                                   PhaseExpectation{"build", "centroids", true, false},
+                                   PhaseExpectation{"centroids", "store", false, false},
+                                   PhaseExpectation{"centroids", "route_fit", false, true},
+                                   PhaseExpectation{"route_fit", "store", false, true});
+    INFO("triggerAfterPhase=" << scenario.triggerAfterPhase << " expectedStage="
+                              << scenario.expectedDeferredStage << " dryRun=" << scenario.dryRun
+                              << " enableRouteFit=" << scenario.enableRouteFit);
+
+    RebuildFixture fixture(scenario.enableRouteFit ? RouteFitCorpus::kDim : 4u);
+    std::optional<RouteFitCorpus> routeFitCorpus;
+    if (scenario.enableRouteFit) {
+        routeFitCorpus.emplace(fixture);
+    } else {
+        addTwoGroupCorpus(fixture);
+    }
+
+    GovernorPressureGuard guard(ResourcePressureLevel::Normal);
+    std::size_t embedCalls = 0;
+    auto deps = routeFitCorpus ? routeFitCorpus->dependencies(fixture) : fixture.dependencies();
+    if (deps.embedTexts) {
+        deps.embedTexts = [&embedCalls, baseEmbed = std::move(deps.embedTexts)](
+                              std::span<const std::string> texts) {
+            ++embedCalls;
+            return baseEmbed(texts);
+        };
+    }
+
+    bool hookFired = false;
+    TopologyManager manager(std::move(deps));
+    if (scenario.enableRouteFit) {
+        manager.setRouteFitPolicy(true, 4000, 2000);
+    }
+    manager.markDirtyBatch({"pending-a", "pending-b"});
+
+    manager.testing_setAfterRebuildPhaseHook([&](std::string_view phase) {
+        if (phase == scenario.triggerAfterPhase) {
+            hookFired = true;
+            guard.setLevel(ResourcePressureLevel::Critical);
+        }
+    });
+
+    auto deferred =
+        manager.rebuildArtifacts("phase_pressure_test", scenario.dryRun, {}, "connected");
+    REQUIRE(hookFired);
+    REQUIRE(deferred.has_value());
+    CHECK(deferred.value().skipped);
+    CHECK_FALSE(deferred.value().stored);
+    CHECK(deferred.value().deferredStage == scenario.expectedDeferredStage);
+    REQUIRE_FALSE(deferred.value().issues.empty());
+    CHECK(deferred.value().issues.front().find("during " + scenario.expectedDeferredStage) !=
+          std::string::npos);
+    CHECK(manager.publishedEpoch() == 0);
+    CHECK(manager.hasDirtyHashes());
+    CHECK(manager.getOverlayHashes().size() == 2u);
+    if (scenario.expectedDeferredStage == "route_fit") {
+        CHECK(embedCalls == 0u);
+    }
+
+    yams::topology::MetadataKgTopologyArtifactStore store(fixture.repository, fixture.kg);
+    auto latest = store.loadLatest();
+    REQUIRE(latest.has_value());
+    CHECK_FALSE(latest.value().has_value());
+
+    // Clear pressure and verify full rebuild now commits cleanly and drains dirty hashes.
+    manager.testing_setAfterRebuildPhaseHook({});
+    guard.setLevel(ResourcePressureLevel::Normal);
+    auto completed = manager.rebuildArtifacts("phase_pressure_recovery", false, {}, "connected");
+    REQUIRE(completed.has_value());
+    CHECK_FALSE(completed.value().skipped);
+    CHECK(completed.value().stored);
+    CHECK(completed.value().deferredStage.empty());
+    CHECK(manager.publishedEpoch() == 1);
+    CHECK_FALSE(manager.hasDirtyHashes());
+    const auto telemetry = manager.getTelemetrySnapshot();
+    CHECK(telemetry.rebuildsTotal == 2u);
+    CHECK(telemetry.rebuildFailuresTotal == 0u);
+    CHECK(telemetry.lastRunSucceeded);
+    CHECK_FALSE(telemetry.lastRunSkipped);
+    CHECK(telemetry.lastRunStored);
+    CHECK(telemetry.artifactsFresh);
 }
