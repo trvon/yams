@@ -86,9 +86,9 @@ src/metadata/repository/search_ops.cpp:115:portability/env-read # reviewed raw e
 src/metadata/repository/search_ops.cpp:129:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:146:portability/env-read # reviewed raw environment read
 src/metadata/versioning_util.cpp:298:portability/env-read # reviewed raw environment read
-src/search/search_engine.cpp:412:portability/env-read # reviewed raw environment read
-src/search/search_engine.cpp:421:portability/env-read # reviewed raw environment read
-src/search/search_engine.cpp:2895:portability/env-read # reviewed raw environment read
+src/search/search_engine.cpp:219:portability/env-read # reviewed raw environment read
+src/search/search_engine.cpp:228:portability/env-read # reviewed raw environment read
+src/search/search_engine.cpp:2629:portability/env-read # reviewed raw environment read
 src/search/search_lexical_pipeline.cpp:559:portability/env-read # reviewed raw environment read
 src/storage/reference_counter.cpp:211:portability/env-read # reviewed raw environment read
 src/storage/reference_counter.cpp:268:portability/env-read # reviewed raw environment read
