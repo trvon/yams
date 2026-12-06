@@ -98,6 +98,29 @@ public:
     score(const std::string& query_text, const std::vector<std::string>& candidate_ids) = 0;
 
     /**
+     * Thread-safe per-call scoring overload that uses `cfg` directly and optionally writes
+     * per-candidate explanations to `explanations_out` without mutating instance state.
+     *
+     * Default implementation delegates to the two-argument `score()` and `getLastExplanations()`
+     * to preserve backwards compatibility for test doubles and custom subclasses; implementations
+     * used concurrently across queries should override this method.
+     */
+    virtual Result<std::unordered_map<std::string, KGScore>>
+    score(const std::string& query_text, const std::vector<std::string>& candidate_ids,
+          const KGScoringConfig& cfg, std::vector<KGExplain>* explanations_out) {
+        (void)cfg;
+        auto res = score(query_text, candidate_ids);
+        if (explanations_out != nullptr) {
+            if (res) {
+                *explanations_out = getLastExplanations();
+            } else {
+                explanations_out->clear();
+            }
+        }
+        return res;
+    }
+
+    /**
      * Optional: return explanations for the last scoring call.
      * Implementations may return an empty vector if explanations are disabled.
      */

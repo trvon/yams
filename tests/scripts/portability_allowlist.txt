@@ -86,9 +86,9 @@ src/metadata/repository/search_ops.cpp:115:portability/env-read # reviewed raw e
 src/metadata/repository/search_ops.cpp:129:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:146:portability/env-read # reviewed raw environment read
 src/metadata/versioning_util.cpp:298:portability/env-read # reviewed raw environment read
-src/search/search_engine.cpp:219:portability/env-read # reviewed raw environment read
-src/search/search_engine.cpp:228:portability/env-read # reviewed raw environment read
-src/search/search_engine.cpp:2629:portability/env-read # reviewed raw environment read
+src/search/search_engine.cpp:81:portability/env-read # reviewed raw environment read
+src/search/search_engine.cpp:90:portability/env-read # reviewed raw environment read
+src/search/search_engine.cpp:930:portability/env-read # reviewed raw environment read
 src/search/search_lexical_pipeline.cpp:559:portability/env-read # reviewed raw environment read
 src/storage/reference_counter.cpp:211:portability/env-read # reviewed raw environment read
 src/storage/reference_counter.cpp:268:portability/env-read # reviewed raw environment read
@@ -284,7 +284,7 @@ tests/unit/repair/embedding_repair_scan_catch2_test.cpp:121:portability/env-read
 tests/unit/repair/embedding_repair_scan_catch2_test.cpp:187:portability/env-read # reviewed raw environment read
 tests/unit/repair/embedding_repair_scan_catch2_test.cpp:229:portability/env-read # reviewed raw environment read
 tests/unit/search/hybrid_search_comprehensive_test.cpp:272:portability/env-read # reviewed raw environment read
-tests/unit/search/kg_scorer_simple_catch2_test.cpp:35:portability/env-read # reviewed raw environment read
+tests/unit/search/kg_scorer_simple_catch2_test.cpp:38:portability/env-read # reviewed raw environment read
 tests/unit/search/search_engine_simeon_lexical_catch2_test.cpp:27:portability/env-read # reviewed raw environment read
 tests/unit/search/simeon_bandit_backend_catch2_test.cpp:30:portability/env-read # reviewed raw environment read
 tests/unit/search/simeon_lexical_backend_catch2_test.cpp:29:portability/env-read # reviewed raw environment read

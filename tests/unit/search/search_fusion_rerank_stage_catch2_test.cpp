@@ -460,6 +460,7 @@ TEST_CASE("runSearchRerankStage propagates cross-rerank, graph-rerank, and conce
         const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), false);
 
         int materializeCalls = 0;
+        bool sawCollectTextsTrue = false;
         auto outcome = runSearchRerankStage(RerankStageRequest{
             .results = results,
             .query = query,
@@ -467,16 +468,52 @@ TEST_CASE("runSearchRerankStage propagates cross-rerank, graph-rerank, and conce
             .rerankPlan = plan,
             .crossRerankScoringMode = "unknown",
             .materializeConcepts =
-                [&materializeCalls](bool) {
+                [&materializeCalls, &sawCollectTextsTrue](bool, bool collectTexts) {
                     ++materializeCalls;
-                    return std::vector<std::string>{"ribosome"};
+                    sawCollectTextsTrue = collectTexts;
+                    return collectTexts ? std::vector<std::string>{"ribosome"}
+                                        : std::vector<std::string>{};
                 },
         });
 
         CHECK(materializeCalls == 1);
+        CHECK(sawCollectTextsTrue);
         CHECK(outcome.conceptBoostApplied);
         CHECK(results.front().document.sha256Hash == "h2");
         CHECK(results.front().score > 1.0);
+    }
+
+    SECTION("concept boost disabled still invokes materializeConcepts for side effects without "
+            "requesting text copies") {
+        std::vector<SearchResult> results = {
+            makeSearchResult("h1", "plain.txt", "nothing special here", 1.0),
+            makeSearchResult("h2", "target.txt", "discusses ribosome folding", 1.0),
+        };
+        auto cfg = baseFusionConfig();
+        cfg.conceptBoostWeight = 0.0f;
+        cfg.conceptMaxBoost = 0.30f;
+        const std::string query = "ribosome";
+        const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), false);
+
+        int materializeCalls = 0;
+        bool sawCollectTexts = true;
+        auto outcome = runSearchRerankStage(RerankStageRequest{
+            .results = results,
+            .query = query,
+            .workingConfig = cfg,
+            .rerankPlan = plan,
+            .crossRerankScoringMode = "unknown",
+            .materializeConcepts =
+                [&materializeCalls, &sawCollectTexts](bool, bool collectTexts) {
+                    ++materializeCalls;
+                    sawCollectTexts = collectTexts;
+                    return std::vector<std::string>{};
+                },
+        });
+
+        CHECK(materializeCalls == 1);
+        CHECK_FALSE(sawCollectTexts);
+        CHECK_FALSE(outcome.conceptBoostApplied);
     }
 
     SECTION("graph rerank boosts scored candidate and restores displaced lexical anchor") {
@@ -519,7 +556,7 @@ TEST_CASE("runSearchRerankStage propagates cross-rerank, graph-rerank, and conce
             .kgScorer = scorer,
             .graphlessPostFusionSnapshot = &graphlessSnapshot,
             .stageTraceEnabled = true,
-            .materializeConcepts = [](bool) { return std::vector<std::string>{"alpha"}; },
+            .materializeConcepts = [](bool, bool) { return std::vector<std::string>{"alpha"}; },
         });
 
         CHECK(outcome.graphRerankRan);

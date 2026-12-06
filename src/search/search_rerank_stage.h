@@ -54,9 +54,12 @@ struct GraphGateDiagnosticContext {
     std::size_t postIngestQueued{0};
 };
 
-/// Materializes query concepts (optionally blocking when `waitIfConfigured` is true) and returns
-/// the extracted concept texts. Never invoked while holding any internal mutex.
-using MaterializeConceptsFn = std::function<std::vector<std::string>(bool waitIfConfigured)>;
+/// Materializes query concepts (optionally blocking when `waitIfConfigured` is true).
+/// When `collectTexts` is true, returns the extracted concept texts; when false, finalizes
+/// concept extraction timing/trace side effects without copying concept strings.
+/// Never invoked while holding any internal mutex.
+using MaterializeConceptsFn =
+    std::function<std::vector<std::string>(bool waitIfConfigured, bool collectTexts)>;
 
 struct RerankStageRequest {
     std::vector<SearchResult>& results;

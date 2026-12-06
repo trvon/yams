@@ -285,16 +285,18 @@ RerankStageOutcome runSearchRerankStage(const RerankStageRequest& request) {
 
         std::vector<std::string> graphConceptTexts;
         if (request.materializeConcepts) {
-            graphConceptTexts = request.materializeConcepts(workingConfig.graphUseQueryConcepts &&
-                                                            workingConfig.waitForConceptExtraction);
+            graphConceptTexts = request.materializeConcepts(
+                workingConfig.graphUseQueryConcepts && workingConfig.waitForConceptExtraction,
+                true);
         }
         outcome.graphQueryConceptCount = graphConceptTexts.size();
 
         const std::size_t rerankWindow = std::min(request.rerankPlan.graphWindow, results.size());
         outcome.graphRerankWindow = rerankWindow;
         if (rerankWindow > 0) {
-            // Preserves existing KGScorer config update semantics; per-call KGScoringConfig
-            // isolation is tracked separately.
+            // Build a request-local KGScoringConfig (seeding relation filters from the scorer's
+            // base config) and invoke the thread-safe per-call score() overload so concurrent
+            // searches never mutate shared KGScorer state.
             KGScoringConfig graphCfg = request.kgScorer->getConfig();
             graphCfg.max_neighbors = workingConfig.graphMaxNeighbors;
             graphCfg.max_hops = workingConfig.graphMaxHops;
@@ -303,7 +305,6 @@ RerankStageOutcome runSearchRerankStage(const RerankStageRequest& request) {
             graphCfg.enable_path_enumeration = workingConfig.graphEnablePathEnumeration;
             graphCfg.max_paths = workingConfig.graphMaxPaths;
             graphCfg.hop_decay = std::clamp(workingConfig.graphHopDecay, 0.0f, 1.0f);
-            request.kgScorer->setConfig(graphCfg);
 
             std::vector<std::string> candidateIds;
             candidateIds.reserve(rerankWindow);
@@ -333,10 +334,12 @@ RerankStageOutcome runSearchRerankStage(const RerankStageRequest& request) {
                 }
             }
 
-            auto graphScoresResult = request.kgScorer->score(graphQuery, candidateIds);
+            std::vector<KGExplain> graphExplanations;
+            auto graphScoresResult =
+                request.kgScorer->score(graphQuery, candidateIds, graphCfg,
+                                        request.stageTraceEnabled ? &graphExplanations : nullptr);
             if (graphScoresResult) {
                 const auto& graphScores = graphScoresResult.value();
-                const auto graphExplanations = request.kgScorer->getLastExplanations();
                 bool boosted = false;
                 const float minSignal = std::max(0.0f, workingConfig.graphRerankMinSignal);
                 const float maxBoost = std::max(0.0f, workingConfig.graphRerankMaxBoost);
@@ -747,12 +750,14 @@ RerankStageOutcome runSearchRerankStage(const RerankStageRequest& request) {
         outcome.rerankWindowTraceJson = rerankWindowTrace.dump();
     }
 
+    const bool needBoostConcepts = workingConfig.conceptBoostWeight > 0.0F &&
+                                   workingConfig.conceptMaxBoost > 0.0F && !results.empty();
     std::vector<std::string> boostConceptTexts;
     if (request.materializeConcepts) {
-        boostConceptTexts = request.materializeConcepts(workingConfig.waitForConceptExtraction);
+        boostConceptTexts =
+            request.materializeConcepts(workingConfig.waitForConceptExtraction, needBoostConcepts);
     }
-    if (!boostConceptTexts.empty() && workingConfig.conceptBoostWeight > 0.0F &&
-        workingConfig.conceptMaxBoost > 0.0F && !results.empty()) {
+    if (needBoostConcepts && !boostConceptTexts.empty()) {
         std::vector<QueryConcept> boostConcepts;
         boostConcepts.reserve(boostConceptTexts.size());
         for (auto& text : boostConceptTexts) {
