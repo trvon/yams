@@ -910,6 +910,14 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
+    'name': 'embed_job_seams',
+    'sources': files('unit/daemon/components/embed_job_seams_catch2_test.cpp'),
+    'deps': embedding_service_test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'embedding'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
     'name': 'simeon_entity_extractor',
     'sources': files('unit/daemon/components/simeon_entity_extractor_catch2_test.cpp'),
     'deps': test_deps,
