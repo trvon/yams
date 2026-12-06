@@ -40,10 +40,8 @@
 #include <boost/asio/read.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/steady_timer.hpp>
-#include <boost/asio/strand.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
-#include <boost/asio/write.hpp>
 #include <yams/compat/thread_stop_compat.h>
 #include <yams/profiling.h>
 
@@ -148,8 +146,9 @@ private:
 
 RequestHandler::RequestHandler(std::shared_ptr<RequestProcessor> processor, Config config)
     : processor_(std::move(processor)), config_(std::move(config)) {
-    fair_writer_ = std::make_unique<FairWriter>(make_writer_config(), connection_closing_,
-                                                make_frame_written_callback());
+    fair_writer_ =
+        std::make_unique<FairWriter>(make_writer_config(), connection_closing_,
+                                     make_frame_written_callback(), make_write_failed_callback());
 }
 
 RequestHandler::RequestHandler(RequestDispatcher* dispatcher, Config config)
@@ -169,8 +168,9 @@ RequestHandler::RequestHandler(RequestDispatcher* dispatcher, Config config)
         processor_ = std::make_shared<StreamingRequestProcessor>(dispatcherAdapter_, config_);
     }
     // Created after the TuneAdvisor cap tuning above so the writer sees final values.
-    fair_writer_ = std::make_unique<FairWriter>(make_writer_config(), connection_closing_,
-                                                make_frame_written_callback());
+    fair_writer_ =
+        std::make_unique<FairWriter>(make_writer_config(), connection_closing_,
+                                     make_frame_written_callback(), make_write_failed_callback());
 }
 
 RequestHandler::~RequestHandler() {}
@@ -209,6 +209,22 @@ void RequestHandler::notify_write_activity() {
     }
     if (on_activity) {
         on_activity();
+    }
+}
+
+void RequestHandler::set_write_failed_callback(std::function<void()> on_write_failed) {
+    std::lock_guard<std::mutex> lk(activity_mutex_);
+    write_failed_callback_ = std::move(on_write_failed);
+}
+
+void RequestHandler::notify_write_failed() {
+    std::function<void()> on_write_failed;
+    {
+        std::lock_guard<std::mutex> lk(activity_mutex_);
+        on_write_failed = write_failed_callback_;
+    }
+    if (on_write_failed) {
+        on_write_failed();
     }
 }
 
@@ -326,18 +342,28 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
         ConnectionFsm fsm;
         fsm.enable_metrics(true);
         fsm.on_connect(sock->native_handle());
-        // Prepare write serialization for multiplexing
-        if (config_.enable_multiplexing) {
-            if (config_.worker_executor) {
-                write_strand_exec_.emplace(boost::asio::make_strand(config_.worker_executor));
-            } else {
-                write_strand_exec_.emplace(boost::asio::make_strand(sock->get_executor()));
+        inflight_.store(0, std::memory_order_relaxed);
+        auto conn_exec = co_await boost::asio::this_coro::executor;
+        set_write_failed_callback([conn_exec, weak_sock = std::weak_ptr(sock)]() {
+            boost::asio::post(conn_exec, [weak_sock]() {
+                if (auto s = weak_sock.lock(); s && s->is_open()) {
+                    boost::system::error_code shutdown_ec;
+                    // NOLINTNEXTLINE(bugprone-unused-return-value): result is in ec
+                    (void)s->shutdown(boost::asio::socket_base::shutdown_receive, shutdown_ec);
+                    boost::system::error_code cancel_ec;
+                    // NOLINTNEXTLINE(bugprone-unused-return-value): result is in ec
+                    (void)s->cancel(cancel_ec);
+                }
+            });
+        });
+        struct WriteFailedCallbackGuard {
+            RequestHandler* self;
+            ~WriteFailedCallbackGuard() {
+                if (self) {
+                    self->set_write_failed_callback({});
+                }
             }
-            inflight_.store(0, std::memory_order_relaxed);
-        } else {
-            write_strand_exec_.reset();
-            inflight_.store(0, std::memory_order_relaxed);
-        }
+        } write_failed_guard{this};
         FrameReader reader(MAX_MESSAGE_SIZE);
         bool should_exit = false;
         auto completed_requests = std::make_shared<std::atomic<size_t>>(0);
@@ -346,7 +372,8 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
         std::uint32_t consecutive_idle_timeouts = 0;
 
         const std::uint32_t kMaxIdleTimeouts = TuneAdvisor::maxIdleTimeouts();
-        while (!token.stop_requested() && sock->is_open()) {
+        while (!token.stop_requested() && !connection_closing_.load(std::memory_order_acquire) &&
+               sock->is_open()) {
             // Pause reads when backpressured to avoid amplifying write pressure
             if (fsm.backpressured()) {
                 using namespace boost::asio;
@@ -484,6 +511,12 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                     },
                     boost::asio::use_awaitable);
 
+            if (connection_closing_.load(std::memory_order_acquire)) {
+                spdlog::debug("Closing connection: writer latched connection_closing_");
+                close_connection_socket();
+                break;
+            }
+
             size_t bytes_read = 0;
             if (read_or_timeout.index() == 1) {
                 const uint64_t sock_fd = sock && sock->is_open()
@@ -568,7 +601,8 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
             size_t feed_remaining = bytes_read;
             bool feed_error = false;
 
-            while (feed_remaining > 0 && !feed_error && !should_exit) {
+            while (feed_remaining > 0 && !feed_error && !should_exit &&
+                   !connection_closing_.load(std::memory_order_acquire)) {
                 auto feed_result = reader.feed(buf.data() + feed_offset, feed_remaining);
                 stats_.bytes_received += feed_result.consumed;
                 FsmMetricsRegistry::instance().addBytesReceived(feed_result.consumed);
@@ -602,7 +636,7 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                 }
 
                 // Process complete frames before re-feeding remaining data
-                while (reader.has_frame()) {
+                while (reader.has_frame() && !connection_closing_.load(std::memory_order_acquire)) {
                     auto frame_result = reader.get_frame();
                     if (!frame_result) {
                         spdlog::error("Closing connection: failed to get frame: {}",
@@ -840,6 +874,10 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
             } // end while (feed_remaining > 0)
             if (feed_error || should_exit)
                 break;
+        }
+
+        if (connection_closing_.load(std::memory_order_acquire)) {
+            close_connection_socket();
         }
 
         // Close out FSM lifecycle
@@ -1433,20 +1471,20 @@ std::function<void(std::size_t)> RequestHandler::make_frame_written_callback() {
     };
 }
 
-// Immediate, queue-bypass error write used when enqueueing is denied due to caps.
+std::function<void()> RequestHandler::make_write_failed_callback() {
+    return [this]() { notify_write_failed(); };
+}
+
+// Priority bypass error write used when normal enqueueing is denied due to caps.
+// Routes through FairWriter::enqueue_priority so bytes never interleave with an
+// active FairWriter::drain() while still bypassing per-request / total byte caps.
 boost::asio::awaitable<Result<void>> RequestHandler::write_error_immediate(
     boost::asio::local::stream_protocol::socket& socket, uint64_t request_id, ErrorCode code,
     const std::string& message, std::optional<ErrorResponse::RetryInfo> retry, ConnectionFsm* fsm) {
-    using boost::asio::use_awaitable;
     // Early check: if socket is closed, abort immediately (check atomic flag first to avoid TSAN
     // race)
     if (connection_closing_.load(std::memory_order_acquire) || !socket.is_open()) {
         co_return Error{ErrorCode::NetworkError, "Socket closed before write_error_immediate"};
-    }
-    // Honor write strand if present
-    if (write_strand_exec_ && !connection_closing_.load(std::memory_order_acquire) &&
-        socket.is_open()) {
-        co_await boost::asio::dispatch(*write_strand_exec_, use_awaitable);
     }
     // FSM guard
     if (fsm) {
@@ -1472,13 +1510,16 @@ boost::asio::awaitable<Result<void>> RequestHandler::write_error_immediate(
     if (!framed) {
         co_return framed.error();
     }
-    boost::system::error_code ec;
-    co_await boost::asio::async_write(socket, boost::asio::buffer(frame),
-                                      boost::asio::redirect_error(use_awaitable, ec));
-    if (ec) {
-        co_return Error{ErrorCode::NetworkError, ec.message()};
+    auto enq = fair_writer_->enqueue_priority(request_id, std::move(frame), fsm);
+    if (!enq) {
+        co_return enq.error();
     }
-    notify_write_activity();
+    if (enq.value()) {
+        auto drain_res = co_await fair_writer_->drain(socket, fsm);
+        if (!drain_res) {
+            co_return drain_res.error();
+        }
+    }
     co_return Result<void>{};
 }
 

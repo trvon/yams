@@ -156,6 +156,12 @@ public:
         return enqueue_frame_sync(request_id, std::move(frame), last, fsm);
     }
 
+    [[nodiscard]] Result<bool> testing_enqueue_priority(uint64_t request_id,
+                                                        std::vector<uint8_t> frame,
+                                                        ConnectionFsm* fsm = nullptr) {
+        return fair_writer_->enqueue_priority(request_id, std::move(frame), fsm);
+    }
+
     [[nodiscard]] boost::asio::awaitable<void>
     testing_writer_drain(boost::asio::local::stream_protocol::socket& socket,
                          ConnectionFsm* fsm = nullptr) {
@@ -185,9 +191,9 @@ private:
                 uint64_t request_id, bool last_chunk = false, bool flush = true,
                 ConnectionFsm* fsm = nullptr);
 
-    // Bypass path: send a small typed error immediately even under saturation caps.
-    // Writes a classic unary error frame correlated to request_id without using
-    // the fair-writer queues.
+    // Priority bypass path: send a small typed error even under saturation caps.
+    // Routes through FairWriter::enqueue_priority so the error frame bypasses
+    // per-request / total byte caps while remaining serialized with drain().
     [[nodiscard]] boost::asio::awaitable<Result<void>>
     write_error_immediate(boost::asio::local::stream_protocol::socket& socket, uint64_t request_id,
                           ErrorCode code, const std::string& message,
@@ -276,24 +282,22 @@ private:
     Config config_;
     mutable InternalStats stats_;
 
-    // Per-connection write serialization when multiplexing is enabled is handled by
-    // the write strand executor below. Do not add an extra write mutex here; the strand
-    // is the sole serialization mechanism for socket writes and writer queue mutations.
-    std::optional<boost::asio::any_io_executor> write_strand_exec_;
     std::atomic<size_t> inflight_{0};
 
     // Socket closure coordination flag - prevents TSAN race between is_open() and close()
     // Set to true before close(), checked before is_open() in concurrent coroutines
     std::atomic<bool> connection_closing_{false};
 
-    // Unified fair writer: per-request queues, round-robin scheduler, and
-    // timed drain for both multiplexed and sequential/proxy connections.
-    // Owns its own locking. Created in both constructors after config_ is
-    // final (the dispatcher ctor tunes caps from TuneAdvisor before it).
+    // Unified fair writer: sole socket write path (per-request queues, bounded
+    // priority error bypass queue, round-robin scheduler, and timed drain) for
+    // both multiplexed and sequential/proxy connections. Owns its own locking.
+    // Created in both constructors after config_ is final (the dispatcher ctor
+    // tunes caps from TuneAdvisor before it).
     std::unique_ptr<FairWriter> fair_writer_;
 
     std::mutex activity_mutex_;
     std::function<void()> activity_callback_;
+    std::function<void()> write_failed_callback_;
 
     std::mutex ctx_mtx_;
     std::unordered_map<uint64_t, std::shared_ptr<RequestContext>> contexts_;
@@ -303,10 +307,12 @@ private:
     void cancelOutstandingRequests() noexcept;
     void set_activity_callback(std::function<void()> on_activity);
     void notify_write_activity();
+    void set_write_failed_callback(std::function<void()> on_write_failed);
+    void notify_write_failed();
 
-    // Queue a frame for fair writing; must be called on write strand when present.
-    // Delegates to fair_writer_->enqueue, then bumps the per-request context
-    // counters (RequestHandler state; FairWriter knows nothing about contexts_).
+    // Queue a frame for fair writing. Delegates to fair_writer_->enqueue, then
+    // bumps the per-request context counters (RequestHandler state; FairWriter
+    // knows nothing about contexts_).
     Result<bool> enqueue_frame_sync(uint64_t request_id, std::vector<uint8_t> frame, bool last,
                                     ConnectionFsm* fsm = nullptr);
 
@@ -317,6 +323,10 @@ private:
     // Builds the post-write accounting callback invoked by FairWriter::drain
     // outside rr_mutex_ after each successful frame write.
     [[nodiscard]] std::function<void(std::size_t)> make_frame_written_callback();
+
+    // Builds the fatal write-failure callback invoked by FairWriter::drain to
+    // wake handle_connection's read loop on its own executor/strand.
+    [[nodiscard]] std::function<void()> make_write_failed_callback();
 };
 
 inline RequestHandler::Config::Config() = default;
