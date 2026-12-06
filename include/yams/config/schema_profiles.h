@@ -61,7 +61,9 @@ struct SchemaValidationOutcome {
 [[nodiscard]] std::filesystem::path getSchemaProfilesPath();
 
 /// Fast existence check for the active `schemas.toml` path (zero parsing when absent).
-[[nodiscard]] bool hasSchemaProfiles();
+/// Returns `false` only when the file is genuinely absent; returns `ErrorCode::IOError`
+/// on filesystem stat errors (e.g. `EACCES`, `ELOOP`) so callers fail closed.
+[[nodiscard]] Result<bool> hasSchemaProfiles();
 
 /// Parse a `schemas.toml` file into a SchemaProfileSet.
 /// Returns an empty SchemaProfileSet when the file does not exist.

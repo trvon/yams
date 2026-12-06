@@ -1600,8 +1600,13 @@ RequestDispatcher::handleAddDocumentRequest(const AddDocumentRequest& req) {
                     ErrorCode::InvalidArgument, "Provide either 'path' or 'content' + 'name'");
             }
             // Early synchronous schema gate so async/directory/deferred adds fail fast with
-            // ValidationError instead of failing silently inside IngestService.
-            if (yams::config::hasSchemaProfiles()) {
+            // ValidationError (or IOError if schemas.toml cannot be stat'd) instead of failing
+            // silently inside IngestService.
+            auto hasSchemas = yams::config::hasSchemaProfiles();
+            if (!hasSchemas) {
+                co_return yams::daemon::dispatch::makeErrorResponse(hasSchemas.error());
+            }
+            if (hasSchemas.value()) {
                 yams::config::SchemaValidationInput schemaInput;
                 schemaInput.metadata.reserve(req.metadata.size());
                 for (const auto& [key, value] : req.metadata) {

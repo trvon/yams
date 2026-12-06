@@ -214,7 +214,11 @@ bool isAutoManagedDocumentMetadataKey(std::string_view key) {
 }
 
 Result<void> validateStoreDocumentSchemas(const StoreDocumentRequest& req) {
-    if (!yams::config::hasSchemaProfiles()) {
+    auto hasSchemas = yams::config::hasSchemaProfiles();
+    if (!hasSchemas) {
+        return hasSchemas.error();
+    }
+    if (!hasSchemas.value()) {
         return Result<void>{};
     }
     yams::config::SchemaValidationInput input;
@@ -230,7 +234,11 @@ Result<void> validateStoreDocumentSchemas(const StoreDocumentRequest& req) {
 
 Result<void> validateUpdateMetadataSchemas(metadata::MetadataRepository& repo, int64_t documentId,
                                            const UpdateMetadataRequest& req) {
-    if (!yams::config::hasSchemaProfiles()) {
+    auto hasSchemas = yams::config::hasSchemaProfiles();
+    if (!hasSchemas) {
+        return hasSchemas.error();
+    }
+    if (!hasSchemas.value()) {
         return Result<void>{};
     }
 
@@ -3717,6 +3725,10 @@ public:
         }
         auto target = docRes.value().value();
 
+        // Serialize read-validate-write metadata updates per document id so concurrent calls
+        // cannot validate against stale snapshots and produce a schema-violating combined state.
+        std::lock_guard<std::mutex> docUpdateLock(mutexForDocumentUpdate(target.id));
+
         if (auto schemaCheck = validateUpdateMetadataSchemas(*ctx_.metadataRepo, target.id, req);
             !schemaCheck) {
             return schemaCheck.error();
@@ -4082,6 +4094,13 @@ public:
     }
 
 private:
+    static std::mutex& mutexForDocumentUpdate(int64_t documentId) {
+        static constexpr std::size_t kStripes = 64;
+        static std::array<std::mutex, kStripes> stripes;
+        const std::size_t idx = std::hash<int64_t>{}(documentId) % kStripes;
+        return stripes[idx];
+    }
+
     AppContext ctx_;
 };
 

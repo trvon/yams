@@ -11,6 +11,9 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -52,7 +55,9 @@ private:
 TEST_CASE_METHOD(SchemaProfilesFixture, "absent schemas.toml is an immediate no-op",
                  "[config][schema_profiles]") {
     CHECK(getSchemaProfilesPath() == schemasPath());
-    CHECK_FALSE(hasSchemaProfiles());
+    auto has = hasSchemaProfiles();
+    REQUIRE(has.has_value());
+    CHECK_FALSE(has.value());
 
     SchemaValidationInput input;
     input.metadata = {{"schema", "nonexistent"}, {"anything", "value"}};
@@ -203,6 +208,79 @@ TEST_CASE_METHOD(SchemaProfilesFixture, "rejects malformed TOML and invalid prof
         auto loaded = loadSchemaProfiles(schemasPath().parent_path());
         REQUIRE_FALSE(loaded.has_value());
         CHECK(loaded.error().code == yams::ErrorCode::InvalidData);
+    }
+
+    SECTION("duplicate key in profile section is rejected with InvalidData") {
+        writeSchemas(R"toml(
+[profiles.broken]
+required = ["task"]
+required = ["owner"]
+)toml");
+        auto loaded = loadSchemaProfiles(schemasPath());
+        REQUIRE_FALSE(loaded.has_value());
+        CHECK(loaded.error().code == yams::ErrorCode::InvalidData);
+        CHECK(loaded.error().message.find("duplicate key") != std::string::npos);
+    }
+
+    SECTION("duplicate enum key in enum table is rejected with InvalidData") {
+        writeSchemas(R"toml(
+[profiles.broken]
+required = ["phase"]
+
+[profiles.broken.enum]
+phase = ["start", "complete"]
+phase = ["draft", "final"]
+)toml");
+        auto loaded = loadSchemaProfiles(schemasPath());
+        REQUIRE_FALSE(loaded.has_value());
+        CHECK(loaded.error().code == yams::ErrorCode::InvalidData);
+        CHECK(loaded.error().message.find("duplicate key") != std::string::npos);
+    }
+
+    SECTION("duplicate enum key across inline and enum table syntax is rejected with InvalidData") {
+        writeSchemas(R"toml(
+[profiles.broken]
+required = ["phase"]
+enum.phase = ["start", "complete"]
+
+[profiles.broken.enum]
+phase = ["draft", "final"]
+)toml");
+        auto loaded = loadSchemaProfiles(schemasPath());
+        REQUIRE_FALSE(loaded.has_value());
+        CHECK(loaded.error().code == yams::ErrorCode::InvalidData);
+        CHECK(loaded.error().message.find("duplicate key") != std::string::npos);
+    }
+
+    SECTION("duplicate profile section header is rejected with InvalidData") {
+        writeSchemas(R"toml(
+[profiles.broken]
+required = ["task"]
+
+[profiles.broken]
+optional = ["owner"]
+)toml");
+        auto loaded = loadSchemaProfiles(schemasPath());
+        REQUIRE_FALSE(loaded.has_value());
+        CHECK(loaded.error().code == yams::ErrorCode::InvalidData);
+        CHECK(loaded.error().message.find("duplicate section") != std::string::npos);
+    }
+
+    SECTION("duplicate enum section header is rejected with InvalidData") {
+        writeSchemas(R"toml(
+[profiles.broken]
+required = ["phase"]
+
+[profiles.broken.enum]
+phase = ["start"]
+
+[profiles.broken.enum]
+source = ["note"]
+)toml");
+        auto loaded = loadSchemaProfiles(schemasPath());
+        REQUIRE_FALSE(loaded.has_value());
+        CHECK(loaded.error().code == yams::ErrorCode::InvalidData);
+        CHECK(loaded.error().message.find("duplicate section") != std::string::npos);
     }
 }
 
@@ -408,12 +486,27 @@ severity = ["low", "high"]
                           {"collection", "notes"},
                           {"session", "s1"},
                           {"session_id", "sid-1"},
+                          {"session_uuid", "uuid-1234"},
+                          {"instance_id", "inst-99"},
                           {"tag", "extra"},
                           {"tag:decision", "decision"},
                           {"yams:kg_enrichment", "done"}};
 
         auto res = validateMetadataAgainstSchemas(input);
         REQUIRE(res.has_value());
+    }
+
+    SECTION("MCP session_uuid and instance_id keys are accepted under allow_extra = false") {
+        SchemaValidationInput input;
+        input.metadata = {{"schema", "strict_note"},
+                          {"task", "t-42"},
+                          {"phase", "start"},
+                          {"session_uuid", "550e8400-e29b-41d4-a716-446655440000"},
+                          {"instance_id", "mcp-instance-1"}};
+
+        auto res = validateMetadataAgainstSchemas(input);
+        REQUIRE(res.has_value());
+        CHECK(res.value().matchedProfiles == std::vector<std::string>{"strict_note"});
     }
 
     SECTION("match_metadata trigger keys are allowed under allow_extra = false") {
@@ -548,13 +641,106 @@ mode = "error"
 
     // Delete file -> reverts to immediate no-op.
     REQUIRE(std::filesystem::remove(schemasPath()));
-    CHECK_FALSE(hasSchemaProfiles());
+    auto hasAfterDelete = hasSchemaProfiles();
+    REQUIRE(hasAfterDelete.has_value());
+    CHECK_FALSE(hasAfterDelete.value());
 
     SchemaValidationInput unknownSchemaInput;
     unknownSchemaInput.metadata = {{"schema", "missing"}};
     auto afterDelete = validateMetadataAgainstSchemas(unknownSchemaInput);
     REQUIRE(afterDelete.has_value());
     CHECK(afterDelete.value().matchedProfiles.empty());
+}
+
+TEST_CASE_METHOD(SchemaProfilesFixture, "stat errors on schemas.toml fail closed with IOError",
+                 "[config][schema_profiles][io_error]") {
+    SECTION("parent path that is a regular file is treated as absent no-op") {
+        const auto blockingFile = schemasPath().parent_path() / "not_a_dir";
+        {
+            std::ofstream out(blockingFile, std::ios::trunc);
+            REQUIRE(out.good());
+            out << "plain file\n";
+        }
+        const auto nestedConfig = blockingFile / "config.toml";
+        yams::test::ScopedEnvVar nestedEnv("YAMS_CONFIG", nestedConfig.string());
+
+        auto has = hasSchemaProfiles();
+        REQUIRE(has.has_value());
+        CHECK_FALSE(has.value());
+
+        SchemaValidationInput input;
+        input.metadata = {{"schema", "missing"}};
+        auto res = validateMetadataAgainstSchemas(input);
+        REQUIRE(res.has_value());
+        CHECK(res.value().matchedProfiles.empty());
+    }
+
+    SECTION("symlink loop at schemas.toml fails closed with IOError") {
+        std::error_code linkEc;
+        std::filesystem::create_symlink("schemas.toml", schemasPath(), linkEc);
+        if (!linkEc) {
+            auto has = hasSchemaProfiles();
+            REQUIRE_FALSE(has.has_value());
+            CHECK(has.error().code == yams::ErrorCode::IOError);
+
+            auto loaded = loadSchemaProfiles(schemasPath());
+            REQUIRE_FALSE(loaded.has_value());
+            CHECK(loaded.error().code == yams::ErrorCode::IOError);
+
+            SchemaValidationInput input;
+            input.metadata = {{"task", "t-1"}};
+            auto validated = validateMetadataAgainstSchemas(input);
+            REQUIRE_FALSE(validated.has_value());
+            CHECK(validated.error().code == yams::ErrorCode::IOError);
+        }
+    }
+
+#ifndef _WIN32
+    SECTION("inaccessible parent directory fails closed with IOError") {
+        if (::geteuid() != 0) {
+            const auto lockedDir = schemasPath().parent_path() / "locked_cfg";
+            std::filesystem::create_directories(lockedDir);
+            const auto lockedConfig = lockedDir / "config.toml";
+            const auto lockedSchemas = lockedDir / "schemas.toml";
+            {
+                std::ofstream out(lockedSchemas, std::ios::trunc);
+                REQUIRE(out.good());
+                out << "[profiles.strict]\ndefault = true\nrequired = [\"task\"]\n";
+            }
+
+            std::error_code permEc;
+            std::filesystem::permissions(lockedDir, std::filesystem::perms::none,
+                                         std::filesystem::perm_options::replace, permEc);
+            REQUIRE_FALSE(permEc);
+
+            struct RestorePerms {
+                std::filesystem::path dir;
+                ~RestorePerms() {
+                    std::error_code ec;
+                    std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
+                                                 std::filesystem::perm_options::replace, ec);
+                }
+            } restore{lockedDir};
+
+            yams::test::ScopedEnvVar lockedEnv("YAMS_CONFIG", lockedConfig.string());
+            clearSchemaProfilesCache();
+
+            auto has = hasSchemaProfiles();
+            REQUIRE_FALSE(has.has_value());
+            CHECK(has.error().code == yams::ErrorCode::IOError);
+
+            auto loaded = loadSchemaProfiles(lockedSchemas);
+            REQUIRE_FALSE(loaded.has_value());
+            CHECK(loaded.error().code == yams::ErrorCode::IOError);
+
+            SchemaValidationInput input;
+            input.metadata = {{"task", "t-1"}};
+            auto validated = validateMetadataAgainstSchemas(input);
+            REQUIRE_FALSE(validated.has_value());
+            CHECK(validated.error().code == yams::ErrorCode::IOError);
+        }
+    }
+#endif
 }
 
 TEST_CASE("bare filename YAMS_CONFIG resolves schemas.toml beside it",

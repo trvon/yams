@@ -2928,3 +2928,166 @@ mode = "warn"
 
     yams::config::clearSchemaProfilesCache();
 }
+
+TEST_CASE("DocumentService fails closed with IOError when schemas.toml cannot be stat'd",
+          "[document][schema_profiles][io_error]") {
+    DocumentFixture fixture;
+
+    const auto configDir = fixture.testDir_ / "cfg_io_err";
+    std::filesystem::create_directories(configDir);
+    const auto configPath = configDir / "config.toml";
+    const auto schemasPath = configDir / "schemas.toml";
+
+    std::error_code linkEc;
+    std::filesystem::create_symlink("schemas.toml", schemasPath, linkEc);
+    if (linkEc) {
+        SUCCEED("Symlink creation unavailable on this host");
+        return;
+    }
+
+    yams::test::ScopedEnvVar configEnv("YAMS_CONFIG", configPath.string());
+    yams::test::ScopedEnvVar compatConfigEnv("YAMS_CONFIG_PATH", std::nullopt);
+    yams::config::clearSchemaProfilesCache();
+
+    // store() must fail closed with IOError.
+    {
+        StoreDocumentRequest req;
+        req.content = "Should fail closed on stat error";
+        req.name = "io-err-store.md";
+        auto res = fixture.documentService_->store(req);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::IOError);
+    }
+
+    // storeBatch() must fail closed with IOError for every item.
+    {
+        StoreDocumentRequest req;
+        req.content = "Should fail closed in batch";
+        req.name = "io-err-batch.md";
+        auto results = fixture.documentService_->storeBatch({req});
+        REQUIRE(results.size() == 1);
+        REQUIRE_FALSE(results[0].has_value());
+        CHECK(results[0].error().code == ErrorCode::IOError);
+    }
+
+    // updateMetadata() must fail closed with IOError.
+    {
+        UpdateMetadataRequest req;
+        req.hash = fixture.testHash1_;
+        req.keyValues = {{"status", "active"}};
+        auto res = fixture.documentService_->updateMetadata(req);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::IOError);
+    }
+
+    yams::config::clearSchemaProfilesCache();
+}
+
+TEST_CASE("DocumentService updateMetadata serializes concurrent schema validation and writes",
+          "[document][schema_profiles][concurrency]") {
+    DocumentFixture fixture;
+
+    const auto configDir = fixture.testDir_ / "cfg_concurrent";
+    std::filesystem::create_directories(configDir);
+    const auto configPath = configDir / "config.toml";
+    const auto schemasPath = configDir / "schemas.toml";
+
+    yams::test::ScopedEnvVar configEnv("YAMS_CONFIG", configPath.string());
+    yams::test::ScopedEnvVar compatConfigEnv("YAMS_CONFIG_PATH", std::nullopt);
+    yams::config::clearSchemaProfilesCache();
+
+    {
+        std::ofstream out(schemasPath, std::ios::trunc);
+        REQUIRE(out.good());
+        out << R"toml(
+[profiles.eng_note]
+match_tag = "decision"
+required = ["task", "phase", "owner"]
+mode = "error"
+)toml";
+    }
+
+    constexpr int kIterations = 16;
+    for (int iter = 0; iter < kIterations; ++iter) {
+        StoreDocumentRequest initReq;
+        initReq.content = "Concurrent schema validation doc " + std::to_string(iter);
+        initReq.name = "concurrent-doc-" + std::to_string(iter) + ".md";
+        initReq.metadata = {
+            {"task", "t-" + std::to_string(iter)}, {"phase", "start"}, {"owner", "alice"}};
+
+        auto stored = fixture.documentService_->store(initReq);
+        REQUIRE(stored.has_value());
+        const std::string docHash = stored.value().hash;
+
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+
+        Result<UpdateMetadataResponse> clearOwnerRes = Error{ErrorCode::InternalError, "unset"};
+        Result<UpdateMetadataResponse> activateProfileRes =
+            Error{ErrorCode::InternalError, "unset"};
+
+        std::thread tClear([&] {
+            UpdateMetadataRequest req;
+            req.hash = docHash;
+            req.keyValues = {{"owner", ""}};
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            clearOwnerRes = fixture.documentService_->updateMetadata(req);
+        });
+
+        std::thread tActivate([&] {
+            UpdateMetadataRequest req;
+            req.hash = docHash;
+            req.addTags = {"decision"};
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            activateProfileRes = fixture.documentService_->updateMetadata(req);
+        });
+
+        while (ready.load(std::memory_order_acquire) < 2) {
+            std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+
+        tClear.join();
+        tActivate.join();
+
+        // Exactly one of the two conflicting updates may succeed; the other must be rejected
+        // by schema validation after observing the committed state of the first.
+        const bool clearOk = clearOwnerRes.has_value();
+        const bool activateOk = activateProfileRes.has_value();
+        REQUIRE(clearOk != activateOk);
+        if (!clearOk) {
+            CHECK(clearOwnerRes.error().code == ErrorCode::ValidationError);
+        } else {
+            CHECK(activateProfileRes.error().code == ErrorCode::ValidationError);
+        }
+
+        // Verify persisted metadata never violates the schema.
+        auto doc = fixture.metadataRepo_->getDocumentByHash(docHash);
+        REQUIRE(doc.has_value());
+        REQUIRE(doc.value().has_value());
+        auto persisted = fixture.metadataRepo_->getAllMetadata(doc.value()->id);
+        REQUIRE(persisted.has_value());
+
+        yams::config::SchemaValidationInput finalInput;
+        for (const auto& [k, v] : persisted.value()) {
+            const std::string valStr = v.asString();
+            if (k.starts_with("tag:")) {
+                if (!valStr.empty()) {
+                    finalInput.tags.push_back(k.substr(4));
+                }
+                continue;
+            }
+            finalInput.metadata[k] = valStr;
+        }
+        auto finalCheck = yams::config::validateMetadataAgainstSchemas(finalInput);
+        REQUIRE(finalCheck.has_value());
+    }
+
+    yams::config::clearSchemaProfilesCache();
+}

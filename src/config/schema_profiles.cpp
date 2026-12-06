@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <string_view>
+#include <system_error>
 
 #include <spdlog/spdlog.h>
 
@@ -441,8 +442,8 @@ Result<void> applyProfileField(SchemaProfile& profile, std::string_view fieldPat
 
 bool isReservedInternalKey(std::string_view key) {
     return key == "schema" || key == "collection" || key == "session" || key == "session_id" ||
-           key == "tag" || key.starts_with("tag:") || key.starts_with("yams:") ||
-           key.starts_with("__yams_");
+           key == "session_uuid" || key == "instance_id" || key == "tag" ||
+           key.starts_with("tag:") || key.starts_with("yams:") || key.starts_with("__yams_");
 }
 
 std::string resolveEffectiveCollection(const SchemaValidationInput& input) {
@@ -524,13 +525,35 @@ std::optional<std::string> lookupEffectiveMetadataValue(const SchemaValidationIn
     return std::nullopt;
 }
 
+/// Probe `path` via `std::filesystem::status`, distinguishing genuine absence (`std::nullopt`)
+/// from filesystem stat errors (e.g. `EACCES`, `ELOOP`), which fail closed as `ErrorCode::IOError`.
+Result<std::optional<std::filesystem::file_status>>
+probeSchemaProfilesFile(const std::filesystem::path& path) {
+    std::error_code statusEc;
+    const auto status = std::filesystem::status(path, statusEc);
+    if (statusEc) {
+        if (statusEc == std::errc::no_such_file_or_directory ||
+            statusEc == std::errc::not_a_directory) {
+            return std::optional<std::filesystem::file_status>{std::nullopt};
+        }
+        return Error{ErrorCode::IOError,
+                     "Failed to stat schemas.toml '" + path.string() + "': " + statusEc.message()};
+    }
+    if (status.type() == std::filesystem::file_type::not_found) {
+        return std::optional<std::filesystem::file_status>{std::nullopt};
+    }
+    return std::optional<std::filesystem::file_status>{status};
+}
+
 Result<std::shared_ptr<const SchemaProfileSet>>
 loadCachedSchemaProfiles(const std::filesystem::path& path) {
     const std::string cacheKey = path.lexically_normal().string();
 
-    std::error_code statusEc;
-    const auto status = std::filesystem::status(path, statusEc);
-    if (statusEc || !std::filesystem::exists(status)) {
+    auto probed = probeSchemaProfilesFile(path);
+    if (!probed) {
+        return probed.error();
+    }
+    if (!probed.value().has_value()) {
         auto& cache = schemaProfileCache();
         if (cache.nonEmpty.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(cache.mutex);
@@ -539,6 +562,7 @@ loadCachedSchemaProfiles(const std::filesystem::path& path) {
         }
         return std::shared_ptr<const SchemaProfileSet>{};
     }
+    const auto& status = *probed.value();
 
     if (!std::filesystem::is_regular_file(status)) {
         return Error{ErrorCode::InvalidData,
@@ -609,27 +633,33 @@ std::filesystem::path getSchemaProfilesPath() {
     return parent.empty() ? std::filesystem::path("schemas.toml") : (parent / "schemas.toml");
 }
 
-bool hasSchemaProfiles() {
+Result<bool> hasSchemaProfiles() {
     const auto path = getSchemaProfilesPath();
-    std::error_code ec;
-    const bool exists = std::filesystem::exists(path, ec) && !ec;
-    if (!exists) {
+    auto probed = probeSchemaProfilesFile(path);
+    if (!probed) {
+        return probed.error();
+    }
+    if (!probed.value().has_value()) {
         auto& cache = schemaProfileCache();
         if (cache.nonEmpty.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(cache.mutex);
             cache.entries.erase(path.lexically_normal().string());
             cache.nonEmpty.store(!cache.entries.empty(), std::memory_order_release);
         }
+        return false;
     }
-    return exists;
+    return true;
 }
 
 Result<SchemaProfileSet> loadSchemaProfiles(const std::filesystem::path& path) {
-    std::error_code statusEc;
-    const auto status = std::filesystem::status(path, statusEc);
-    if (statusEc || !std::filesystem::exists(status)) {
+    auto probed = probeSchemaProfilesFile(path);
+    if (!probed) {
+        return probed.error();
+    }
+    if (!probed.value().has_value()) {
         return SchemaProfileSet{};
     }
+    const auto& status = *probed.value();
     if (!std::filesystem::is_regular_file(status)) {
         return Error{ErrorCode::InvalidData,
                      "Invalid schemas.toml path (not a regular file): " + path.string()};
@@ -641,6 +671,8 @@ Result<SchemaProfileSet> loadSchemaProfiles(const std::filesystem::path& path) {
     }
 
     SchemaProfileSet profileSet;
+    std::unordered_set<std::string> seenSections;
+    std::unordered_map<std::string, std::unordered_set<std::string>> seenProfileFields;
     std::string currentProfile;
     bool inEnumTable = false;
     std::string line;
@@ -705,6 +737,14 @@ Result<SchemaProfileSet> loadSchemaProfiles(const std::filesystem::path& path) {
                 inEnumTable = true;
             }
 
+            const std::string canonicalSection =
+                inEnumTable ? ("profiles." + profileName + ".enum") : ("profiles." + profileName);
+            if (!seenSections.insert(canonicalSection).second) {
+                return Error{ErrorCode::InvalidData,
+                             "Invalid schemas.toml line " + std::to_string(lineNumber) +
+                                 ": duplicate section '[" + canonicalSection + "]'"};
+            }
+
             auto& profile = profileSet.profiles[profileName];
             profile.name = profileName;
             currentProfile = std::move(profileName);
@@ -732,13 +772,20 @@ Result<SchemaProfileSet> loadSchemaProfiles(const std::filesystem::path& path) {
                                                      ": invalid key name"};
         }
 
+        const std::string fieldPath = inEnumTable ? ("enum." + key) : key;
+        if (!seenProfileFields[currentProfile].insert(fieldPath).second) {
+            return Error{ErrorCode::InvalidData,
+                         "Invalid schemas.toml line " + std::to_string(lineNumber) +
+                             ": duplicate key '" + key + "' in section '[profiles." +
+                             currentProfile + (inEnumTable ? ".enum]'" : "]'")};
+        }
+
         auto parsedValue =
             parseTomlValue(file, std::string_view(line).substr(eqPos + 1), lineNumber);
         if (!parsedValue) {
             return parsedValue.error();
         }
 
-        const std::string fieldPath = inEnumTable ? ("enum." + key) : key;
         if (auto applied = applyProfileField(profileSet.profiles[currentProfile], fieldPath,
                                              parsedValue.value());
             !applied) {

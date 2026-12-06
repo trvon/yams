@@ -3333,6 +3333,39 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         CHECK_FALSE(channel->try_pop(popped));
     }
 
+    SECTION("add document fails closed with IOError when schemas.toml cannot be stat'd") {
+        const auto cfgDir = makeTempDir("yams_documents_schema_io_err_");
+        const auto configPath = cfgDir / "config.toml";
+        const auto schemasPath = cfgDir / "schemas.toml";
+        std::error_code linkEc;
+        std::filesystem::create_symlink("schemas.toml", schemasPath, linkEc);
+        if (!linkEc) {
+            yams::test::ScopedEnvVar configEnv("YAMS_CONFIG", configPath.string());
+            yams::test::ScopedEnvVar compatConfigEnv("YAMS_CONFIG_PATH", std::nullopt);
+            yams::config::clearSchemaProfilesCache();
+            auto cleanup = ScopeExit([&] {
+                yams::config::clearSchemaProfilesCache();
+                drainStoreDocumentTasks();
+            });
+            drainStoreDocumentTasks();
+
+            AddDocumentRequest req;
+            req.path = makeTempDir("yams_documents_schema_io_dir_").string();
+            req.recursive = true;
+            req.collection = "research";
+            req.metadata = {{"task", "t-1"}};
+
+            auto resp = dispatchRequest(dispatcher, Request{req});
+            REQUIRE(std::holds_alternative<ErrorResponse>(resp));
+            const auto& err = std::get<ErrorResponse>(resp);
+            CHECK(err.code == ErrorCode::IOError);
+
+            auto channel = getStoreDocumentTaskChannel();
+            InternalEventBus::StoreDocumentTask popped;
+            CHECK_FALSE(channel->try_pop(popped));
+        }
+    }
+
     SECTION("add document reports resource exhaustion when pressure queue is full") {
         const bool originalGovernor = TuneAdvisor::enableResourceGovernor();
         const bool originalAdmission = TuneAdvisor::enableAdmissionControl();
