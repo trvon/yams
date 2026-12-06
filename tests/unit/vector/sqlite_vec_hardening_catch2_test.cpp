@@ -28,6 +28,7 @@
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
 #include <yams/vector/sqlite_vec_backend.h>
+#include <yams/vector/vector_database.h>
 
 using namespace yams::vector;
 
@@ -613,6 +614,189 @@ TEST_CASE_METHOD(HardeningFixture,
         CHECK(res.error().code == yams::ErrorCode::NotInitialized);
         // First page (256 rows) was buffered before close; second page sees !db_.
         CHECK(count == 256);
+    }
+}
+
+TEST_CASE_METHOD(
+    HardeningFixture,
+    "VectorDatabase::forEachDocumentLevelVector releases facade lock across visitor callbacks",
+    "[unit][vector][hardening][concurrency][facade][catch2]") {
+    constexpr size_t kDocCount = 300;
+
+    auto makeSeededBatch = [&]() {
+        std::vector<VectorRecord> batch;
+        batch.reserve(kDocCount + 10);
+        for (size_t i = 0; i < kDocCount; ++i) {
+            batch.push_back(makeDocVector("vdb_doc_chunk_" + std::to_string(i),
+                                          "vdb_doc_hash_" + std::to_string(i),
+                                          makeUnitVec4(1.0f, static_cast<float>(i + 1), 0.0f, 0.0f),
+                                          EmbeddingLevel::DOCUMENT));
+        }
+        for (size_t i = 0; i < 10; ++i) {
+            batch.push_back(makeDocVector(
+                "vdb_sub_chunk_" + std::to_string(i), "vdb_sub_doc_" + std::to_string(i),
+                makeUnitVec4(0.0f, 1.0f, 0.0f, 0.0f), EmbeddingLevel::CHUNK));
+        }
+        return batch;
+    };
+
+    auto makeConfig = [&](const std::string& dbPath) {
+        VectorDatabaseConfig cfg;
+        cfg.database_path = dbPath;
+        cfg.embedding_dim = 4;
+        cfg.create_if_missing = true;
+        cfg.use_in_memory = false;
+        cfg.search_engine = VectorSearchEngine::ExactScan;
+        return cfg;
+    };
+
+    SECTION("Re-entrant reader and writer calls through VectorDatabase do not deadlock") {
+        VectorDatabase vdb(makeConfig(createTempDbPath("vdb_foreach_reentrant")));
+        REQUIRE(vdb.initialize());
+        REQUIRE(vdb.insertVectorsBatch(makeSeededBatch()));
+
+        std::atomic<size_t> visited{0};
+        std::set<std::string> seenHashes;
+        std::mutex seenMutex;
+
+        auto fut = std::async(std::launch::async, [&]() -> yams::Result<size_t> {
+            return vdb.forEachDocumentLevelVector([&](VectorRecord&& rec) {
+                if (vdb.getVectorCount() != kDocCount + 10) {
+                    return false;
+                }
+                if (!vdb.hasEmbedding(rec.document_hash)) {
+                    return false;
+                }
+                // Re-entrant writer taking facade unique_lock(mutex_)
+                auto stale = vdb.markAsStale(rec.chunk_id);
+                if (!stale) {
+                    return false;
+                }
+                {
+                    std::lock_guard g(seenMutex);
+                    seenHashes.insert(rec.document_hash);
+                }
+                visited.fetch_add(1);
+                return true;
+            });
+        });
+
+        const auto status = fut.wait_for(std::chrono::seconds(15));
+        REQUIRE(status == std::future_status::ready);
+
+        auto res = fut.get();
+        REQUIRE(res.has_value());
+        CHECK(res.value() == kDocCount);
+        CHECK(visited.load() == kDocCount);
+        CHECK(seenHashes.size() == kDocCount);
+
+        auto staleIds = vdb.getStaleEmbeddings("test-model", "1.0");
+        REQUIRE(staleIds.has_value());
+        CHECK(staleIds.value().size() == kDocCount);
+    }
+
+    SECTION("Closing VectorDatabase inside visitor does not deadlock and returns NotInitialized") {
+        VectorDatabase vdb(makeConfig(createTempDbPath("vdb_foreach_close")));
+        REQUIRE(vdb.initialize());
+        REQUIRE(vdb.insertVectorsBatch(makeSeededBatch()));
+
+        std::atomic<size_t> count{0};
+        auto fut = std::async(std::launch::async, [&]() -> yams::Result<size_t> {
+            return vdb.forEachDocumentLevelVector([&](VectorRecord&&) {
+                if (count.fetch_add(1) == 0) {
+                    vdb.close();
+                }
+                return true;
+            });
+        });
+
+        const auto status = fut.wait_for(std::chrono::seconds(15));
+        REQUIRE(status == std::future_status::ready);
+
+        auto res = fut.get();
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == yams::ErrorCode::NotInitialized);
+        // First page (256 rows) was buffered before close; second page sees closed backend.
+        CHECK(count.load() == 256);
+        CHECK_FALSE(vdb.isInitialized());
+
+        auto afterClose = vdb.forEachDocumentLevelVector([](VectorRecord&&) { return true; });
+        REQUIRE_FALSE(afterClose.has_value());
+        CHECK(afterClose.error().code == yams::ErrorCode::NotInitialized);
+    }
+
+    SECTION("Destroying VectorDatabase inside visitor preserves backend lifetime cleanly") {
+        auto ownedVdb =
+            std::make_unique<VectorDatabase>(makeConfig(createTempDbPath("vdb_foreach_destroy")));
+        REQUIRE(ownedVdb->initialize());
+        REQUIRE(ownedVdb->insertVectorsBatch(makeSeededBatch()));
+
+        std::atomic<size_t> count{0};
+        auto fut = std::async(std::launch::async, [&]() -> yams::Result<size_t> {
+            return ownedVdb->forEachDocumentLevelVector([&](VectorRecord&&) {
+                if (count.fetch_add(1) == 0) {
+                    ownedVdb.reset();
+                }
+                return true;
+            });
+        });
+
+        const auto status = fut.wait_for(std::chrono::seconds(15));
+        REQUIRE(status == std::future_status::ready);
+
+        auto res = fut.get();
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == yams::ErrorCode::NotInitialized);
+        CHECK(count.load() == 256);
+        CHECK(ownedVdb == nullptr);
+    }
+
+    SECTION("Concurrent VectorDatabase::close races safely with forEachDocumentLevelVector") {
+        const std::string dbPath = createTempDbPath("vdb_foreach_race_close");
+        {
+            VectorDatabase seeder(makeConfig(dbPath));
+            REQUIRE(seeder.initialize());
+            REQUIRE(seeder.insertVectorsBatch(makeSeededBatch()));
+            seeder.close();
+        }
+
+        for (int iter = 0; iter < 10; ++iter) {
+            VectorDatabase vdb(makeConfig(dbPath));
+            REQUIRE(vdb.initialize());
+
+            std::atomic<bool> go{false};
+            std::atomic<bool> unexpectedErr{false};
+
+            std::thread tIter([&] {
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                auto r = vdb.forEachDocumentLevelVector([&](VectorRecord&& rec) {
+                    (void)vdb.hasEmbedding(rec.document_hash);
+                    auto stale = vdb.markAsStale(rec.chunk_id);
+                    if (!stale && stale.error().code != yams::ErrorCode::NotInitialized) {
+                        unexpectedErr.store(true);
+                        return false;
+                    }
+                    return true;
+                });
+                if (!r && r.error().code != yams::ErrorCode::NotInitialized) {
+                    unexpectedErr.store(true);
+                }
+            });
+            std::thread tClose([&] {
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                vdb.close();
+            });
+
+            go.store(true, std::memory_order_release);
+            tIter.join();
+            tClose.join();
+
+            CHECK_FALSE(unexpectedErr.load());
+        }
     }
 }
 
