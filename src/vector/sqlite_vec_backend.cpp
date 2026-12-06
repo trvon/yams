@@ -4061,6 +4061,7 @@ private:
         }
 
         sqlite3_bind_int64(select_stmt, 1, static_cast<sqlite3_int64>(dim));
+        size_t inserted_count = 0;
         while (sqlite3_step(select_stmt) == SQLITE_ROW) {
             auto decoded = decodeVectorForDimRowUnlocked(select_stmt, dim);
             if (!decoded) {
@@ -4085,14 +4086,23 @@ private:
                 return Error{ErrorCode::DatabaseError, "Failed to populate vec0 table for dim " +
                                                            std::to_string(dim) + ": " + err};
             }
+            ++inserted_count;
             sqlite3_reset(insert_stmt);
             sqlite3_clear_bindings(insert_stmt);
         }
         sqlite3_finalize(select_stmt);
         sqlite3_finalize(insert_stmt);
 
+        // Reconcile the startup covering-index upper bound to the exact count of valid searchable
+        // vec0 rows (excluding any zero-norm, non-finite, or length-mismatched legacy BLOBs).
         vec0_dirty_dims_.erase(dim);
-        vec0_ready_dims_.insert(dim);
+        if (inserted_count > 0) {
+            query_dim_counts_[dim] = inserted_count;
+            vec0_ready_dims_.insert(dim);
+        } else {
+            query_dim_counts_.erase(dim);
+            vec0_ready_dims_.erase(dim);
+        }
 
         return Result<void>{};
     }
