@@ -7,15 +7,18 @@
 #include "test_helpers_catch2.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <yams/vector/embedding_generator.h>
 #include <yams/vector/vector_database.h>
+#include <yams/vector/vector_utils.h>
 
 using namespace yams::vector;
 
@@ -788,6 +791,34 @@ TEST_CASE_METHOD(VectorSmokeFixture,
     REQUIRE(got.has_value());
     CHECK(got.value().is_stale);
     CHECK(got.value().model_version == "v2");
+}
+
+TEST_CASE("vector_utils accepts std::span<const float> views without copies",
+          "[vector][vector_utils][span]") {
+    const std::array<float, 3> arr{3.0f, 4.0f, 0.0f};
+    const auto unit = vector_utils::normalize(arr);
+    REQUIRE(unit.size() == 3);
+    CHECK(std::fabs(unit[0] - 0.6f) < 1e-6f);
+    CHECK(std::fabs(unit[1] - 0.8f) < 1e-6f);
+    CHECK(unit[2] == 0.0f);
+
+    const std::array<float, 3> zero{0.0f, 0.0f, 0.0f};
+    const auto zeroNorm = vector_utils::normalize(zero);
+    REQUIRE(zeroNorm.size() == 3);
+    CHECK(zeroNorm[0] == 0.0f);
+    CHECK(zeroNorm[1] == 0.0f);
+    CHECK(zeroNorm[2] == 0.0f);
+
+    const std::vector<float> packed{1.0f, 0.0f, 0.0f, 1.0f, -1.0f, 0.0f};
+    const std::span<const float> first{packed.data(), 2};
+    const std::span<const float> second{packed.data() + 2, 2};
+    const std::span<const float> opposite{packed.data() + 4, 2};
+
+    CHECK(std::fabs(vector_utils::computeCosineSimilarity(first, first) - 1.0) < 1e-9);
+    CHECK(std::fabs(vector_utils::computeCosineSimilarity(first, second)) < 1e-9);
+    CHECK(std::fabs(vector_utils::computeCosineSimilarity(first, opposite) + 1.0) < 1e-9);
+    CHECK(vector_utils::computeCosineSimilarity(first, arr) == 0.0);
+    CHECK(vector_utils::computeCosineSimilarity(zero, arr) == 0.0);
 }
 
 // NOLINTEND(bugprone-chained-comparison)

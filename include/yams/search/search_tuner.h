@@ -1,5 +1,6 @@
 #pragma once
 
+#include <yams/common/transparent_hash.h>
 #include <yams/core/types.h>
 #include <yams/search/relevance_label_store.h>
 #include <yams/search/search_engine_config.h>
@@ -693,8 +694,8 @@ struct RuntimeTelemetry {
     bool adaptiveFusionEnabled = false;
     SearchEngineConfig::NavigationZoomLevel zoomLevel =
         SearchEngineConfig::NavigationZoomLevel::Auto;
-    std::map<std::string, RuntimeStageSignal> stages;
-    std::map<std::string, RuntimeFusionSignal> fusionSources;
+    yams::common::StringHashMap<RuntimeStageSignal> stages;
+    yams::common::StringHashMap<RuntimeFusionSignal> fusionSources;
 };
 
 /**

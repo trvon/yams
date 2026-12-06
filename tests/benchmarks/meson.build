@@ -403,7 +403,6 @@ ipc_stream_bench = executable('ipc_stream_bench', files('ipc_streaming_bench.cpp
   dependencies: [
     dependency('yams_daemon'),
     dependency('nlohmann_json'),
-    dependency('tl-expected'),
   ] + yams_tracy_deps,
   cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
   install: false,

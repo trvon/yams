@@ -27,9 +27,14 @@
 // on which standard headers the including file happened to pull in first.
 #include <version>
 
+#include <bit>
 #include <chrono>
+#include <concepts>
 #include <cstdint>
+#include <cstdlib>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 // ============================================================================
 // C++20 library and language features
@@ -198,6 +203,48 @@
 #endif
 #endif
 
+/**
+ * @def YAMS_HAS_BYTESWAP
+ * @brief std::byteswap (C++23, P1272R4).
+ *
+ * libstdc++ 12, libc++ 14, MSVC STL 19.31 (/std:c++latest), Apple Clang 14.
+ */
+#ifndef YAMS_HAS_BYTESWAP
+#if defined(__cpp_lib_byteswap) && __cpp_lib_byteswap >= 202110L
+#define YAMS_HAS_BYTESWAP 1
+#else
+#define YAMS_HAS_BYTESWAP 0
+#endif
+#endif
+
+/**
+ * @def YAMS_HAS_TO_UNDERLYING
+ * @brief std::to_underlying (C++23, P1682R3).
+ *
+ * libstdc++ 11, libc++ 13, MSVC STL 19.30 (/std:c++latest), Apple Clang 14.
+ */
+#ifndef YAMS_HAS_TO_UNDERLYING
+#if defined(__cpp_lib_to_underlying) && __cpp_lib_to_underlying >= 202102L
+#define YAMS_HAS_TO_UNDERLYING 1
+#else
+#define YAMS_HAS_TO_UNDERLYING 0
+#endif
+#endif
+
+/**
+ * @def YAMS_HAS_UNREACHABLE
+ * @brief std::unreachable (C++23, P0627R6).
+ *
+ * libstdc++ 12, libc++ 15, MSVC STL 19.32 (/std:c++latest), Apple Clang 15.
+ */
+#ifndef YAMS_HAS_UNREACHABLE
+#if defined(__cpp_lib_unreachable) && __cpp_lib_unreachable >= 202202L
+#define YAMS_HAS_UNREACHABLE 1
+#else
+#define YAMS_HAS_UNREACHABLE 0
+#endif
+#endif
+
 // ============================================================================
 // C++26 features
 // ============================================================================
@@ -274,6 +321,9 @@ struct FeatureInfo {
     static constexpr bool has_likely_unlikely = YAMS_HAS_LIKELY_UNLIKELY;
     static constexpr bool has_flat_map = YAMS_HAS_FLAT_MAP;
     static constexpr bool has_move_only_function = YAMS_HAS_MOVE_ONLY_FUNCTION;
+    static constexpr bool has_byteswap = YAMS_HAS_BYTESWAP;
+    static constexpr bool has_to_underlying = YAMS_HAS_TO_UNDERLYING;
+    static constexpr bool has_unreachable = YAMS_HAS_UNREACHABLE;
     static constexpr bool has_reflection = YAMS_HAS_REFLECTION;
     static constexpr long cpp_version = YAMS_CPP_VERSION;
 
@@ -330,6 +380,69 @@ constexpr bool string_ends_with(const StringT& str, const SuffixT& suffix) {
     return sv.ends_with(suf);
 #else
     return sv.size() >= suf.size() && sv.substr(sv.size() - suf.size()) == suf;
+#endif
+}
+
+/// Byte-order reversal (`std::byteswap` in C++23) with a constexpr C++20 fallback.
+template <std::integral T> [[nodiscard]] constexpr T byteswap(T value) noexcept {
+#if YAMS_HAS_BYTESWAP
+    return std::byteswap(value);
+#else
+    static_assert(sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8,
+                  "yams::features::byteswap supports 1-, 2-, 4-, and 8-byte integral types");
+    if constexpr (sizeof(T) == 1) {
+        return value;
+    } else if constexpr (sizeof(T) == 2) {
+        const auto u = static_cast<unsigned>(static_cast<std::uint16_t>(value));
+        const auto swapped = static_cast<std::uint16_t>((u >> 8U) | ((u & 0xFFU) << 8U));
+        return static_cast<T>(swapped);
+    } else if constexpr (sizeof(T) == 4) {
+        const auto u = static_cast<std::uint32_t>(value);
+#if defined(__clang__) || defined(__GNUC__)
+        const auto swapped = __builtin_bswap32(u);
+#else
+        const auto swapped = ((u & 0x000000FFu) << 24U) | ((u & 0x0000FF00u) << 8U) |
+                             ((u & 0x00FF0000u) >> 8U) | ((u & 0xFF000000u) >> 24U);
+#endif
+        return static_cast<T>(swapped);
+    } else {
+        const auto u = static_cast<std::uint64_t>(value);
+#if defined(__clang__) || defined(__GNUC__)
+        const auto swapped = __builtin_bswap64(u);
+#else
+        const auto swapped =
+            ((u & 0x00000000000000FFull) << 56U) | ((u & 0x000000000000FF00ull) << 40U) |
+            ((u & 0x0000000000FF0000ull) << 24U) | ((u & 0x00000000FF000000ull) << 8U) |
+            ((u & 0x000000FF00000000ull) >> 8U) | ((u & 0x0000FF0000000000ull) >> 24U) |
+            ((u & 0x00FF000000000000ull) >> 40U) | ((u & 0xFF00000000000000ull) >> 56U);
+#endif
+        return static_cast<T>(swapped);
+    }
+#endif
+}
+
+/// Convert a scoped or unscoped enum to its underlying integer type (`std::to_underlying` in
+/// C++23).
+template <typename Enum>
+requires std::is_enum_v<Enum>
+[[nodiscard]] constexpr std::underlying_type_t<Enum> to_underlying(Enum value) noexcept {
+#if YAMS_HAS_TO_UNDERLYING
+    return std::to_underlying(value);
+#else
+    return static_cast<std::underlying_type_t<Enum>>(value);
+#endif
+}
+
+/// Mark a control-flow point as unreachable (`std::unreachable` in C++23).
+[[noreturn]] inline void unreachable() noexcept {
+#if YAMS_HAS_UNREACHABLE
+    std::unreachable();
+#elif defined(__GNUC__) || defined(__clang__)
+    __builtin_unreachable();
+#elif defined(_MSC_VER)
+    __assume(false);
+#else
+    std::abort();
 #endif
 }
 

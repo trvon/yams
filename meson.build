@@ -108,7 +108,7 @@ enable_asan = yams_sanitize_address
 # Standalone UBSan lanes abort on the first report; with ASan it stays recoverable.
 enable_ubsan = yams_sanitize_undefined and not enable_asan and not enable_tsan
 enable_dcheck = get_option('enable-dcheck')
-foreach _alias : [['enable-tsan', yams_sanitize_thread, 'thread'], ['enable-asan', yams_sanitize_address, 'address'], ['enable-ubsan', yams_sanitize_undefined, 'undefined']]
+foreach _alias : [['enable-tsan', yams_sanitize_thread, 'thread'], ['enable-asan', yams_sanitize_address, 'address']]
   if get_option(_alias[0]) and not _alias[1]
     warning('-D@0@=true does not enable a sanitizer; configure -Db_sanitize=@1@'.format(_alias[0], _alias[2]))
   endif
@@ -383,20 +383,6 @@ if host_machine.system() == 'darwin' and cpp.get_id() == 'clang'
   # consteval format-string checking inside spdlog headers.
   add_project_arguments('-DFMT_CONSTEVAL=', language: 'cpp')
   add_project_arguments('-Wno-macro-redefined', language: 'cpp')
-endif
-
-# --- C++20 Modules Support (Experimental) ---
-# Detect and configure C++20 module compilation when enabled
-yams_modules_enabled = get_option('enable-modules')
-yams_modules_supported = false
-yams_module_args = []
-yams_module_flags = []
-yams_use_modules_def = []
-yams_module_cpp_args = []
-
-if yams_modules_enabled
-  # Include module detection and configuration
-  subdir('meson')
 endif
 
 # --- Install prefix for plugin auto-trust ---
@@ -858,25 +844,6 @@ yams_build_mcp = get_option('build-mcp-server')
 # executables, so neither they nor their headers or pkg-config files are
 # installed. The only devel payload is the mobile C ABI (src/mobile), tagged
 # 'devel'. scripts/ci/check_install_surface.py enforces this.
-
-# --- tl-expected global resolution ---
-# tl-expected is a header-only library. Homebrew installs it without pkgconfig.
-# Resolve it once here and override for all subdirs.
-_tl_expected_dep = dependency('tl-expected', method: 'cmake', required: false)
-if not _tl_expected_dep.found()
-  _tl_expected_dep = dependency('tl-expected', method: 'pkg-config', required: false)
-endif
-if not _tl_expected_dep.found()
-  # Manual fallback for homebrew installation. Probe both brew prefixes
-  # (Apple Silicon + Intel) guarded by the header actually existing.
-  foreach _brew_prefix : ['/opt/homebrew', '/usr/local']
-    if not _tl_expected_dep.found() and fs.exists(_brew_prefix / 'include' / 'tl' / 'expected.hpp')
-      _tl_expected_inc = include_directories(_brew_prefix / 'include', is_system: true)
-      _tl_expected_dep = declare_dependency(include_directories: _tl_expected_inc)
-    endif
-  endforeach
-endif
-meson.override_dependency('tl-expected', _tl_expected_dep)
 
 # --- tinyfsm global resolution ---
 # tinyfsm is a single-header FSM library vendored under third_party/.

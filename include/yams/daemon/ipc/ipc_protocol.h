@@ -2,7 +2,7 @@
 
 // Umbrella header for the daemon IPC protocol. Prefer including the
 // narrower part headers when only a subset of the protocol is needed:
-//   - ipc_protocol_common.h    serialization concepts and helpers
+//   - ipc_protocol_common.h    shared protocol types and standard headers
 //   - ipc_protocol_requests.h  request structs and the Request variant
 //   - ipc_protocol_responses.h response structs and the Response variant
 //   - ipc_protocol_envelope.h  batch types, Message envelope, MessageType

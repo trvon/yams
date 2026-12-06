@@ -8,7 +8,6 @@ fmt_dep = dependency('fmt', required: false)
 yams_core = dependency('yams_core', required: false)
 yams_config = dependency('yams_config', required: true)
 yams_metadata = dependency('yams_metadata', required: false)
-tl_expected_dep = dependency('tl-expected', required: true)
 fs = import('fs')
 cpp_comp = meson.get_compiler('cpp')
 
@@ -49,9 +48,6 @@ vector_cppargs = [
   '-DSQLITE_CORE=1',
   '-DSQLITE_ENABLE_LOAD_EXTENSION=1',
 ]
-if get_option('build-tests') or get_option('build-benchmarks')
-  vector_cppargs += ['-DYAMS_TEST_PROVIDER_CONTROLS=1']
-endif
 
 sqlite_vec_feature_cppargs = []
 
@@ -121,8 +117,6 @@ srcs = [
   'binary_quantization.cpp',
   'vector_schema_migration.cpp',
   'vector_schema_repair.cpp',
-  'mock_embedding_provider.cpp',
-  'embedding_provider_registry.cpp',
   'dim_resolver.cpp',
   'tokenizer.cpp',
 ]
@@ -232,7 +226,7 @@ endif
 simeon_common_lib = static_library('yams_simeon_common',
   simeon_common_srcs,
   include_directories: [simeon_inc, include_directories('../../include')],
-  dependencies: [spdlog_dep, tl_expected_dep, yams_core],
+  dependencies: [spdlog_dep, yams_core],
   cpp_args: simeon_simd_defines,
   link_with: simeon_extra_libs,
   install: false,
@@ -241,7 +235,7 @@ simeon_common_lib = static_library('yams_simeon_common',
 simeon_vector_lib = static_library('yams_simeon_vector',
   simeon_vector_srcs,
   include_directories: [simeon_inc, include_directories('../../include')],
-  dependencies: [spdlog_dep, tl_expected_dep, yams_core],
+  dependencies: [spdlog_dep, yams_core],
   cpp_args: simeon_simd_defines,
   link_with: [simeon_common_lib] + simeon_extra_libs,
   install: false,
@@ -250,7 +244,7 @@ simeon_vector_lib = static_library('yams_simeon_vector',
 simeon_retrieval_lib = static_library('yams_simeon_retrieval',
   simeon_retrieval_srcs,
   include_directories: [simeon_inc, include_directories('../../include')],
-  dependencies: [spdlog_dep, tl_expected_dep, yams_core],
+  dependencies: [spdlog_dep, yams_core],
   cpp_args: simeon_simd_defines,
   link_with: [simeon_vector_lib, simeon_common_lib] + simeon_extra_libs,
   install: false,
@@ -274,7 +268,7 @@ yams_daemon_client = dependency('yams_daemon_client', required: true)
 
 yams_tune_advisor = dependency('yams_tune_advisor', required: true)
 
-deps_vec = [spdlog_dep, sqlite_dep, json_dep, fmt_dep, boost_dep, yams_core, yams_config, yams_metadata, tl_expected_dep, yams_daemon_client, yams_tune_advisor]
+deps_vec = [spdlog_dep, sqlite_dep, json_dep, fmt_dep, boost_dep, yams_core, yams_config, yams_metadata, yams_daemon_client, yams_tune_advisor]
 
 vector_platform_deps = []
 if host_machine.system() == 'windows'

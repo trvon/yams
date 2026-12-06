@@ -1,20 +1,23 @@
-#ifndef YAMS_CLI_HOT_COLD_UTILS_H
-#define YAMS_CLI_HOT_COLD_UTILS_H
+#pragma once
 
 #include <spdlog/spdlog.h>
+#include <cctype>
 #include <optional>
 #include <string>
+#include <string_view>
 
-namespace yams::cli {
+#include <yams/config/config_helpers.h>
+
+namespace yams::app::services {
 
 enum class HotColdMode { HotOnly, ColdOnly, Auto };
 
-inline std::optional<HotColdMode> getEnvMode(const std::string& envVar) {
-    const char* val = std::getenv(envVar.c_str());
+inline std::optional<HotColdMode> getEnvMode(std::string_view envVar) {
+    auto val = yams::config::getenv_optional(envVar);
     if (!val)
         return std::nullopt;
 
-    std::string mode = val;
+    std::string mode = *val;
     // Normalize to lowercase
     for (char& c : mode) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -28,7 +31,7 @@ inline std::optional<HotColdMode> getEnvMode(const std::string& envVar) {
         return HotColdMode::Auto;
     }
     // Invalid - log warning
-    spdlog::warn("Invalid {} value '{}', defaulting to 'auto'", envVar, val);
+    spdlog::warn("Invalid {} value '{}', defaulting to 'auto'", envVar, *val);
     return std::nullopt;
 }
 
@@ -48,6 +51,4 @@ inline bool isForceHot(HotColdMode mode) {
     return mode == HotColdMode::HotOnly;
 }
 
-} // namespace yams::cli
-
-#endif // YAMS_CLI_HOT_COLD_UTILS_H
+} // namespace yams::app::services

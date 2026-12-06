@@ -23,13 +23,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
-#if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
-#include <format>
-namespace yamsfmt = std;
-#else
 #include <spdlog/fmt/fmt.h>
-namespace yamsfmt = fmt;
-#endif
 #include <atomic>
 #include <condition_variable>
 #include <thread>
@@ -107,8 +101,8 @@ void processCollectibleBlock(ReferenceCounter& refCounter, StorageEngine& storag
     auto collectResult = refCounter.collectIfUnreferenced(
         blockHash, [&storageEngine, &blockHash]() { return storageEngine.remove(blockHash); });
     if (!collectResult) {
-        stats.errors.push_back(yamsfmt::format("Failed to delete block {}: {}", blockHash,
-                                               collectResult.error().message));
+        stats.errors.push_back(
+            fmt::format("Failed to delete block {}: {}", blockHash, collectResult.error().message));
         return;
     }
     if (!collectResult.value()) {
@@ -201,7 +195,7 @@ Result<GCStats> GarbageCollector::collect(const GCOptions& options) {
 
     } catch (const std::exception& e) {
         commitSucceeded = false;
-        stats.errors.push_back(yamsfmt::format("Exception during collection: {}", e.what()));
+        stats.errors.push_back(fmt::format("Exception during collection: {}", e.what()));
         spdlog::error("Garbage collection failed: {}", e.what());
     }
 

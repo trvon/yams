@@ -15,7 +15,6 @@
  */
 
 #include <catch2/catch_test_macros.hpp>
-#include <yams/core/span.h>
 #include <yams/crypto/hasher.h>
 
 #include <algorithm>

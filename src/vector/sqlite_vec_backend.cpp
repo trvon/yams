@@ -4061,6 +4061,7 @@ private:
         }
 
         sqlite3_bind_int64(select_stmt, 1, static_cast<sqlite3_int64>(dim));
+        size_t inserted_count = 0;
         while (sqlite3_step(select_stmt) == SQLITE_ROW) {
             auto decoded = decodeVectorForDimRowUnlocked(select_stmt, dim);
             if (!decoded) {
@@ -4085,14 +4086,23 @@ private:
                 return Error{ErrorCode::DatabaseError, "Failed to populate vec0 table for dim " +
                                                            std::to_string(dim) + ": " + err};
             }
+            ++inserted_count;
             sqlite3_reset(insert_stmt);
             sqlite3_clear_bindings(insert_stmt);
         }
         sqlite3_finalize(select_stmt);
         sqlite3_finalize(insert_stmt);
 
+        // Reconcile the startup covering-index upper bound to the exact count of valid searchable
+        // vec0 rows (excluding any zero-norm, non-finite, or length-mismatched legacy BLOBs).
         vec0_dirty_dims_.erase(dim);
-        vec0_ready_dims_.insert(dim);
+        if (inserted_count > 0) {
+            query_dim_counts_[dim] = inserted_count;
+            vec0_ready_dims_.insert(dim);
+        } else {
+            query_dim_counts_.erase(dim);
+            vec0_ready_dims_.erase(dim);
+        }
 
         return Result<void>{};
     }
@@ -5260,42 +5270,48 @@ private:
     void refreshQueryDimCountsUnlocked() {
         query_dim_counts_.clear();
 
-        const char* count_sql = "SELECT embedding, embedding_dim FROM vectors";
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db_, count_sql, -1, &stmt, nullptr) != SQLITE_OK) {
-            return;
+        // Fast path: aggregate populated embedding_dim counts directly from the
+        // idx_vectors_embedding_dim covering index without scanning float BLOB pages.
+        static constexpr const char* kIndexedCountSql =
+            "SELECT embedding_dim, COUNT(*) FROM vectors "
+            "WHERE embedding_dim > 0 GROUP BY embedding_dim";
+        {
+            sqlite3_stmt* stmt = nullptr;
+            if (sqlite3_prepare_v2(db_, kIndexedCountSql, -1, &stmt, nullptr) != SQLITE_OK) {
+                return;
+            }
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                const int64_t dim = sqlite3_column_int64(stmt, 0);
+                const int64_t count = sqlite3_column_int64(stmt, 1);
+                if (dim > 0 && count > 0) {
+                    query_dim_counts_[static_cast<size_t>(dim)] += static_cast<size_t>(count);
+                }
+            }
+            sqlite3_finalize(stmt);
         }
 
-        while (sqlite3_step(stmt) == SQLITE_ROW) {
-            const void* blob = sqlite3_column_blob(stmt, 0);
-            int blob_size = sqlite3_column_bytes(stmt, 0);
-            size_t num_floats =
-                (blob && blob_size > 0) ? static_cast<size_t>(blob_size) / sizeof(float) : 0;
-
-            size_t dim = static_cast<size_t>(sqlite3_column_int64(stmt, 1));
-            if (num_floats > 0 && dim != num_floats) {
-                dim = num_floats;
+        // Fallback: infer dimension from BLOB length only for legacy rows missing embedding_dim.
+        // SQLite satisfies the predicate via idx_vectors_embedding_dim, touching 0 table pages
+        // when all rows carry embedding_dim > 0.
+        static constexpr const char* kFallbackCountSql =
+            "SELECT LENGTH(embedding) / 4 AS dim, COUNT(*) FROM vectors "
+            "WHERE (embedding_dim IS NULL OR embedding_dim <= 0) "
+            "AND embedding IS NOT NULL AND LENGTH(embedding) >= 4 AND (LENGTH(embedding) % 4) = 0 "
+            "GROUP BY dim";
+        {
+            sqlite3_stmt* stmt = nullptr;
+            if (sqlite3_prepare_v2(db_, kFallbackCountSql, -1, &stmt, nullptr) != SQLITE_OK) {
+                return;
             }
-
-            if (dim == 0) {
-                continue;
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                const int64_t dim = sqlite3_column_int64(stmt, 0);
+                const int64_t count = sqlite3_column_int64(stmt, 1);
+                if (dim > 0 && count > 0) {
+                    query_dim_counts_[static_cast<size_t>(dim)] += static_cast<size_t>(count);
+                }
             }
-
-            std::vector<float> embedding;
-            if (blob && blob_size > 0 && (blob_size % static_cast<int>(sizeof(float))) == 0) {
-                embedding.resize(num_floats);
-                std::memcpy(embedding.data(), blob, static_cast<size_t>(blob_size));
-            }
-
-            if (embedding.empty() || isZeroNormEmbedding(embedding) ||
-                !isFiniteEmbedding(embedding)) {
-                continue;
-            }
-
-            query_dim_counts_[dim] += 1;
+            sqlite3_finalize(stmt);
         }
-
-        sqlite3_finalize(stmt);
     }
 
     Result<std::vector<VectorRecord>>

@@ -1,12 +1,6 @@
 #include <sqlite3.h>
-#include <spdlog/spdlog.h>
-#if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
-#include <format>
-namespace yamsfmt = std;
-#else
 #include <spdlog/fmt/fmt.h>
-namespace yamsfmt = fmt;
-#endif
+#include <spdlog/spdlog.h>
 #include <yams/config/config_helpers.h>
 #include <yams/core/types.h>
 #include <yams/metadata/db_lock_telemetry.h>
@@ -75,7 +69,7 @@ Statement::Statement(sqlite3* db, const std::string& sql) : db_(db) {
     int rc = sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt_, nullptr);
     if (rc != SQLITE_OK) {
         throw std::runtime_error(
-            yamsfmt::format("Failed to prepare statement: {}", sqlite3_errmsg(db)));
+            fmt::format("Failed to prepare statement: {}", sqlite3_errmsg(db)));
     }
 }
 
@@ -147,7 +141,7 @@ bool Statement::step() {
         }
 
         throw std::runtime_error(
-            yamsfmt::format("Statement execution failed: {}", sqlite3_errmsg(db_)));
+            fmt::format("Statement execution failed: {}", sqlite3_errmsg(db_)));
     }
 
     metadata::reportDbLockError(); // Signal contention for adaptive scaling
@@ -198,7 +192,7 @@ Database::Database(const std::filesystem::path& path) : path_(path.string()) {
         if (openedDb) {
             sqlite3_close(openedDb);
         }
-        throw std::runtime_error(yamsfmt::format("Failed to open database: {}", errMsg));
+        throw std::runtime_error(fmt::format("Failed to open database: {}", errMsg));
     }
     db_ = openedDb;
 
@@ -278,7 +272,7 @@ void Database::execute(const std::string& sql) {
             continue;
         }
 
-        throw std::runtime_error(yamsfmt::format("SQL execution failed: {}", error));
+        throw std::runtime_error(fmt::format("SQL execution failed: {}", error));
     }
 
     metadata::reportDbLockError(); // Signal contention for adaptive scaling
@@ -367,7 +361,7 @@ void Database::backup(const std::filesystem::path& destPath) {
             sqlite3_close(destDb);
         }
         throw std::runtime_error(
-            yamsfmt::format("Failed to open backup destination '{}': {}", dest, errMsg));
+            fmt::format("Failed to open backup destination '{}': {}", dest, errMsg));
     }
 
     sqlite3_backup* backup = sqlite3_backup_init(destDb, "main", db_, "main");
@@ -375,7 +369,7 @@ void Database::backup(const std::filesystem::path& destPath) {
         std::string errMsg = sqlite3_errmsg(destDb);
         sqlite3_close(destDb);
         throw std::runtime_error(
-            yamsfmt::format("Failed to initialize backup to '{}': {}", dest, errMsg));
+            fmt::format("Failed to initialize backup to '{}': {}", dest, errMsg));
     }
 
     // Copy entire database

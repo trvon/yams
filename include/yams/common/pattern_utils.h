@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cstdint>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -61,6 +63,161 @@ concept StringLike = requires(T&& t) { std::string_view{std::forward<T>(t)}; };
     }
 
     return p == plen;
+}
+
+namespace detail {
+
+enum class AnchoredGlobStateKind : uint8_t {
+    Literal,
+    AnyChar,
+    SegmentStar,
+    AnyStar,
+    DirStarEntry,
+    DirStarLoop,
+};
+
+struct AnchoredGlobState {
+    AnchoredGlobStateKind kind;
+    char ch{0};
+};
+
+[[nodiscard]] inline bool run_anchored_glob_nfa(std::span<const AnchoredGlobState> states,
+                                                std::string_view text, uint8_t* curr,
+                                                uint8_t* next) noexcept {
+    const size_t n = states.size();
+    std::fill_n(curr, n + 1, uint8_t{0});
+    curr[0] = 1;
+
+    auto expandEpsilon = [&]() noexcept {
+        for (size_t s = 0; s < n; ++s) {
+            if (!curr[s]) {
+                continue;
+            }
+            const auto kind = states[s].kind;
+            if (kind == AnchoredGlobStateKind::SegmentStar ||
+                kind == AnchoredGlobStateKind::AnyStar) {
+                curr[s + 1] = 1;
+            } else if (kind == AnchoredGlobStateKind::DirStarEntry) {
+                curr[s + 1] = 1;
+                curr[s + 2] = 1;
+            }
+        }
+    };
+
+    expandEpsilon();
+
+    for (const char c : text) {
+        std::fill_n(next, n + 1, uint8_t{0});
+        bool anyActive = false;
+        for (size_t s = 0; s < n; ++s) {
+            if (!curr[s]) {
+                continue;
+            }
+            switch (states[s].kind) {
+                case AnchoredGlobStateKind::Literal:
+                    if (c == states[s].ch) {
+                        next[s + 1] = 1;
+                        anyActive = true;
+                    }
+                    break;
+                case AnchoredGlobStateKind::AnyChar:
+                    next[s + 1] = 1;
+                    anyActive = true;
+                    break;
+                case AnchoredGlobStateKind::SegmentStar:
+                    if (c != '/') {
+                        next[s] = 1;
+                        anyActive = true;
+                    }
+                    break;
+                case AnchoredGlobStateKind::AnyStar:
+                    next[s] = 1;
+                    anyActive = true;
+                    break;
+                case AnchoredGlobStateKind::DirStarEntry:
+                    break;
+                case AnchoredGlobStateKind::DirStarLoop:
+                    next[s] = 1;
+                    if (c == '/') {
+                        next[s + 1] = 1;
+                    }
+                    anyActive = true;
+                    break;
+            }
+        }
+        if (!anyActive) {
+            return false;
+        }
+        std::swap(curr, next);
+        expandEpsilon();
+    }
+
+    return curr[n] != 0;
+}
+
+} // namespace detail
+
+/// Anchored path-aware glob match without character classes or brace expansion.
+///  - '*' matches zero or more non-'/' characters (stays within one path segment)
+///  - '**/' matches zero or more directory prefixes ("src/**/main.cpp" matches "src/main.cpp")
+///  - '**' (not followed by '/') matches zero or more characters including '/'
+///  - '?' matches any single character
+///  - All other characters (including '.', '[', ']', '{', '}', '^') are matched literally.
+///
+/// Case-sensitive, regex-free, O(text.size() * pattern.size()) worst-case.
+[[nodiscard]] inline bool glob_match_anchored(std::string_view text, std::string_view pattern) {
+    constexpr size_t kStackCap = 256;
+    std::array<detail::AnchoredGlobState, kStackCap> stackStates{};
+    std::vector<detail::AnchoredGlobState> heapStates;
+
+    size_t numStates = 0;
+    auto pushState = [&](detail::AnchoredGlobState state) {
+        if (heapStates.empty() && numStates < kStackCap) {
+            stackStates[numStates++] = state;
+        } else {
+            if (heapStates.empty()) {
+                heapStates.assign(stackStates.begin(), stackStates.begin() + numStates);
+            }
+            heapStates.push_back(state);
+            ++numStates;
+        }
+    };
+
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == '*') {
+            if (i + 1 < pattern.size() && pattern[i + 1] == '*') {
+                ++i;
+                if (i + 1 < pattern.size() && pattern[i + 1] == '/') {
+                    pushState({detail::AnchoredGlobStateKind::DirStarEntry, 0});
+                    pushState({detail::AnchoredGlobStateKind::DirStarLoop, 0});
+                    ++i;
+                } else {
+                    pushState({detail::AnchoredGlobStateKind::AnyStar, 0});
+                }
+            } else {
+                pushState({detail::AnchoredGlobStateKind::SegmentStar, 0});
+            }
+        } else if (c == '?') {
+            pushState({detail::AnchoredGlobStateKind::AnyChar, 0});
+        } else {
+            pushState({detail::AnchoredGlobStateKind::Literal, c});
+        }
+    }
+
+    const std::span<const detail::AnchoredGlobState> states =
+        heapStates.empty()
+            ? std::span<const detail::AnchoredGlobState>(stackStates.data(), numStates)
+            : std::span<const detail::AnchoredGlobState>(heapStates);
+
+    if (numStates <= kStackCap) {
+        std::array<uint8_t, kStackCap + 1> bufA{};
+        std::array<uint8_t, kStackCap + 1> bufB{};
+        return detail::run_anchored_glob_nfa(states, text, bufA.data(), bufB.data());
+    }
+    std::vector<uint8_t> bufA(numStates + 1);
+    std::vector<uint8_t> bufB(numStates + 1);
+    return detail::run_anchored_glob_nfa(states, text, bufA.data(), bufB.data());
 }
 
 /** Normalize a filesystem path for glob matching.

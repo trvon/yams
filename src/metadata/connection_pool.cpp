@@ -127,32 +127,36 @@ std::string effectiveCallerTag(std::string_view explicitTag,
 } // namespace
 
 // PooledConnection implementation
-PooledConnection::PooledConnection(std::unique_ptr<Database> db,
-                                   std::function<void(PooledConnection*)> returnFunc,
+PooledConnection::PooledConnection(std::unique_ptr<Database> db, ConnectionPool* pool,
                                    std::uint64_t generation)
-    : db_(std::move(db)), returnFunc_(returnFunc), lastAccessed_(std::chrono::steady_clock::now()),
+    : db_(std::move(db)), pool_(pool), lastAccessed_(std::chrono::steady_clock::now()),
       generation_(generation) {}
 
 PooledConnection::~PooledConnection() {
-    if (db_ && returnFunc_ && !returned_.exchange(true, std::memory_order_acq_rel)) {
-        returnFunc_(this);
+    if (db_ && pool_ && !returned_.exchange(true, std::memory_order_acq_rel)) {
+        pool_->returnConnection(this);
     }
 }
 
 PooledConnection::PooledConnection(PooledConnection&& other) noexcept
-    : db_(std::move(other.db_)), returnFunc_(std::move(other.returnFunc_)),
-      lastAccessed_(other.lastAccessed_),
+    : db_(std::move(other.db_)), pool_(std::exchange(other.pool_, nullptr)),
+      lastAccessed_(other.lastAccessed_), createdAt_(other.createdAt_),
+      acquiredAt_(other.acquiredAt_), holderTag_(std::move(other.holderTag_)),
       returned_(other.returned_.exchange(true, std::memory_order_acq_rel)),
       generation_(other.generation_) {}
 
 PooledConnection& PooledConnection::operator=(PooledConnection&& other) noexcept {
     if (this != &other) {
-        if (db_ && returnFunc_ && !returned_.exchange(true, std::memory_order_acq_rel)) {
-            returnFunc_(this);
+        if (db_ && pool_ && !returned_.exchange(true, std::memory_order_acq_rel)) {
+            pool_->returnConnection(this);
         }
         db_ = std::move(other.db_);
-        returnFunc_ = std::move(other.returnFunc_);
+        pool_ = std::exchange(other.pool_, nullptr);
         lastAccessed_ = other.lastAccessed_;
+        createdAt_ = other.createdAt_;
+        acquiredAt_ = other.acquiredAt_;
+        holderTag_ = std::move(other.holderTag_);
+        generation_ = other.generation_;
         returned_.store(other.returned_.exchange(true, std::memory_order_acq_rel),
                         std::memory_order_release);
     }
@@ -190,9 +194,8 @@ Result<void> ConnectionPool::initialize() {
             return connResult.error();
         }
 
-        auto pooledConn = std::make_unique<PooledConnection>(
-            std::move(connResult).value(),
-            [this](PooledConnection* conn) { returnConnection(conn); }, currentGeneration_.load());
+        auto pooledConn = std::make_unique<PooledConnection>(std::move(connResult).value(), this,
+                                                             currentGeneration_.load());
         pooledConn->returned_ = true;
 
         available_.push(std::move(pooledConn));
@@ -374,9 +377,8 @@ ConnectionPool::acquire(std::chrono::milliseconds timeout, ConnectionPriority pr
                     continue;
                 }
 
-                auto pooledConn = std::make_unique<PooledConnection>(
-                    std::move(connResult).value(),
-                    [this](PooledConnection* conn) { returnConnection(conn); }, creationGeneration);
+                auto pooledConn = std::make_unique<PooledConnection>(std::move(connResult).value(),
+                                                                     this, creationGeneration);
 
                 pooledConn->markAcquired(effectiveTag);
                 totalConnections_++;
@@ -625,9 +627,8 @@ Result<void> ConnectionPool::healthCheck() {
             continue;
         }
 
-        auto pooledConn = std::make_unique<PooledConnection>(
-            std::move(connResult).value(),
-            [this](PooledConnection* conn) { returnConnection(conn); }, creationGeneration);
+        auto pooledConn = std::make_unique<PooledConnection>(std::move(connResult).value(), this,
+                                                             creationGeneration);
         pooledConn->returned_ = true;
         available_.push(std::move(pooledConn));
         totalConnections_++;
@@ -961,8 +962,7 @@ void ConnectionPool::returnConnection(PooledConnection* conn) {
     auto db = std::move(conn->db_);
 
     // Create new PooledConnection with the database (preserve generation)
-    auto newConn = std::make_unique<PooledConnection>(
-        std::move(db), [this](PooledConnection* c) { returnConnection(c); }, conn->generation_);
+    auto newConn = std::make_unique<PooledConnection>(std::move(db), this, conn->generation_);
 
     newConn->touch();
     newConn->returned_ = true;

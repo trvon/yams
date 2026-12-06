@@ -5,14 +5,8 @@
 #include <yams/storage/reference_db.h>
 #include <yams/storage/storage_engine.h>
 
-#include <spdlog/spdlog.h>
-#if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
-#include <format>
-namespace yamsfmt = std;
-#else
 #include <spdlog/fmt/fmt.h>
-namespace yamsfmt = fmt;
-#endif
+#include <spdlog/spdlog.h>
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -553,10 +547,10 @@ void configureReferenceDatabase(Database& db, const ReferenceCounter::Config& co
         db.execute("PRAGMA journal_mode = WAL");
     }
 
-    db.execute(yamsfmt::format("PRAGMA cache_size = {}",
-                               config.cacheSize)); // nosemgrep: yams.cpp.dynamic-sql-execute
-    db.execute(yamsfmt::format("PRAGMA busy_timeout = {}",
-                               config.busyTimeout)); // nosemgrep: yams.cpp.dynamic-sql-execute
+    db.execute(fmt::format("PRAGMA cache_size = {}",
+                           config.cacheSize)); // nosemgrep: yams.cpp.dynamic-sql-execute
+    db.execute(fmt::format("PRAGMA busy_timeout = {}",
+                           config.busyTimeout)); // nosemgrep: yams.cpp.dynamic-sql-execute
     db.execute("PRAGMA synchronous = FULL");
     db.execute("PRAGMA temp_store = MEMORY");
 }
@@ -1011,7 +1005,7 @@ ReferenceCounter::Transaction::Transaction(ReferenceCounter* counter, int64_t id
         spdlog::debug("Started reference counting transaction {}", transactionId_);
     } catch (const std::exception& e) {
         active_ = false;
-        throw std::runtime_error(yamsfmt::format("Failed to start transaction: {}", e.what()));
+        throw std::runtime_error(fmt::format("Failed to start transaction: {}", e.what()));
     }
 }
 

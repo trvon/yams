@@ -6,7 +6,15 @@
 // agreement checks below.
 #include <yams/core/cpp23_features.hpp>
 
+#include <yams/common/transparent_hash.h>
+#include <yams/core/result_helpers.hpp>
+#include <yams/core/types.h>
+
+#include <cstdint>
+#include <memory>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 #include <version>
 #include <catch2/catch_test_macros.hpp>
@@ -78,6 +86,21 @@ constexpr bool kStdMoveOnlyFunction = true;
 #else
 constexpr bool kStdMoveOnlyFunction = false;
 #endif
+#if defined(__cpp_lib_byteswap) && __cpp_lib_byteswap >= 202110L
+constexpr bool kStdByteswap = true;
+#else
+constexpr bool kStdByteswap = false;
+#endif
+#if defined(__cpp_lib_to_underlying) && __cpp_lib_to_underlying >= 202102L
+constexpr bool kStdToUnderlying = true;
+#else
+constexpr bool kStdToUnderlying = false;
+#endif
+#if defined(__cpp_lib_unreachable) && __cpp_lib_unreachable >= 202202L
+constexpr bool kStdUnreachable = true;
+#else
+constexpr bool kStdUnreachable = false;
+#endif
 #if defined(__cpp_impl_reflection) && __cpp_impl_reflection >= 202506L &&                          \
     defined(__cpp_lib_reflection) && __cpp_lib_reflection >= 202506L
 constexpr bool kStdReflection = true;
@@ -103,6 +126,9 @@ TEST_CASE("Feature gates agree with compiler feature-test macros", "[core][cpp23
     STATIC_REQUIRE(FeatureInfo::has_string_contains == kStdStringContains);
     STATIC_REQUIRE(FeatureInfo::has_flat_map == kStdFlatMap);
     STATIC_REQUIRE(FeatureInfo::has_move_only_function == kStdMoveOnlyFunction);
+    STATIC_REQUIRE(FeatureInfo::has_byteswap == kStdByteswap);
+    STATIC_REQUIRE(FeatureInfo::has_to_underlying == kStdToUnderlying);
+    STATIC_REQUIRE(FeatureInfo::has_unreachable == kStdUnreachable);
     STATIC_REQUIRE(FeatureInfo::has_reflection == kStdReflection);
 }
 
@@ -223,4 +249,136 @@ TEST_CASE("Deprecation macro compiles", "[core][cpp23]") {
 #elif defined(_MSC_VER)
 #pragma warning(pop)
 #endif
+}
+
+TEST_CASE("byteswap handles 1, 2, 4, and 8 byte integers at compile time and runtime",
+          "[core][cpp23][byteswap]") {
+    STATIC_REQUIRE(byteswap(std::uint8_t{0xABu}) == std::uint8_t{0xABu});
+    STATIC_REQUIRE(byteswap(std::uint16_t{0x1234u}) == std::uint16_t{0x3412u});
+    STATIC_REQUIRE(byteswap(std::uint32_t{0x12345678u}) == std::uint32_t{0x78563412u});
+    STATIC_REQUIRE(byteswap(std::uint64_t{0x0123456789ABCDEFull}) ==
+                   std::uint64_t{0xEFCDAB8967452301ull});
+    STATIC_REQUIRE(byteswap(std::int16_t{0x0102}) == std::int16_t{0x0201});
+    STATIC_REQUIRE(byteswap(std::int32_t{0x01020304}) == std::int32_t{0x04030201});
+
+    volatile std::uint32_t magic = 0x59414D53u; // "YAMS"
+    const std::uint32_t swapped = byteswap(static_cast<std::uint32_t>(magic));
+    CHECK(swapped == 0x534D4159u);
+    CHECK(byteswap(swapped) == 0x59414D53u);
+
+    volatile std::uint64_t wide = 0x1122334455667788ull;
+    const std::uint64_t swappedWide = byteswap(static_cast<std::uint64_t>(wide));
+    CHECK(swappedWide == 0x8877665544332211ull);
+    CHECK(byteswap(swappedWide) == 0x1122334455667788ull);
+}
+
+TEST_CASE("to_underlying converts scoped and unscoped enums with exact underlying type",
+          "[core][cpp23][to_underlying]") {
+    enum class SmallEnum : std::uint8_t { Zero = 0, Seven = 7, Max = 255 };
+    enum class SignedEnum : std::int16_t { Neg = -42, Pos = 19 };
+    enum UnscopedEnum : std::uint32_t { UnscopedVal = 99u };
+
+    STATIC_REQUIRE(std::is_same_v<decltype(to_underlying(SmallEnum::Seven)), std::uint8_t>);
+    STATIC_REQUIRE(std::is_same_v<decltype(to_underlying(SignedEnum::Neg)), std::int16_t>);
+    STATIC_REQUIRE(std::is_same_v<decltype(to_underlying(UnscopedVal)), std::uint32_t>);
+
+    STATIC_REQUIRE(to_underlying(SmallEnum::Zero) == 0u);
+    STATIC_REQUIRE(to_underlying(SmallEnum::Seven) == 7u);
+    STATIC_REQUIRE(to_underlying(SmallEnum::Max) == 255u);
+    STATIC_REQUIRE(to_underlying(SignedEnum::Neg) == -42);
+    STATIC_REQUIRE(to_underlying(SignedEnum::Pos) == 19);
+    STATIC_REQUIRE(to_underlying(UnscopedVal) == 99u);
+}
+
+TEST_CASE("unreachable satisfies noreturn control flow", "[core][cpp23][unreachable]") {
+    enum class BinaryChoice { A, B };
+    auto classify = [](BinaryChoice choice) -> int {
+        switch (choice) {
+            case BinaryChoice::A:
+                return 1;
+            case BinaryChoice::B:
+                return 2;
+        }
+        unreachable();
+    };
+    CHECK(classify(BinaryChoice::A) == 1);
+    CHECK(classify(BinaryChoice::B) == 2);
+}
+
+TEST_CASE("TransparentStringHash supports heterogeneous lookups", "[core][transparent_hash]") {
+    using yams::common::OrderedStringMap;
+    using yams::common::OrderedStringSet;
+    using yams::common::StringHashMap;
+    using yams::common::StringHashSet;
+    using yams::common::TransparentStringHash;
+
+    const std::string full = "prefix:tool_name:suffix";
+    const std::string_view slice = std::string_view(full).substr(7, 9); // "tool_name" (non-NUL)
+    const std::string owned = "tool_name";
+    constexpr const char* literal = "tool_name";
+
+    TransparentStringHash hasher;
+    CHECK(hasher(slice) == hasher(owned));
+    CHECK(hasher(slice) == hasher(literal));
+    CHECK(hasher(owned) == hasher(literal));
+
+    StringHashMap<int> map;
+    map.emplace("tool_name", 42);
+    map.emplace("other", 7);
+
+    CHECK(map.contains(slice));
+    CHECK(map.contains(literal));
+    CHECK_FALSE(map.contains(std::string_view{"missing"}));
+
+    const auto it = map.find(slice);
+    REQUIRE(it != map.end());
+    CHECK(it->second == 42);
+
+    const auto litIt = map.find("other");
+    REQUIRE(litIt != map.end());
+    CHECK(litIt->second == 7);
+
+    StringHashSet set;
+    set.emplace("tool_name");
+    CHECK(set.contains(slice));
+    CHECK(set.contains(literal));
+    CHECK_FALSE(set.contains(std::string_view{"absent"}));
+
+    OrderedStringMap<int> ordered;
+    ordered.emplace("tool_name", 99);
+    ordered.emplace("alpha", 1);
+    CHECK(ordered.begin()->first == "alpha");
+    CHECK(ordered.find(slice) != ordered.end());
+    CHECK(ordered.find(slice)->second == 99);
+    CHECK(ordered.contains(literal));
+
+    OrderedStringSet orderedSet;
+    orderedSet.emplace("tool_name");
+    CHECK(orderedSet.contains(slice));
+    CHECK(orderedSet.contains(literal));
+}
+
+TEST_CASE("Result::value_or returns value or converted default", "[core][result]") {
+    yams::Result<std::string> ok{std::string{"hello"}};
+    yams::Result<std::string> err{yams::Error{yams::ErrorCode::NotFound, "missing"}};
+
+    CHECK(ok.value_or("fallback") == "hello");
+    CHECK(err.value_or("fallback") == "fallback");
+
+    // Rvalue overload supports move-only types without copying
+    yams::Result<std::unique_ptr<int>> okPtr{std::make_unique<int>(17)};
+    yams::Result<std::unique_ptr<int>> errPtr{yams::Error{yams::ErrorCode::InvalidState, "none"}};
+
+    auto movedOk = std::move(okPtr).value_or(std::make_unique<int>(99));
+    REQUIRE(movedOk != nullptr);
+    CHECK(*movedOk == 17);
+
+    auto movedFallback = std::move(errPtr).value_or(std::make_unique<int>(99));
+    REQUIRE(movedFallback != nullptr);
+    CHECK(*movedFallback == 99);
+
+    // Public <yams/core/result_helpers.hpp> combinators work directly in yams::
+    auto doubled = yams::transform(yams::Result<int>{21}, [](int x) { return x * 2; });
+    REQUIRE(doubled.has_value());
+    CHECK(doubled.value() == 42);
 }

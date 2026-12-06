@@ -8,7 +8,6 @@
  */
 #pragma once
 
-#include <yams/common/expected_compat.h>
 #include <yams/core/types.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
 
@@ -20,11 +19,7 @@
 #include <type_traits>
 #include <vector>
 
-#ifdef _WIN32
-#define bswap32 _byteswap_ulong
-#else
-#define bswap32 __builtin_bswap32
-#endif
+#include <yams/core/cpp23_features.hpp>
 
 namespace yams::daemon {
 
@@ -85,22 +80,22 @@ public:
         // Convert to network byte order
         void to_network() noexcept {
             if constexpr (std::endian::native != std::endian::big) {
-                magic = bswap32(magic);
-                version = bswap32(version);
-                payload_size = bswap32(payload_size);
-                checksum = bswap32(checksum);
-                flags = bswap32(flags);
+                magic = yams::features::byteswap(magic);
+                version = yams::features::byteswap(version);
+                payload_size = yams::features::byteswap(payload_size);
+                checksum = yams::features::byteswap(checksum);
+                flags = yams::features::byteswap(flags);
             }
         }
 
         // Convert from network byte order
         void from_network() noexcept {
             if constexpr (std::endian::native != std::endian::big) {
-                magic = bswap32(magic);
-                version = bswap32(version);
-                payload_size = bswap32(payload_size);
-                checksum = bswap32(checksum);
-                flags = bswap32(flags);
+                magic = yams::features::byteswap(magic);
+                version = yams::features::byteswap(version);
+                payload_size = yams::features::byteswap(payload_size);
+                checksum = yams::features::byteswap(checksum);
+                flags = yams::features::byteswap(flags);
             }
         }
 

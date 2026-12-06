@@ -166,7 +166,7 @@ nlohmann::json zoomLevelCountJson(const std::map<std::string, std::uint64_t>& co
 
 const SearchTuner::RuntimeStageSignal* findStage(const SearchTuner::RuntimeTelemetry& telemetry,
                                                  std::string_view name) {
-    auto it = telemetry.stages.find(std::string(name));
+    auto it = telemetry.stages.find(name);
     if (it == telemetry.stages.end()) {
         return nullptr;
     }
@@ -175,7 +175,7 @@ const SearchTuner::RuntimeStageSignal* findStage(const SearchTuner::RuntimeTelem
 
 const SearchTuner::RuntimeFusionSignal* findFusion(const SearchTuner::RuntimeTelemetry& telemetry,
                                                    std::string_view name) {
-    auto it = telemetry.fusionSources.find(std::string(name));
+    auto it = telemetry.fusionSources.find(name);
     if (it == telemetry.fusionSources.end()) {
         return nullptr;
     }

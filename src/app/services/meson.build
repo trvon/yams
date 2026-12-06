@@ -1,5 +1,3 @@
-tl_expected_dep = dependency('tl-expected', required: true)
-
 # RE2 is resolved at the project root; reuse that dependency so its include_type
 # policy (system includes for third-party headers) is preserved here.
 
@@ -46,7 +44,6 @@ yams_app_services_lib = static_library('yams_app_services',
     'search_service.cpp',
     'grep_service.cpp',
     'grep_regex.cpp',
-    'glob_matcher.cpp',
     'literal_extractor.cpp',
     'simd_memmem.cpp',
     'download_service.cpp',
@@ -76,7 +73,6 @@ yams_app_services_lib = static_library('yams_app_services',
     boost_dep,
     dependency('nlohmann_json'),
     dependency('spdlog'),
-    tl_expected_dep,
   ] + _optional_deps + yams_tracy_deps,
   include_directories: include_directories('../../../include'),
   cpp_args: yams_tracy_args,
@@ -102,7 +98,6 @@ yams_app_services_dep = declare_dependency(
     boost_dep,
     dependency('nlohmann_json'),
     dependency('spdlog'),
-    tl_expected_dep,
   ] + _optional_deps,
 )
 

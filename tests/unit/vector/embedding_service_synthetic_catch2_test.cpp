@@ -1,6 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <yams/daemon/components/ConfigResolver.h>
+#include <yams/vector/embedding_generator.h>
 #include <yams/vector/embedding_service.h>
 #include <yams/vector/embedding_service_test_hooks.h>
 
@@ -9,6 +11,62 @@
 using Catch::Matchers::ContainsSubstring;
 
 namespace yams::vector {
+
+namespace {
+
+class SyntheticTestBackend final : public IEmbeddingBackend {
+public:
+    explicit SyntheticTestBackend(size_t dim = 384) : dim_(dim) {}
+
+    bool initialize() override {
+        initialized_ = true;
+        return true;
+    }
+    void shutdown() override { initialized_ = false; }
+    bool isInitialized() const override { return initialized_; }
+
+    Result<std::vector<float>> generateEmbedding(const std::string& text) override {
+        if (!initialized_) {
+            return Error{ErrorCode::NotInitialized, "SyntheticTestBackend not initialized"};
+        }
+        std::vector<float> out(dim_, 0.0f);
+        if (!out.empty()) {
+            out[0] = static_cast<float>(text.size());
+        }
+        return out;
+    }
+
+    Result<std::vector<std::vector<float>>>
+    generateEmbeddings(std::span<const std::string> texts) override {
+        if (!initialized_) {
+            return Error{ErrorCode::NotInitialized, "SyntheticTestBackend not initialized"};
+        }
+        std::vector<std::vector<float>> out;
+        out.reserve(texts.size());
+        for (const auto& text : texts) {
+            auto single = generateEmbedding(text);
+            if (!single) {
+                return single.error();
+            }
+            out.push_back(std::move(single.value()));
+        }
+        return out;
+    }
+
+    size_t getEmbeddingDimension() const override { return dim_; }
+    size_t getMaxSequenceLength() const override { return 512; }
+    std::string getBackendName() const override { return "SyntheticTest"; }
+    bool isAvailable() const override { return true; }
+    GenerationStats getStats() const override { return stats_; }
+    void resetStats() override { stats_ = GenerationStats{}; }
+
+private:
+    size_t dim_;
+    bool initialized_{false};
+    GenerationStats stats_;
+};
+
+} // namespace
 
 TEST_CASE("EmbeddingService returns NotFound when no models are available",
           "[vector][embedding][service][synthetic]") {
@@ -29,20 +87,56 @@ TEST_CASE("EmbeddingService fails fast on model/db dimension mismatch",
     yams::test::write_file(tempDir / "models" / "all-MiniLM-L6-v2" / "model.onnx", "stub");
 
     // Force DB target dimension to conflict with runtime provider dimension.
-    // Synthetic tests may use either mock or daemon-backed providers; choose a sentinel value
-    // that does not match common embedding dimensions.
     yams::test::write_file(tempDir / "vectors_sentinel.json", R"({"embedding_dim":1536})");
 
-    yams::test::ScopedEnvVar inDaemon{"YAMS_IN_DAEMON", std::string{"1"}};
-    yams::test::ScopedEnvVar mockProvider{"YAMS_USE_MOCK_PROVIDER", std::string{"1"}};
+    // Isolate config/data paths so the host machine's static tables or config cannot override dim.
+    yams::test::ScopedEnvVar cfgEnv{"YAMS_CONFIG", (tempDir / "config.toml").string()};
+    yams::test::ScopedEnvVar dataDirEnv{"YAMS_DATA_DIR", tempDir.string()};
 
-    EmbeddingService svc(nullptr, nullptr, tempDir);
+    auto policy = std::make_shared<daemon::ResolvedEmbeddingConfig>();
+    policy->runtime.backend = "simeon";
+
+    EmbeddingService svc(nullptr, nullptr, tempDir, policy);
     auto result = svc.generateEmbeddingsForDocuments({});
 
     REQUIRE_FALSE(result);
     CHECK(result.error().code == ErrorCode::InvalidState);
     CHECK_THAT(result.error().message, ContainsSubstring("Embedding dimension mismatch"));
     CHECK_THAT(result.error().message, ContainsSubstring("DB expects 1536"));
+}
+
+TEST_CASE("EmbeddingGenerator supports custom injected backend without mock env flags",
+          "[vector][embedding][generator][synthetic]") {
+    EmbeddingConfig cfg;
+    cfg.embedding_dim = 16;
+
+    EmbeddingGenerator generator(std::make_unique<SyntheticTestBackend>(16), cfg);
+    REQUIRE(generator.initialize());
+    CHECK(generator.isInitialized());
+    CHECK(generator.getBackendName() == "SyntheticTest");
+    CHECK(generator.getEmbeddingDimension() == 16);
+
+    auto emb = generator.generateEmbedding("hello");
+    REQUIRE(emb.size() == 16);
+    CHECK(emb[0] == 5.0f);
+
+    auto batch = generator.generateEmbeddings({"a", "abc"});
+    REQUIRE(batch.size() == 2);
+    CHECK(batch[0][0] == 1.0f);
+    CHECK(batch[1][0] == 3.0f);
+}
+
+TEST_CASE("DaemonBackend refuses initialization inside daemon process to prevent recursive IPC",
+          "[vector][embedding][daemon][synthetic]") {
+    yams::test::ScopedEnvVar inDaemon{"YAMS_IN_DAEMON", std::string{"1"}};
+
+    EmbeddingConfig cfg;
+    cfg.backend = EmbeddingConfig::Backend::Daemon;
+    cfg.daemon_auto_start = false;
+
+    EmbeddingGenerator generator(cfg);
+    CHECK_FALSE(generator.initialize());
+    CHECK_FALSE(generator.isInitialized());
 }
 
 TEST_CASE("Adaptive split recovers when only singleton batches succeed",

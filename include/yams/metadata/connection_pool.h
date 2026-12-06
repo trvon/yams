@@ -56,13 +56,14 @@ struct ConnectionPoolConfig {
  */
 enum class ConnectionPriority { Normal, High };
 
+class ConnectionPool;
+
 /**
  * @brief Database connection wrapper with metadata
  */
 class PooledConnection {
 public:
-    explicit PooledConnection(std::unique_ptr<Database> db,
-                              std::function<void(PooledConnection*)> returnFunc,
+    explicit PooledConnection(std::unique_ptr<Database> db, ConnectionPool* pool,
                               std::uint64_t generation = 0);
     ~PooledConnection();
 
@@ -114,7 +115,7 @@ private:
     friend class ConnectionPool; // Allow ConnectionPool to access private members
 
     std::unique_ptr<Database> db_;
-    std::function<void(PooledConnection*)> returnFunc_;
+    ConnectionPool* pool_ = nullptr;
     std::chrono::steady_clock::time_point lastAccessed_;
     std::chrono::steady_clock::time_point createdAt_{std::chrono::steady_clock::now()};
     std::chrono::steady_clock::time_point acquiredAt_{std::chrono::steady_clock::now()};
@@ -281,6 +282,8 @@ public:
     void refreshAll();
 
 private:
+    friend class PooledConnection;
+
     std::string dbPath_;
     ConnectionPoolConfig config_;
     // Always present so YAMS_TESTING does not change ConnectionPool's object layout.

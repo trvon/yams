@@ -382,19 +382,6 @@ private:
     static void writeVectorSentinel(const std::filesystem::path& dataDir, size_t dim) {
         vecutil::writeVectorSentinel(dataDir, dim);
     }
-    // ============ Config Helpers (delegating to extracted utilities) ============
-    static std::filesystem::path resolveConfigPath() { return yams::config::get_config_path(); }
-
-    // ConfigDims is now yams::config::DimensionConfig
-    using ConfigDims = yams::config::DimensionConfig;
-
-    static ConfigDims readConfigDims(const std::filesystem::path& cfg) {
-        return yams::config::read_dimension_config(cfg);
-    }
-
-    static bool writeOrReplaceConfigDims(const std::filesystem::path& cfg, size_t dim) {
-        return yams::config::write_dimension_config(cfg, dim);
-    }
 
     using R2KeychainStatus = doctor::R2ConfigStatus;
 
@@ -602,7 +589,7 @@ private:
         checkDaemon(cachedStatus);
         if (!daemon_up) {
             // Only local checks when daemon is unavailable
-            checkInstalledModels(cli_);
+            checkInstalledModels(cli_, cachedStatus);
             checkVec0Module(); // Check vec0 module even when daemon is down
             checkEmbeddingDimMismatch(cachedStatus);
             checkDbIntegrity();
@@ -611,7 +598,7 @@ private:
             checkRefCount();
             return;
         }
-        checkInstalledModels(cli_);
+        checkInstalledModels(cli_, cachedStatus);
         checkVec0Module(); // Check vec0 module availability and schema
         checkEmbeddingDimMismatch(cachedStatus);
         checkDbIntegrity();
@@ -634,10 +621,12 @@ private:
         renderDoctorLiveRepairProgress();
     }
 
-    static void checkInstalledModels(YamsCLI* cli) {
+    static void
+    checkInstalledModels(YamsCLI* cli,
+                         const std::optional<yams::daemon::StatusResponse>& cachedStatus) {
         doctor::DoctorContext ctx(cli);
         doctor::ModelCheck check;
-        auto result = check.execute(ctx);
+        auto result = check.execute(ctx, cachedStatus ? &cachedStatus.value() : nullptr);
         doctor::ModelCheck::render(std::cout, result);
     }
 
@@ -763,8 +752,6 @@ private:
     void runTune();
     // Tuning helpers
     Result<void> applyTuningBaseline(bool apply);
-    std::filesystem::path getConfigPath() const;
-    Result<void> writeConfigValue(const std::string& key, const std::string& value);
 };
 
 Result<void> DoctorCommand::runRecreateVectors() {
@@ -1118,15 +1105,6 @@ void DoctorCommand::registerCommand(CLI::App& app, YamsCLI* cli) {
     });
 }
 
-// --- TOML helpers (delegating to shared utilities) ---
-std::filesystem::path DoctorCommand::getConfigPath() const {
-    return yams::config::get_config_path();
-}
-
-Result<void> DoctorCommand::writeConfigValue(const std::string& key, const std::string& value) {
-    return writeConfigValueResult(getConfigPath(), key, value);
-}
-
 Result<void> DoctorCommand::applyTuningBaseline(bool apply) {
     doctor::DoctorContext::applyTuningBaseline(std::cout, apply);
     return Result<void>();
@@ -1206,255 +1184,15 @@ void DoctorCommand::printBenchmarkHistory() {
 }
 
 void DoctorCommand::runVectorsFix() {
-    namespace fs = std::filesystem;
     bool useJson = jsonOutput_ || (cli_ && cli_->getJsonOutput());
 
     if (!useJson) {
         printHeader("Vectors Database Check & Fix");
     }
 
-    if (!cli_) {
-        if (useJson) {
-            std::cout << R"({"error": "CLI context unavailable"})"
-                      << "\n";
-        } else {
-            std::cout << ui::status_error("CLI context unavailable") << "\n";
-        }
-        return;
-    }
-
-    fs::path vecDbPath = cli_->getDataPath() / "vectors.db";
-    fs::path configPath = resolveConfigPath();
-
-    // Step 1: Read DB dimension
-    std::optional<size_t> dbDim;
-    if (fs::exists(vecDbPath)) {
-        sqlite3* db = nullptr;
-        if (sqlite3_open(vecDbPath.string().c_str(), &db) == SQLITE_OK && db) {
-            // Try vectors table first (new schema with embedding_dim column)
-            const char* sql1 = "SELECT DISTINCT embedding_dim FROM vectors LIMIT 1";
-            sqlite3_stmt* stmt = nullptr;
-            if (sqlite3_prepare_v2(db, sql1, -1, &stmt, nullptr) == SQLITE_OK) {
-                if (sqlite3_step(stmt) == SQLITE_ROW) {
-                    dbDim = static_cast<size_t>(sqlite3_column_int(stmt, 0));
-                }
-                sqlite3_finalize(stmt);
-            }
-            // Fallback: try doc_embeddings (legacy vec0 schema)
-            if (!dbDim) {
-                const char* sql2 =
-                    "SELECT sql FROM sqlite_master WHERE name='doc_embeddings' LIMIT 1";
-                if (sqlite3_prepare_v2(db, sql2, -1, &stmt, nullptr) == SQLITE_OK) {
-                    if (sqlite3_step(stmt) == SQLITE_ROW) {
-                        const unsigned char* txt = sqlite3_column_text(stmt, 0);
-                        if (txt) {
-                            std::string ddl(reinterpret_cast<const char*>(txt));
-                            auto pos = ddl.find("float[");
-                            if (pos != std::string::npos) {
-                                auto end = ddl.find(']', pos);
-                                if (end != std::string::npos && end > pos + 6) {
-                                    std::string num = ddl.substr(pos + 6, end - (pos + 6));
-                                    try {
-                                        dbDim = static_cast<size_t>(std::stoul(num));
-                                    } catch (const std::exception& error) {
-                                        spdlog::debug("Unable to parse stored vector dimension: {}",
-                                                      error.what());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    sqlite3_finalize(stmt);
-                }
-            }
-            sqlite3_close(db);
-        }
-    }
-
-    if (!dbDim) {
-        if (useJson) {
-            std::cout
-                << R"({"status": "no_vectors", "message": "No vectors.db found or no vectors stored yet"})"
-                << "\n";
-        } else {
-            std::cout << ui::status_warning("No vectors.db found or no vectors stored yet.")
-                      << "\n";
-            std::cout << "Nothing to fix. Index some documents first with 'yams add'.\n";
-        }
-        return;
-    }
-
-    if (!useJson) {
-        std::cout << "DB stored dimension: " << *dbDim << "\n";
-    }
-
-    // Step 2: Find current model dimension
-    std::optional<size_t> modelDim;
-    std::string modelName;
-    fs::path modelsPath = cli_->getDataPath() / "models";
-
-    modelName = cli_->getResolvedEmbeddingConfig().preferredModel;
-
-    // If still no preference, find first installed model
-    if (modelName.empty()) {
-        std::error_code ec;
-        if (fs::exists(modelsPath, ec) && fs::is_directory(modelsPath, ec)) {
-            for (const auto& entry : fs::directory_iterator(modelsPath, ec)) {
-                if (!entry.is_directory())
-                    continue;
-                if (fs::exists(entry.path() / "model.onnx", ec)) {
-                    modelName = entry.path().filename().string();
-                    break;
-                }
-            }
-        }
-    }
-
-    // Determine model dimension: metadata first, then name heuristics (A2)
-    auto getModelDim = [&](const std::string& name) -> std::optional<size_t> {
-        auto dataPath = cli_ ? cli_->getDataPath() : yams::config::get_data_dir();
-        if (auto metaDim = vecutil::getModelDimensionFromMetadata(dataPath, name))
-            return metaDim;
-        return vecutil::getModelDimensionHeuristic(name);
-    };
-
-    if (!modelName.empty()) {
-        modelDim = getModelDim(modelName);
-        if (!useJson) {
-            std::cout << "Current model: " << modelName;
-            if (modelDim) {
-                std::cout << " (" << *modelDim << "-dim)";
-            }
-            std::cout << "\n";
-        }
-    }
-
-    // Step 3: Check for mismatch
-    if (modelDim && *modelDim == *dbDim) {
-        if (useJson) {
-            std::cout << "{\"status\": \"ok\", \"db_dim\": " << *dbDim << ", \"model\": \""
-                      << modelName << "\", \"model_dim\": " << *modelDim
-                      << ", \"mismatch\": false}\n";
-        } else {
-            std::cout << "\n"
-                      << ui::status_ok("No dimension mismatch. DB and model are aligned.") << "\n";
-        }
-        return;
-    }
-
-    if (!useJson) {
-        if (modelDim) {
-            std::cout << "\n" << ui::status_warning("Dimension mismatch detected:") << "\n";
-            std::cout << "  DB has: " << *dbDim << "-dim vectors\n";
-            std::cout << "  Model:  " << *modelDim << "-dim (" << modelName << ")\n\n";
-        } else {
-            std::cout << "\n"
-                      << ui::status_warning(
-                             "Could not determine model dimension. Checking installed models...")
-                      << "\n\n";
-        }
-    }
-
-    // Step 4: Find a model that matches DB dimension
-    std::string matchingModel;
-    std::error_code ec;
-    if (fs::exists(modelsPath, ec) && fs::is_directory(modelsPath, ec)) {
-        for (const auto& entry : fs::directory_iterator(modelsPath, ec)) {
-            if (!entry.is_directory())
-                continue;
-            if (!fs::exists(entry.path() / "model.onnx", ec))
-                continue;
-            std::string name = entry.path().filename().string();
-            auto dim = getModelDim(name);
-            if (dim && *dim == *dbDim) {
-                matchingModel = name;
-                break;
-            }
-        }
-    }
-
-    if (matchingModel.empty()) {
-        if (useJson) {
-            std::cout << "{\"status\": \"error\", \"db_dim\": " << *dbDim << ", \"model\": \""
-                      << modelName << "\"";
-            if (modelDim) {
-                std::cout << ", \"model_dim\": " << *modelDim;
-            }
-            std::cout << ", \"mismatch\": true, \"fixed\": false, \"error\": \"No installed model "
-                         "matches "
-                      << *dbDim << "-dim\"}\n";
-        } else {
-            std::cout << ui::status_error("No installed model matches " + std::to_string(*dbDim) +
-                                          "-dim")
-                      << "\n\n";
-            std::cout << "Options:\n";
-            if (*dbDim == 384) {
-                std::cout << "  1. Download optional matching ONNX model: yams model --download "
-                             "all-MiniLM-L6-v2\n";
-                std::cout << "  2. Recreate vectors with the default Simeon dimension (1024): "
-                             "yams doctor --recreate-vectors --dim 1024\n";
-            } else if (*dbDim == 768) {
-                std::cout << "  1. Download optional matching ONNX model: yams model --download "
-                             "nomic-embed-text-v1.5\n";
-                std::cout << "  2. Recreate vectors with the default Simeon dimension (1024): "
-                             "yams doctor --recreate-vectors --dim 1024\n";
-            } else {
-                std::cout << "  1. Download an optional model that produces " << *dbDim
-                          << "-dim embeddings\n";
-                std::cout << "  2. Recreate vectors with the default Simeon dimension (1024): "
-                             "yams doctor --recreate-vectors --dim 1024\n";
-            }
-            std::cout << "  3. Recreate vectors with current model: yams doctor --recreate-vectors";
-            if (modelDim) {
-                std::cout << " --dim " << *modelDim;
-            }
-            std::cout << "\n";
-        }
-        return;
-    }
-
-    // Step 5: Fix config to use matching model
-    if (!useJson) {
-        std::cout << ui::status_ok("Found matching model: " + matchingModel) << "\n\n";
-        std::cout << "Updating config to use " << matchingModel << "...\n";
-    }
-
-    // Update config file using proper dimension+model config APIs (A3)
-    try {
-        // Write all three dimension keys consistently
-        writeOrReplaceConfigDims(configPath, *dbDim);
-
-        // Write model preference
-        auto writeModel = writeConfigValue("embeddings.preferred_model", matchingModel);
-        if (!writeModel) {
-            throw std::runtime_error(writeModel.error().message);
-        }
-    } catch (const std::exception& e) {
-        if (useJson) {
-            std::cout << "{\"status\": \"error\", \"error\": \"Failed to update config: "
-                      << e.what() << "\"}\n";
-        } else {
-            std::cout << ui::status_error("Failed to update config: " + std::string(e.what()))
-                      << "\n";
-        }
-        return;
-    }
-
-    if (useJson) {
-        std::cout << "{\"status\": \"fixed\", \"db_dim\": " << *dbDim << ", \"previous_model\": \""
-                  << modelName << "\"";
-        if (modelDim) {
-            std::cout << ", \"previous_model_dim\": " << *modelDim;
-        }
-        std::cout << ", \"new_model\": \"" << matchingModel << "\", \"new_model_dim\": " << *dbDim
-                  << ", \"config_path\": \"" << configPath.string() << "\"}\n";
-    } else {
-        std::cout << "\n" << ui::status_ok("Config updated: " + configPath.string()) << "\n";
-        std::cout << "  embeddings.preferred_model = \"" << matchingModel << "\"\n";
-        std::cout << "  embeddings.embedding_dim = " << *dbDim << "\n";
-        std::cout << "  vector_database.embedding_dim = " << *dbDim << "\n";
-        std::cout << "  vector_index.dimension = " << *dbDim << "\n\n";
-        std::cout << "Restart daemon to apply: yams daemon restart\n";
-    }
+    doctor::DoctorContext ctx(cli_);
+    doctor::VectorFixRepair repair(cli_);
+    const auto result = repair.execute(ctx);
+    doctor::VectorFixRepair::render(std::cout, result, useJson);
 }
 } // namespace yams::cli

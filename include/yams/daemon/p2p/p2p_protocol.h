@@ -3,6 +3,7 @@
 #pragma once
 
 // pi-lens-ignore: fatal error
+#include <yams/common/transparent_hash.h>
 #include <yams/core/types.h>
 #include <yams/daemon/p2p/p2p_transport.h>
 #include <yams/memory_sync/memory_sync.h>
@@ -62,8 +63,8 @@ public:
 
 private:
     mutable std::mutex mutex_;
-    std::map<std::string, std::string> pins_;
-    std::set<std::string> operatorPinnedNodes_;
+    yams::common::StringHashMap<std::string> pins_;
+    yams::common::StringHashSet operatorPinnedNodes_;
 };
 
 struct PeerHandshakeConfig {

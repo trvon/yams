@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <yams/core/types.h>
 
 // Forward declarations
@@ -54,6 +55,44 @@ std::optional<size_t> getModelDimensionFromMetadata(const std::filesystem::path&
 /// @return Dimension if recognized, nullopt otherwise
 std::optional<size_t> getModelDimensionHeuristic(const std::string& modelName);
 
+/// Normalize an embedding backend label from config or daemon status into canonical
+/// names ("simeon", "onnxruntime", "auto", "daemon", etc.).
+std::string normalizeEmbeddingBackend(std::string_view raw);
+
+/// Return true if a stored vectors.model_id or model name belongs to the Simeon embedding space.
+bool isSimeonSpaceIdentity(std::string_view identity);
+
+/// Return true if a stored vectors.model_id is compatible with the given ONNX model name.
+bool modelSpaceMatchesOnnxModel(std::string_view storedModelId, std::string_view modelName);
+
+/// Resolved target dimension and coordinate-space identity for an active Simeon encoder profile.
+struct SimeonProfileTarget {
+    size_t dimension{1024};
+    std::string profileName{"simeon-default"}; // e.g. "simeon-v1-384", "static", "simeon-default"
+    std::string spaceIdentity;                 // e.g. "simeon-v1-384", "simeon-config-v1:...", ...
+    std::string dimSource{
+        "simeon_default"}; // e.g. "simeon_profile(simeon-v1-384)", "simeon_default"
+};
+
+/// Resolve the effective Simeon encoder profile dimension and coordinate-space identity from an
+/// explicit config file (plus Simeon environment overrides), matching
+/// SimeonBackend::resolveEncoder.
+SimeonProfileTarget resolveSimeonProfileTarget(const std::filesystem::path& configPath,
+                                               std::optional<size_t> configuredDim = std::nullopt);
+
+/// Discover the first installed ONNX model under <dataDir>/models/*/model.onnx (sorted).
+std::optional<std::string> discoverFirstOnnxModel(const std::filesystem::path& dataDir);
+
+/// Read-only probe returning the first non-empty stored vectors.model_id in vectors.db, if any.
+std::optional<std::string> peekEmbeddingSpaceFromDb(const std::filesystem::path& dbPath);
+
+/// Read-only probe of vectors.db for any stored vectors.model_id incompatible with the
+/// active backend, preferred model, and (when Simeon) expected coordinate-space identity.
+std::optional<std::string>
+detectForeignEmbeddingSpace(const std::filesystem::path& dbPath, const std::string& backend,
+                            const std::string& preferredModel,
+                            const std::string& expectedSimeonSpaceIdentity = "");
+
 // ============================================================================
 // Vec0 Module and Schema Validation
 // ============================================================================
@@ -62,9 +101,10 @@ std::optional<size_t> getModelDimensionHeuristic(const std::string& modelName);
 struct SchemaValidation {
     bool exists{false};              // Does the DB file exist?
     bool vec0Available{false};       // Is vec0 module loaded?
-    bool schemaValid{false};         // Is doc_embeddings table valid?
-    bool usesVec0{false};            // Does schema use vec0 virtual table?
-    std::optional<size_t> dimension; // Extracted dimension from schema
+    bool schemaValid{false};         // Is vectors (V2+) or doc_embeddings (V1) schema valid?
+    bool usesVec0{false};            // Does schema have a vec0 virtual table?
+    bool hasVectorsTable{false};     // Modern V2+ `vectors` table present?
+    std::optional<size_t> dimension; // Extracted dimension from schema/data
     std::string ddl;                 // Raw DDL for debugging
     std::string error;               // Error message if any
 };

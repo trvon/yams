@@ -1,5 +1,6 @@
 #include "storage_key.h"
 
+#include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 #include <yams/common/fs_utils.h>
 #include <yams/compat/thread_stop_compat.h>
@@ -9,13 +10,6 @@
 #include <yams/core/atomic_utils.h>
 #include <yams/crypto/hasher.h>
 #include <yams/storage/storage_engine.h>
-#if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
-#include <format>
-namespace yamsfmt = std;
-#else
-#include <spdlog/fmt/fmt.h>
-namespace yamsfmt = fmt;
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -455,12 +449,12 @@ struct StorageEngine::Impl {
         std::error_code ec;
         if (!yams::common::ensureDirectories(config.basePath / "objects", ec)) {
             throw std::runtime_error(
-                yamsfmt::format("Failed to create storage directory: {}", ec.message()));
+                fmt::format("Failed to create storage directory: {}", ec.message()));
         }
 
         if (!yams::common::ensureDirectories(config.basePath / "temp", ec)) {
             throw std::runtime_error(
-                yamsfmt::format("Failed to create temp directory: {}", ec.message()));
+                fmt::format("Failed to create temp directory: {}", ec.message()));
         }
     }
 };
@@ -512,8 +506,7 @@ std::filesystem::path StorageEngine::getTempPath() const {
     // retry with cache invalidation if open() later reports ENOENT.
     std::error_code ec;
     if (!pImpl->ensureDirCached(pImpl->config.basePath / "temp", ec)) {
-        throw std::runtime_error(
-            yamsfmt::format("Failed to create temp directory: {}", ec.message()));
+        throw std::runtime_error(fmt::format("Failed to create temp directory: {}", ec.message()));
     }
 
     // Generate random temp filename using pre-computed hex table
@@ -1388,7 +1381,7 @@ AtomicFileWriter::generateTempName(const std::filesystem::path& target) const {
     constexpr int RAND_ID_MIN = 1000;
     constexpr int RAND_ID_MAX = 9999;
     std::uniform_int_distribution<> dist(RAND_ID_MIN, RAND_ID_MAX);
-    return {yamsfmt::format("{}.tmp.{}.{}", target.string(), timestamp, dist(gen))};
+    return {fmt::format("{}.tmp.{}.{}", target.string(), timestamp, dist(gen))};
 }
 
 auto AtomicFileWriter::writeImpl(const std::filesystem::path& path, std::span<const std::byte> data)

@@ -652,6 +652,13 @@ ServiceManager::ServiceManager(const DaemonConfig& config, StateComponent& state
             checkpointConfig.vector_index_insert_threshold =
                 TuneAdvisor::checkpointInsertThreshold();
             checkpointConfig.data_dir = config_.dataDir;
+            // Phase 3.6 stops CheckpointManager while IngestService, PostIngestQueue,
+            // WriteCoordinator, SearchEngine, and WorkCoordinator still hold active DB
+            // connections; a TRUNCATE checkpoint here contends with live readers/writers and can
+            // stall shutdown until SIGKILL. DatabaseManager::shutdown() performs the sole
+            // quiesced PRAGMA wal_checkpoint(TRUNCATE) after draining all pools and then
+            // publishes the clean-shutdown integrity stamp.
+            checkpointConfig.checkpoint_wal_on_stop = false;
 
             CheckpointManager::Dependencies checkpointDeps;
             checkpointDeps.vectorSystemManager = vectorSystemManager_.get();

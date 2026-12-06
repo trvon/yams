@@ -5,29 +5,22 @@
 #include <yams/vector/embedding_generator.h>
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
-#include <future>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <utility>
 
 #include <spdlog/spdlog.h>
-#include <boost/asio/any_io_executor.hpp>
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/detached.hpp>
 
 #include <yams/common/utf8_utils.h>
 #include <yams/config/config_helpers.h>
+#include <yams/daemon/client/await_result_sync.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/client/global_io_context.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
-#include <yams/ml/provider.h>
 #include <yams/profiling.h>
 
 namespace yams::vector {
@@ -38,58 +31,6 @@ class DaemonBackend;
  * DaemonBackend - Daemon IPC backend
  * Communicates with the daemon service for embedding generation
  */
-// Local awaitable bridge (build-only) to await daemon calls without legacy async_bridge.
-// Callers must ensure the supplied awaitable factory owns any state it touches because the
-// spawned coroutine may outlive the timeout return path.
-template <typename T, typename MakeAwaitable>
-static yams::Result<T> await_with_timeout(MakeAwaitable&& make, std::chrono::milliseconds timeout) {
-    auto shared_promise = std::make_shared<std::promise<yams::Result<T>>>();
-    auto fut = shared_promise->get_future();
-    auto completed = std::make_shared<std::atomic<bool>>(false);
-
-    boost::asio::co_spawn(
-        yams::daemon::GlobalIOContext::global_executor(),
-        [state = shared_promise, completed,
-         maker = std::forward<MakeAwaitable>(make)]() mutable -> boost::asio::awaitable<void> {
-            try {
-                auto result = co_await maker();
-                if (!completed->exchange(true)) {
-                    state->set_value(std::move(result));
-                }
-            } catch (const std::exception& ex) {
-                if (!completed->exchange(true)) {
-                    state->set_value(yams::Error{yams::ErrorCode::Unknown,
-                                                 std::string("await exception: ") + ex.what()});
-                }
-            } catch (...) {
-                if (!completed->exchange(true)) {
-                    state->set_value(yams::Error{yams::ErrorCode::Unknown, "await exception"});
-                }
-            }
-            co_return;
-        },
-        boost::asio::detached);
-
-    if (timeout.count() > 0) {
-        const auto status = fut.wait_for(timeout);
-        if (status != std::future_status::ready) {
-            if (!completed->exchange(true)) {
-                try {
-                    shared_promise->set_value(
-                        yams::Error{yams::ErrorCode::Timeout, "await timeout"});
-                } catch (...) {
-                    spdlog::debug("await_with_timeout: promise already satisfied during timeout");
-                }
-            }
-            return yams::Error{yams::ErrorCode::Timeout, "await timeout"};
-        }
-    } else {
-        fut.wait();
-    }
-
-    return fut.get();
-}
-
 class DaemonBackend : public IEmbeddingBackend {
 public:
     explicit DaemonBackend(const EmbeddingConfig& config) : config_(config), initialized_(false) {}
@@ -102,39 +43,16 @@ public:
         }
 
         try {
-            // If running inside the daemon process, prefer an in-process embedding provider to
-            // avoid recursive IPC calls back into the daemon.
+            // Daemon-internal callers must use the in-process model provider directly rather
+            // than opening a recursive IPC client back into the same daemon process.
             if (yams::config::read_env_bool("YAMS_IN_DAEMON").valueOr(false)) {
-                // In synthetic/unit tests we intentionally force a deterministic mock provider
-                // while running in-daemon mode.
-                bool useMockProvider = false;
-#if defined(YAMS_TESTING) || defined(YAMS_TEST_PROVIDER_CONTROLS)
-                useMockProvider =
-                    yams::config::read_env_bool("YAMS_USE_MOCK_PROVIDER").valueOr(false);
-#endif
-                fallback_provider_ = useMockProvider ? yams::ml::createEmbeddingProvider("Mock")
-                                                     : yams::ml::createEmbeddingProvider();
-                if (fallback_provider_ && fallback_provider_->isAvailable()) {
-                    auto initRes = fallback_provider_->initialize();
-                    if (!initRes) {
-                        spdlog::warn("DaemonBackend fallback provider init failed: {}",
-                                     initRes.error().message);
-                        fallback_provider_.reset();
-                    } else {
-                        fallback_initialized_ = true;
-                        cached_dim_ = fallback_provider_->getEmbeddingDimension();
-                        cached_seq_len_ = fallback_provider_->getMaxSequenceLength();
-                        initialized_ = true;
-                        spdlog::info("DaemonBackend using in-process embedding provider '{}'",
-                                     fallback_provider_->getProviderName());
-                        return true;
-                    }
-                } else {
-                    fallback_provider_.reset();
-                    spdlog::warn("DaemonBackend could not obtain in-process embedding "
-                                 "provider; falling back to IPC backend");
-                }
+                in_daemon_blocked_ = true;
+                spdlog::error("DaemonBackend cannot initialize inside the daemon process; "
+                              "daemon-internal callers must use the in-process model provider "
+                              "directly (never recursive IPC)");
+                return false;
             }
+            in_daemon_blocked_ = false;
 
             // Configure daemon client with socket/auto-start from config
             daemon::ClientConfig dcfg;
@@ -153,8 +71,10 @@ public:
             // Verify daemon is responsive via DaemonClient, then request model preload (non-fatal
             // on error)
             auto daemonClient = daemon_client_;
-            auto st = await_with_timeout<yams::daemon::StatusResponse>(
-                [daemonClient]() { return daemonClient->status(); }, std::chrono::seconds(5));
+            auto st = yams::daemon::detail::awaitResultSync<yams::daemon::StatusResponse>(
+                yams::daemon::GlobalIOContext::global_executor(),
+                [daemonClient]() { return daemonClient->status(); }, std::chrono::seconds(5),
+                "DaemonBackend status probe");
             if (!st) {
                 // Downgrade to debug to avoid noisy warnings during CLI init paths.
                 // Search will gracefully fall back when daemon is unavailable/slow.
@@ -206,9 +126,11 @@ public:
                         daemon::LoadModelRequest req;
                         req.modelName = config_.model_name;
                         req.preload = true;
-                        auto lm = await_with_timeout<yams::daemon::ModelLoadResponse>(
-                            [daemonClient, req]() { return daemonClient->loadModel(req); },
-                            preload_timeout);
+                        auto lm =
+                            yams::daemon::detail::awaitResultSync<yams::daemon::ModelLoadResponse>(
+                                yams::daemon::GlobalIOContext::global_executor(),
+                                [daemonClient, req]() { return daemonClient->loadModel(req); },
+                                preload_timeout, "DaemonBackend model preload");
                         if (!lm) {
                             spdlog::debug("Preload model in daemon did not complete: {}",
                                           lm.error().message);
@@ -233,15 +155,7 @@ public:
             daemon_client_->disconnect();
             daemon_client_.reset();
         }
-        if (fallback_provider_) {
-            try {
-                fallback_provider_->shutdown();
-            } catch (...) {
-                spdlog::debug("DaemonBackend: fallback provider shutdown raised exception");
-            }
-            fallback_provider_.reset();
-        }
-        fallback_initialized_ = false;
+        in_daemon_blocked_ = false;
         initialized_ = false;
         stats_ = GenerationStats{};
     }
@@ -249,26 +163,16 @@ public:
     bool isInitialized() const override {
         if (!initialized_)
             return false;
-        if (fallback_initialized_ && fallback_provider_)
-            return true;
         return daemon_client_ && daemon_client_->isConnected();
     }
 
     Result<std::vector<float>> generateEmbedding(const std::string& text) override {
         YAMS_ZONE_SCOPED_N("DaemonBackend::generateEmbedding");
 
-        if (fallback_initialized_ && fallback_provider_) {
-            auto start = std::chrono::high_resolution_clock::now();
-            auto res = fallback_provider_->generateEmbedding(text);
-            if (!res) {
-                return Error{ErrorCode::InternalError, res.error().message};
-            }
-            auto end = std::chrono::high_resolution_clock::now();
-            cached_dim_ = fallback_provider_->getEmbeddingDimension();
-            cached_seq_len_ = fallback_provider_->getMaxSequenceLength();
-            auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
-            updateStats(1, text.length() / 4, duration);
-            return res.value();
+        if (in_daemon_blocked_) {
+            return Error{ErrorCode::InvalidState,
+                         "DaemonBackend cannot be used inside the daemon process; daemon-internal "
+                         "callers must use the in-process model provider directly"};
         }
 
         if (!isInitialized()) {
@@ -284,9 +188,10 @@ public:
             req.normalize = config_.normalize_embeddings;
 
             auto daemonClient = daemon_client_;
-            auto result = await_with_timeout<yams::daemon::EmbeddingResponse>(
+            auto result = yams::daemon::detail::awaitResultSync<yams::daemon::EmbeddingResponse>(
+                yams::daemon::GlobalIOContext::global_executor(),
                 [daemonClient, req]() { return daemonClient->generateEmbedding(req); },
-                config_.daemon_timeout);
+                config_.daemon_timeout, "DaemonBackend generateEmbedding");
             if (!result) {
                 return Error{ErrorCode::NetworkError, result.error().message};
             }
@@ -314,25 +219,10 @@ public:
     generateEmbeddings(std::span<const std::string> texts) override {
         YAMS_EMBEDDING_ZONE_BATCH(texts.size());
 
-        if (fallback_initialized_ && fallback_provider_) {
-            auto start = std::chrono::high_resolution_clock::now();
-            std::vector<std::string> batch(texts.begin(), texts.end());
-            auto res = fallback_provider_->generateBatchEmbeddings(batch);
-            if (!res) {
-                return Error{ErrorCode::InternalError, res.error().message};
-            }
-            auto end = std::chrono::high_resolution_clock::now();
-            cached_dim_ = fallback_provider_->getEmbeddingDimension();
-            cached_seq_len_ = fallback_provider_->getMaxSequenceLength();
-            size_t total_chars = 0;
-            for (const auto& text : texts) {
-                total_chars += text.length();
-            }
-            auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
-            updateStats(texts.size(), total_chars / 4, duration);
-            stats_.total_batches++;
-            stats_.batch_count++;
-            return res.value();
+        if (in_daemon_blocked_) {
+            return Error{ErrorCode::InvalidState,
+                         "DaemonBackend cannot be used inside the daemon process; daemon-internal "
+                         "callers must use the in-process model provider directly"};
         }
 
         if (!isInitialized()) {
@@ -372,16 +262,21 @@ public:
                 req.batchSize = currentBatchSize;
                 auto daemonClient = daemon_client_;
                 yams::Result<yams::daemon::BatchEmbeddingResponse> result =
-                    useStreaming ? await_with_timeout<yams::daemon::BatchEmbeddingResponse>(
-                                       [daemonClient, req]() {
-                                           return daemonClient->streamingBatchEmbeddings(req);
-                                       },
-                                       config_.daemon_timeout)
-                                 : await_with_timeout<yams::daemon::BatchEmbeddingResponse>(
-                                       [daemonClient, req]() {
-                                           return daemonClient->generateBatchEmbeddings(req);
-                                       },
-                                       config_.daemon_timeout);
+                    useStreaming
+                        ? yams::daemon::detail::awaitResultSync<
+                              yams::daemon::BatchEmbeddingResponse>(
+                              yams::daemon::GlobalIOContext::global_executor(),
+                              [daemonClient, req]() {
+                                  return daemonClient->streamingBatchEmbeddings(req);
+                              },
+                              config_.daemon_timeout, "DaemonBackend streamingBatchEmbeddings")
+                        : yams::daemon::detail::awaitResultSync<
+                              yams::daemon::BatchEmbeddingResponse>(
+                              yams::daemon::GlobalIOContext::global_executor(),
+                              [daemonClient, req]() {
+                                  return daemonClient->generateBatchEmbeddings(req);
+                              },
+                              config_.daemon_timeout, "DaemonBackend generateBatchEmbeddings");
                 if (result) {
                     maybeResponse = result.value();
                     break;
@@ -443,28 +338,18 @@ public:
     size_t getEmbeddingDimension() const override {
         if (cached_dim_ > 0)
             return cached_dim_;
-        if (fallback_initialized_ && fallback_provider_) {
-            return fallback_provider_->getEmbeddingDimension();
-        }
         return config_.embedding_dim;
     }
 
     size_t getMaxSequenceLength() const override {
         if (cached_seq_len_ > 0)
             return cached_seq_len_;
-        if (fallback_initialized_ && fallback_provider_) {
-            return fallback_provider_->getMaxSequenceLength();
-        }
         return config_.max_sequence_length;
     }
 
     std::string getBackendName() const override { return "Daemon"; }
 
-    bool isAvailable() const override {
-        if (fallback_initialized_ && fallback_provider_)
-            return true;
-        return daemon_client_ && daemon_client_->isConnected();
-    }
+    bool isAvailable() const override { return daemon_client_ && daemon_client_->isConnected(); }
 
     GenerationStats getStats() const override { return stats_; }
     void resetStats() override {
@@ -495,8 +380,7 @@ private:
 
     EmbeddingConfig config_;
     std::shared_ptr<daemon::DaemonClient> daemon_client_;
-    std::unique_ptr<yams::ml::IEmbeddingProvider> fallback_provider_;
-    bool fallback_initialized_{false};
+    bool in_daemon_blocked_{false};
     bool initialized_;
     GenerationStats stats_;
     mutable size_t cached_dim_ = 0;

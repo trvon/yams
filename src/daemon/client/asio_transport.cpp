@@ -36,7 +36,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
-#include <yams/core/format.h>
+#include <yams/common/format.h>
 
 #ifndef _WIN32
 #include <fcntl.h>

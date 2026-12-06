@@ -4,7 +4,6 @@
 #include <yams/plugins/object_storage.h>
 #include <yams/storage/s3_signer.h>
 #include <yams/storage/storage_backend.h>
-#include <yams/storage/storage_backend_extended.h>
 
 extern "C" {
 #include <yams/plugins/abi.h>
@@ -26,7 +25,6 @@ extern "C" {
 #include <limits>
 #include <mutex>
 #include <regex>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -135,7 +133,7 @@ static Result<S3Url> parseS3Url(const std::string& url) {
     return out;
 }
 
-class S3Backend : public IStorageBackendExtended {
+class S3Backend : public IStorageBackend {
 public:
     S3Backend() = default;
     ~S3Backend() override = default;
@@ -472,28 +470,9 @@ public:
     bool isRemote() const override { return true; }
     Result<void> flush() override { return {}; }
 
-    // IStorageBackendExtended (multipart)
-    Result<std::string>
-    initiateMultipartUpload(std::string_view key,
-                            const std::unordered_map<std::string, std::string>& metadata) override;
-
-    Result<std::string> uploadPart(std::string_view key, const std::string& uploadId,
-                                   int partNumber, std::span<const std::byte> data,
-                                   const std::string& checksum) override;
-
-    Result<void>
-    completeMultipartUpload(std::string_view key, const std::string& uploadId,
-                            const std::vector<std::pair<int, std::string>>& parts) override;
-
-    Result<void> abortMultipartUpload(std::string_view key, const std::string& uploadId) override;
-
-    Result<std::string> calculateChecksum(std::span<const std::byte> data,
-                                          const std::string& algorithm) override;
-
-    Result<bool> verifyChecksum(std::string_view key, const std::string& expectedChecksum,
-                                const std::string& algorithm) override;
-
 private:
+    static Result<std::string> calculateChecksum(std::span<const std::byte> data,
+                                                 const std::string& algorithm);
     static int transferProgress(void* context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
         const auto* backend = static_cast<const S3Backend*>(context);
         return backend->cancelled_.load(std::memory_order_acquire) ? 1 : 0;
@@ -527,187 +506,6 @@ private:
     }
 };
 
-// Out-of-class definitions for multipart and checksum methods
-
-Result<std::string> S3Backend::initiateMultipartUpload(
-    std::string_view key, const std::unordered_map<std::string, std::string>& /*metadata*/) {
-    // Minimal: ignore metadata; perform POST ?uploads
-    std::string url = buildObjectUrl(key) + "?uploads=";
-    CURL* curl = curl_easy_init();
-    if (!curl)
-        return Error{ErrorCode::Unknown, "curl init failed"};
-    std::vector<uint8_t> buf;
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "POST");
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)config_.requestTimeout);
-    std::vector<std::pair<std::string, std::string>> extra;
-    if (!config_.storageClass.empty())
-        extra.emplace_back("x-amz-storage-class", config_.storageClass);
-    if (!config_.sseKmsKeyId.empty()) {
-        extra.emplace_back("x-amz-server-side-encryption", "aws:kms");
-        extra.emplace_back("x-amz-server-side-encryption-aws-kms-key-id", config_.sseKmsKeyId);
-    }
-    auto hdrsRes = S3Signer::signRequest(curl, config_, "POST", url, {}, extra);
-    if (!hdrsRes) {
-        curl_easy_cleanup(curl);
-        return hdrsRes.error();
-    }
-    struct curl_slist* headers = hdrsRes.value();
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    CURLcode res = curl_easy_perform(curl);
-    long code = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-    if (res != CURLE_OK)
-        return Error{ErrorCode::NetworkError, curl_easy_strerror(res)};
-    if (code >= 400)
-        return Error{ErrorCode::NetworkError, "HTTP " + std::to_string(code)};
-    std::string xml(buf.begin(), buf.end());
-    std::smatch m;
-    std::regex re(R"(<UploadId>([^<]+)</UploadId>)");
-    if (std::regex_search(xml, m, re)) {
-        return m[1].str();
-    }
-    return Error{ErrorCode::Unknown, "UploadId not found"};
-}
-
-Result<std::string> S3Backend::uploadPart(std::string_view key, const std::string& uploadId,
-                                          int partNumber, std::span<const std::byte> data,
-                                          const std::string& /*checksum*/) {
-    // PUT ?partNumber=&uploadId=
-    std::string url = buildObjectUrl(key) + "?partNumber=" + std::to_string(partNumber) +
-                      "&uploadId=" + percentEncodeRfc3986(uploadId, false);
-    CURL* curl = curl_easy_init();
-    if (!curl)
-        return Error{ErrorCode::Unknown, "curl init failed"};
-    ReadData rd{data.data(), data.size(), 0};
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
-    curl_easy_setopt(curl, CURLOPT_READFUNCTION, readCb);
-    curl_easy_setopt(curl, CURLOPT_READDATA, &rd);
-    curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(data.size()));
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)config_.requestTimeout);
-    std::string etag;
-    auto headerCb = +[](char* buffer, size_t size, size_t nitems, void* userdata) -> size_t {
-        size_t total = size * nitems;
-        auto* p = static_cast<std::string*>(userdata);
-        std::string_view hv(buffer, total);
-        if (hv.rfind("ETag:", 0) == 0 || hv.rfind("Etag:", 0) == 0) {
-            auto pos = hv.find(':');
-            if (pos != std::string_view::npos) {
-                std::string val(hv.substr(pos + 1));
-                // trim
-                auto start = val.find_first_not_of(" \t\r\n");
-                auto end = val.find_last_not_of(" \t\r\n");
-                if (start != std::string::npos && end != std::string::npos) {
-                    val = val.substr(start, end - start + 1);
-                }
-                *p = val;
-            }
-        }
-        return total;
-    };
-    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerCb);
-    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &etag);
-
-    auto hdrsRes = S3Signer::signRequest(curl, config_, "PUT", url, data);
-    if (!hdrsRes) {
-        curl_easy_cleanup(curl);
-        return hdrsRes.error();
-    }
-    struct curl_slist* headers = hdrsRes.value();
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    CURLcode res = curl_easy_perform(curl);
-    long code = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-    if (res != CURLE_OK)
-        return Error{ErrorCode::NetworkError, curl_easy_strerror(res)};
-    if (code >= 400)
-        return Error{ErrorCode::NetworkError, "HTTP " + std::to_string(code)};
-    if (etag.empty())
-        return Error{ErrorCode::Unknown, "Missing ETag for uploaded part"};
-    return etag;
-}
-
-Result<void>
-S3Backend::completeMultipartUpload(std::string_view key, const std::string& uploadId,
-                                   const std::vector<std::pair<int, std::string>>& parts) {
-    // POST ?uploadId= with XML body
-    std::ostringstream xml;
-    xml << "<CompleteMultipartUpload>";
-    for (const auto& p : parts) {
-        xml << "<Part><PartNumber>" << p.first << "</PartNumber><ETag>" << p.second
-            << "</ETag></Part>";
-    }
-    xml << "</CompleteMultipartUpload>";
-    std::string body = xml.str();
-
-    std::string url = buildObjectUrl(key) + "?uploadId=" + percentEncodeRfc3986(uploadId, false);
-    CURL* curl = curl_easy_init();
-    if (!curl)
-        return Error{ErrorCode::Unknown, "curl init failed"};
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "POST");
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)body.size());
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)config_.requestTimeout);
-
-    // Note: signRequest over body payload; include Content-Type for signing
-    auto payload =
-        std::span<const std::byte>(reinterpret_cast<const std::byte*>(body.data()), body.size());
-    std::vector<std::pair<std::string, std::string>> extra{{"content-type", "application/xml"}};
-    auto hdrsRes = S3Signer::signRequest(curl, config_, "POST", url, payload, extra);
-    if (!hdrsRes) {
-        curl_easy_cleanup(curl);
-        return hdrsRes.error();
-    }
-    struct curl_slist* headers = hdrsRes.value();
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-
-    CURLcode res = curl_easy_perform(curl);
-    long code = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-    if (res != CURLE_OK)
-        return Error{ErrorCode::NetworkError, curl_easy_strerror(res)};
-    if (code >= 400)
-        return Error{ErrorCode::NetworkError, "HTTP " + std::to_string(code)};
-    return {};
-}
-
-Result<void> S3Backend::abortMultipartUpload(std::string_view key, const std::string& uploadId) {
-    std::string url = buildObjectUrl(key) + "?uploadId=" + percentEncodeRfc3986(uploadId, false);
-    CURL* curl = curl_easy_init();
-    if (!curl)
-        return Error{ErrorCode::Unknown, "curl init failed"};
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)config_.requestTimeout);
-    auto hdrsRes = S3Signer::signRequest(curl, config_, "DELETE", url, {});
-    if (!hdrsRes) {
-        curl_easy_cleanup(curl);
-        return hdrsRes.error();
-    }
-    struct curl_slist* headers = hdrsRes.value();
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    CURLcode res = curl_easy_perform(curl);
-    long code = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-    if (res != CURLE_OK)
-        return Error{ErrorCode::NetworkError, curl_easy_strerror(res)};
-    if (code >= 400)
-        return Error{ErrorCode::NetworkError, "HTTP " + std::to_string(code)};
-    return {};
-}
-
 Result<std::string> S3Backend::calculateChecksum(std::span<const std::byte> data,
                                                  const std::string& algorithm) {
     if (algorithm == "sha256") {
@@ -717,20 +515,6 @@ Result<std::string> S3Backend::calculateChecksum(std::span<const std::byte> data
         return hasher->finalize();
     }
     return Error{ErrorCode::NotImplemented, "Unsupported checksum algorithm"};
-}
-
-Result<bool> S3Backend::verifyChecksum(std::string_view key, const std::string& expectedChecksum,
-                                       const std::string& algorithm) {
-    if (algorithm != "sha256")
-        return Error{ErrorCode::NotImplemented, "verifyChecksum only supports sha256"};
-    auto dataRes = retrieve(key);
-    if (!dataRes)
-        return dataRes.error();
-    auto hex = calculateChecksum(
-        std::span<const std::byte>(dataRes.value().data(), dataRes.value().size()), "sha256");
-    if (!hex)
-        return hex.error();
-    return hex.value() == expectedChecksum;
 }
 
 } // namespace

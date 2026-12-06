@@ -23,6 +23,7 @@
 #include <yams/config/config_helpers.h>
 #include <yams/core/assert.hpp>
 #include <yams/core/atomic_utils.h>
+#include <yams/core/cpp23_features.hpp>
 #include <yams/core/uuid.h>
 #include <yams/daemon/async_batcher.h>
 #include <yams/daemon/components/ConfigResolver.h>
@@ -158,7 +159,8 @@ std::size_t PostIngestQueue::maxExtractionConcurrent() {
 
 std::size_t PostIngestQueue::maxKgConcurrent() {
     const uint32_t mask = TuneAdvisor::postIngestStageActiveMask();
-    if ((mask & (1u << static_cast<uint8_t>(TuneAdvisor::PostIngestStage::KnowledgeGraph))) == 0u) {
+    if ((mask & (1u << yams::features::to_underlying(
+                     TuneAdvisor::PostIngestStage::KnowledgeGraph))) == 0u) {
         return 0;
     }
     // Guarantee forward progress for active KG pollers on low-budget (1-2 core) hosts;
@@ -168,7 +170,8 @@ std::size_t PostIngestQueue::maxKgConcurrent() {
 
 std::size_t PostIngestQueue::maxEntityConcurrent() {
     const uint32_t mask = TuneAdvisor::postIngestStageActiveMask();
-    if ((mask & (1u << static_cast<uint8_t>(TuneAdvisor::PostIngestStage::Entity))) == 0u) {
+    if ((mask & (1u << yams::features::to_underlying(TuneAdvisor::PostIngestStage::Entity))) ==
+        0u) {
         return 0;
     }
     return std::max<std::size_t>(1u, static_cast<std::size_t>(TuneAdvisor::postEntityConcurrent()));
@@ -176,7 +179,7 @@ std::size_t PostIngestQueue::maxEntityConcurrent() {
 
 std::size_t PostIngestQueue::maxTitleConcurrent() {
     const uint32_t mask = TuneAdvisor::postIngestStageActiveMask();
-    if ((mask & (1u << static_cast<uint8_t>(TuneAdvisor::PostIngestStage::Title))) == 0u) {
+    if ((mask & (1u << yams::features::to_underlying(TuneAdvisor::PostIngestStage::Title))) == 0u) {
         return 0;
     }
     // Title extraction shares ONNX resources with embeddings, so limit concurrency
@@ -571,7 +574,7 @@ void PostIngestQueue::publishStageActivity(std::size_t index, bool active) {
 }
 
 void PostIngestQueue::pauseStage(Stage stage) {
-    const auto idx = static_cast<std::size_t>(stage);
+    const auto idx = static_cast<std::size_t>(yams::features::to_underlying(stage));
     YAMS_PRECONDITION(idx < kStageCount, "pauseStage requires a valid PostIngestQueue::Stage");
     stagePaused_[idx].store(true, std::memory_order_release);
     publishStageActivity(idx, false);
@@ -579,7 +582,7 @@ void PostIngestQueue::pauseStage(Stage stage) {
 }
 
 void PostIngestQueue::resumeStage(Stage stage) {
-    const auto idx = static_cast<std::size_t>(stage);
+    const auto idx = static_cast<std::size_t>(yams::features::to_underlying(stage));
     YAMS_PRECONDITION(idx < kStageCount, "resumeStage requires a valid PostIngestQueue::Stage");
     stagePaused_[idx].store(false, std::memory_order_release);
     refreshStageAvailability();
@@ -588,7 +591,7 @@ void PostIngestQueue::resumeStage(Stage stage) {
 }
 
 bool PostIngestQueue::isStagePaused(Stage stage) const {
-    const auto idx = static_cast<std::size_t>(stage);
+    const auto idx = static_cast<std::size_t>(yams::features::to_underlying(stage));
     YAMS_PRECONDITION(idx < kStageCount, "isStagePaused requires a valid PostIngestQueue::Stage");
     return stagePaused_[idx].load(std::memory_order_acquire);
 }
@@ -929,7 +932,7 @@ PressureLimitedPollerConfig<Job> PostIngestQueue::makePollerConfig(
     std::function<std::size_t()> maxConcurrent, boost::asio::any_io_executor executor,
     std::function<std::string(const Job&)> getHash,
     std::shared_ptr<boost::asio::steady_timer> wakeTimer) {
-    const auto index = static_cast<std::size_t>(stage);
+    const auto index = static_cast<std::size_t>(yams::features::to_underlying(stage));
     PressureLimitedPollerConfig<Job> cfg{};
     cfg.stageName = std::move(stageName);
     cfg.stopFlag = &stop_;
@@ -3113,7 +3116,7 @@ void PostIngestQueue::dispatchSuccesses(const std::vector<PreparedMetadataEntry>
     embedHashBatch.reserve(std::min<std::size_t>(maxEmbedBatch, successes.size()));
     const bool embedStageActive =
         (TuneAdvisor::postIngestStageActiveMask() &
-         (1u << static_cast<uint8_t>(TuneAdvisor::PostIngestStage::Embed))) != 0u;
+         (1u << yams::features::to_underlying(TuneAdvisor::PostIngestStage::Embed))) != 0u;
 
     auto flushEmbedBatch = [&]() {
         if (!embedQ || (embedPreparedBatch.empty() && embedHashBatch.empty())) {
