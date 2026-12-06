@@ -40,10 +40,8 @@
 #include <boost/asio/read.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/steady_timer.hpp>
-#include <boost/asio/strand.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
-#include <boost/asio/write.hpp>
 #include <yams/compat/thread_stop_compat.h>
 #include <yams/profiling.h>
 
@@ -148,8 +146,9 @@ private:
 
 RequestHandler::RequestHandler(std::shared_ptr<RequestProcessor> processor, Config config)
     : processor_(std::move(processor)), config_(std::move(config)) {
-    fair_writer_ = std::make_unique<FairWriter>(make_writer_config(), connection_closing_,
-                                                [this] { notify_write_activity(); });
+    fair_writer_ =
+        std::make_unique<FairWriter>(make_writer_config(), connection_closing_,
+                                     make_frame_written_callback(), make_write_failed_callback());
 }
 
 RequestHandler::RequestHandler(RequestDispatcher* dispatcher, Config config)
@@ -169,8 +168,9 @@ RequestHandler::RequestHandler(RequestDispatcher* dispatcher, Config config)
         processor_ = std::make_shared<StreamingRequestProcessor>(dispatcherAdapter_, config_);
     }
     // Created after the TuneAdvisor cap tuning above so the writer sees final values.
-    fair_writer_ = std::make_unique<FairWriter>(make_writer_config(), connection_closing_,
-                                                [this] { notify_write_activity(); });
+    fair_writer_ =
+        std::make_unique<FairWriter>(make_writer_config(), connection_closing_,
+                                     make_frame_written_callback(), make_write_failed_callback());
 }
 
 RequestHandler::~RequestHandler() {}
@@ -209,6 +209,22 @@ void RequestHandler::notify_write_activity() {
     }
     if (on_activity) {
         on_activity();
+    }
+}
+
+void RequestHandler::set_write_failed_callback(std::function<void()> on_write_failed) {
+    std::lock_guard<std::mutex> lk(activity_mutex_);
+    write_failed_callback_ = std::move(on_write_failed);
+}
+
+void RequestHandler::notify_write_failed() {
+    std::function<void()> on_write_failed;
+    {
+        std::lock_guard<std::mutex> lk(activity_mutex_);
+        on_write_failed = write_failed_callback_;
+    }
+    if (on_write_failed) {
+        on_write_failed();
     }
 }
 
@@ -316,22 +332,38 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
         auto sock = std::move(socket);
         // Reset socket closure flag for this new connection
         connection_closing_.store(false, std::memory_order_release);
+        auto close_connection_socket = [&]() noexcept {
+            connection_closing_.store(true, std::memory_order_release);
+            if (sock && sock->is_open()) {
+                closeSocketNoexcept(*sock);
+            }
+        };
         // Initialize per-connection FSM (adapter kept internal to source file)
         ConnectionFsm fsm;
         fsm.enable_metrics(true);
         fsm.on_connect(sock->native_handle());
-        // Prepare write serialization for multiplexing
-        if (config_.enable_multiplexing) {
-            if (config_.worker_executor) {
-                write_strand_exec_.emplace(boost::asio::make_strand(config_.worker_executor));
-            } else {
-                write_strand_exec_.emplace(boost::asio::make_strand(sock->get_executor()));
+        inflight_.store(0, std::memory_order_relaxed);
+        auto conn_exec = co_await boost::asio::this_coro::executor;
+        set_write_failed_callback([conn_exec, weak_sock = std::weak_ptr(sock)]() {
+            boost::asio::post(conn_exec, [weak_sock]() {
+                if (auto s = weak_sock.lock(); s && s->is_open()) {
+                    boost::system::error_code shutdown_ec;
+                    // NOLINTNEXTLINE(bugprone-unused-return-value): result is in ec
+                    (void)s->shutdown(boost::asio::socket_base::shutdown_receive, shutdown_ec);
+                    boost::system::error_code cancel_ec;
+                    // NOLINTNEXTLINE(bugprone-unused-return-value): result is in ec
+                    (void)s->cancel(cancel_ec);
+                }
+            });
+        });
+        struct WriteFailedCallbackGuard {
+            RequestHandler* self;
+            ~WriteFailedCallbackGuard() {
+                if (self) {
+                    self->set_write_failed_callback({});
+                }
             }
-            inflight_.store(0, std::memory_order_relaxed);
-        } else {
-            write_strand_exec_.reset();
-            inflight_.store(0, std::memory_order_relaxed);
-        }
+        } write_failed_guard{this};
         FrameReader reader(MAX_MESSAGE_SIZE);
         bool should_exit = false;
         auto completed_requests = std::make_shared<std::atomic<size_t>>(0);
@@ -340,7 +372,8 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
         std::uint32_t consecutive_idle_timeouts = 0;
 
         const std::uint32_t kMaxIdleTimeouts = TuneAdvisor::maxIdleTimeouts();
-        while (!token.stop_requested() && sock->is_open()) {
+        while (!token.stop_requested() && !connection_closing_.load(std::memory_order_acquire) &&
+               sock->is_open()) {
             // Pause reads when backpressured to avoid amplifying write pressure
             if (fsm.backpressured()) {
                 using namespace boost::asio;
@@ -369,9 +402,7 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                 if (st == ConnectionFsm::State::Error || st == ConnectionFsm::State::Closed) {
                     spdlog::warn("Closing connection immediately due to FSM={} (context={}): {}",
                                  ConnectionFsm::to_string(st), "before_async_read", guard_err);
-                    if (sock->is_open()) {
-                        closeSocketNoexcept(*sock);
-                    }
+                    close_connection_socket();
                     break;
                 }
 
@@ -405,9 +436,7 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                     spdlog::warn("Closing connection after prolonged unreadable FSM state "
                                  "(count={}, state={})",
                                  fsm_guard_fail_count, ConnectionFsm::to_string(st));
-                    if (sock->is_open()) {
-                        closeSocketNoexcept(*sock);
-                    }
+                    close_connection_socket();
                     break;
                 }
                 continue;
@@ -482,6 +511,12 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                     },
                     boost::asio::use_awaitable);
 
+            if (connection_closing_.load(std::memory_order_acquire)) {
+                spdlog::debug("Closing connection: writer latched connection_closing_");
+                close_connection_socket();
+                break;
+            }
+
             size_t bytes_read = 0;
             if (read_or_timeout.index() == 1) {
                 const uint64_t sock_fd = sock && sock->is_open()
@@ -514,9 +549,7 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                     spdlog::info(
                         "Closing idle connection after {} consecutive read timeouts (fd={})",
                         consecutive_idle_timeouts, sock_fd);
-                    if (sock->is_open()) {
-                        closeSocketNoexcept(*sock);
-                    }
+                    close_connection_socket();
                     break;
                 }
                 continue;
@@ -526,9 +559,7 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                 if (read_ec) {
                     spdlog::debug("Closing connection: read error {} ({})", read_ec.message(),
                                   read_ec.value());
-                    if (sock->is_open()) {
-                        closeSocketNoexcept(*sock);
-                    }
+                    close_connection_socket();
                     break;
                 }
                 bytes_read = read_bytes;
@@ -560,9 +591,7 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                 fsm.on_readable(bytes_read);
             } else {
                 spdlog::debug("Closing connection: FSM not alive during read");
-                if (sock->is_open()) {
-                    closeSocketNoexcept(*sock);
-                }
+                close_connection_socket();
                 break;
             }
 
@@ -572,7 +601,8 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
             size_t feed_remaining = bytes_read;
             bool feed_error = false;
 
-            while (feed_remaining > 0 && !feed_error && !should_exit) {
+            while (feed_remaining > 0 && !feed_error && !should_exit &&
+                   !connection_closing_.load(std::memory_order_acquire)) {
                 auto feed_result = reader.feed(buf.data() + feed_offset, feed_remaining);
                 stats_.bytes_received += feed_result.consumed;
                 FsmMetricsRegistry::instance().addBytesReceived(feed_result.consumed);
@@ -586,9 +616,7 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                     spdlog::error("Invalid frame received");
                     (void)co_await send_error(*sock, ErrorCode::InvalidArgument,
                                               "Invalid frame format");
-                    if (sock->is_open()) {
-                        closeSocketNoexcept(*sock);
-                    }
+                    close_connection_socket();
                     feed_error = true;
                     break;
                 }
@@ -597,9 +625,7 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                     spdlog::error("Frame too large");
                     (void)co_await send_error(*sock, ErrorCode::InvalidArgument,
                                               "Frame exceeds maximum size");
-                    if (sock->is_open()) {
-                        closeSocketNoexcept(*sock);
-                    }
+                    close_connection_socket();
                     feed_error = true;
                     break;
                 }
@@ -610,16 +636,14 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                 }
 
                 // Process complete frames before re-feeding remaining data
-                while (reader.has_frame()) {
+                while (reader.has_frame() && !connection_closing_.load(std::memory_order_acquire)) {
                     auto frame_result = reader.get_frame();
                     if (!frame_result) {
                         spdlog::error("Closing connection: failed to get frame: {}",
                                       frame_result.error().message);
                         (void)co_await send_error(*sock, ErrorCode::SerializationError,
                                                   "Failed to get frame");
-                        if (sock->is_open()) {
-                            closeSocketNoexcept(*sock);
-                        }
+                        close_connection_socket();
                         should_exit = true;
                         break;
                     }
@@ -648,9 +672,7 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                         }
                         (void)co_await send_error(*sock, message_result.error().code,
                                                   message_result.error().message, correlated_id);
-                        if (sock->is_open()) {
-                            closeSocketNoexcept(*sock);
-                        }
+                        close_connection_socket();
                         should_exit = true;
                         break;
                     }
@@ -663,9 +685,7 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                         // Correlate error with the observed message requestId and close
                         (void)co_await send_error(*sock, ErrorCode::InvalidArgument,
                                                   "Expected request message", message.requestId);
-                        if (sock->is_open()) {
-                            closeSocketNoexcept(*sock);
-                        }
+                        close_connection_socket();
                         should_exit = true;
                         break;
                     }
@@ -856,6 +876,10 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                 break;
         }
 
+        if (connection_closing_.load(std::memory_order_acquire)) {
+            close_connection_socket();
+        }
+
         // Close out FSM lifecycle
         if (fsm.alive()) {
             fsm.on_close_request();
@@ -893,6 +917,7 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
         }
         log_request_handler_error("RequestHandler::handle_connection unhandled unknown exception");
     }
+    connection_closing_.store(true, std::memory_order_release);
     cancelOutstandingRequests();
 }
 
@@ -905,95 +930,47 @@ RequestHandler::handle_request(boost::asio::local::stream_protocol::socket& sock
 
 boost::asio::awaitable<Result<void>>
 RequestHandler::write_message(boost::asio::local::stream_protocol::socket& socket,
-                              const Message& message) {
-    using boost::asio::use_awaitable;
-
+                              const Message& message, ConnectionFsm* fsm) {
     // Check if socket is still open before attempting to write
-    if (!socket.is_open()) {
+    if (connection_closing_.load(std::memory_order_acquire) || !socket.is_open()) {
         spdlog::debug("write_message: socket is not open, aborting write");
         co_return Error{ErrorCode::NetworkError, "Socket is closed"};
     }
-    {
-        static constexpr int trace = 0;
-        if (trace) {
-            const int mt =
-                std::holds_alternative<Request>(message.payload)
-                    ? static_cast<int>(getMessageType(std::get<Request>(message.payload)))
-                    : static_cast<int>(getMessageType(std::get<Response>(message.payload)));
-            spdlog::debug("stream-trace: write_message req_id={} type={} (pre-frame)",
-                          message.requestId, mt);
-        }
+
+    // Frame entire message and route through unified FairWriter; treat as last
+    std::vector<uint8_t> frame;
+    frame.reserve(MessageFramer::HEADER_SIZE + 4096);
+    auto frame_result = framer_.frame_message_into(message, frame);
+    if (!frame_result) {
+        co_return frame_result.error();
     }
-    if (config_.enable_multiplexing) {
-        // Frame entire message and enqueue for fair writer; treat as last
-        std::vector<uint8_t> frame;
-        frame.reserve(MessageFramer::HEADER_SIZE + 4096);
-        auto frame_result = framer_.frame_message_into(message, frame);
-        if (!frame_result)
-            co_return frame_result.error();
-        spdlog::debug("[WRITE_MSG] req_id={} enqueuing frame", message.requestId);
-        auto enq = enqueue_frame_sync(message.requestId, std::move(frame), true);
-        if (!enq) {
-            spdlog::warn("[WRITE_MSG] req_id={} enqueue failed: {}", message.requestId,
-                         enq.error().message);
-            co_return enq.error();
+
+    // Check frame size doesn't exceed reasonable limits
+    constexpr size_t MAX_FRAME_SIZE = 100ULL * 1024 * 1024; // 100MB
+    if (frame.size() > MAX_FRAME_SIZE) {
+        spdlog::error("write_message: frame size {} exceeds maximum {}", frame.size(),
+                      MAX_FRAME_SIZE);
+        co_return Error{ErrorCode::InvalidArgument, "Response too large to send"};
+    }
+
+    spdlog::debug("[WRITE_MSG] req_id={} enqueuing frame ({} bytes)", message.requestId,
+                  frame.size());
+    auto enq = enqueue_frame_sync(message.requestId, std::move(frame), /*last=*/true, fsm);
+    if (!enq) {
+        spdlog::warn("[WRITE_MSG] req_id={} enqueue failed: {}", message.requestId,
+                     enq.error().message);
+        co_return enq.error();
+    }
+    if (enq.value()) {
+        spdlog::debug("[WRITE_MSG] req_id={} starting writer_drain", message.requestId);
+        auto drain_res = co_await fair_writer_->drain(socket, fsm);
+        if (!drain_res) {
+            co_return drain_res.error();
         }
-        bool should_start_writer = enq.value();
-        if (should_start_writer) {
-            spdlog::debug("[WRITE_MSG] req_id={} starting writer_drain", message.requestId);
-            co_await fair_writer_->drain(socket);
-        } else {
-            spdlog::debug("[WRITE_MSG] req_id={} writer already running", message.requestId);
-        }
-        co_return Result<void>();
     } else {
-        // Frame once
-        std::vector<uint8_t> frame;
-        frame.reserve(MessageFramer::HEADER_SIZE + 4096);
-        auto frame_status = framer_.frame_message_into(message, frame);
-        if (!frame_status) {
-            co_return frame_status.error();
-        }
-
-        // Check frame size doesn't exceed reasonable limits
-        constexpr size_t MAX_FRAME_SIZE = 100ULL * 1024 * 1024; // 100MB
-        if (frame.size() > MAX_FRAME_SIZE) {
-            spdlog::error("write_message: frame size {} exceeds maximum {}", frame.size(),
-                          MAX_FRAME_SIZE);
-            co_return Error{ErrorCode::InvalidArgument, "Response too large to send"};
-        }
-
-        stats_.bytes_sent += frame.size();
-
-        const auto msgType =
-            std::holds_alternative<Request>(message.payload)
-                ? static_cast<int>(getMessageType(std::get<Request>(message.payload)))
-                : static_cast<int>(getMessageType(std::get<Response>(message.payload)));
-        spdlog::debug(
-            "write_message: framed message type={} request_id={} frame_size={} header_size={}",
-            msgType, message.requestId, frame.size(), sizeof(MessageFramer::FrameHeader));
-
-        // Write the entire frame at once
-        boost::system::error_code ec;
-        co_await boost::asio::async_write(
-            socket, boost::asio::buffer(frame),
-            boost::asio::redirect_error(boost::asio::use_awaitable, ec));
-        if (ec) {
-            const auto& msg = ec.message();
-            if (is_client_disconnect(msg)) {
-                spdlog::debug("Client closed during frame write: {}", msg);
-            }
-            co_return Error{ErrorCode::NetworkError, msg};
-        }
-        notify_write_activity();
-
-        FsmMetricsRegistry::instance().incrementPayloadWrites(1);
-        FsmMetricsRegistry::instance().addBytesSent(frame.size());
-        spdlog::debug("write_message: full frame write complete (request_id={})",
-                      message.requestId);
-
-        co_return Result<void>();
+        spdlog::debug("[WRITE_MSG] req_id={} writer already running", message.requestId);
     }
+    co_return Result<void>();
 }
 
 boost::asio::awaitable<Response> RequestHandler::process_request(const Request& request) {
@@ -1234,7 +1211,7 @@ RequestHandler::handle_streaming_request(boost::asio::local::stream_protocol::so
                                         ex.what()};
                 }
             }
-            auto write_result = co_await write_message(socket, response_msg);
+            auto write_result = co_await write_message(socket, response_msg, fsm);
             if (!write_result) {
                 co_return write_result.error();
             }
@@ -1349,199 +1326,64 @@ RequestHandler::handle_streaming_request(boost::asio::local::stream_protocol::so
 }
 
 boost::asio::awaitable<Result<void>>
-RequestHandler::write_header_frame(boost::asio::local::stream_protocol::socket& socket,
-                                   const Message& message, bool flush, ConnectionFsm* fsm) {
-    using boost::asio::use_awaitable;
-    (void)flush;
-    // Send first streaming frame as HEADER_ONLY to signal start of chunked transfer
-    std::vector<uint8_t> frame;
-    frame.reserve(MessageFramer::HEADER_SIZE + 1024);
-    auto frame_status = framer_.frame_message_header_into(message /*meta only*/, frame);
-    if (!frame_status) {
-        co_return frame_status.error();
-    }
-    auto& frame_ref = frame;
-    stats_.bytes_sent += frame_ref.size();
-    // Best-effort debug: inspect header flags
-    if (frame.size() >= sizeof(MessageFramer::FrameHeader)) {
-        auto info = framer_.get_frame_info(frame_ref);
-        if (info) {
-            const auto& v = info.value();
-            spdlog::debug("write_header_frame: header_only={} chunked={} last={} size={}B",
-                          v.is_header_only, v.is_chunked, v.is_last_chunk, frame_ref.size());
-            if (v.is_header_only && v.payload_size != 0) {
-                spdlog::warn(
-                    "write_header_frame: header-only frame advertises payload_size={} — expected 0;"
-                    " forcing zero-length header-only per protocol invariant",
-                    v.payload_size);
-            }
-        }
-    }
-
-    // Backpressure accounting and write the header frame with timeout
-    if (fsm)
-        fsm->on_write_queued(frame_ref.size());
-    // Race write against timeout using async_initiate (no experimental APIs)
-    auto executor = co_await boost::asio::this_coro::executor;
-    using WriteResult = std::tuple<boost::system::error_code, std::size_t>;
-    using RaceResult = std::variant<WriteResult, bool>;
-
-    auto write_or_timeout =
-        co_await boost::asio::async_initiate<decltype(boost::asio::use_awaitable),
-                                             void(std::exception_ptr, RaceResult)>(
-            [&socket, &frame_ref, executor, timeout = config_.write_timeout](auto handler) mutable {
-                auto completed = std::make_shared<std::atomic<bool>>(false);
-                auto timer = std::make_shared<boost::asio::steady_timer>(executor);
-                timer->expires_after(timeout);
-
-                using HandlerT = std::decay_t<decltype(handler)>;
-                auto handlerPtr = std::make_shared<HandlerT>(std::move(handler));
-                auto completion_exec = boost::asio::get_associated_executor(*handlerPtr, executor);
-
-                timer->async_wait([completed, handlerPtr,
-                                   completion_exec](const boost::system::error_code& ec) mutable {
-                    if (ec == boost::asio::error::operation_aborted)
-                        return;
-                    if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                        boost::asio::post(completion_exec, [h = std::move(*handlerPtr)]() mutable {
-                            std::move(h)(std::exception_ptr{},
-                                         RaceResult(std::in_place_index<1>, true));
-                        });
-                    }
-                });
-
-                boost::asio::async_write(
-                    socket, boost::asio::buffer(frame_ref),
-                    [timer, completed, handlerPtr, completion_exec](
-                        const boost::system::error_code& ec, std::size_t bytes) mutable {
-                        if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                            timer->cancel();
-                            boost::asio::post(completion_exec,
-                                              [h = std::move(*handlerPtr), ec, bytes]() mutable {
-                                                  std::move(h)(std::exception_ptr{},
-                                                               RaceResult(std::in_place_index<0>,
-                                                                          WriteResult{ec, bytes}));
-                                              });
-                        }
-                    });
-            },
-            boost::asio::use_awaitable);
-
-    if (write_or_timeout.index() == 1) {
-        const std::string msg = "Write timeout (header)";
-        spdlog::debug("{}", msg);
-        co_return Error{ErrorCode::Timeout, msg};
-    }
-    auto& [ec, bytes_written] = std::get<0>(write_or_timeout);
-    if (ec) {
-        const auto& msg = ec.message();
-        if (is_client_disconnect(msg)) {
-            spdlog::debug("Client closed during header frame write: {}", msg);
-        }
-        co_return Error{ErrorCode::NetworkError, msg};
-    }
-
-    if (fsm)
-        fsm->on_write_flushed(frame_ref.size());
-    notify_write_activity();
-    co_return Result<void>();
-}
-
-boost::asio::awaitable<Result<void>>
-RequestHandler::write_chunk_frame(boost::asio::local::stream_protocol::socket& socket,
-                                  const Message& message, bool last_chunk, bool flush,
-                                  ConnectionFsm* fsm) {
-    using boost::asio::use_awaitable;
-    (void)flush;
-    // Frame chunk
-    std::vector<uint8_t> frame;
-    frame.reserve(MessageFramer::HEADER_SIZE + config_.chunk_size + 1024);
-    auto frame_status = framer_.frame_message_chunk_into(message, frame, last_chunk);
-    if (!frame_status) {
-        co_return frame_status.error();
-    }
-
-    stats_.bytes_sent += frame.size();
-
-    // Write the entire frame at once
-    boost::system::error_code ec;
-    co_await boost::asio::async_write(socket, boost::asio::buffer(frame),
-                                      boost::asio::redirect_error(boost::asio::use_awaitable, ec));
-
-    if (ec) {
-        const auto& msg = ec.message();
-        if (is_client_disconnect(msg)) {
-            spdlog::debug("Client closed during chunk frame write: {}", msg);
-        }
-        co_return Error{ErrorCode::NetworkError, msg};
-    }
-
-    if (fsm)
-        fsm->on_write_flushed(frame.size());
-    notify_write_activity();
-
-    co_return Result<void>();
-}
-
-boost::asio::awaitable<Result<void>>
 RequestHandler::write_header(boost::asio::local::stream_protocol::socket& socket, Response response,
                              uint64_t request_id, bool flush, ConnectionFsm* fsm) {
-    using boost::asio::use_awaitable;
+    (void)flush;
     // Create message envelope for response header
     Message response_msg;
     response_msg.version = PROTOCOL_VERSION;
     response_msg.requestId = request_id;
     response_msg.timestamp = std::chrono::steady_clock::now();
     response_msg.payload = std::move(response);
-    // Debug header write (shows message type and flush status)
-    spdlog::debug("stream: write_header req_id={} type={} flush={}", request_id,
-                  static_cast<int>(getMessageType(std::get<Response>(response_msg.payload))),
-                  flush);
+    // Debug header write (shows message type)
+    spdlog::debug("stream: write_header req_id={} type={}", request_id,
+                  static_cast<int>(getMessageType(std::get<Response>(response_msg.payload))));
     // Early check: if socket is closed, abort immediately (check atomic flag first to avoid TSAN
     // race)
     if (connection_closing_.load(std::memory_order_acquire) || !socket.is_open()) {
         co_return Error{ErrorCode::NetworkError, "Socket closed before write_header"};
     }
-    if (config_.enable_multiplexing) {
-        // Frame and enqueue for fair writer
-        spdlog::debug("[WRITE_HDR] req_id={} multiplexed path, framing header", request_id);
-        std::vector<uint8_t> frame;
-        frame.reserve(MessageFramer::HEADER_SIZE + 1024);
-        auto framed = framer_.frame_message_header_into(response_msg, frame);
-        if (!framed)
-            co_return framed.error();
-        spdlog::debug("[WRITE_HDR] req_id={} enqueueing frame ({} bytes)", request_id,
-                      frame.size());
-        auto enq = enqueue_frame_sync(request_id, std::move(frame), false, fsm);
-        if (!enq) {
-            spdlog::warn("[WRITE_HDR] req_id={} enqueue failed: {}", request_id,
-                         enq.error().message);
-            if (enq.error().code == ErrorCode::RateLimited ||
-                enq.error().code == ErrorCode::ResourceExhausted) {
-                co_return co_await write_error_immediate(socket, request_id, enq.error().code,
-                                                         enq.error().message, std::nullopt, fsm);
+
+    // Frame header and route through unified FairWriter
+    std::vector<uint8_t> frame;
+    frame.reserve(MessageFramer::HEADER_SIZE + 1024);
+    auto framed = framer_.frame_message_header_into(response_msg, frame);
+    if (!framed) {
+        co_return framed.error();
+    }
+    spdlog::debug("[WRITE_HDR] req_id={} enqueueing frame ({} bytes)", request_id, frame.size());
+    auto enq = enqueue_frame_sync(request_id, std::move(frame), /*last=*/false, fsm);
+    if (!enq) {
+        spdlog::warn("[WRITE_HDR] req_id={} enqueue failed: {}", request_id, enq.error().message);
+        if (enq.error().code == ErrorCode::RateLimited ||
+            enq.error().code == ErrorCode::ResourceExhausted) {
+            // Write error to client, then propagate backpressure error to stop streaming
+            auto immediate_res = co_await write_error_immediate(
+                socket, request_id, enq.error().code, enq.error().message, std::nullopt, fsm);
+            if (!immediate_res) {
+                co_return immediate_res.error();
             }
             co_return enq.error();
         }
-        spdlog::debug("[WRITE_HDR] req_id={} enqueue returned should_start={}", request_id,
-                      enq.value());
-        if (enq.value()) {
-            spdlog::debug("[WRITE_HDR] req_id={} starting writer_drain", request_id);
-            co_await fair_writer_->drain(socket, fsm);
-            spdlog::debug("[WRITE_HDR] req_id={} writer_drain completed", request_id);
-        }
-        co_return Result<void>{};
-    } else {
-        if (write_strand_exec_ && socket.is_open())
-            co_await boost::asio::dispatch(*write_strand_exec_, use_awaitable);
-        co_return co_await write_header_frame(socket, response_msg, flush, fsm);
+        co_return enq.error();
     }
+    spdlog::debug("[WRITE_HDR] req_id={} enqueue returned should_start={}", request_id,
+                  enq.value());
+    if (enq.value()) {
+        spdlog::debug("[WRITE_HDR] req_id={} starting writer_drain", request_id);
+        auto drain_res = co_await fair_writer_->drain(socket, fsm);
+        spdlog::debug("[WRITE_HDR] req_id={} writer_drain completed", request_id);
+        if (!drain_res) {
+            co_return drain_res.error();
+        }
+    }
+    co_return Result<void>{};
 }
 
 boost::asio::awaitable<Result<void>>
 RequestHandler::write_chunk(boost::asio::local::stream_protocol::socket& socket, Response response,
                             uint64_t request_id, bool last_chunk, bool flush, ConnectionFsm* fsm) {
-    using boost::asio::use_awaitable;
+    (void)flush;
     // Early check: if socket is closed, abort immediately (check atomic flag first to avoid TSAN
     // race)
     if (connection_closing_.load(std::memory_order_acquire) || !socket.is_open()) {
@@ -1553,46 +1395,42 @@ RequestHandler::write_chunk(boost::asio::local::stream_protocol::socket& socket,
     response_msg.requestId = request_id;
     response_msg.timestamp = std::chrono::steady_clock::now();
     response_msg.payload = std::move(response);
-    if (config_.enable_multiplexing) {
-        spdlog::debug("[WRITE_CHUNK] req_id={} last={} multiplexed path", request_id, last_chunk);
-        std::vector<uint8_t> frame;
-        frame.reserve(MessageFramer::HEADER_SIZE + config_.chunk_size + 1024);
-        auto framed = framer_.frame_message_chunk_into(response_msg, frame, last_chunk);
-        if (!framed)
-            co_return framed.error();
-        // Skip dispatch to avoid deadlock (matching write_header pattern)
-        spdlog::debug("[WRITE_CHUNK] req_id={} enqueueing frame ({} bytes)", request_id,
-                      frame.size());
-        auto enq = enqueue_frame_sync(request_id, std::move(frame), last_chunk, fsm);
-        if (!enq) {
-            spdlog::warn("[WRITE_CHUNK] req_id={} enqueue failed: {}", request_id,
-                         enq.error().message);
-            if (enq.error().code == ErrorCode::RateLimited ||
-                enq.error().code == ErrorCode::ResourceExhausted) {
-                // Write error to client, then propagate backpressure error to stop producer
-                auto immediate_res = co_await write_error_immediate(
-                    socket, request_id, enq.error().code, enq.error().message, std::nullopt, fsm);
-                if (!immediate_res) {
-                    co_return immediate_res.error();
-                }
-                // Even if write succeeded, propagate original error to stop streaming loop
-                co_return enq.error();
+
+    spdlog::debug("[WRITE_CHUNK] req_id={} last={}", request_id, last_chunk);
+    std::vector<uint8_t> frame;
+    frame.reserve(MessageFramer::HEADER_SIZE + config_.chunk_size + 1024);
+    auto framed = framer_.frame_message_chunk_into(response_msg, frame, last_chunk);
+    if (!framed) {
+        co_return framed.error();
+    }
+    spdlog::debug("[WRITE_CHUNK] req_id={} enqueueing frame ({} bytes)", request_id, frame.size());
+    auto enq = enqueue_frame_sync(request_id, std::move(frame), last_chunk, fsm);
+    if (!enq) {
+        spdlog::warn("[WRITE_CHUNK] req_id={} enqueue failed: {}", request_id, enq.error().message);
+        if (enq.error().code == ErrorCode::RateLimited ||
+            enq.error().code == ErrorCode::ResourceExhausted) {
+            // Write error to client, then propagate backpressure error to stop producer
+            auto immediate_res = co_await write_error_immediate(
+                socket, request_id, enq.error().code, enq.error().message, std::nullopt, fsm);
+            if (!immediate_res) {
+                co_return immediate_res.error();
             }
+            // Even if write succeeded, propagate original error to stop streaming loop
             co_return enq.error();
         }
-        spdlog::debug("[WRITE_CHUNK] req_id={} enqueue returned should_start={}", request_id,
-                      enq.value());
-        if (enq.value()) {
-            spdlog::debug("[WRITE_CHUNK] req_id={} starting writer_drain", request_id);
-            co_await fair_writer_->drain(socket, fsm);
-            spdlog::debug("[WRITE_CHUNK] req_id={} writer_drain completed", request_id);
-        }
-        co_return Result<void>{};
-    } else {
-        if (write_strand_exec_ && socket.is_open())
-            co_await boost::asio::dispatch(*write_strand_exec_, use_awaitable);
-        co_return co_await write_chunk_frame(socket, response_msg, last_chunk, flush, fsm);
+        co_return enq.error();
     }
+    spdlog::debug("[WRITE_CHUNK] req_id={} enqueue returned should_start={}", request_id,
+                  enq.value());
+    if (enq.value()) {
+        spdlog::debug("[WRITE_CHUNK] req_id={} starting writer_drain", request_id);
+        auto drain_res = co_await fair_writer_->drain(socket, fsm);
+        spdlog::debug("[WRITE_CHUNK] req_id={} writer_drain completed", request_id);
+        if (!drain_res) {
+            co_return drain_res.error();
+        }
+    }
+    co_return Result<void>{};
 }
 
 Result<bool> RequestHandler::enqueue_frame_sync(uint64_t request_id, std::vector<uint8_t> frame,
@@ -1620,23 +1458,33 @@ FairWriter::Config RequestHandler::make_writer_config() const {
     wc.total_queued_bytes_cap = config_.total_queued_bytes_cap;
     wc.writer_budget_bytes_per_turn = config_.writer_budget_bytes_per_turn;
     wc.writer_budget_ref = config_.writer_budget_ref;
+    wc.write_timeout = std::chrono::duration_cast<std::chrono::milliseconds>(config_.write_timeout);
     return wc;
 }
 
-// Immediate, queue-bypass error write used when enqueueing is denied due to caps.
+std::function<void(std::size_t)> RequestHandler::make_frame_written_callback() {
+    return [this](std::size_t bytes) {
+        stats_.bytes_sent.fetch_add(bytes, std::memory_order_relaxed);
+        FsmMetricsRegistry::instance().incrementPayloadWrites(1);
+        FsmMetricsRegistry::instance().addBytesSent(bytes);
+        notify_write_activity();
+    };
+}
+
+std::function<void()> RequestHandler::make_write_failed_callback() {
+    return [this]() { notify_write_failed(); };
+}
+
+// Priority bypass error write used when normal enqueueing is denied due to caps.
+// Routes through FairWriter::enqueue_priority so bytes never interleave with an
+// active FairWriter::drain() while still bypassing per-request / total byte caps.
 boost::asio::awaitable<Result<void>> RequestHandler::write_error_immediate(
     boost::asio::local::stream_protocol::socket& socket, uint64_t request_id, ErrorCode code,
     const std::string& message, std::optional<ErrorResponse::RetryInfo> retry, ConnectionFsm* fsm) {
-    using boost::asio::use_awaitable;
     // Early check: if socket is closed, abort immediately (check atomic flag first to avoid TSAN
     // race)
     if (connection_closing_.load(std::memory_order_acquire) || !socket.is_open()) {
         co_return Error{ErrorCode::NetworkError, "Socket closed before write_error_immediate"};
-    }
-    // Honor write strand if present
-    if (write_strand_exec_ && !connection_closing_.load(std::memory_order_acquire) &&
-        socket.is_open()) {
-        co_await boost::asio::dispatch(*write_strand_exec_, use_awaitable);
     }
     // FSM guard
     if (fsm) {
@@ -1662,13 +1510,16 @@ boost::asio::awaitable<Result<void>> RequestHandler::write_error_immediate(
     if (!framed) {
         co_return framed.error();
     }
-    boost::system::error_code ec;
-    co_await boost::asio::async_write(socket, boost::asio::buffer(frame),
-                                      boost::asio::redirect_error(use_awaitable, ec));
-    if (ec) {
-        co_return Error{ErrorCode::NetworkError, ec.message()};
+    auto enq = fair_writer_->enqueue_priority(request_id, std::move(frame), fsm);
+    if (!enq) {
+        co_return enq.error();
     }
-    notify_write_activity();
+    if (enq.value()) {
+        auto drain_res = co_await fair_writer_->drain(socket, fsm);
+        if (!drain_res) {
+            co_return drain_res.error();
+        }
+    }
     co_return Result<void>{};
 }
 
@@ -2468,8 +2319,7 @@ RequestHandler::stream_chunks(boost::asio::local::stream_protocol::socket& socke
 boost::asio::awaitable<Result<void>>
 RequestHandler::send_error(boost::asio::local::stream_protocol::socket& socket, ErrorCode code,
                            const std::string& message, uint64_t request_id,
-                           std::optional<ErrorResponse::RetryInfo> retry) {
-    using boost::asio::use_awaitable;
+                           std::optional<ErrorResponse::RetryInfo> retry, ConnectionFsm* fsm) {
     ErrorResponse error;
     error.code = code;
     error.message = message;
@@ -2482,7 +2332,7 @@ RequestHandler::send_error(boost::asio::local::stream_protocol::socket& socket, 
     error_msg.timestamp = std::chrono::steady_clock::now();
     error_msg.payload = Response{error};
 
-    co_return co_await write_message(socket, error_msg);
+    co_return co_await write_message(socket, error_msg, fsm);
 }
 
 boost::asio::awaitable<Result<bool>> RequestHandler::maybe_write_canceled_stream_response(
@@ -2516,7 +2366,11 @@ boost::asio::awaitable<Result<void>> RequestHandler::send_error_response(
         }
     }
 
-    auto write_result = co_await send_error(socket, code, message, request_id, std::move(retry));
+    // In multiplexed mode, concurrent request coroutines run drain() with fsm=nullptr;
+    // do not attach handle_connection's stack-local FSM to a shared FairWriter queue.
+    ConnectionFsm* writer_fsm = config_.enable_multiplexing ? nullptr : fsm;
+    auto write_result =
+        co_await send_error(socket, code, message, request_id, std::move(retry), writer_fsm);
     if (!write_result) {
         co_return write_result.error();
     }
