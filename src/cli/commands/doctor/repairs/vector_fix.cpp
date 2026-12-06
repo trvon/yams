@@ -47,28 +47,52 @@ VectorFixRepair::Result VectorFixRepair::execute(const DoctorContext& ctx) {
     const auto policy = yams::daemon::ConfigResolver::resolveEmbeddingConfig(embeddingConfig, {});
 
     r.backend = policy.backend;
-    const bool isSimeon = policy.isTrainingFree || r.backend == "simeon";
+    const bool isSimeon = policy.isTrainingFree || r.backend == "simeon" ||
+                          ((r.backend.empty() || r.backend == "auto" || r.backend == "daemon") &&
+                           vecutil::isSimeonSpaceIdentity(policy.preferredModel));
 
     if (isSimeon) {
-        r.modelName = policy.preferredModel.empty() ? "simeon-default" : policy.preferredModel;
-        r.modelDim = policy.dimension.value_or(1024U);
+        const auto simeonTarget = vecutil::resolveSimeonProfileTarget(configPath, policy.dimension);
+        r.modelName = simeonTarget.profileName;
+        r.modelDim = simeonTarget.dimension;
+        const bool fixedDimProfile =
+            (simeonTarget.profileName == "simeon-v1-384" || simeonTarget.profileName == "static");
 
         // Under Simeon, NEVER scan models/*/model.onnx or overwrite preferred_model with an ONNX
-        // model name. Check foreign embedding space first.
-        if (auto foreign = vecutil::detectForeignEmbeddingSpace(vecDbPath, "simeon", r.modelName)) {
+        // model name. Check foreign embedding space (including Simeon profile mismatches) first.
+        // When configurable Simeon dims differ, validate against the space that output_dim=*dbDim
+        // would produce so we still catch ONNX or fixed-profile DBs instead of mutating config.
+        const std::string expectedSpaceForCheck =
+            (*r.modelDim == *dbDim || fixedDimProfile)
+                ? simeonTarget.spaceIdentity
+                : vecutil::resolveSimeonProfileTarget(configPath, dbDim).spaceIdentity;
+        if (auto foreign = vecutil::detectForeignEmbeddingSpace(vecDbPath, "simeon", r.modelName,
+                                                                expectedSpaceForCheck)) {
             r.foreignEmbeddingSpace = *foreign;
             r.spaceMismatch = true;
             r.mismatch = true;
             r.fixed = false;
             r.error = "vectors.db contains foreign '" + *foreign +
-                      "' vectors while embeddings.backend is 'simeon' — recreate vectors with "
-                      "'yams doctor --recreate-vectors --stop-daemon && yams repair --embeddings "
-                      "--force' or switch embeddings.backend to 'onnxruntime'";
+                      "' vectors while embeddings.backend is 'simeon' (active space '" +
+                      simeonTarget.spaceIdentity +
+                      "') — recreate vectors with 'yams doctor --recreate-vectors --stop-daemon && "
+                      "yams repair --embeddings --force' or update embeddings config to match";
             return r;
         }
 
         if (*r.modelDim == *dbDim) {
             r.mismatch = false;
+            return r;
+        }
+
+        if (fixedDimProfile) {
+            r.mismatch = true;
+            r.fixed = false;
+            r.error = "Simeon profile '" + simeonTarget.profileName + "' uses fixed dimension " +
+                      std::to_string(*r.modelDim) + " while vectors.db has " +
+                      std::to_string(*dbDim) +
+                      "-dim vectors — recreate vectors or change "
+                      "embeddings.simeon.encoder_profile";
             return r;
         }
 
@@ -92,7 +116,28 @@ VectorFixRepair::Result VectorFixRepair::execute(const DoctorContext& ctx) {
         return r;
     }
 
-    // Non-Simeon (onnxruntime / auto): resolve active ONNX model
+    // Ambiguous auto/daemon backend with no preferred_model: NEVER scan models/*/model.onnx or
+    // mutate config.toml (could overwrite preferred_model to a leftover ONNX model on a valid
+    // Simeon DB).
+    if ((r.backend.empty() || r.backend == "auto" || r.backend == "daemon") &&
+        policy.preferredModel.empty()) {
+        std::string dbSpaceDetail;
+        if (auto storedSpace = vecutil::peekEmbeddingSpaceFromDb(vecDbPath)) {
+            const char* kind = vecutil::isSimeonSpaceIdentity(*storedSpace) ? "Simeon" : "ONNX";
+            dbSpaceDetail = " (vectors.db currently contains " + std::string(kind) + " space '" +
+                            *storedSpace + "')";
+        }
+        r.mismatch = false;
+        r.fixed = false;
+        r.error = "Embedding backend is 'auto' with no preferred_model configured; set "
+                  "embeddings.backend = \"simeon\" or \"onnxruntime\" explicitly before running "
+                  "vector repair" +
+                  dbSpaceDetail;
+        return r;
+    }
+
+    // Non-Simeon (onnxruntime, or auto with explicit ONNX preferred_model): resolve active ONNX
+    // model
     std::string modelName = policy.preferredModel;
     const fs::path modelsPath = dataPath / "models";
     if (r.backend == "onnxruntime" && modelName.empty()) {
@@ -240,7 +285,7 @@ void VectorFixRepair::render(std::ostream& os, const Result& r, bool jsonOutput)
             // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
             j["new_model_dim"] = *r.dbDim;
             os << j.dump() << "\n";
-        } else if (r.mismatch) {
+        } else if (r.mismatch || !r.error.empty()) {
             nlohmann::json j;
             j["status"] = "error";
             j["backend"] = r.backend;
@@ -249,7 +294,7 @@ void VectorFixRepair::render(std::ostream& os, const Result& r, bool jsonOutput)
             j["model"] = r.modelName;
             if (r.modelDim)
                 j["model_dim"] = *r.modelDim;
-            j["mismatch"] = true;
+            j["mismatch"] = r.mismatch;
             j["space_mismatch"] = r.spaceMismatch;
             if (r.foreignEmbeddingSpace)
                 j["foreign_embedding_space"] = *r.foreignEmbeddingSpace;
@@ -279,28 +324,31 @@ void VectorFixRepair::render(std::ostream& os, const Result& r, bool jsonOutput)
     if (r.modelDim)
         os << "Current model: " << r.modelName << " (" << *r.modelDim << "-dim)\n";
 
-    if (!r.mismatch) {
-        os << "\n" << status_ok("No dimension mismatch. DB and model are aligned.") << "\n";
+    if (!r.error.empty() && !r.fixed) {
+        os << "\n" << status_error(r.error) << "\n";
+        if (r.mismatch) {
+            os << "\nOptions:\n";
+            if (r.backend == "simeon" && r.spaceMismatch) {
+                const size_t recreateDim = r.modelDim.value_or(1024U);
+                os << "  1. Recreate vectors for Simeon: yams doctor --recreate-vectors --dim "
+                   << recreateDim << " --stop-daemon && yams repair --embeddings --force\n";
+                os << "  2. Switch to ONNX Runtime in config.toml: embeddings.backend = "
+                      "\"onnxruntime\"\n";
+            } else if (r.spaceMismatch && r.foreignEmbeddingSpace &&
+                       vecutil::isSimeonSpaceIdentity(*r.foreignEmbeddingSpace)) {
+                os << "  1. Recreate vectors for ONNX Runtime: yams doctor --recreate-vectors "
+                      "--stop-daemon && yams repair --embeddings --force\n";
+                os << "  2. Switch to Simeon in config.toml: embeddings.backend = \"simeon\"\n";
+            } else {
+                os << "  1. Download a model that matches " << *r.dbDim << "-dim\n";
+                os << "  2. Recreate vectors with the default Simeon dimension (1024)\n";
+            }
+        }
         return;
     }
 
-    if (!r.error.empty() && !r.fixed) {
-        os << "\n" << status_error(r.error) << "\n\n";
-        os << "Options:\n";
-        if (r.backend == "simeon" && r.spaceMismatch) {
-            os << "  1. Recreate vectors for Simeon: yams doctor --recreate-vectors --dim 1024 "
-                  "--stop-daemon && yams repair --embeddings --force\n";
-            os << "  2. Switch to ONNX Runtime in config.toml: embeddings.backend = "
-                  "\"onnxruntime\"\n";
-        } else if (r.spaceMismatch && r.foreignEmbeddingSpace &&
-                   vecutil::isSimeonSpaceIdentity(*r.foreignEmbeddingSpace)) {
-            os << "  1. Recreate vectors for ONNX Runtime: yams doctor --recreate-vectors "
-                  "--stop-daemon && yams repair --embeddings --force\n";
-            os << "  2. Switch to Simeon in config.toml: embeddings.backend = \"simeon\"\n";
-        } else {
-            os << "  1. Download a model that matches " << *r.dbDim << "-dim\n";
-            os << "  2. Recreate vectors with the default Simeon dimension (1024)\n";
-        }
+    if (!r.mismatch) {
+        os << "\n" << status_ok("No dimension mismatch. DB and model are aligned.") << "\n";
         return;
     }
 

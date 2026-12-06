@@ -33,7 +33,9 @@ ModelCheck::Result ModelCheck::execute(const DoctorContext& ctx,
     if (r.backend == "auto" && daemonStatus && !daemonStatus->embeddingBackend.empty()) {
         r.backend = vecutil::normalizeEmbeddingBackend(daemonStatus->embeddingBackend);
     }
-    r.isTrainingFree = policy.isTrainingFree || r.backend == "simeon";
+    r.isTrainingFree = policy.isTrainingFree || r.backend == "simeon" ||
+                       ((r.backend.empty() || r.backend == "auto" || r.backend == "daemon") &&
+                        vecutil::isSimeonSpaceIdentity(policy.preferredModel));
     r.activeModel = policy.preferredModel;
     if (r.backend == "onnxruntime" && r.activeModel.empty()) {
         if (auto discovered = vecutil::discoverFirstOnnxModel(dataPath)) {
@@ -41,12 +43,26 @@ ModelCheck::Result ModelCheck::execute(const DoctorContext& ctx,
         }
     }
 
-    if (daemonStatus && daemonStatus->embeddingAvailable && daemonStatus->embeddingDim > 0) {
+    if (r.isTrainingFree) {
+        const auto simeonTarget =
+            vecutil::resolveSimeonProfileTarget(ctx.configPath(), policy.dimension);
+        if (simeonTarget.profileName != "simeon-default" || r.activeModel.empty()) {
+            r.activeModel = simeonTarget.profileName;
+        }
+        if (daemonStatus && daemonStatus->embeddingAvailable && daemonStatus->embeddingDim > 0) {
+            r.activeDim = daemonStatus->embeddingDim;
+        } else if (simeonTarget.profileName == "simeon-v1-384" ||
+                   simeonTarget.profileName == "static") {
+            r.activeDim = simeonTarget.dimension;
+        } else if (policy.dimension) {
+            r.activeDim = *policy.dimension;
+        } else {
+            r.activeDim = simeonTarget.dimension;
+        }
+    } else if (daemonStatus && daemonStatus->embeddingAvailable && daemonStatus->embeddingDim > 0) {
         r.activeDim = daemonStatus->embeddingDim;
     } else if (policy.dimension) {
         r.activeDim = *policy.dimension;
-    } else if (r.isTrainingFree) {
-        r.activeDim = 1024;
     } else if (!r.activeModel.empty()) {
         if (auto cfgDim = vecutil::getModelDimensionFromMetadata(dataPath, r.activeModel)) {
             r.activeDim = *cfgDim;

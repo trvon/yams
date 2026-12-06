@@ -199,12 +199,13 @@ backend = "onnxruntime"
     sqlite3* db = nullptr;
     REQUIRE(sqlite3_open((env.dataDir / "vectors.db").string().c_str(), &db) == SQLITE_OK);
     REQUIRE(
-        sqlite3_exec(db,
-                     "CREATE TABLE vectors(rowid INTEGER PRIMARY KEY, chunk_id TEXT, "
-                     "document_hash TEXT, embedding BLOB, embedding_dim INTEGER, model_id TEXT);"
-                     "INSERT INTO vectors VALUES(1, 'c1', 'd1', zeroblob(4096), 1024, "
-                     "'simeon-config-v1:char_and_word:3-5:sketch=4096:output=1024');",
-                     nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_exec(
+            db,
+            "CREATE TABLE vectors(rowid INTEGER PRIMARY KEY, chunk_id TEXT, "
+            "document_hash TEXT, embedding BLOB, embedding_dim INTEGER, model_id TEXT);"
+            "INSERT INTO vectors VALUES(1, 'c1', 'd1', zeroblob(4096), 1024, "
+            "'simeon-config-v1:char_and_word:3-5:sketch=4096:output=1024:projection=fwht:l2=1');",
+            nullptr, nullptr, nullptr) == SQLITE_OK);
     sqlite3_close(db);
 
     auto cli = env.makeCli();
@@ -286,12 +287,13 @@ preferred_model = "simeon-default"
     sqlite3* db = nullptr;
     REQUIRE(sqlite3_open((env.dataDir / "vectors.db").string().c_str(), &db) == SQLITE_OK);
     REQUIRE(
-        sqlite3_exec(db,
-                     "CREATE TABLE vectors(rowid INTEGER PRIMARY KEY, chunk_id TEXT, "
-                     "document_hash TEXT, embedding BLOB, embedding_dim INTEGER, model_id TEXT);"
-                     "INSERT INTO vectors VALUES(1, 'c1', 'd1', zeroblob(4096), 1024, "
-                     "'simeon-config-v1:char_and_word:3-5:sketch=4096:output=1024');",
-                     nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_exec(
+            db,
+            "CREATE TABLE vectors(rowid INTEGER PRIMARY KEY, chunk_id TEXT, "
+            "document_hash TEXT, embedding BLOB, embedding_dim INTEGER, model_id TEXT);"
+            "INSERT INTO vectors VALUES(1, 'c1', 'd1', zeroblob(4096), 1024, "
+            "'simeon-config-v1:char_and_word:3-5:sketch=4096:output=1024:projection=fwht:l2=1');",
+            nullptr, nullptr, nullptr) == SQLITE_OK);
     sqlite3_close(db);
 
     auto cli = env.makeCli();
@@ -330,12 +332,13 @@ backend = "auto"
     sqlite3* db = nullptr;
     REQUIRE(sqlite3_open((env.dataDir / "vectors.db").string().c_str(), &db) == SQLITE_OK);
     REQUIRE(
-        sqlite3_exec(db,
-                     "CREATE TABLE vectors(rowid INTEGER PRIMARY KEY, chunk_id TEXT, "
-                     "document_hash TEXT, embedding BLOB, embedding_dim INTEGER, model_id TEXT);"
-                     "INSERT INTO vectors VALUES(1, 'c1', 'd1', zeroblob(4096), 1024, "
-                     "'simeon-config-v1:char_and_word:3-5:sketch=4096:output=1024');",
-                     nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_exec(
+            db,
+            "CREATE TABLE vectors(rowid INTEGER PRIMARY KEY, chunk_id TEXT, "
+            "document_hash TEXT, embedding BLOB, embedding_dim INTEGER, model_id TEXT);"
+            "INSERT INTO vectors VALUES(1, 'c1', 'd1', zeroblob(4096), 1024, "
+            "'simeon-config-v1:char_and_word:3-5:sketch=4096:output=1024:projection=fwht:l2=1');",
+            nullptr, nullptr, nullptr) == SQLITE_OK);
     sqlite3_close(db);
 
     auto cli = env.makeCli();
@@ -350,4 +353,138 @@ backend = "auto"
     CHECK_FALSE(result.mismatch);
     CHECK_FALSE(result.spaceMismatch);
     CHECK_FALSE(result.foreignEmbeddingSpace.has_value());
+}
+
+TEST_CASE("DimConsistencyCheck - simeon-v1-384 / fixed_hash_384 resolves 384-d and aligns",
+          "[doctor][dim_consistency][simeon]") {
+    for (const auto* toml : {
+             R"toml(
+[embeddings]
+backend = "simeon"
+preferred_model = "simeon-v1-384"
+)toml",
+             R"toml(
+[embeddings]
+backend = "simeon"
+
+[embeddings.simeon]
+encoder_profile = "fixed_hash_384"
+)toml",
+         }) {
+        DimTestEnv env;
+        const auto configPath = yams::test::write_file(env.dataDir / "config.toml", toml);
+        yams::test::ScopedEnvVar configPathEnv{"YAMS_CONFIG_PATH", configPath.string()};
+        yams::test::ScopedEnvVar configEnv{"YAMS_CONFIG", std::nullopt};
+        yams::test::ScopedEnvVar backendEnv{"YAMS_EMBED_BACKEND", std::nullopt};
+        yams::test::ScopedEnvVar modelEnv{"YAMS_PREFERRED_MODEL", std::nullopt};
+        yams::test::ScopedEnvVar dimEnv{"YAMS_EMBED_DIM", std::nullopt};
+
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open((env.dataDir / "vectors.db").string().c_str(), &db) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(
+                    db,
+                    "CREATE TABLE vectors(rowid INTEGER PRIMARY KEY, chunk_id TEXT, "
+                    "document_hash TEXT, embedding BLOB, embedding_dim INTEGER, model_id TEXT);"
+                    "INSERT INTO vectors VALUES(1, 'c1', 'd1', zeroblob(1536), 384, "
+                    "'simeon-v1-384');",
+                    nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(db);
+
+        auto cli = env.makeCli();
+        DoctorContext ctx(cli.get());
+        DimConsistencyCheck check;
+        const auto result = check.execute(ctx, nullptr);
+
+        CHECK(result.backend == "simeon");
+        CHECK(result.preferredModel == "simeon-v1-384");
+        CHECK(result.dbDim == 384U);
+        CHECK(result.targetDim == 384U);
+        CHECK(result.targetSource == "simeon_profile(simeon-v1-384)");
+        CHECK_FALSE(result.mismatch);
+        CHECK_FALSE(result.spaceMismatch);
+        CHECK_FALSE(result.foreignEmbeddingSpace.has_value());
+    }
+}
+
+TEST_CASE("DimConsistencyCheck - detects same-dim Simeon profile mismatch (v1-384 vs config-384)",
+          "[doctor][dim_consistency][simeon][space]") {
+    const std::string config384 =
+        "simeon-config-v1:char_and_word:3-5:sketch=4096:output=384:projection=fwht:l2=1";
+
+    SECTION("DB has simeon-v1-384 while config uses configurable output_dim=384") {
+        DimTestEnv env;
+        const auto configPath = yams::test::write_file(env.dataDir / "config.toml", R"toml(
+[embeddings]
+backend = "simeon"
+
+[embeddings.simeon]
+output_dim = 384
+)toml");
+        yams::test::ScopedEnvVar configPathEnv{"YAMS_CONFIG_PATH", configPath.string()};
+        yams::test::ScopedEnvVar configEnv{"YAMS_CONFIG", std::nullopt};
+        yams::test::ScopedEnvVar backendEnv{"YAMS_EMBED_BACKEND", std::nullopt};
+        yams::test::ScopedEnvVar modelEnv{"YAMS_PREFERRED_MODEL", std::nullopt};
+        yams::test::ScopedEnvVar dimEnv{"YAMS_EMBED_DIM", std::nullopt};
+
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open((env.dataDir / "vectors.db").string().c_str(), &db) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(
+                    db,
+                    "CREATE TABLE vectors(rowid INTEGER PRIMARY KEY, chunk_id TEXT, "
+                    "document_hash TEXT, embedding BLOB, embedding_dim INTEGER, model_id TEXT);"
+                    "INSERT INTO vectors VALUES(1, 'c1', 'd1', zeroblob(1536), 384, "
+                    "'simeon-v1-384');",
+                    nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(db);
+
+        auto cli = env.makeCli();
+        DoctorContext ctx(cli.get());
+        DimConsistencyCheck check;
+        const auto result = check.execute(ctx, nullptr);
+
+        CHECK(result.backend == "simeon");
+        CHECK(result.dbDim == 384U);
+        CHECK(result.targetDim == 384U);
+        CHECK_FALSE(result.mismatch);
+        CHECK(result.spaceMismatch);
+        CHECK(result.foreignEmbeddingSpace == std::optional<std::string>{"simeon-v1-384"});
+    }
+
+    SECTION("DB has configurable output_dim=384 while config uses fixed_hash_384") {
+        DimTestEnv env;
+        const auto configPath = yams::test::write_file(env.dataDir / "config.toml", R"toml(
+[embeddings]
+backend = "simeon"
+
+[embeddings.simeon]
+encoder_profile = "fixed_hash_384"
+)toml");
+        yams::test::ScopedEnvVar configPathEnv{"YAMS_CONFIG_PATH", configPath.string()};
+        yams::test::ScopedEnvVar configEnv{"YAMS_CONFIG", std::nullopt};
+        yams::test::ScopedEnvVar backendEnv{"YAMS_EMBED_BACKEND", std::nullopt};
+        yams::test::ScopedEnvVar modelEnv{"YAMS_PREFERRED_MODEL", std::nullopt};
+        yams::test::ScopedEnvVar dimEnv{"YAMS_EMBED_DIM", std::nullopt};
+
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open((env.dataDir / "vectors.db").string().c_str(), &db) == SQLITE_OK);
+        const std::string sql =
+            "CREATE TABLE vectors(rowid INTEGER PRIMARY KEY, chunk_id TEXT, "
+            "document_hash TEXT, embedding BLOB, embedding_dim INTEGER, model_id TEXT);"
+            "INSERT INTO vectors VALUES(1, 'c1', 'd1', zeroblob(1536), 384, '" +
+            config384 + "');";
+        REQUIRE(sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(db);
+
+        auto cli = env.makeCli();
+        DoctorContext ctx(cli.get());
+        DimConsistencyCheck check;
+        const auto result = check.execute(ctx, nullptr);
+
+        CHECK(result.backend == "simeon");
+        CHECK(result.dbDim == 384U);
+        CHECK(result.targetDim == 384U);
+        CHECK_FALSE(result.mismatch);
+        CHECK(result.spaceMismatch);
+        CHECK(result.foreignEmbeddingSpace == std::optional<std::string>{config384});
+    }
 }

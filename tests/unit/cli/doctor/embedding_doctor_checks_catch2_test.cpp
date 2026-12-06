@@ -270,7 +270,9 @@ TEST_CASE("VectorFixRepair respects active backend and foreign embedding space",
 backend = "simeon"
 preferred_model = "simeon-default"
 )toml");
-        env.seedVectorsDb(1024, "simeon-config-v1:char_and_word:3-5:sketch=4096:output=1024");
+        env.seedVectorsDb(
+            1024,
+            "simeon-config-v1:char_and_word:3-5:sketch=4096:output=1024:projection=fwht:l2=1");
 
         auto cli = env.makeCli();
         DoctorContext ctx(cli.get());
@@ -317,7 +319,8 @@ backend = "simeon"
 preferred_model = "simeon-default"
 embedding_dim = 1024
 )toml");
-        env.seedVectorsDb(768, "simeon-config-v1:char_and_word:3-5:sketch=4096:output=768");
+        env.seedVectorsDb(
+            768, "simeon-config-v1:char_and_word:3-5:sketch=4096:output=768:projection=fwht:l2=1");
         env.seedOnnxModel("all-mpnet-base-v2", R"({"hidden_size": 768})");
 
         auto cli = env.makeCli();
@@ -411,7 +414,8 @@ backend = "simeon"
 preferred_model = "simeon-default"
 embedding_dim = 1024
 )toml");
-        env.seedVectorsDb(768, "simeon-config-v1:char_and_word:3-5:sketch=4096:output=768");
+        env.seedVectorsDb(
+            768, "simeon-config-v1:char_and_word:3-5:sketch=4096:output=768:projection=fwht:l2=1");
 
         // Point config path at an existing directory so write_config_value/write_dimension_config
         // deterministically fails cross-platform (even when running as root).
@@ -472,5 +476,115 @@ embedding_dim = 1024
             CHECK(jsonOut.str().find("\"status\":\"ok\"") != std::string::npos);
             CHECK(jsonOut.str().find("\"db_dim\":1024") != std::string::npos);
         }
+    }
+
+    SECTION("backend=auto with no preferred_model on 384-d Simeon DB and leftover 384-d ONNX model "
+            "refuses to rewrite config") {
+        DoctorEmbeddingEnv env(R"toml(
+[embeddings]
+backend = "auto"
+)toml");
+        env.seedVectorsDb(384, "simeon-v1-384");
+        env.seedOnnxModel("all-MiniLM-L6-v2", R"({"hidden_size": 384})");
+
+        auto cli = env.makeCli();
+        DoctorContext ctx(cli.get());
+        VectorFixRepair repair(cli.get());
+        const auto result = repair.execute(ctx);
+
+        CHECK(result.backend == "auto");
+        CHECK(result.dbDim == std::optional<size_t>{384U});
+        CHECK_FALSE(result.fixed);
+        CHECK_FALSE(result.mismatch);
+        CHECK_FALSE(result.error.empty());
+        CHECK(result.error.find("embeddings.backend") != std::string::npos);
+        CHECK(result.error.find("simeon-v1-384") != std::string::npos);
+
+        // config.toml must remain untouched (no embeddings.preferred_model written)
+        const auto kv = yams::config::parse_simple_toml(env.configPath);
+        CHECK(kv.find("embeddings.preferred_model") == kv.end());
+        CHECK(kv.at("embeddings.backend") == "auto");
+
+        std::ostringstream jsonOut;
+        VectorFixRepair::render(jsonOut, result, true);
+        CHECK(jsonOut.str().find("\"status\":\"error\"") != std::string::npos);
+        CHECK(jsonOut.str().find("simeon-v1-384") != std::string::npos);
+
+        std::ostringstream textOut;
+        VectorFixRepair::render(textOut, result, false);
+        CHECK(textOut.str().find("embeddings.backend") != std::string::npos);
+        CHECK(textOut.str().find("aligned") == std::string::npos);
+    }
+
+    SECTION("Simeon fixed_hash_384 / simeon-v1-384 resolves 384-d in ModelCheck and "
+            "VectorFixRepair") {
+        for (const auto* toml : {
+                 R"toml(
+[embeddings]
+backend = "simeon"
+preferred_model = "simeon-v1-384"
+)toml",
+                 R"toml(
+[embeddings]
+backend = "simeon"
+
+[embeddings.simeon]
+encoder_profile = "fixed_hash_384"
+)toml",
+             }) {
+            DoctorEmbeddingEnv env(toml);
+            env.seedVectorsDb(384, "simeon-v1-384");
+
+            auto cli = env.makeCli();
+            DoctorContext ctx(cli.get());
+
+            ModelCheck modelCheck;
+            const auto modelRes = modelCheck.execute(ctx, nullptr);
+            CHECK(modelRes.backend == "simeon");
+            CHECK(modelRes.isTrainingFree);
+            CHECK(modelRes.activeModel == "simeon-v1-384");
+            CHECK(modelRes.activeDim == 384U);
+
+            VectorFixRepair repair(cli.get());
+            const auto fixRes = repair.execute(ctx);
+            CHECK(fixRes.backend == "simeon");
+            CHECK(fixRes.modelName == "simeon-v1-384");
+            CHECK(fixRes.modelDim == std::optional<size_t>{384U});
+            CHECK(fixRes.dbDim == std::optional<size_t>{384U});
+            CHECK_FALSE(fixRes.mismatch);
+            CHECK_FALSE(fixRes.spaceMismatch);
+            CHECK_FALSE(fixRes.fixed);
+            CHECK(fixRes.error.empty());
+        }
+    }
+
+    SECTION("Simeon same-dim profile mismatch (v1-384 DB vs configurable output_dim=384) is caught "
+            "by VectorFixRepair and EmbeddingHealthCheck") {
+        DoctorEmbeddingEnv env(R"toml(
+[embeddings]
+backend = "simeon"
+
+[embeddings.simeon]
+output_dim = 384
+)toml");
+        env.seedVectorsDb(384, "simeon-v1-384");
+
+        auto cli = env.makeCli();
+        DoctorContext ctx(cli.get());
+
+        EmbeddingHealthCheck healthCheck;
+        const auto healthRes = healthCheck.execute(ctx, nullptr);
+        CHECK_FALSE(healthRes.ok);
+        CHECK(healthRes.spaceMismatch);
+        CHECK(healthRes.foreignEmbeddingSpace == std::optional<std::string>{"simeon-v1-384"});
+
+        VectorFixRepair repair(cli.get());
+        const auto fixRes = repair.execute(ctx);
+        CHECK(fixRes.backend == "simeon");
+        CHECK(fixRes.spaceMismatch);
+        CHECK(fixRes.foreignEmbeddingSpace == std::optional<std::string>{"simeon-v1-384"});
+        CHECK(fixRes.mismatch);
+        CHECK_FALSE(fixRes.fixed);
+        CHECK(fixRes.error.find("simeon-v1-384") != std::string::npos);
     }
 }

@@ -119,9 +119,18 @@ ModelsCheckResult checkInstalledModels(YamsCLI* cli) {
     embeddingConfig.configFilePath = yams::config::get_config_path();
     const auto policy = yams::daemon::ConfigResolver::resolveEmbeddingConfig(embeddingConfig, {});
     result.backend = policy.backend;
-    result.isTrainingFree = policy.isTrainingFree || (policy.backend == "simeon");
+    result.isTrainingFree =
+        policy.isTrainingFree || (policy.backend == "simeon") ||
+        ((result.backend.empty() || result.backend == "auto" || result.backend == "daemon") &&
+         vecutil::isSimeonSpaceIdentity(policy.preferredModel));
     result.activeModel = policy.preferredModel;
-    if (result.backend == "onnxruntime" && result.activeModel.empty()) {
+    if (result.isTrainingFree) {
+        const auto simeonTarget =
+            vecutil::resolveSimeonProfileTarget(embeddingConfig.configFilePath, policy.dimension);
+        if (simeonTarget.profileName != "simeon-default" || result.activeModel.empty()) {
+            result.activeModel = simeonTarget.profileName;
+        }
+    } else if (result.backend == "onnxruntime" && result.activeModel.empty()) {
         if (auto discovered = vecutil::discoverFirstOnnxModel(dataPath)) {
             result.activeModel = *discovered;
         }
@@ -292,8 +301,9 @@ DimensionCheckResult checkDimensions(YamsCLI* cli,
     }
 
     // Resolve policy without dataPath so existing vectors.db never self-masks targetDimension.
+    const fs::path cfgPath = yams::config::get_config_path();
     yams::daemon::DaemonConfig embeddingConfig;
-    embeddingConfig.configFilePath = yams::config::get_config_path();
+    embeddingConfig.configFilePath = cfgPath;
     const auto policy = yams::daemon::ConfigResolver::resolveEmbeddingConfig(embeddingConfig, {});
 
     result.backend = policy.backend;
@@ -301,8 +311,21 @@ DimensionCheckResult checkDimensions(YamsCLI* cli,
         result.backend = vecutil::normalizeEmbeddingBackend(cachedStatus->embeddingBackend);
     }
     result.preferredModel = policy.preferredModel;
-    const bool isSimeon = policy.isTrainingFree || result.backend == "simeon";
-    if (result.backend == "onnxruntime" && result.preferredModel.empty()) {
+    const bool isSimeon =
+        policy.isTrainingFree || result.backend == "simeon" ||
+        ((result.backend.empty() || result.backend == "auto" || result.backend == "daemon") &&
+         vecutil::isSimeonSpaceIdentity(policy.preferredModel));
+    std::optional<vecutil::SimeonProfileTarget> simeonTarget;
+    if (isSimeon) {
+        std::optional<size_t> configuredDim = policy.dimension;
+        if (cachedStatus && cachedStatus->embeddingAvailable && cachedStatus->embeddingDim > 0) {
+            configuredDim = cachedStatus->embeddingDim;
+        }
+        simeonTarget = vecutil::resolveSimeonProfileTarget(cfgPath, configuredDim);
+        if (simeonTarget->profileName != "simeon-default" || result.preferredModel.empty()) {
+            result.preferredModel = simeonTarget->profileName;
+        }
+    } else if (result.backend == "onnxruntime" && result.preferredModel.empty()) {
         if (auto discovered = vecutil::discoverFirstOnnxModel(dataPath)) {
             result.preferredModel = *discovered;
         }
@@ -312,6 +335,13 @@ DimensionCheckResult checkDimensions(YamsCLI* cli,
     if (cachedStatus && cachedStatus->embeddingAvailable && cachedStatus->embeddingDim > 0) {
         result.targetDimension = cachedStatus->embeddingDim;
         result.targetSource = "daemon_provider";
+    }
+    // Fixed-dimension Simeon profiles (simeon-v1-384, static) take precedence over generic
+    // embedding_dim keys, matching SimeonBackend::resolveEncoder().
+    if (result.targetDimension == 0 && isSimeon && simeonTarget &&
+        (simeonTarget->profileName == "simeon-v1-384" || simeonTarget->profileName == "static")) {
+        result.targetDimension = simeonTarget->dimension;
+        result.targetSource = simeonTarget->dimSource;
     }
     // Priority 2: explicit config or env dimension (never DB/sentinel)
     if (result.targetDimension == 0 && policy.dimension) {
@@ -324,11 +354,11 @@ DimensionCheckResult checkDimensions(YamsCLI* cli,
             result.targetSource = it->second;
         }
     }
-    // Priority 3: backend default (Simeon 1024) or ONNX model metadata/heuristic
+    // Priority 3: backend profile/default (Simeon) or ONNX model metadata/heuristic
     if (result.targetDimension == 0) {
-        if (isSimeon) {
-            result.targetDimension = 1024;
-            result.targetSource = "simeon_default";
+        if (isSimeon && simeonTarget) {
+            result.targetDimension = simeonTarget->dimension;
+            result.targetSource = simeonTarget->dimSource;
         } else if (!result.preferredModel.empty()) {
             if (auto cfgDim =
                     vecutil::getModelDimensionFromMetadata(dataPath, result.preferredModel)) {
@@ -341,9 +371,11 @@ DimensionCheckResult checkDimensions(YamsCLI* cli,
         }
     }
 
-    // Check foreign embedding space (same-dim cross-backend/cross-model mismatch)
-    if (auto foreign =
-            vecutil::detectForeignEmbeddingSpace(dbPath, result.backend, result.preferredModel)) {
+    // Check foreign embedding space (same-dim cross-backend/cross-model/cross-profile mismatch)
+    const std::string expectedSimeonSpace =
+        (isSimeon && simeonTarget) ? simeonTarget->spaceIdentity : std::string{};
+    if (auto foreign = vecutil::detectForeignEmbeddingSpace(
+            dbPath, result.backend, result.preferredModel, expectedSimeonSpace)) {
         result.foreignEmbeddingSpace = std::move(*foreign);
         result.spaceMismatch = true;
     }

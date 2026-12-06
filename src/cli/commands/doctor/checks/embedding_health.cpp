@@ -65,6 +65,24 @@ EmbeddingHealthCheck::Result EmbeddingHealthCheck::execute(const DoctorContext& 
         }
     }
 
+    const bool isSimeon = policy.isTrainingFree || r.backend == "simeon" ||
+                          ((r.backend.empty() || r.backend == "auto" || r.backend == "daemon") &&
+                           vecutil::isSimeonSpaceIdentity(policy.preferredModel));
+    std::string expectedSimeonSpace;
+    if (isSimeon) {
+        std::optional<size_t> configuredDim = policy.dimension;
+        if (status && status->embeddingAvailable && status->embeddingDim > 0) {
+            configuredDim = status->embeddingDim;
+        }
+        const auto simeonTarget =
+            vecutil::resolveSimeonProfileTarget(ctx.configPath(), configuredDim);
+        expectedSimeonSpace = simeonTarget.spaceIdentity;
+        if (r.modelId.empty() ||
+            (r.modelId == "simeon-default" && simeonTarget.profileName != "simeon-default")) {
+            r.modelId = simeonTarget.profileName;
+        }
+    }
+
     if (r.modelId.empty()) {
         r.modelId = policy.preferredModel;
         if (r.backend == "onnxruntime" && r.modelId.empty()) {
@@ -76,7 +94,8 @@ EmbeddingHealthCheck::Result EmbeddingHealthCheck::execute(const DoctorContext& 
 
     // Check vectors.db for rows from a foreign embedding space
     const auto vecDbPath = ctx.dataDir() / "vectors.db";
-    if (auto foreign = vecutil::detectForeignEmbeddingSpace(vecDbPath, r.backend, r.modelId)) {
+    if (auto foreign = vecutil::detectForeignEmbeddingSpace(vecDbPath, r.backend, r.modelId,
+                                                            expectedSimeonSpace)) {
         r.foreignEmbeddingSpace = std::move(*foreign);
         r.spaceMismatch = true;
     }

@@ -32,18 +32,33 @@ DimConsistencyCheck::execute(const DoctorContext& ctx, const daemon::StatusRespo
 
     // Resolve one command-local effective policy snapshot WITHOUT a data directory so an
     // existing vectors.db cannot become the target and self-mask a mismatch.
+    const auto cfgPath = ctx.configPath();
     yams::daemon::DaemonConfig embeddingConfig;
-    embeddingConfig.configFilePath = ctx.configPath();
+    embeddingConfig.configFilePath = cfgPath;
     const auto policy = yams::daemon::ConfigResolver::resolveEmbeddingConfig(embeddingConfig, {});
 
     r.backend = policy.backend;
     if (r.backend == "auto" && daemonStatus && !daemonStatus->embeddingBackend.empty()) {
         r.backend = vecutil::normalizeEmbeddingBackend(daemonStatus->embeddingBackend);
     }
-    const bool isSimeon = policy.isTrainingFree || r.backend == "simeon";
+    const bool isSimeon = policy.isTrainingFree || r.backend == "simeon" ||
+                          ((r.backend.empty() || r.backend == "auto" || r.backend == "daemon") &&
+                           vecutil::isSimeonSpaceIdentity(policy.preferredModel));
+
+    std::optional<vecutil::SimeonProfileTarget> simeonTarget;
+    if (isSimeon) {
+        std::optional<size_t> configuredDim = policy.dimension;
+        if (daemonStatus && daemonStatus->embeddingAvailable && daemonStatus->embeddingDim > 0) {
+            configuredDim = daemonStatus->embeddingDim;
+        }
+        simeonTarget = vecutil::resolveSimeonProfileTarget(cfgPath, configuredDim);
+    }
 
     r.preferredModel = policy.preferredModel;
-    if (r.backend == "onnxruntime" && r.preferredModel.empty()) {
+    if (isSimeon && simeonTarget &&
+        (simeonTarget->profileName != "simeon-default" || r.preferredModel.empty())) {
+        r.preferredModel = simeonTarget->profileName;
+    } else if (r.backend == "onnxruntime" && r.preferredModel.empty()) {
         if (auto discovered = vecutil::discoverFirstOnnxModel(dataPath)) {
             r.preferredModel = *discovered;
         }
@@ -57,6 +72,14 @@ DimConsistencyCheck::execute(const DoctorContext& ctx, const daemon::StatusRespo
     if (daemonStatus && daemonStatus->embeddingAvailable && daemonStatus->embeddingDim > 0) {
         targetDim = daemonStatus->embeddingDim;
         targetSrc = "daemon_provider";
+    }
+
+    // Fixed-dimension Simeon profiles (simeon-v1-384, static) take precedence over generic
+    // embedding_dim keys, matching SimeonBackend::resolveEncoder().
+    if (targetDim == 0 && isSimeon && simeonTarget &&
+        (simeonTarget->profileName == "simeon-v1-384" || simeonTarget->profileName == "static")) {
+        targetDim = simeonTarget->dimension;
+        targetSrc = simeonTarget->dimSource;
     }
 
     // Priority 2: Explicit config or environment dimension
@@ -78,11 +101,11 @@ DimConsistencyCheck::execute(const DoctorContext& ctx, const daemon::StatusRespo
         }
     }
 
-    // Priority 3: Backend default (Simeon 1024) or ONNX model metadata/heuristic
+    // Priority 3: Backend profile/default (Simeon) or ONNX model metadata/heuristic
     if (targetDim == 0) {
-        if (isSimeon) {
-            targetDim = 1024;
-            targetSrc = "simeon_default";
+        if (isSimeon && simeonTarget) {
+            targetDim = simeonTarget->dimension;
+            targetSrc = simeonTarget->dimSource;
         } else if (!r.preferredModel.empty()) {
             if (auto cfgDim = vecutil::getModelDimensionFromMetadata(dataPath, r.preferredModel)) {
                 targetDim = *cfgDim;
@@ -99,15 +122,16 @@ DimConsistencyCheck::execute(const DoctorContext& ctx, const daemon::StatusRespo
     r.mismatch = (targetDim != 0 && r.dbDim != 0 && r.dbDim != targetDim);
 
     // Foreign embedding-space check: catches same-dimension different-space mismatches
-    // (e.g. 1024-d Simeon DB vs 1024-d ONNX bge-large, or 768-d ONNX DB vs 768-d Simeon).
-    if (auto foreign =
-            vecutil::detectForeignEmbeddingSpace(vecDbPath, r.backend, r.preferredModel)) {
+    // (e.g. 1024-d Simeon DB vs 1024-d ONNX bge-large, or 384-d simeon-v1-384 vs configurable 384).
+    const std::string expectedSimeonSpace =
+        (isSimeon && simeonTarget) ? simeonTarget->spaceIdentity : std::string{};
+    if (auto foreign = vecutil::detectForeignEmbeddingSpace(vecDbPath, r.backend, r.preferredModel,
+                                                            expectedSimeonSpace)) {
         r.foreignEmbeddingSpace = std::move(*foreign);
         r.spaceMismatch = true;
     }
 
     // Config consistency check
-    auto cfgPath = ctx.configPath();
     std::error_code cfgEc;
     if (!cfgPath.empty() && std::filesystem::exists(cfgPath, cfgEc) && !cfgEc) {
         auto dimConfig = ctx.readConfigDims();
