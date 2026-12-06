@@ -2894,11 +2894,13 @@ public:
                 // Path and blob nodes count toward the node limit, so never ask for fewer
                 // nodes than the default; the related list is capped below.
                 graphReq.limit = std::max(kDefaultGraphNodeLimit, req.graphLimit);
+                graphReq.maxResults = std::max(graphReq.maxResults, graphReq.limit);
+                graphReq.maxResultsPerDepth = std::max(graphReq.maxResultsPerDepth, graphReq.limit);
                 graphReq.hydrateFully = true;
-                graphReq.relationFilters = {
-                    GraphRelationType::SameContent, GraphRelationType::RenamedFrom,
-                    GraphRelationType::RenamedTo, GraphRelationType::PathVersion,
-                    GraphRelationType::SemanticNeighbor};
+                // Traverse all outgoing relations so custom typed document-to-document edges
+                // (e.g. supports, contradicts, supersedes) surface alongside built-in relations.
+                // Non-document nodes (tags, paths, entities) lack documentHash and are skipped
+                // below; self-blobs share foundDoc->sha256Hash and are filtered by seenHashes.
 
                 auto graphResult = ctx_.graphQueryService->query(graphReq);
                 if (graphResult && !graphResult.value().allConnectedNodes.empty()) {

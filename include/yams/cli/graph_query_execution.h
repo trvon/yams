@@ -1,5 +1,6 @@
 #pragma once
 
+#include <yams/cli/graph_ingest_support.h>
 #include <yams/core/types.h>
 #include <yams/daemon/ipc/ipc_protocol_responses.h>
 
@@ -9,6 +10,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace yams::daemon {
 class DaemonClient;
@@ -46,6 +48,8 @@ struct DocumentGraphLookupOptions {
     // Max related documents; 0 keeps the daemon's default caps.
     std::size_t limit{0};
     bool verbose{false};
+    // Optional relation filter (-r/--relation); when non-empty, traverses doc:<hash> via KG.
+    std::string relationFilter;
     // Base for a relative name; relative names are sent as the absolute stored path first.
     std::filesystem::path cwd;
 };
@@ -71,5 +75,9 @@ executeGraphTraversalByNode(yams::daemon::DaemonClient& client,
 boost::asio::awaitable<Result<yams::daemon::GetResponse>>
 executeDocumentGraphLookup(yams::daemon::DaemonClient& client,
                            const DocumentGraphLookupOptions& options);
+
+boost::asio::awaitable<Result<GraphLinkResolvedEndpoint>>
+resolveGraphLinkEndpoint(yams::daemon::DaemonClient& client, std::string_view ref,
+                         std::string_view endpointLabel, const std::filesystem::path& cwd);
 
 } // namespace yams::cli

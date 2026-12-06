@@ -1459,6 +1459,78 @@ TEST_CASE("DocumentService graph lookup matches doc node traversal",
     }
 }
 
+TEST_CASE("DocumentService graph lookup surfaces custom typed document edges",
+          "[document][service][retrieval][graph]") {
+    DocumentFixture fixture;
+
+    auto kgStoreRes = yams::metadata::makeSqliteKnowledgeGraphStore(*fixture.pool_);
+    REQUIRE(kgStoreRes);
+    std::shared_ptr<KnowledgeGraphStore> kgStore = std::move(kgStoreRes.value());
+
+    metadata::DocumentQueryOptions binaryQuery;
+    binaryQuery.fileName = "libsample.so";
+    auto binaryDocs = fixture.metadataRepo_->queryDocuments(binaryQuery);
+    REQUIRE(binaryDocs);
+    REQUIRE(binaryDocs.value().size() == 1);
+    const auto hash3 = binaryDocs.value().front().sha256Hash;
+
+    auto upsert = [&](const std::string& key, const std::string& label, const std::string& type) {
+        KGNode node;
+        node.nodeKey = key;
+        node.label = label;
+        node.type = type;
+        auto id = kgStore->upsertNode(node);
+        REQUIRE(id);
+        return id.value();
+    };
+    auto addEdge = [&](std::int64_t src, std::int64_t dst, const std::string& relation) {
+        KGEdge edge;
+        edge.srcNodeId = src;
+        edge.dstNodeId = dst;
+        edge.relation = relation;
+        REQUIRE(kgStore->addEdge(edge));
+    };
+
+    const auto docNode1 = upsert("doc:" + fixture.testHash1_, "test1.txt", "document");
+    const auto docNode2 = upsert("doc:" + fixture.testHash2_, "test2.md", "document");
+    const auto docNode3 = upsert("doc:" + hash3, "libsample.so", "document");
+    const auto tagNode = upsert("tag:noise", "noise", "tag");
+    const auto blobNode1 = upsert("blob:" + fixture.testHash1_, fixture.testHash1_, "blob");
+
+    addEdge(docNode1, docNode2, "supports");
+    addEdge(docNode2, docNode3, "contradicts");
+    addEdge(docNode1, tagNode, "has_tag");
+    addEdge(docNode1, blobNode1, "has_blob");
+
+    fixture.appContext_.kgStore = kgStore;
+    fixture.appContext_.graphQueryService = makeGraphQueryService(kgStore, fixture.metadataRepo_);
+    REQUIRE(fixture.appContext_.graphQueryService);
+    auto service = makeDocumentService(fixture.appContext_);
+
+    RetrieveDocumentRequest request;
+    request.hash = fixture.testHash1_;
+    request.metadataOnly = true;
+    request.graph = true;
+    request.depth = 2;
+
+    auto result = service->retrieve(request);
+    REQUIRE(result);
+    REQUIRE(result.value().graphEnabled);
+    REQUIRE(result.value().related.size() == 2);
+
+    std::map<std::string, std::pair<std::string, int>> byHash;
+    for (const auto& rel : result.value().related) {
+        byHash[rel.hash] = {rel.relationship.value_or(""), rel.distance};
+    }
+    REQUIRE(byHash.count(fixture.testHash2_) == 1);
+    CHECK(byHash[fixture.testHash2_].first == "supports");
+    CHECK(byHash[fixture.testHash2_].second == 1);
+
+    REQUIRE(byHash.count(hash3) == 1);
+    CHECK(byHash[hash3].first == "contradicts");
+    CHECK(byHash[hash3].second == 2);
+}
+
 TEST_CASE("DocumentService graph lookup caps related documents at graphLimit",
           "[document][service][retrieval][graph]") {
     // #280 follow-up: `yams graph --limit` did not reach the lookup, which kept up to 100 graph

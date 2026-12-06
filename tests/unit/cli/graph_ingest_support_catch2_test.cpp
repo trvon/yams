@@ -2,6 +2,8 @@
 
 #include <yams/cli/graph_ingest_support.h>
 
+#include <limits>
+
 using nlohmann::json;
 using namespace yams;
 using namespace yams::cli;
@@ -189,4 +191,146 @@ TEST_CASE("graph ingest payload carries the request namespace into every chunk",
     }
     CHECK_FALSE(parseGraphIngestPayloadText(R"({"ns":"","nodes":[]})").has_value());
     CHECK_FALSE(parseGraphIngestPayloadText(R"({"ns":3,"nodes":[]})").has_value());
+}
+
+TEST_CASE("graph link endpoint classification guards Windows drive paths and custom keys",
+          "[cli][graph][link]") {
+    // Windows drive paths must never be misclassified as KG node keys.
+    CHECK(isWindowsDrivePath(R"(C:\Users\docs\spec.md)"));
+    CHECK(isWindowsDrivePath("c:/Users/docs/spec.md"));
+    CHECK(isWindowsDrivePath("D:"));
+    CHECK_FALSE(isWindowsDrivePath("doc:abc123"));
+    CHECK_FALSE(isWindowsDrivePath("a:1"));
+
+    for (const auto* winPath : {R"(C:\Users\docs\spec.md)", "c:/Users/docs/spec.md", "D:"}) {
+        CHECK_FALSE(hasKnownGraphNodeKeyPrefix(winPath));
+        CHECK_FALSE(isFallbackGraphNodeKeyCandidate(winPath));
+        CHECK(classifyGraphLinkEndpoint(winPath) == GraphLinkRefKind::DocumentNameOrPath);
+    }
+
+    // Known KG prefixes require a non-empty suffix.
+    for (const auto* known :
+         {"doc:deadbeef", "blob:deadbeef", "path:file:/a/b", "tag:ml", "entity:einstein",
+          "nl_entity:person:ada", "topology:cluster:1", "segment:s1"}) {
+        CHECK(hasKnownGraphNodeKeyPrefix(known));
+        CHECK(classifyGraphLinkEndpoint(known) == GraphLinkRefKind::KnownNodeKey);
+    }
+    CHECK_FALSE(hasKnownGraphNodeKeyPrefix("doc:"));
+    CHECK_FALSE(hasKnownGraphNodeKeyPrefix("entity:"));
+    CHECK_FALSE(isFallbackGraphNodeKeyCandidate("doc:"));
+    CHECK_FALSE(isFallbackGraphNodeKeyCandidate(":suffix"));
+
+    // Arbitrary non-path KG keys qualify for fallback lookup; paths with colons do not.
+    CHECK(isFallbackGraphNodeKeyCandidate("paper:a"));
+    CHECK(isFallbackGraphNodeKeyCandidate("note:z"));
+    CHECK(isFallbackGraphNodeKeyCandidate("fn:abc123:0x1000"));
+    CHECK_FALSE(isFallbackGraphNodeKeyCandidate("/tmp/v1:draft.md"));
+    CHECK_FALSE(isFallbackGraphNodeKeyCandidate("docs/2026:report.md"));
+    CHECK_FALSE(isFallbackGraphNodeKeyCandidate("spec"));
+
+    // Full SHA-256 and valid hex prefixes classify as HashCandidate; short words stay names.
+    const std::string fullSha(64, 'a');
+    CHECK(classifyGraphLinkEndpoint(fullSha) == GraphLinkRefKind::HashCandidate);
+    CHECK(classifyGraphLinkEndpoint("deadbeef") == GraphLinkRefKind::HashCandidate);
+    CHECK(classifyGraphLinkEndpoint("abcdef") == GraphLinkRefKind::HashCandidate);
+    CHECK(classifyGraphLinkEndpoint("spec") == GraphLinkRefKind::DocumentNameOrPath);
+    CHECK(classifyGraphLinkEndpoint("cafe") == GraphLinkRefKind::DocumentNameOrPath);
+    CHECK(classifyGraphLinkEndpoint("docs/spec.md") == GraphLinkRefKind::DocumentNameOrPath);
+}
+
+TEST_CASE("graph link validates relation, weight, properties and builds KgIngestRequest",
+          "[cli][graph][link]") {
+    auto rel = normalizeGraphLinkRelation("  Derived-From ");
+    REQUIRE(rel.has_value());
+    CHECK(rel.value() == "derived_from");
+
+    auto aliasRel = normalizeGraphLinkRelation("SUPPORTS");
+    REQUIRE(aliasRel.has_value());
+    CHECK(aliasRel.value() == "supports");
+
+    CHECK_FALSE(normalizeGraphLinkRelation("").has_value());
+    CHECK_FALSE(normalizeGraphLinkRelation("   ").has_value());
+
+    CHECK(validateGraphLinkWeight(0.0f).has_value());
+    CHECK(validateGraphLinkWeight(1.5f).has_value());
+    CHECK_FALSE(validateGraphLinkWeight(-0.1f).has_value());
+    CHECK_FALSE(validateGraphLinkWeight(std::numeric_limits<float>::quiet_NaN()).has_value());
+    CHECK_FALSE(validateGraphLinkWeight(std::numeric_limits<float>::infinity()).has_value());
+
+    auto emptyProps = buildGraphLinkPropertiesJson("", "", {});
+    REQUIRE(emptyProps.has_value());
+    CHECK(emptyProps.value().empty());
+
+    auto mergedProps = buildGraphLinkPropertiesJson("audit", "verified", {"source=ci", "k=a=b"});
+    REQUIRE(mergedProps.has_value());
+    const auto propsObj = json::parse(mergedProps.value());
+    CHECK(propsObj["ns"] == "audit");
+    CHECK(propsObj["note"] == "verified");
+    CHECK(propsObj["source"] == "ci");
+    CHECK(propsObj["k"] == "a=b");
+
+    CHECK_FALSE(buildGraphLinkPropertiesJson("", "", {"missing_equals"}).has_value());
+    CHECK_FALSE(buildGraphLinkPropertiesJson("", "", {"=empty_key"}).has_value());
+    CHECK_FALSE(buildGraphLinkPropertiesJson("", "", {"ns="}).has_value());
+    CHECK_FALSE(buildGraphLinkPropertiesJson("a", "", {"ns=b"}).has_value());
+    CHECK_FALSE(buildGraphLinkPropertiesJson("", "x", {"note=y"}).has_value());
+
+    GraphLinkRequestOptions opts;
+    opts.src.nodeKey = "doc:aaa";
+    opts.src.ensureDocumentNode =
+        daemon::KgIngestNode{"doc:aaa", "/docs/spec.md", "document", R"({"ns":"should_clear"})"};
+    opts.dst.nodeKey = "doc:bbb";
+    opts.dst.ensureDocumentNode =
+        daemon::KgIngestNode{"doc:bbb", "/docs/result.md", "document", ""};
+    opts.relation = "Supports";
+    opts.weight = 0.8f;
+    opts.ns = "audit";
+    opts.note = "strong match";
+
+    auto reqRes = buildGraphLinkIngestRequest(opts);
+    REQUIRE(reqRes.has_value());
+    const auto& req = reqRes.value();
+    CHECK(req.skipExistingNodes);
+    CHECK_FALSE(req.skipExistingEdges);
+    CHECK(req.ns == "audit");
+    REQUIRE(req.nodes.size() == 2);
+    CHECK(req.nodes[0].nodeKey == "doc:aaa");
+    CHECK(req.nodes[0].properties.empty()); // doc: nodes stay un-namespaced
+    CHECK(req.nodes[1].nodeKey == "doc:bbb");
+    REQUIRE(req.edges.size() == 1);
+    CHECK(req.edges[0].srcNodeKey == "doc:aaa");
+    CHECK(req.edges[0].dstNodeKey == "doc:bbb");
+    CHECK(req.edges[0].relation == "supports");
+    CHECK(req.edges[0].weight == 0.8f);
+    const auto edgeProps = json::parse(req.edges[0].properties);
+    CHECK(edgeProps["ns"] == "audit");
+    CHECK(edgeProps["note"] == "strong match");
+
+    // Self-link deduplicates ensured document node.
+    opts.dst = opts.src;
+    auto selfReq = buildGraphLinkIngestRequest(opts);
+    REQUIRE(selfReq.has_value());
+    CHECK(selfReq.value().nodes.size() == 1);
+
+    GraphLinkJsonSummary summary;
+    summary.srcNodeKey = "doc:aaa";
+    summary.dstNodeKey = "doc:bbb";
+    summary.relation = "supports";
+    summary.weight = 0.8f;
+    summary.ns = "audit";
+    summary.propertiesJson = req.edges[0].properties;
+    summary.ingest.success = true;
+    summary.ingest.nodesInserted = 1;
+    summary.ingest.edgesInserted = 1;
+    const auto j = graphLinkResponseToJson(summary);
+    CHECK(j["action"] == "link");
+    CHECK(j["success"] == true);
+    CHECK(j["src_node_key"] == "doc:aaa");
+    CHECK(j["dst_node_key"] == "doc:bbb");
+    CHECK(j["relation"] == "supports");
+    CHECK(j["nodes_inserted"] == 1);
+    CHECK(j["edges_inserted"] == 1);
+    CHECK(j["edges_skipped"] == 0);
+    CHECK(j["ns"] == "audit");
+    CHECK(j["properties"]["note"] == "strong match");
 }

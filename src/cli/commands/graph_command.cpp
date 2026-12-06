@@ -238,6 +238,31 @@ public:
             cli_->setPendingCommand(this);
         });
 
+        auto* link = cmd->add_subcommand(
+            "link", "Create a typed edge between two documents or knowledge graph nodes");
+        link->add_option("src", linkSrc_, "Source document (name, path, hash) or KG node key")
+            ->required();
+        link->add_option("dst", linkDst_, "Destination document (name, path, hash) or KG node key")
+            ->required();
+        link->add_option("-r,--rel,--relation", linkRelation_,
+                         "Edge relation (e.g., supports, contradicts, supersedes)")
+            ->required();
+        link->add_option("-w,--weight", linkWeight_, "Edge weight (default: 1.0)")
+            ->default_val(1.0f);
+        link->add_option("--ns,--namespace", linkNs_,
+                         "Optional namespace stored in edge properties.ns")
+            ->check([](const std::string& value) {
+                return value.empty() ? std::string("--ns must not be empty") : std::string{};
+            });
+        link->add_option("--note", linkNote_, "Optional note stored in edge properties.note");
+        link->add_option("--prop", linkProps_, "Optional edge property as key=value (repeatable)")
+            ->allow_extra_args(false);
+        link->add_flag("--json", jsonOutput_, "Output as JSON");
+        link->callback([this]() {
+            mode_ = Mode::Link;
+            cli_->setPendingCommand(this);
+        });
+
         cmd->callback([this]() { cli_->setPendingCommand(this); });
     }
 
@@ -254,6 +279,9 @@ public:
             }
             if (mode_ == Mode::Remove) {
                 co_return co_await executeRemove();
+            }
+            if (mode_ == Mode::Link) {
+                co_return co_await executeLink();
             }
 
             if (!exploreQuery_.empty()) {
@@ -448,6 +476,106 @@ private:
         co_return Result<void>();
     }
 
+    boost::asio::awaitable<Result<void>> executeLink() {
+        auto normalizedRelation = normalizeGraphLinkRelation(linkRelation_);
+        if (!normalizedRelation) {
+            co_return normalizedRelation.error();
+        }
+        auto validatedWeight = validateGraphLinkWeight(linkWeight_);
+        if (!validatedWeight) {
+            co_return validatedWeight.error();
+        }
+        auto propertiesJson = buildGraphLinkPropertiesJson(linkNs_, linkNote_, linkProps_);
+        if (!propertiesJson) {
+            co_return propertiesJson.error();
+        }
+
+        auto leaseRes = acquireGraphClientLease();
+        if (!leaseRes) {
+            co_return leaseRes.error();
+        }
+        auto leaseHandle = std::move(leaseRes.value());
+        printFallbackNoticeIfNeeded(leaseHandle.plan);
+        auto& client = **leaseHandle.lease;
+
+        auto srcRes = co_await resolveGraphLinkEndpoint(client, linkSrc_, "source", invocationCwd_);
+        if (!srcRes) {
+            co_return srcRes.error();
+        }
+        auto dstRes =
+            co_await resolveGraphLinkEndpoint(client, linkDst_, "destination", invocationCwd_);
+        if (!dstRes) {
+            co_return dstRes.error();
+        }
+
+        GraphLinkRequestOptions reqOptions;
+        reqOptions.src = std::move(srcRes.value());
+        reqOptions.dst = std::move(dstRes.value());
+        reqOptions.relation = normalizedRelation.value();
+        reqOptions.weight = validatedWeight.value();
+        reqOptions.ns = linkNs_;
+        reqOptions.note = linkNote_;
+        reqOptions.props = linkProps_;
+
+        auto requestRes = buildGraphLinkIngestRequest(reqOptions);
+        if (!requestRes) {
+            co_return requestRes.error();
+        }
+        const auto& request = requestRes.value();
+
+        auto r = co_await client.call<yams::daemon::KgIngestRequest>(request);
+        if (!r) {
+            co_return Error{r.error().code, "Graph link failed: " + r.error().message};
+        }
+        const auto& resp = r.value();
+        if (!resp.success) {
+            const std::string detail =
+                resp.errors.empty() ? std::string("ingest did not commit") : resp.errors.back();
+            co_return Error{ErrorCode::WriteError, "Graph link failed: " + detail};
+        }
+        if (!resp.nsConflicts.empty()) {
+            const auto& conflict = resp.nsConflicts.front();
+            co_return Error{ErrorCode::InvalidOperation, "Namespace conflict (" + conflict.reason +
+                                                             ") linking " + reqOptions.src.nodeKey +
+                                                             " -[" + normalizedRelation.value() +
+                                                             "]-> " + reqOptions.dst.nodeKey};
+        }
+        if (!resp.unresolvedEdges.empty()) {
+            const auto& unresolved = resp.unresolvedEdges.front();
+            std::string which = (unresolved.srcMissing && unresolved.dstMissing)
+                                    ? "source and destination"
+                                : unresolved.srcMissing ? "source"
+                                                        : "destination";
+            co_return Error{ErrorCode::NotFound, "Unresolved link " + which +
+                                                     " endpoint: " + unresolved.srcNodeKey +
+                                                     " -> " + unresolved.dstNodeKey};
+        }
+
+        GraphLinkJsonSummary summary;
+        summary.srcNodeKey = reqOptions.src.nodeKey;
+        summary.dstNodeKey = reqOptions.dst.nodeKey;
+        summary.relation = normalizedRelation.value();
+        summary.weight = validatedWeight.value();
+        summary.ns = request.ns;
+        summary.propertiesJson = propertiesJson.value();
+        summary.ingest = resp;
+
+        if (wantsJsonOutput()) {
+            std::cout << graphLinkResponseToJson(summary).dump(2) << "\n";
+        } else {
+            const char* verb = resp.edgesInserted > 0  ? "Linked"
+                               : resp.edgesUpdated > 0 ? "Updated"
+                                                       : "Unchanged";
+            std::cout << verb << " " << summary.srcNodeKey << " -[" << summary.relation << "]-> "
+                      << summary.dstNodeKey << " (weight=" << summary.weight;
+            if (!summary.ns.empty()) {
+                std::cout << ", ns=" << summary.ns;
+            }
+            std::cout << ")\n";
+        }
+        co_return Result<void>();
+    }
+
     Result<yams::cli::CliDaemonClientLease> acquireGraphClientLease() const {
         yams::daemon::ClientConfig cfg;
         if (cli_ && cli_->hasExplicitDataDir()) {
@@ -459,7 +587,9 @@ private:
             std::chrono::milliseconds(10000));
     }
 
-    bool wantsJsonOutput() const { return jsonOutput_ || outputFormat_ == "json"; }
+    bool wantsJsonOutput() const {
+        return jsonOutput_ || outputFormat_ == "json" || (cli_ != nullptr && cli_->getJsonOutput());
+    }
 
     void printFallbackNoticeIfNeeded(const yams::cli::CliDaemonClientPlan& plan) const {
         if (!plan.usedInProcessFallback) {
@@ -1065,6 +1195,7 @@ private:
                                                .depth = depth_,
                                                .limit = limitGiven() ? limit_ : 0,
                                                .verbose = verbose_,
+                                               .relationFilter = relationFilter_,
                                                .cwd = invocationCwd_});
         if (!r) {
             if (!name_.empty() &&
@@ -1299,7 +1430,7 @@ private:
     std::string lookupAtFile_;
     std::string traceFrom_;
     std::string traceTo_;
-    enum class Mode { Read, Ingest, Remove };
+    enum class Mode { Read, Ingest, Remove, Link };
     Mode mode_{Mode::Read};
     std::string ingestFile_;
     std::string removeNs_;
@@ -1307,6 +1438,13 @@ private:
     bool removeDryRun_{false};
     bool removeIncludeForeign_{false};
     bool ingestStrict_{false};
+    std::string linkSrc_;
+    std::string linkDst_;
+    std::string linkRelation_;
+    float linkWeight_{1.0f};
+    std::string linkNs_;
+    std::string linkNote_;
+    std::vector<std::string> linkProps_;
 };
 
 std::unique_ptr<ICommand> createGraphCommand() {
