@@ -225,7 +225,7 @@ public:
         throw std::runtime_error("scripted file chunk failure");
     }
 
-    std::vector<yams::chunking::Chunk> chunkData(yams::span<const std::byte> data) override {
+    std::vector<yams::chunking::Chunk> chunkData(std::span<const std::byte> data) override {
         std::vector<std::byte> copy(data.begin(), data.end());
         return {yams::chunking::Chunk{.data = std::move(copy),
                                       .hash = yams::crypto::SHA256Hasher::hash(data),
@@ -233,7 +233,7 @@ public:
                                       .size = data.size()}};
     }
 
-    std::vector<yams::chunking::Chunk> chunkDataLazy(yams::span<const std::byte> data) override {
+    std::vector<yams::chunking::Chunk> chunkDataLazy(std::span<const std::byte> data) override {
         return chunkData(data);
     }
 

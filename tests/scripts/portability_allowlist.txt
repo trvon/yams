@@ -91,9 +91,9 @@ src/search/search_engine.cpp:412:portability/env-read # reviewed raw environment
 src/search/search_engine.cpp:421:portability/env-read # reviewed raw environment read
 src/search/search_engine.cpp:2895:portability/env-read # reviewed raw environment read
 src/search/search_lexical_pipeline.cpp:559:portability/env-read # reviewed raw environment read
-src/storage/reference_counter.cpp:217:portability/env-read # reviewed raw environment read
-src/storage/reference_counter.cpp:274:portability/env-read # reviewed raw environment read
-src/storage/reference_db.cpp:363:portability/path-cstr # std::string filename, not filesystem::path
+src/storage/reference_counter.cpp:211:portability/env-read # reviewed raw environment read
+src/storage/reference_counter.cpp:268:portability/env-read # reviewed raw environment read
+src/storage/reference_db.cpp:357:portability/path-cstr # std::string filename, not filesystem::path
 src/storage/s3_signer.cpp:83:portability/env-read # reviewed raw environment read
 src/storage/s3_signer.cpp:159:portability/env-read # reviewed raw environment read
 src/storage/s3_signer.cpp:161:portability/env-read # reviewed raw environment read

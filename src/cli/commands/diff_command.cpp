@@ -14,13 +14,7 @@
 #include <yams/metadata/tree_differ.h>
 #include <yams/metadata/versioning_util.h>
 
-#if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
-#include <format>
-namespace yamsfmt = std;
-#else
 #include <spdlog/fmt/fmt.h>
-namespace yamsfmt = fmt;
-#endif
 
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -161,12 +155,10 @@ public:
 
             // Preserve clear snapshot error messages when one target was a snapshot
             if (snapshotAMeta && !snapshotBMeta) {
-                return Error{ErrorCode::NotFound,
-                             yamsfmt::format("Snapshot '{}' not found", targetB_)};
+                return Error{ErrorCode::NotFound, fmt::format("Snapshot '{}' not found", targetB_)};
             }
             if (!snapshotAMeta && snapshotBMeta) {
-                return Error{ErrorCode::NotFound,
-                             yamsfmt::format("Snapshot '{}' not found", targetA_)};
+                return Error{ErrorCode::NotFound, fmt::format("Snapshot '{}' not found", targetA_)};
             }
 
             if (!docARes) {
@@ -258,9 +250,9 @@ private:
                     pathList += p;
                 }
                 return Error{ErrorCode::InvalidArgument,
-                             yamsfmt::format("Ambiguous document name '{}' matches multiple paths: "
-                                             "{}. Specify an exact path.",
-                                             name, pathList)};
+                             fmt::format("Ambiguous document name '{}' matches multiple paths: "
+                                         "{}. Specify an exact path.",
+                                         name, pathList)};
             }
         }
 
@@ -311,7 +303,7 @@ private:
                     return ResolvedDocTarget{target, target, 0};
                 }
                 return Error{ErrorCode::NotFound,
-                             yamsfmt::format("Document hash '{}' not found", target)};
+                             fmt::format("Document hash '{}' not found", target)};
             }
 
             auto hashesRes = metadataRepo->findDistinctHashesByPrefix(target, 2);
@@ -321,11 +313,11 @@ private:
             const auto& hashes = hashesRes.value();
             if (hashes.empty()) {
                 return Error{ErrorCode::NotFound,
-                             yamsfmt::format("Document hash prefix '{}' not found", target)};
+                             fmt::format("Document hash prefix '{}' not found", target)};
             }
             if (hashes.size() > 1) {
                 return Error{ErrorCode::InvalidArgument,
-                             yamsfmt::format("Ambiguous hash prefix '{}'", target)};
+                             fmt::format("Ambiguous hash prefix '{}'", target)};
             }
 
             auto docRes = metadataRepo->getDocumentByHash(hashes.front());
@@ -334,7 +326,7 @@ private:
             }
             if (!docRes.value().has_value()) {
                 return Error{ErrorCode::NotFound,
-                             yamsfmt::format("Document hash prefix '{}' not found", target)};
+                             fmt::format("Document hash prefix '{}' not found", target)};
             }
             const auto& doc = docRes.value().value();
             std::int64_t ver = 0;
@@ -356,7 +348,7 @@ private:
             return versionsRes.error();
         }
         if (versionsRes.value().empty()) {
-            return Error{ErrorCode::NotFound, yamsfmt::format("Document '{}' not found", target)};
+            return Error{ErrorCode::NotFound, fmt::format("Document '{}' not found", target)};
         }
         const auto& latest = versionsRes.value().back();
         return ResolvedDocTarget{latest.doc.sha256Hash,
@@ -369,9 +361,8 @@ private:
                                             const std::string& hash) {
         auto bytesRes = contentStore->retrieveBytes(hash);
         if (!bytesRes) {
-            return Error{ErrorCode::NotFound,
-                         yamsfmt::format("Failed to retrieve content for '{}': {}", hash,
-                                         bytesRes.error().message)};
+            return Error{ErrorCode::NotFound, fmt::format("Failed to retrieve content for '{}': {}",
+                                                          hash, bytesRes.error().message)};
         }
         const auto& bytes = bytesRes.value();
         std::string content;
@@ -392,7 +383,7 @@ private:
         }
         const auto& versions = versionsRes.value();
         if (versions.empty()) {
-            return Error{ErrorCode::NotFound, yamsfmt::format("Document '{}' not found", targetA_)};
+            return Error{ErrorCode::NotFound, fmt::format("Document '{}' not found", targetA_)};
         }
 
         const bool anyExplicitVersion =
@@ -439,9 +430,9 @@ private:
             if (versions.size() < 2) {
                 return Error{
                     ErrorCode::InvalidArgument,
-                    yamsfmt::format("Document '{}' has only {} version(s); at least 2 versions "
-                                    "are required to diff",
-                                    targetA_, versions.size())};
+                    fmt::format("Document '{}' has only {} version(s); at least 2 versions "
+                                "are required to diff",
+                                targetA_, versions.size())};
             }
             fromIdx = versions.size() - 2;
             toIdx = versions.size() - 1;
@@ -450,9 +441,9 @@ private:
                 auto found = findVersionIdx(*toVersion_);
                 if (!found) {
                     return Error{ErrorCode::NotFound,
-                                 yamsfmt::format("Version {} not found for document '{}'; "
-                                                 "available versions: {}",
-                                                 *toVersion_, targetA_, formatAvailableVersions())};
+                                 fmt::format("Version {} not found for document '{}'; "
+                                             "available versions: {}",
+                                             *toVersion_, targetA_, formatAvailableVersions())};
                 }
                 toIdx = *found;
             } else {
@@ -463,18 +454,17 @@ private:
                 auto found = findVersionIdx(*fromVersion_);
                 if (!found) {
                     return Error{ErrorCode::NotFound,
-                                 yamsfmt::format("Version {} not found for document '{}'; "
-                                                 "available versions: {}",
-                                                 *fromVersion_, targetA_,
-                                                 formatAvailableVersions())};
+                                 fmt::format("Version {} not found for document '{}'; "
+                                             "available versions: {}",
+                                             *fromVersion_, targetA_, formatAvailableVersions())};
                 }
                 fromIdx = *found;
             } else {
                 if (toIdx == 0) {
                     return Error{
                         ErrorCode::InvalidArgument,
-                        yamsfmt::format("No previous version before version {} for document '{}'",
-                                        versions[toIdx].effectiveVersion, targetA_)};
+                        fmt::format("No previous version before version {} for document '{}'",
+                                    versions[toIdx].effectiveVersion, targetA_)};
                 }
                 fromIdx = toIdx - 1;
             }
@@ -510,9 +500,9 @@ private:
         auto makeLabel = [](const ResolvedDocTarget& t, const char* prefix) {
             std::string base = t.name.empty() ? t.hash.substr(0, 12) : t.name;
             if (t.version > 0) {
-                return yamsfmt::format("{}/{}@v{}", prefix, base, t.version);
+                return fmt::format("{}/{}@v{}", prefix, base, t.version);
             }
-            return yamsfmt::format("{}/{}", prefix, base);
+            return fmt::format("{}/{}", prefix, base);
         };
 
         yams::diff::UnifiedDiffOptions opts;
@@ -595,7 +585,7 @@ private:
             labelB += "@v" + std::to_string(toTarget.version);
         }
 
-        std::cout << yamsfmt::format("Document Comparison: {} → {}\n", labelA, labelB);
+        std::cout << fmt::format("Document Comparison: {} → {}\n", labelA, labelB);
         if (diffRes.binary) {
             std::cout << (diffRes.identical ? "  Binary files are identical\n"
                                             : "  Binary files differ\n");
@@ -605,9 +595,9 @@ private:
             std::cout << "  Identical (0 changes)\n";
             return;
         }
-        std::cout << yamsfmt::format("  Lines added:   +{}\n", diffRes.additions);
-        std::cout << yamsfmt::format("  Lines removed: -{}\n", diffRes.deletions);
-        std::cout << yamsfmt::format("  Hunks:         {}\n", diffRes.hunks.size());
+        std::cout << fmt::format("  Lines added:   +{}\n", diffRes.additions);
+        std::cout << fmt::format("  Lines removed: -{}\n", diffRes.deletions);
+        std::cout << fmt::format("  Hunks:         {}\n", diffRes.hunks.size());
         if (diffRes.truncated) {
             std::cout << "  Note: diff was truncated due to size/edit-distance limit\n";
         }
@@ -631,15 +621,15 @@ private:
         auto treeA = loadTree(contentStore, treeRootA);
         if (!treeA) {
             return Error{ErrorCode::NotFound,
-                         yamsfmt::format("Failed to load tree for snapshot '{}': {}", targetA_,
-                                         treeA.error().message)};
+                         fmt::format("Failed to load tree for snapshot '{}': {}", targetA_,
+                                     treeA.error().message)};
         }
 
         auto treeB = loadTree(contentStore, treeRootB);
         if (!treeB) {
             return Error{ErrorCode::NotFound,
-                         yamsfmt::format("Failed to load tree for snapshot '{}': {}", targetB_,
-                                         treeB.error().message)};
+                         fmt::format("Failed to load tree for snapshot '{}': {}", targetB_,
+                                     treeB.error().message)};
         }
 
         // Configure diff options
@@ -653,7 +643,7 @@ private:
 
         if (!diffResult) {
             return Error{ErrorCode::Unknown,
-                         yamsfmt::format("Failed to compute diff: {}", diffResult.error().message)};
+                         fmt::format("Failed to compute diff: {}", diffResult.error().message)};
         }
 
         // Apply include patterns if specified
@@ -748,7 +738,7 @@ private:
 
             if (!serializedResult) {
                 return Error{ErrorCode::NotFound,
-                             yamsfmt::format("Tree object not found in storage: {}", hexHash)};
+                             fmt::format("Tree object not found in storage: {}", hexHash)};
             }
 
             // Convert std::byte vector to uint8_t vector
@@ -762,16 +752,15 @@ private:
             // Deserialize tree node
             auto node = metadata::TreeNode::deserialize(data);
             if (!node) {
-                return Error{ErrorCode::Unknown, yamsfmt::format("Failed to deserialize tree: {}",
-                                                                 node.error().message)};
+                return Error{ErrorCode::Unknown,
+                             fmt::format("Failed to deserialize tree: {}", node.error().message)};
             }
 
             // Return as shared_ptr
             return std::make_shared<metadata::TreeNode>(std::move(node.value()));
 
         } catch (const std::exception& e) {
-            return Error{ErrorCode::Unknown,
-                         yamsfmt::format("Exception loading tree: {}", e.what())};
+            return Error{ErrorCode::Unknown, fmt::format("Exception loading tree: {}", e.what())};
         }
     }
 
@@ -879,7 +868,7 @@ private:
 
     void outputTree(const std::vector<metadata::TreeChange>& changes, const std::string& snapA,
                     const std::string& snapB) {
-        std::cout << yamsfmt::format("Comparing {} → {}\n\n", snapA, snapB);
+        std::cout << fmt::format("Comparing {} → {}\n\n", snapA, snapB);
 
         // Group by change type
         std::vector<metadata::TreeChange> added, deleted, modified, renamed;
@@ -904,7 +893,7 @@ private:
 
         // Output each group
         if (!added.empty()) {
-            std::cout << yamsfmt::format("Added ({} files):\n", added.size());
+            std::cout << fmt::format("Added ({} files):\n", added.size());
             for (const auto& ch : added) {
                 std::cout << "  + " << ch.newPath;
                 if (verbose_ && !ch.newHash.empty()) {
@@ -916,7 +905,7 @@ private:
         }
 
         if (!deleted.empty()) {
-            std::cout << yamsfmt::format("Deleted ({} files):\n", deleted.size());
+            std::cout << fmt::format("Deleted ({} files):\n", deleted.size());
             for (const auto& ch : deleted) {
                 std::cout << "  - " << ch.oldPath;
                 if (verbose_ && !ch.oldHash.empty()) {
@@ -928,12 +917,12 @@ private:
         }
 
         if (!modified.empty()) {
-            std::cout << yamsfmt::format("Modified ({} files):\n", modified.size());
+            std::cout << fmt::format("Modified ({} files):\n", modified.size());
             for (const auto& ch : modified) {
                 std::cout << "  ~ " << ch.newPath;
                 if (verbose_) {
-                    std::cout << yamsfmt::format("  ({} → {})", ch.oldHash.substr(0, 8),
-                                                 ch.newHash.substr(0, 8));
+                    std::cout << fmt::format("  ({} → {})", ch.oldHash.substr(0, 8),
+                                             ch.newHash.substr(0, 8));
                 }
                 std::cout << "\n";
             }
@@ -941,7 +930,7 @@ private:
         }
 
         if (!renamed.empty()) {
-            std::cout << yamsfmt::format("Renamed ({} files):\n", renamed.size());
+            std::cout << fmt::format("Renamed ({} files):\n", renamed.size());
             for (const auto& ch : renamed) {
                 std::cout << "  → " << ch.oldPath << " → " << ch.newPath;
                 if (verbose_ && !ch.newHash.empty()) {
@@ -954,16 +943,16 @@ private:
 
         // Summary
         std::cout << "Summary:\n";
-        std::cout << yamsfmt::format("  +{} files added\n", added.size());
-        std::cout << yamsfmt::format("  -{} files deleted\n", deleted.size());
-        std::cout << yamsfmt::format("  ~{} files modified\n", modified.size());
-        std::cout << yamsfmt::format("  →{} files renamed\n", renamed.size());
-        std::cout << yamsfmt::format("  Total: {} changes\n", changes.size());
+        std::cout << fmt::format("  +{} files added\n", added.size());
+        std::cout << fmt::format("  -{} files deleted\n", deleted.size());
+        std::cout << fmt::format("  ~{} files modified\n", modified.size());
+        std::cout << fmt::format("  →{} files renamed\n", renamed.size());
+        std::cout << fmt::format("  Total: {} changes\n", changes.size());
     }
 
     void outputFlat(const std::vector<metadata::TreeChange>& changes, const std::string& snapA,
                     const std::string& snapB) {
-        std::cout << yamsfmt::format("Diff: {} → {}\n\n", snapA, snapB);
+        std::cout << fmt::format("Diff: {} → {}\n\n", snapA, snapB);
 
         for (const auto& change : changes) {
             std::string typeStr;
@@ -1008,7 +997,7 @@ private:
             std::cout << "\n";
         }
 
-        std::cout << yamsfmt::format("\nTotal changes: {}\n", changes.size());
+        std::cout << fmt::format("\nTotal changes: {}\n", changes.size());
     }
 
     void outputStats(const std::vector<metadata::TreeChange>& changes, const std::string& snapA,
@@ -1033,12 +1022,12 @@ private:
             }
         }
 
-        std::cout << yamsfmt::format("Snapshot Comparison: {} → {}\n", snapA, snapB);
-        std::cout << yamsfmt::format("  Files added:    {}\n", added);
-        std::cout << yamsfmt::format("  Files deleted:  {}\n", deleted);
-        std::cout << yamsfmt::format("  Files modified: {}\n", modified);
-        std::cout << yamsfmt::format("  Files renamed:  {}\n", renamed);
-        std::cout << yamsfmt::format("  Total changes:  {}\n", changes.size());
+        std::cout << fmt::format("Snapshot Comparison: {} → {}\n", snapA, snapB);
+        std::cout << fmt::format("  Files added:    {}\n", added);
+        std::cout << fmt::format("  Files deleted:  {}\n", deleted);
+        std::cout << fmt::format("  Files modified: {}\n", modified);
+        std::cout << fmt::format("  Files renamed:  {}\n", renamed);
+        std::cout << fmt::format("  Total changes:  {}\n", changes.size());
     }
 
     void outputJson(const std::vector<metadata::TreeChange>& changes, const SnapshotMetadata& snapA,

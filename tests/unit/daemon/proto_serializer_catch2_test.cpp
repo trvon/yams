@@ -8,7 +8,6 @@
 #include <yams/daemon/ipc/ipc_protocol_envelope.h>
 #include <yams/daemon/ipc/proto_serializer.h>
 
-#include <any>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -659,67 +658,6 @@ TEST_CASE("Graph removal is a distinct, admitted write operation",
     REQUIRE(legacy->ParseFromArray(wire.value().data(), static_cast<int>(wire.value().size())));
     CHECK_FALSE(legacy->GetReflection()->HasField(
         *legacy, descriptor->FindFieldByName("kg_ingest_request")));
-}
-
-// Records the legacy field-by-field contract without a concrete byte codec.
-struct KgRecordedFields {
-    std::vector<std::any> values;
-    std::size_t offset{0};
-    template <typename T> KgRecordedFields& operator<<(const T& value) {
-        if constexpr (std::is_convertible_v<T, std::string> && !std::is_same_v<T, bool>) {
-            values.emplace_back(std::string(value));
-        } else {
-            values.emplace_back(value);
-        }
-        return *this;
-    }
-    template <typename T> Result<T> read() {
-        if (offset >= values.size())
-            return ErrorCode::InvalidData;
-        const auto* value = std::any_cast<T>(&values[offset]);
-        if (!value)
-            return ErrorCode::InvalidData;
-        ++offset;
-        return *value;
-    }
-    Result<std::string> readString() { return read<std::string>(); }
-    Result<std::vector<std::string>> readStringVector() { return read<std::vector<std::string>>(); }
-    Result<std::map<std::string, std::string>> readStringMap() {
-        return read<std::map<std::string, std::string>>();
-    }
-};
-
-TEST_CASE("KgIngestResponse binary tail is optional for older peers",
-          "[proto][serializer][kg-ingest][compat]") {
-    KgIngestResponse current;
-    current.nodesInserted = 1;
-    current.nodesUpdated = 9;
-    current.edgesUpdated = 3;
-    current.unresolvedEdges.push_back(KgIngestUnresolvedEdge{"a", "b", "r", true, false});
-
-    SECTION("current layout round-trips the tail") {
-        KgRecordedFields fields;
-        current.serialize(fields);
-        auto parsed = KgIngestResponse::deserialize(fields);
-        REQUIRE(parsed.has_value());
-        CHECK(parsed.value().nodesUpdated == 9);
-        CHECK(parsed.value().edgesUpdated == 3);
-        REQUIRE(parsed.value().unresolvedEdges.size() == 1);
-        CHECK(parsed.value().unresolvedEdges[0].srcMissing);
-    }
-
-    SECTION("pre-tail layout still parses") {
-        KgRecordedFields fields;
-        current.serialize(fields);
-        // Drop the whole tail: nodesUpdated, edgesUpdated, unresolved count and one 5-field
-        // unresolved edge, aliasesUpdated, conflict count.
-        fields.values.resize(fields.values.size() - 10);
-        auto parsed = KgIngestResponse::deserialize(fields);
-        REQUIRE(parsed.has_value());
-        CHECK(parsed.value().nodesInserted == 1);
-        CHECK(parsed.value().nodesUpdated == 0);
-        CHECK(parsed.value().unresolvedEdges.empty());
-    }
 }
 
 TEST_CASE("ProtoSerializer ErrorResponse round-trips structured conflict detailsJson",

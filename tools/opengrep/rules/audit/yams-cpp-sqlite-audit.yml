@@ -17,7 +17,6 @@ rules:
       - pattern: $DB.execute($A + $B)
       - pattern: $DB.execute($A + $B + ...)
       - pattern: $DB.execute(fmt::format(...))
-      - pattern: $DB.execute(yamsfmt::format(...))
       - pattern: $DB.execute(std::format(...))
     paths:
       include:

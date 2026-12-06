@@ -1,4 +1,3 @@
-tl_expected_dep = dependency('tl-expected', required: true)
 protobuf_dep = dependency('protobuf')
 nlohmann_json_dep = dependency('nlohmann_json')
 
@@ -113,7 +112,6 @@ yams_daemon_client_lib = static_library('yams_daemon_client',
     # Re-invoking dependency('Boost'/'boost', modules: ...) here would bypass
     # meson's override_dependency on the modules: form (meson #14146).
     boost_dep,
-    tl_expected_dep,
     nlohmann_json_dep,
   ] + yams_tracy_deps,
   cpp_args: daemon_client_testing_cpp_args +
@@ -127,7 +125,6 @@ yams_daemon_client_dep = declare_dependency(
   include_directories: include_directories('../../../include'),
   dependencies: [
     boost_dep,
-    tl_expected_dep,
     dependency('yams_core'),
     dependency('yams_config'),
     dependency('yams_tune_advisor'),

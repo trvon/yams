@@ -1,16 +1,10 @@
+#include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
+#include <array>
+#include <fstream>
 #include <openssl/evp.h>
 #include <yams/core/assert.hpp>
 #include <yams/crypto/hasher.h>
-#if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
-#include <format>
-namespace yamsfmt = std;
-#else
-#include <spdlog/fmt/fmt.h>
-namespace yamsfmt = fmt;
-#endif
-#include <array>
-#include <fstream>
 
 namespace yams::crypto {
 
@@ -111,7 +105,7 @@ std::string SHA256Hasher::finalize() {
 std::string SHA256Hasher::hashFile(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
     if (!file) {
-        throw std::runtime_error(yamsfmt::format("Failed to open file: {}", path.string()));
+        throw std::runtime_error(fmt::format("Failed to open file: {}", path.string()));
     }
 
     if (EVP_DigestInit_ex(pImpl->ctx, EVP_sha256(), nullptr) != 1) {

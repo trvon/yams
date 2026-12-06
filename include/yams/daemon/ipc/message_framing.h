@@ -8,7 +8,6 @@
  */
 #pragma once
 
-#include <yams/common/expected_compat.h>
 #include <yams/core/types.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
 

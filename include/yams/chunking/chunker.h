@@ -2,7 +2,6 @@
 
 #include <yams/chunking/gear_cutter.h>
 #include <yams/core/concepts.h>
-#include <yams/core/span.h>
 #include <yams/core/types.h>
 #include <yams/crypto/hasher.h>
 
@@ -11,6 +10,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace yams::chunking {
@@ -56,11 +56,11 @@ struct ChunkingConfig {
 // Concepts for chunking
 template <typename T>
 concept ChunkableData = requires(T t) {
-    { yams::span<const std::byte>{t} } -> std::convertible_to<yams::span<const std::byte>>;
+    { std::span<const std::byte>{t} } -> std::convertible_to<std::span<const std::byte>>;
 };
 
 template <typename T>
-concept ChunkProcessor = requires(T t, const ChunkRef& chunk, yams::span<const std::byte> data) {
+concept ChunkProcessor = requires(T t, const ChunkRef& chunk, std::span<const std::byte> data) {
     { t(chunk, data) } -> std::same_as<void>;
 };
 
@@ -76,12 +76,12 @@ public:
     virtual std::vector<Chunk> chunkFile(const std::filesystem::path& path) = 0;
 
     // Chunk data in memory
-    virtual std::vector<Chunk> chunkData(yams::span<const std::byte> data) = 0;
+    virtual std::vector<Chunk> chunkData(std::span<const std::byte> data) = 0;
 
     // Lightweight variant: produces chunks with offset/size/hash but empty data vectors.
     // Caller must use the source span to access chunk bytes.
     // Default implementation falls back to chunkData().
-    virtual std::vector<Chunk> chunkDataLazy(yams::span<const std::byte> data) {
+    virtual std::vector<Chunk> chunkDataLazy(std::span<const std::byte> data) {
         return chunkData(data);
     }
 
@@ -111,12 +111,12 @@ public:
     const ChunkingConfig& getConfig() const override { return config_; }
 
     std::vector<Chunk> chunkFile(const std::filesystem::path& path) override;
-    std::vector<Chunk> chunkData(yams::span<const std::byte> data) override;
+    std::vector<Chunk> chunkData(std::span<const std::byte> data) override;
 
     // Lightweight variant: produces chunks with offset/size/hash but empty data vectors.
     // Caller must use the source span to access chunk bytes: data.subspan(chunk.offset,
     // chunk.size). Avoids per-chunk heap allocation when the source buffer outlives the chunks.
-    std::vector<Chunk> chunkDataLazy(yams::span<const std::byte> data) override;
+    std::vector<Chunk> chunkDataLazy(std::span<const std::byte> data) override;
 
     std::future<Result<std::vector<Chunk>>>
     chunkFileAsync(const std::filesystem::path& path) override;
@@ -125,7 +125,7 @@ public:
 
     // Generator-based chunking for memory efficiency
     // Note: std::generator requires C++23 or coroutine TS
-    // std::generator<Chunk> chunkStream(yams::span<const std::byte> data);
+    // std::generator<Chunk> chunkStream(std::span<const std::byte> data);
 
 private:
     struct Impl;
@@ -134,7 +134,7 @@ private:
     GearCutter cutter_;
 
     // Shared implementation for chunkData/chunkDataLazy
-    std::vector<Chunk> chunkDataImpl(yams::span<const std::byte> data, bool lazy);
+    std::vector<Chunk> chunkDataImpl(std::span<const std::byte> data, bool lazy);
 };
 
 // Factory function

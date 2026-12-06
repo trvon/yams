@@ -133,7 +133,6 @@ class YamsConan(ConanFile):
         self.requires("protobuf/3.21.12")
         if self.settings.os not in ["iOS", "Android"]:  # type: ignore
             self.requires("taglib/2.0")
-        self.requires("tl-expected/1.1.0")
         self.requires("boost/1.85.0")
 
         if self.options.build_tests:  # type: ignore

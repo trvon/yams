@@ -1,4 +1,21 @@
+#include <nlohmann/json.hpp>
+#include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 #include "file_history_json.h"
 #include <yams/app/services/factory.hpp>
 #include <yams/app/services/list_input_resolver.hpp>
@@ -18,28 +35,6 @@
 #include <yams/metadata/document_metadata.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/tree_builder.h>
-#if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
-#include <format>
-namespace yamsfmt = std;
-#else
-#include <spdlog/fmt/fmt.h>
-namespace yamsfmt = fmt;
-#endif
-#include <nlohmann/json.hpp>
-#include <algorithm>
-#include <chrono>
-#include <cstdlib>
-#include <filesystem>
-#include <fstream>
-#include <iomanip>
-#include <iostream>
-#include <limits>
-#include <mutex>
-#include <optional>
-#include <sstream>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 namespace yams::cli {
 
@@ -622,8 +617,8 @@ private:
                 std::cout << j.dump(2) << std::endl;
             } else {
                 // Table format
-                std::cout << yamsfmt::format("{:<28} {:<40} {:<20} {:<10} {:<8}\n", "SNAPSHOT ID",
-                                             "DIRECTORY", "LABEL", "GIT", "FILES");
+                std::cout << fmt::format("{:<28} {:<40} {:<20} {:<10} {:<8}\n", "SNAPSHOT ID",
+                                         "DIRECTORY", "LABEL", "GIT", "FILES");
                 std::cout << std::string(110, '-') << "\n";
 
                 for (const auto& rec : snapshots) {
@@ -641,7 +636,7 @@ private:
                     std::string shortPath =
                         path.length() > 38 ? "..." + path.substr(path.length() - 35) : path;
 
-                    std::cout << yamsfmt::format(
+                    std::cout << fmt::format(
                         "{:<28} {:<40} {:<20} {:<10} {:>8}\n", rec.snapshotId.substr(0, 26),
                         shortPath, displayLabel.substr(0, 18), shortCommit, rec.fileCount);
                 }
