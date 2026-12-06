@@ -656,6 +656,7 @@ struct ListDocumentsRequest {
     std::vector<std::string> tags; // filter by tags
     bool matchAllTags{false};      // require all tags vs any tag
     std::string sessionId;         // filter by session (documents added during that session)
+    std::string collection;        // filter by collection (always ANDed with other filters)
 
     // Metadata key-value filters (e.g., {{"pbi", "PBI-080"}, {"task", "hook-export"}})
     std::map<std::string, std::string> metadataFilters;

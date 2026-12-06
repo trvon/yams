@@ -326,6 +326,8 @@ TEST_CASE("MCP Schema - ListDocuments supports filters and sorting",
     // Output control
     CHECK(hasProp(*props, "paths_only"));
     CHECK(hasProp(*props, "include_diff"));
+    CHECK(hasProp(*props, "include_metadata"));
+    CHECK(hasProp(*props, "collection"));
 
     // Pagination
     CHECK(hasProp(*props, "limit"));

@@ -1044,6 +1044,7 @@ TEST_CASE("ProtoSerializer: Request roundtrip", "[daemon][protocol][serializatio
         req.namePattern = invalidUtf8("*.md");
         req.metadataFilters = {{invalidUtf8("task"), invalidUtf8("performance")},
                                {"owner", invalidUtf8("opencode")}};
+        req.collection = invalidUtf8("notes-col");
         req.sessionId = invalidUtf8("feature-auth");
         req.instanceId = invalidUtf8("inst-list");
 
@@ -1070,6 +1071,7 @@ TEST_CASE("ProtoSerializer: Request roundtrip", "[daemon][protocol][serializatio
             "ListRequest.metadataFilters.task",
             got->metadataFilters.at(yams::common::sanitizeUtf8(req.metadataFilters.begin()->first)),
             req.metadataFilters.begin()->second);
+        checkSanitizedField("ListRequest.collection", got->collection, req.collection);
         checkSanitizedField("ListRequest.sessionId", got->sessionId, req.sessionId);
         checkSanitizedField("ListRequest.instanceId", got->instanceId, req.instanceId);
     }

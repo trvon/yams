@@ -725,6 +725,7 @@ TEST_CASE("ProtoSerializer roundtrip: Document CRUD, chunked get, cat, list, del
         listReq.metadataFilters = {{"env", "prod"}};
         listReq.matchAllMetadata = true;
         listReq.latestPerName = true;
+        listReq.collection = "notes-collection";
         listReq.sessionId = "sess-list";
         listReq.instanceId = "inst-list";
         auto listReqOut = roundtripRequest(listReq);
@@ -733,6 +734,7 @@ TEST_CASE("ProtoSerializer roundtrip: Document CRUD, chunked get, cat, list, del
         CHECK(listReqOut.tags == listReq.tags);
         CHECK(listReqOut.metadataFilters == listReq.metadataFilters);
         CHECK(listReqOut.latestPerName == true);
+        CHECK(listReqOut.collection == "notes-collection");
         CHECK(listReqOut.sessionId == "sess-list");
         CHECK(listReqOut.instanceId == "inst-list");
 

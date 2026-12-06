@@ -6,6 +6,7 @@
 #include <yams/app/services/services.hpp>
 #include <yams/cli/command.h>
 #include <yams/cli/daemon_helpers.h>
+#include <yams/cli/metadata_arg_parser.h>
 #include <yams/cli/time_filters.h>
 #include <yams/cli/time_parser.h>
 #include <yams/cli/ui_helpers.hpp>
@@ -114,7 +115,8 @@ public:
         // New options for enhanced metadata display
         cmd->add_flag("--show-snippets", showSnippets_, "Show content previews (default: true)")
             ->default_val(true);
-        cmd->add_flag("--show-metadata", showMetadata_, "Show all metadata for each document");
+        cmd->add_flag("--show-metadata,--include-metadata", showMetadata_,
+                      "Show all metadata for each document");
         cmd->add_flag("--show-tags", showTags_, "Show document tags (default: true)")
             ->default_val(true);
         cmd->add_flag("--group-by-session", groupBySession_, "Group documents by time periods");
@@ -123,6 +125,8 @@ public:
         cmd->add_flag("--no-snippets", noSnippets_, "Disable content previews");
         cmd->add_flag("--compact", compact_,
                       "Compact output: disable snippets and omit empty fields in JSON");
+        cmd->add_flag("--no-truncate", noTruncate_,
+                      "Do not truncate table columns or summary lines to terminal width");
         cmd->add_option("--metadata-values", metadataValuesRaw_,
                         "Show unique metadata values with counts for keys (comma-separated)");
         cmd->add_option("--metadata-values-limit", metadataValuesLimit_,
@@ -132,12 +136,14 @@ public:
                       "Show all metadata values (override default limit)");
 
         // Metadata filters (key/value)
-        cmd->add_option("--metadata", metadataFiltersRaw_,
-                        "Filter add -m metadata: key=value (repeatable; e.g. task, source, phase, "
-                        "owner, worktree, branch)")
+        cmd->add_option("-m,--metadata", metadataFiltersRaw_,
+                        "Filter add -m metadata: key=value (repeatable or comma-separated; e.g. "
+                        "task, source, phase, owner, worktree, branch)")
             ->take_all();
         cmd->add_flag("--match-any-metadata", matchAnyMetadata_,
                       "Use OR across metadata filters (default AND)");
+        cmd->add_option("-c,--collection", collection_,
+                        "Filter by collection name (always ANDed with other filters)");
 
         // File type filters
         cmd->add_option("--type", fileType_,
@@ -281,17 +287,14 @@ public:
             dreq.recent = (recentCount_ > 0) || (limit_ <= 100);
 
             // Format and display options
-            const bool includeCompactMetadataSummary = recentCount_ == 0 && !showMetadata_ &&
-                                                       format_ == "table" &&
-                                                       !cli_->getJsonOutput() && !pathsOnly_;
             dreq.format = format_;
             dreq.sortBy = sortBy_;
             dreq.reverse = reverse_;
-            dreq.verbose = verbose_ || cli_->getVerbose();
+            dreq.verbose = verbose_ || (cli_ && cli_->getVerbose());
             dreq.pathsOnly = pathsOnly_;
             dreq.showSnippets = showSnippets_ && !noSnippets_;
             dreq.snippetLength = snippetLength_;
-            dreq.showMetadata = showMetadata_ || includeCompactMetadataSummary;
+            dreq.showMetadata = shouldFetchMetadata();
             dreq.showTags = showTags_;
             dreq.groupBySession = groupBySession_;
             dreq.noSnippets = noSnippets_;
@@ -324,31 +327,20 @@ public:
             dreq.matchAllTags = matchAllTags_;
 
             // Metadata filters (arbitrary key=value)
-
-            std::map<std::string, std::string> metadataFilters;
-
-            for (const auto& kv : metadataFiltersRaw_) {
-                auto pos = kv.find('=');
-                if (pos == std::string::npos) {
-                    return Error{ErrorCode::InvalidArgument, "Metadata filters must be key=value"};
-                }
-                std::string key = kv.substr(0, pos);
-                std::string value = kv.substr(pos + 1);
-                config::trim(key);
-                config::trim(value);
-                if (key.empty()) {
-                    return Error{ErrorCode::InvalidArgument, "Metadata key cannot be empty"};
-                }
-                metadataFilters[key] = value;
+            auto metadataFiltersRes = parseMetadataFilterMap();
+            if (!metadataFiltersRes) {
+                return metadataFiltersRes.error();
             }
-
-            dreq.metadataFilters = std::move(metadataFilters);
+            dreq.metadataFilters = std::move(metadataFiltersRes.value());
             dreq.matchAllMetadata = !matchAnyMetadata_;
             dreq.latestPerName = latestPerName_;
 
-            // Session filtering
+            // Session and collection filtering
             if (!sessionFilter_.empty()) {
                 dreq.sessionId = sessionFilter_;
+            }
+            if (!collection_.empty()) {
+                dreq.collection = collection_;
             }
 
             // Name pattern filtering (detect local file path and normalize)
@@ -1371,44 +1363,30 @@ private:
             }
             serviceReq.matchAllTags = matchAllTags_;
 
-            // Session filtering
+            // Session and collection filtering
             if (!sessionFilter_.empty()) {
                 serviceReq.sessionId = sessionFilter_;
             }
+            if (!collection_.empty()) {
+                serviceReq.collection = collection_;
+            }
 
             // Display options
-            const bool includeCompactMetadataSummary = recentCount_ == 0 && !showMetadata_ &&
-                                                       format_ == "table" &&
-                                                       !cli_->getJsonOutput() && !pathsOnly_;
             serviceReq.format = format_;
             serviceReq.showSnippets = showSnippets_ && !noSnippets_;
             serviceReq.snippetLength = snippetLength_;
-            serviceReq.showMetadata = showMetadata_ || includeCompactMetadataSummary;
+            serviceReq.showMetadata = shouldFetchMetadata();
             serviceReq.showTags = showTags_;
             serviceReq.groupBySession = groupBySession_;
-            serviceReq.verbose = verbose_ || cli_->getVerbose();
+            serviceReq.verbose = verbose_ || (cli_ && cli_->getVerbose());
 
             // Metadata filters
             {
-                std::map<std::string, std::string> metadataFilters;
-
-                for (const auto& kv : metadataFiltersRaw_) {
-                    auto pos = kv.find('=');
-                    if (pos == std::string::npos) {
-                        return Error{ErrorCode::InvalidArgument,
-                                     "Metadata filters must be key=value"};
-                    }
-                    std::string key = kv.substr(0, pos);
-                    std::string value = kv.substr(pos + 1);
-                    config::trim(key);
-                    config::trim(value);
-                    if (key.empty()) {
-                        return Error{ErrorCode::InvalidArgument, "Metadata key cannot be empty"};
-                    }
-                    metadataFilters[key] = value;
+                auto metadataFiltersRes = parseMetadataFilterMap();
+                if (!metadataFiltersRes) {
+                    return metadataFiltersRes.error();
                 }
-
-                serviceReq.metadataFilters = std::move(metadataFilters);
+                serviceReq.metadataFilters = std::move(metadataFiltersRes.value());
                 serviceReq.matchAllMetadata = !matchAnyMetadata_;
             }
             serviceReq.latestPerName = latestPerName_;
@@ -1616,9 +1594,10 @@ private:
         // Check if we can use the fast path (no document filters)
         bool canUseFastPath =
             namePattern_.empty() && extensions_.empty() && mimeType_.empty() && !textOnly_ &&
-            !binaryOnly_ && filterTags_.empty() && createdAfter_.empty() &&
-            createdBefore_.empty() && modifiedAfter_.empty() && modifiedBefore_.empty() &&
-            indexedAfter_.empty() && indexedBefore_.empty() && !showChanges_ && sinceTime_.empty();
+            !binaryOnly_ && filterTags_.empty() && collection_.empty() &&
+            metadataFiltersRaw_.empty() && createdAfter_.empty() && createdBefore_.empty() &&
+            modifiedAfter_.empty() && modifiedBefore_.empty() && indexedAfter_.empty() &&
+            indexedBefore_.empty() && !showChanges_ && sinceTime_.empty();
 
         Result<std::unordered_map<std::string, std::vector<metadata::MetadataValueCount>>> metaRes;
 
@@ -1765,7 +1744,7 @@ private:
         };
 
         constexpr int kGap = 2;
-        bool isVerbose = verbose_ || cli_->getVerbose();
+        bool isVerbose = verbose_ || (cli_ && cli_->getVerbose());
         std::vector<ColumnSpec> columns;
         columns.reserve(5);
         columns.push_back({"NAME", 24, 12, false});
@@ -1779,35 +1758,74 @@ private:
         columns.push_back(
             {isVerbose ? "INDEXED" : "WHEN", isVerbose ? 19u : 12u, isVerbose ? 16u : 8u, false});
 
-        size_t totalWidth = 0;
-        for (const auto& col : columns) {
-            totalWidth += col.width;
-        }
-        if (!columns.empty()) {
-            totalWidth += static_cast<size_t>(kGap) * (columns.size() - 1);
+        std::vector<std::vector<std::string>> rows;
+        rows.reserve(documents.size());
+        for (const auto& doc : documents) {
+            std::vector<std::string> cells;
+            cells.reserve(columns.size());
+            cells.push_back(doc.info.fileName);
+            cells.push_back(doc.getFileType());
+            cells.push_back(doc.getFormattedSize());
+            if (snippetIndex != std::numeric_limits<size_t>::max()) {
+                std::string snippetDisplay;
+                if (!doc.contentSnippet.empty()) {
+                    snippetDisplay = formatSnippetForDisplay(doc.contentSnippet, snippetLength_);
+                    if (snippetDisplay.empty())
+                        snippetDisplay = "-";
+                } else if (doc.extractionStatus == "pending") {
+                    snippetDisplay = "[pending]";
+                } else if (doc.extractionStatus == "failed") {
+                    snippetDisplay = "[failed]";
+                } else {
+                    snippetDisplay = "-";
+                }
+                cells.push_back(std::move(snippetDisplay));
+            }
+            cells.push_back(isVerbose ? doc.getFormattedDate() : doc.getRelativeTime());
+            rows.push_back(std::move(cells));
         }
 
-        const int termWidth = ui::terminal_width();
-        auto reduceColumn = [&](size_t idx) {
-            if (idx >= columns.size())
-                return;
-            if (totalWidth <= static_cast<size_t>(termWidth))
-                return;
-            auto& col = columns[idx];
-            if (col.width <= col.min_width)
-                return;
-            size_t over = totalWidth - static_cast<size_t>(termWidth);
-            size_t reducible = col.width - col.min_width;
-            size_t delta = std::min(over, reducible);
-            col.width -= delta;
-            totalWidth -= delta;
-        };
+        if (noTruncate_) {
+            for (size_t i = 0; i < columns.size(); ++i) {
+                size_t maxWidth = ui::visible_width(columns[i].header);
+                for (const auto& cells : rows) {
+                    if (i < cells.size()) {
+                        maxWidth = std::max(maxWidth, ui::visible_width(cells[i]));
+                    }
+                }
+                columns[i].width = maxWidth;
+            }
+        } else {
+            size_t totalWidth = 0;
+            for (const auto& col : columns) {
+                totalWidth += col.width;
+            }
+            if (!columns.empty()) {
+                totalWidth += static_cast<size_t>(kGap) * (columns.size() - 1);
+            }
 
-        reduceColumn(snippetIndex);
-        reduceColumn(0);                  // name
-        reduceColumn(1);                  // type
-        reduceColumn(2);                  // size
-        reduceColumn(columns.size() - 1); // date
+            const int termWidth = ui::terminal_width();
+            auto reduceColumn = [&](size_t idx) {
+                if (idx >= columns.size())
+                    return;
+                if (totalWidth <= static_cast<size_t>(termWidth))
+                    return;
+                auto& col = columns[idx];
+                if (col.width <= col.min_width)
+                    return;
+                size_t over = totalWidth - static_cast<size_t>(termWidth);
+                size_t reducible = col.width - col.min_width;
+                size_t delta = std::min(over, reducible);
+                col.width -= delta;
+                totalWidth -= delta;
+            };
+
+            reduceColumn(snippetIndex);
+            reduceColumn(0);                  // name
+            reduceColumn(1);                  // type
+            reduceColumn(2);                  // size
+            reduceColumn(columns.size() - 1); // date
+        }
 
         // Header
         for (size_t i = 0; i < columns.size(); ++i) {
@@ -1882,42 +1900,27 @@ private:
                 line += summaryParts[i];
             }
 
-            const int termWidth = ui::terminal_width();
-            if (termWidth > 8) {
-                line = ui::truncate_to_width(line, static_cast<size_t>(termWidth - 4));
+            if (!noTruncate_) {
+                const int termWidth = ui::terminal_width();
+                if (termWidth > 8) {
+                    line = ui::truncate_to_width(line, static_cast<size_t>(termWidth - 4));
+                }
             }
             std::cout << "    " << line << "\n";
             return true;
         };
 
-        for (const auto& doc : documents) {
-            std::vector<std::string> cells;
-            cells.reserve(columns.size());
-            cells.push_back(doc.info.fileName);
-            cells.push_back(doc.getFileType());
-            cells.push_back(doc.getFormattedSize());
-            if (snippetIndex != std::numeric_limits<size_t>::max()) {
-                std::string snippetDisplay;
-                if (!doc.contentSnippet.empty()) {
-                    snippetDisplay = formatSnippetForDisplay(doc.contentSnippet, snippetLength_);
-                    if (snippetDisplay.empty())
-                        snippetDisplay = "-";
-                } else if (doc.extractionStatus == "pending") {
-                    snippetDisplay = "[pending]";
-                } else if (doc.extractionStatus == "failed") {
-                    snippetDisplay = "[failed]";
-                } else {
-                    snippetDisplay = "-";
-                }
-                cells.push_back(snippetDisplay);
-            }
-            cells.push_back(isVerbose ? doc.getFormattedDate() : doc.getRelativeTime());
+        for (size_t rowIdx = 0; rowIdx < documents.size(); ++rowIdx) {
+            const auto& doc = documents[rowIdx];
+            const auto& cells = rows[rowIdx];
 
             for (size_t i = 0; i < columns.size(); ++i) {
                 if (i > 0)
                     std::cout << std::string(kGap, ' ');
                 std::string cell = i < cells.size() ? cells[i] : "";
-                cell = ui::truncate_to_width(cell, columns[i].width);
+                if (!noTruncate_) {
+                    cell = ui::truncate_to_width(cell, columns[i].width);
+                }
                 if (columns[i].align_right) {
                     std::cout << ui::pad_left(cell, columns[i].width);
                 } else {
@@ -2233,7 +2236,7 @@ private:
                 }
                 metadata_obj[key] = value.value;
             }
-            if (!compact_ || !metadata_obj.empty()) {
+            if (!compact_ || showMetadata_ || !metadata_obj.empty()) {
                 d["metadata"] = metadata_obj;
             }
 
@@ -2431,6 +2434,42 @@ private:
         return true;
     }
 
+    bool isJsonFormat() const { return format_ == "json" || (cli_ && cli_->getJsonOutput()); }
+
+    bool shouldFetchMetadata() const {
+        if (pathsOnly_) {
+            return false;
+        }
+        if (showMetadata_) {
+            return true;
+        }
+        if (isJsonFormat()) {
+            // Default JSON output always populates "metadata"; --compact omits it unless
+            // --include-metadata / --show-metadata was explicitly requested.
+            return !compact_;
+        }
+        return recentCount_ == 0 && format_ == "table";
+    }
+
+    Result<std::map<std::string, std::string>> parseMetadataFilterMap() const {
+        auto parsedRes = parseMetadataArgs(metadataFiltersRaw_, "--metadata");
+        if (!parsedRes) {
+            return parsedRes.error();
+        }
+        std::map<std::string, std::string> metadataFilters;
+        for (const auto& [rawKey, rawValue] : parsedRes.value()) {
+            std::string key = rawKey;
+            std::string value = rawValue;
+            config::trim(key);
+            config::trim(value);
+            if (key.empty()) {
+                return Error{ErrorCode::InvalidArgument, "Metadata key cannot be empty"};
+            }
+            metadataFilters[key] = value;
+        }
+        return metadataFilters;
+    }
+
     YamsCLI* cli_ = nullptr;
     std::string namePattern_; // Filter by name pattern
     std::string positionalName_;
@@ -2452,11 +2491,13 @@ private:
     int snippetLength_ = 50;
     bool noSnippets_ = false;
     bool compact_ = false;
+    bool noTruncate_ = false;
     std::string metadataValuesRaw_{};
     int metadataValuesLimit_ = 10000;
     bool allMetadataValues_ = false;
     std::vector<std::string> metadataFiltersRaw_;
     bool matchAnyMetadata_ = false;
+    std::string collection_;
     bool latestPerName_ = false;
 
     // File type filters

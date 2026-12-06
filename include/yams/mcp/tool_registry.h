@@ -721,11 +721,13 @@ struct MCPListDocumentsRequest {
     std::string sortBy = "modified";
     std::string sortOrder = "desc";
     bool pathsOnly = false;
-    bool includeDiff = false; // include structured diff when name is a local file
+    bool includeDiff = false;     // include structured diff when name is a local file
+    bool includeMetadata = false; // include document metadata in response items
     // Session scoping
     bool useSession = true;
     std::string sessionName;
-    // Change tracking & metadata filtering
+    // Collection & change tracking & metadata filtering
+    std::string collection;
     bool changes = false;
     std::string changeWindow;
     std::string since;

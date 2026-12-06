@@ -908,8 +908,10 @@ MCPListDocumentsRequest MCPListDocumentsRequest::fromJson(const json& j) {
     req.sortOrder = j.value("sort_order", std::string{"desc"});
     req.pathsOnly = j.value("paths_only", false);
     req.includeDiff = j.value("include_diff", false);
+    req.includeMetadata = detail::jsonValueOr(j, "include_metadata", false);
     req.useSession = j.value("use_session", true);
     req.sessionName = j.value("session", std::string{});
+    req.collection = detail::jsonValueOr(j, "collection", std::string{});
     req.changes = detail::jsonValueOr(j, "changes", false);
     req.changeWindow = detail::jsonValueOr(j, "change_window", std::string{});
     req.since = detail::jsonValueOr(j, "since", std::string{});
@@ -988,8 +990,10 @@ json MCPListDocumentsRequest::toJson() const {
            {"sort_order", sortOrder},
            {"paths_only", pathsOnly},
            {"include_diff", includeDiff},
+           {"include_metadata", includeMetadata},
            {"use_session", useSession},
            {"session", sessionName},
+           {"collection", collection},
            {"changes", changes},
            {"change_window", changeWindow},
            {"since", since},

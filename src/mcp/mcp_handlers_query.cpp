@@ -916,6 +916,8 @@ MCPServer::handleSearchDocuments(const MCPSearchRequest& req) {
     daemon_req.binaryOnly = req.binary;
     daemon_req.textOnly = req.text;
     daemon_req.pathsOnly = req.pathsOnly;
+    daemon_req.showMetadata = req.includeMetadata;
+    daemon_req.collection = req.collection;
     daemon_req.recentCount = req.recent > 0 ? req.recent : 0;
     daemon_req.limit = req.limit > 0 ? static_cast<size_t>(req.limit) : daemon_req.limit;
     daemon_req.offset = req.offset > 0 ? req.offset : 0;
@@ -965,6 +967,16 @@ MCPServer::handleSearchDocuments(const MCPSearchRequest& req) {
         docJson["created"] = item.created;
         docJson["modified"] = item.modified;
         docJson["indexed"] = item.indexed;
+        if (req.includeMetadata || !item.metadata.empty()) {
+            json metadataObj = json::object();
+            for (const auto& [k, v] : item.metadata) {
+                if (k == "tag" || k.starts_with("tag:")) {
+                    continue;
+                }
+                metadataObj[k] = v;
+            }
+            docJson["metadata"] = std::move(metadataObj);
+        }
         // Synthetic tag when caller provided a concrete local file and it matches by suffix
         if (!req.name.empty()) {
             auto resolved = yams::app::services::resolveNameToPatternIfLocalFile(req.name);

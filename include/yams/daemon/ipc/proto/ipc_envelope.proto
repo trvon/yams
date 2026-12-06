@@ -167,6 +167,7 @@ message ListRequest {
   repeated KvPair metadata_filters = 36;
   bool match_all_metadata = 37;
   bool latest_per_name = 38;
+  string collection = 39;
   string session_id = 99;
   string instance_id = 100;
 }

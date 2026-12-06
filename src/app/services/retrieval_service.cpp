@@ -151,6 +151,8 @@ static yams::daemon::ListRequest makeListRequest(const ListOptions& req_opts) {
     req.metadataFilters = req_opts.metadataFilters;
     req.matchAllMetadata = req_opts.matchAllMetadata;
     req.latestPerName = req_opts.latestPerName;
+    req.sessionId = req_opts.sessionId;
+    req.collection = req_opts.collection;
     return req;
 }
 

@@ -435,6 +435,9 @@ TEST_CASE("MCP transport: list defaults, sorting, pagination, type filters, and 
         e1.size = 42;
         e1.mimeType = "text/x-c++";
         e1.fileType = "code";
+        if (req.showMetadata) {
+            e1.metadata = {{"owner", "mcp"}, {"collection", "core"}, {"tag:pinned", "pinned"}};
+        }
         resp.items.push_back(std::move(e1));
         resp.totalCount = 1;
         return Response{std::move(resp)};
@@ -472,11 +475,14 @@ TEST_CASE("MCP transport: list defaults, sorting, pagination, type filters, and 
         CHECK_FALSE(sent[0].binaryOnly);
     }
 
-    SECTION("list changes, change_window, since, and metadata_filters parity") {
+    SECTION("list changes, change_window, since, collection, include_metadata, and "
+            "metadata_filters parity") {
         auto res =
             h.callQueryStep("list", json{{"changes", true},
                                          {"change_window", "7d"},
                                          {"since", "2026-01-01T00:00:00Z"},
+                                         {"collection", "core"},
+                                         {"include_metadata", true},
                                          {"metadata_filters", {{"owner", "mcp"}, {"env", "ci"}}},
                                          {"use_session", false}});
         REQUIRE_FALSE(isQueryStepError(res));
@@ -486,9 +492,19 @@ TEST_CASE("MCP transport: list defaults, sorting, pagination, type filters, and 
         CHECK(sent[0].showChanges);
         CHECK(sent[0].changeWindow == "7d");
         CHECK(sent[0].sinceTime == "2026-01-01T00:00:00Z");
+        CHECK(sent[0].collection == "core");
+        CHECK(sent[0].showMetadata);
         REQUIRE(sent[0].metadataFilters.size() == 2);
         CHECK(sent[0].metadataFilters.at("owner") == "mcp");
         CHECK(sent[0].metadataFilters.at("env") == "ci");
+
+        auto data = extractData(res);
+        REQUIRE(data["documents"].size() == 1);
+        REQUIRE(data["documents"][0].contains("metadata"));
+        const auto& meta = data["documents"][0]["metadata"];
+        CHECK(meta.value("owner", "") == "mcp");
+        CHECK(meta.value("collection", "") == "core");
+        CHECK_FALSE(meta.contains("tag:pinned"));
     }
 
     SECTION("list daemon error") {

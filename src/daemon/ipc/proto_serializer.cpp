@@ -728,6 +728,9 @@ template <> struct ProtoBinding<ListRequest> {
         to_kv_pairs(r.metadataFilters, o->mutable_metadata_filters());
         o->set_match_all_metadata(r.matchAllMetadata);
         o->set_latest_per_name(r.latestPerName);
+        if (!r.collection.empty()) {
+            o->set_collection(yams::common::sanitizeUtf8(r.collection));
+        }
         if (!r.sessionId.empty()) {
             o->set_session_id(yams::common::sanitizeUtf8(r.sessionId));
         }
@@ -777,6 +780,7 @@ template <> struct ProtoBinding<ListRequest> {
         r.metadataFilters = from_kv_pairs(i.metadata_filters());
         r.matchAllMetadata = i.match_all_metadata();
         r.latestPerName = i.latest_per_name();
+        r.collection = i.collection();
         r.sessionId = i.session_id();
         r.instanceId = i.instance_id();
         return r;

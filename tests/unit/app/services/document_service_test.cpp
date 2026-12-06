@@ -978,6 +978,55 @@ TEST_CASE("DocumentService - Listing", "[document][service][listing]") {
         CHECK((result.value().documents.front().hash == fixture.testHash1_));
     }
 
+    SECTION("List keeps collection filter mandatory with any metadata filter") {
+        auto colFileA = fixture.testDir_ / "col_a_alpha.txt";
+        auto colFileB = fixture.testDir_ / "col_b_beta.txt";
+        auto colFileA2 = fixture.testDir_ / "col_a_gamma.txt";
+        std::ofstream(colFileA) << "collection a alpha content";
+        std::ofstream(colFileB) << "collection b beta content";
+        std::ofstream(colFileA2) << "collection a gamma content";
+
+        StoreDocumentRequest reqA;
+        reqA.path = colFileA.string();
+        reqA.collection = "col-alpha";
+        reqA.metadata = {{"kind", "spec"}, {"priority", "p1"}};
+        auto resA = fixture.documentService_->store(reqA);
+        REQUIRE(resA);
+
+        StoreDocumentRequest reqB;
+        reqB.path = colFileB.string();
+        reqB.collection = "col-beta";
+        reqB.metadata = {{"kind", "spec"}, {"priority", "p2"}};
+        auto resB = fixture.documentService_->store(reqB);
+        REQUIRE(resB);
+
+        StoreDocumentRequest reqA2;
+        reqA2.path = colFileA2.string();
+        reqA2.collection = "col-alpha";
+        reqA2.metadata = {{"kind", "other"}, {"priority", "p3"}};
+        auto resA2 = fixture.documentService_->store(reqA2);
+        REQUIRE(resA2);
+
+        // Standard query path: collection MUST stay ANDed even with matchAllMetadata=false.
+        ListDocumentsRequest listReq;
+        listReq.limit = 100;
+        listReq.collection = "col-alpha";
+        listReq.metadataFilters = {{"kind", "spec"}, {"priority", "p2"}};
+        listReq.matchAllMetadata = false;
+
+        auto listRes = fixture.documentService_->list(listReq);
+        REQUIRE(listRes);
+        REQUIRE((listRes.value().documents.size() == 1));
+        CHECK((listRes.value().documents.front().hash == resA.value().hash));
+
+        // Fallback glob pattern path: collection MUST also stay ANDed.
+        listReq.pattern = "*col_*txt";
+        auto fallbackRes = fixture.documentService_->list(listReq);
+        REQUIRE(fallbackRes);
+        REQUIRE((fallbackRes.value().documents.size() == 1));
+        CHECK((fallbackRes.value().documents.front().hash == resA.value().hash));
+    }
+
     SECTION("List applies metadata filters before pagination") {
         ListDocumentsRequest request;
         request.limit = 1;

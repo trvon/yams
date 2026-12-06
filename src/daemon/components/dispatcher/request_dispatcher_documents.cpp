@@ -1277,6 +1277,11 @@ boost::asio::awaitable<Response> RequestDispatcher::handleListRequest(const List
             serviceReq.sessionId = req.sessionId;
         }
 
+        // Collection filtering (always ANDed)
+        if (!req.collection.empty()) {
+            serviceReq.collection = req.collection;
+        }
+
         if (!req.namePattern.empty()) {
             serviceReq.pattern = req.namePattern;
         }

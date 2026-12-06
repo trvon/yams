@@ -1505,6 +1505,22 @@ private:
             docs.swap(filtered);
         }
 
+        if (!req.collection.empty()) {
+            std::vector<metadata::DocumentInfo> filtered;
+            for (const auto& doc : docs) {
+                auto md = listMetadataForPath(doc);
+                if (!md) {
+                    continue;
+                }
+                const auto& mdMap = md.value();
+                auto it = mdMap.find("collection");
+                if (it != mdMap.end() && it->second.asString() == req.collection) {
+                    filtered.push_back(doc);
+                }
+            }
+            docs.swap(filtered);
+        }
+
         if (!req.metadataFilters.empty()) {
             std::vector<metadata::DocumentInfo> filtered;
             for (const auto& doc : docs) {
@@ -3262,6 +3278,11 @@ public:
         // Session filtering via metadata
         if (!req.sessionId.empty()) {
             queryOpts.metadataFilters.emplace_back("session_id", req.sessionId);
+        }
+
+        // Collection filtering via metadata (always ANDed, even when matchAllMetadata is false)
+        if (!req.collection.empty()) {
+            queryOpts.metadataFilters.emplace_back("collection", req.collection);
         }
 
         auto& requestMetadataFilters =
