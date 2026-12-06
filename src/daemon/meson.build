@@ -104,6 +104,7 @@ yams_daemon_lib = static_library('yams_daemon',
     'resource/plugin_content_extractor_adapter.cpp',
     'resource/external_entity_provider_adapter.cpp',
 #IPC objects are now part of the library
+    'ipc/fair_writer.cpp',
     'ipc/request_handler.cpp',
     'ipc/streaming_processor.cpp',
     'ipc/retrieval_session.cpp',

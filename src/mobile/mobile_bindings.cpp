@@ -7,6 +7,7 @@
 #include <yams/common/fs_utils.h>
 #include <yams/common/string_utils.h>
 #include <yams/daemon/client/daemon_client.h>
+#include <yams/diff/unified_diff.h>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
 #include <yams/metadata/knowledge_graph_store.h>
@@ -3347,29 +3348,33 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_diff(yams_mobile_context_t* ctx,
             content_b = std::move(result_b.value());
         }
 
-        // Simple line diff
-        std::ostringstream diff;
-        std::istringstream stream_a(content_a.value()), stream_b(content_b);
-        std::string line_a, line_b;
-        int lineno = 1;
-        while (std::getline(stream_a, line_a)) {
-            if (std::getline(stream_b, line_b)) {
-                if (line_a != line_b) {
-                    diff << lineno << "c" << lineno << "\n";
-                    diff << "< " << line_a << "\n";
-                    diff << "> " << line_b << "\n";
-                }
-            } else {
-                diff << lineno << "d" << lineno << "\n< " << line_a << "\n";
-            }
-            ++lineno;
+        yams::diff::UnifiedDiffOptions opts{};
+        opts.contextLines = 3;
+        opts.maxLines = 50000;
+        opts.maxEditDistance = 8192;
+        const std::string_view hash_a_sv(request->hash_a);
+        if (!hash_a_sv.empty()) {
+            opts.labelA = std::string(hash_a_sv.substr(0, 12));
         }
-        while (std::getline(stream_b, line_b)) {
-            diff << lineno << "a" << lineno << "\n> " << line_b << "\n";
-            ++lineno;
+        if (request->hash_b && request->hash_b[0] != '\0') {
+            opts.labelB = std::string(std::string_view(request->hash_b).substr(0, 12));
         }
 
-        *out_diff = owned_string_views().allocate(&ctx->state, diff.str());
+        const auto diff_res = yams::diff::computeUnifiedDiff(content_a.value(), content_b, opts);
+        if (diff_res.identical) {
+            *out_diff = yams_mobile_string_view{"", 0};
+            return YAMS_MOBILE_STATUS_OK;
+        }
+        if (diff_res.binary) {
+            const std::string notice =
+                diff_res.unifiedText.empty()
+                    ? ("Binary files " + opts.labelA + " and " + opts.labelB + " differ\n")
+                    : diff_res.unifiedText;
+            *out_diff = owned_string_views().allocate(&ctx->state, notice);
+            return YAMS_MOBILE_STATUS_OK;
+        }
+
+        *out_diff = owned_string_views().allocate(&ctx->state, diff_res.unifiedText);
     } catch (const std::exception& e) {
         set_last_error(e.what());
         return YAMS_MOBILE_STATUS_INTERNAL_ERROR;

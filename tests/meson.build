@@ -1504,6 +1504,16 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
+    'name': 'mux_writer',
+    'sources': files('unit/daemon/request_handler_mux_writer_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'ipc', 'mux'],
+    'posix_only': true,  # socket cases SKIP on Windows; caps case runs anywhere
+    'timeout': 60,
+    'is_parallel': false,
+  }]
+
+  catch2_test_table += [{
     'name': 'transport_disconnect',
     'sources': files('unit/daemon/transport_disconnect_catch2_test.cpp'),
     'deps': test_deps,
