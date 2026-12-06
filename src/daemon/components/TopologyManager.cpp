@@ -524,12 +524,18 @@ TopologyManager::planRebuildScope(RebuildContext& ctx, RebuildScopePlan& planOut
     }
     notifyRebuildPhaseForTesting("load_latest");
 
+    // With no snapshot there is nothing to update: a dirty set covers only recent documents, and
+    // building from it alone would publish a topology of those. This is a fresh store, or one
+    // whose snapshot was removed (migration 47 drops snapshots too large to read).
+    planOut.noPriorSnapshot = !planOut.latestBatch.has_value() && !ctx.documentHashes.empty();
+
     ResourcePressureLevel pressureLevel = ResourcePressureLevel::Normal;
     if (shouldDeferRebuildForPressure(pressureLevel)) {
         spdlog::info("[topology] deferring rebuild during plan_scope under {} pressure (reason={})",
                      pressureLevelName(pressureLevel), ctx.reason);
         return std::optional<RebuildStats>{makePressureDeferredStats(
-            ctx.reason, ctx.dryRun, ctx.documentHashes.empty(), "plan_scope", pressureLevel)};
+            ctx.reason, ctx.dryRun, planOut.isFullRebuild(ctx.documentHashes), "plan_scope",
+            pressureLevel)};
     }
 
     // Incremental engines retain untouched prior clusters. A deleted member outside the
@@ -551,10 +557,6 @@ TopologyManager::planRebuildScope(RebuildContext& ctx, RebuildScopePlan& planOut
                         [&](const auto& hash) { return !existingHashes.value().contains(hash); });
     }
 
-    // With no snapshot there is nothing to update: a dirty set covers only recent documents, and
-    // building from it alone would publish a topology of those. This is a fresh store, or one
-    // whose snapshot was removed (migration 47 drops snapshots too large to read).
-    planOut.noPriorSnapshot = !planOut.latestBatch.has_value() && !ctx.documentHashes.empty();
     planOut.rebuildHashes = (planOut.replacingStaleSnapshot || planOut.noPriorSnapshot)
                                 ? std::vector<std::string>{}
                                 : ctx.documentHashes;

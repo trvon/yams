@@ -1140,3 +1140,32 @@ TEST_CASE("TopologyManager runRebuild enforces ResourceGovernor yield across eve
     CHECK(telemetry.lastRunStored);
     CHECK(telemetry.artifactsFresh);
 }
+
+TEST_CASE("TopologyManager incremental rebuild with no prior snapshot deferred after loadLatest "
+          "reports fullRebuild",
+          "[daemon][topology-manager][pressure][catch2]") {
+    RebuildFixture fixture;
+    addTwoGroupCorpus(fixture);
+    GovernorPressureGuard guard(ResourcePressureLevel::Normal);
+
+    bool hookFired = false;
+    TopologyManager manager(fixture.dependencies());
+    manager.testing_setAfterRebuildPhaseHook([&](std::string_view phase) {
+        if (phase == "load_latest") {
+            hookFired = true;
+            guard.setLevel(ResourcePressureLevel::Critical);
+        }
+    });
+
+    auto deferred = manager.rebuildArtifacts("post_ingest_drain", false, {"aaa1"}, "connected");
+    REQUIRE(hookFired);
+    REQUIRE(deferred.has_value());
+    CHECK(deferred.value().skipped);
+    CHECK_FALSE(deferred.value().stored);
+    CHECK(deferred.value().deferredStage == "plan_scope");
+    CHECK(deferred.value().fullRebuild);
+
+    const auto telemetry = manager.getTelemetrySnapshot();
+    CHECK(telemetry.lastRunSkipped);
+    CHECK(telemetry.lastRunFullRebuild);
+}
