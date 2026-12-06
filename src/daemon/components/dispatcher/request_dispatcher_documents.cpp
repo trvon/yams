@@ -24,6 +24,7 @@
 #include <yams/app/services/session_service.hpp>
 #include <yams/common/fs_utils.h>
 #include <yams/config/config_helpers.h>
+#include <yams/config/schema_profiles.h>
 #include <yams/crypto/hasher.h>
 #include <yams/daemon/components/admission_control.h>
 #include <yams/daemon/components/DaemonLifecycleFsm.h>
@@ -1594,6 +1595,25 @@ RequestDispatcher::handleAddDocumentRequest(const AddDocumentRequest& req) {
                         ErrorCode::NotFound, "Path not found: " + req.path);
                 }
             }
+            if (req.path.empty() && (req.content.empty() || req.name.empty())) {
+                co_return yams::daemon::dispatch::makeErrorResponse(
+                    ErrorCode::InvalidArgument, "Provide either 'path' or 'content' + 'name'");
+            }
+            // Early synchronous schema gate so async/directory/deferred adds fail fast with
+            // ValidationError instead of failing silently inside IngestService.
+            if (yams::config::hasSchemaProfiles()) {
+                yams::config::SchemaValidationInput schemaInput;
+                schemaInput.metadata.reserve(req.metadata.size());
+                for (const auto& [key, value] : req.metadata) {
+                    schemaInput.metadata[key] = value;
+                }
+                schemaInput.tags = req.tags;
+                schemaInput.collection = req.collection;
+                if (auto schemaRes = yams::config::validateMetadataAgainstSchemas(schemaInput);
+                    !schemaRes) {
+                    co_return yams::daemon::dispatch::makeErrorResponse(schemaRes.error());
+                }
+            }
             const bool isDir = (!req.path.empty() && std::filesystem::is_directory(req.path));
             const bool synchronousRequested =
                 req.waitForProcessing || !req.expectHash.empty() ||
@@ -1611,12 +1631,6 @@ RequestDispatcher::handleAddDocumentRequest(const AddDocumentRequest& req) {
                     serviceManager_, state_, req, channelCapacity,
                     "Queued for deferred processing (system under pressure).",
                     /*countDeferred=*/true, isDir);
-            }
-
-            // Directory requests still use the recursive async ingestion path.
-            if (req.path.empty() && (req.content.empty() || req.name.empty())) {
-                co_return yams::daemon::dispatch::makeErrorResponse(
-                    ErrorCode::InvalidArgument, "Provide either 'path' or 'content' + 'name'");
             }
 
             // Check if daemon is ready for synchronous operations

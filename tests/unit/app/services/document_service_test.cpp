@@ -18,6 +18,7 @@
 #include <yams/compat/unistd.h>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/framed_payload.h>
+#include <yams/config/schema_profiles.h>
 #include <yams/core/cpp23_features.hpp>
 #include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/metadata/connection_pool.h>
@@ -2732,4 +2733,198 @@ TEST_CASE("StatsService::getStats reports fileTypes and verbose counts",
           static_cast<std::uint64_t>(extractedCount.value()));
     REQUIRE(stats.additionalStats.contains("vector_embeddings"));
     CHECK(stats.additionalStats.at("vector_embeddings") == 2);
+}
+
+TEST_CASE("DocumentService store and updateMetadata enforce schemas.toml profiles",
+          "[document][schema_profiles]") {
+    DocumentFixture fixture;
+
+    const auto configDir = fixture.testDir_ / "cfg";
+    std::filesystem::create_directories(configDir);
+    const auto configPath = configDir / "config.toml";
+    const auto schemasPath = configDir / "schemas.toml";
+
+    yams::test::ScopedEnvVar configEnv("YAMS_CONFIG", configPath.string());
+    yams::test::ScopedEnvVar compatConfigEnv("YAMS_CONFIG_PATH", std::nullopt);
+    yams::config::clearSchemaProfilesCache();
+
+    {
+        std::ofstream out(schemasPath, std::ios::trunc);
+        REQUIRE(out.good());
+        out << R"toml(
+[profiles.eng_note]
+match_tag = "decision"
+required = ["task", "phase", "owner"]
+optional = ["status"]
+allow_extra = false
+mode = "error"
+
+[profiles.eng_note.enum]
+phase = ["start", "checkpoint", "complete"]
+
+[profiles.advisory_note]
+match_collection = "advisory"
+required = ["owner"]
+mode = "warn"
+)toml";
+    }
+
+    // 1. store() rejects invalid metadata when matching profile has mode = "error".
+    {
+        StoreDocumentRequest invalidReq;
+        invalidReq.content = "Decision missing required fields";
+        invalidReq.name = "bad-decision.md";
+        invalidReq.tags = {"decision"};
+        invalidReq.metadata = {{"task", "t-1"}, {"phase", "bogus"}};
+
+        auto res = fixture.documentService_->store(invalidReq);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::ValidationError);
+        CHECK(res.error().message.find("eng_note") != std::string::npos);
+        CHECK(res.error().message.find("owner") != std::string::npos);
+        CHECK(res.error().message.find("bogus") != std::string::npos);
+    }
+
+    // 2. store() rejects unknown explicit schema profile (fail closed).
+    {
+        StoreDocumentRequest unknownSchemaReq;
+        unknownSchemaReq.content = "Explicit unknown schema";
+        unknownSchemaReq.name = "unknown-schema.md";
+        unknownSchemaReq.metadata = {{"schema", "missing_profile"}};
+
+        auto res = fixture.documentService_->store(unknownSchemaReq);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::ValidationError);
+    }
+
+    // 3. store() accepts valid metadata matching eng_note (allow_extra = false).
+    std::string storedHash;
+    {
+        StoreDocumentRequest validReq;
+        validReq.content = "Valid decision note";
+        validReq.name = "good-decision.md";
+        validReq.tags = {"decision"};
+        validReq.metadata = {{"task", "t-1"}, {"phase", "start"}, {"owner", "alice"}};
+
+        auto res = fixture.documentService_->store(validReq);
+        REQUIRE(res.has_value());
+        storedHash = res.value().hash;
+        REQUIRE_FALSE(storedHash.empty());
+    }
+
+    // 4. updateMetadata() merges existing metadata/tags so partial update succeeds even under
+    //    allow_extra = false (persisted YAMS bookkeeping keys like snapshot_id do not trip it).
+    {
+        UpdateMetadataRequest partialOk;
+        partialOk.hash = storedHash;
+        partialOk.keyValues = {{"status", "in_progress"}};
+
+        auto res = fixture.documentService_->updateMetadata(partialOk);
+        REQUIRE(res.has_value());
+        CHECK(res.value().updatesApplied == 1);
+    }
+
+    // 5. updateMetadata() rejects invalid enum update and leaves persisted metadata untouched.
+    {
+        UpdateMetadataRequest badEnum;
+        badEnum.hash = storedHash;
+        badEnum.pairs = {"phase=invalid_phase"};
+
+        auto res = fixture.documentService_->updateMetadata(badEnum);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::ValidationError);
+
+        auto doc = fixture.metadataRepo_->getDocumentByHash(storedHash);
+        REQUIRE(doc.has_value());
+        REQUIRE(doc.value().has_value());
+        auto meta = fixture.metadataRepo_->getAllMetadata(doc.value()->id);
+        REQUIRE(meta.has_value());
+        CHECK(meta.value().at("phase").asString() == "start");
+    }
+
+    // 6. updateMetadata() rejects unexpected extra key when allow_extra = false.
+    {
+        UpdateMetadataRequest extraKey;
+        extraKey.hash = storedHash;
+        extraKey.keyValues = {{"unexpected_field", "boom"}};
+
+        auto res = fixture.documentService_->updateMetadata(extraKey);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::ValidationError);
+        CHECK(res.error().message.find("unexpected_field") != std::string::npos);
+    }
+
+    // 7. updateMetadata() rejects clearing a required key to empty.
+    {
+        UpdateMetadataRequest clearReq;
+        clearReq.hash = storedHash;
+        clearReq.keyValues = {{"owner", ""}};
+
+        auto res = fixture.documentService_->updateMetadata(clearReq);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::ValidationError);
+    }
+
+    // 8. Adding a triggering tag onto an existing document without required keys is rejected.
+    {
+        StoreDocumentRequest plainReq;
+        plainReq.content = "Plain note without schema trigger";
+        plainReq.name = "plain-note.md";
+        auto plainRes = fixture.documentService_->store(plainReq);
+        REQUIRE(plainRes.has_value());
+
+        UpdateMetadataRequest addTriggerTag;
+        addTriggerTag.hash = plainRes.value().hash;
+        addTriggerTag.addTags = {"decision"};
+
+        auto updRes = fixture.documentService_->updateMetadata(addTriggerTag);
+        REQUIRE_FALSE(updRes.has_value());
+        CHECK(updRes.error().code == ErrorCode::ValidationError);
+
+        // Passing the same tag in both addTags and removeTags when the tag did not previously
+        // exist still adds the tag in updateMetadata, so it must NOT bypass schema validation.
+        UpdateMetadataRequest addAndRemoveNonExistentTag;
+        addAndRemoveNonExistentTag.hash = plainRes.value().hash;
+        addAndRemoveNonExistentTag.addTags = {"decision"};
+        addAndRemoveNonExistentTag.removeTags = {"decision"};
+
+        auto bypassRes = fixture.documentService_->updateMetadata(addAndRemoveNonExistentTag);
+        REQUIRE_FALSE(bypassRes.has_value());
+        CHECK(bypassRes.error().code == ErrorCode::ValidationError);
+    }
+
+    // 9. mode = "warn" allows store even when required keys are missing.
+    {
+        StoreDocumentRequest warnReq;
+        warnReq.content = "Advisory note";
+        warnReq.name = "advisory-note.md";
+        warnReq.collection = "advisory";
+
+        auto res = fixture.documentService_->store(warnReq);
+        REQUIRE(res.has_value());
+    }
+
+    // 10. storeBatch() enforces schemas.toml per item without dropping valid siblings.
+    {
+        StoreDocumentRequest badBatchItem;
+        badBatchItem.content = "Invalid batch decision";
+        badBatchItem.name = "batch-bad.md";
+        badBatchItem.tags = {"decision"};
+        badBatchItem.metadata = {{"task", "t-2"}}; // missing phase and owner
+
+        StoreDocumentRequest goodBatchItem;
+        goodBatchItem.content = "Valid batch decision";
+        goodBatchItem.name = "batch-good.md";
+        goodBatchItem.tags = {"decision"};
+        goodBatchItem.metadata = {{"task", "t-2"}, {"phase", "complete"}, {"owner", "bob"}};
+
+        auto results = fixture.documentService_->storeBatch({badBatchItem, goodBatchItem});
+        REQUIRE(results.size() == 2);
+        REQUIRE_FALSE(results[0].has_value());
+        CHECK(results[0].error().code == ErrorCode::ValidationError);
+        REQUIRE(results[1].has_value());
+        CHECK_FALSE(results[1].value().hash.empty());
+    }
+
+    yams::config::clearSchemaProfilesCache();
 }

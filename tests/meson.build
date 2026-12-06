@@ -3019,6 +3019,21 @@ if catch2_dep.found()
     install: false,
   )
 
+  schema_profiles_exe = executable('schema_profiles',
+    files('unit/config/schema_profiles_catch2_test.cpp'),
+    include_directories: incs,
+    dependencies: [
+      catch2_dep,
+      catch2_main_dep,
+      dependency('threads'),
+      dependency('yams_config'),
+      dependency('spdlog'),
+    ],
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
   tune_advisor_environment_snapshot_exe = executable(
     'tune_advisor_environment_snapshot',
     files('unit/daemon/tune_advisor_environment_snapshot_catch2_test.cpp'),
@@ -3387,6 +3402,12 @@ if catch2_dep.found()
 
   test('config_parse_utils', config_parse_utils_exe,
     suite: ['catch2', 'unit', 'config', 'parse'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 60
+  )
+
+  test('schema_profiles', schema_profiles_exe,
+    suite: ['catch2', 'unit', 'config', 'schema_profiles'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 60
   )
