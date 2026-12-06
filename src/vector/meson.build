@@ -48,9 +48,6 @@ vector_cppargs = [
   '-DSQLITE_CORE=1',
   '-DSQLITE_ENABLE_LOAD_EXTENSION=1',
 ]
-if get_option('build-tests') or get_option('build-benchmarks')
-  vector_cppargs += ['-DYAMS_TEST_PROVIDER_CONTROLS=1']
-endif
 
 sqlite_vec_feature_cppargs = []
 
@@ -120,8 +117,6 @@ srcs = [
   'binary_quantization.cpp',
   'vector_schema_migration.cpp',
   'vector_schema_repair.cpp',
-  'mock_embedding_provider.cpp',
-  'embedding_provider_registry.cpp',
   'dim_resolver.cpp',
   'tokenizer.cpp',
 ]

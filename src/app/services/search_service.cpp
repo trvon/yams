@@ -12,6 +12,7 @@
 #include <yams/app/services/session_service.hpp>
 #include <yams/common/fs_utils.h>
 #include <yams/common/hash_predicates.h>
+#include <yams/common/pattern_utils.h>
 #include <yams/common/string_utils.h>
 #include <yams/detection/file_type_detector.h>
 #include <yams/metadata/kg_relation_summary.h>
@@ -51,7 +52,6 @@
 #endif
 
 #include "yams/profiling.h"
-#include "glob_matcher.h"
 
 namespace yams::app::services {
 
@@ -224,15 +224,7 @@ static std::string normalizeSearchPathGlob(std::string pattern) {
 }
 
 static bool wildcardMatch(const std::string& text, const std::string& pattern) {
-    thread_local std::unordered_map<std::string, GlobMatcher> matchers;
-    auto it = matchers.find(pattern);
-    if (it == matchers.end()) {
-        if (matchers.size() >= 256) {
-            matchers.clear();
-        }
-        it = matchers.emplace(pattern, GlobMatcher(pattern)).first;
-    }
-    return it->second.matches(text);
+    return yams::common::glob_match_anchored(text, pattern);
 }
 
 // Heuristic: treat as path/filename when the query contains a separator

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <yams/common/fs_utils.h>
+#include <yams/common/pattern_utils.h>
 #include <yams/common/string_utils.h>
 #include <yams/core/magic_numbers.hpp>
 #include <yams/detection/file_type_detector.h>
@@ -124,31 +125,6 @@ bool hasPathWildcards(const std::string& path) {
 } // namespace
 
 namespace {
-
-bool matchGlobRaw(const std::string& text, const std::string& pattern) {
-    const char* s = text.c_str();
-    const char* p = pattern.c_str();
-    const char* star = nullptr;
-    const char* ss = nullptr;
-
-    while (*s) {
-        if (*p == '?' || *p == *s) {
-            ++s;
-            ++p;
-        } else if (*p == '*') {
-            star = p++;
-            ss = s;
-        } else if (star) {
-            p = star + 1;
-            s = ++ss;
-        } else {
-            return false;
-        }
-    }
-    while (*p == '*')
-        ++p;
-    return *p == '\0';
-}
 
 bool containsDoubleStarDir(std::string_view pattern) {
     return pattern.find("/**/") != std::string_view::npos ||
@@ -262,11 +238,11 @@ Result<std::int64_t> parseTimeExpression(const std::string& timeExpr) {
 }
 
 bool matchGlob(const std::string& text, const std::string& pattern) {
-    if (matchGlobRaw(text, pattern))
+    if (yams::common::wildcard_match(text, pattern))
         return true;
     if (containsDoubleStarDir(pattern)) {
         auto collapsed = collapseDoubleStarDir(pattern);
-        if (collapsed != pattern && matchGlobRaw(text, collapsed))
+        if (collapsed != pattern && yams::common::wildcard_match(text, collapsed))
             return true;
     }
     return false;

@@ -68,12 +68,11 @@ plugins/ort_runtime/ort_runtime_loader.cpp:137:portability/env-read # reviewed r
 plugins/ort_runtime/ort_runtime_loader.cpp:140:portability/env-read # reviewed raw environment read
 plugins/ort_runtime/ort_runtime_loader.cpp:148:portability/env-read # reviewed raw environment read
 src/app/services/document_service.cpp:1550:portability/env-read # reviewed raw environment read
-src/app/services/search_service.cpp:528:portability/env-read # reviewed raw environment read
+src/app/services/search_service.cpp:520:portability/env-read # reviewed raw environment read
 src/cli/commands/add_command.cpp:341:portability/env-read # reviewed raw environment read
 src/cli/commands/search_command.cpp:1090:portability/env-read # reviewed raw environment read
 src/cli/commands/search_command.cpp:1098:portability/env-read # reviewed raw environment read
 src/cli/commands/update_command.cpp:591:portability/env-read # reviewed raw environment read
-src/cli/hot_cold_utils.h:13:portability/env-read # reviewed raw environment read
 src/daemon/components/DaemonMetrics.cpp:237:portability/env-read # reviewed raw environment read
 src/daemon/components/DaemonMetrics.cpp:2200:portability/env-read # reviewed raw environment read
 src/daemon/components/RequestDispatcher.cpp:614:portability/env-read # reviewed raw environment read
@@ -226,6 +225,7 @@ tests/integration/smoke/graph_command_sandbox_smoke_catch2_test.cpp:68:portabili
 tests/integration/smoke/search_graph_ux_smoke_catch2_test.cpp:78:portability/env-read # reviewed raw environment read
 tests/integration/vector/hnsw_retrieval_diagnostic.cpp:158:portability/env-read # reviewed raw environment read
 tests/integration/vector/hnsw_retrieval_diagnostic.cpp:165:portability/env-read # reviewed raw environment read
+tests/plugins/s3/s3_plugin_smoke_test.cpp:16:portability/env-read # reviewed raw environment read
 tests/plugins/s3/s3_plugin_smoke_test.cpp:17:portability/env-read # reviewed raw environment read
 tests/plugins/s3/s3_plugin_smoke_test.cpp:18:portability/env-read # reviewed raw environment read
 tests/plugins/s3/s3_plugin_smoke_test.cpp:19:portability/env-read # reviewed raw environment read
@@ -233,7 +233,6 @@ tests/plugins/s3/s3_plugin_smoke_test.cpp:20:portability/env-read # reviewed raw
 tests/plugins/s3/s3_plugin_smoke_test.cpp:21:portability/env-read # reviewed raw environment read
 tests/plugins/s3/s3_plugin_smoke_test.cpp:22:portability/env-read # reviewed raw environment read
 tests/plugins/s3/s3_plugin_smoke_test.cpp:23:portability/env-read # reviewed raw environment read
-tests/plugins/s3/s3_plugin_smoke_test.cpp:24:portability/env-read # reviewed raw environment read
 tests/unit/cli/add_command_stdin_catch2_test.cpp:32:portability/env-read # reviewed raw environment read
 tests/unit/cli/add_command_stdin_catch2_test.cpp:37:portability/env-read # reviewed raw environment read
 tests/unit/cli/completion_command_catch2_test.cpp:119:portability/env-read # reviewed raw environment read

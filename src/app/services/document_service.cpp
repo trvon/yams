@@ -12,7 +12,7 @@
 #include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/metadata/versioning_util.h>
 // Hot/Cold mode helpers (env-driven)
-#include "../../cli/hot_cold_utils.h"
+#include <yams/app/services/hot_cold_utils.h>
 
 #include <spdlog/spdlog.h>
 #include <yams/api/content_store.h>
@@ -3248,7 +3248,7 @@ public:
 
         // Tiered retrieval: hot (metadata text) vs cold (CAS reconstruct)
         // Mode: YAMS_RETRIEVAL_MODE = hot_only|cold_only|auto (default: auto)
-        yams::cli::HotColdMode mode = yams::cli::getRetrievalMode();
+        HotColdMode mode = getRetrievalMode();
 
         // Honor per-document force_cold tag/metadata
         bool forceCold = false;
@@ -3276,8 +3276,7 @@ public:
             }
         }
 
-        if (mode == yams::cli::HotColdMode::HotOnly && !forceCold && ctx_.metadataRepo &&
-            targetDoc) {
+        if (mode == HotColdMode::HotOnly && !forceCold && ctx_.metadataRepo && targetDoc) {
             const auto c = ctx_.metadataRepo->getContent(targetDoc->id);
             if (c && c.value().has_value()) {
                 CatDocumentResponse out;
@@ -3288,13 +3287,13 @@ public:
                 return out;
             }
             // if no hot content available, fall through to cold path only when in Auto mode
-            if (mode == yams::cli::HotColdMode::HotOnly) {
+            if (mode == HotColdMode::HotOnly) {
                 return Error{ErrorCode::NotFound, "Hot content not available for document"};
             }
         }
 
         // Auto: prefer hot content when available; otherwise cold
-        if (mode == yams::cli::HotColdMode::Auto && !forceCold && ctx_.metadataRepo && targetDoc) {
+        if (mode == HotColdMode::Auto && !forceCold && ctx_.metadataRepo && targetDoc) {
             const auto c = ctx_.metadataRepo->getContent(targetDoc->id);
             if (c && c.value().has_value() && !c.value()->contentText.empty()) {
                 CatDocumentResponse out;
@@ -3582,8 +3581,8 @@ public:
 
         // Hot path: minimal listing avoids metadata/snippet hydration entirely.
         // When environment forces hot mode, still hydrate when the request explicitly asks.
-        yams::cli::HotColdMode listMode = yams::cli::getListMode();
-        bool forceHot = yams::cli::isForceHot(listMode);
+        HotColdMode listMode = getListMode();
+        bool forceHot = isForceHot(listMode);
         const bool wantsSnippets = req.showSnippets && req.snippetLength > 0;
         const bool wantsMetadata = req.showMetadata || req.showTags;
         const bool wantsHydration = wantsSnippets || wantsMetadata;
