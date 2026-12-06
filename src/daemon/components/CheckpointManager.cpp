@@ -24,9 +24,7 @@ CheckpointManager::CheckpointManager(Config config, Dependencies deps)
     : config_(std::move(config)), deps_(std::move(deps)) {}
 
 CheckpointManager::~CheckpointManager() {
-    if (running_.load(std::memory_order_acquire)) {
-        stop();
-    }
+    stop();
 }
 
 bool CheckpointManager::isStopRequested() const noexcept {
@@ -43,23 +41,33 @@ void CheckpointManager::start() {
             return;
         }
         stopSignaled_.store(false, std::memory_order_release);
+        try {
+            launchCheckpointLoop();
+        } catch (...) {
+            running_.store(false, std::memory_order_release);
+            throw;
+        }
     }
 
     spdlog::info("[CheckpointManager] Starting checkpoint task (interval={}s, insert_threshold={})",
                  config_.checkpoint_interval.count(), config_.vector_index_insert_threshold);
-
-    launchCheckpointLoop();
 }
 
 void CheckpointManager::stop() {
     bool wasRunning = false;
+    std::thread threadToJoin;
     {
         std::lock_guard<std::mutex> lock(cvMutex_);
         stopSignaled_.store(true, std::memory_order_release);
         bool expected = true;
         wasRunning = running_.compare_exchange_strong(expected, false, std::memory_order_acq_rel);
+        threadToJoin = std::move(checkpointThread_);
     }
     cv_.notify_all();
+
+    if (threadToJoin.joinable()) {
+        threadToJoin.join();
+    }
 
     if (!wasRunning) {
         spdlog::debug("[CheckpointManager] Not running, skipping stop");
@@ -67,9 +75,6 @@ void CheckpointManager::stop() {
     }
 
     spdlog::info("[CheckpointManager] Stopping checkpoint task");
-    if (checkpointThread_.joinable()) {
-        checkpointThread_.join();
-    }
 
     if (!config_.checkpoint_wal_on_stop) {
         spdlog::debug("[CheckpointManager] Skipping shutdown WAL checkpoint "
