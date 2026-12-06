@@ -56,6 +56,11 @@ Result<void> SqliteVecBackend::Impl::insertVectorsBatch(const std::vector<Vector
         return Result<void>{};
     }
 
+    if (!stmt_insert_ || !stmt_get_rowid_ || !stmt_select_by_chunk_id_ ||
+        !stmt_delete_by_chunk_id_) {
+        prepareStatements();
+    }
+
     // Begin transaction with libsql-aware retry logic
     if (!detail::beginTransactionWithRetry(db_)) {
         return Error{ErrorCode::DatabaseError, "Failed to begin transaction"};
@@ -108,7 +113,13 @@ Result<void> SqliteVecBackend::Impl::insertVectorsBatch(const std::vector<Vector
                 }
             }
 
-            if (stmt_delete_by_chunk_id_) {
+            if (!stmt_delete_by_chunk_id_) {
+                (void)detail::execWithRetry(db_, "ROLLBACK");
+                return Error{ErrorCode::DatabaseError,
+                             "Delete statement not prepared during batch replacement: " +
+                                 std::string(sqlite3_errmsg(db_))};
+            }
+            {
                 sqlite3_reset(stmt_delete_by_chunk_id_);
                 detail::StmtResetGuard deleteGuard(stmt_delete_by_chunk_id_);
                 sqlite3_bind_text(stmt_delete_by_chunk_id_, 1, record.chunk_id.c_str(), -1,
@@ -204,6 +215,14 @@ Result<void> SqliteVecBackend::Impl::updateVector(const std::string& chunk_id,
         return owner;
     }
 
+    if (!stmt_get_rowid_ || !stmt_select_by_chunk_id_ || !stmt_delete_by_chunk_id_) {
+        prepareStatements();
+    }
+    if (!stmt_get_rowid_ || !stmt_delete_by_chunk_id_) {
+        return Error{ErrorCode::DatabaseError,
+                     "Update vector statements not prepared: " + std::string(sqlite3_errmsg(db_))};
+    }
+
     // Get existing rowid
     auto rowid_opt = getRowidByChunkIdUnlocked(chunk_id);
     if (!rowid_opt) {
@@ -231,7 +250,7 @@ Result<void> SqliteVecBackend::Impl::updateVector(const std::string& chunk_id,
     };
 
     // Delete old record inside the savepoint.
-    if (stmt_delete_by_chunk_id_) {
+    {
         sqlite3_reset(stmt_delete_by_chunk_id_);
         detail::StmtResetGuard deleteGuard(stmt_delete_by_chunk_id_);
         sqlite3_bind_text(stmt_delete_by_chunk_id_, 1, chunk_id.c_str(), -1, SQLITE_TRANSIENT);
@@ -295,6 +314,14 @@ Result<void> SqliteVecBackend::Impl::deleteVector(const std::string& chunk_id) {
         return owner;
     }
 
+    if (!stmt_get_rowid_ || !stmt_select_by_chunk_id_ || !stmt_delete_by_chunk_id_) {
+        prepareStatements();
+    }
+    if (!stmt_get_rowid_ || !stmt_delete_by_chunk_id_) {
+        return Error{ErrorCode::DatabaseError,
+                     "Delete vector statement not prepared: " + std::string(sqlite3_errmsg(db_))};
+    }
+
     // Get rowid and dimension first
     auto rowid_opt = getRowidByChunkIdUnlocked(chunk_id);
     if (!rowid_opt) {
@@ -311,7 +338,7 @@ Result<void> SqliteVecBackend::Impl::deleteVector(const std::string& chunk_id) {
     }
 
     // Delete from SQLite
-    if (stmt_delete_by_chunk_id_) {
+    {
         sqlite3_reset(stmt_delete_by_chunk_id_);
         detail::StmtResetGuard deleteGuard(stmt_delete_by_chunk_id_);
         sqlite3_bind_text(stmt_delete_by_chunk_id_, 1, chunk_id.c_str(), -1, SQLITE_TRANSIENT);
@@ -386,7 +413,14 @@ Result<void> SqliteVecBackend::Impl::deleteVectorsByDocument(const std::string& 
     }
 
     // Delete from SQLite
-    if (stmt_delete_by_doc_) {
+    if (!stmt_delete_by_doc_) {
+        prepareStatements();
+    }
+    if (!stmt_delete_by_doc_) {
+        return Error{ErrorCode::DatabaseError, "Delete document vectors statement not prepared: " +
+                                                   std::string(sqlite3_errmsg(db_))};
+    }
+    {
         sqlite3_reset(stmt_delete_by_doc_);
         detail::StmtResetGuard deleteGuard(stmt_delete_by_doc_);
         sqlite3_bind_text(stmt_delete_by_doc_, 1, document_hash.c_str(), -1, SQLITE_TRANSIENT);
@@ -819,6 +853,9 @@ Result<void> SqliteVecBackend::Impl::markAsStale(const std::string& chunkId) {
     std::unique_lock lock(mutex_);
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
+    }
+    if (auto owner = requireTransactionOwnerUnlocked("mark vector as stale"); !owner) {
+        return owner;
     }
 
     sqlite3_stmt* existsStmt = nullptr;

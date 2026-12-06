@@ -23,26 +23,23 @@ std::string makePreview(const std::string& text) {
     return text.size() <= kPreviewMaxBytes ? text : text.substr(0, kPreviewMaxBytes);
 }
 
-bool looksLikeHeading(const std::string& text) {
+bool looksLikeHeading(std::string_view text) {
     if (text.empty()) {
         return false;
     }
-    std::size_t lineEnd = text.find('\n');
-    if (lineEnd == std::string::npos) {
-        lineEnd = text.size();
+    const std::size_t lineEnd = text.find('\n');
+    std::string_view firstLine =
+        (lineEnd == std::string_view::npos) ? text : text.substr(0, lineEnd);
+    while (!firstLine.empty() && std::isspace(static_cast<unsigned char>(firstLine.front()))) {
+        firstLine.remove_prefix(1);
     }
-    std::string firstLine = text.substr(0, lineEnd);
-    firstLine.erase(firstLine.begin(),
-                    std::find_if(firstLine.begin(), firstLine.end(),
-                                 [](unsigned char ch) { return !std::isspace(ch); }));
-    firstLine.erase(std::find_if(firstLine.rbegin(), firstLine.rend(),
-                                 [](unsigned char ch) { return !std::isspace(ch); })
-                        .base(),
-                    firstLine.end());
+    while (!firstLine.empty() && std::isspace(static_cast<unsigned char>(firstLine.back()))) {
+        firstLine.remove_suffix(1);
+    }
     if (firstLine.empty()) {
         return false;
     }
-    if (firstLine.rfind("#", 0) == 0 || firstLine.rfind("##", 0) == 0) {
+    if (firstLine.front() == '#') {
         return true;
     }
     if (firstLine.size() <= 120 && firstLine.back() == ':') {
@@ -62,6 +59,111 @@ bool looksLikeHeading(const std::string& text) {
 }
 
 } // namespace
+
+std::vector<std::size_t>
+selectChunkIndices(std::span<const std::string_view> chunkContents,
+                   const ConfigResolver::EmbeddingSelectionPolicy& selectionPolicy) {
+    std::vector<std::size_t> selected;
+    if (chunkContents.empty()) {
+        return selected;
+    }
+
+    if (selectionPolicy.mode == ConfigResolver::EmbeddingSelectionPolicy::Mode::Full) {
+        selected.reserve(chunkContents.size());
+        for (std::size_t idx = 0; idx < chunkContents.size(); ++idx) {
+            selected.push_back(idx);
+        }
+        return selected;
+    }
+
+    std::size_t effectiveMaxChunks = selectionPolicy.maxChunksPerDoc;
+    std::size_t effectiveMaxChars = selectionPolicy.maxCharsPerDoc;
+    if (selectionPolicy.mode == ConfigResolver::EmbeddingSelectionPolicy::Mode::Adaptive) {
+        const std::size_t localChunkCount = chunkContents.size();
+        if (effectiveMaxChunks > 0) {
+            effectiveMaxChunks = std::min<std::size_t>(
+                std::max<std::size_t>(effectiveMaxChunks, 4u),
+                std::max<std::size_t>(effectiveMaxChunks, 4u + (localChunkCount / 12u)));
+        }
+        if (effectiveMaxChars > 0) {
+            effectiveMaxChars =
+                std::max<std::size_t>(effectiveMaxChars, 16000u + localChunkCount * 256u);
+        }
+    }
+
+    selected.reserve(effectiveMaxChunks > 0 ? std::min(effectiveMaxChunks, chunkContents.size())
+                                            : chunkContents.size());
+
+    if (selectionPolicy.strategy ==
+        ConfigResolver::EmbeddingSelectionPolicy::Strategy::IntroHeadings) {
+        std::size_t selectedChars = 0;
+        for (std::size_t rank = 0; rank < chunkContents.size(); ++rank) {
+            if (effectiveMaxChunks > 0 && selected.size() >= effectiveMaxChunks) {
+                break;
+            }
+            if (rank != 0 && !looksLikeHeading(chunkContents[rank])) {
+                continue;
+            }
+            const std::size_t chunkSize = chunkContents[rank].size();
+            if (effectiveMaxChars > 0 && selectedChars > 0 &&
+                (selectedChars + chunkSize) > effectiveMaxChars) {
+                continue;
+            }
+            selected.push_back(rank);
+            selectedChars += chunkSize;
+        }
+        if (selected.empty()) {
+            selected.push_back(0u);
+        }
+        return selected;
+    }
+
+    struct ScoredChunk {
+        double score;
+        std::size_t idx;
+    };
+    std::vector<ScoredChunk> scored;
+    scored.reserve(chunkContents.size());
+    for (std::size_t rank = 0; rank < chunkContents.size(); ++rank) {
+        const auto content = chunkContents[rank];
+        const std::size_t chunkSize = content.size();
+        double score = 1.0 / (1.0 + static_cast<double>(rank));
+        if (rank == 0) {
+            score += selectionPolicy.introBoost;
+        }
+        if (looksLikeHeading(content)) {
+            score += selectionPolicy.headingBoost;
+        }
+        if (chunkSize >= 200 && chunkSize <= 1600) {
+            score += 0.25;
+        } else if (chunkSize < 80) {
+            score -= 0.15;
+        }
+        scored.push_back(ScoredChunk{score, rank});
+    }
+
+    std::stable_sort(scored.begin(), scored.end(),
+                     [](const ScoredChunk& a, const ScoredChunk& b) { return a.score > b.score; });
+
+    std::size_t selectedChars = 0;
+    for (const auto& item : scored) {
+        if (effectiveMaxChunks > 0 && selected.size() >= effectiveMaxChunks) {
+            break;
+        }
+        const std::size_t chunkSize = chunkContents[item.idx].size();
+        if (effectiveMaxChars > 0 && selectedChars > 0 &&
+            (selectedChars + chunkSize) > effectiveMaxChars) {
+            continue;
+        }
+        selected.push_back(item.idx);
+        selectedChars += chunkSize;
+    }
+
+    if (selected.empty()) {
+        selected.push_back(0u);
+    }
+    return selected;
+}
 
 ChunkPlanOutcome
 EmbedJobChunkPlanner::plan(std::span<EmbedJobDocument> docsToEmbed,
@@ -247,114 +349,24 @@ EmbedJobChunkPlanner::plan(std::span<EmbedJobDocument> docsToEmbed,
             return;
         }
 
+        std::vector<std::string_view> chunkContents;
+        chunkContents.reserve(chunkIndexes.size());
+        for (const auto idx : chunkIndexes) {
+            chunkContents.emplace_back(outcome.allChunks[idx].content);
+        }
+
+        const auto selectedLocal = selectChunkIndices(chunkContents, selectionPolicy);
         auto& out = selectionResults[docIdx];
-        std::size_t effectiveMaxChunks = selectionPolicy.maxChunksPerDoc;
-        std::size_t effectiveMaxChars = selectionPolicy.maxCharsPerDoc;
-        if (selectionPolicy.mode == ConfigResolver::EmbeddingSelectionPolicy::Mode::Adaptive) {
-            const std::size_t localChunkCount = chunkIndexes.size();
-            if (effectiveMaxChunks > 0) {
-                effectiveMaxChunks = std::min<std::size_t>(
-                    std::max<std::size_t>(effectiveMaxChunks, 4u),
-                    std::max<std::size_t>(effectiveMaxChunks, 4u + (localChunkCount / 12u)));
-            }
-            if (effectiveMaxChars > 0) {
-                effectiveMaxChars =
-                    std::max<std::size_t>(effectiveMaxChars, 16000u + localChunkCount * 256u);
-            }
-        }
-
-        if (selectionPolicy.strategy ==
-            ConfigResolver::EmbeddingSelectionPolicy::Strategy::IntroHeadings) {
-            std::size_t selectedCount = 0;
-            std::size_t selectedChars = 0;
-            bool pickedAny = false;
-
-            for (std::size_t rank = 0; rank < chunkIndexes.size(); ++rank) {
-                if (effectiveMaxChunks > 0 && selectedCount >= effectiveMaxChunks) {
-                    break;
-                }
-                const auto idx = chunkIndexes[rank];
-                const auto& chunk = outcome.allChunks[idx];
-                if (rank != 0 && !looksLikeHeading(chunk.content)) {
-                    continue;
-                }
-                const auto chunkSize = chunk.content.size();
-                if (effectiveMaxChars > 0 && selectedChars > 0 &&
-                    (selectedChars + chunkSize) > effectiveMaxChars) {
-                    continue;
-                }
-                out.chunks.push_back(std::move(outcome.allChunks[idx]));
-                pickedAny = true;
-                selectedCount += 1;
-                selectedChars += chunkSize;
-            }
-
-            if (!pickedAny) {
-                const auto fallbackIdx = chunkIndexes.front();
-                selectedChars += outcome.allChunks[fallbackIdx].content.size();
-                out.chunks.push_back(std::move(outcome.allChunks[fallbackIdx]));
-                selectedCount = 1;
-            }
-            out.selectedChars = static_cast<std::uint64_t>(selectedChars);
-            out.droppedChunks = chunkIndexes.size() - selectedCount;
-            return;
-        }
-
-        struct ScoredChunk {
-            double score;
-            std::size_t idx;
-        };
-        std::vector<ScoredChunk> scored;
-        scored.reserve(chunkIndexes.size());
-
-        for (std::size_t rank = 0; rank < chunkIndexes.size(); ++rank) {
-            const auto idx = chunkIndexes[rank];
-            const auto& chunk = outcome.allChunks[idx];
-            const auto chunkSize = chunk.content.size();
-            double score = 1.0 / (1.0 + static_cast<double>(rank));
-            if (rank == 0) {
-                score += selectionPolicy.introBoost;
-            }
-            if (looksLikeHeading(chunk.content)) {
-                score += selectionPolicy.headingBoost;
-            }
-            if (chunkSize >= 200 && chunkSize <= 1600) {
-                score += 0.25;
-            } else if (chunkSize < 80) {
-                score -= 0.15;
-            }
-            scored.push_back(ScoredChunk{score, idx});
-        }
-
-        std::stable_sort(
-            scored.begin(), scored.end(),
-            [](const ScoredChunk& a, const ScoredChunk& b) { return a.score > b.score; });
-
-        std::size_t selectedCount = 0;
+        out.chunks.reserve(selectedLocal.size());
         std::size_t selectedChars = 0;
-        for (const auto& item : scored) {
-            if (effectiveMaxChunks > 0 && selectedCount >= effectiveMaxChunks) {
-                break;
-            }
-            const auto chunkSize = outcome.allChunks[item.idx].content.size();
-            if (effectiveMaxChars > 0 && selectedChars > 0 &&
-                (selectedChars + chunkSize) > effectiveMaxChars) {
-                continue;
-            }
-            out.chunks.push_back(std::move(outcome.allChunks[item.idx]));
-            selectedCount += 1;
-            selectedChars += chunkSize;
-        }
-
-        if (selectedCount == 0) {
-            const auto fallbackIdx = chunkIndexes.front();
-            selectedChars += outcome.allChunks[fallbackIdx].content.size();
-            out.chunks.push_back(std::move(outcome.allChunks[fallbackIdx]));
-            selectedCount = 1;
+        for (const auto localIdx : selectedLocal) {
+            auto& chunk = outcome.allChunks[chunkIndexes[localIdx]];
+            selectedChars += chunk.content.size();
+            out.chunks.push_back(std::move(chunk));
         }
 
         out.selectedChars = static_cast<std::uint64_t>(selectedChars);
-        out.droppedChunks = chunkIndexes.size() - selectedCount;
+        out.droppedChunks = chunkIndexes.size() - out.chunks.size();
     };
 
     for (std::size_t docIdx = 0; docIdx < perDocChunkIdx.size(); ++docIdx) {

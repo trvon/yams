@@ -13,6 +13,7 @@
 
 #include "src/daemon/components/embed_job_chunk_planner.h"
 #include "src/daemon/components/embed_result_flusher.h"
+#include <yams/daemon/components/embed_preparer.h>
 #include <yams/vector/vector_database.h>
 
 namespace yams::daemon::embed {
@@ -585,6 +586,121 @@ TEST_CASE(
         CHECK(v == 0.0f);
     }
     CHECK(flusher.isDocumentInserted(0));
+}
+
+TEST_CASE("prepareEmbedPreparedDoc and EmbedJobChunkPlanner select identical chunks across "
+          "policies",
+          "[unit][daemon][embedding][seams][catch2]") {
+    using Mode = ConfigResolver::EmbeddingSelectionPolicy::Mode;
+    using Strategy = ConfigResolver::EmbeddingSelectionPolicy::Strategy;
+
+    const std::string body = makeStructuredText('a');
+    const auto chunkPolicy = fixedSizePolicy();
+    auto chunker = yams::vector::createChunker(chunkPolicy.strategy, chunkPolicy.config, nullptr);
+    REQUIRE(chunker != nullptr);
+
+    for (const auto mode : {Mode::Full, Mode::Budgeted, Mode::Adaptive}) {
+        for (const auto strategy : {Strategy::Ranked, Strategy::IntroHeadings}) {
+            DYNAMIC_SECTION("mode=" << static_cast<int>(mode)
+                                    << " strategy=" << static_cast<int>(strategy)) {
+                ConfigResolver::EmbeddingSelectionPolicy selection;
+                selection.mode = mode;
+                selection.strategy = strategy;
+                selection.maxChunksPerDoc = 2;
+                selection.maxCharsPerDoc = 500;
+                selection.introBoost = 0.35;
+                selection.headingBoost = 0.25;
+
+                EmbedSourceDoc src{"hash-parity", body, "doc.md", "/doc.md", "text/markdown"};
+                auto prepared = prepareEmbedPreparedDoc(src, *chunker, selection);
+                REQUIRE(prepared.has_value());
+
+                std::vector<EmbedJobDocument> docs = {
+                    {"hash-parity", body, "doc.md", "/doc.md", "text/markdown"},
+                };
+                const std::vector<InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {nullptr};
+                const auto planned = planEmbedJobChunks(docs, preparedPtrs, chunkPolicy, selection);
+
+                CHECK_FALSE(planned.aborted);
+                REQUIRE(prepared->chunks.size() == planned.allChunks.size());
+                for (std::size_t i = 0; i < prepared->chunks.size(); ++i) {
+                    CHECK(prepared->chunks[i].chunkId == planned.allChunks[i].chunkId);
+                    CHECK(prepared->chunks[i].content == planned.allChunks[i].content);
+                    CHECK(prepared->chunks[i].startOffset == planned.allChunks[i].startOffset);
+                    CHECK(prepared->chunks[i].endOffset == planned.allChunks[i].endOffset);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("selectChunkIndices handles boundary inputs and budgets",
+          "[unit][daemon][embedding][seams][catch2]") {
+    using Mode = ConfigResolver::EmbeddingSelectionPolicy::Mode;
+    using Strategy = ConfigResolver::EmbeddingSelectionPolicy::Strategy;
+
+    SECTION("Empty span returns empty across modes") {
+        std::vector<std::string_view> empty;
+        for (const auto mode : {Mode::Full, Mode::Budgeted, Mode::Adaptive}) {
+            ConfigResolver::EmbeddingSelectionPolicy policy;
+            policy.mode = mode;
+            CHECK(selectChunkIndices(empty, policy).empty());
+        }
+    }
+
+    SECTION("Single chunk always returns index 0") {
+        const std::vector<std::string_view> single{"only chunk"};
+        for (const auto mode : {Mode::Full, Mode::Budgeted, Mode::Adaptive}) {
+            for (const auto strategy : {Strategy::Ranked, Strategy::IntroHeadings}) {
+                ConfigResolver::EmbeddingSelectionPolicy policy;
+                policy.mode = mode;
+                policy.strategy = strategy;
+                policy.maxChunksPerDoc = 1;
+                policy.maxCharsPerDoc = 100;
+                CHECK(selectChunkIndices(single, policy) == std::vector<std::size_t>{0u});
+            }
+        }
+    }
+
+    SECTION("Zero maxChunksPerDoc and zero maxCharsPerDoc leave those budgets unbounded") {
+        const std::vector<std::string_view> chunks{
+            "intro paragraph",
+            "# Heading One\nbody",
+            "plain body chunk",
+            "Colon Heading:\nmore body",
+        };
+        ConfigResolver::EmbeddingSelectionPolicy unboundedChunks;
+        unboundedChunks.mode = Mode::Budgeted;
+        unboundedChunks.strategy = Strategy::IntroHeadings;
+        unboundedChunks.maxChunksPerDoc = 0;
+        unboundedChunks.maxCharsPerDoc = 4096;
+        CHECK(selectChunkIndices(chunks, unboundedChunks) == std::vector<std::size_t>{0u, 1u, 3u});
+
+        ConfigResolver::EmbeddingSelectionPolicy unboundedChars;
+        unboundedChars.mode = Mode::Budgeted;
+        unboundedChars.strategy = Strategy::Ranked;
+        unboundedChars.maxChunksPerDoc = 2;
+        unboundedChars.maxCharsPerDoc = 0;
+        CHECK(selectChunkIndices(chunks, unboundedChars).size() == 2u);
+    }
+
+    SECTION("Oversized first chunk exceeding maxCharsPerDoc still keeps index 0") {
+        const std::string hugeIntro(500, 'x');
+        const std::vector<std::string_view> chunks{
+            hugeIntro,
+            "# Heading Two\nshort",
+            "tail chunk",
+        };
+        for (const auto strategy : {Strategy::Ranked, Strategy::IntroHeadings}) {
+            ConfigResolver::EmbeddingSelectionPolicy policy;
+            policy.mode = Mode::Budgeted;
+            policy.strategy = strategy;
+            policy.maxChunksPerDoc = 3;
+            policy.maxCharsPerDoc = 100;
+            policy.introBoost = 10.0;
+            CHECK(selectChunkIndices(chunks, policy) == std::vector<std::size_t>{0u});
+        }
+    }
 }
 
 } // namespace yams::daemon::embed

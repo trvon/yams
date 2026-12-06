@@ -937,8 +937,13 @@ TEST_CASE_METHOD(HardeningFixture,
     }
 
     SECTION("Lazy hasEmbedding lock-upgrade branch (stmt_has_embedding_ == nullptr) vs close") {
-        const std::string dbPath = createTempDbPath("has_embedding_lazy_upgrade");
-        {
+        // Initialize `backend` on an empty DB file so `tablesExist()` is false during initialize()
+        // and `stmt_has_embedding_` stays nullptr, then create the schema and seed a row via a
+        // second handle so `hasEmbedding()` genuinely takes its lazy-prepare lock-upgrade path.
+        const auto openUnpreparedWithSeededRow = [&](SqliteVecBackend& backend,
+                                                     const std::string& tag) {
+            const std::string dbPath = createTempDbPath(tag);
+            REQUIRE(backend.initialize(dbPath).has_value());
             SqliteVecBackend::Config seedCfg;
             seedCfg.embedding_dim = 4;
             SqliteVecBackend seeder(seedCfg);
@@ -946,14 +951,12 @@ TEST_CASE_METHOD(HardeningFixture,
             REQUIRE(seeder.createTables(4).has_value());
             REQUIRE(seeder.insertVector(makeDocVector("c_0", "d_0", query)).has_value());
             seeder.close();
-        }
+        };
 
-        // First verify the lazy prepare path works normally when statements were finalized
-        // via dropTableGroups({.simeonPq = true}) (leaves `vectors` intact, clears cached stmts).
+        // First verify the lazy prepare path works normally when `stmt_has_embedding_` is null.
         {
             SqliteVecBackend backend;
-            REQUIRE(backend.initialize(dbPath).has_value());
-            REQUIRE(backend.dropTableGroups(VectorTableGroups{.simeonPq = true}).has_value());
+            openUnpreparedWithSeededRow(backend, "has_embedding_lazy_upgrade");
             auto res = backend.hasEmbedding("d_0");
             REQUIRE(res.has_value());
             CHECK(res.value());
@@ -962,8 +965,7 @@ TEST_CASE_METHOD(HardeningFixture,
         // Race the lazy prepare lock-upgrade branch against concurrent close().
         for (int iter = 0; iter < 25; ++iter) {
             SqliteVecBackend backend;
-            REQUIRE(backend.initialize(dbPath).has_value());
-            REQUIRE(backend.dropTableGroups(VectorTableGroups{.simeonPq = true}).has_value());
+            openUnpreparedWithSeededRow(backend, "has_embedding_lazy_race_" + std::to_string(iter));
 
             std::atomic<bool> go{false};
             std::atomic<bool> unexpectedErr{false};
@@ -991,4 +993,197 @@ TEST_CASE_METHOD(HardeningFixture,
             CHECK_FALSE(unexpectedErr.load());
         }
     }
+}
+
+TEST_CASE_METHOD(HardeningFixture,
+                 "dropTableGroups rollback and partial drop preserve working deleteVector and "
+                 "deleteVectorsByDocument",
+                 "[unit][vector][hardening][rollback][catch2]") {
+    const auto seedBackend = [this](SqliteVecBackend& backend, const std::string& tag) {
+        REQUIRE(backend.initialize(createTempDbPath(tag)).has_value());
+        REQUIRE(backend.createTables(4).has_value());
+        REQUIRE(backend
+                    .insertVector(
+                        makeDocVector("chunk_a1", "doc_a", makeUnitVec4(1.0f, 0.0f, 0.0f, 0.0f)))
+                    .has_value());
+        REQUIRE(backend
+                    .insertVector(
+                        makeDocVector("chunk_a2", "doc_a", makeUnitVec4(0.0f, 1.0f, 0.0f, 0.0f)))
+                    .has_value());
+        REQUIRE(backend
+                    .insertVector(
+                        makeDocVector("chunk_b1", "doc_b", makeUnitVec4(0.0f, 0.0f, 1.0f, 0.0f)))
+                    .has_value());
+        auto countRes = backend.getVectorCount();
+        REQUIRE(countRes.has_value());
+        REQUIRE(countRes.value() == 3u);
+    };
+
+    const auto rawVectorCount = [](sqlite3* db) -> size_t {
+        sqlite3_stmt* stmt = nullptr;
+        REQUIRE(sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM vectors", -1, &stmt, nullptr) ==
+                SQLITE_OK);
+        const int stepRc = sqlite3_step(stmt);
+        const auto count =
+            stepRc == SQLITE_ROW ? static_cast<size_t>(sqlite3_column_int64(stmt, 0)) : 0u;
+        sqlite3_finalize(stmt);
+        REQUIRE(stepRc == SQLITE_ROW);
+        return count;
+    };
+
+    const auto assertDeletesWork = [&](SqliteVecBackend& backend) {
+        sqlite3* db = backend.getDbHandle();
+        REQUIRE(db != nullptr);
+        REQUIRE(rawVectorCount(db) == 3u);
+
+        REQUIRE(backend.deleteVector("chunk_a1").has_value());
+        CHECK(rawVectorCount(db) == 2u);
+        auto afterChunkDelete = backend.getVector("chunk_a1");
+        REQUIRE(afterChunkDelete.has_value());
+        CHECK_FALSE(afterChunkDelete.value().has_value());
+
+        auto countAfterChunk = backend.getVectorCount();
+        REQUIRE(countAfterChunk.has_value());
+        CHECK(countAfterChunk.value() == 2u);
+
+        REQUIRE(backend.deleteVectorsByDocument("doc_b").has_value());
+        CHECK(rawVectorCount(db) == 1u);
+        auto docBRows = backend.getVectorsByDocument("doc_b");
+        REQUIRE(docBRows.has_value());
+        CHECK(docBRows.value().empty());
+
+        auto countAfterDoc = backend.getVectorCount();
+        REQUIRE(countAfterDoc.has_value());
+        CHECK(countAfterDoc.value() == 1u);
+    };
+
+    SECTION("Failed dropTableGroups inside active explicit transaction restores statements") {
+        SqliteVecBackend backend;
+        seedBackend(backend, "drop_tx_fail");
+
+        REQUIRE(backend.beginTransaction().has_value());
+        auto dropRes = backend.dropTableGroups(VectorTableGroups::all());
+        REQUIRE_FALSE(dropRes.has_value());
+        CHECK(dropRes.error().code == yams::ErrorCode::DatabaseError);
+        REQUIRE(backend.commitTransaction().has_value());
+
+        REQUIRE(backend.tablesExist());
+        assertDeletesWork(backend);
+    }
+
+    SECTION("Rolled-back dropTableGroups via COMMIT hook restores statements") {
+        SqliteVecBackend backend;
+        seedBackend(backend, "drop_commit_abort");
+
+        sqlite3* db = backend.getDbHandle();
+        REQUIRE(db != nullptr);
+        std::atomic<bool> hookFired{false};
+        auto abortCommit = [](void* ctx) -> int {
+            static_cast<std::atomic<bool>*>(ctx)->store(true);
+            return 1;
+        };
+
+        yams::Result<void> dropRes;
+        {
+            CommitHookGuard guard(db, abortCommit, &hookFired);
+            dropRes = backend.dropTableGroups(VectorTableGroups::all());
+        }
+        REQUIRE(hookFired.load());
+        REQUIRE_FALSE(dropRes.has_value());
+        CHECK(dropRes.error().code == yams::ErrorCode::DatabaseError);
+        REQUIRE(backend.tablesExist());
+
+        assertDeletesWork(backend);
+    }
+
+    SECTION("Successful non-vectors dropTableGroups restores statements for reads and deletes") {
+        SqliteVecBackend backend;
+        seedBackend(backend, "drop_partial_restore");
+
+        REQUIRE(backend.dropTableGroups(VectorTableGroups{.simeonPq = true}).has_value());
+        REQUIRE(backend.tablesExist());
+
+        // Cached read statements must work immediately before any write/delete call.
+        auto countBeforeDelete = backend.getVectorCount();
+        REQUIRE(countBeforeDelete.has_value());
+        CHECK(countBeforeDelete.value() == 3u);
+
+        auto vecBeforeDelete = backend.getVector("chunk_a1");
+        REQUIRE(vecBeforeDelete.has_value());
+        CHECK(vecBeforeDelete.value().has_value());
+
+        auto docARowsBeforeDelete = backend.getVectorsByDocument("doc_a");
+        REQUIRE(docARowsBeforeDelete.has_value());
+        CHECK(docARowsBeforeDelete.value().size() == 2u);
+
+        auto statsBeforeDelete = backend.getStats();
+        REQUIRE(statsBeforeDelete.has_value());
+        CHECK(statsBeforeDelete.value().total_vectors == 3u);
+
+        assertDeletesWork(backend);
+    }
+}
+
+TEST_CASE_METHOD(HardeningFixture,
+                 "Cross-thread mutations rejected while explicit transaction is owned by another "
+                 "thread",
+                 "[unit][vector][hardening][transactions][catch2]") {
+    SqliteVecBackend backend;
+    REQUIRE(backend.initialize(createTempDbPath("tx_owner_symmetry")).has_value());
+    REQUIRE(backend.createTables(4).has_value());
+
+    REQUIRE(
+        backend
+            .insertVector(makeDocVector("chunk_tx", "doc_tx", makeUnitVec4(1.0f, 0.0f, 0.0f, 0.0f)))
+            .has_value());
+    auto entity = makeEntityVector("fn_tx", "doc_tx", makeUnitVec4(0.0f, 1.0f, 0.0f, 0.0f));
+    REQUIRE(backend.insertEntityVector(entity).has_value());
+
+    REQUIRE(backend.beginTransaction().has_value());
+
+    yams::Result<void> markStaleRes;
+    yams::Result<void> insertEntityRes;
+    yams::Result<void> deleteByNodeRes;
+    yams::Result<void> deleteByDocRes;
+    yams::Result<void> markEntityStaleRes;
+    yams::Result<void> dropGroupsRes;
+
+    std::thread worker([&] {
+        markStaleRes = backend.markAsStale("chunk_tx");
+        insertEntityRes = backend.insertEntityVector(
+            makeEntityVector("fn_other", "doc_other", makeUnitVec4(0.0f, 0.0f, 1.0f, 0.0f)));
+        deleteByNodeRes = backend.deleteEntityVectorsByNode("fn_tx");
+        deleteByDocRes = backend.deleteEntityVectorsByDocument("doc_tx");
+        markEntityStaleRes = backend.markEntityAsStale("fn_tx");
+        dropGroupsRes = backend.dropTableGroups(VectorTableGroups{.entityVectors = true});
+    });
+    worker.join();
+
+    REQUIRE_FALSE(markStaleRes.has_value());
+    CHECK(markStaleRes.error().code == yams::ErrorCode::InvalidState);
+    REQUIRE_FALSE(insertEntityRes.has_value());
+    CHECK(insertEntityRes.error().code == yams::ErrorCode::InvalidState);
+    REQUIRE_FALSE(deleteByNodeRes.has_value());
+    CHECK(deleteByNodeRes.error().code == yams::ErrorCode::InvalidState);
+    REQUIRE_FALSE(deleteByDocRes.has_value());
+    CHECK(deleteByDocRes.error().code == yams::ErrorCode::InvalidState);
+    REQUIRE_FALSE(markEntityStaleRes.has_value());
+    CHECK(markEntityStaleRes.error().code == yams::ErrorCode::InvalidState);
+    REQUIRE_FALSE(dropGroupsRes.has_value());
+    CHECK(dropGroupsRes.error().code == yams::ErrorCode::InvalidState);
+
+    REQUIRE(backend.commitTransaction().has_value());
+
+    // After transaction closes, operations succeed cleanly on the owner thread.
+    REQUIRE(backend.markAsStale("chunk_tx").has_value());
+    REQUIRE(backend.markEntityAsStale("fn_tx").has_value());
+    REQUIRE(backend
+                .insertEntityVector(
+                    makeEntityVector("fn_after", "doc_tx", makeUnitVec4(0.0f, 0.0f, 0.0f, 1.0f)))
+                .has_value());
+    REQUIRE(backend.deleteEntityVectorsByNode("fn_tx").has_value());
+    REQUIRE(backend.deleteEntityVectorsByDocument("doc_tx").has_value());
+    auto remainingEntities = backend.getEntityVectorCount();
+    REQUIRE(remainingEntities.has_value());
+    CHECK(remainingEntities.value() == 0u);
 }

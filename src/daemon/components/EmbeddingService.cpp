@@ -1790,14 +1790,21 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         };
     bool insideDocumentBoundary = false;
     bool documentBoundaryFailed = false;
+    std::string documentBoundaryFailureDetail;
     auto finishMonitor = [&](std::string phase, std::string detail) {
         if (phase == "failed") {
             documentBoundaryFailed = true;
+            if (documentBoundaryFailureDetail.empty() && !detail.empty()) {
+                documentBoundaryFailureDetail = detail;
+            }
         }
         if (insideDocumentBoundary) {
             return;
         }
         withMonitor([&](InternalEventBus::EmbedJobMonitor& mon) {
+            if (mon.done) {
+                return;
+            }
             mon.phase = std::move(phase);
             mon.detail = std::move(detail);
             mon.processedDocs = mon.succeededDocs + mon.failedDocs + mon.skippedDocs;
@@ -2553,7 +2560,8 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                           flusher.pendingBufferSize(), err.message);
         };
 
-        auto markAllFailed = [&]() {
+        auto markAllFailed = [&](std::string_view detail = "embedding job failed",
+                                 bool countAsDropped = false) {
             std::vector<std::string> failedHashes;
             failedHashes.reserve(docsToEmbed.size());
             for (std::size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
@@ -2566,6 +2574,9 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
             if (newlyFailedCount > 0) {
                 countedFailureDocs += newlyFailedCount;
                 failed_.fetch_add(newlyFailedCount, std::memory_order_relaxed);
+                if (countAsDropped) {
+                    InternalEventBus::instance().incEmbedDropped(newlyFailedCount);
+                }
                 updateMonitorCounts([&](InternalEventBus::EmbedJobMonitor& mon) {
                     mon.failedDocs += newlyFailedCount;
                     mon.processedDocs = mon.succeededDocs + mon.failedDocs + mon.skippedDocs;
@@ -2574,7 +2585,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                                                  metadata::RepairStatus::Failed,
                                                  "EmbeddingService::chunkFailed");
             }
-            finishMonitor("failed", "embedding job failed");
+            finishMonitor("failed", std::string(detail));
         };
 
         auto advancePastDocumentChunks = [&](std::size_t cursor, std::size_t docIdx) {
@@ -2636,9 +2647,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                     "EmbeddingService: aborting job={} before infer sub-batch start={} (chunks={} "
                     "docs={}) due to shutdown",
                     jobTag, start, allChunks.size(), docsToEmbed.size());
-                if (start == 0) {
-                    markAllFailed();
-                }
+                markAllFailed("Embedding service stopping", /*countAsDropped=*/true);
                 co_return;
             }
             const std::size_t take = std::min(adaptiveBatchCap, allChunks.size() - start);
@@ -3006,9 +3015,11 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
     finishMonitor(isJobCanceled()          ? "cancelled"
                   : documentBoundaryFailed ? "failed"
                                            : "completed",
-                  isJobCanceled()          ? "embedding job canceled"
-                  : documentBoundaryFailed ? "embedding job failed"
-                                           : "embedding job completed");
+                  isJobCanceled() ? "embedding job canceled"
+                  : documentBoundaryFailed
+                      ? (documentBoundaryFailureDetail.empty() ? std::string{"embedding job failed"}
+                                                               : documentBoundaryFailureDetail)
+                      : "embedding job completed");
 }
 
 } // namespace daemon

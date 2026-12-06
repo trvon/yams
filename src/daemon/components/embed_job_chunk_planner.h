@@ -8,6 +8,7 @@
 #include <functional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <yams/daemon/components/ConfigResolver.h>
@@ -54,6 +55,17 @@ struct ChunkPlanOutcome {
     std::size_t preSelectionChunkCount{0};
     std::size_t droppedChunks{0};
 };
+
+/// Select chunk indices (0-based into `chunkContents`) according to `selectionPolicy`.
+///
+/// - `Mode::Full`: returns all indices `[0, chunkContents.size())` in original order.
+/// - `Strategy::IntroHeadings`: returns intro (index 0) and heading chunks in original order.
+/// - `Strategy::Ranked`: scores chunks and returns selected indices in descending score order.
+///
+/// Returns empty iff `chunkContents` is empty; otherwise always selects at least index `0`.
+[[nodiscard]] std::vector<std::size_t>
+selectChunkIndices(std::span<const std::string_view> chunkContents,
+                   const ConfigResolver::EmbeddingSelectionPolicy& selectionPolicy);
 
 /// Stateless, synchronous, lock-free per-slice chunking and chunk-selection planner for
 /// `EmbeddingService::processEmbedJob`. Has zero daemon, DB, monitor, or ledger dependencies.

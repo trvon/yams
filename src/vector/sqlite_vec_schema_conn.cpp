@@ -1015,9 +1015,26 @@ Result<void> SqliteVecBackend::Impl::dropTableGroups(VectorTableGroups groups) {
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
+    if (auto owner = requireTransactionOwnerUnlocked("drop table groups"); !owner) {
+        return owner;
+    }
 
     // Finalize all prepared statements
     finalizeStatements();
+
+    // Re-prepare cached statements unless the `vectors` table itself was dropped and committed,
+    // so failed/rolled-back drops and partial drops (e.g. simeonPq/entityVectors only) leave
+    // cached `vectors` statements ready for readers and writers.
+    bool vectorsDropped = false;
+    struct RestoreStatementsGuard {
+        Impl* self;
+        bool& vectorsDropped;
+        ~RestoreStatementsGuard() {
+            if (!vectorsDropped && self->db_) {
+                self->prepareStatements();
+            }
+        }
+    } restoreStatementsGuard{this, vectorsDropped};
 
     // Vectors group: legacy HNSW shadow tables (orphaned by HNSW removal) and per-dim vec0
     // virtual tables (their shadow tables go with them), then `vectors` itself.
@@ -1131,6 +1148,7 @@ Result<void> SqliteVecBackend::Impl::dropTableGroups(VectorTableGroups groups) {
         exec("ROLLBACK", ignored);
         return Error{ErrorCode::DatabaseError, "Failed to commit table drop: " + err};
     }
+    vectorsDropped = groups.vectors;
 
     if (groups.vectors) {
         vec0_ready_dims_.clear();

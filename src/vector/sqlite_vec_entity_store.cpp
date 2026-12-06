@@ -49,6 +49,9 @@ Result<void> SqliteVecBackend::Impl::insertEntityVector(const EntityVectorRecord
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
+    if (auto owner = requireTransactionOwnerUnlocked("insert entity vector"); !owner) {
+        return owner;
+    }
 
     sqlite3_stmt* stmt = nullptr;
     int rc = sqlite3_prepare_v2(db_, kInsertEntityVector, -1, &stmt, nullptr);
@@ -169,6 +172,9 @@ Result<void> SqliteVecBackend::Impl::deleteEntityVectorsByNode(const std::string
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
+    if (auto owner = requireTransactionOwnerUnlocked("delete entity vectors by node"); !owner) {
+        return owner;
+    }
 
     sqlite3_stmt* stmt = nullptr;
     int rc = sqlite3_prepare_v2(db_, kDeleteEntityByNodeKey, -1, &stmt, nullptr);
@@ -193,6 +199,9 @@ SqliteVecBackend::Impl::deleteEntityVectorsByDocument(const std::string& documen
 
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
+    }
+    if (auto owner = requireTransactionOwnerUnlocked("delete entity vectors by document"); !owner) {
+        return owner;
     }
 
     sqlite3_stmt* stmt = nullptr;
@@ -399,6 +408,9 @@ Result<void> SqliteVecBackend::Impl::markEntityAsStale(const std::string& node_k
 
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
+    }
+    if (auto owner = requireTransactionOwnerUnlocked("mark entity as stale"); !owner) {
+        return owner;
     }
 
     sqlite3_stmt* stmt = nullptr;
