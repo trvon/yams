@@ -3616,3 +3616,85 @@ TEST_CASE_METHOD(SqliteVecBackendFixture,
         CHECK_FALSE(r.chunk_id.empty());
     }
 }
+
+TEST_CASE_METHOD(SqliteVecBackendFixture,
+                 "SqliteVecBackend refreshQueryDimCounts uses embedding_dim metadata without "
+                 "dropping NULL-blob rows and falls back for NULL embedding_dim",
+                 "[vector][backend][startup][dim-counts][catch2]") {
+    skipIfNeeded();
+
+    const std::filesystem::path dbPath = createTempDbPath();
+    {
+        SqliteVecBackend::Config config;
+        config.embedding_dim = 64;
+        config.search_engine = VectorSearchEngine::Vec0L2;
+        config.vec0_phss_enabled = false;
+        SqliteVecBackend backend(config);
+        REQUIRE(backend.initialize(dbPath.string()).has_value());
+        REQUIRE(backend.createTables(64).has_value());
+
+        for (int i = 0; i < 4; ++i) {
+            auto rec = createVectorRecord("dimcnt_float_" + std::to_string(i),
+                                          createEmbedding(64, static_cast<float>(i + 1)));
+            REQUIRE(backend.insertVector(rec).has_value());
+        }
+        auto rec32 = createVectorRecord("dimcnt_float32_0", createEmbedding(32, 3.0f));
+        REQUIRE(backend.insertVector(rec32).has_value());
+        backend.close();
+    }
+
+    // Seed two edge rows directly in SQLite:
+    // 1. A quantized-primary row (embedding IS NULL, embedding_dim = 64) that must be counted
+    //    from idx_vectors_embedding_dim without decoding float BLOBs.
+    // 2. A legacy row with embedding_dim IS NULL and a valid 32-float BLOB for fallback parity.
+    {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open_v2(dbPath.string().c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) ==
+                SQLITE_OK);
+        char* err = nullptr;
+        REQUIRE(
+            sqlite3_exec(db,
+                         "INSERT INTO vectors (chunk_id, document_hash, embedding, embedding_dim) "
+                         "VALUES ('dimcnt_qp_0', 'doc_qp', NULL, 64);",
+                         nullptr, nullptr, &err) == SQLITE_OK);
+
+        std::vector<float> legacy32 = createEmbedding(32, 7.0f);
+        sqlite3_stmt* stmt = nullptr;
+        REQUIRE(sqlite3_prepare_v2(
+                    db,
+                    "INSERT INTO vectors (chunk_id, document_hash, embedding, embedding_dim) "
+                    "VALUES ('dimcnt_legacy_32', 'doc_legacy', ?1, NULL);",
+                    -1, &stmt, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_bind_blob(stmt, 1, legacy32.data(),
+                                  static_cast<int>(legacy32.size() * sizeof(float)),
+                                  SQLITE_TRANSIENT) == SQLITE_OK);
+        REQUIRE(sqlite3_step(stmt) == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+        REQUIRE(sqlite3_close(db) == SQLITE_OK);
+    }
+
+    SqliteVecBackend::Config reopenConfig;
+    reopenConfig.embedding_dim = 64;
+    reopenConfig.search_engine = VectorSearchEngine::Vec0L2;
+    reopenConfig.vec0_phss_enabled = false;
+    SqliteVecBackend reopened(reopenConfig);
+    REQUIRE(reopened.initialize(dbPath.string()).has_value());
+
+    VectorSearchDiagnostics diag64;
+    auto res64 = reopened.searchSimilarWithDiagnostics(createEmbedding(64, 1.0f), 5, -1.0f,
+                                                       std::nullopt, {}, {}, diag64);
+    REQUIRE(res64.has_value());
+    CHECK(diag64.usedAnn);
+    // 4 float rows + 1 quantized-primary NULL-blob row = 5 rows for dim 64.
+    CHECK(diag64.annCandidateBudget == 5U);
+
+    // 1 populated dim-32 row + 1 legacy embedding_dim IS NULL 32-float BLOB row = 2 rows for
+    // dim 32.
+    VectorSearchDiagnostics diag32;
+    auto res32 = reopened.searchSimilarWithDiagnostics(createEmbedding(32, 3.0f), 5, -1.0f,
+                                                       std::nullopt, {}, {}, diag32);
+    REQUIRE(res32.has_value());
+    CHECK(diag32.usedAnn);
+    CHECK(diag32.annCandidateBudget == 2U);
+    reopened.close();
+}

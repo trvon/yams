@@ -11,7 +11,6 @@
 #include <yams/daemon/daemon.h>
 #include <yams/memory_sync/memory_sync_config.h>
 #include <yams/vector/dim_resolver.h>
-#include <yams/vector/sqlite_vec_backend.h>
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -144,24 +143,77 @@ std::optional<yams::vector::ChunkingStrategy> parseChunkingStrategy(const std::s
 } // namespace
 
 std::optional<size_t> ConfigResolver::readDbEmbeddingDim(const std::filesystem::path& dbPath) {
-    try {
-        namespace fs = std::filesystem;
-        if (dbPath.empty() || !fs::exists(dbPath))
-            return std::nullopt;
-        yams::vector::SqliteVecBackend backend;
-        auto r = backend.initialize(dbPath.string());
-        if (!r)
-            return std::nullopt;
-        auto dimOpt = backend.getStoredEmbeddingDimension();
-        backend.close();
-        if (dimOpt && *dimOpt > 0)
-            return dimOpt;
-    } catch (const std::exception& e) {
-        spdlog::debug("Failed to read embedding dimension from {}: {}", dbPath.string(), e.what());
-    } catch (...) {
-        spdlog::debug("Failed to read embedding dimension from {}: unknown error", dbPath.string());
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (dbPath.empty() || !fs::exists(dbPath, ec))
+        return std::nullopt;
+
+    // Open strictly read-only without instantiating SqliteVecBackend: probing a single
+    // dimension must not switch journal mode, create WAL/SHM sidecars, run schema migrations,
+    // or scan all embedding BLOBs on startup.
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(dbPath.string().c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+        sqlite3_close(db);
+        return std::nullopt;
     }
-    return std::nullopt;
+    struct DbCloseGuard {
+        sqlite3* handle;
+        ~DbCloseGuard() { sqlite3_close(handle); }
+    } closeGuard{db};
+
+    {
+        sqlite3_stmt* stmt = nullptr;
+        static constexpr const char* kCheckTable =
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='vectors'";
+        if (sqlite3_prepare_v2(db, kCheckTable, -1, &stmt, nullptr) != SQLITE_OK) {
+            return std::nullopt;
+        }
+        const bool tableExists = (sqlite3_step(stmt) == SQLITE_ROW);
+        sqlite3_finalize(stmt);
+        if (!tableExists) {
+            return std::nullopt;
+        }
+    }
+
+    // V2.1+ fast path: read embedding_dim via idx_vectors_embedding_dim without reading BLOBs.
+    {
+        sqlite3_stmt* stmt = nullptr;
+        static constexpr const char* kProbeDimCol =
+            "SELECT embedding_dim FROM vectors "
+            "WHERE embedding_dim IS NOT NULL AND embedding_dim > 0 LIMIT 1";
+        if (sqlite3_prepare_v2(db, kProbeDimCol, -1, &stmt, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(stmt) == SQLITE_ROW) {
+                const int64_t dim = sqlite3_column_int64(stmt, 0);
+                sqlite3_finalize(stmt);
+                if (dim > 0) {
+                    return static_cast<size_t>(dim);
+                }
+            } else {
+                sqlite3_finalize(stmt);
+            }
+        }
+    }
+
+    // Fallback for legacy V2.0 schemas (no embedding_dim column) or NULL/0 embedding_dim rows.
+    {
+        sqlite3_stmt* stmt = nullptr;
+        static constexpr const char* kProbeBlobLen =
+            "SELECT LENGTH(embedding) / 4 FROM vectors "
+            "WHERE embedding IS NOT NULL AND LENGTH(embedding) >= 4 "
+            "AND (LENGTH(embedding) % 4) = 0 LIMIT 1";
+        if (sqlite3_prepare_v2(db, kProbeBlobLen, -1, &stmt, nullptr) != SQLITE_OK) {
+            return std::nullopt;
+        }
+        std::optional<size_t> dim;
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            const int64_t blobFloats = sqlite3_column_int64(stmt, 0);
+            if (blobFloats > 0) {
+                dim = static_cast<size_t>(blobFloats);
+            }
+        }
+        sqlite3_finalize(stmt);
+        return dim;
+    }
 }
 
 std::optional<std::string>

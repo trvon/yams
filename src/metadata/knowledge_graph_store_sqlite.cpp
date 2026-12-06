@@ -596,81 +596,99 @@ public:
     }
 
     Result<std::vector<KGNode>> getNodesByKeys(const std::vector<std::string>& nodeKeys) override {
-        if (nodeKeys.empty()) {
-            return std::vector<KGNode>{};
-        }
-        return readPool()->withConnection([&](Database& db) -> Result<std::vector<KGNode>> {
-            std::string sql = std::string("SELECT ") + kKgNodeSelectProjection +
-                              " FROM kg_nodes WHERE node_key IN (" +
-                              buildSqlPlaceholders(nodeKeys.size()) + ")";
-
-            auto stmtResult = db.prepare(sql);
-            if (!stmtResult) {
-                return stmtResult.error();
-            }
-            auto stmt = std::move(stmtResult).value();
-
-            for (std::size_t i = 0; i < nodeKeys.size(); ++i) {
-                auto bindResult = stmt.bind(static_cast<int>(i + 1), nodeKeys[i]);
-                if (!bindResult) {
-                    return bindResult.error();
-                }
-            }
-
-            std::vector<KGNode> out;
-            out.reserve(nodeKeys.size());
-            while (true) {
-                auto stepResult = stmt.step();
-                if (!stepResult) {
-                    return stepResult.error();
-                }
-                if (!stepResult.value()) {
-                    break;
-                }
-                out.push_back(hydrateKgNodeRow(stmt));
-            }
-            return out;
-        });
+        return getNodesByColumnBatch("node_key", nodeKeys);
     }
 
     Result<std::vector<KGNode>> getNodesByIds(const std::vector<std::int64_t>& nodeIds) override {
-        if (nodeIds.empty()) {
+        return getNodesByColumnBatch("id", nodeIds);
+    }
+
+private:
+    template <typename T>
+    Result<std::vector<KGNode>> getNodesByColumnBatch(std::string_view column,
+                                                      const std::vector<T>& values) {
+        if (values.empty()) {
             return std::vector<KGNode>{};
         }
+        // Deduplicate before chunking so a value repeated across chunk boundaries is never
+        // hydrated twice, preserving single-query SQL IN (...) semantics.
+        auto uniqueValues = values;
+        std::sort(uniqueValues.begin(), uniqueValues.end());
+        uniqueValues.erase(std::unique(uniqueValues.begin(), uniqueValues.end()),
+                           uniqueValues.end());
+
         return readPool()->withConnection([&](Database& db) -> Result<std::vector<KGNode>> {
-            std::string sql = std::string("SELECT ") + kKgNodeSelectProjection +
-                              " FROM kg_nodes WHERE id IN (" +
-                              buildSqlPlaceholders(nodeIds.size()) + ")";
-
-            auto stmtResult = db.prepare(sql);
-            if (!stmtResult) {
-                return stmtResult.error();
+            const int variableLimit =
+                sqlite3_limit(db.rawHandle(), SQLITE_LIMIT_VARIABLE_NUMBER, -1);
+            if (variableLimit < 1) {
+                return Error{ErrorCode::InvalidArgument,
+                             "SQLite variable limit cannot fit a node batch query"};
             }
-            auto stmt = std::move(stmtResult).value();
+            constexpr std::size_t kMaxSqlVars = 500;
+            const auto batchSize =
+                std::min<std::size_t>(kMaxSqlVars, static_cast<std::size_t>(variableLimit));
 
-            for (std::size_t i = 0; i < nodeIds.size(); ++i) {
-                auto bindResult = stmt.bind(static_cast<int>(i + 1), nodeIds[i]);
-                if (!bindResult) {
-                    return bindResult.error();
+            // Hold one read snapshot across all chunks; savepoints compose safely with
+            // caller-owned transactions.
+            auto started = db.execute("SAVEPOINT yams_node_batch_read");
+            if (!started) {
+                return started.error();
+            }
+            struct Savepoint {
+                Database& db;
+                bool active{true};
+                ~Savepoint() {
+                    if (active) {
+                        (void)db.execute("ROLLBACK TO yams_node_batch_read");
+                        (void)db.execute("RELEASE yams_node_batch_read");
+                    }
                 }
-            }
+            } savepoint{db};
 
             std::vector<KGNode> out;
-            out.reserve(nodeIds.size());
-            while (true) {
-                auto stepResult = stmt.step();
-                if (!stepResult) {
-                    return stepResult.error();
+            out.reserve(uniqueValues.size());
+            for (std::size_t offset = 0; offset < uniqueValues.size();) {
+                const auto count = std::min(batchSize, uniqueValues.size() - offset);
+                std::string sql = std::string("SELECT ") + kKgNodeSelectProjection +
+                                  " FROM kg_nodes WHERE " + std::string(column) + " IN (" +
+                                  buildSqlPlaceholders(count) + ")";
+
+                auto stmtResult = db.prepare(sql);
+                if (!stmtResult) {
+                    return stmtResult.error();
                 }
-                if (!stepResult.value()) {
-                    break;
+                auto stmt = std::move(stmtResult).value();
+
+                for (std::size_t i = 0; i < count; ++i) {
+                    auto bindResult = stmt.bind(static_cast<int>(i + 1), uniqueValues[offset + i]);
+                    if (!bindResult) {
+                        return bindResult.error();
+                    }
                 }
-                out.push_back(hydrateKgNodeRow(stmt));
+
+                while (true) {
+                    auto stepResult = stmt.step();
+                    if (!stepResult) {
+                        return stepResult.error();
+                    }
+                    if (!stepResult.value()) {
+                        break;
+                    }
+                    out.push_back(hydrateKgNodeRow(stmt));
+                }
+                offset += count;
             }
+
+            auto released = db.execute("RELEASE yams_node_batch_read");
+            if (!released) {
+                return released.error();
+            }
+            savepoint.active = false;
             return out;
         });
     }
 
+public:
     Result<std::vector<KGNode>> findNodesByType(std::string_view type, std::size_t limit,
                                                 std::size_t offset) override {
         return readPool()->withConnection([&](Database& db) -> Result<std::vector<KGNode>> {

@@ -601,3 +601,107 @@ TEST_CASE_METHOD(VectorSystemManagerFixture,
     REQUIRE(mgr.initializeOnce(tempDir).value());
     CHECK(countVectorsWithModel(tempDir, "old-space") == 0);
 }
+
+TEST_CASE_METHOD(VectorSystemManagerFixture,
+                 "ConfigResolver::readDbEmbeddingDim probes read-only and legacy vectors.db "
+                 "without creating WAL sidecars",
+                 "[daemon][components][vector][dim-probe][catch2]") {
+    namespace fs = std::filesystem;
+
+    auto createRawVectorDb = [](const fs::path& dbPath, const char* createSql,
+                                const char* insertSql, size_t dim) {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open_v2(dbPath.string().c_str(), &db,
+                                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+        char* err = nullptr;
+        REQUIRE(sqlite3_exec(db, "PRAGMA journal_mode=DELETE;", nullptr, nullptr, &err) ==
+                SQLITE_OK);
+        REQUIRE(sqlite3_exec(db, createSql, nullptr, nullptr, &err) == SQLITE_OK);
+
+        sqlite3_stmt* stmt = nullptr;
+        REQUIRE(sqlite3_prepare_v2(db, insertSql, -1, &stmt, nullptr) == SQLITE_OK);
+        std::vector<float> emb(dim, 0.25f);
+        REQUIRE(sqlite3_bind_blob(stmt, 1, emb.data(), static_cast<int>(emb.size() * sizeof(float)),
+                                  SQLITE_TRANSIENT) == SQLITE_OK);
+        REQUIRE(sqlite3_step(stmt) == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+        REQUIRE(sqlite3_close(db) == SQLITE_OK);
+    };
+
+    struct PermRestore {
+        fs::path dir;
+        fs::path file;
+        ~PermRestore() {
+            std::error_code ec;
+            if (!dir.empty())
+                fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
+            if (!file.empty())
+                fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write,
+                                fs::perm_options::replace, ec);
+        }
+    };
+
+    SECTION("read-only vectors.db in read-only directory succeeds without WAL/SHM sidecars") {
+        const auto roDir = tempDir / "ro_v21";
+        fs::create_directories(roDir);
+        const auto dbPath = roDir / "vectors.db";
+        createRawVectorDb(dbPath,
+                          "CREATE TABLE vectors (chunk_id TEXT PRIMARY KEY, document_hash TEXT, "
+                          "embedding BLOB, embedding_dim INTEGER);"
+                          "CREATE INDEX idx_vectors_embedding_dim ON vectors(embedding_dim);",
+                          "INSERT INTO vectors (chunk_id, document_hash, embedding, embedding_dim) "
+                          "VALUES ('c1', 'd1', ?1, 1024);",
+                          1024);
+
+        PermRestore restore{roDir, dbPath};
+        fs::permissions(dbPath,
+                        fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read,
+                        fs::perm_options::replace);
+        fs::permissions(roDir,
+                        fs::perms::owner_read | fs::perms::owner_exec | fs::perms::group_read |
+                            fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec,
+                        fs::perm_options::replace);
+
+        CHECK(ConfigResolver::readDbEmbeddingDim(dbPath) == std::optional<size_t>{1024U});
+        CHECK_FALSE(fs::exists(roDir / "vectors.db-wal"));
+        CHECK_FALSE(fs::exists(roDir / "vectors.db-shm"));
+    }
+
+    SECTION("writable DELETE-mode vectors.db does not create WAL/SHM sidecars") {
+        const auto dbPath = tempDir / "vectors_delete_mode.db";
+        createRawVectorDb(dbPath,
+                          "CREATE TABLE vectors (chunk_id TEXT PRIMARY KEY, document_hash TEXT, "
+                          "embedding BLOB, embedding_dim INTEGER);",
+                          "INSERT INTO vectors (chunk_id, document_hash, embedding, embedding_dim) "
+                          "VALUES ('c1', 'd1', ?1, 768);",
+                          768);
+
+        CHECK(ConfigResolver::readDbEmbeddingDim(dbPath) == std::optional<size_t>{768U});
+        CHECK_FALSE(fs::exists(tempDir / "vectors_delete_mode.db-wal"));
+        CHECK_FALSE(fs::exists(tempDir / "vectors_delete_mode.db-shm"));
+    }
+
+    SECTION("legacy V2.0 vectors.db without embedding_dim column falls back to BLOB length") {
+        const auto roDir = tempDir / "ro_v20";
+        fs::create_directories(roDir);
+        const auto dbPath = roDir / "vectors.db";
+        createRawVectorDb(
+            dbPath,
+            "CREATE TABLE vectors (chunk_id TEXT PRIMARY KEY, document_hash TEXT, embedding BLOB);",
+            "INSERT INTO vectors (chunk_id, document_hash, embedding) VALUES ('c1', 'd1', ?1);",
+            384);
+
+        PermRestore restore{roDir, dbPath};
+        fs::permissions(dbPath,
+                        fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read,
+                        fs::perm_options::replace);
+        fs::permissions(roDir,
+                        fs::perms::owner_read | fs::perms::owner_exec | fs::perms::group_read |
+                            fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec,
+                        fs::perm_options::replace);
+
+        CHECK(ConfigResolver::readDbEmbeddingDim(dbPath) == std::optional<size_t>{384U});
+        CHECK_FALSE(fs::exists(roDir / "vectors.db-wal"));
+        CHECK_FALSE(fs::exists(roDir / "vectors.db-shm"));
+    }
+}
