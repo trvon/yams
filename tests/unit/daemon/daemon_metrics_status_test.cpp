@@ -30,6 +30,7 @@
 #include <yams/app/services/graph_context_service.hpp>
 #include <yams/app/services/graph_query_service.hpp>
 #include <yams/app/services/session_service.hpp>
+#include <yams/config/schema_profiles.h>
 #include <yams/crypto/hasher.h>
 #include <yams/daemon/components/DaemonLifecycleFsm.h>
 #include <yams/daemon/components/DaemonMetrics.h>
@@ -3291,6 +3292,78 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         CHECK(addResp.documentsAdded == 0);
         CHECK(addResp.hash.empty());
         CHECK(addResp.message == "Queued for deferred processing (system under pressure).");
+    }
+
+    SECTION("add document fails fast on schema validation before async directory enqueue") {
+        const auto cfgDir = makeTempDir("yams_documents_schema_gate_");
+        const auto configPath = cfgDir / "config.toml";
+        const auto schemasPath = cfgDir / "schemas.toml";
+        {
+            std::ofstream out(schemasPath, std::ios::trunc);
+            REQUIRE(out.good());
+            out << "[profiles.research_dir]\n"
+                   "match_collection = \"research\"\n"
+                   "required = [\"task\", \"owner\"]\n"
+                   "mode = \"error\"\n";
+        }
+        yams::test::ScopedEnvVar configEnv("YAMS_CONFIG", configPath.string());
+        yams::test::ScopedEnvVar compatConfigEnv("YAMS_CONFIG_PATH", std::nullopt);
+        yams::config::clearSchemaProfilesCache();
+        auto cleanup = ScopeExit([&] {
+            yams::config::clearSchemaProfilesCache();
+            drainStoreDocumentTasks();
+        });
+        drainStoreDocumentTasks();
+
+        AddDocumentRequest req;
+        req.path = makeTempDir("yams_documents_schema_dir_").string();
+        req.recursive = true;
+        req.collection = "research";
+        req.metadata = {{"task", "t-1"}}; // missing required 'owner'
+
+        auto resp = dispatchRequest(dispatcher, Request{req});
+        REQUIRE(std::holds_alternative<ErrorResponse>(resp));
+        const auto& err = std::get<ErrorResponse>(resp);
+        CHECK(err.code == ErrorCode::ValidationError);
+        CHECK(err.message.find("research_dir") != std::string::npos);
+        CHECK(err.message.find("owner") != std::string::npos);
+
+        auto channel = getStoreDocumentTaskChannel();
+        InternalEventBus::StoreDocumentTask popped;
+        CHECK_FALSE(channel->try_pop(popped));
+    }
+
+    SECTION("add document fails closed with IOError when schemas.toml cannot be stat'd") {
+        const auto cfgDir = makeTempDir("yams_documents_schema_io_err_");
+        const auto configPath = cfgDir / "config.toml";
+        const auto schemasPath = cfgDir / "schemas.toml";
+        std::error_code linkEc;
+        std::filesystem::create_symlink("schemas.toml", schemasPath, linkEc);
+        if (!linkEc) {
+            yams::test::ScopedEnvVar configEnv("YAMS_CONFIG", configPath.string());
+            yams::test::ScopedEnvVar compatConfigEnv("YAMS_CONFIG_PATH", std::nullopt);
+            yams::config::clearSchemaProfilesCache();
+            auto cleanup = ScopeExit([&] {
+                yams::config::clearSchemaProfilesCache();
+                drainStoreDocumentTasks();
+            });
+            drainStoreDocumentTasks();
+
+            AddDocumentRequest req;
+            req.path = makeTempDir("yams_documents_schema_io_dir_").string();
+            req.recursive = true;
+            req.collection = "research";
+            req.metadata = {{"task", "t-1"}};
+
+            auto resp = dispatchRequest(dispatcher, Request{req});
+            REQUIRE(std::holds_alternative<ErrorResponse>(resp));
+            const auto& err = std::get<ErrorResponse>(resp);
+            CHECK(err.code == ErrorCode::IOError);
+
+            auto channel = getStoreDocumentTaskChannel();
+            InternalEventBus::StoreDocumentTask popped;
+            CHECK_FALSE(channel->try_pop(popped));
+        }
     }
 
     SECTION("add document reports resource exhaustion when pressure queue is full") {

@@ -3,6 +3,7 @@
 #include <yams/common/hash_predicates.h>
 #include <yams/common/string_utils.h>
 #include <yams/common/time_utils.h>
+#include <yams/config/schema_profiles.h>
 #include <yams/core/assert.hpp>
 #include <yams/core/checked_arithmetic.h>
 #include <yams/core/uuid.h>
@@ -204,6 +205,131 @@ inline void addMetadataToMap(const std::unordered_map<std::string, std::string>&
     for (const auto& [k, v] : kv) {
         out[k] = v;
     }
+}
+
+bool isAutoManagedDocumentMetadataKey(std::string_view key) {
+    return key == "snapshot_id" || key == "snapshot_time" || key == "snapshot_label" ||
+           key == "mime_type" || key == "no_embeddings" || key == "is_latest" ||
+           key == "series_key" || key == "version" || key == "content_hash";
+}
+
+Result<void> validateStoreDocumentSchemas(const StoreDocumentRequest& req) {
+    auto hasSchemas = yams::config::hasSchemaProfiles();
+    if (!hasSchemas) {
+        return hasSchemas.error();
+    }
+    if (!hasSchemas.value()) {
+        return Result<void>{};
+    }
+    yams::config::SchemaValidationInput input;
+    input.metadata = req.metadata;
+    input.tags = req.tags;
+    input.collection = req.collection;
+    auto validation = yams::config::validateMetadataAgainstSchemas(input);
+    if (!validation) {
+        return validation.error();
+    }
+    return Result<void>{};
+}
+
+Result<void> validateUpdateMetadataSchemas(metadata::MetadataRepository& repo, int64_t documentId,
+                                           const UpdateMetadataRequest& req) {
+    auto hasSchemas = yams::config::hasSchemaProfiles();
+    if (!hasSchemas) {
+        return hasSchemas.error();
+    }
+    if (!hasSchemas.value()) {
+        return Result<void>{};
+    }
+
+    auto existingRes = repo.getAllMetadata(documentId);
+    if (!existingRes) {
+        return Error{ErrorCode::InternalError,
+                     "Failed to load existing metadata for schema validation: " +
+                         existingRes.error().message};
+    }
+
+    yams::config::SchemaValidationInput input;
+    std::unordered_set<std::string> existingTags;
+    std::unordered_set<std::string> effectiveTags;
+
+    for (const auto& [key, val] : existingRes.value()) {
+        const std::string valueStr = val.asString();
+        if (key.starts_with("tag:")) {
+            if (!valueStr.empty()) {
+                const auto suffix = key.substr(4);
+                if (!suffix.empty()) {
+                    existingTags.insert(suffix);
+                    effectiveTags.insert(suffix);
+                }
+            }
+            continue;
+        }
+        input.metadata[key] = valueStr;
+        if (key == "collection") {
+            input.collection = valueStr;
+        }
+        if (isAutoManagedDocumentMetadataKey(key)) {
+            input.ignoredExtraKeys.insert(key);
+        }
+    }
+
+    const auto applyOverlayEntry = [&](const std::string& key, const std::string& value) {
+        if (key.starts_with("tag:")) {
+            const auto suffix = key.substr(4);
+            if (!value.empty()) {
+                if (!suffix.empty()) {
+                    effectiveTags.insert(suffix);
+                }
+                input.metadata[key] = value;
+            } else {
+                if (!suffix.empty()) {
+                    effectiveTags.erase(suffix);
+                }
+                input.metadata.erase(key);
+            }
+            return;
+        }
+        input.metadata[key] = value;
+        input.ignoredExtraKeys.erase(key);
+        if (key == "collection") {
+            input.collection = value;
+        }
+    };
+
+    for (const auto& [k, v] : req.keyValues) {
+        applyOverlayEntry(k, v);
+    }
+    for (const auto& p : req.pairs) {
+        const auto pos = p.find('=');
+        if (pos == std::string::npos) {
+            continue;
+        }
+        applyOverlayEntry(p.substr(0, pos), p.substr(pos + 1));
+    }
+    for (const auto& tag : req.addTags) {
+        if (!tag.empty()) {
+            effectiveTags.insert(tag);
+        }
+    }
+    // Mirror updateMetadata's currentTagSet check: removeTags only removes tags that already
+    // existed on the document, so addTags={"t"} + removeTags={"t"} on a doc without "t"
+    // still leaves "t" present.
+    for (const auto& tag : req.removeTags) {
+        if (!existingTags.contains(tag)) {
+            continue;
+        }
+        effectiveTags.erase(tag);
+        input.metadata.erase("tag:" + tag);
+    }
+
+    input.tags.assign(effectiveTags.begin(), effectiveTags.end());
+
+    auto validation = yams::config::validateMetadataAgainstSchemas(input);
+    if (!validation) {
+        return validation.error();
+    }
+    return Result<void>{};
 }
 
 bool canForceCleanupAfterStorageError(const Error& error) {
@@ -1505,6 +1631,22 @@ private:
             docs.swap(filtered);
         }
 
+        if (!req.collection.empty()) {
+            std::vector<metadata::DocumentInfo> filtered;
+            for (const auto& doc : docs) {
+                auto md = listMetadataForPath(doc);
+                if (!md) {
+                    continue;
+                }
+                const auto& mdMap = md.value();
+                auto it = mdMap.find("collection");
+                if (it != mdMap.end() && it->second.asString() == req.collection) {
+                    filtered.push_back(doc);
+                }
+            }
+            docs.swap(filtered);
+        }
+
         if (!req.metadataFilters.empty()) {
             std::vector<metadata::DocumentInfo> filtered;
             for (const auto& doc : docs) {
@@ -1690,6 +1832,9 @@ public:
         if (!ctx_.store) {
             return Error{ErrorCode::NotInitialized, "Content store not available"};
         }
+        if (auto schemaCheck = validateStoreDocumentSchemas(req); !schemaCheck) {
+            return schemaCheck.error();
+        }
         const auto snapshotId =
             req.snapshotId.empty() ? yams::core::generateSnapshotId() : req.snapshotId;
         auto md = buildStoreContentMetadata(req, snapshotId);
@@ -1868,6 +2013,10 @@ public:
         if (ctx_.store) {
             for (std::size_t i = 0; i < requests.size(); ++i) {
                 const auto& request = requests[i];
+                if (auto schemaCheck = validateStoreDocumentSchemas(request); !schemaCheck) {
+                    outcomes[i] = schemaCheck.error();
+                    continue;
+                }
                 const auto snapshotId = request.snapshotId.empty()
                                             ? yams::core::generateSnapshotId()
                                             : request.snapshotId;
@@ -2878,11 +3027,13 @@ public:
                 // Path and blob nodes count toward the node limit, so never ask for fewer
                 // nodes than the default; the related list is capped below.
                 graphReq.limit = std::max(kDefaultGraphNodeLimit, req.graphLimit);
+                graphReq.maxResults = std::max(graphReq.maxResults, graphReq.limit);
+                graphReq.maxResultsPerDepth = std::max(graphReq.maxResultsPerDepth, graphReq.limit);
                 graphReq.hydrateFully = true;
-                graphReq.relationFilters = {
-                    GraphRelationType::SameContent, GraphRelationType::RenamedFrom,
-                    GraphRelationType::RenamedTo, GraphRelationType::PathVersion,
-                    GraphRelationType::SemanticNeighbor};
+                // Traverse all outgoing relations so custom typed document-to-document edges
+                // (e.g. supports, contradicts, supersedes) surface alongside built-in relations.
+                // Non-document nodes (tags, paths, entities) lack documentHash and are skipped
+                // below; self-blobs share foundDoc->sha256Hash and are filtered by seenHashes.
 
                 auto graphResult = ctx_.graphQueryService->query(graphReq);
                 if (graphResult && !graphResult.value().allConnectedNodes.empty()) {
@@ -3264,6 +3415,11 @@ public:
             queryOpts.metadataFilters.emplace_back("session_id", req.sessionId);
         }
 
+        // Collection filtering via metadata (always ANDed, even when matchAllMetadata is false)
+        if (!req.collection.empty()) {
+            queryOpts.metadataFilters.emplace_back("collection", req.collection);
+        }
+
         auto& requestMetadataFilters =
             req.matchAllMetadata ? queryOpts.metadataFilters : queryOpts.metadataAnyFilters;
         requestMetadataFilters.insert(requestMetadataFilters.end(), req.metadataFilters.begin(),
@@ -3568,6 +3724,15 @@ public:
             return Error{ErrorCode::NotFound, "Document not found"};
         }
         auto target = docRes.value().value();
+
+        // Serialize read-validate-write metadata updates per document id so concurrent calls
+        // cannot validate against stale snapshots and produce a schema-violating combined state.
+        std::lock_guard<std::mutex> docUpdateLock(mutexForDocumentUpdate(target.id));
+
+        if (auto schemaCheck = validateUpdateMetadataSchemas(*ctx_.metadataRepo, target.id, req);
+            !schemaCheck) {
+            return schemaCheck.error();
+        }
 
         UpdateMetadataResponse resp;
         resp.hash = hash;
@@ -3929,6 +4094,13 @@ public:
     }
 
 private:
+    static std::mutex& mutexForDocumentUpdate(int64_t documentId) {
+        static constexpr std::size_t kStripes = 64;
+        static std::array<std::mutex, kStripes> stripes;
+        const std::size_t idx = std::hash<int64_t>{}(documentId) % kStripes;
+        return stripes[idx];
+    }
+
     AppContext ctx_;
 };
 

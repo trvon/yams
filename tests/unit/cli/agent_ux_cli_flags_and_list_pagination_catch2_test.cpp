@@ -693,3 +693,155 @@ TEST_CASE("yams add rejects --name when adding multiple files", "[cli][add][catc
     CHECK(rc != 0);
     CHECK(combined.find("--name") != std::string::npos);
 }
+
+TEST_CASE("ListCommand JSON metadata default, --include-metadata, --no-truncate, --collection, "
+          "and -m metadata filters",
+          "[cli][list][metadata][no-truncate][collection][catch2]") {
+    TempCliWorkspace ws;
+
+    const std::string longName =
+        "very_long_document_name_for_no_truncate_verification_0123456789abcdef.txt";
+    const auto longFile = ws.writeFile(longName, "long file body snippet text for verification");
+    const auto docA = ws.writeFile("alpha_spec.txt", "alpha spec body");
+    const auto docB = ws.writeFile("beta_spec.txt", "beta spec body");
+
+    // Doc 1: collection=col-alpha, multiple metadata keys including comma inside value
+    {
+        const auto [rc, out] = runCli(
+            {"yams", "--data-dir", ws.dataDir.string(), "add", longFile.string(), "--collection",
+             "col-alpha", "-m", "owner=alice_very_long_owner_identifier_0123456789", "-m",
+             "source=long_source_identifier_0123456789_verification,phase=checkpoint,note=a,b",
+             "--no-embeddings", "--hash-only"});
+        INFO(out);
+        REQUIRE(rc == 0);
+    }
+    // Doc 2: collection=col-alpha, different metadata
+    {
+        const auto [rc, out] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "add", docA.string(), "-c",
+                    "col-alpha", "-m", "kind=spec,priority=p1", "--no-embeddings", "--hash-only"});
+        INFO(out);
+        REQUIRE(rc == 0);
+    }
+    // Doc 3: collection=col-beta, overlapping metadata to verify no OR-leak outside collection
+    {
+        const auto [rc, out] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "add", docB.string(), "-c",
+                    "col-beta", "-m", "kind=spec,priority=p2", "--no-embeddings", "--hash-only"});
+        INFO(out);
+        REQUIRE(rc == 0);
+    }
+
+    SECTION("--format json and --json return populated metadata without --show-metadata") {
+        for (const auto& flagArgs :
+             std::vector<std::vector<std::string>>{{"--format", "json"}, {"--json"}}) {
+            std::vector<std::string> cmd = {"yams", "--data-dir", ws.dataDir.string(),
+                                            "list", "--name",     "*no_truncate*"};
+            cmd.insert(cmd.end(), flagArgs.begin(), flagArgs.end());
+            const auto [rc, out] = runCli(cmd);
+            INFO(out);
+            REQUIRE(rc == 0);
+            const auto j = parseJsonPayload(out);
+            REQUIRE(j.at("documents").size() == 1);
+            const auto& meta = j["documents"][0].at("metadata");
+            CHECK(meta.value("collection", "") == "col-alpha");
+            CHECK(meta.value("phase", "") == "checkpoint");
+            CHECK(meta.value("note", "") == "a,b");
+        }
+    }
+
+    SECTION("--include-metadata works in table mode and with --compact JSON") {
+        const auto [tblRc, tblOut] = runCli({"yams", "--data-dir", ws.dataDir.string(), "list",
+                                             "--name", "*no_truncate*", "--include-metadata"});
+        INFO(tblOut);
+        REQUIRE(tblRc == 0);
+        CHECK(tblOut.find("Metadata:") != std::string::npos);
+        CHECK(tblOut.find("phase: checkpoint") != std::string::npos);
+        CHECK(tblOut.find("collection: col-alpha") != std::string::npos);
+
+        const auto [jsonRc, jsonOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "--name", "*no_truncate*",
+                    "--format", "json", "--compact", "--include-metadata"});
+        INFO(jsonOut);
+        REQUIRE(jsonRc == 0);
+        const auto j = parseJsonPayload(jsonOut);
+        REQUIRE(j.at("documents").size() == 1);
+        REQUIRE(j["documents"][0].contains("metadata"));
+        CHECK(j["documents"][0]["metadata"].value("phase", "") == "checkpoint");
+    }
+
+    SECTION("--compact --no-truncate prints full long names without ellipsis or snippets") {
+        yams::test::ScopedEnvVar colsEnv("COLUMNS", std::optional<std::string>{"60"});
+
+        const auto [truncRc, truncOut] = runCli({"yams", "--data-dir", ws.dataDir.string(), "list",
+                                                 "--name", "*no_truncate*", "--compact"});
+        INFO(truncOut);
+        REQUIRE(truncRc == 0);
+        CHECK(truncOut.find(longName) == std::string::npos);
+        CHECK(truncOut.find("...") != std::string::npos);
+        CHECK(truncOut.find("SNIPPET") == std::string::npos);
+
+        const auto [fullRc, fullOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "--name", "*no_truncate*",
+                    "--compact", "--no-truncate"});
+        INFO(fullOut);
+        REQUIRE(fullRc == 0);
+        CHECK(fullOut.find(longName) != std::string::npos);
+        CHECK(fullOut.find("SNIPPET") == std::string::npos);
+        CHECK(fullOut.find("Owner: alice_very_long_owner_identifier_0123456789 | Source: "
+                           "long_source_identifier_0123456789_verification") != std::string::npos);
+    }
+
+    SECTION("--collection / -c filters strictly and stays ANDed with --match-any-metadata") {
+        const auto [rc, out] = runCli({"yams", "--data-dir", ws.dataDir.string(), "list",
+                                       "--collection", "col-alpha", "-m", "kind=spec", "-m",
+                                       "priority=p2", "--match-any-metadata", "--format", "json"});
+        INFO(out);
+        REQUIRE(rc == 0);
+        const auto j = parseJsonPayload(out);
+        REQUIRE(j.at("documents").size() == 1);
+        CHECK(j["documents"][0].value("name", "") == "alpha_spec.txt");
+
+        const auto [shortRc, shortOut] = runCli({"yams", "--data-dir", ws.dataDir.string(), "list",
+                                                 "-c", "col-beta", "--format", "json"});
+        INFO(shortOut);
+        REQUIRE(shortRc == 0);
+        const auto jBeta = parseJsonPayload(shortOut);
+        REQUIRE(jBeta.at("documents").size() == 1);
+        CHECK(jBeta["documents"][0].value("name", "") == "beta_spec.txt");
+    }
+
+    SECTION("-m supports comma-separated pairs, repeatable flags, and commas in values") {
+        const auto [commaRc, commaOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "-m",
+                    "kind=spec,priority=p1", "--format", "json"});
+        INFO(commaOut);
+        REQUIRE(commaRc == 0);
+        const auto jComma = parseJsonPayload(commaOut);
+        REQUIRE(jComma.at("documents").size() == 1);
+        CHECK(jComma["documents"][0].value("name", "") == "alpha_spec.txt");
+
+        const auto [repRc, repOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "-m", "kind=spec", "-m",
+                    "priority=p2", "--format", "json"});
+        INFO(repOut);
+        REQUIRE(repRc == 0);
+        const auto jRep = parseJsonPayload(repOut);
+        REQUIRE(jRep.at("documents").size() == 1);
+        CHECK(jRep["documents"][0].value("name", "") == "beta_spec.txt");
+
+        const auto [valCommaRc, valCommaOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "-m",
+                    "note=a,b,phase=checkpoint", "--format", "json"});
+        INFO(valCommaOut);
+        REQUIRE(valCommaRc == 0);
+        const auto jValComma = parseJsonPayload(valCommaOut);
+        REQUIRE(jValComma.at("documents").size() == 1);
+        CHECK(jValComma["documents"][0].value("name", "") == longName);
+
+        const auto [badRc, badOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "-m", "missing_equals"});
+        INFO(badOut);
+        CHECK(badRc != 0);
+    }
+}

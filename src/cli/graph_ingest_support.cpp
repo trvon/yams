@@ -1,6 +1,12 @@
 #include <yams/cli/graph_ingest_support.h>
 
+#include <yams/common/hash_predicates.h>
+#include <yams/metadata/kg_relation_summary.h>
+
 #include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
 
 namespace yams::cli {
 
@@ -369,6 +375,195 @@ json graphRemoveResponseToJson(const daemon::KgRemoveResponse& r, std::string_vi
              {"dry_run", r.dryRun}};
     if (!relation.empty()) {
         out["relation"] = std::string(relation);
+    }
+    return out;
+}
+
+bool isWindowsDrivePath(std::string_view value) {
+    if (value.size() < 2) {
+        return false;
+    }
+    const bool isDriveLetter = std::isalpha(static_cast<unsigned char>(value[0])) != 0;
+    if (!isDriveLetter || value[1] != ':') {
+        return false;
+    }
+    return value.size() == 2 || value[2] == '\\' || value[2] == '/';
+}
+
+bool hasKnownGraphNodeKeyPrefix(std::string_view ref) {
+    if (ref.empty() || isWindowsDrivePath(ref)) {
+        return false;
+    }
+    static constexpr std::array<std::string_view, 8> kKnownPrefixes = {
+        "doc:", "blob:", "path:", "tag:", "entity:", "nl_entity:", "topology:", "segment:"};
+    for (const auto prefix : kKnownPrefixes) {
+        if (ref.starts_with(prefix) && ref.size() > prefix.size()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isFallbackGraphNodeKeyCandidate(std::string_view ref) {
+    if (ref.empty() || isWindowsDrivePath(ref)) {
+        return false;
+    }
+    const auto colon = ref.find(':');
+    if (colon == std::string_view::npos || colon == 0 || colon + 1 >= ref.size()) {
+        return false;
+    }
+    const auto prefix = ref.substr(0, colon);
+    for (unsigned char ch : prefix) {
+        if (ch == '/' || ch == '\\' || std::isspace(ch) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+GraphLinkRefKind classifyGraphLinkEndpoint(std::string_view ref) {
+    if (hasKnownGraphNodeKeyPrefix(ref)) {
+        return GraphLinkRefKind::KnownNodeKey;
+    }
+    if (yams::common::looksLikePartialHashArgument(ref)) {
+        return GraphLinkRefKind::HashCandidate;
+    }
+    return GraphLinkRefKind::DocumentNameOrPath;
+}
+
+Result<std::string> normalizeGraphLinkRelation(std::string_view relation) {
+    auto normalized = yams::metadata::normalizeRelationName(std::string(relation));
+    if (normalized.empty()) {
+        return invalid("Edge relation must not be empty");
+    }
+    return normalized;
+}
+
+Result<float> validateGraphLinkWeight(float weight) {
+    if (!std::isfinite(weight) || weight < 0.0f) {
+        return invalid("Edge weight must be a finite non-negative number");
+    }
+    return weight;
+}
+
+Result<std::string> buildGraphLinkPropertiesJson(std::string_view ns, std::string_view note,
+                                                 const std::vector<std::string>& propPairs) {
+    json obj = json::object();
+    for (const auto& pair : propPairs) {
+        const auto eq = pair.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            return invalid("Invalid --prop '" + pair + "': expected key=value");
+        }
+        const auto key = pair.substr(0, eq);
+        const auto val = pair.substr(eq + 1);
+        if (key == "ns" && val.empty()) {
+            return invalid("Edge property 'ns' must not be empty");
+        }
+        obj[key] = val;
+    }
+
+    if (!note.empty()) {
+        if (auto it = obj.find("note"); it != obj.end() && it->get<std::string>() != note) {
+            return invalid("Conflicting values for edge property 'note' (--note vs --prop)");
+        }
+        obj["note"] = std::string(note);
+    }
+
+    if (!ns.empty()) {
+        if (auto it = obj.find("ns"); it != obj.end() && it->get<std::string>() != ns) {
+            return invalid("Conflicting values for edge namespace (--ns vs --prop ns=...)");
+        }
+        obj["ns"] = std::string(ns);
+    }
+
+    if (obj.empty()) {
+        return std::string{};
+    }
+    return obj.dump();
+}
+
+Result<daemon::KgIngestRequest>
+buildGraphLinkIngestRequest(const GraphLinkRequestOptions& options) {
+    if (options.src.nodeKey.empty()) {
+        return invalid("Link source node key must not be empty");
+    }
+    if (options.dst.nodeKey.empty()) {
+        return invalid("Link destination node key must not be empty");
+    }
+
+    auto relation = normalizeGraphLinkRelation(options.relation);
+    if (!relation) {
+        return relation.error();
+    }
+    auto weight = validateGraphLinkWeight(options.weight);
+    if (!weight) {
+        return weight.error();
+    }
+    auto propsJson = buildGraphLinkPropertiesJson(options.ns, options.note, options.props);
+    if (!propsJson) {
+        return propsJson.error();
+    }
+
+    daemon::KgIngestRequest req;
+    req.skipExistingNodes = true;
+    req.skipExistingEdges = false;
+
+    if (!options.ns.empty()) {
+        req.ns = options.ns;
+    } else if (!propsJson.value().empty()) {
+        auto parsed = json::parse(propsJson.value(), nullptr, false);
+        if (parsed.is_object() && parsed.contains("ns") && parsed["ns"].is_string()) {
+            req.ns = parsed["ns"].get<std::string>();
+        }
+    }
+
+    if (options.src.ensureDocumentNode.has_value()) {
+        auto node = *options.src.ensureDocumentNode;
+        node.properties.clear();
+        req.nodes.push_back(std::move(node));
+    }
+    if (options.dst.ensureDocumentNode.has_value() &&
+        (!options.src.ensureDocumentNode.has_value() ||
+         options.dst.ensureDocumentNode->nodeKey != options.src.ensureDocumentNode->nodeKey)) {
+        auto node = *options.dst.ensureDocumentNode;
+        node.properties.clear();
+        req.nodes.push_back(std::move(node));
+    }
+
+    daemon::KgIngestEdge edge;
+    edge.srcNodeKey = options.src.nodeKey;
+    edge.dstNodeKey = options.dst.nodeKey;
+    edge.relation = std::move(relation.value());
+    edge.weight = weight.value();
+    edge.properties = std::move(propsJson.value());
+    req.edges.push_back(std::move(edge));
+
+    return req;
+}
+
+json graphLinkResponseToJson(const GraphLinkJsonSummary& summary) {
+    const bool ok = summary.ingest.success && summary.ingest.unresolvedEdges.empty() &&
+                    summary.ingest.nsConflicts.empty();
+    json out{{"action", "link"},
+             {"success", ok},
+             {"src_node_key", summary.srcNodeKey},
+             {"dst_node_key", summary.dstNodeKey},
+             {"relation", summary.relation},
+             {"weight", summary.weight},
+             {"nodes_inserted", summary.ingest.nodesInserted},
+             {"nodes_updated", summary.ingest.nodesUpdated},
+             {"nodes_skipped", summary.ingest.nodesSkipped},
+             {"edges_inserted", summary.ingest.edgesInserted},
+             {"edges_updated", summary.ingest.edgesUpdated},
+             {"edges_skipped", summary.ingest.edgesSkipped}};
+    if (!summary.ns.empty()) {
+        out["ns"] = summary.ns;
+    }
+    if (!summary.propertiesJson.empty()) {
+        auto parsed = json::parse(summary.propertiesJson, nullptr, false);
+        if (!parsed.is_discarded()) {
+            out["properties"] = std::move(parsed);
+        }
     }
     return out;
 }

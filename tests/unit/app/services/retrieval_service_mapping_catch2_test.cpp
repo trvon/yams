@@ -180,6 +180,8 @@ TEST_CASE("RetrievalService testing helpers map List options", "[retrieval][serv
     in.changeWindow = "7d";
     in.filterTags = "one,two";
     in.namePattern = "%.cpp";
+    in.sessionId = "sess-42";
+    in.collection = "col-alpha";
     in.offset = 4;
     in.recentCount = 9;
     in.snippetLength = 80;
@@ -220,6 +222,8 @@ TEST_CASE("RetrievalService testing helpers map List options", "[retrieval][serv
     CHECK(out.changeWindow == in.changeWindow);
     CHECK(out.filterTags == in.filterTags);
     CHECK(out.namePattern == in.namePattern);
+    CHECK(out.sessionId == in.sessionId);
+    CHECK(out.collection == in.collection);
     CHECK(out.offset == in.offset);
     CHECK(out.recentCount == in.recentCount);
     CHECK(out.snippetLength == in.snippetLength);

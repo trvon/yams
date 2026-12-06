@@ -767,8 +767,9 @@ struct ListRequest {
     // Name pattern filtering
     std::string namePattern; // glob pattern for file name/path matching
 
-    // Session filtering
+    // Session and collection filtering
     std::string sessionId;  // filter by session ID
+    std::string collection; // filter by collection name (always ANDed)
     std::string instanceId; // Instance-level isolation
 
     // 32-bit integral fields
@@ -819,8 +820,8 @@ struct ListRequest {
         // Tag filtering
         ser << tags << filterTags << matchAllTags;
 
-        // Name pattern and session filtering
-        ser << namePattern << sessionId << instanceId << latestPerName;
+        // Name pattern, session, and collection filtering
+        ser << namePattern << sessionId << instanceId << latestPerName << collection;
     }
 
     template <typename Deserializer>
@@ -1016,6 +1017,9 @@ struct ListRequest {
 
         if (auto lpn = deser.template read<bool>(); lpn)
             req.latestPerName = lpn.value();
+
+        if (auto col = deser.readString(); col)
+            req.collection = std::move(col.value());
 
         return req;
     }
