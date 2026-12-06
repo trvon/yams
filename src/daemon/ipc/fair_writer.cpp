@@ -10,18 +10,109 @@
 
 #include <spdlog/spdlog.h>
 #include <algorithm>
+#include <optional>
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/associated_executor.hpp>
+#include <boost/asio/async_result.hpp>
 #include <boost/asio/awaitable.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/bind_executor.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/dispatch.hpp>
 #include <boost/asio/local/stream_protocol.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/redirect_error.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
+#include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/write.hpp>
 
 namespace yams::daemon {
 
+namespace {
+
+struct TimedWriteOutcome {
+    boost::system::error_code ec;
+    bool timed_out{false};
+};
+
+// Write a frame with a per-frame deadline. Buffer ownership moves into the
+// shared operation state so a timed-out write cannot dangle, and both
+// async_write and the timer share a strand so cancellation_signal::emit() is
+// race-free.
+boost::asio::awaitable<TimedWriteOutcome>
+write_frame_with_timeout(boost::asio::local::stream_protocol::socket& socket,
+                         const boost::asio::strand<boost::asio::any_io_executor>& strand,
+                         std::vector<std::uint8_t> data, std::chrono::milliseconds timeout) {
+    auto caller_exec = co_await boost::asio::this_coro::executor;
+    co_return co_await boost::asio::async_initiate<decltype(boost::asio::use_awaitable),
+                                                   void(std::exception_ptr, TimedWriteOutcome)>(
+        [&socket, strand, buf = std::move(data), caller_exec, timeout](auto handler) mutable {
+            using HandlerT = std::decay_t<decltype(handler)>;
+            struct State {
+                boost::asio::steady_timer timer;
+                boost::asio::cancellation_signal cancel_sig;
+                std::vector<std::uint8_t> data;
+                std::optional<HandlerT> handler;
+                boost::asio::any_io_executor completion_exec;
+                bool done{false};
+                bool timed_out{false};
+
+                State(const boost::asio::strand<boost::asio::any_io_executor>& s,
+                      std::vector<std::uint8_t>&& d, HandlerT&& h,
+                      boost::asio::any_io_executor comp_ex)
+                    : timer(s), data(std::move(d)), handler(std::move(h)),
+                      completion_exec(std::move(comp_ex)) {}
+            };
+
+            auto completion_exec = boost::asio::get_associated_executor(handler, caller_exec);
+            auto state = std::make_shared<State>(strand, std::move(buf), std::move(handler),
+                                                 std::move(completion_exec));
+
+            boost::asio::dispatch(strand, [&socket, strand, state, timeout]() mutable {
+                boost::asio::async_write(
+                    socket, boost::asio::buffer(state->data),
+                    boost::asio::bind_cancellation_slot(
+                        state->cancel_sig.slot(),
+                        boost::asio::bind_executor(strand, [state](
+                                                               const boost::system::error_code& ec,
+                                                               std::size_t /*bytes*/) mutable {
+                            state->done = true;
+                            state->timer.cancel();
+                            const bool was_timeout =
+                                state->timed_out && ec == boost::asio::error::operation_aborted;
+                            auto exec = std::move(state->completion_exec);
+                            auto h = std::move(*state->handler);
+                            state->handler.reset();
+                            state->data.clear();
+                            state.reset();
+                            boost::asio::post(exec, [h = std::move(h), ec, was_timeout]() mutable {
+                                std::move(h)(std::exception_ptr{},
+                                             TimedWriteOutcome{.ec = ec, .timed_out = was_timeout});
+                            });
+                        })));
+
+                state->timer.expires_after(timeout);
+                state->timer.async_wait(boost::asio::bind_executor(
+                    strand, [state](const boost::system::error_code& timer_ec) mutable {
+                        if (timer_ec == boost::asio::error::operation_aborted || state->done) {
+                            return;
+                        }
+                        state->timed_out = true;
+                        state->cancel_sig.emit(boost::asio::cancellation_type::terminal);
+                    }));
+            });
+        },
+        boost::asio::use_awaitable);
+}
+
+} // namespace
+
 FairWriter::FairWriter(Config config, std::atomic<bool>& connection_closing,
-                       std::function<void()> on_write_activity)
+                       std::function<void(std::size_t)> on_frame_written)
     : config_(std::move(config)), connection_closing_(connection_closing),
-      on_write_activity_(std::move(on_write_activity)) {}
+      on_frame_written_(std::move(on_frame_written)) {}
 
 Result<bool> FairWriter::enqueue(std::uint64_t request_id, std::vector<std::uint8_t> frame,
                                  bool last, ConnectionFsm* fsm) {
@@ -72,20 +163,64 @@ FairWriter::Snapshot FairWriter::snapshot() const {
     };
 }
 
-boost::asio::awaitable<void> FairWriter::drain(boost::asio::local::stream_protocol::socket& socket,
-                                               ConnectionFsm* fsm) {
+void FairWriter::drop_all_queued(ConnectionFsm* fsm, std::size_t extra_unflushed) {
+    std::size_t dropped_bytes = 0;
+    {
+        std::lock_guard<std::mutex> guard(rr_mutex_);
+        // Socket writes failed or connection is closing. Drop any remaining
+        // queued frames/bytes to avoid stranding rr_queues_ (which can
+        // permanently exhaust caps because future enqueues for non-empty queues
+        // do not re-activate rr_active_).
+        for (auto& entry : rr_queues_) {
+            for (auto& item : entry.second) {
+                dropped_bytes += item.data.size();
+            }
+        }
+        // total_queued_bytes_ should already equal dropped_bytes here, but reset
+        // defensively and keep metrics consistent.
+        total_queued_bytes_ = 0;
+        rr_queues_.clear();
+        rr_active_.clear();
+        writer_running_ = false;
+    }
+    if (dropped_bytes > 0) {
+        MuxMetricsRegistry::instance().addQueuedBytes(-static_cast<int64_t>(dropped_bytes));
+    }
+    const std::size_t total_unflushed = extra_unflushed + dropped_bytes;
+    if (fsm && total_unflushed > 0) {
+        fsm->on_write_flushed(total_unflushed);
+    }
+}
+
+boost::asio::awaitable<Result<void>>
+FairWriter::drain(boost::asio::local::stream_protocol::socket& socket, ConnectionFsm* fsm) {
     using boost::asio::use_awaitable;
+
+    // Ensure writer_running_ cannot leak true if the coroutine is destroyed
+    // while suspended (e.g., io_context teardown). Disarmed on every normal
+    // exit once writer_running_ has already been cleared under rr_mutex_.
+    struct DrainRunningGuard {
+        FairWriter* self;
+        bool armed{true};
+        ~DrainRunningGuard() {
+            if (armed && self) {
+                std::lock_guard<std::mutex> guard(self->rr_mutex_);
+                self->writer_running_ = false;
+            }
+        }
+    } running_guard{this};
 
     // Guard: if connection is already closing, don't attempt writes on a dead socket.
     // This prevents the SIGSEGV when a concurrent request coroutine restarts drain
     // after a previous drain cleared queues on write failure.
     if (connection_closing_.load(std::memory_order_acquire)) {
-        {
-            std::lock_guard<std::mutex> guard(rr_mutex_);
-            writer_running_ = false;
-        }
-        co_return;
+        drop_all_queued(fsm);
+        running_guard.armed = false;
+        co_return Error{ErrorCode::NetworkError, "Connection closing"};
     }
+
+    const bool use_timeout = config_.write_timeout.count() > 0;
+    std::optional<boost::asio::strand<boost::asio::any_io_executor>> timeout_strand;
 
     while (true) {
         uint64_t rid = 0;
@@ -100,6 +235,7 @@ boost::asio::awaitable<void> FairWriter::drain(boost::asio::local::stream_protoc
 
             if (rr_active_.empty()) {
                 writer_running_ = false;
+                running_guard.armed = false;
                 break;
             }
 
@@ -193,55 +329,72 @@ boost::asio::awaitable<void> FairWriter::drain(boost::asio::local::stream_protoc
 
         // Write frames outside the lock
         spdlog::debug("[DRAIN] req_id={} writing {} frames", rid, frames_to_write.size());
-        for (auto& frame : frames_to_write) {
+        for (std::size_t idx = 0; idx < frames_to_write.size(); ++idx) {
+            if (connection_closing_.load(std::memory_order_acquire)) {
+                std::size_t remaining_batch = 0;
+                for (std::size_t rem = idx; rem < frames_to_write.size(); ++rem) {
+                    remaining_batch += frames_to_write[rem].data.size();
+                }
+                drop_all_queued(fsm, remaining_batch);
+                running_guard.armed = false;
+                co_return Error{ErrorCode::NetworkError, "Connection closing"};
+            }
+
+            auto& frame = frames_to_write[idx];
+            const std::size_t frame_bytes = frame.data.size();
+
             // No on_write_queued here: backpressure accounting happens once at
             // enqueue (FairWriter::enqueue). Re-queuing at drain double-counted
             // every frame, ratcheting an attached FSM's write_bytes to its cap
             // (when non-null). See mux_writer characterization test.
             boost::system::error_code ec;
-            co_await boost::asio::async_write(socket, boost::asio::buffer(frame.data),
-                                              boost::asio::redirect_error(use_awaitable, ec));
+            bool timed_out = false;
+            if (use_timeout) {
+                if (!timeout_strand) {
+                    timeout_strand.emplace(
+                        boost::asio::make_strand(co_await boost::asio::this_coro::executor));
+                }
+                auto outcome = co_await write_frame_with_timeout(
+                    socket, *timeout_strand, std::move(frame.data), config_.write_timeout);
+                ec = outcome.ec;
+                timed_out = outcome.timed_out;
+            } else {
+                co_await boost::asio::async_write(socket, boost::asio::buffer(frame.data),
+                                                  boost::asio::redirect_error(use_awaitable, ec));
+            }
 
-            if (fsm)
-                fsm->on_write_flushed(frame.data.size());
-
-            if (ec) {
-                spdlog::warn("[DRAIN] req_id={} write error: {}", rid, ec.message());
+            if (timed_out || ec) {
+                if (timed_out) {
+                    spdlog::warn("[DRAIN] req_id={} write timeout after {}ms", rid,
+                                 config_.write_timeout.count());
+                } else {
+                    spdlog::warn("[DRAIN] req_id={} write error: {}", rid, ec.message());
+                }
                 // Mark connection as broken to prevent new drain cycles on dead socket
                 connection_closing_.store(true, std::memory_order_release);
-                size_t dropped_bytes = 0;
-                {
-                    std::lock_guard<std::mutex> guard(rr_mutex_);
-                    // Socket writes failed. This connection is effectively broken, so drop any
-                    // remaining queued frames/bytes to avoid stranding rr_queues_ (which can
-                    // permanently exhaust caps because future enqueues for non-empty queues do not
-                    // re-activate rr_active_).
-                    for (auto& [qid, q] : rr_queues_) {
-                        for (auto& item : q) {
-                            dropped_bytes += item.data.size();
-                        }
-                    }
-                    // total_queued_bytes_ should already equal dropped_bytes here, but reset
-                    // defensively and keep metrics consistent.
-                    total_queued_bytes_ = 0;
-                    rr_queues_.clear();
-                    rr_active_.clear();
-                    writer_running_ = false;
+                std::size_t unflushed_batch = frame_bytes;
+                for (std::size_t rem = idx + 1; rem < frames_to_write.size(); ++rem) {
+                    unflushed_batch += frames_to_write[rem].data.size();
                 }
-                if (dropped_bytes > 0) {
-                    MuxMetricsRegistry::instance().addQueuedBytes(
-                        -static_cast<int64_t>(dropped_bytes));
+                drop_all_queued(fsm, unflushed_batch);
+                running_guard.armed = false;
+                if (timed_out) {
+                    co_return Error{ErrorCode::Timeout, "Write timeout"};
                 }
-                co_return;
+                co_return Error{ErrorCode::NetworkError, ec.message()};
             }
-            if (on_write_activity_) {
-                on_write_activity_();
+
+            if (fsm) {
+                fsm->on_write_flushed(frame_bytes);
             }
-            spdlog::debug("[DRAIN] req_id={} wrote {} bytes successfully", rid, frame.data.size());
+            if (on_frame_written_) {
+                on_frame_written_(frame_bytes);
+            }
+            spdlog::debug("[DRAIN] req_id={} wrote {} bytes successfully", rid, frame_bytes);
         }
     }
 
-    co_return;
+    co_return Result<void>{};
 }
 
 } // namespace yams::daemon

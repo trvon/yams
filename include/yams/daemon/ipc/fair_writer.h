@@ -3,15 +3,16 @@
 
 #pragma once
 
-// FairWriter: per-request frame queues and round-robin scheduler for the
-// multiplexed daemon IPC writer path. Extracted verbatim from RequestHandler;
-// behavior is characterized by
+// FairWriter: unified per-request frame queues and round-robin scheduler for
+// daemon IPC writes (both multiplexed and sequential/proxy connections).
+// Behavior is characterized by
 // tests/unit/daemon/request_handler_mux_writer_catch2_test.cpp and
 // tests/unit/daemon/request_handler_writer_drain_cleanup_catch2_test.cpp.
 
 #include <yams/core/types.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -28,14 +29,16 @@ namespace yams::daemon {
 // Full type needed only by callers (fair_writer.cpp calls the FSM hooks).
 class ConnectionFsm;
 
-// Multiplexed fair writer: fairly interleaves the response frames of multiple
-// in-flight requests on one persistent connection, enforces per-request and
-// total byte caps, and accounts backpressure through ConnectionFsm.
+// Unified fair writer: interleaves response frames of concurrent in-flight
+// requests round-robin on multiplexed connections and flushes frames inline on
+// sequential connections, enforces per-request / total byte caps and per-frame
+// write timeouts, and accounts backpressure 1:1 through ConnectionFsm.
 //
 // Ownership contract:
 // - connection_closing is owned by RequestHandler; FairWriter reads it (drain
-//   guard) and latches it true on socket write failure.
-// - on_write_activity is invoked after every successful frame write.
+//   guard) and latches it true on socket write failure or timeout.
+// - on_frame_written is invoked outside rr_mutex_ after every successful frame
+//   write with the number of bytes written on the wire.
 // - The caller kicks drain() when enqueue() returns should_start == true; only
 //   the caller that flipped writer_running_ false->true drains.
 class FairWriter {
@@ -45,6 +48,7 @@ public:
         std::size_t total_queued_bytes_cap = 256ULL * 1024 * 1024;
         std::size_t writer_budget_bytes_per_turn = 256ULL * 1024;
         std::shared_ptr<std::atomic<std::size_t>> writer_budget_ref{};
+        std::chrono::milliseconds write_timeout{std::chrono::seconds{30}};
     };
 
     struct FrameItem {
@@ -60,7 +64,7 @@ public:
     };
 
     FairWriter(Config config, std::atomic<bool>& connection_closing,
-               std::function<void()> on_write_activity = {});
+               std::function<void(std::size_t)> on_frame_written = {});
 
     // Enqueue one frame for request_id. Returns should_start: true when the
     // caller must kick drain() (the first enqueue while the writer is idle
@@ -69,18 +73,21 @@ public:
     [[nodiscard]] Result<bool> enqueue(std::uint64_t request_id, std::vector<std::uint8_t> frame,
                                        bool last, ConnectionFsm* fsm = nullptr);
 
-    // Drain queued frames round-robin until the queues empty or a write fails;
-    // on failure the connection_closing flag is latched and all queued state is
-    // dropped. Must run on the io_context that owns socket.
-    boost::asio::awaitable<void> drain(boost::asio::local::stream_protocol::socket& socket,
-                                       ConnectionFsm* fsm = nullptr);
+    // Drain queued frames round-robin until the queues empty or a write fails /
+    // times out; on failure the connection_closing flag is latched, all queued
+    // state is dropped, and every queued byte is flushed from fsm. Must run on
+    // the io_context that owns socket.
+    [[nodiscard]] boost::asio::awaitable<Result<void>>
+    drain(boost::asio::local::stream_protocol::socket& socket, ConnectionFsm* fsm = nullptr);
 
     [[nodiscard]] Snapshot snapshot() const;
 
 private:
+    void drop_all_queued(ConnectionFsm* fsm, std::size_t extra_unflushed = 0);
+
     Config config_;
     std::atomic<bool>& connection_closing_;
-    std::function<void()> on_write_activity_;
+    std::function<void(std::size_t)> on_frame_written_;
 
     // Protects everything below. Deliberately never nested with
     // RequestHandler's context lock (that pairing died with the extraction).

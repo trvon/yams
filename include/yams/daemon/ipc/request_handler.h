@@ -159,7 +159,17 @@ public:
     [[nodiscard]] boost::asio::awaitable<void>
     testing_writer_drain(boost::asio::local::stream_protocol::socket& socket,
                          ConnectionFsm* fsm = nullptr) {
-        co_await fair_writer_->drain(socket, fsm);
+        (void)co_await fair_writer_->drain(socket, fsm);
+    }
+
+    [[nodiscard]] boost::asio::awaitable<Result<void>>
+    testing_writer_drain_result(boost::asio::local::stream_protocol::socket& socket,
+                                ConnectionFsm* fsm = nullptr) {
+        co_return co_await fair_writer_->drain(socket, fsm);
+    }
+
+    [[nodiscard]] size_t testing_bytes_sent() const {
+        return stats_.bytes_sent.load(std::memory_order_relaxed);
     }
 #endif
 
@@ -237,15 +247,8 @@ private:
         std::atomic<int64_t> max_latency_ns{0};
     };
     [[nodiscard]] boost::asio::awaitable<Result<void>>
-    write_message(boost::asio::local::stream_protocol::socket& socket, const Message& message);
-
-    // Streaming write operations
-    [[nodiscard]] boost::asio::awaitable<Result<void>>
-    write_header_frame(boost::asio::local::stream_protocol::socket& socket, const Message& message,
-                       bool flush = true, ConnectionFsm* fsm = nullptr);
-    [[nodiscard]] boost::asio::awaitable<Result<void>>
-    write_chunk_frame(boost::asio::local::stream_protocol::socket& socket, const Message& message,
-                      bool last_chunk = false, bool flush = true, ConnectionFsm* fsm = nullptr);
+    write_message(boost::asio::local::stream_protocol::socket& socket, const Message& message,
+                  ConnectionFsm* fsm = nullptr);
 
     [[nodiscard]] boost::asio::awaitable<Response> process_request(const Request& request);
 
@@ -258,7 +261,8 @@ private:
     [[nodiscard]] boost::asio::awaitable<Result<void>>
     send_error(boost::asio::local::stream_protocol::socket& socket, ErrorCode code,
                const std::string& message, uint64_t request_id = 0,
-               std::optional<ErrorResponse::RetryInfo> retry = std::nullopt);
+               std::optional<ErrorResponse::RetryInfo> retry = std::nullopt,
+               ConnectionFsm* fsm = nullptr);
 
     [[nodiscard]] boost::asio::awaitable<Result<bool>>
     maybe_write_canceled_stream_response(boost::asio::local::stream_protocol::socket& socket,
@@ -282,7 +286,8 @@ private:
     // Set to true before close(), checked before is_open() in concurrent coroutines
     std::atomic<bool> connection_closing_{false};
 
-    // Fair writer (multiplexing): per-request queues and round-robin scheduler.
+    // Unified fair writer: per-request queues, round-robin scheduler, and
+    // timed drain for both multiplexed and sequential/proxy connections.
     // Owns its own locking. Created in both constructors after config_ is
     // final (the dispatcher ctor tunes caps from TuneAdvisor before it).
     std::unique_ptr<FairWriter> fair_writer_;
@@ -305,9 +310,13 @@ private:
     Result<bool> enqueue_frame_sync(uint64_t request_id, std::vector<uint8_t> frame, bool last,
                                     ConnectionFsm* fsm = nullptr);
 
-    // Maps config_'s mux knobs onto FairWriter::Config. Called once config_ is
+    // Maps config_'s writer knobs onto FairWriter::Config. Called once config_ is
     // final (the dispatcher ctor tunes caps from TuneAdvisor in its body).
     [[nodiscard]] FairWriter::Config make_writer_config() const;
+
+    // Builds the post-write accounting callback invoked by FairWriter::drain
+    // outside rr_mutex_ after each successful frame write.
+    [[nodiscard]] std::function<void(std::size_t)> make_frame_written_callback();
 };
 
 inline RequestHandler::Config::Config() = default;
