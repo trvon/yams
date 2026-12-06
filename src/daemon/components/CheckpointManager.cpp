@@ -29,11 +29,20 @@ CheckpointManager::~CheckpointManager() {
     }
 }
 
+bool CheckpointManager::isStopRequested() const noexcept {
+    return stopSignaled_.load(std::memory_order_acquire) ||
+           (deps_.stopRequested && deps_.stopRequested->load(std::memory_order_acquire));
+}
+
 void CheckpointManager::start() {
-    bool expected = false;
-    if (!running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        spdlog::debug("[CheckpointManager] Already running, skipping start");
-        return;
+    {
+        std::lock_guard<std::mutex> lock(cvMutex_);
+        bool expected = false;
+        if (!running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            spdlog::debug("[CheckpointManager] Already running, skipping start");
+            return;
+        }
+        stopSignaled_.store(false, std::memory_order_release);
     }
 
     spdlog::info("[CheckpointManager] Starting checkpoint task (interval={}s, insert_threshold={})",
@@ -43,16 +52,29 @@ void CheckpointManager::start() {
 }
 
 void CheckpointManager::stop() {
-    bool expected = true;
-    if (!running_.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
+    bool wasRunning = false;
+    {
+        std::lock_guard<std::mutex> lock(cvMutex_);
+        stopSignaled_.store(true, std::memory_order_release);
+        bool expected = true;
+        wasRunning = running_.compare_exchange_strong(expected, false, std::memory_order_acq_rel);
+    }
+    cv_.notify_all();
+
+    if (!wasRunning) {
         spdlog::debug("[CheckpointManager] Not running, skipping stop");
         return;
     }
 
     spdlog::info("[CheckpointManager] Stopping checkpoint task");
-    cv_.notify_all();
     if (checkpointThread_.joinable()) {
         checkpointThread_.join();
+    }
+
+    if (!config_.checkpoint_wal_on_stop) {
+        spdlog::debug("[CheckpointManager] Skipping shutdown WAL checkpoint "
+                      "(owned by DatabaseManager::shutdown())");
+        return;
     }
 
     const auto& shutdownCheckpoint =
@@ -74,14 +96,24 @@ void CheckpointManager::stop() {
 }
 
 bool CheckpointManager::checkpointNow() {
+    if (isStopRequested()) {
+        return false;
+    }
+
     bool success = true;
 
     if (!checkpointWal()) {
         success = false;
     }
+    if (isStopRequested()) {
+        return false;
+    }
 
     if (!checkpointVectorWal()) {
         success = false;
+    }
+    if (isStopRequested()) {
+        return false;
     }
 
     if (!checkpointVectorIndex()) {
@@ -103,25 +135,19 @@ void CheckpointManager::launchCheckpointLoop() {
     // Move the loop onto a dedicated std::thread with condition_variable-
     // based wait so shutdown still interrupts promptly (no 5-min sleeps
     // blocking stop()), but the loop itself is immune to executor pressure.
-    auto stopFlag = deps_.stopRequested;
-    checkpointThread_ = std::thread([this, stopFlag]() {
+    checkpointThread_ = std::thread([this]() {
         yams::setCurrentThreadName("yams-checkpoint");
         using namespace std::chrono_literals;
+        const auto shouldStop = [this]() {
+            return !running_.load(std::memory_order_acquire) || isStopRequested();
+        };
         std::unique_lock lock(cvMutex_);
         // Initial 30s warmup (matches the prior asio-based timing).
-        cv_.wait_for(lock, 30s, [this, &stopFlag]() {
-            return (stopFlag && stopFlag->load(std::memory_order_acquire)) ||
-                   !running_.load(std::memory_order_acquire);
-        });
+        cv_.wait_for(lock, 30s, shouldStop);
 
-        while (running_.load(std::memory_order_acquire) &&
-               (!stopFlag || !stopFlag->load(std::memory_order_acquire))) {
-            cv_.wait_for(lock, config_.checkpoint_interval, [this, &stopFlag]() {
-                return (stopFlag && stopFlag->load(std::memory_order_acquire)) ||
-                       !running_.load(std::memory_order_acquire);
-            });
-            if (!running_.load(std::memory_order_acquire) ||
-                (stopFlag && stopFlag->load(std::memory_order_acquire))) {
+        while (!shouldStop()) {
+            cv_.wait_for(lock, config_.checkpoint_interval, shouldStop);
+            if (shouldStop()) {
                 break;
             }
             // Release the lock while performing the (potentially long-running)
@@ -222,11 +248,24 @@ bool CheckpointManager::checkpointWal() {
         // ── TRUNCATE with retry (exclusive-lock contention is common under load) ──
         constexpr int kMaxRetries = 3;
         for (int attempt = 0; attempt < kMaxRetries; ++attempt) {
+            if (isStopRequested()) {
+                spdlog::debug("[CheckpointManager] Aborting WAL TRUNCATE before attempt {}/{}: "
+                              "stop requested",
+                              attempt + 1, kMaxRetries);
+                return false;
+            }
             if (attempt > 0) {
                 const int delayMs = (attempt == 1 ? 100 : (attempt == 2 ? 500 : 2000));
                 spdlog::info("[CheckpointManager] TRUNCATE retry {}/{} after {}ms", attempt + 1,
                              kMaxRetries, delayMs);
-                std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+                std::unique_lock lock(cvMutex_);
+                const bool stopped = cv_.wait_for(lock, std::chrono::milliseconds(delayMs),
+                                                  [this]() { return isStopRequested(); });
+                if (stopped) {
+                    spdlog::debug("[CheckpointManager] Aborting WAL TRUNCATE retry backoff: "
+                                  "stop requested");
+                    return false;
+                }
             }
             try {
                 auto result = deps_.checkpointWalTruncate();
@@ -245,6 +284,12 @@ bool CheckpointManager::checkpointWal() {
                 spdlog::warn("[CheckpointManager] TRUNCATE attempt {} exception: {}", attempt + 1,
                              e.what());
             }
+        }
+        if (isStopRequested()) {
+            spdlog::debug("[CheckpointManager] Aborting WAL TRUNCATE after attempt {}: "
+                          "stop requested",
+                          kMaxRetries);
+            return false;
         }
         stats_.checkpoint_errors.fetch_add(1, std::memory_order_relaxed);
         spdlog::warn("[CheckpointManager] TRUNCATE failed after {} retries — WAL at {} MB",
