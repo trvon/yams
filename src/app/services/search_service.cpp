@@ -205,10 +205,6 @@ void applyExtensionFacets(SearchResponse& resp) {
     }
 }
 
-// Converts a glob pattern to a regex string.
-// Glob matching compiled once per pattern. Path filters apply the same handful of
-// patterns to every candidate document, so the compiled form is cached per thread and
-// the cache is cleared if it ever grows past a small bound.
 // Path patterns match the whole stored path. A pattern that starts with a single '*' ("*.md",
 // "*inside*") or is relative ("src/*.cpp") matches anywhere in it, so it gets a "**/" prefix;
 // '*' alone never crosses '/', so without it such a pattern could not match an absolute path.
