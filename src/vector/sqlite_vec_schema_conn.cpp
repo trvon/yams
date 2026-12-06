@@ -520,7 +520,7 @@ Result<void> SqliteVecBackend::Impl::initialize(const std::string& db_path) {
             bool exists = (rc == SQLITE_ROW);
             sqlite3_finalize(check_stmt);
             if (exists) {
-                auto persistenceSchema = ensurePersistenceSchema();
+                auto persistenceSchema = ensurePersistenceSchemaUnlocked();
                 if (!persistenceSchema) {
                     sqlite3_close_v2(db_);
                     db_ = nullptr;
@@ -604,7 +604,7 @@ Result<void> SqliteVecBackend::Impl::createTables(size_t embedding_dim) {
         return Error{ErrorCode::DatabaseError, "Failed to create entity_vectors table: " + err};
     }
 
-    if (auto er = ensurePersistenceSchema(); !er) {
+    if (auto er = ensurePersistenceSchemaUnlocked(); !er) {
         return er;
     }
 
@@ -624,8 +624,16 @@ Result<void> SqliteVecBackend::Impl::createTables(size_t embedding_dim) {
 /// rebuilds from scratch (~16 s @ 280k vectors). Calling this from the
 /// existing-tables init branch heals the schema once on next open.
 Result<void> SqliteVecBackend::Impl::ensurePersistenceSchema() {
+    std::unique_lock lock(mutex_);
+    return ensurePersistenceSchemaUnlocked();
+}
+
+Result<void> SqliteVecBackend::Impl::ensurePersistenceSchemaUnlocked() {
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
+    }
+    if (auto owner = requireTransactionOwnerUnlocked("ensure persistence schema"); !owner) {
+        return owner;
     }
     char* err_msg = nullptr;
     int rc = sqlite3_exec(db_, kCreateSimeonPqMeta, nullptr, nullptr, &err_msg);
@@ -966,8 +974,7 @@ std::optional<size_t> SqliteVecBackend::Impl::getStoredEmbeddingDimension() cons
     }
 
     // Try to get dimension from the embedding_dim column first (V2.1+ schema)
-    const char* probe_dim_col =
-        "SELECT embedding_dim FROM vectors WHERE embedding_dim IS NOT NULL LIMIT 1";
+    const char* probe_dim_col = "SELECT embedding_dim FROM vectors WHERE embedding_dim > 0 LIMIT 1";
     if (sqlite3_prepare_v2(db_, probe_dim_col, -1, &stmt, nullptr) == SQLITE_OK) {
         if (sqlite3_step(stmt) == SQLITE_ROW) {
             int64_t dim = sqlite3_column_int64(stmt, 0);
@@ -981,7 +988,10 @@ std::optional<size_t> SqliteVecBackend::Impl::getStoredEmbeddingDimension() cons
     }
 
     // Fallback: infer dimension from BLOB size (V2.0 schema without embedding_dim column)
-    const char* probe_sql = "SELECT LENGTH(embedding) / 4 FROM vectors LIMIT 1";
+    const char* probe_sql =
+        "SELECT LENGTH(embedding) / 4 FROM vectors "
+        "WHERE embedding IS NOT NULL AND LENGTH(embedding) >= 4 AND (LENGTH(embedding) % 4) = 0 "
+        "LIMIT 1";
     if (sqlite3_prepare_v2(db_, probe_sql, -1, &stmt, nullptr) != SQLITE_OK) {
         return std::nullopt;
     }

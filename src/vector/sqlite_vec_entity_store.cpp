@@ -91,6 +91,13 @@ SqliteVecBackend::Impl::insertEntityVectorsBatch(const std::vector<EntityVectorR
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
+    if (auto owner = requireTransactionOwnerUnlocked("insert entity vector batch"); !owner) {
+        return owner;
+    }
+    if (in_transaction_) {
+        return Error{ErrorCode::InvalidState,
+                     "Entity batch insertion cannot start inside an explicit transaction"};
+    }
 
     if (records.empty()) {
         return Result<void>{};
@@ -104,39 +111,54 @@ SqliteVecBackend::Impl::insertEntityVectorsBatch(const std::vector<EntityVectorR
     sqlite3_stmt* stmt = nullptr;
     int rc = sqlite3_prepare_v2(db_, kInsertEntityVector, -1, &stmt, nullptr);
     if (rc != SQLITE_OK) {
-        detail::execWithRetry(db_, "ROLLBACK");
-        return Error{ErrorCode::DatabaseError, "Failed to prepare entity insert"};
+        const std::string err = sqlite3_errmsg(db_);
+        if (sqlite3_get_autocommit(db_) == 0) {
+            (void)detail::execWithRetry(db_, "ROLLBACK");
+        }
+        return Error{ErrorCode::DatabaseError, "Failed to prepare entity insert: " + err};
     }
 
-    for (const auto& record : records) {
-        sqlite3_reset(stmt);
-        sqlite3_bind_text(stmt, 1, record.node_key.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2,
-                          utils::entityEmbeddingTypeToString(record.embedding_type).c_str(), -1,
-                          SQLITE_TRANSIENT);
-        sqlite3_bind_blob(stmt, 3, record.embedding.data(),
-                          static_cast<int>(record.embedding.size() * sizeof(float)),
-                          SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 4, record.content.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 5, record.model_id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 6, record.model_version.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(stmt, 7, yams::common::timePointToEpochSeconds(record.embedded_at));
-        sqlite3_bind_int(stmt, 8, record.is_stale ? 1 : 0);
-        sqlite3_bind_text(stmt, 9, record.node_type.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 10, record.qualified_name.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 11, record.file_path.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 12, record.document_hash.c_str(), -1, SQLITE_TRANSIENT);
+    {
+        detail::StmtFinalizeGuard finalize(stmt);
+        for (const auto& record : records) {
+            sqlite3_reset(stmt);
+            sqlite3_bind_text(stmt, 1, record.node_key.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 2,
+                              utils::entityEmbeddingTypeToString(record.embedding_type).c_str(), -1,
+                              SQLITE_TRANSIENT);
+            sqlite3_bind_blob(stmt, 3, record.embedding.data(),
+                              static_cast<int>(record.embedding.size() * sizeof(float)),
+                              SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 4, record.content.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 5, record.model_id.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 6, record.model_version.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stmt, 7, yams::common::timePointToEpochSeconds(record.embedded_at));
+            sqlite3_bind_int(stmt, 8, record.is_stale ? 1 : 0);
+            sqlite3_bind_text(stmt, 9, record.node_type.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 10, record.qualified_name.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 11, record.file_path.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 12, record.document_hash.c_str(), -1, SQLITE_TRANSIENT);
 
-        rc = detail::stepWithRetry(stmt);
-        if (rc != SQLITE_DONE) {
-            sqlite3_finalize(stmt);
-            detail::execWithRetry(db_, "ROLLBACK");
-            return Error{ErrorCode::DatabaseError, "Failed to insert entity vector batch"};
+            rc = detail::stepWithRetry(stmt);
+            if (rc != SQLITE_DONE) {
+                const std::string err = sqlite3_errmsg(db_);
+                if (sqlite3_get_autocommit(db_) == 0) {
+                    (void)detail::execWithRetry(db_, "ROLLBACK");
+                }
+                return Error{ErrorCode::DatabaseError,
+                             "Failed to insert entity vector batch: " + err};
+            }
         }
     }
 
-    sqlite3_finalize(stmt);
-    detail::execWithRetry(db_, "COMMIT");
+    if (!detail::execWithRetry(db_, "COMMIT")) {
+        const std::string commitError = sqlite3_errmsg(db_);
+        const bool needsRollback = sqlite3_get_autocommit(db_) == 0;
+        const bool rolledBack = !needsRollback || detail::execWithRetry(db_, "ROLLBACK");
+        return Error{ErrorCode::DatabaseError,
+                     "Failed to commit entity vector batch transaction: " + commitError +
+                         (rolledBack ? "" : "; rollback also failed")};
+    }
 
     return Result<void>{};
 }

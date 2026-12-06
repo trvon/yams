@@ -238,9 +238,15 @@ Result<std::vector<VectorRecord>> SqliteVecBackend::Impl::searchSimilar(
             if (!vec0_ready_dims_.contains(query_dim) || vec0_dirty_dims_.contains(query_dim)) {
                 lock.unlock();
                 std::unique_lock write_lock(mutex_);
+                if (!db_) {
+                    return Error{ErrorCode::NotInitialized, "Database not initialized"};
+                }
                 auto ready = ensureVec0ReadyUnlocked(query_dim);
                 write_lock.unlock();
                 lock.lock();
+                if (!db_) {
+                    return Error{ErrorCode::NotInitialized, "Database not initialized"};
+                }
                 if (!ready) {
                     return ready.error();
                 }
@@ -310,9 +316,15 @@ Result<std::vector<VectorRecord>> SqliteVecBackend::Impl::searchSimilar(
         if (!hasReadyCurrentSimeonPqStateUnlocked(query_dim)) {
             lock.unlock();
             std::unique_lock write_lock(mutex_);
+            if (!db_) {
+                return Error{ErrorCode::NotInitialized, "Database not initialized"};
+            }
             auto ready = ensureSimeonPqReadyUnlocked(query_dim);
             write_lock.unlock();
             lock.lock();
+            if (!db_) {
+                return Error{ErrorCode::NotInitialized, "Database not initialized"};
+            }
             if (!ready) {
                 return ready.error();
             }
@@ -429,9 +441,15 @@ SqliteVecBackend::Impl::searchSimilarBatch(const std::vector<std::vector<float>>
             if (!vec0_ready_dims_.contains(query_dim) || vec0_dirty_dims_.contains(query_dim)) {
                 lock.unlock();
                 std::unique_lock write_lock(mutex_);
+                if (!db_) {
+                    return Error{ErrorCode::NotInitialized, "Database not initialized"};
+                }
                 auto ready = ensureVec0ReadyUnlocked(query_dim);
                 write_lock.unlock();
                 lock.lock();
+                if (!db_) {
+                    return Error{ErrorCode::NotInitialized, "Database not initialized"};
+                }
                 if (!ready) {
                     return ready.error();
                 }
@@ -465,9 +483,15 @@ SqliteVecBackend::Impl::searchSimilarBatch(const std::vector<std::vector<float>>
         if (!hasReadyCurrentSimeonPqStateUnlocked(query_dim)) {
             lock.unlock();
             std::unique_lock write_lock(mutex_);
+            if (!db_) {
+                return Error{ErrorCode::NotInitialized, "Database not initialized"};
+            }
             auto ready = ensureSimeonPqReadyUnlocked(query_dim);
             write_lock.unlock();
             lock.lock();
+            if (!db_) {
+                return Error{ErrorCode::NotInitialized, "Database not initialized"};
+            }
             if (!ready) {
                 return ready.error();
             }
@@ -795,13 +819,42 @@ Result<void> SqliteVecBackend::Impl::persistIndex() {
     return Error{ErrorCode::InvalidOperation, "no search engine configured"};
 }
 
+bool SqliteVecBackend::Impl::hasLegacyEmbeddingDimRowsUnlocked() const {
+    // Single leftmost covering-index leaf lookup on idx_vectors_embedding_dim:
+    // SQLite sorts NULL < integers <= 0 < positive integers, so checking the
+    // minimum entry touches 0 table pages on modern DBs where every row has
+    // embedding_dim > 0.
+    static constexpr const char* kSql =
+        "SELECT embedding_dim FROM vectors ORDER BY embedding_dim ASC LIMIT 1";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) {
+        return true;
+    }
+    detail::StmtFinalizeGuard finalize(stmt);
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_DONE) {
+        return false;
+    }
+    if (rc != SQLITE_ROW) {
+        return true;
+    }
+    return !(sqlite3_column_type(stmt, 0) == SQLITE_INTEGER && sqlite3_column_int64(stmt, 0) > 0);
+}
+
 Result<std::vector<size_t>> SqliteVecBackend::Impl::queryVectorDimsUnlocked() {
     std::vector<size_t> dims;
     sqlite3_stmt* stmt = nullptr;
-    // Include both float-blob rows and quantized-primary rows (where embedding_dim > 0).
-    // embedding_dim is now always populated even when embedding blob is NULL.
-    const char* sql = "SELECT DISTINCT embedding_dim FROM vectors WHERE embedding_dim > 0 "
-                      "ORDER BY embedding_dim";
+    static constexpr const char* kFastSql =
+        "SELECT DISTINCT embedding_dim FROM vectors WHERE embedding_dim > 0 "
+        "ORDER BY embedding_dim";
+    static constexpr const char* kLegacySql =
+        "SELECT DISTINCT embedding_dim AS dim FROM vectors WHERE embedding_dim > 0 "
+        "UNION "
+        "SELECT DISTINCT LENGTH(embedding) / 4 AS dim FROM vectors "
+        "WHERE (embedding_dim IS NULL OR embedding_dim <= 0) "
+        "AND embedding IS NOT NULL AND LENGTH(embedding) >= 4 AND (LENGTH(embedding) % 4) = 0 "
+        "ORDER BY dim";
+    const char* sql = hasLegacyEmbeddingDimRowsUnlocked() ? kLegacySql : kFastSql;
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
         return Error{ErrorCode::DatabaseError,
                      std::string{"Failed to prepare vector-dimension query: "} +
@@ -860,7 +913,14 @@ SqliteVecBackend::Impl::decodeVectorForDimRowUnlocked(sqlite3_stmt* stmt, size_t
 /// from it.
 template <typename Visitor>
 Result<void> SqliteVecBackend::Impl::scanVectorsForDimUnlocked(size_t dim, Visitor&& visit) {
-    const char* sql = "SELECT rowid, embedding FROM vectors WHERE embedding_dim = ? ORDER BY rowid";
+    static constexpr const char* kFastSql =
+        "SELECT rowid, embedding FROM vectors WHERE embedding_dim = ?1 ORDER BY rowid";
+    static constexpr const char* kLegacySql =
+        "SELECT rowid, embedding FROM vectors "
+        "WHERE (embedding_dim = ?1 OR ((embedding_dim IS NULL OR embedding_dim <= 0) "
+        "AND embedding IS NOT NULL AND LENGTH(embedding) > 0 AND LENGTH(embedding) = ?1 * 4)) "
+        "ORDER BY rowid";
+    const char* sql = hasLegacyEmbeddingDimRowsUnlocked() ? kLegacySql : kFastSql;
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
         return Error{ErrorCode::DatabaseError, "Failed to prepare vector scan for dim " +
@@ -887,11 +947,24 @@ Result<void> SqliteVecBackend::Impl::scanVectorsForDimUnlocked(size_t dim, Visit
 Result<std::vector<std::pair<size_t, std::vector<float>>>>
 SqliteVecBackend::Impl::queryVectorsForDimUnlocked(size_t dim, std::optional<size_t> afterRowid) {
     std::vector<std::pair<size_t, std::vector<float>>> rows;
-    const char* sql = afterRowid
-                          ? "SELECT rowid, embedding FROM vectors WHERE embedding_dim = ? AND "
-                            "rowid > ? ORDER BY rowid"
-                          : "SELECT rowid, embedding FROM vectors WHERE embedding_dim = ? ORDER BY "
-                            "rowid";
+    static constexpr const char* kFastAfter =
+        "SELECT rowid, embedding FROM vectors WHERE embedding_dim = ?1 AND rowid > ?2 "
+        "ORDER BY rowid";
+    static constexpr const char* kFastAll =
+        "SELECT rowid, embedding FROM vectors WHERE embedding_dim = ?1 ORDER BY rowid";
+    static constexpr const char* kLegacyAfter =
+        "SELECT rowid, embedding FROM vectors "
+        "WHERE (embedding_dim = ?1 OR ((embedding_dim IS NULL OR embedding_dim <= 0) "
+        "AND embedding IS NOT NULL AND LENGTH(embedding) > 0 AND LENGTH(embedding) = ?1 * 4)) "
+        "AND rowid > ?2 ORDER BY rowid";
+    static constexpr const char* kLegacyAll =
+        "SELECT rowid, embedding FROM vectors "
+        "WHERE (embedding_dim = ?1 OR ((embedding_dim IS NULL OR embedding_dim <= 0) "
+        "AND embedding IS NOT NULL AND LENGTH(embedding) > 0 AND LENGTH(embedding) = ?1 * 4)) "
+        "ORDER BY rowid";
+    const bool hasLegacy = hasLegacyEmbeddingDimRowsUnlocked();
+    const char* sql =
+        hasLegacy ? (afterRowid ? kLegacyAfter : kLegacyAll) : (afterRowid ? kFastAfter : kFastAll);
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
         return Error{ErrorCode::DatabaseError, "Failed to prepare vector scan for dim " +
@@ -942,10 +1015,25 @@ bool SqliteVecBackend::Impl::appendSimeonRowMetadataUnlocked(
     detail::FlatDocumentIndex::PendingBatch& batch) const {
     keys.reserve(keys.size() + rowids.size());
     sqlite3_stmt* stmt = nullptr;
-    const char* sql = afterRowid ? "SELECT rowid, chunk_id, document_hash FROM vectors "
-                                   "WHERE embedding_dim = ? AND rowid > ? ORDER BY rowid"
-                                 : "SELECT rowid, chunk_id, document_hash FROM vectors "
-                                   "WHERE embedding_dim = ? ORDER BY rowid";
+    static constexpr const char* kFastMetaAfter =
+        "SELECT rowid, chunk_id, document_hash FROM vectors "
+        "WHERE embedding_dim = ?1 AND rowid > ?2 ORDER BY rowid";
+    static constexpr const char* kFastMetaAll =
+        "SELECT rowid, chunk_id, document_hash FROM vectors "
+        "WHERE embedding_dim = ?1 ORDER BY rowid";
+    static constexpr const char* kLegacyMetaAfter =
+        "SELECT rowid, chunk_id, document_hash FROM vectors "
+        "WHERE (embedding_dim = ?1 OR ((embedding_dim IS NULL OR embedding_dim <= 0) "
+        "AND embedding IS NOT NULL AND LENGTH(embedding) > 0 AND LENGTH(embedding) = ?1 * 4)) "
+        "AND rowid > ?2 ORDER BY rowid";
+    static constexpr const char* kLegacyMetaAll =
+        "SELECT rowid, chunk_id, document_hash FROM vectors "
+        "WHERE (embedding_dim = ?1 OR ((embedding_dim IS NULL OR embedding_dim <= 0) "
+        "AND embedding IS NOT NULL AND LENGTH(embedding) > 0 AND LENGTH(embedding) = ?1 * 4)) "
+        "ORDER BY rowid";
+    const bool hasLegacy = hasLegacyEmbeddingDimRowsUnlocked();
+    const char* sql = hasLegacy ? (afterRowid ? kLegacyMetaAfter : kLegacyMetaAll)
+                                : (afterRowid ? kFastMetaAfter : kFastMetaAll);
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
         return false;
     }
@@ -993,6 +1081,10 @@ Result<void> SqliteVecBackend::Impl::rebuildVec0DimUnlocked(size_t dim) {
         return table_result;
     }
 
+    // Mark dirty/unready before clearing vec0 so any error mid-rebuild never leaves
+    // a cleared or partial table marked ready.
+    markVec0DimDirtyUnlocked(dim);
+
     const std::string delete_sql = "DELETE FROM \"" + vec0TableName(dim) + "\"";
     char* err_msg = nullptr;
     int rc = sqlite3_exec(db_, delete_sql.c_str(), nullptr, nullptr, &err_msg);
@@ -1014,22 +1106,29 @@ Result<void> SqliteVecBackend::Impl::rebuildVec0DimUnlocked(size_t dim) {
         return Error{ErrorCode::DatabaseError,
                      "Failed to prepare vec0 insert for dim " + std::to_string(dim)};
     }
+    detail::StmtFinalizeGuard finalizeInsert(insert_stmt);
 
-    const char* select_sql =
+    static constexpr const char* kFastSelectSql =
+        "SELECT rowid, embedding FROM vectors WHERE embedding_dim = ?1 ORDER BY rowid";
+    static constexpr const char* kLegacySelectSql =
         "SELECT rowid, embedding FROM vectors "
-        "WHERE (CASE WHEN embedding_dim IS NULL OR embedding_dim = 0 "
-        "THEN LENGTH(embedding) / 4 ELSE embedding_dim END) = ? ORDER BY rowid";
+        "WHERE (embedding_dim = ?1 OR ((embedding_dim IS NULL OR embedding_dim <= 0) "
+        "AND embedding IS NOT NULL AND LENGTH(embedding) > 0 AND LENGTH(embedding) = ?1 * 4)) "
+        "ORDER BY rowid";
+    const char* select_sql =
+        hasLegacyEmbeddingDimRowsUnlocked() ? kLegacySelectSql : kFastSelectSql;
     sqlite3_stmt* select_stmt = nullptr;
     rc = sqlite3_prepare_v2(db_, select_sql, -1, &select_stmt, nullptr);
     if (rc != SQLITE_OK) {
-        sqlite3_finalize(insert_stmt);
         return Error{ErrorCode::DatabaseError,
                      "Failed to prepare vec0 source scan for dim " + std::to_string(dim)};
     }
+    detail::StmtFinalizeGuard finalizeSelect(select_stmt);
 
     sqlite3_bind_int64(select_stmt, 1, static_cast<sqlite3_int64>(dim));
     size_t inserted_count = 0;
-    while (sqlite3_step(select_stmt) == SQLITE_ROW) {
+    int step_rc = SQLITE_OK;
+    while ((step_rc = sqlite3_step(select_stmt)) == SQLITE_ROW) {
         auto decoded = decodeVectorForDimRowUnlocked(select_stmt, dim);
         if (!decoded) {
             continue;
@@ -1047,8 +1146,6 @@ Result<void> SqliteVecBackend::Impl::rebuildVec0DimUnlocked(size_t dim) {
         rc = detail::stepWithRetry(insert_stmt);
         if (rc != SQLITE_DONE) {
             std::string err = sqlite3_errmsg(db_);
-            sqlite3_finalize(select_stmt);
-            sqlite3_finalize(insert_stmt);
             spdlog::warn("[vec0] Failed to populate aux table for dim {} rowid {}: {}", dim, rowid,
                          err);
             return Error{ErrorCode::DatabaseError, "Failed to populate vec0 table for dim " +
@@ -1058,8 +1155,12 @@ Result<void> SqliteVecBackend::Impl::rebuildVec0DimUnlocked(size_t dim) {
         sqlite3_reset(insert_stmt);
         sqlite3_clear_bindings(insert_stmt);
     }
-    sqlite3_finalize(select_stmt);
-    sqlite3_finalize(insert_stmt);
+    if (step_rc != SQLITE_DONE) {
+        std::string err = sqlite3_errmsg(db_);
+        spdlog::warn("[vec0] Source scan aborted for dim {} rc={}: {}", dim, step_rc, err);
+        return Error{ErrorCode::DatabaseError, "Failed to scan vectors for vec0 rebuild dim " +
+                                                   std::to_string(dim) + ": " + err};
+    }
 
     // Reconcile the startup covering-index upper bound to the exact count of valid searchable
     // vec0 rows (excluding any zero-norm, non-finite, or length-mismatched legacy BLOBs).
@@ -2287,7 +2388,18 @@ Result<std::vector<VectorRecord>> SqliteVecBackend::Impl::bruteForceSearchUnlock
     // Push bounded candidate sets into SQLite so idx_vectors_document_hash avoids a
     // full-table scan. Very large sets retain the in-memory filter fallback
     // when they exceed SQLite's bind-variable limit.
-    std::string sql = R"sql(
+    std::string sql = hasLegacyEmbeddingDimRowsUnlocked() ? R"sql(
+SELECT rowid, chunk_id, document_hash, embedding, embedding_dim, content,
+   start_offset, end_offset, metadata,
+   model_id, model_version, embedding_version, content_hash,
+   created_at, embedded_at, is_stale, level,
+   source_chunk_ids, parent_document_hash, child_document_hashes
+FROM vectors
+WHERE (embedding_dim = ?1
+   OR ((embedding_dim IS NULL OR embedding_dim <= 0)
+       AND embedding IS NOT NULL AND LENGTH(embedding) > 0 AND LENGTH(embedding) = ?1 * 4))
+)sql"
+                                                          : R"sql(
 SELECT rowid, chunk_id, document_hash, embedding, embedding_dim, content,
    start_offset, end_offset, metadata,
    model_id, model_version, embedding_version, content_hash,
@@ -2569,13 +2681,23 @@ Result<std::vector<int64_t>> SqliteVecBackend::Impl::lookupCandidateRowidsUnlock
 
     std::vector<std::string> orderedHashes(candidateHashes.begin(), candidateHashes.end());
     std::sort(orderedHashes.begin(), orderedHashes.end());
-    constexpr std::string_view sql = R"sql(
+    static constexpr std::string_view kFastSql = R"sql(
 SELECT rowid
 FROM vectors
 WHERE embedding_dim = ?1
   AND document_hash IN (SELECT value FROM json_each(?2))
 ORDER BY rowid
 )sql";
+    static constexpr std::string_view kLegacySql = R"sql(
+SELECT rowid
+FROM vectors
+WHERE (embedding_dim = ?1
+   OR ((embedding_dim IS NULL OR embedding_dim <= 0)
+       AND embedding IS NOT NULL AND LENGTH(embedding) > 0 AND LENGTH(embedding) = ?1 * 4))
+  AND document_hash IN (SELECT value FROM json_each(?2))
+ORDER BY rowid
+)sql";
+    const std::string_view sql = hasLegacyEmbeddingDimRowsUnlocked() ? kLegacySql : kFastSql;
 
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, sql.data(), static_cast<int>(sql.size()), &stmt, nullptr) !=

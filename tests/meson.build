@@ -2388,6 +2388,14 @@ if catch2_dep.found()
     'timeout': 60,
   }]
 
+  catch2_test_table += [{
+    'name': 'vector_sqlite_hardening',
+    'sources': files('unit/vector/sqlite_vec_hardening_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'vector', 'concurrency'],
+    'timeout': 60,
+  }]
+
 #Tokenizer Tests(Catch2) - HuggingFaceTokenizer WordPiece, Unigram, special token injection
 #Always - on : uses synthetic tokenizer.json files, no model downloads or sqlite - vec required.
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --

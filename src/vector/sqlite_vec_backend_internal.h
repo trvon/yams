@@ -386,9 +386,10 @@ namespace yams::vector {
 //     `finalizeBulkLoadUnlocked()` acquire `unique_lock(mutex_)` internally.
 //   - `initialized_` is published with release/acquire so `isInitialized()`
 //     never blocks on long-held `unique_lock` index builds.
-//   - `ensurePersistenceSchema()` is called internally while holding
-//     `unique_lock(mutex_)` (from `initialize()` / `createTables()`); the
-//     public forwarding entry point preserves its direct unlocked call contract.
+//   - `ensurePersistenceSchema()` acquires `unique_lock(mutex_)` and delegates
+//     to `ensurePersistenceSchemaUnlocked()`, which is called internally by
+//     `initialize()` and `createTables()` while already holding
+//     `unique_lock(mutex_)`.
 // ============================================================================
 
 class SqliteVecBackend::Impl {
@@ -512,6 +513,7 @@ public:
 
 private:
     // ---- Connection / transaction / statement helpers (sqlite_vec_schema_conn.cpp) ----
+    Result<void> ensurePersistenceSchemaUnlocked();
     Result<void> requireTransactionOwnerUnlocked(std::string_view operation) const;
     Result<void> checkpointWalUnlocked();
     void prepareStatements();
@@ -532,6 +534,7 @@ private:
     VectorRecord recordFromStatement(sqlite3_stmt* stmt) const;
 
     // ---- ANN / vec0 / Simeon PQ / exact search helpers (sqlite_vec_ann_index.cpp) ----
+    bool hasLegacyEmbeddingDimRowsUnlocked() const;
     Result<std::vector<size_t>> queryVectorDimsUnlocked();
     Result<void> ensureVec0TableUnlocked(size_t dim);
     std::optional<std::pair<size_t, std::vector<float>>>
