@@ -31,6 +31,8 @@ struct PluginTrust {
     static bool isTrustedPath(const std::filesystem::path& p,
                               const std::set<std::filesystem::path>& roots);
     static std::optional<std::filesystem::path> resolveByName(const std::string& name);
+    static std::optional<std::string>
+    findOnnxPlugin(const daemon::StatusResponse* daemonStatus = nullptr);
 };
 
 } // namespace yams::cli::doctor

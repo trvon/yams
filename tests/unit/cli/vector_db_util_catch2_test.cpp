@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 
+#include <yams/cli/doctor_checks.h>
 #include <yams/cli/vector_db_util.h>
 #include <yams/cli/yams_cli.h>
 #include <yams/daemon/components/ConfigResolver.h>
@@ -179,6 +180,267 @@ TEST_CASE("vecutil validateVecSchema flags non-vec0 doc_embeddings schema",
     CHECK(result.schemaValid);
     CHECK_FALSE(result.usesVec0);
     CHECK((result.ddl.find("CREATE TABLE doc_embeddings") != std::string::npos));
+}
+
+TEST_CASE("vecutil getModelDimensionFromMetadata delegates to unified dim_resolver",
+          "[cli][vecutil][onnx][catch2]") {
+    TempDb temp;
+    const auto modelDir = temp.dir / "models" / "custom-onnx-model";
+    fs::create_directories(modelDir);
+    yams::test::write_file(modelDir / "config.json", R"({"output_embedding_size": 512})");
+
+    CHECK(getModelDimensionFromMetadata(temp.dir, "custom-onnx-model") ==
+          std::optional<size_t>{512U});
+}
+
+TEST_CASE("vecutil getDimensionFromDb reads modern vectors table and BLOB length fallback",
+          "[cli][vecutil][catch2]") {
+    TempDb temp;
+
+    sqlite3* db = nullptr;
+    REQUIRE((sqlite3_open(temp.dbPath.string().c_str(), &db) == SQLITE_OK));
+    exec(db, R"sql(
+        CREATE TABLE vectors (
+            rowid INTEGER PRIMARY KEY,
+            chunk_id TEXT UNIQUE NOT NULL,
+            document_hash TEXT NOT NULL,
+            embedding BLOB,
+            embedding_dim INTEGER,
+            model_id TEXT
+        )
+    )sql");
+
+    SECTION("reads positive embedding_dim while skipping NULL/zero rows") {
+        exec(db, "INSERT INTO vectors (chunk_id, document_hash, embedding_dim, model_id) "
+                 "VALUES ('c0', 'd0', 0, 'simeon-default'), "
+                 "       ('c1', 'd1', 1024, 'simeon-config-v1:test')");
+        sqlite3_close(db);
+
+        CHECK(getDimensionFromDb(temp.dbPath) == std::optional<size_t>{1024U});
+    }
+
+    SECTION("falls back to LENGTH(embedding)/4 when embedding_dim is NULL") {
+        exec(db,
+             "INSERT INTO vectors (chunk_id, document_hash, embedding, embedding_dim, model_id) "
+             "VALUES ('c1', 'd1', zeroblob(3072), NULL, 'all-mpnet-base-v2')");
+        sqlite3_close(db);
+
+        CHECK(getDimensionFromDb(temp.dbPath) == std::optional<size_t>{768U});
+    }
+}
+
+TEST_CASE("vecutil validateVecSchema and checkVectorDb recognize modern V2 vectors schema",
+          "[cli][vecutil][vec0][catch2]") {
+    TempDb temp;
+
+    sqlite3* db = nullptr;
+    REQUIRE((sqlite3_open(temp.dbPath.string().c_str(), &db) == SQLITE_OK));
+    REQUIRE((sqlite3_vec_init(db, nullptr, nullptr) == SQLITE_OK));
+    exec(db, R"sql(
+        CREATE TABLE vectors (
+            rowid INTEGER PRIMARY KEY,
+            chunk_id TEXT UNIQUE NOT NULL,
+            document_hash TEXT NOT NULL,
+            embedding BLOB,
+            embedding_dim INTEGER,
+            model_id TEXT
+        )
+    )sql");
+    exec(db, "INSERT INTO vectors (chunk_id, document_hash, embedding, embedding_dim, model_id) "
+             "VALUES ('c1', 'd1', zeroblob(4096), 1024, 'simeon-config-v1:test')");
+
+    SECTION("vectors table without vec0 aux table is valid modern schema") {
+        sqlite3_close(db);
+
+        const auto validation = validateVecSchema(temp.dbPath);
+        CHECK(validation.exists);
+        CHECK(validation.vec0Available);
+        CHECK(validation.schemaValid);
+        CHECK(validation.dimension == std::optional<size_t>{1024U});
+
+        YamsCLI cli;
+        cli.setDataPath(temp.dir);
+        const auto check = yams::cli::doctor::checkVectorDb(&cli);
+        CHECK(check.exists);
+        CHECK(check.schemaValid);
+        CHECK(check.schemaType != "none");
+        CHECK(check.dimension == std::optional<size_t>{1024U});
+        CHECK(check.issues.empty());
+    }
+
+    SECTION("vectors table with vectors_1024_vec0 aux table reports usesVec0") {
+        exec(db, "CREATE VIRTUAL TABLE vectors_1024_vec0 USING vec0(embedding float[1024])");
+        sqlite3_close(db);
+
+        const auto validation = validateVecSchema(temp.dbPath);
+        CHECK(validation.exists);
+        CHECK(validation.schemaValid);
+        CHECK(validation.usesVec0);
+        CHECK(validation.dimension == std::optional<size_t>{1024U});
+    }
+}
+
+TEST_CASE("doctor::checkDimensions does not self-mask target dimension from existing DB",
+          "[cli][vecutil][doctor][catch2]") {
+    TempDb temp;
+
+    sqlite3* db = nullptr;
+    REQUIRE((sqlite3_open(temp.dbPath.string().c_str(), &db) == SQLITE_OK));
+    exec(db, R"sql(
+        CREATE TABLE vectors (
+            rowid INTEGER PRIMARY KEY,
+            chunk_id TEXT UNIQUE NOT NULL,
+            document_hash TEXT NOT NULL,
+            embedding BLOB,
+            embedding_dim INTEGER,
+            model_id TEXT
+        )
+    )sql");
+    exec(db,
+         "INSERT INTO vectors (chunk_id, document_hash, embedding, embedding_dim, model_id) "
+         "VALUES ('c1', 'd1', zeroblob(1536), 384, 'ABIModelProvider:all-MiniLM-L6-v2:v1.2:384')");
+    sqlite3_close(db);
+
+    const auto configPath = yams::test::write_file(temp.dir / "config.toml", R"toml(
+[embeddings]
+backend = "simeon"
+preferred_model = "simeon-default"
+embedding_dim = 1024
+)toml");
+    yams::test::ScopedEnvVar configPathEnv{"YAMS_CONFIG_PATH", configPath.string()};
+    yams::test::ScopedEnvVar configEnv{"YAMS_CONFIG", std::nullopt};
+    yams::test::ScopedEnvVar backendEnv{"YAMS_EMBED_BACKEND", std::nullopt};
+    yams::test::ScopedEnvVar modelEnv{"YAMS_PREFERRED_MODEL", std::nullopt};
+    yams::test::ScopedEnvVar dimEnv{"YAMS_EMBED_DIM", std::nullopt};
+
+    YamsCLI cli;
+    cli.setDataPath(temp.dir);
+
+    const auto result = yams::cli::doctor::checkDimensions(&cli, std::nullopt);
+    CHECK(result.dbReady);
+    CHECK(result.dbDimension == 384U);
+    CHECK(result.targetDimension == 1024U);
+    CHECK(result.backend == "simeon");
+    CHECK(result.spaceMismatch);
+    CHECK_FALSE(result.matches);
+}
+
+TEST_CASE("doctor::checkDimensions detects same-dim foreign space mismatch",
+          "[cli][vecutil][doctor][catch2]") {
+    TempDb temp;
+
+    sqlite3* db = nullptr;
+    REQUIRE((sqlite3_open(temp.dbPath.string().c_str(), &db) == SQLITE_OK));
+    exec(db, R"sql(
+        CREATE TABLE vectors (
+            rowid INTEGER PRIMARY KEY,
+            chunk_id TEXT UNIQUE NOT NULL,
+            document_hash TEXT NOT NULL,
+            embedding BLOB,
+            embedding_dim INTEGER,
+            model_id TEXT
+        )
+    )sql");
+    exec(db, "INSERT INTO vectors (chunk_id, document_hash, embedding, embedding_dim, model_id) "
+             "VALUES ('c1', 'd1', zeroblob(4096), 1024, "
+             "'ABIModelProvider:bge-large-en-v1.5:v1.2:1024')");
+    sqlite3_close(db);
+
+    const auto configPath = yams::test::write_file(temp.dir / "config.toml", R"toml(
+[embeddings]
+backend = "simeon"
+preferred_model = "simeon-default"
+embedding_dim = 1024
+)toml");
+    yams::test::ScopedEnvVar configPathEnv{"YAMS_CONFIG_PATH", configPath.string()};
+    yams::test::ScopedEnvVar configEnv{"YAMS_CONFIG", std::nullopt};
+    yams::test::ScopedEnvVar backendEnv{"YAMS_EMBED_BACKEND", std::nullopt};
+    yams::test::ScopedEnvVar modelEnv{"YAMS_PREFERRED_MODEL", std::nullopt};
+    yams::test::ScopedEnvVar dimEnv{"YAMS_EMBED_DIM", std::nullopt};
+
+    YamsCLI cli;
+    cli.setDataPath(temp.dir);
+
+    const auto result = yams::cli::doctor::checkDimensions(&cli, std::nullopt);
+    CHECK(result.dbReady);
+    CHECK(result.dbDimension == 1024U);
+    CHECK(result.targetDimension == 1024U);
+    CHECK(result.spaceMismatch);
+    CHECK(result.foreignEmbeddingSpace ==
+          std::optional<std::string>{"ABIModelProvider:bge-large-en-v1.5:v1.2:1024"});
+    CHECK_FALSE(result.matches);
+}
+
+TEST_CASE("vecutil detectForeignEmbeddingSpace handles NULL/empty, bare ONNX, mixed spaces, and "
+          "auto backend",
+          "[cli][vecutil][space][catch2]") {
+    TempDb temp;
+
+    sqlite3* db = nullptr;
+    REQUIRE((sqlite3_open(temp.dbPath.string().c_str(), &db) == SQLITE_OK));
+    exec(db, R"sql(
+        CREATE TABLE vectors (
+            rowid INTEGER PRIMARY KEY,
+            chunk_id TEXT UNIQUE NOT NULL,
+            document_hash TEXT NOT NULL,
+            embedding BLOB,
+            embedding_dim INTEGER,
+            model_id TEXT
+        );
+        CREATE INDEX idx_vectors_model ON vectors(model_id);
+    )sql");
+
+    SECTION("NULL and empty model_id rows return nullopt") {
+        exec(db, "INSERT INTO vectors (chunk_id, document_hash, embedding_dim, model_id) "
+                 "VALUES ('c1', 'd1', 1024, NULL), ('c2', 'd2', 1024, '')");
+        sqlite3_close(db);
+
+        CHECK_FALSE(
+            detectForeignEmbeddingSpace(temp.dbPath, "simeon", "simeon-default").has_value());
+        CHECK_FALSE(detectForeignEmbeddingSpace(temp.dbPath, "onnxruntime", "all-MiniLM-L6-v2")
+                        .has_value());
+    }
+
+    SECTION("bare ONNX model name matches exact preferredModel and flags different model") {
+        exec(db, "INSERT INTO vectors (chunk_id, document_hash, embedding_dim, model_id) "
+                 "VALUES ('c1', 'd1', 384, 'all-MiniLM-L6-v2')");
+        sqlite3_close(db);
+
+        CHECK_FALSE(detectForeignEmbeddingSpace(temp.dbPath, "onnxruntime", "all-MiniLM-L6-v2")
+                        .has_value());
+        CHECK(detectForeignEmbeddingSpace(temp.dbPath, "onnxruntime", "bge-small-en-v1.5") ==
+              std::optional<std::string>{"all-MiniLM-L6-v2"});
+        CHECK(detectForeignEmbeddingSpace(temp.dbPath, "simeon", "simeon-default") ==
+              std::optional<std::string>{"all-MiniLM-L6-v2"});
+    }
+
+    SECTION("mixed distinct model_id rows detect a lexicographically later foreign space") {
+        exec(db, "INSERT INTO vectors (chunk_id, document_hash, embedding_dim, model_id) "
+                 "VALUES ('c1', 'd1', 1024, 'simeon-config-v1:char_and_word:3-5:output=1024'), "
+                 "       ('c2', 'd2', 1024, 'z-foreign-onnx-model')");
+        sqlite3_close(db);
+
+        CHECK(detectForeignEmbeddingSpace(temp.dbPath, "simeon", "simeon-default") ==
+              std::optional<std::string>{"z-foreign-onnx-model"});
+    }
+
+    SECTION("mixed ONNX and Simeon rows detect Simeon space under onnxruntime") {
+        exec(db, "INSERT INTO vectors (chunk_id, document_hash, embedding_dim, model_id) "
+                 "VALUES ('c1', 'd1', 1024, 'ABIModelProvider:bge-large-en-v1.5:v1.2:1024'), "
+                 "       ('c2', 'd2', 1024, 'simeon-config-v1:char_and_word:3-5:output=1024')");
+        sqlite3_close(db);
+
+        CHECK(detectForeignEmbeddingSpace(temp.dbPath, "onnxruntime", "bge-large-en-v1.5") ==
+              std::optional<std::string>{"simeon-config-v1:char_and_word:3-5:output=1024"});
+    }
+
+    SECTION("backend=auto with empty preferredModel does not flag foreign space") {
+        exec(db, "INSERT INTO vectors (chunk_id, document_hash, embedding_dim, model_id) "
+                 "VALUES ('c1', 'd1', 1024, 'simeon-config-v1:char_and_word:3-5:output=1024')");
+        sqlite3_close(db);
+
+        CHECK_FALSE(detectForeignEmbeddingSpace(temp.dbPath, "auto", "").has_value());
+    }
 }
 
 } // namespace yams::cli::vecutil

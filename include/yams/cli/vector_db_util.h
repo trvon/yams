@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <yams/core/types.h>
 
 // Forward declarations
@@ -54,6 +55,25 @@ std::optional<size_t> getModelDimensionFromMetadata(const std::filesystem::path&
 /// @return Dimension if recognized, nullopt otherwise
 std::optional<size_t> getModelDimensionHeuristic(const std::string& modelName);
 
+/// Normalize an embedding backend label from config or daemon status into canonical
+/// names ("simeon", "onnxruntime", "auto", "daemon", etc.).
+std::string normalizeEmbeddingBackend(std::string_view raw);
+
+/// Return true if a stored vectors.model_id or model name belongs to the Simeon embedding space.
+bool isSimeonSpaceIdentity(std::string_view identity);
+
+/// Return true if a stored vectors.model_id is compatible with the given ONNX model name.
+bool modelSpaceMatchesOnnxModel(std::string_view storedModelId, std::string_view modelName);
+
+/// Discover the first installed ONNX model under <dataDir>/models/*/model.onnx (sorted).
+std::optional<std::string> discoverFirstOnnxModel(const std::filesystem::path& dataDir);
+
+/// Read-only probe of vectors.db for any stored vectors.model_id incompatible with the
+/// active backend and preferred model (catches same-dimension different-space mismatches).
+std::optional<std::string> detectForeignEmbeddingSpace(const std::filesystem::path& dbPath,
+                                                       const std::string& backend,
+                                                       const std::string& preferredModel);
+
 // ============================================================================
 // Vec0 Module and Schema Validation
 // ============================================================================
@@ -62,9 +82,10 @@ std::optional<size_t> getModelDimensionHeuristic(const std::string& modelName);
 struct SchemaValidation {
     bool exists{false};              // Does the DB file exist?
     bool vec0Available{false};       // Is vec0 module loaded?
-    bool schemaValid{false};         // Is doc_embeddings table valid?
-    bool usesVec0{false};            // Does schema use vec0 virtual table?
-    std::optional<size_t> dimension; // Extracted dimension from schema
+    bool schemaValid{false};         // Is vectors (V2+) or doc_embeddings (V1) schema valid?
+    bool usesVec0{false};            // Does schema have a vec0 virtual table?
+    bool hasVectorsTable{false};     // Modern V2+ `vectors` table present?
+    std::optional<size_t> dimension; // Extracted dimension from schema/data
     std::string ddl;                 // Raw DDL for debugging
     std::string error;               // Error message if any
 };
