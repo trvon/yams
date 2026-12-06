@@ -170,8 +170,9 @@ private:
 
     static fs::path resolveConfigPath() { return yams::config::get_config_path(); }
 
-    static void toml_write(std::ostream& file,
-                           const yams::config::ConfigMigrator::ConfigMap& config) {
+    static void
+    toml_write(std::ostream& file,
+               const std::map<std::string, std::map<std::string, std::string>>& config) {
         // Basic TOML writer (order not preserved; comments lost)
         for (const auto& [section, kv] : config) {
             file << "[" << section << "]\n";

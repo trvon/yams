@@ -1911,7 +1911,7 @@ void appendStringTimingStats(std::map<std::string, std::vector<int64_t>>& dest, 
 }
 
 void appendStatusTimingStats(std::map<std::string, std::vector<int64_t>>& dest,
-                             const yams::common::OrderedStringMap<size_t>& stats, int64_t wallUs) {
+                             const std::map<std::string, size_t>& stats, int64_t wallUs) {
     auto it = stats.find("phase_dispatch_total_us");
     if (it == stats.end()) {
         return;

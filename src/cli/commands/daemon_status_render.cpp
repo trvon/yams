@@ -915,7 +915,7 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
          ""});
     {
         auto count = [&](std::string_view key) -> uint64_t {
-            auto it = status.requestCounts.find(key);
+            auto it = status.requestCounts.find(std::string(key));
             return it != status.requestCounts.end() ? it->second : 0ULL;
         };
         const uint64_t mslEnabled = count("status_diag_msl_enabled");
@@ -1756,7 +1756,7 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
 
     {
         auto getCount = [&](std::string_view key) -> uint64_t {
-            auto it = status.requestCounts.find(key);
+            auto it = status.requestCounts.find(std::string(key));
             return it == status.requestCounts.end() ? 0ULL : it->second;
         };
         const auto contentExtractorCount = getCount("content_extractors_loaded");
