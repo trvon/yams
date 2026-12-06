@@ -4,6 +4,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include <yams/common/transparent_hash.h>
 #include <yams/core/types.h>
 
 namespace yams::config {
@@ -28,6 +29,9 @@ struct MigrationEntry {
 
 class ConfigMigrator {
 public:
+    using ConfigSection = yams::common::OrderedStringMap<std::string>;
+    using ConfigMap = yams::common::OrderedStringMap<ConfigSection>;
+
     ConfigMigrator() = default;
     ~ConfigMigrator() = default;
 
@@ -37,25 +41,20 @@ public:
     Result<void> createDefaultLatestConfig(const std::filesystem::path& configPath);
     Result<void> validateLatestConfig(const std::filesystem::path& configPath);
     static std::vector<MigrationEntry> getV1ToLatestMigrationMap();
-    static std::map<std::string, std::map<std::string, std::string>> getLatestConfigDefaults();
-    static std::map<std::string, std::map<std::string, std::string>> getLatestAdditiveDefaults();
+    static ConfigMap getLatestConfigDefaults();
+    static ConfigMap getLatestAdditiveDefaults();
 
     Result<std::vector<std::string>>
     updateLatestSchemaAdditive(const std::filesystem::path& configPath, bool makeBackup = true,
                                bool dryRun = false);
 
-    Result<std::map<std::string, std::map<std::string, std::string>>>
-    parseTomlConfig(const std::filesystem::path& path);
+    Result<ConfigMap> parseTomlConfig(const std::filesystem::path& path);
 
 private:
-    Result<void>
-    writeTomlConfig(const std::filesystem::path& path,
-                    const std::map<std::string, std::map<std::string, std::string>>& config,
-                    const ConfigVersion& version);
+    Result<void> writeTomlConfig(const std::filesystem::path& path, const ConfigMap& config,
+                                 const ConfigVersion& version);
     Result<std::filesystem::path> createBackup(const std::filesystem::path& configPath);
-    std::map<std::string, std::map<std::string, std::string>>
-    mergeConfigs(const std::map<std::string, std::map<std::string, std::string>>& oldConfig,
-                 const std::map<std::string, std::map<std::string, std::string>>& newDefaults);
+    ConfigMap mergeConfigs(const ConfigMap& oldConfig, const ConfigMap& newDefaults);
     void logMigration(const std::string& action, const std::string& details);
 };
 

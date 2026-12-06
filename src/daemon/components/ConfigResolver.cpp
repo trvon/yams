@@ -1428,7 +1428,7 @@ TuningConfig ConfigResolver::applyRuntimeTuning(const ConfigSections& sections,
     }
 
     const auto findSection = [&](std::string_view name) -> const ConfigSection* {
-        auto it = sections.find(std::string(name));
+        auto it = sections.find(name);
         return it == sections.end() ? nullptr : &it->second;
     };
     const auto noteSource = [&](std::string_view sectionName, std::string_view key) {
@@ -1440,7 +1440,7 @@ TuningConfig ConfigResolver::applyRuntimeTuning(const ConfigSections& sections,
         if (!section) {
             return nullptr;
         }
-        auto it = section->find(std::string(key));
+        auto it = section->find(key);
         return it == section->end() ? nullptr : &it->second;
     };
     const auto parseUnsigned = [&](const ConfigSection* section, std::string_view sectionName,
@@ -2247,7 +2247,7 @@ bool ConfigResolver::applyMemorySync(const ConfigSections& sections, DaemonConfi
         policy.syncIntervalMs = *interval;
     }
     const auto applyLimit = [&](std::string_view key, std::size_t& target) {
-        const auto it = section->second.find(std::string(key));
+        const auto it = section->second.find(key);
         if (it == section->second.end()) {
             return true;
         }

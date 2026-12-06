@@ -11,6 +11,7 @@
 #include <vector>
 
 // pi-lens-ignore: fatal error
+#include <yams/common/transparent_hash.h>
 #include <yams/daemon/components/TuningConfig.h>
 #include <yams/topology/topology_artifacts.h>
 #include <yams/vector/document_chunker.h>
@@ -74,8 +75,8 @@ struct ResolvedEmbeddingConfig {
  */
 class ConfigResolver {
 public:
-    using ConfigSection = std::map<std::string, std::string>;
-    using ConfigSections = std::map<std::string, ConfigSection>;
+    using ConfigSection = yams::common::OrderedStringMap<std::string>;
+    using ConfigSections = yams::common::OrderedStringMap<ConfigSection>;
 
     struct EmbeddingSelectionPolicy {
         enum class Strategy { Ranked, IntroHeadings };

@@ -634,6 +634,38 @@ TEST_CASE("Database: Statement cache", "[unit][metadata][database]") {
 
         // Statement won't be returned to cache since it was released
     }
+
+    SECTION("CachedStatement move construction and assignment return replaced statement to cache") {
+        {
+            auto s1Res = db.prepareCached("SELECT 1");
+            auto s2Res = db.prepareCached("SELECT 2");
+            REQUIRE(s1Res.has_value());
+            REQUIRE(s2Res.has_value());
+
+            CachedStatement moved(std::move(s1Res).value());
+            // Move-assigning s2 over moved returns "SELECT 1" to the cache immediately.
+            moved = std::move(s2Res).value();
+
+            auto statsMid = db.getStatementCacheStats();
+            CHECK(statsMid.currentSize == 1);
+
+            auto stepRes = moved->step();
+            REQUIRE(stepRes.has_value());
+            CHECK(stepRes.value());
+            CHECK(moved->getInt(0) == 2);
+        }
+
+        // Both statements are now back in the cache and reusable as cache hits.
+        auto statsEnd = db.getStatementCacheStats();
+        CHECK(statsEnd.currentSize == 2);
+
+        auto hit1 = db.prepareCached("SELECT 1");
+        auto hit2 = db.prepareCached("SELECT 2");
+        REQUIRE(hit1.has_value());
+        REQUIRE(hit2.has_value());
+        auto statsAfterHits = db.getStatementCacheStats();
+        CHECK(statsAfterHits.hits == 2);
+    }
 }
 
 TEST_CASE("Database: operations after close return errors", "[unit][metadata][database]") {

@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 #include <boost/asio/awaitable.hpp>
+#include <yams/common/transparent_hash.h>
 #include <yams/core/types.h>
 
 namespace yams::mcp {
@@ -1773,7 +1774,7 @@ private:
 class ToolRegistry {
 public:
     using AsyncHandlerMap =
-        std::unordered_map<std::string, std::function<boost::asio::awaitable<json>(const json&)>>;
+        yams::common::StringHashMap<std::function<boost::asio::awaitable<json>(const json&)>>;
 
     ToolRegistry() {
         handlers_.reserve(32); // Pre-allocate for performance
@@ -1837,9 +1838,7 @@ public:
                          std::function<boost::asio::awaitable<json>(const json&)> handler,
                          json schema = {}, std::string description = {}, std::string title = {},
                          std::optional<ToolAnnotation> annotations = std::nullopt) {
-        const std::string key(name);
-
-        if (auto it = handlers_.find(key); it != handlers_.end()) {
+        if (auto it = handlers_.find(name); it != handlers_.end()) {
             // Tool already registered: keep handler map current and patch descriptor metadata.
             it->second = std::move(handler);
 
@@ -1866,7 +1865,7 @@ public:
             return;
         }
 
-        auto [it, inserted] = handlers_.emplace(key, std::move(handler));
+        auto [it, inserted] = handlers_.emplace(std::string(name), std::move(handler));
         if (inserted) {
             descriptors_.push_back({it->first, std::move(schema), std::move(description),
                                     std::move(title), std::move(annotations)});
@@ -1895,12 +1894,10 @@ public:
         }
     }
 
-    bool hasTool(std::string_view name) const {
-        return handlers_.find(std::string(name)) != handlers_.end();
-    }
+    bool hasTool(std::string_view name) const { return handlers_.contains(name); }
 
     boost::asio::awaitable<json> callTool(std::string_view name, const json& arguments) {
-        if (auto it = handlers_.find(std::string(name)); it != handlers_.end()) {
+        if (auto it = handlers_.find(name); it != handlers_.end()) {
             co_return co_await it->second(arguments);
         }
         co_return detail::makeErrorResponse(std::string("Unknown tool: ") + std::string(name));

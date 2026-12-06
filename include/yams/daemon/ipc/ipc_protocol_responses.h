@@ -1,6 +1,7 @@
 #pragma once
 
 // pi-lens-ignore: fatal error
+#include <yams/common/transparent_hash.h>
 #include <yams/daemon/ipc/ipc_protocol_common.h>
 
 namespace yams::daemon {
@@ -199,7 +200,7 @@ struct StatusResponse {
         std::uint32_t concurrencyLimit{0};
     };
     SearchMetrics searchMetrics{};
-    std::map<std::string, size_t> requestCounts;
+    yams::common::OrderedStringMap<size_t> requestCounts;
 
     // Readiness state tracking (new fields)
     std::map<std::string, bool> readinessStates; // Subsystem -> ready

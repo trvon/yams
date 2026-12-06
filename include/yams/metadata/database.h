@@ -1,6 +1,5 @@
 #pragma once
 
-#include "yams/core/types.h"
 #include <sqlite3.h>
 #include <chrono>
 #include <functional>
@@ -13,7 +12,10 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+#include <yams/common/transparent_hash.h>
+#include <yams/core/types.h>
 
 namespace yams::metadata {
 
@@ -178,6 +180,8 @@ private:
     Result<void> bindHelper(int) { return {}; }
 };
 
+class Database;
+
 /**
  * @brief RAII wrapper for cached statement access
  *
@@ -187,30 +191,15 @@ private:
 class CachedStatement {
 public:
     CachedStatement() = default;
-    CachedStatement(Statement&& stmt, std::function<void(Statement&&)> returnFunc)
-        : stmt_(std::move(stmt)), returnFunc_(std::move(returnFunc)) {}
-    ~CachedStatement() {
-        if (returnFunc_ && stmt_.columnCount() >= 0) { // Check if stmt is valid
-            returnFunc_(std::move(stmt_));
-        }
-    }
+    CachedStatement(Statement&& stmt, Database* owner, std::string sql) noexcept
+        : stmt_(std::move(stmt)), owner_(owner), sql_(std::move(sql)) {}
+    ~CachedStatement();
 
     // Move-only
     CachedStatement(CachedStatement&& other) noexcept
-        : stmt_(std::move(other.stmt_)), returnFunc_(std::move(other.returnFunc_)) {
-        other.returnFunc_ = nullptr;
-    }
-    CachedStatement& operator=(CachedStatement&& other) noexcept {
-        if (this != &other) {
-            if (returnFunc_ && stmt_.columnCount() >= 0) {
-                returnFunc_(std::move(stmt_));
-            }
-            stmt_ = std::move(other.stmt_);
-            returnFunc_ = std::move(other.returnFunc_);
-            other.returnFunc_ = nullptr;
-        }
-        return *this;
-    }
+        : stmt_(std::move(other.stmt_)), owner_(std::exchange(other.owner_, nullptr)),
+          sql_(std::move(other.sql_)) {}
+    CachedStatement& operator=(CachedStatement&& other) noexcept;
     CachedStatement(const CachedStatement&) = delete;
     CachedStatement& operator=(const CachedStatement&) = delete;
 
@@ -223,13 +212,15 @@ public:
      * @brief Release ownership - statement won't be returned to cache
      */
     Statement release() {
-        returnFunc_ = nullptr;
+        owner_ = nullptr;
+        sql_.clear();
         return std::move(stmt_);
     }
 
 private:
     Statement stmt_;
-    std::function<void(Statement&&)> returnFunc_;
+    Database* owner_ = nullptr;
+    std::string sql_;
 };
 
 /**
@@ -439,10 +430,11 @@ private:
 
     // Statement cache for prepared statement reuse
     // Key: SQL string, Value: prepared Statement ready for reuse
-    // Protected by cacheMutex_ for thread-safety (CachedStatement::returnFunc_ may be
+    // Protected by cacheMutex_ for thread-safety (CachedStatement destructor may be
     // called from different threads when statements outlive their connection's scope)
+    friend class CachedStatement;
     mutable std::mutex cacheMutex_;
-    std::unordered_map<std::string, Statement> statementCache_;
+    yams::common::StringHashMap<Statement> statementCache_;
     mutable size_t cacheHits_{0};
     mutable size_t cacheMisses_{0};
     mutable size_t uncachedPrepares_{0};
@@ -453,8 +445,26 @@ private:
     /**
      * @brief Return a statement to the cache after use
      */
-    void returnToCache(const std::string& sql, Statement&& stmt);
+    void returnToCache(std::string sql, Statement&& stmt);
 };
+
+inline CachedStatement::~CachedStatement() {
+    if (owner_ != nullptr && stmt_.columnCount() >= 0) { // Check if stmt is valid
+        owner_->returnToCache(std::move(sql_), std::move(stmt_));
+    }
+}
+
+inline CachedStatement& CachedStatement::operator=(CachedStatement&& other) noexcept {
+    if (this != &other) {
+        if (owner_ != nullptr && stmt_.columnCount() >= 0) {
+            owner_->returnToCache(std::move(sql_), std::move(stmt_));
+        }
+        stmt_ = std::move(other.stmt_);
+        owner_ = std::exchange(other.owner_, nullptr);
+        sql_ = std::move(other.sql_);
+    }
+    return *this;
+}
 
 /**
  * @brief Query builder for constructing SQL queries

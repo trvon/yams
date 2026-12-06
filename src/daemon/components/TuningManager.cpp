@@ -18,6 +18,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/use_future.hpp>
+#include <yams/core/cpp23_features.hpp>
 #include <yams/daemon/components/InternalEventBus.h>
 
 #include <yams/daemon/components/ResourceGovernor.h>
@@ -38,7 +39,7 @@ namespace yams::daemon {
 
 namespace {
 std::atomic<uint8_t> gPostIngestScaleTestMode{
-    static_cast<uint8_t>(TuningManager::PostIngestScaleTestMode::Normal)};
+    yams::features::to_underlying(TuningManager::PostIngestScaleTestMode::Normal)};
 
 // Active tuning manager used by static wakeup notifications.
 std::atomic<TuningManager*> gActiveTuningManager{nullptr};
@@ -443,7 +444,7 @@ int32_t TuningManager::testing_computeContentionBudgetAdjustment(
 }
 
 void TuningManager::testing_setPostIngestScaleTestMode(PostIngestScaleTestMode mode) {
-    gPostIngestScaleTestMode.store(static_cast<uint8_t>(mode), std::memory_order_relaxed);
+    gPostIngestScaleTestMode.store(yams::features::to_underlying(mode), std::memory_order_relaxed);
 }
 
 TuningManager::PostIngestScaleTestMode TuningManager::testing_postIngestScaleTestMode() {
@@ -963,7 +964,7 @@ void TuningManager::tunePostIngestConcurrency(ResourceGovernor& governor,
                 refreshLimiterMax(pq->titleLimiter(), budget.title);
 
                 // Propagate governor pressure to limiters before reading
-                const auto pressureLevel = static_cast<uint8_t>(govSnap.level);
+                const auto pressureLevel = yams::features::to_underlying(govSnap.level);
                 auto applyPressureToLimiter = [pressureLevel](GradientLimiter* lim) {
                     if (lim)
                         lim->applyPressure(pressureLevel);
@@ -1195,7 +1196,7 @@ void TuningManager::tunePostIngestConcurrency(ResourceGovernor& governor,
                 embedTarget = stageTargets[5];
             }
 
-            const auto currentPressure = static_cast<uint8_t>(govSnap.level);
+            const auto currentPressure = yams::features::to_underlying(govSnap.level);
             if (currentPressure < previousPressureLevel_) {
                 // Pressure dropped — clear all DynamicCaps to let base budget through
                 TuneAdvisor::beginDynamicCapWrite();

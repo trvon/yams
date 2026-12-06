@@ -31,7 +31,7 @@ std::string formatLocalTime(std::time_t t, const char* format) {
 
 constexpr int kLatestConfigVersion = 3;
 
-using ConfigMap = std::map<std::string, std::map<std::string, std::string>>;
+using ConfigMap = ConfigMigrator::ConfigMap;
 
 void mergeMissingValues(ConfigMap& target, const ConfigMap& source,
                         std::vector<std::string>* addedKeys = nullptr) {
@@ -159,7 +159,7 @@ Result<void> ConfigMigrator::migrateToLatest(const fs::path& configPath, bool cr
     }
 
     // Parse existing config if it exists
-    std::map<std::string, std::map<std::string, std::string>> oldConfig;
+    ConfigMap oldConfig;
     if (fs::exists(configPath)) {
         auto parseResult = parseTomlConfig(configPath);
         if (!parseResult) {
@@ -168,7 +168,7 @@ Result<void> ConfigMigrator::migrateToLatest(const fs::path& configPath, bool cr
         oldConfig = parseResult.value();
     }
 
-    std::map<std::string, std::map<std::string, std::string>> mergedConfig;
+    ConfigMap mergedConfig;
     if (sourceVersion <= 1) {
         // v1 -> latest: apply legacy key mappings onto latest defaults.
         auto latestDefaults = getLatestConfigDefaults();
@@ -234,8 +234,7 @@ Result<void> ConfigMigrator::createDefaultLatestConfig(const fs::path& configPat
     return writeTomlConfig(configPath, latestDefaults, latest);
 }
 
-std::map<std::string, std::map<std::string, std::string>>
-ConfigMigrator::getLatestAdditiveDefaults() {
+ConfigMigrator::ConfigMap ConfigMigrator::getLatestAdditiveDefaults() {
     // No post-v3 additive keys yet; keep this hook for future additive migrations.
     return {};
 }
@@ -305,8 +304,7 @@ std::vector<MigrationEntry> ConfigMigrator::getV1ToLatestMigrationMap() {
     };
 }
 
-std::map<std::string, std::map<std::string, std::string>>
-ConfigMigrator::getLatestConfigDefaults() {
+ConfigMigrator::ConfigMap ConfigMigrator::getLatestConfigDefaults() {
     auto now = std::chrono::system_clock::now();
     auto time_t = std::chrono::system_clock::to_time_t(now);
     std::stringstream ss;
@@ -699,9 +697,8 @@ ConfigMigrator::getLatestConfigDefaults() {
             {"downloader.proxy", {{"url", ""}}}};
 }
 
-Result<std::map<std::string, std::map<std::string, std::string>>>
-ConfigMigrator::parseTomlConfig(const fs::path& path) {
-    std::map<std::string, std::map<std::string, std::string>> config;
+Result<ConfigMigrator::ConfigMap> ConfigMigrator::parseTomlConfig(const fs::path& path) {
+    ConfigMap config;
     std::ifstream file(path);
     if (!file) {
         return Error{ErrorCode::FileNotFound, "Cannot open config file: " + path.string()};
@@ -760,9 +757,8 @@ ConfigMigrator::parseTomlConfig(const fs::path& path) {
     return config;
 }
 
-Result<void> ConfigMigrator::writeTomlConfig(
-    const fs::path& path, const std::map<std::string, std::map<std::string, std::string>>& config,
-    const ConfigVersion& version) {
+Result<void> ConfigMigrator::writeTomlConfig(const fs::path& path, const ConfigMap& config,
+                                             const ConfigVersion& version) {
     std::ofstream file(path);
     if (!file) {
         return Error{ErrorCode::WriteError, "Cannot write to config file: " + path.string()};
@@ -883,9 +879,8 @@ Result<fs::path> ConfigMigrator::createBackup(const fs::path& configPath) {
     }
 }
 
-std::map<std::string, std::map<std::string, std::string>> ConfigMigrator::mergeConfigs(
-    const std::map<std::string, std::map<std::string, std::string>>& oldConfig,
-    const std::map<std::string, std::map<std::string, std::string>>& newDefaults) {
+ConfigMigrator::ConfigMap ConfigMigrator::mergeConfigs(const ConfigMap& oldConfig,
+                                                       const ConfigMap& newDefaults) {
     auto merged = newDefaults;
     auto migrationMap = getV1ToLatestMigrationMap();
 

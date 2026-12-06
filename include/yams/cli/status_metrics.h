@@ -24,7 +24,7 @@ struct DaemonRepairState {
 inline DaemonRepairState extractRepairState(const daemon::StatusResponse& status) {
     DaemonRepairState state;
     auto findCount = [&](std::string_view key) -> const std::size_t* {
-        auto entry = status.requestCounts.find(std::string(key));
+        auto entry = status.requestCounts.find(key);
         return entry != status.requestCounts.end() ? &entry->second : nullptr;
     };
     if (const auto* value = findCount(daemon::metrics::kRepairInProgress)) {
@@ -53,7 +53,7 @@ struct DaemonStoragePressure {
 inline DaemonStoragePressure extractStoragePressure(const daemon::StatusResponse& status) {
     DaemonStoragePressure pressure;
     auto findCount = [&](std::string_view key) -> const std::size_t* {
-        const auto entry = status.requestCounts.find(std::string(key));
+        const auto entry = status.requestCounts.find(key);
         return entry != status.requestCounts.end() ? &entry->second : nullptr;
     };
     auto readUint64 = [&](std::string_view lowKey,
@@ -104,7 +104,7 @@ effectiveSearchMetrics(const daemon::StatusResponse& status) {
     auto metrics = status.searchMetrics;
 
     auto findCount = [&](std::string_view key) -> const std::size_t* {
-        auto it = status.requestCounts.find(std::string(key));
+        auto it = status.requestCounts.find(key);
         return it != status.requestCounts.end() ? &it->second : nullptr;
     };
 

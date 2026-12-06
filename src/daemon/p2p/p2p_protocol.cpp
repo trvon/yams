@@ -724,7 +724,7 @@ Result<PeerTrustDecision> InMemoryPeerTrustStore::verifyOrPin(std::string_view n
     }
     const auto& normalizedPin = normalized.value();
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto found = pins_.find(std::string(nodeId));
+    const auto found = pins_.find(nodeId);
     const std::optional<std::string> existing =
         found == pins_.end() ? std::nullopt : std::optional<std::string>{found->second};
     auto decision = evaluatePeerPin(existing, normalizedPin, allowFirstContact);
@@ -732,9 +732,9 @@ Result<PeerTrustDecision> InMemoryPeerTrustStore::verifyOrPin(std::string_view n
         return decision.error();
     }
     if (decision.value().firstContactPinned) {
-        pins_.emplace(nodeId, normalizedPin);
+        pins_.emplace(std::string(nodeId), normalizedPin);
     } else {
-        decision.value().pinnedByOperator = operatorPinnedNodes_.contains(std::string(nodeId));
+        decision.value().pinnedByOperator = operatorPinnedNodes_.contains(nodeId);
     }
     return decision;
 }
@@ -749,7 +749,7 @@ Result<void> InMemoryPeerTrustStore::enrollOperatorPeer(std::string_view nodeId,
         return normalized.error();
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto found = pins_.find(std::string(nodeId));
+    const auto found = pins_.find(nodeId);
     if (found != pins_.end() && found->second != normalized.value()) {
         return Error{ErrorCode::Unauthorized, "P2P peer pin replacement requires explicit removal"};
     }
@@ -760,7 +760,7 @@ Result<void> InMemoryPeerTrustStore::enrollOperatorPeer(std::string_view nodeId,
 
 std::optional<std::string> InMemoryPeerTrustStore::pinnedPin(std::string_view nodeId) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto found = pins_.find(std::string(nodeId));
+    const auto found = pins_.find(nodeId);
     return found == pins_.end() ? std::optional<std::string>{}
                                 : std::optional<std::string>{found->second};
 }

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -1434,9 +1435,10 @@ private:
     //   - acquire_ms: pool connection acquisition latency
     //   - query_ms: function execution latency on the acquired connection
     //   - total_ms: attempt total latency
-    template <typename T>
-    Result<T> executeQueryOnPool(ConnectionPool& pool, std::string_view route,
-                                 const std::function<Result<T>(Database&)>& func) {
+    template <typename T, typename Fn>
+    requires std::invocable<Fn&, Database&> &&
+             std::convertible_to<std::invoke_result_t<Fn&, Database&>, Result<T>>
+    Result<T> executeQueryOnPool(ConnectionPool& pool, std::string_view route, Fn&& func) {
         // Retry lock errors with exponential backoff.
         // IMPORTANT: std::this_thread::sleep_for() blocks the calling worker thread,
         // so aggressive retries cause system-wide starvation when all WorkCoordinator
@@ -1496,7 +1498,7 @@ private:
 
                 const auto queryStart = std::chrono::steady_clock::now();
                 try {
-                    result = func(**conn);
+                    result = std::invoke(func, **conn);
                 } catch (const std::exception& e) {
                     result = Error{ErrorCode::DatabaseError, e.what()};
                 }
@@ -1589,35 +1591,41 @@ private:
         return Error{ErrorCode::DatabaseError, "executeQueryOnPool: unexpected retry loop exit"};
     }
 
-    template <typename T>
-    Result<T> executeReadQuery(const std::function<Result<T>(Database&)>& func) {
+    template <typename T, typename Fn>
+    requires std::invocable<Fn&, Database&> &&
+             std::convertible_to<std::invoke_result_t<Fn&, Database&>, Result<T>>
+    Result<T> executeReadQuery(Fn&& func) {
         ConnectionPool& readPool = (readPool_ != nullptr) ? *readPool_ : pool_;
         if (current_metadata_op().empty()) {
             MetadataOpScope opScope("read_query");
-            return executeQueryOnPool<T>(readPool, "read", func);
+            return executeQueryOnPool<T>(readPool, "read", std::forward<Fn>(func));
         }
-        return executeQueryOnPool<T>(readPool, "read", func);
+        return executeQueryOnPool<T>(readPool, "read", std::forward<Fn>(func));
     }
 
     // An untagged write is named after its calling method, so pool waits, traces and timeout
     // holder lists say which repository operation queued for the single write connection.
-    template <typename T>
-    Result<T> executeWriteQuery(const std::function<Result<T>(Database&)>& func,
+    template <typename T, typename Fn>
+    requires std::invocable<Fn&, Database&> &&
+             std::convertible_to<std::invoke_result_t<Fn&, Database&>, Result<T>>
+    Result<T> executeWriteQuery(Fn&& func,
                                 std::source_location caller = std::source_location::current()) {
         ensureCountersInitialized();
         if (current_metadata_op().empty()) {
             MetadataOpScope opScope(caller.function_name());
-            return executeQueryOnPool<T>(pool_, "write", func);
+            return executeQueryOnPool<T>(pool_, "write", std::forward<Fn>(func));
         }
-        return executeQueryOnPool<T>(pool_, "write", func);
+        return executeQueryOnPool<T>(pool_, "write", std::forward<Fn>(func));
     }
 
     /// Best-effort write: single attempt with no retries. If the database is locked,
     /// the operation is dropped rather than blocking the calling thread. Used for
     /// non-critical telemetry like feedback events where write contention would
     /// otherwise starve worker threads under concurrent load.
-    template <typename T>
-    Result<T> executeBestEffortWrite(const std::function<Result<T>(Database&)>& func) {
+    template <typename T, typename Fn>
+    requires std::invocable<Fn&, Database&> &&
+             std::convertible_to<std::invoke_result_t<Fn&, Database&>, Result<T>>
+    Result<T> executeBestEffortWrite(Fn&& func) {
         const bool hasExistingOp = !current_metadata_op().empty();
         std::string_view prevOp{};
         if (!hasExistingOp) {
@@ -1647,7 +1655,7 @@ private:
 
         Result<T> result;
         try {
-            result = func(**conn);
+            result = std::invoke(func, **conn);
         } catch (const std::exception& e) {
             result = Error{ErrorCode::DatabaseError, e.what()};
         }
@@ -1675,10 +1683,12 @@ private:
         return Error{result.error()};
     }
 
-    template <typename T>
-    Result<T> executeQuery(std::function<Result<T>(Database&)> func,
+    template <typename T, typename Fn>
+    requires std::invocable<Fn&, Database&> &&
+             std::convertible_to<std::invoke_result_t<Fn&, Database&>, Result<T>>
+    Result<T> executeQuery(Fn&& func,
                            std::source_location caller = std::source_location::current()) {
-        return executeWriteQuery<T>(std::move(func), caller);
+        return executeWriteQuery<T>(std::forward<Fn>(func), caller);
     }
 };
 
