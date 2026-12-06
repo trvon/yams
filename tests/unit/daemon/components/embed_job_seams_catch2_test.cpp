@@ -61,7 +61,7 @@ void requirePerDocContiguity(const std::vector<PlannedChunk>& chunks) {
 
 } // namespace
 
-TEST_CASE("EmbedJobChunkPlanner passes through prepared chunks without mutating const inputs",
+TEST_CASE("EmbedJobChunkPlanner moves prepared chunks and releases source payload per doc",
           "[unit][daemon][embedding][seams][catch2]") {
     InternalEventBus::EmbedPreparedDoc prepared;
     prepared.hash = "hash-prep-0";
@@ -72,7 +72,7 @@ TEST_CASE("EmbedJobChunkPlanner passes through prepared chunks without mutating 
     std::vector<EmbedJobDocument> docs = {
         {"hash-prep-0", "", "prep.txt", "/prep.txt", "text/plain"},
     };
-    const std::vector<const InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {&prepared};
+    const std::vector<InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {&prepared};
 
     ConfigResolver::EmbeddingSelectionPolicy selection;
     selection.mode = ConfigResolver::EmbeddingSelectionPolicy::Mode::Budgeted;
@@ -98,9 +98,9 @@ TEST_CASE("EmbedJobChunkPlanner passes through prepared chunks without mutating 
     CHECK(outcome.docPreviews[0].size() == 1000u);
     CHECK(outcome.docPreviews[0] == longFirst.substr(0, 1000));
 
-    // Const input prepared payload was copied, not moved from.
-    CHECK(prepared.chunks[0].chunkId == "prep-c0");
-    CHECK(prepared.chunks[0].content == longFirst);
+    // Prepared source chunks were moved out and released immediately to cap peak RSS.
+    CHECK(prepared.chunks.empty());
+    CHECK(prepared.chunks.capacity() == 0u);
 }
 
 TEST_CASE("EmbedJobChunkPlanner clears raw doc.text after chunking and preserves selection modes",
@@ -115,7 +115,7 @@ TEST_CASE("EmbedJobChunkPlanner clears raw doc.text after chunking and preserves
         std::vector<EmbedJobDocument> docs = {
             {"hash-full", body, "doc.md", "/doc.md", "text/markdown"},
         };
-        const std::vector<const InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {nullptr};
+        const std::vector<InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {nullptr};
 
         ConfigResolver::EmbeddingSelectionPolicy selection;
         selection.mode = Mode::Full;
@@ -136,7 +136,7 @@ TEST_CASE("EmbedJobChunkPlanner clears raw doc.text after chunking and preserves
         std::vector<EmbedJobDocument> docs = {
             {"hash-budget", body, "doc.md", "/doc.md", "text/markdown"},
         };
-        const std::vector<const InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {nullptr};
+        const std::vector<InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {nullptr};
 
         ConfigResolver::EmbeddingSelectionPolicy selection;
         selection.mode = Mode::Budgeted;
@@ -157,7 +157,7 @@ TEST_CASE("EmbedJobChunkPlanner clears raw doc.text after chunking and preserves
         std::vector<EmbedJobDocument> docs = {
             {"hash-intro", body, "doc.md", "/doc.md", "text/markdown"},
         };
-        const std::vector<const InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {nullptr};
+        const std::vector<InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {nullptr};
 
         ConfigResolver::EmbeddingSelectionPolicy selection;
         selection.mode = Mode::Budgeted;
@@ -178,7 +178,7 @@ TEST_CASE("EmbedJobChunkPlanner clears raw doc.text after chunking and preserves
         std::vector<EmbedJobDocument> docs = {
             {"hash-adapt", body, "doc.md", "/doc.md", "text/markdown"},
         };
-        const std::vector<const InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {nullptr};
+        const std::vector<InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {nullptr};
 
         ConfigResolver::EmbeddingSelectionPolicy selection;
         selection.mode = Mode::Adaptive;
@@ -199,24 +199,26 @@ TEST_CASE("EmbedJobChunkPlanner preserves per-docIdx contiguity across mixed mul
     using Mode = ConfigResolver::EmbeddingSelectionPolicy::Mode;
     using Strategy = ConfigResolver::EmbeddingSelectionPolicy::Strategy;
 
-    InternalEventBus::EmbedPreparedDoc prep0;
-    prep0.hash = "h0";
-    prep0.chunks = {{"h0-c0", "prep zero chunk a", 0, 17}, {"h0-c1", "prep zero chunk b", 17, 34}};
-
-    InternalEventBus::EmbedPreparedDoc prep2;
-    prep2.hash = "h2";
-    prep2.chunks = {{"h2-c0", "prep two chunk a", 0, 16}, {"h2-c1", "prep two chunk b", 16, 32}};
-
     for (const auto mode : {Mode::Full, Mode::Budgeted, Mode::Adaptive}) {
         for (const auto strategy : {Strategy::Ranked, Strategy::IntroHeadings}) {
+            InternalEventBus::EmbedPreparedDoc prep0;
+            prep0.hash = "h0";
+            prep0.chunks = {{"h0-c0", "prep zero chunk a", 0, 17},
+                            {"h0-c1", "prep zero chunk b", 17, 34}};
+
+            InternalEventBus::EmbedPreparedDoc prep2;
+            prep2.hash = "h2";
+            prep2.chunks = {{"h2-c0", "prep two chunk a", 0, 16},
+                            {"h2-c1", "prep two chunk b", 16, 32}};
+
             std::vector<EmbedJobDocument> docs = {
                 {"h0", "", "d0.txt", "/d0.txt", "text/plain"},
                 {"h1", makeStructuredText('a'), "d1.md", "/d1.md", "text/markdown"},
                 {"h2", "", "d2.txt", "/d2.txt", "text/plain"},
                 {"h3", makeStructuredText('f'), "d3.md", "/d3.md", "text/markdown"},
             };
-            const std::vector<const InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {
-                &prep0, nullptr, &prep2, nullptr};
+            const std::vector<InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {&prep0, nullptr,
+                                                                                   &prep2, nullptr};
 
             ConfigResolver::EmbeddingSelectionPolicy selection;
             selection.mode = mode;
@@ -227,6 +229,8 @@ TEST_CASE("EmbedJobChunkPlanner preserves per-docIdx contiguity across mixed mul
             const auto outcome =
                 planEmbedJobChunks(docs, preparedPtrs, fixedSizePolicy(), selection);
             CHECK_FALSE(outcome.aborted);
+            CHECK(prep0.chunks.empty());
+            CHECK(prep2.chunks.empty());
             CHECK(docs[1].text.empty());
             CHECK(docs[3].text.empty());
             requirePerDocContiguity(outcome.allChunks);
@@ -261,8 +265,7 @@ TEST_CASE("EmbedJobChunkPlanner honors abort predicate mid-chunking for cancel a
             {"h-a", textA, "a.txt", "/a.txt", "text/plain"},
             {"h-b", textB, "b.txt", "/b.txt", "text/plain"},
         };
-        const std::vector<const InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {nullptr,
-                                                                                     nullptr};
+        const std::vector<InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {nullptr, nullptr};
         int checks = 0;
 
         const auto outcome = planEmbedJobChunks(
@@ -284,8 +287,7 @@ TEST_CASE("EmbedJobChunkPlanner honors abort predicate mid-chunking for cancel a
             {"h-a", textA, "a.txt", "/a.txt", "text/plain"},
             {"h-b", textB, "b.txt", "/b.txt", "text/plain"},
         };
-        const std::vector<const InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {nullptr,
-                                                                                     nullptr};
+        const std::vector<InternalEventBus::EmbedPreparedDoc*> preparedPtrs = {nullptr, nullptr};
         int checks = 0;
 
         const auto outcome = planEmbedJobChunks(docs, preparedPtrs, fixedSizePolicy(), {},
@@ -538,7 +540,7 @@ TEST_CASE("EmbedResultFlusher flush failure propagates error without corrupting 
 TEST_CASE("EmbedJobChunkPlanner handles empty input slice cleanly",
           "[unit][daemon][embedding][seams][catch2]") {
     std::vector<EmbedJobDocument> docs;
-    std::vector<const InternalEventBus::EmbedPreparedDoc*> preparedPtrs;
+    std::vector<InternalEventBus::EmbedPreparedDoc*> preparedPtrs;
     const auto outcome = planEmbedJobChunks(docs, preparedPtrs, fixedSizePolicy(), {});
     CHECK_FALSE(outcome.aborted);
     CHECK_FALSE(outcome.cancelled);

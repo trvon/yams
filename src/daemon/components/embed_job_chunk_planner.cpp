@@ -65,7 +65,7 @@ bool looksLikeHeading(const std::string& text) {
 
 ChunkPlanOutcome
 EmbedJobChunkPlanner::plan(std::span<EmbedJobDocument> docsToEmbed,
-                           std::span<const InternalEventBus::EmbedPreparedDoc* const> preparedDocs,
+                           std::span<InternalEventBus::EmbedPreparedDoc* const> preparedDocs,
                            const ConfigResolver::EmbeddingChunkingPolicy& chunkPolicy,
                            const ConfigResolver::EmbeddingSelectionPolicy& selectionPolicy,
                            const std::function<ChunkPlanAbortReason()>& checkAbort) {
@@ -80,9 +80,10 @@ EmbedJobChunkPlanner::plan(std::span<EmbedJobDocument> docsToEmbed,
     outcome.docPreviews.resize(docsToEmbed.size());
 
     // Pre-fill previews + chunks from prepared payload when available.
-    // Copy chunk fields explicitly from const prepared input so preparedDocs stays const-clean.
+    // Move chunk fields out and immediately release each prepared doc's chunk vector so large
+    // post-ingest payloads do not retain two copies before planning completes.
     for (std::size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
-        const auto* pd = preparedDocs[docIdx];
+        auto* pd = preparedDocs[docIdx];
         if (!pd) {
             continue;
         }
@@ -92,11 +93,12 @@ EmbedJobChunkPlanner::plan(std::span<EmbedJobDocument> docsToEmbed,
             outcome.docPreviews[docIdx].clear();
         }
 
-        for (const auto& c : pd->chunks) {
+        for (auto& c : pd->chunks) {
             outcome.totalChunkChars += static_cast<std::uint64_t>(c.content.size());
-            outcome.allChunks.push_back(
-                {docIdx, c.chunkId, c.content, c.startOffset, c.endOffset, true});
+            outcome.allChunks.push_back({docIdx, std::move(c.chunkId), std::move(c.content),
+                                         c.startOffset, c.endOffset, true});
         }
+        decltype(pd->chunks){}.swap(pd->chunks);
     }
 
     const bool needChunker =

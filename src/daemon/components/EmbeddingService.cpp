@@ -2170,7 +2170,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         semanticSourceDocuments.reserve(job.hashes.size());
 
         // Phase 2: optional prepared payload from post-ingest.
-        std::vector<const InternalEventBus::EmbedPreparedDoc*> preparedDocPtr;
+        std::vector<InternalEventBus::EmbedPreparedDoc*> preparedDocPtr;
         preparedDocPtr.reserve(job.hashes.size());
 
         std::vector<std::string> skippedGatherHashes;
@@ -2372,8 +2372,8 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         auto& allChunks = plan.allChunks;
         spdlog::debug("EmbeddingService: chunked {} documents into {} chunks", docsToEmbed.size(),
                       plan.preSelectionChunkCount);
-        // Host-side retained bytes for this job. Prepared payload has been released after
-        // copying into allChunks; provider workspace is not observable here and is deliberately
+        // Host-side retained bytes for this job. Prepared payload has been moved into
+        // allChunks and released; provider workspace is not observable here and is deliberately
         // not estimated as if it were.
         spdlog::debug("EmbeddingService: job={} retained host_bytes={} prepared_bytes={}", jobTag,
                       embed::chunkPayloadBytes(allChunks),
@@ -2590,6 +2590,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                 return;
             }
 
+            documentBoundaryFailed = true;
             countedFailureDocs += 1;
             failed_.fetch_add(1, std::memory_order_relaxed);
             enqueueAttemptRepairStatusUpdate(std::vector<std::string>{rollback.docHash},
@@ -2963,7 +2964,8 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         }
 
         logPoolState("job_end");
-        finishMonitor("completed", "embedding job completed");
+        finishMonitor(documentBoundaryFailed ? "failed" : "completed",
+                      documentBoundaryFailed ? "embedding job failed" : "embedding job completed");
 
         spdlog::debug("EmbeddingService: batch complete (succeeded={}, skipped={}, failed={})",
                       successCount, skipped, failedGather + (docsToEmbed.size() - successCount));

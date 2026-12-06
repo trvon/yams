@@ -1898,4 +1898,61 @@ TEST_CASE_METHOD(ServiceDerivationFixture,
           monitor->totalDocs);
 }
 
+TEST_CASE_METHOD(ServiceDerivationFixture,
+                 "Document-at-a-time per-document failure marks monitor phase failed",
+                 "[daemon][embedding][embed-accounting]") {
+    const std::string second(64, 'c');
+    metadata::DocumentInfo doc;
+    doc.sha256Hash = second;
+    doc.filePath = "/second-doc-at-a-time.txt";
+    doc.fileName = "second-doc-at-a-time.txt";
+    doc.mimeType = "text/plain";
+    auto id = repo->insertDocument(doc);
+    REQUIRE(id);
+    metadata::BatchContentEntry entry;
+    entry.documentId = id.value();
+    entry.contentText = "Second unprepared document that succeeds after first document fails.";
+    entry.title = doc.fileName;
+    entry.mimeType = doc.mimeType;
+    entry.extractionMethod = "test";
+    REQUIRE(repo->batchInsertContentAndIndex({entry}));
+
+    // Unprepared job (preparedDocs empty) executes in documentAtATime mode.
+    InternalEventBus::EmbedJob job;
+    job.hashes = {hash, second};
+    job.modelName = "test-model";
+    job.skipExisting = false;
+    job.updateSemanticGraph = false;
+    auto monitor = std::make_shared<InternalEventBus::EmbedJobMonitor>();
+    job.monitor = monitor;
+
+    // First document fails both batch and single-item fallback -> markDocumentFailed().
+    // Second document succeeds cleanly.
+    int batchCall = 0;
+    provider->customBatch =
+        [&](const std::vector<std::string>& texts) -> Result<std::vector<std::vector<float>>> {
+        ++batchCall;
+        if (batchCall == 1) {
+            provider->fail = true;
+            return Error{ErrorCode::InternalError, "doc 0 inference failure"};
+        }
+        provider->fail = false;
+        return std::vector<std::vector<float>>(texts.size(), std::vector<float>(64, 0.25f));
+    };
+
+    writer->start();
+    runner = std::async(std::launch::async, [this] { io.run(); });
+    EmbeddingServiceTimingTestAccess::process(*service, std::move(job));
+    provider->customBatch = {};
+    REQUIRE(writer->flush(5s));
+
+    CHECK(service->failed() == 1u);
+    CHECK(service->processed() == 1u);
+    CHECK(monitor->done);
+    CHECK(monitor->phase == "failed");
+    CHECK(monitor->succeededDocs == 1u);
+    CHECK(monitor->failedDocs == 1u);
+    CHECK(monitor->processedDocs == 2u);
+}
+
 } // namespace yams::daemon

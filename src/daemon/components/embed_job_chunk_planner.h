@@ -63,12 +63,13 @@ public:
     ///
     /// - `docsToEmbed`: mutable slice; unprepared docs have their `text` swapped out after
     ///   chunking succeeds to cap peak RSS.
-    /// - `preparedDocs`: read-only pointers parallel to `docsToEmbed` (`nullptr` when unprepared).
-    ///   Const-correct copy semantics are preserved for prepared chunks.
+    /// - `preparedDocs`: mutable pointers parallel to `docsToEmbed` (`nullptr` when unprepared).
+    ///   Prepared chunks are moved out into `ChunkPlanOutcome::allChunks` and each doc's chunk
+    ///   vector is swapped empty immediately to avoid retaining two payload copies.
     /// - `checkAbort`: optional predicate invoked before chunking each unprepared doc.
     [[nodiscard]] static ChunkPlanOutcome
     plan(std::span<EmbedJobDocument> docsToEmbed,
-         std::span<const InternalEventBus::EmbedPreparedDoc* const> preparedDocs,
+         std::span<InternalEventBus::EmbedPreparedDoc* const> preparedDocs,
          const ConfigResolver::EmbeddingChunkingPolicy& chunkPolicy,
          const ConfigResolver::EmbeddingSelectionPolicy& selectionPolicy,
          const std::function<ChunkPlanAbortReason()>& checkAbort = {});
@@ -77,7 +78,7 @@ public:
 /// Convenience entry point forwarding to `EmbedJobChunkPlanner::plan`.
 [[nodiscard]] inline ChunkPlanOutcome
 planEmbedJobChunks(std::span<EmbedJobDocument> docsToEmbed,
-                   std::span<const InternalEventBus::EmbedPreparedDoc* const> preparedDocs,
+                   std::span<InternalEventBus::EmbedPreparedDoc* const> preparedDocs,
                    const ConfigResolver::EmbeddingChunkingPolicy& chunkPolicy,
                    const ConfigResolver::EmbeddingSelectionPolicy& selectionPolicy,
                    const std::function<ChunkPlanAbortReason()>& checkAbort = {}) {
