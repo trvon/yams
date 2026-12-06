@@ -37,6 +37,8 @@ option('libcxx-hardening', type: 'combo', choices: ['none', 'fast', 'extensive',
 # from the same choice.
 option('enable-tsan', type: 'boolean', value: false, description: 'Mirror of b_sanitize=thread for third_party/symspell (set by setup.sh)')
 option('enable-asan', type: 'boolean', value: false, description: 'Mirror of b_sanitize=address for third_party/symspell (set by setup.sh)')
+option('enable-ubsan', type: 'boolean', value: false, deprecated: true, description: 'Deprecated no-op: select UBSAN with -Db_sanitize=undefined')
+option('enable-modules', type: 'boolean', value: false, deprecated: true, description: 'Deprecated no-op: C++20 modules support was removed')
 
 option('enable-re2', type: 'feature', value: 'auto', description: 'Use Google RE2 regex engine for grep (10-50x faster than std::regex; auto-detect)')
 
