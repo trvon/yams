@@ -843,6 +843,22 @@ MetadataRepository::MetadataRepository(ConnectionPool& pool, ConnectionPool* rea
         const bool hasDepth = columns.count("path_depth") > 0;
         hasPathIndexing_ = hasPrefix && hasReverse && hasHash && hasParent && hasDepth;
         hasExpiresAt_ = columns.count("expires_at") > 0;
+        if (hasExpiresAt_) {
+            const auto nowSec = std::chrono::duration_cast<std::chrono::seconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+            if (auto expStmt =
+                    db.prepare("SELECT MIN(expires_at) FROM documents WHERE expires_at > ?");
+                expStmt) {
+                if (expStmt.value().bind(1, nowSec)) {
+                    if (auto stepped = expStmt.value().step();
+                        stepped && stepped.value() && !expStmt.value().isNull(0)) {
+                        nextExpiryEpoch_.store(expStmt.value().getInt64(0),
+                                               std::memory_order_release);
+                    }
+                }
+            }
+        }
         if (auto paths = db.tableExists("document_path_heads"); paths)
             hasDocumentPaths_ = paths.value();
 
@@ -3474,6 +3490,148 @@ void MetadataRepository::signalCorpusStatsStale() {
     }
 }
 
+void MetadataRepository::bumpChangeSequence(uint64_t delta) const {
+    if (delta == 0) {
+        return;
+    }
+    // seq_cst pairs with addChangeListener()'s seq_cst store of changeListenerCount_ + caller's
+    // seq_cst load of metadataChangeCounter_ (Dekker protocol) to prevent lost wakeups.
+    const uint64_t nextSeq =
+        metadataChangeCounter_.fetch_add(delta, std::memory_order_seq_cst) + delta;
+    if (changeListenerCount_.load(std::memory_order_seq_cst) == 0) {
+        return;
+    }
+    std::vector<std::function<void(uint64_t)>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(changeListenersMutex_);
+        snapshot.reserve(changeListeners_.size());
+        for (const auto& [id, cb] : changeListeners_) {
+            (void)id;
+            if (cb) {
+                snapshot.push_back(cb);
+            }
+        }
+    }
+    for (const auto& cb : snapshot) {
+        try {
+            cb(nextSeq);
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
+    }
+}
+
+uint64_t MetadataRepository::addChangeListener(std::function<void(uint64_t)> callback) {
+    if (!callback) {
+        return 0;
+    }
+    const uint64_t id = nextChangeListenerId_.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(changeListenersMutex_);
+    changeListeners_.emplace(id, std::move(callback));
+    changeListenerCount_.store(changeListeners_.size(), std::memory_order_seq_cst);
+    return id;
+}
+
+void MetadataRepository::removeChangeListener(uint64_t listenerId) {
+    if (listenerId == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(changeListenersMutex_);
+    if (changeListeners_.erase(listenerId) > 0) {
+        changeListenerCount_.store(changeListeners_.size(), std::memory_order_seq_cst);
+    }
+}
+
+int64_t MetadataRepository::getNextExpiryEpoch() const {
+    return nextExpiryEpoch_.load(std::memory_order_acquire);
+}
+
+void MetadataRepository::noteDocumentExpiry(
+    const std::optional<std::chrono::sys_seconds>& expiresAt) const {
+    if (!expiresAt.has_value()) {
+        return;
+    }
+    const int64_t expEpoch = expiresAt->time_since_epoch().count();
+    if (expEpoch <= 0) {
+        return;
+    }
+    // Serialize with refreshNextExpiryEpochLocked() so a concurrent SQLite MIN(expires_at)
+    // snapshot refresh cannot clobber a newly committed earlier expiry. Only taken when a
+    // document actually has a TTL, keeping normal non-TTL inserts lock-free.
+    std::lock_guard<std::mutex> lock(nextExpiryRefreshMutex_);
+    const int64_t current = nextExpiryEpoch_.load(std::memory_order_acquire);
+    if (current == 0 || expEpoch < current) {
+        nextExpiryEpoch_.store(expEpoch, std::memory_order_release);
+    }
+}
+
+bool MetadataRepository::hasElapsedExpiry() const {
+    const int64_t nextExp = nextExpiryEpoch_.load(std::memory_order_acquire);
+    if (nextExp <= 0) {
+        return false;
+    }
+    const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+    return nowEpoch >= nextExp;
+}
+
+void MetadataRepository::refreshNextExpiryEpochLocked(int64_t nowEpoch) {
+    if (!hasExpiresAt_) {
+        nextExpiryEpoch_.store(0, std::memory_order_release);
+        return;
+    }
+    auto nextRes = executeReadQuery<int64_t>([nowEpoch](Database& db) -> Result<int64_t> {
+        YAMS_TRY_UNWRAP(
+            stmt, db.prepareCached("SELECT MIN(expires_at) FROM documents WHERE expires_at > ?"));
+        YAMS_TRY(stmt->bind(1, nowEpoch));
+        YAMS_TRY_UNWRAP(hasRow, stmt->step());
+        if (!hasRow || stmt->isNull(0)) {
+            return int64_t{0};
+        }
+        return stmt->getInt64(0);
+    });
+    if (nextRes) {
+        nextExpiryEpoch_.store(nextRes.value(), std::memory_order_release);
+    } else {
+        // Retry on next read instead of silently disarming expiry invalidation.
+        nextExpiryEpoch_.store(nowEpoch, std::memory_order_release);
+    }
+}
+
+std::optional<uint64_t> MetadataRepository::tryGetChangeSequence() const {
+    if (hasElapsedExpiry()) {
+        return std::nullopt;
+    }
+    return metadataChangeCounter_.load(std::memory_order_seq_cst);
+}
+
+uint64_t MetadataRepository::getChangeSequence() {
+    const int64_t nextExp = nextExpiryEpoch_.load(std::memory_order_acquire);
+    if (nextExp > 0) {
+        const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
+        if (nowEpoch >= nextExp) {
+            bool expired = false;
+            {
+                std::lock_guard<std::mutex> lock(nextExpiryRefreshMutex_);
+                const int64_t lockedNext = nextExpiryEpoch_.load(std::memory_order_acquire);
+                if (lockedNext > 0 && nowEpoch >= lockedNext) {
+                    // Refresh nextExpiryEpoch_ BEFORE notifying listeners so woken waiters do not
+                    // observe a stale elapsed expiry and stampede into SQLite.
+                    refreshNextExpiryEpochLocked(nowEpoch);
+                    expired = true;
+                }
+            }
+            if (expired) {
+                // Invoke change listeners strictly outside nextExpiryRefreshMutex_.
+                bumpChangeSequence(1);
+            }
+        }
+    }
+    return metadataChangeCounter_.load(std::memory_order_seq_cst);
+}
+
 // -----------------------------------------------------------------------------
 // SymSpell fuzzy search (SQLite-backed, incremental)
 // -----------------------------------------------------------------------------
@@ -4987,6 +5145,7 @@ Result<int64_t> MetadataRepository::deleteDocumentsBySessionId(const std::string
         return count;
     });
     if (res && res.value() > 0) {
+        bumpChangeSequence(1);
         invalidateQueryCache();
     }
     return res;

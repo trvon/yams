@@ -307,6 +307,10 @@ public:
         uint64_t totalCount_ = 0;
         std::string queryInfo_;
         std::map<std::string, std::string> listStats_;
+        uint64_t changeSeq_ = 0;
+        std::string etag_;
+        bool unchanged_ = false;
+        bool timedOut_ = false;
     };
 
     // Streaming response handler for grep

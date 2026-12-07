@@ -53,9 +53,14 @@ struct AddOptions {
     bool waitForProcessing{false}; // Wait for text extraction to complete before returning
     int waitTimeoutSeconds{30};    // Max seconds to wait for extraction (0 = no timeout)
 
-    // Scratchpad / TTL / CAS options
+    // Scratchpad / TTL / CAS / integrity / lease-cap options
     std::optional<int64_t> ttlSeconds;
     std::optional<std::string> expectHash;
+    bool immutable{false};
+    std::vector<std::string> lockMetaKeys;
+    uint32_t maxActiveLeases{0};
+    std::string leasePrefix;
+    std::map<std::string, std::string> leaseMetadataFilters;
 };
 
 namespace detail {

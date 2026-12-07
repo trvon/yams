@@ -366,3 +366,421 @@ TEST_CASE("MetadataRepository: batch/session deletes purge FTS5 and invalidate s
     std::error_code ec;
     std::filesystem::remove(dbPath, ec);
 }
+
+TEST_CASE("MetadataRepository: getChangeSequence advances on mutations and TTL expiry",
+          "[metadata][cache][etag][catch2]") {
+    const auto dbPath = tempDbPath("change_seq_test");
+    ConnectionPoolConfig cfg;
+    cfg.minConnections = 1;
+    cfg.maxConnections = 2;
+    ConnectionPool pool(dbPath.string(), cfg);
+    REQUIRE(pool.initialize().has_value());
+
+    MetadataRepository repo(pool);
+    const uint64_t seq0 = repo.getChangeSequence();
+
+    auto doc = mk("/seq/item.txt", "seq_hash_1");
+    auto idRes = repo.insertDocument(doc);
+    REQUIRE(idRes.has_value());
+    doc.id = idRes.value();
+    const uint64_t seq1 = repo.getChangeSequence();
+    CHECK(seq1 > seq0);
+
+    // Unchanged reads do not advance sequence.
+    CHECK(repo.getChangeSequence() == seq1);
+
+    REQUIRE(repo.setMetadata(doc.id, "owner", MetadataValue("agent-1")).has_value());
+    const uint64_t seq2 = repo.getChangeSequence();
+    CHECK(seq2 > seq1);
+
+    doc.fileSize = 256;
+    REQUIRE(repo.updateDocument(doc).has_value());
+    const uint64_t seq3 = repo.getChangeSequence();
+    CHECK(seq3 > seq2);
+
+    // Insert a document expiring in 2 seconds; once wall clock crosses expires_at,
+    // getChangeSequence() must advance without any explicit write.
+    auto ttlDoc = mk("/seq/ephemeral.txt", "seq_hash_ttl");
+    const auto nowSec = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+    ttlDoc.expiresAt = nowSec + std::chrono::seconds(2);
+    REQUIRE(repo.insertDocument(ttlDoc).has_value());
+    REQUIRE(std::chrono::system_clock::now() < *ttlDoc.expiresAt);
+    const uint64_t seqBeforeExpiry = repo.getChangeSequence();
+    CHECK(seqBeforeExpiry > seq3);
+
+    std::this_thread::sleep_until(*ttlDoc.expiresAt + std::chrono::milliseconds(100));
+    const uint64_t seqAfterExpiry = repo.getChangeSequence();
+    CHECK(seqAfterExpiry > seqBeforeExpiry);
+    // Stable again after expiry is accounted for.
+    CHECK(repo.getChangeSequence() == seqAfterExpiry);
+
+    // Session bulk delete must also advance the change sequence.
+    auto sessDoc = mk("/seq/session_item.txt", "seq_hash_sess");
+    auto sessIdRes = repo.insertDocument(sessDoc);
+    REQUIRE(sessIdRes.has_value());
+    REQUIRE(
+        repo.setMetadata(sessIdRes.value(), "session_id", MetadataValue("sess-seq")).has_value());
+    const uint64_t seqBeforeSessDel = repo.getChangeSequence();
+    auto sessDeleted = repo.deleteDocumentsBySessionId("sess-seq");
+    REQUIRE(sessDeleted.has_value());
+    CHECK(sessDeleted.value() == 1);
+    const uint64_t seqAfterSessDel = repo.getChangeSequence();
+    CHECK(seqAfterSessDel > seqBeforeSessDel);
+
+    REQUIRE(repo.deleteDocument(doc.id).has_value());
+    CHECK(repo.getChangeSequence() > seqAfterSessDel);
+
+    pool.shutdown();
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
+}
+
+TEST_CASE("MetadataRepository: change listeners fire outside lock and support unsubscribe",
+          "[metadata][cache][wait][catch2]") {
+    const auto dbPath = tempDbPath("change_listener_test");
+    ConnectionPoolConfig cfg;
+    cfg.minConnections = 1;
+    cfg.maxConnections = 2;
+    ConnectionPool pool(dbPath.string(), cfg);
+    REQUIRE(pool.initialize().has_value());
+
+    MetadataRepository repo(pool);
+    std::vector<uint64_t> seen;
+    uint64_t selfRemoveId = 0;
+    std::atomic<int> selfRemoveCalls{0};
+
+    const uint64_t watchId = repo.addChangeListener([&](uint64_t seq) { seen.push_back(seq); });
+    REQUIRE(watchId != 0);
+
+    // Re-entrant removal from inside callback must not deadlock (callbacks run outside lock).
+    selfRemoveId = repo.addChangeListener([&](uint64_t) {
+        selfRemoveCalls.fetch_add(1, std::memory_order_relaxed);
+        repo.removeChangeListener(selfRemoveId);
+    });
+    REQUIRE(selfRemoveId != 0);
+
+    auto doc = mk("/wait/item.txt", "wait_hash_1");
+    auto idRes = repo.insertDocument(doc);
+    REQUIRE(idRes.has_value());
+    REQUIRE(seen.size() == 1);
+    CHECK(seen.back() == repo.getChangeSequence());
+    CHECK(selfRemoveCalls.load() == 1);
+
+    REQUIRE(repo.setMetadata(idRes.value(), "status", MetadataValue("open")).has_value());
+    REQUIRE(seen.size() == 2);
+    CHECK(seen[1] > seen[0]);
+    CHECK(selfRemoveCalls.load() == 1); // Already unsubscribed itself
+
+    // Next expiry epoch tracks TTL docs.
+    CHECK(repo.getNextExpiryEpoch() == 0);
+    auto ttlDoc = mk("/wait/lease.txt", "wait_hash_ttl");
+    const auto futureExp =
+        std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()) +
+        std::chrono::seconds(30);
+    ttlDoc.expiresAt = futureExp;
+    REQUIRE(repo.insertDocument(ttlDoc).has_value());
+    CHECK(repo.getNextExpiryEpoch() ==
+          std::chrono::duration_cast<std::chrono::seconds>(futureExp.time_since_epoch()).count());
+    REQUIRE(seen.size() == 3);
+
+    repo.removeChangeListener(watchId);
+    REQUIRE(repo.deleteDocument(idRes.value()).has_value());
+    CHECK(seen.size() == 3); // No further callbacks after removeChangeListener
+
+    pool.shutdown();
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
+}
+
+TEST_CASE("MetadataRepository: TTL expiry listener does not deadlock and concurrent register/bump "
+          "is TSAN-clean",
+          "[metadata][cache][wait][tsan][catch2]") {
+    const auto dbPath = tempDbPath("change_listener_stress");
+    ConnectionPoolConfig cfg;
+    cfg.minConnections = 1;
+    cfg.maxConnections = 4;
+    ConnectionPool pool(dbPath.string(), cfg);
+    REQUIRE(pool.initialize().has_value());
+
+    MetadataRepository repo(pool);
+
+    // 1. Re-entrant getChangeSequence() inside listener triggered by TTL expiry must not deadlock
+    //    on nextExpiryRefreshMutex_.
+    std::atomic<uint64_t> expiryObservedSeq{0};
+    const uint64_t expListenerId = repo.addChangeListener([&](uint64_t seq) {
+        // Re-entering getChangeSequence() here would deadlock if bumpChangeSequence ran under
+        // nextExpiryRefreshMutex_.
+        const uint64_t inside = repo.getChangeSequence();
+        if (inside >= seq) {
+            expiryObservedSeq.store(inside, std::memory_order_release);
+        }
+    });
+    auto ttlDoc = mk("/wait/exp_reentrant.txt", "wait_exp_reentrant_hash");
+    ttlDoc.expiresAt = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()) +
+                       std::chrono::seconds(2);
+    REQUIRE(repo.insertDocument(ttlDoc).has_value());
+    const uint64_t beforeExp = repo.getChangeSequence();
+    std::this_thread::sleep_until(*ttlDoc.expiresAt + std::chrono::milliseconds(100));
+    CHECK_FALSE(repo.tryGetChangeSequence().has_value());
+    const uint64_t afterExp = repo.getChangeSequence();
+    CHECK(afterExp > beforeExp);
+    CHECK(expiryObservedSeq.load(std::memory_order_acquire) >= afterExp);
+    CHECK(repo.tryGetChangeSequence().has_value());
+    repo.removeChangeListener(expListenerId);
+
+    // 2. Concurrent writers + listener churn (TSAN race & Dekker coverage).
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> callbacks{0};
+    std::thread listenerThread([&]() {
+        for (int i = 0; i < 64 && !stop.load(std::memory_order_acquire); ++i) {
+            const uint64_t id = repo.addChangeListener(
+                [&](uint64_t) { callbacks.fetch_add(1, std::memory_order_relaxed); });
+            std::this_thread::yield();
+            repo.removeChangeListener(id);
+        }
+    });
+    std::thread writerThread([&]() {
+        for (int i = 0; i < 32; ++i) {
+            auto d = mk("/wait/stress_" + std::to_string(i) + ".txt",
+                        "wait_stress_hash_" + std::to_string(i));
+            (void)repo.insertDocument(d);
+        }
+        stop.store(true, std::memory_order_release);
+    });
+    writerThread.join();
+    listenerThread.join();
+    CHECK(repo.getChangeSequence() > afterExp);
+
+    pool.shutdown();
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
+}
+
+TEST_CASE("MetadataRepository: immutable path heads, locked metadata keys, reserved namespace, "
+          "and atomic active-lease caps",
+          "[metadata][integrity][lease-cap][catch2]") {
+    using yams::ErrorCode;
+    const auto dbPath = tempDbPath("integrity_lease_cap_test");
+    ConnectionPoolConfig cfg;
+    cfg.minConnections = 1;
+    cfg.maxConnections = 4;
+    ConnectionPool pool(dbPath.string(), cfg);
+    REQUIRE(pool.initialize().has_value());
+
+    MetadataRepository repo(pool);
+
+    SECTION("reserved yams:* namespace is rejected by setMetadataBatchCas") {
+        auto doc = mk("/notes/reserved.txt", "reserved_hash_1");
+        auto idRes = repo.insertDocumentWithMetadataCas(doc, {{"owner", MetadataValue("swarm-1")}},
+                                                        "none", nullptr, false, true);
+        REQUIRE(idRes.has_value());
+        auto bad =
+            repo.setMetadataBatchCas(idRes.value(), {{"yams:immutable", MetadataValue("1")}}, {});
+        REQUIRE_FALSE(bad.has_value());
+        CHECK(bad.error().code == ErrorCode::PermissionDenied);
+    }
+
+    SECTION("immutable head blocks CAS overwrite, non-CAS overwrite, metadata edit, and retire "
+            "until TTL expiry") {
+        auto doc = mk("/r25/finding-1", "finding_hash_1");
+        const auto expTime =
+            std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()) +
+            std::chrono::seconds(2);
+        doc.expiresAt = expTime;
+        auto idRes = repo.insertDocumentWithMetadataCas(
+            doc,
+            {{"owner", MetadataValue("swarm-1")},
+             {"status", MetadataValue("open")},
+             {std::string(kImmutableMetadataKey), MetadataValue("1")}},
+            "none", nullptr, false, true);
+        REQUIRE(idRes.has_value());
+        CHECK(repo.isPathImmutable("/r25/finding-1").value());
+        CHECK(repo.isDocumentImmutable(idRes.value()).value());
+
+        // CAS overwrite even with matching expectHash is denied.
+        auto overwriteDoc = mk("/r25/finding-1", "finding_hash_tampered");
+        auto casOverwrite =
+            repo.insertDocumentWithMetadataCas(overwriteDoc, {{"status", MetadataValue("refuted")}},
+                                               "finding_hash_1", nullptr, false, true);
+        REQUIRE_FALSE(casOverwrite.has_value());
+        CHECK(casOverwrite.error().code == ErrorCode::PermissionDenied);
+
+        // Non-CAS path-head overwrite is denied.
+        auto nonCasDoc = mk("/r25/finding-1", "finding_hash_tampered_2");
+        auto nonCasId = repo.insertDocument(nonCasDoc);
+        REQUIRE(nonCasId.has_value());
+        auto nonCasHead = repo.recordDocumentPath(nonCasDoc, nonCasId.value(),
+                                                  {{"status", MetadataValue("refuted")}});
+        REQUIRE_FALSE(nonCasHead.has_value());
+        CHECK(nonCasHead.error().code == ErrorCode::PermissionDenied);
+
+        // Metadata update is denied.
+        auto metaEdit =
+            repo.setMetadataBatchCas(idRes.value(), {{"status", MetadataValue("refuted")}}, {});
+        REQUIRE_FALSE(metaEdit.has_value());
+        CHECK(metaEdit.error().code == ErrorCode::PermissionDenied);
+
+        // Path retirement is denied while active.
+        auto retireRes = repo.retireDocumentPath("/r25/finding-1");
+        REQUIRE_FALSE(retireRes.has_value());
+        CHECK(retireRes.error().code == ErrorCode::PermissionDenied);
+
+        // Once TTL expires, immutability lifts cleanly.
+        std::this_thread::sleep_until(expTime + std::chrono::milliseconds(100));
+        CHECK_FALSE(repo.isPathImmutable("/r25/finding-1").value());
+        CHECK_FALSE(repo.isDocumentImmutable(idRes.value()).value());
+        auto afterExp = repo.insertDocumentWithMetadataCas(
+            mk("/r25/finding-1", "finding_hash_after_ttl"), {{"status", MetadataValue("reopened")}},
+            "none", nullptr, false, true);
+        REQUIRE(afterExp.has_value());
+    }
+
+    SECTION("locked metadata keys block tampering on update and path overwrite while permitting "
+            "other edits") {
+        auto doc = mk("/r25/finding-locked", "locked_hash_1");
+        auto idRes = repo.insertDocumentWithMetadataCas(
+            doc,
+            {{"owner", MetadataValue("swarm-1")},
+             {"status", MetadataValue("open")},
+             {std::string(kLockedKeysMetadataKey), MetadataValue("owner")}},
+            "none", nullptr, false, true);
+        REQUIRE(idRes.has_value());
+
+        // Unlocked key update succeeds.
+        REQUIRE(
+            repo.setMetadataBatchCas(idRes.value(), {{"status", MetadataValue("confirmed")}}, {})
+                .has_value());
+
+        // Locked key update is denied.
+        auto spoof =
+            repo.setMetadataBatchCas(idRes.value(), {{"owner", MetadataValue("swarm-2")}}, {});
+        REQUIRE_FALSE(spoof.has_value());
+        CHECK(spoof.error().code == ErrorCode::PermissionDenied);
+
+        // Overwrite trying to change owner is denied.
+        auto badOverwrite = repo.insertDocumentWithMetadataCas(
+            mk("/r25/finding-locked", "locked_hash_2"), {{"owner", MetadataValue("swarm-2")}},
+            "locked_hash_1", nullptr, false, true);
+        REQUIRE_FALSE(badOverwrite.has_value());
+        CHECK(badOverwrite.error().code == ErrorCode::PermissionDenied);
+
+        // Overwrite trying to inject a locked-but-absent key is denied.
+        auto absentLockDoc = mk("/r25/finding-absent-lock", "absent_lock_hash_1");
+        auto absentId = repo.insertDocumentWithMetadataCas(
+            absentLockDoc,
+            {{"status", MetadataValue("open")},
+             {std::string(kLockedKeysMetadataKey), MetadataValue("owner")}},
+            "none", nullptr, false, true);
+        REQUIRE(absentId.has_value());
+        auto injectLocked = repo.insertDocumentWithMetadataCas(
+            mk("/r25/finding-absent-lock", "absent_lock_hash_2"),
+            {{"owner", MetadataValue("attacker")}}, "absent_lock_hash_1", nullptr, false, true);
+        REQUIRE_FALSE(injectLocked.has_value());
+        CHECK(injectLocked.error().code == ErrorCode::PermissionDenied);
+
+        // Overwrite preserving owner succeeds AND retains lock on the new head.
+        auto okOverwrite = repo.insertDocumentWithMetadataCas(
+            mk("/r25/finding-locked", "locked_hash_3"),
+            {{"owner", MetadataValue("swarm-1")}, {"status", MetadataValue("v2")}}, "locked_hash_1",
+            nullptr, false, true);
+        REQUIRE(okOverwrite.has_value());
+        auto spoofAfterOverwrite = repo.setMetadataBatchCas(
+            okOverwrite.value(), {{"owner", MetadataValue("swarm-9")}}, {});
+        REQUIRE_FALSE(spoofAfterOverwrite.has_value());
+        CHECK(spoofAfterOverwrite.error().code == ErrorCode::PermissionDenied);
+    }
+
+    SECTION("active lease cap enforces atomic limit under concurrency and releases on retire/TTL") {
+        ActiveLeaseCap cap;
+        cap.maxActive = 2;
+        cap.pathPrefix = "lease/";
+        cap.metadataFilters = {{"owner", "swarm-2"}};
+
+        // 8 concurrent threads race to claim 8 distinct lease/lane-* paths for swarm-2 with cap=2.
+        std::atomic<int> succeeded{0};
+        std::atomic<int> capExhausted{0};
+        std::mutex winMu;
+        std::string heldPath;
+        std::string heldHash;
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 8; ++i) {
+            threads.emplace_back([&, i]() {
+                auto d =
+                    mk("/lease/lane-" + std::to_string(i), "lease_race_hash_" + std::to_string(i));
+                d.expiresAt =
+                    std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()) +
+                    std::chrono::seconds(2);
+                auto r = repo.insertDocumentWithMetadataCas(
+                    d, {{"owner", MetadataValue("swarm-2")}}, "none", nullptr, false, true, cap);
+                if (r) {
+                    succeeded.fetch_add(1, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lk(winMu);
+                    if (heldPath.empty()) {
+                        heldPath = d.filePath;
+                        heldHash = d.sha256Hash;
+                    }
+                } else if (r.error().code == ErrorCode::ResourceExhausted) {
+                    capExhausted.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (auto& t : threads) {
+            t.join();
+        }
+        CHECK(succeeded.load() == 2);
+        CHECK(capExhausted.load() == 6);
+
+        // Different owner is unaffected by swarm-2's cap.
+        ActiveLeaseCap otherCap = cap;
+        otherCap.metadataFilters = {{"owner", "swarm-1"}};
+        auto otherRes = repo.insertDocumentWithMetadataCas(
+            mk("/lease/lane-other", "lease_other_hash"), {{"owner", MetadataValue("swarm-1")}},
+            "none", nullptr, false, true, otherCap);
+        REQUIRE(otherRes.has_value());
+
+        // Different prefix is unaffected (leases under lease/ do not count against notes/).
+        ActiveLeaseCap notesCap = cap;
+        notesCap.pathPrefix = "notes/";
+        auto nonLease = repo.insertDocumentWithMetadataCas(mk("/notes/unrelated", "unrelated_hash"),
+                                                           {{"owner", MetadataValue("swarm-2")}},
+                                                           "none", nullptr, false, true, notesCap);
+        REQUIRE(nonLease.has_value());
+
+        // Prefix normalization handles ./lease/ and lease// and does not match leases/.
+        ActiveLeaseCap dotSlashCap = cap;
+        dotSlashCap.pathPrefix = "./lease//";
+        auto dotSlashBlocked = repo.insertDocumentWithMetadataCas(
+            mk("/lease/lane-dotslash", "lease_dotslash_hash"),
+            {{"owner", MetadataValue("swarm-2")}}, "none", nullptr, false, true, dotSlashCap);
+        REQUIRE_FALSE(dotSlashBlocked.has_value());
+        CHECK(dotSlashBlocked.error().code == ErrorCode::ResourceExhausted);
+
+        ActiveLeaseCap leasesCap = cap;
+        leasesCap.pathPrefix = "leases";
+        auto leasesAllowed = repo.insertDocumentWithMetadataCas(
+            mk("/leases/other", "leases_other_hash"), {{"owner", MetadataValue("swarm-2")}}, "none",
+            nullptr, false, true, leasesCap);
+        REQUIRE(leasesAllowed.has_value());
+
+        // Self-renewal of an already-held lease path succeeds even while at cap=2.
+        REQUIRE_FALSE(heldPath.empty());
+        auto renewDoc = mk(heldPath, "lease_renew_hash");
+        renewDoc.expiresAt =
+            std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()) +
+            std::chrono::seconds(2);
+        auto renewRes = repo.insertDocumentWithMetadataCas(
+            renewDoc, {{"owner", MetadataValue("swarm-2")}}, heldHash, nullptr, false, true, cap);
+        REQUIRE(renewRes.has_value());
+
+        // After TTL expiry (2s), swarm-2 can claim again cleanly.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+        auto postTtl = repo.insertDocumentWithMetadataCas(
+            mk("/lease/lane-after-ttl", "lease_after_ttl_hash"),
+            {{"owner", MetadataValue("swarm-2")}}, "none", nullptr, false, true, cap);
+        REQUIRE(postTtl.has_value());
+    }
+
+    pool.shutdown();
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
+}

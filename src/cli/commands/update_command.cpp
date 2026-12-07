@@ -251,7 +251,9 @@ Result<void> UpdateCommand::execute() {
                     }
                     break; // timeout or non-transient
                 }
-                if (last_err.code == ErrorCode::Conflict) {
+                if (last_err.code == ErrorCode::Conflict ||
+                    last_err.code == ErrorCode::PermissionDenied ||
+                    last_err.code == ErrorCode::InvalidArgument) {
                     emitConflictJsonIfNeeded(last_err);
                     return last_err;
                 }
@@ -321,7 +323,9 @@ boost::asio::awaitable<Result<void>> UpdateCommand::executeAsync() {
                     co_return r.error();
                 co_return Result<void>();
             }
-            if (result.error().code == ErrorCode::Conflict) {
+            if (result.error().code == ErrorCode::Conflict ||
+                result.error().code == ErrorCode::PermissionDenied ||
+                result.error().code == ErrorCode::InvalidArgument) {
                 emitConflictJsonIfNeeded(result.error());
                 co_return result.error();
             }
@@ -484,26 +488,16 @@ Result<void> UpdateCommand::executeLocal() {
             std::cout << "Set " << update.key << " = " << update.value << std::endl;
         }
     };
-    auto applyIndividually = [&]() {
-        for (const auto& update : parsedUpdates) {
-            auto setResult =
-                metadataRepo->setMetadata(docId, update.key, metadata::MetadataValue(update.value));
-            if (setResult) {
-                recordSuccess(update);
-            } else {
-                failureCount++;
-                spdlog::warn("Failed to set metadata {}: {}", update.key,
-                             setResult.error().message);
-            }
-        }
-    };
 
+    std::vector<std::pair<std::string, std::string>> parsedExpect;
     if (!expect_metadata_.empty()) {
         auto parsedExpectRes = parseUpdateMetadataArgs(expect_metadata_, "--expect-meta");
         if (!parsedExpectRes) {
             return parsedExpectRes.error();
         }
-        auto parsedExpect = std::move(parsedExpectRes.value());
+        parsedExpect = std::move(parsedExpectRes.value());
+    }
+    if (!parsedExpect.empty() || !parsedUpdates.empty()) {
         std::vector<std::pair<std::string, metadata::MetadataValue>> casUpdates;
         casUpdates.reserve(parsedUpdates.size());
         for (const auto& update : parsedUpdates) {
@@ -517,25 +511,6 @@ Result<void> UpdateCommand::executeLocal() {
         for (const auto& update : parsedUpdates) {
             recordSuccess(update);
         }
-    } else if (parsedUpdates.size() > 1) {
-        std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>> entries;
-        entries.reserve(parsedUpdates.size());
-        for (const auto& update : parsedUpdates) {
-            entries.emplace_back(docId, update.key, metadata::MetadataValue(update.value));
-        }
-        auto batchResult = metadataRepo->setMetadataBatch(entries);
-        if (batchResult) {
-            for (const auto& update : parsedUpdates) {
-                recordSuccess(update);
-            }
-        } else {
-            spdlog::debug("UpdateCommand: local metadata batch failed for doc {}: {}; falling back "
-                          "to per-entry writes",
-                          docId, batchResult.error().message);
-            applyIndividually();
-        }
-    } else {
-        applyIndividually();
     }
 
     // Output results

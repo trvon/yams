@@ -533,8 +533,9 @@ public:
             core::saturating_sub(repository.cachedEmbeddedCount_, delta.invalidatedEmbeddings);
         }
         if (delta.metadataWrites > 0) {
-            repository.metadataChangeCounter_.fetch_add(delta.metadataWrites,
-                                                        std::memory_order_release);
+            repository.bumpChangeSequence(delta.metadataWrites);
+        } else if (delta.newlyExtracted > 0 || delta.newlyIndexed > 0) {
+            repository.bumpChangeSequence(1);
         }
         addElapsedUs(phaseTimings.counterUpdateUs, counterStart, collectTiming);
 

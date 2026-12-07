@@ -518,9 +518,14 @@ struct StoreDocumentRequest {
     std::vector<std::string> includePatterns; // glob patterns to include
     std::vector<std::string> excludePatterns; // glob patterns to exclude
 
-    // Scratchpad / TTL / CAS options
+    // Scratchpad / TTL / CAS / integrity / lease-cap options
     std::optional<int64_t> ttlSeconds;     // optional expiration duration in seconds
     std::optional<std::string> expectHash; // CAS precondition: "none" or expected head sha256
+    bool immutable{false};                 // mark path head write-once immutable while active
+    std::vector<std::string> lockMetaKeys; // metadata keys locked against modification
+    uint32_t maxActiveLeases{0};           // atomic active-lease cap (0 = disabled)
+    std::string leasePrefix;               // optional path prefix for maxActiveLeases
+    std::map<std::string, std::string> leaseMetadataFilters; // metadata scope for maxActiveLeases
 };
 
 struct StoreDocumentResponse {

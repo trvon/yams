@@ -7,6 +7,8 @@
 
 namespace yams::daemon {
 
+struct RequestContext;
+
 // ============================================================================
 // Request Types
 // ============================================================================
@@ -200,11 +202,14 @@ struct ListRequest {
     std::string namePattern; // glob pattern for file name/path matching
 
     // Session and collection filtering
-    std::string sessionId;  // filter by session ID
-    std::string collection; // filter by collection name (always ANDed)
-    std::string instanceId; // Instance-level isolation
+    std::string sessionId;   // filter by session ID
+    std::string collection;  // filter by collection name (always ANDed)
+    std::string instanceId;  // Instance-level isolation
+    std::string ifNoneMatch; // Optional ETag for 304-equivalent unchanged short-circuit
 
-    // 32-bit integral fields
+    // 32-bit / 64-bit integral fields
+    uint64_t afterSeq = 0;      // Wait until change sequence advances past afterSeq
+    uint32_t waitTimeoutMs = 0; // Long-poll wait timeout in ms (0 = immediate, server-capped 60s)
     int offset = 0;
     int recentCount = 0; // 0 means not set, show all
     int snippetLength = 50;
@@ -227,6 +232,8 @@ struct ListRequest {
     bool matchAllTags = false;    // require all tags vs any tag
     bool matchAllMetadata = true; // AND vs OR for metadata filters (default AND)
     bool latestPerName = false;   // collapse versions per path to current live head
+    // Daemon-internal per-request cancellation context (not serialized over IPC).
+    std::shared_ptr<RequestContext> requestContext;
 };
 
 struct ShutdownRequest {
@@ -323,9 +330,14 @@ struct AddDocumentRequest {
     bool waitForProcessing = false; // Wait for text extraction to complete before returning
     int waitTimeoutSeconds = 30;    // Max seconds to wait for extraction (0 = no timeout)
 
-    // Scratchpad / TTL / CAS options
+    // Scratchpad / TTL / CAS / integrity / lease-cap options
     int64_t ttlSeconds = 0; // Optional TTL in seconds (0 = never expires)
     std::string expectHash; // Optional CAS precondition ("none" or expected head sha256)
+    bool immutable = false; // Mark path head as write-once immutable while active
+    std::vector<std::string> lockMetaKeys; // Metadata keys locked against modification
+    uint32_t maxActiveLeases = 0;          // Atomic active-lease cap (0 = disabled)
+    std::string leasePrefix;               // Optional path-prefix scope for maxActiveLeases
+    std::map<std::string, std::string> leaseMetadataFilters; // Metadata scope for maxActiveLeases
 };
 
 struct GrepRequest {

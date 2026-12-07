@@ -194,6 +194,11 @@ yams::daemon::AddDocumentRequest DocumentIngestionService::buildRequest(const Ad
     if (opts.expectHash && !opts.expectHash->empty()) {
         dreq.expectHash = *opts.expectHash;
     }
+    dreq.immutable = opts.immutable;
+    dreq.lockMetaKeys = opts.lockMetaKeys;
+    dreq.maxActiveLeases = opts.maxActiveLeases;
+    dreq.leasePrefix = opts.leasePrefix;
+    dreq.leaseMetadataFilters = opts.leaseMetadataFilters;
     for (const auto& [k, v] : opts.metadata) {
         dreq.metadata[k] = v;
     }
@@ -293,7 +298,9 @@ addViaDaemonWithClient(std::shared_ptr<yams::daemon::DaemonClient> client, AddOp
                 co_return res;
             }
             if (res.error().code == ErrorCode::Conflict ||
-                res.error().code == ErrorCode::InvalidArgument) {
+                res.error().code == ErrorCode::InvalidArgument ||
+                res.error().code == ErrorCode::PermissionDenied ||
+                res.error().code == ErrorCode::ResourceExhausted) {
                 co_return res.error();
             }
             lastError = res.error().message;

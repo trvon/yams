@@ -168,6 +168,9 @@ message ListRequest {
   bool match_all_metadata = 37;
   bool latest_per_name = 38;
   string collection = 39;
+  string if_none_match = 40;
+  uint32 wait_timeout_ms = 41;
+  uint64 after_seq = 42;
   string session_id = 99;
   string instance_id = 100;
 }
@@ -232,6 +235,11 @@ message AddDocumentRequest {
   int32 wait_timeout_seconds = 17;
   int64 ttl_seconds = 18;
   string expect_hash = 19;
+  bool immutable = 20;
+  repeated string lock_meta_keys = 21;
+  uint32 max_active_leases = 22;
+  string lease_prefix = 23;
+  repeated KvPair lease_metadata_filters = 24;
   string session_id = 99;
   string instance_id = 100;
 }
@@ -475,6 +483,10 @@ message ListResponse {
   uint64 total_count = 2;
   string query_info = 3;
   repeated KvPair list_stats = 4;
+  uint64 change_seq = 5;
+  string etag = 6;
+  bool unchanged = 7;
+  bool timed_out = 8;
 }
 
 message StatusResponse {

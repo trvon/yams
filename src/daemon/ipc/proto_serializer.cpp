@@ -732,6 +732,15 @@ template <> struct ProtoBinding<ListRequest> {
         if (!r.collection.empty()) {
             o->set_collection(yams::common::sanitizeUtf8(r.collection));
         }
+        if (!r.ifNoneMatch.empty()) {
+            o->set_if_none_match(yams::common::sanitizeUtf8(r.ifNoneMatch));
+        }
+        if (r.waitTimeoutMs > 0) {
+            o->set_wait_timeout_ms(r.waitTimeoutMs);
+        }
+        if (r.afterSeq > 0) {
+            o->set_after_seq(r.afterSeq);
+        }
         if (!r.sessionId.empty()) {
             o->set_session_id(yams::common::sanitizeUtf8(r.sessionId));
         }
@@ -782,6 +791,9 @@ template <> struct ProtoBinding<ListRequest> {
         r.matchAllMetadata = i.match_all_metadata();
         r.latestPerName = i.latest_per_name();
         r.collection = i.collection();
+        r.ifNoneMatch = i.if_none_match();
+        r.waitTimeoutMs = i.wait_timeout_ms();
+        r.afterSeq = i.after_seq();
         r.sessionId = i.session_id();
         r.instanceId = i.instance_id();
         return r;
@@ -952,6 +964,17 @@ template <> struct ProtoBinding<AddDocumentRequest> {
         if (!r.expectHash.empty()) {
             o->set_expect_hash(yams::common::sanitizeUtf8(r.expectHash));
         }
+        if (r.immutable) {
+            o->set_immutable(true);
+        }
+        set_string_list(r.lockMetaKeys, o->mutable_lock_meta_keys());
+        if (r.maxActiveLeases > 0) {
+            o->set_max_active_leases(r.maxActiveLeases);
+        }
+        if (!r.leasePrefix.empty()) {
+            o->set_lease_prefix(yams::common::sanitizeUtf8(r.leasePrefix));
+        }
+        to_kv_pairs(r.leaseMetadataFilters, o->mutable_lease_metadata_filters());
         if (!r.sessionId.empty()) {
             o->set_session_id(yams::common::sanitizeUtf8(r.sessionId));
         }
@@ -981,6 +1004,11 @@ template <> struct ProtoBinding<AddDocumentRequest> {
         r.waitTimeoutSeconds = i.wait_timeout_seconds();
         r.ttlSeconds = i.ttl_seconds();
         r.expectHash = i.expect_hash();
+        r.immutable = i.immutable();
+        r.lockMetaKeys = get_string_list(i.lock_meta_keys());
+        r.maxActiveLeases = i.max_active_leases();
+        r.leasePrefix = i.lease_prefix();
+        r.leaseMetadataFilters = from_kv_pairs(i.lease_metadata_filters());
         r.sessionId = i.session_id();
         r.instanceId = i.instance_id();
         return r;
@@ -1466,6 +1494,18 @@ template <> struct ProtoBinding<ListResponse> {
             le->set_extraction_status(e.extractionStatus);
         }
         o->set_total_count(static_cast<uint64_t>(r.totalCount));
+        if (r.changeSeq > 0) {
+            o->set_change_seq(r.changeSeq);
+        }
+        if (!r.etag.empty()) {
+            o->set_etag(yams::common::sanitizeUtf8(r.etag));
+        }
+        if (r.unchanged) {
+            o->set_unchanged(true);
+        }
+        if (r.timedOut) {
+            o->set_timed_out(true);
+        }
     }
     static ListResponse get(const Envelope& env) {
         const auto& i = env.list_response();
@@ -1473,6 +1513,10 @@ template <> struct ProtoBinding<ListResponse> {
         r.totalCount = i.total_count();
         r.queryInfo = i.query_info();
         r.listStats = from_kv_pairs(i.list_stats());
+        r.changeSeq = i.change_seq();
+        r.etag = i.etag();
+        r.unchanged = i.unchanged();
+        r.timedOut = i.timed_out();
         reserve_from_proto_size(r.items, i.items_size());
         for (const auto& le : i.items()) {
             ListEntry e{};

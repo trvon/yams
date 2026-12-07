@@ -707,4 +707,123 @@ TEST_CASE("ProtoSerializer ErrorResponse round-trips structured conflict details
     }
 }
 
+TEST_CASE("ProtoSerializer ListRequest ifNoneMatch and ListResponse etag/unchanged roundtrip",
+          "[proto][serializer][list][etag]") {
+    SECTION("ListRequest ifNoneMatch roundtrip") {
+        ListRequest req{};
+        req.limit = 50;
+        req.ifNoneMatch = "1733580000000-42";
+
+        Message message{};
+        message.requestId = 9101;
+        message.payload = Request{req};
+
+        const auto encoded = ProtoSerializer::encode_payload(message);
+        REQUIRE(encoded.has_value());
+        const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+        REQUIRE(decoded.has_value());
+        const auto& rt = std::get<ListRequest>(std::get<Request>(decoded.value().payload));
+        CHECK(rt.limit == 50);
+        CHECK(rt.ifNoneMatch == "1733580000000-42");
+    }
+
+    SECTION("ListResponse changeSeq, etag, and unchanged roundtrip") {
+        ListResponse resp{};
+        resp.totalCount = 0;
+        resp.queryInfo = "unchanged";
+        resp.changeSeq = 42;
+        resp.etag = "1733580000000-42";
+        resp.unchanged = true;
+
+        Message message{};
+        message.requestId = 9102;
+        message.payload = Response{resp};
+
+        const auto encoded = ProtoSerializer::encode_payload(message);
+        REQUIRE(encoded.has_value());
+        const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+        REQUIRE(decoded.has_value());
+        const auto& rt = std::get<ListResponse>(std::get<Response>(decoded.value().payload));
+        CHECK(rt.changeSeq == 42);
+        CHECK(rt.etag == "1733580000000-42");
+        CHECK(rt.unchanged);
+        CHECK(rt.queryInfo == "unchanged");
+    }
+    SECTION("ListRequest waitTimeoutMs and afterSeq roundtrip") {
+        ListRequest req{};
+        req.limit = 25;
+        req.afterSeq = 12345;
+        req.waitTimeoutMs = 15000;
+
+        Message message{};
+        message.requestId = 9103;
+        message.payload = Request{req};
+
+        const auto encoded = ProtoSerializer::encode_payload(message);
+        REQUIRE(encoded.has_value());
+        const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+        REQUIRE(decoded.has_value());
+        const auto& rt = std::get<ListRequest>(std::get<Request>(decoded.value().payload));
+        CHECK(rt.limit == 25);
+        CHECK(rt.afterSeq == 12345);
+        CHECK(rt.waitTimeoutMs == 15000);
+    }
+
+    SECTION("ListResponse timedOut roundtrip") {
+        ListResponse resp{};
+        resp.totalCount = 0;
+        resp.queryInfo = "timed_out";
+        resp.changeSeq = 12345;
+        resp.unchanged = true;
+        resp.timedOut = true;
+
+        Message message{};
+        message.requestId = 9104;
+        message.payload = Response{resp};
+
+        const auto encoded = ProtoSerializer::encode_payload(message);
+        REQUIRE(encoded.has_value());
+        const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+        REQUIRE(decoded.has_value());
+        const auto& rt = std::get<ListResponse>(std::get<Response>(decoded.value().payload));
+        CHECK(rt.changeSeq == 12345);
+        CHECK(rt.unchanged);
+        CHECK(rt.timedOut);
+        CHECK(rt.queryInfo == "timed_out");
+    }
+}
+
+TEST_CASE("ProtoSerializer AddDocumentRequest integrity and active-lease cap roundtrip",
+          "[proto][serializer][add][integrity][lease-cap]") {
+    AddDocumentRequest req{};
+    req.name = "lease/lane-1";
+    req.content = "lease payload";
+    req.ttlSeconds = 300;
+    req.expectHash = "none";
+    req.immutable = true;
+    req.lockMetaKeys = {"owner", "author"};
+    req.maxActiveLeases = 2;
+    req.leasePrefix = "lease/";
+    req.leaseMetadataFilters["owner"] = "swarm-2";
+
+    Message message{};
+    message.requestId = 9201;
+    message.payload = Request{req};
+
+    const auto encoded = ProtoSerializer::encode_payload(message);
+    REQUIRE(encoded.has_value());
+    const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+    REQUIRE(decoded.has_value());
+    const auto& rt = std::get<AddDocumentRequest>(std::get<Request>(decoded.value().payload));
+    CHECK(rt.name == "lease/lane-1");
+    CHECK(rt.ttlSeconds == 300);
+    CHECK(rt.expectHash == "none");
+    CHECK(rt.immutable);
+    CHECK(rt.lockMetaKeys == std::vector<std::string>{"owner", "author"});
+    CHECK(rt.maxActiveLeases == 2);
+    CHECK(rt.leasePrefix == "lease/");
+    REQUIRE(rt.leaseMetadataFilters.count("owner") == 1);
+    CHECK(rt.leaseMetadataFilters.at("owner") == "swarm-2");
+}
+
 } // namespace yams::daemon::test

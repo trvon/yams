@@ -41,13 +41,14 @@ Result<void> upsertDocumentPathHeadInTransaction(
     Database& db, const DocumentInfo& info, int64_t documentId,
     const std::vector<std::pair<std::string, MetadataValue>>* metadata,
     const PathDerivedValues& derived, const ExistingPathHead* knownHead = nullptr,
-    bool skipLegacyVersionLookup = false);
+    bool skipLegacyVersionLookup = false, bool hasExpiresAt = true);
 
 // Apply metadata key updates/removals to every live document_path_heads row for documentId
 // inside an already-active write transaction.
 Result<void> applyDocumentPathMetadataInTransaction(
     Database& db, int64_t documentId,
-    const std::vector<std::pair<std::string, std::optional<std::string>>>& changes);
+    const std::vector<std::pair<std::string, std::optional<std::string>>>& changes,
+    bool hasExpiresAt = true);
 
 } // namespace repository
 } // namespace yams::metadata

@@ -182,10 +182,16 @@ Result<void> upsertDocumentPathHeadInTransaction(
     Database& db, const DocumentInfo& info, int64_t documentId,
     const std::vector<std::pair<std::string, MetadataValue>>* metadata,
     const PathDerivedValues& derived, const ExistingPathHead* knownHead,
-    bool skipLegacyVersionLookup) {
-    static constexpr const char* kPrevSql =
-        "SELECT document_id, revision, deleted FROM document_path_heads "
-        "WHERE file_path = ?";
+    bool skipLegacyVersionLookup, bool hasExpiresAt) {
+    static constexpr const char* kPrevSqlWithExpiry =
+        "SELECT h.document_id, h.revision, h.deleted, h.metadata_json, d.expires_at "
+        "FROM document_path_heads h "
+        "LEFT JOIN main.documents d ON d.id = h.document_id "
+        "WHERE h.file_path = ?";
+    static constexpr const char* kPrevSqlNoExpiry =
+        "SELECT h.document_id, h.revision, h.deleted, h.metadata_json, NULL "
+        "FROM document_path_heads h "
+        "WHERE h.file_path = ?";
     static constexpr const char* kLegacySql =
         "SELECT CAST(m.value AS INTEGER) FROM metadata m JOIN documents d "
         "ON d.id = m.document_id WHERE d.id = ? AND d.file_path = ? AND "
@@ -210,6 +216,7 @@ Result<void> upsertDocumentPathHeadInTransaction(
     int64_t prevDocId = 0;
     int64_t prevRevision = 0;
     bool prevDeleted = false;
+    std::vector<std::string> inheritedLockedKeys;
 
     if (knownHead != nullptr) {
         found = knownHead->exists;
@@ -217,7 +224,11 @@ Result<void> upsertDocumentPathHeadInTransaction(
         prevRevision = knownHead->revision;
         prevDeleted = knownHead->deleted;
     } else {
-        YAMS_TRY_UNWRAP(prevStmt, db.prepareCached(kPrevSql));
+        const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
+        YAMS_TRY_UNWRAP(prevStmt,
+                        db.prepareCached(hasExpiresAt ? kPrevSqlWithExpiry : kPrevSqlNoExpiry));
         prevStmt->reset();
         prevStmt->clearBindings();
         YAMS_TRY(prevStmt->bind(1, derived.normalizedPath));
@@ -227,6 +238,52 @@ Result<void> upsertDocumentPathHeadInTransaction(
             prevDocId = prevStmt->getInt64(0);
             prevRevision = prevStmt->getInt64(1);
             prevDeleted = prevStmt->getInt(2) != 0;
+            const bool prevExpired =
+                hasExpiresAt && !prevStmt->isNull(4) && prevStmt->getInt64(4) <= nowEpoch;
+            if (!prevDeleted && !prevExpired && !prevStmt->isNull(3)) {
+                const auto prevJson = nlohmann::json::parse(prevStmt->getString(3), nullptr, false);
+                if (prevJson.is_object()) {
+                    auto immIt = prevJson.find(std::string(kImmutableMetadataKey));
+                    if (immIt != prevJson.end() && immIt->is_string() &&
+                        immIt->get<std::string>() == "1") {
+                        return Error{ErrorCode::PermissionDenied,
+                                     "Path '" + derived.normalizedPath +
+                                         "' is immutable and cannot be overwritten while active"};
+                    }
+                    auto lockIt = prevJson.find(std::string(kLockedKeysMetadataKey));
+                    if (lockIt != prevJson.end() && lockIt->is_string()) {
+                        inheritedLockedKeys = parseLockedMetadataKeys(lockIt->get<std::string>());
+                        for (const auto& lockedKey : inheritedLockedKeys) {
+                            std::optional<std::string> incomingVal;
+                            if (metadata) {
+                                for (const auto& [k, v] : *metadata) {
+                                    if (k == lockedKey) {
+                                        incomingVal = v.asString();
+                                    }
+                                }
+                            }
+                            auto prevValIt = prevJson.find(lockedKey);
+                            if (prevValIt == prevJson.end() || !prevValIt->is_string()) {
+                                if (incomingVal.has_value()) {
+                                    return Error{ErrorCode::PermissionDenied,
+                                                 "Locked metadata key '" + lockedKey +
+                                                     "' cannot be added when overwriting '" +
+                                                     derived.normalizedPath + "'"};
+                                }
+                                continue;
+                            }
+                            const std::string prevVal = prevValIt->get<std::string>();
+                            if (!incomingVal.has_value() || *incomingVal != prevVal) {
+                                return Error{
+                                    ErrorCode::PermissionDenied,
+                                    "Locked metadata key '" + lockedKey +
+                                        "' cannot be modified or omitted when overwriting '" +
+                                        derived.normalizedPath + "'"};
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -254,6 +311,15 @@ Result<void> upsertDocumentPathHeadInTransaction(
         for (const auto& [key, value] : *metadata)
             values[key] = value.asString();
     }
+    if (!inheritedLockedKeys.empty()) {
+        std::vector<std::string> merged = inheritedLockedKeys;
+        if (auto it = values.find(std::string(kLockedKeysMetadataKey));
+            it != values.end() && it->is_string()) {
+            auto extra = parseLockedMetadataKeys(it->get<std::string>());
+            merged.insert(merged.end(), extra.begin(), extra.end());
+        }
+        values[std::string(kLockedKeysMetadataKey)] = encodeLockedMetadataKeys(std::move(merged));
+    }
     values["series_key"] = derived.normalizedPath;
     values["version"] = std::to_string(revision);
     values["is_latest"] = "1";
@@ -275,35 +341,74 @@ Result<void> upsertDocumentPathHeadInTransaction(
 
 Result<void> applyDocumentPathMetadataInTransaction(
     Database& db, int64_t documentId,
-    const std::vector<std::pair<std::string, std::optional<std::string>>>& changes) {
+    const std::vector<std::pair<std::string, std::optional<std::string>>>& changes,
+    bool hasExpiresAt) {
     if (changes.empty()) {
         return {};
     }
-    static constexpr const char* kSelectSql =
-        "SELECT file_path, metadata_json FROM document_path_heads "
-        "WHERE document_id = ? AND deleted = 0";
+    const char* kSelectSql = hasExpiresAt ? "SELECT h.file_path, h.metadata_json, d.expires_at "
+                                            "FROM document_path_heads h "
+                                            "LEFT JOIN main.documents d ON d.id = h.document_id "
+                                            "WHERE h.document_id = ? AND h.deleted = 0"
+                                          : "SELECT h.file_path, h.metadata_json, NULL "
+                                            "FROM document_path_heads h "
+                                            "WHERE h.document_id = ? AND h.deleted = 0";
     static constexpr const char* kUpdateSql =
         "UPDATE document_path_heads SET metadata_json = ? WHERE file_path = ?";
 
+    const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
     YAMS_TRY_UNWRAP(selectStmt, db.prepareCached(kSelectSql));
     YAMS_TRY(selectStmt->reset());
     YAMS_TRY(selectStmt->clearBindings());
     YAMS_TRY(selectStmt->bind(1, documentId));
-    std::vector<std::pair<std::string, std::string>> rows;
+    struct PathRow {
+        std::string path;
+        std::string encoded;
+        bool expired{false};
+    };
+    std::vector<PathRow> rows;
     while (true) {
         YAMS_TRY_UNWRAP(row, selectStmt->step());
         if (!row)
             break;
-        rows.emplace_back(selectStmt->getString(0), selectStmt->getString(1));
+        const bool expired =
+            hasExpiresAt && !selectStmt->isNull(2) && selectStmt->getInt64(2) <= nowEpoch;
+        rows.push_back(PathRow{selectStmt->getString(0), selectStmt->getString(1), expired});
     }
     if (rows.empty()) {
         return {};
     }
-    YAMS_TRY_UNWRAP(updateStmt, db.prepareCached(kUpdateSql));
-    for (auto& [path, encoded] : rows) {
-        auto values = nlohmann::json::parse(encoded, nullptr, false);
+    std::vector<std::pair<std::string, nlohmann::json>> parsedRows;
+    parsedRows.reserve(rows.size());
+    for (auto& r : rows) {
+        auto values = nlohmann::json::parse(r.encoded, nullptr, false);
         if (!values.is_object())
-            return Error{ErrorCode::InvalidData, "Invalid per-path metadata for " + path};
+            return Error{ErrorCode::InvalidData, "Invalid per-path metadata for " + r.path};
+        if (!r.expired) {
+            if (auto immIt = values.find(std::string(kImmutableMetadataKey));
+                immIt != values.end() && immIt->is_string() && immIt->get<std::string>() == "1") {
+                return Error{ErrorCode::PermissionDenied,
+                             "Path '" + r.path +
+                                 "' is immutable and cannot be modified while active"};
+            }
+            if (auto lockIt = values.find(std::string(kLockedKeysMetadataKey));
+                lockIt != values.end() && lockIt->is_string()) {
+                const auto locked = parseLockedMetadataKeys(lockIt->get<std::string>());
+                for (const auto& [key, value] : changes) {
+                    (void)value;
+                    if (std::find(locked.begin(), locked.end(), key) != locked.end()) {
+                        return Error{ErrorCode::PermissionDenied,
+                                     "Metadata key '" + key + "' is locked and cannot be modified"};
+                    }
+                }
+            }
+        }
+        parsedRows.emplace_back(std::move(r.path), std::move(values));
+    }
+    YAMS_TRY_UNWRAP(updateStmt, db.prepareCached(kUpdateSql));
+    for (auto& [path, values] : parsedRows) {
         for (const auto& [key, value] : changes) {
             if (value)
                 values[key] = *value;
@@ -351,13 +456,13 @@ MetadataRepository::recordDocumentPathsBatch(std::span<const DocumentPathRecordI
             for (std::size_t i = 0; i < entries.size(); ++i) {
                 YAMS_TRY(repository::upsertDocumentPathHeadInTransaction(
                     db, *entries[i].info, entries[i].documentId, entries[i].metadata,
-                    derivedList[i]));
+                    derivedList[i], nullptr, false, hasExpiresAt_));
             }
             return Result<void>{};
         });
     });
     if (result)
-        metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+        bumpChangeSequence(1);
     return result;
 }
 
@@ -373,28 +478,63 @@ Result<void> MetadataRepository::retireDocumentPath(const std::string& path) {
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
     const auto& info = *document.value();
     auto result = executeQuery<void>([&](Database& db) -> Result<void> {
-        auto statement = db.prepare(R"(
-            INSERT INTO document_path_heads
-                (file_path, document_id, file_name, file_extension, path_prefix, reverse_path,
-                 path_hash, parent_hash, path_depth, revision, indexed_time, modified_time,
-                 metadata_json, deleted)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, '{}', 1)
-            ON CONFLICT(file_path) DO UPDATE SET deleted = 1
-        )");
-        if (!statement)
-            return statement.error();
-        YAMS_TRY(statement.value().bindAll(
-            derived.normalizedPath, info.id,
-            info.fileName.empty()
-                ? std::filesystem::path(derived.normalizedPath).filename().string()
-                : info.fileName,
-            info.fileExtension, derived.pathPrefix, derived.reversePath, derived.pathHash,
-            derived.parentHash, derived.pathDepth, info.indexedTime.time_since_epoch().count(),
-            info.modifiedTime.time_since_epoch().count()));
-        return statement.value().execute();
+        return db.transaction([&]() -> Result<void> {
+            const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
+            const char* checkSql = hasExpiresAt_
+                                       ? "SELECT h.deleted, h.metadata_json, d.expires_at "
+                                         "FROM document_path_heads h "
+                                         "LEFT JOIN main.documents d ON d.id = h.document_id "
+                                         "WHERE h.file_path = ? LIMIT 1"
+                                       : "SELECT h.deleted, h.metadata_json, NULL "
+                                         "FROM document_path_heads h WHERE h.file_path = ? LIMIT 1";
+            YAMS_TRY_UNWRAP(checkStmt, db.prepareCached(checkSql));
+            YAMS_TRY(checkStmt->reset());
+            YAMS_TRY(checkStmt->clearBindings());
+            YAMS_TRY(checkStmt->bind(1, derived.normalizedPath));
+            YAMS_TRY_UNWRAP(hasHead, checkStmt->step());
+            if (hasHead && checkStmt->getInt(0) == 0) {
+                const bool expired =
+                    hasExpiresAt_ && !checkStmt->isNull(2) && checkStmt->getInt64(2) <= nowEpoch;
+                if (!expired && !checkStmt->isNull(1)) {
+                    const auto parsed =
+                        nlohmann::json::parse(checkStmt->getString(1), nullptr, false);
+                    if (parsed.is_object()) {
+                        auto it = parsed.find(std::string(kImmutableMetadataKey));
+                        if (it != parsed.end() && it->is_string() &&
+                            it->get<std::string>() == "1") {
+                            return Error{ErrorCode::PermissionDenied,
+                                         "Path '" + derived.normalizedPath +
+                                             "' is immutable and cannot be retired while active"};
+                        }
+                    }
+                }
+            }
+
+            auto statement = db.prepare(R"(
+                INSERT INTO document_path_heads
+                    (file_path, document_id, file_name, file_extension, path_prefix, reverse_path,
+                     path_hash, parent_hash, path_depth, revision, indexed_time, modified_time,
+                     metadata_json, deleted)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, '{}', 1)
+                ON CONFLICT(file_path) DO UPDATE SET deleted = 1
+            )");
+            if (!statement)
+                return statement.error();
+            YAMS_TRY(statement.value().bindAll(
+                derived.normalizedPath, info.id,
+                info.fileName.empty()
+                    ? std::filesystem::path(derived.normalizedPath).filename().string()
+                    : info.fileName,
+                info.fileExtension, derived.pathPrefix, derived.reversePath, derived.pathHash,
+                derived.parentHash, derived.pathDepth, info.indexedTime.time_since_epoch().count(),
+                info.modifiedTime.time_since_epoch().count()));
+            return statement.value().execute();
+        });
     });
     if (result)
-        metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+        bumpChangeSequence(1);
     return result;
 }
 
@@ -612,11 +752,12 @@ Result<void> MetadataRepository::applyDocumentPathMetadata(
         return {};
     auto result = executeQuery<void>([&](Database& db) -> Result<void> {
         return db.transaction([&]() -> Result<void> {
-            return repository::applyDocumentPathMetadataInTransaction(db, documentId, changes);
+            return repository::applyDocumentPathMetadataInTransaction(db, documentId, changes,
+                                                                      hasExpiresAt_);
         });
     });
     if (result)
-        metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+        bumpChangeSequence(1);
     return result;
 }
 
@@ -635,10 +776,241 @@ Result<void> MetadataRepository::setDocumentPathName(int64_t documentId, const s
         return update.value().execute();
     });
     if (result) {
-        metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+        bumpChangeSequence(1);
         invalidatePathCache(normalized);
     }
     return result;
+}
+
+Result<bool> MetadataRepository::isDocumentImmutable(int64_t documentId) {
+    if (documentId <= 0) {
+        return false;
+    }
+    return executeReadQuery<bool>([&](Database& db) -> Result<bool> {
+        const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
+        if (hasExpiresAt_) {
+            const char* expSql = hasDocumentPaths_
+                                     ? "SELECT expires_at FROM main.documents WHERE id = ? LIMIT 1"
+                                     : "SELECT expires_at FROM documents WHERE id = ? LIMIT 1";
+            YAMS_TRY_UNWRAP(expStmt, db.prepareCached(expSql));
+            YAMS_TRY(expStmt->reset());
+            YAMS_TRY(expStmt->clearBindings());
+            YAMS_TRY(expStmt->bind(1, documentId));
+            YAMS_TRY_UNWRAP(hasDoc, expStmt->step());
+            if (hasDoc && !expStmt->isNull(0) && expStmt->getInt64(0) <= nowEpoch) {
+                return false;
+            }
+        }
+        if (hasDocumentPaths_) {
+            YAMS_TRY_UNWRAP(headStmt,
+                            db.prepareCached("SELECT metadata_json FROM document_path_heads "
+                                             "WHERE document_id = ? AND deleted = 0"));
+            YAMS_TRY(headStmt->reset());
+            YAMS_TRY(headStmt->clearBindings());
+            YAMS_TRY(headStmt->bind(1, documentId));
+            while (true) {
+                YAMS_TRY_UNWRAP(hasRow, headStmt->step());
+                if (!hasRow) {
+                    break;
+                }
+                if (!headStmt->isNull(0)) {
+                    const auto parsed =
+                        nlohmann::json::parse(headStmt->getString(0), nullptr, false);
+                    if (parsed.is_object()) {
+                        auto it = parsed.find(std::string(kImmutableMetadataKey));
+                        if (it != parsed.end() && it->is_string() &&
+                            it->get<std::string>() == "1") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        YAMS_TRY_UNWRAP(metaStmt,
+                        db.prepareCached("SELECT value FROM metadata WHERE document_id = ? AND "
+                                         "key = 'yams:immutable' LIMIT 1"));
+        YAMS_TRY(metaStmt->reset());
+        YAMS_TRY(metaStmt->clearBindings());
+        YAMS_TRY(metaStmt->bind(1, documentId));
+        YAMS_TRY_UNWRAP(hasMeta, metaStmt->step());
+        if (hasMeta && !metaStmt->isNull(0) && metaStmt->getString(0) == "1") {
+            return true;
+        }
+        return false;
+    });
+}
+
+Result<bool> MetadataRepository::isPathImmutable(const std::string& path) {
+    if (path.empty()) {
+        return false;
+    }
+    const auto derived = computePathDerivedValues(path);
+    std::vector<std::string> candidatePaths;
+    auto addCandidate = [&](std::string c) {
+        if (!c.empty() &&
+            std::find(candidatePaths.begin(), candidatePaths.end(), c) == candidatePaths.end()) {
+            candidatePaths.push_back(std::move(c));
+        }
+    };
+    addCandidate(derived.normalizedPath);
+    addCandidate(path);
+    if (!derived.normalizedPath.empty() && derived.normalizedPath.front() != '/') {
+        addCandidate("/" + derived.normalizedPath);
+    }
+    if (!path.empty() && path.front() != '/') {
+        addCandidate("/" + path);
+    }
+
+    auto headCheck =
+        executeReadQuery<std::optional<bool>>([&](Database& db) -> Result<std::optional<bool>> {
+            const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
+            if (hasDocumentPaths_) {
+                const char* headSql =
+                    hasExpiresAt_ ? "SELECT h.deleted, h.metadata_json, d.expires_at "
+                                    "FROM document_path_heads h "
+                                    "LEFT JOIN main.documents d ON d.id = h.document_id "
+                                    "WHERE h.file_path = ? LIMIT 1"
+                                  : "SELECT h.deleted, h.metadata_json, NULL "
+                                    "FROM document_path_heads h WHERE h.file_path = ? LIMIT 1";
+                YAMS_TRY_UNWRAP(headStmt, db.prepareCached(headSql));
+                for (const auto& candidate : candidatePaths) {
+                    YAMS_TRY(headStmt->reset());
+                    YAMS_TRY(headStmt->clearBindings());
+                    YAMS_TRY(headStmt->bind(1, candidate));
+                    YAMS_TRY_UNWRAP(hasRow, headStmt->step());
+                    if (hasRow) {
+                        if (headStmt->getInt(0) != 0) {
+                            return std::optional<bool>{false};
+                        }
+                        if (hasExpiresAt_ && !headStmt->isNull(2) &&
+                            headStmt->getInt64(2) <= nowEpoch) {
+                            return std::optional<bool>{false};
+                        }
+                        if (!headStmt->isNull(1)) {
+                            const auto parsed =
+                                nlohmann::json::parse(headStmt->getString(1), nullptr, false);
+                            if (parsed.is_object()) {
+                                auto it = parsed.find(std::string(kImmutableMetadataKey));
+                                if (it != parsed.end() && it->is_string() &&
+                                    it->get<std::string>() == "1") {
+                                    return std::optional<bool>{true};
+                                }
+                            }
+                        }
+                        return std::optional<bool>{false};
+                    }
+                }
+            }
+            return std::optional<bool>{std::nullopt};
+        });
+    if (!headCheck) {
+        return headCheck.error();
+    }
+    if (headCheck.value().has_value()) {
+        return *headCheck.value();
+    }
+    auto legacyDoc = findDocumentByExactPath(path);
+    if (!legacyDoc) {
+        return legacyDoc.error();
+    }
+    if (!legacyDoc.value().has_value()) {
+        return false;
+    }
+    return isDocumentImmutable(legacyDoc.value()->id);
+}
+
+Result<bool> MetadataRepository::hasActivePathProtection(const std::string& path) {
+    if (path.empty()) {
+        return false;
+    }
+    const auto derived = computePathDerivedValues(path);
+    std::vector<std::string> candidatePaths;
+    auto addCandidate = [&](std::string c) {
+        if (!c.empty() &&
+            std::find(candidatePaths.begin(), candidatePaths.end(), c) == candidatePaths.end()) {
+            candidatePaths.push_back(std::move(c));
+        }
+    };
+    addCandidate(derived.normalizedPath);
+    addCandidate(path);
+    if (!derived.normalizedPath.empty() && derived.normalizedPath.front() != '/') {
+        addCandidate("/" + derived.normalizedPath);
+    }
+
+    auto headCheck =
+        executeReadQuery<std::optional<bool>>([&](Database& db) -> Result<std::optional<bool>> {
+            const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
+            if (hasDocumentPaths_) {
+                const char* headSql =
+                    hasExpiresAt_ ? "SELECT h.deleted, h.metadata_json, d.expires_at "
+                                    "FROM document_path_heads h "
+                                    "LEFT JOIN main.documents d ON d.id = h.document_id "
+                                    "WHERE h.file_path = ? LIMIT 1"
+                                  : "SELECT h.deleted, h.metadata_json, NULL "
+                                    "FROM document_path_heads h WHERE h.file_path = ? LIMIT 1";
+                YAMS_TRY_UNWRAP(headStmt, db.prepareCached(headSql));
+                for (const auto& candidate : candidatePaths) {
+                    YAMS_TRY(headStmt->reset());
+                    YAMS_TRY(headStmt->clearBindings());
+                    YAMS_TRY(headStmt->bind(1, candidate));
+                    YAMS_TRY_UNWRAP(hasRow, headStmt->step());
+                    if (hasRow) {
+                        if (headStmt->getInt(0) != 0) {
+                            return std::optional<bool>{false};
+                        }
+                        if (hasExpiresAt_ && !headStmt->isNull(2) &&
+                            headStmt->getInt64(2) <= nowEpoch) {
+                            return std::optional<bool>{false};
+                        }
+                        if (!headStmt->isNull(1)) {
+                            const auto parsed =
+                                nlohmann::json::parse(headStmt->getString(1), nullptr, false);
+                            if (parsed.is_object()) {
+                                auto immIt = parsed.find(std::string(kImmutableMetadataKey));
+                                if (immIt != parsed.end() && immIt->is_string() &&
+                                    immIt->get<std::string>() == "1") {
+                                    return std::optional<bool>{true};
+                                }
+                                auto lockIt = parsed.find(std::string(kLockedKeysMetadataKey));
+                                if (lockIt != parsed.end() && lockIt->is_string() &&
+                                    !lockIt->get<std::string>().empty()) {
+                                    return std::optional<bool>{true};
+                                }
+                            }
+                        }
+                        return std::optional<bool>{false};
+                    }
+                }
+            }
+            return std::optional<bool>{std::nullopt};
+        });
+    if (!headCheck) {
+        return headCheck.error();
+    }
+    if (headCheck.value().has_value()) {
+        return *headCheck.value();
+    }
+    auto legacyDoc = findDocumentByExactPath(path);
+    if (!legacyDoc || !legacyDoc.value().has_value()) {
+        return false;
+    }
+    const int64_t docId = legacyDoc.value()->id;
+    return executeReadQuery<bool>([&](Database& db) -> Result<bool> {
+        YAMS_TRY_UNWRAP(protStmt,
+                        db.prepareCached("SELECT 1 FROM metadata WHERE document_id = ? "
+                                         "AND ((key = 'yams:immutable' AND value = '1') "
+                                         "OR (key = 'yams:locked_keys' AND value != '')) LIMIT 1"));
+        YAMS_TRY(protStmt->reset());
+        YAMS_TRY(protStmt->clearBindings());
+        YAMS_TRY(protStmt->bind(1, docId));
+        return protStmt->step();
+    });
 }
 
 } // namespace yams::metadata

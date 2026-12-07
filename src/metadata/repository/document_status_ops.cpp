@@ -1165,6 +1165,7 @@ Result<void> MetadataRepository::updateDocumentExtractionStatus(int64_t document
                 "metadata: extracted count must not exceed total document count after "
                 "extraction status update");
     if (delta.rowsUpdated > 0) {
+        bumpChangeSequence(1);
         signalCorpusStatsStale();
     }
 
@@ -1339,6 +1340,7 @@ Result<void> MetadataRepository::batchUpdateDocumentExtractionStatuses(
                 "metadata: extracted count must not exceed total document count after "
                 "extraction status update");
     if (delta.rowsUpdated > 0) {
+        bumpChangeSequence(1);
         signalCorpusStatsStale();
     }
 

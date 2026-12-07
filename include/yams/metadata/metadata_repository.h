@@ -116,6 +116,70 @@ struct DocumentSnapshotEntry {
     std::int64_t snapshotTimeMicros = 0; // unix epoch microseconds; 0 when unknown
 };
 
+// Reserved metadata namespace and integrity keys managed by YAMS.
+// User-supplied writes to keys starting with "yams:" are rejected at service/CLI boundaries.
+inline constexpr std::string_view kReservedMetadataPrefix = "yams:";
+inline constexpr std::string_view kImmutableMetadataKey = "yams:immutable";
+inline constexpr std::string_view kLockedKeysMetadataKey = "yams:locked_keys";
+
+[[nodiscard]] inline bool isReservedMetadataKey(std::string_view key) noexcept {
+    return key.starts_with(kReservedMetadataPrefix);
+}
+
+[[nodiscard]] inline bool isValidLockMetaKey(std::string_view key) noexcept {
+    if (key.empty() || isReservedMetadataKey(key)) {
+        return false;
+    }
+    for (const char c : key) {
+        if (c == ',' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\0') {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline std::vector<std::string> parseLockedMetadataKeys(std::string_view encoded) {
+    std::vector<std::string> out;
+    std::size_t pos = 0;
+    while (pos < encoded.size()) {
+        const std::size_t comma = encoded.find(',', pos);
+        const std::string_view token = (comma == std::string_view::npos)
+                                           ? encoded.substr(pos)
+                                           : encoded.substr(pos, comma - pos);
+        if (!token.empty()) {
+            std::string key(token);
+            if (std::find(out.begin(), out.end(), key) == out.end()) {
+                out.push_back(std::move(key));
+            }
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    return out;
+}
+
+[[nodiscard]] inline std::string encodeLockedMetadataKeys(std::vector<std::string> keys) {
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    std::string out;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out += keys[i];
+    }
+    return out;
+}
+
+/// Optional cooperative active-lease cap enforced atomically during insertDocumentWithMetadataCas.
+struct ActiveLeaseCap {
+    uint32_t maxActive = 0; // 0 = disabled
+    std::string pathPrefix; // Optional normalized path-segment prefix (e.g., "lease/")
+    std::vector<std::pair<std::string, std::string>> metadataFilters; // e.g., owner=swarm-2
+};
+
 /// Snapshot entries encoded in legacy metadata: the latest snapshot_id/snapshot_time pair and
 /// per-snapshot snapshot_id:<id>/snapshot_time:<id> keys. A snapshot's time is its own
 /// snapshot_time:<id>, else the latest snapshot_time, else 0. Sorted by snapshot id.
@@ -614,6 +678,26 @@ public:
     /// is deferred to the next getCorpusStats() call.
     virtual void signalCorpusStatsStale() = 0;
 
+    virtual Result<bool> isDocumentImmutable(int64_t /*documentId*/) { return false; }
+    virtual Result<bool> isPathImmutable(const std::string& /*path*/) { return false; }
+    virtual Result<bool> hasActivePathProtection(const std::string& /*path*/) { return false; }
+
+    /// Monotonic counter incremented on document/metadata mutations and TTL expiries.
+    /// Used for O(1) ETag / conditional list checks.
+    virtual uint64_t getChangeSequence() { return 0; }
+    /// Lock-free hint indicating whether a known TTL expiry has elapsed and getChangeSequence()
+    /// may perform a read query to refresh the next upcoming expiry.
+    virtual bool hasElapsedExpiry() const { return false; }
+    /// Non-blocking change sequence read that never touches SQLite. Returns std::nullopt when an
+    /// elapsed TTL expiry requires an offloaded refresh via getChangeSequence().
+    virtual std::optional<uint64_t> tryGetChangeSequence() const { return std::nullopt; }
+    /// Returns the earliest known upcoming document expiry epoch (seconds), or 0 if none.
+    virtual int64_t getNextExpiryEpoch() const { return 0; }
+    /// Register a lightweight callback invoked outside internal locks when change sequence
+    /// advances. Returns an opaque listener ID (0 if unsupported).
+    virtual uint64_t addChangeListener(std::function<void(uint64_t)> /*callback*/) { return 0; }
+    virtual void removeChangeListener(uint64_t /*listenerId*/) {}
+
     // Repositories without attempt fencing fail closed rather than publishing legacy readiness.
     virtual Result<EmbeddingDerivationToken> beginDocumentEmbeddingDerivation(const std::string&,
                                                                               const std::string&) {
@@ -760,7 +844,9 @@ public:
     Result<int64_t> insertDocumentWithMetadataCas(
         const DocumentInfo& info, const std::vector<std::pair<std::string, MetadataValue>>& tags,
         const std::string& expectHash, TreeSnapshotRecord* snapshot = nullptr,
-        bool updatePathTreeInTransaction = false, bool initializePathSeriesInTransaction = false);
+        bool updatePathTreeInTransaction = false, bool initializePathSeriesInTransaction = false,
+        const std::optional<ActiveLeaseCap>& leaseCap = std::nullopt,
+        bool enforcePathProtection = false);
 
     /**
      * @brief Insert multiple documents (+metadata/+snapshot/+path-tree) in ONE transaction.
@@ -1058,6 +1144,15 @@ public:
     Result<int64_t> getDocumentCountByExtractionStatus(ExtractionStatus status) override;
     Result<storage::CorpusStats> getCorpusStats() override;
     void signalCorpusStatsStale() override;
+    Result<bool> isDocumentImmutable(int64_t documentId) override;
+    Result<bool> isPathImmutable(const std::string& path) override;
+    Result<bool> hasActivePathProtection(const std::string& path) override;
+    uint64_t getChangeSequence() override;
+    bool hasElapsedExpiry() const override;
+    std::optional<uint64_t> tryGetChangeSequence() const override;
+    int64_t getNextExpiryEpoch() const override;
+    uint64_t addChangeListener(std::function<void(uint64_t)> callback) override;
+    void removeChangeListener(uint64_t listenerId) override;
 
     // Component-owned metrics (lock-free, updated on insert/delete)
     uint64_t getCachedDocumentCount() const noexcept {
@@ -1423,7 +1518,18 @@ private:
     };
     mutable std::unique_ptr<EnumerationCache> cachedEnumerations_;
     mutable std::shared_mutex enumerationCacheMutex_;
-    mutable std::atomic<uint64_t> metadataChangeCounter_{0};
+    // Starts at 1 so every valid change_seq is non-zero and 0 unambiguously means "unset".
+    mutable std::atomic<uint64_t> metadataChangeCounter_{1};
+    mutable std::atomic<int64_t> nextExpiryEpoch_{0};
+    mutable std::mutex nextExpiryRefreshMutex_;
+    mutable std::mutex leaseCapMutex_;
+    mutable std::mutex changeListenersMutex_;
+    std::unordered_map<uint64_t, std::function<void(uint64_t)>> changeListeners_;
+    std::atomic<uint64_t> nextChangeListenerId_{1};
+    std::atomic<std::size_t> changeListenerCount_{0};
+    void bumpChangeSequence(uint64_t delta = 1) const;
+    void noteDocumentExpiry(const std::optional<std::chrono::sys_seconds>& expiresAt) const;
+    void refreshNextExpiryEpochLocked(int64_t nowEpoch);
     static constexpr std::chrono::seconds kEnumerationCacheTtl{60};
 
     // Value counts cache (for getMetadataValueCounts)
@@ -1623,14 +1729,23 @@ private:
             // Holding the single write connection while sleeping would serialize unrelated
             // writes behind this failed attempt and amplify WriteCoordinator queue waits.
 
-            // Check if it's a lock error that we should retry
-            bool isLockError = storage::sqlite_retry::isBusyOrLockedMessage(result.error().message);
+            // Policy / client precondition errors (PermissionDenied, Conflict, ResourceExhausted,
+            // InvalidArgument, NotFound) are deterministic and must never be misclassified as
+            // transient SQLite lock contention (e.g., error text mentioning "locked" metadata).
+            const auto errCode = result.error().code;
+            const bool isDeterministicPolicyError =
+                errCode == ErrorCode::PermissionDenied || errCode == ErrorCode::Conflict ||
+                errCode == ErrorCode::ResourceExhausted || errCode == ErrorCode::InvalidArgument ||
+                errCode == ErrorCode::NotFound;
+            bool isLockError = !isDeterministicPolicyError &&
+                               storage::sqlite_retry::isBusyOrLockedMessage(result.error().message);
             // Only FOREIGN KEY constraint failures can be transient (a referenced row may
             // not have committed yet on a concurrent connection). UNIQUE / NOT NULL / CHECK /
             // PRIMARY KEY failures are deterministic and never succeed on retry, so retrying
             // them only burns the budget and backs up the WriteCoordinator queue.
-            bool isRetryable = isLockError || storage::sqlite_retry::isTransientConstraintMessage(
-                                                  result.error().message);
+            bool isRetryable = !isDeterministicPolicyError &&
+                               (isLockError || storage::sqlite_retry::isTransientConstraintMessage(
+                                                   result.error().message));
 
             if (!isRetryable || attempt == retryPolicy.maxRetries - 1) {
                 // Non-retryable error or final attempt - report and return error

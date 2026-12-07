@@ -1142,6 +1142,10 @@ void YamsDaemon::shutdownIpcLayer() noexcept {
     spdlog::debug("Socket server and IOCoordinator stopped");
 }
 
+std::size_t YamsDaemon::activeListWaiterCount() const {
+    return requestDispatcher_ ? requestDispatcher_->activeListWaiterCount() : 0;
+}
+
 Result<void> YamsDaemon::stop() {
     detail::DaemonStopStateView stopState{
         running_, stopRequested_, initWaiterThread_,   stop_mutex_,
@@ -1213,8 +1217,28 @@ Result<void> YamsDaemon::stop() {
                 spdlog::debug("Metrics polling stopped");
             }
 
+            // Wake and drain parked reactive list waiters before tearing down IPC sockets.
+            bool listWaitsDrained = true;
+            if (requestDispatcher_) {
+                listWaitsDrained = requestDispatcher_->cancelPendingWaits(std::chrono::seconds(2));
+                if (!listWaitsDrained) {
+                    spdlog::warn("Proceeding to IPC teardown with {} reactive list waiter(s) "
+                                 "still unwinding",
+                                 requestDispatcher_->activeListWaiterCount());
+                }
+            }
+
             // Stop the IPC layer before ServiceManager tears down the WorkCoordinator.
             shutdownIpcLayer();
+
+            // Re-verify list wait drain after IPC teardown (IOCoordinator threads are joined and
+            // handler coroutine frames destroyed) before ServiceManager tears down WorkCoordinator.
+            if (!listWaitsDrained && requestDispatcher_) {
+                if (!requestDispatcher_->cancelPendingWaits(std::chrono::seconds(5))) {
+                    spdlog::error("Reactive list waiters still active after IPC teardown ({})",
+                                  requestDispatcher_->activeListWaiterCount());
+                }
+            }
 
             // Release metrics before ServiceManager teardown.
             // DaemonMetrics owns asio strand/executor state bound to WorkCoordinator's io_context.

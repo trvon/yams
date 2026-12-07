@@ -17,6 +17,7 @@ struct StateComponent;
 } // namespace yams::daemon
 
 namespace yams::metadata {
+class IMetadataRepository;
 class MetadataRepository;
 class KnowledgeGraphStore;
 } // namespace yams::metadata
@@ -100,7 +101,13 @@ public:
     // Overload with metrics component for centralized status rendering
     RequestDispatcher(IDaemonLifecycle* lifecycle, ServiceManager* serviceManager,
                       StateComponent* state, class DaemonMetrics* metrics);
-    ~RequestDispatcher() = default;
+    ~RequestDispatcher();
+
+    // Wake and cancel any parked reactive list waiters (e.g. during daemon shutdown).
+    // Returns true if all active wait calls drained within timeout, false if any remain active.
+    bool cancelPendingWaits(std::chrono::milliseconds timeout = std::chrono::seconds(2));
+    // Current count of active parked reactive list waiters (for diagnostics & tests).
+    std::size_t activeListWaiterCount() const;
 
     boost::asio::awaitable<Response> dispatch(const Request& req);
     // Expose worker executor so SocketServer can pass it into RequestHandler config
@@ -263,10 +270,23 @@ private:
     boost::asio::awaitable<SearchAdmissionGuard> acquireSearchAdmission(uint32_t concurrencyCap);
     void recordRejected(std::atomic<uint64_t>& counter);
 
+    struct ListWaitHub;
+    enum class ListWaitOutcome { Changed, TimedOut, ShuttingDown, Busy, Canceled };
+
     IDaemonLifecycle* lifecycle_;
     ServiceManager* serviceManager_;
     StateComponent* state_;
     class DaemonMetrics* metrics_{nullptr};
+    uint64_t etagEpoch_{0};
+    std::shared_ptr<ListWaitHub> listWaitHub_;
+
+    boost::asio::awaitable<ListWaitOutcome>
+    waitForListChange(const std::shared_ptr<metadata::IMetadataRepository>& metaRepo,
+                      uint64_t baselineSeq, uint32_t waitTimeoutMs,
+                      const std::shared_ptr<RequestContext>& requestContext);
+    std::string formatListEtag(uint64_t seq, const ListRequest& req) const;
+    static bool listRequestHasRelativeTimeFilter(const ListRequest& req);
+    static uint64_t hashListRequestFilters(const ListRequest& req);
 };
 
 } // namespace yams::daemon

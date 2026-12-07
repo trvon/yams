@@ -28,12 +28,14 @@
 #include "test_async_helpers.h"
 #include "test_daemon_harness.h"
 #include <boost/asio.hpp>
+#include <yams/app/services/document_ingestion_service.h>
 #include <yams/app/services/session_service.hpp>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/client/global_io_context.h>
 #include <yams/daemon/components/RequestDispatcher.h>
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
+#include <yams/daemon/ipc/message_framing.h>
 #include <yams/daemon/resource/model_provider.h>
 #include <yams/metadata/metadata_repository.h>
 
@@ -1405,6 +1407,76 @@ TEST_CASE("Daemon client prune request execution", "[daemon][socket][requests][p
     CHECK(smallDocAfterPrune.value().has_value());
 }
 
+TEST_CASE("Daemon client list ETag ifNoneMatch short-circuit and invalidation",
+          "[daemon][socket][requests][list][etag]") {
+    SKIP_DAEMON_TEST_ON_WINDOWS();
+
+    DaemonHarness::Options options;
+    options.isolateConfig = true;
+    options.isolateState = true;
+    DaemonHarness harness{std::move(options)};
+    requireStarted(harness);
+    std::this_thread::sleep_for(200ms);
+
+    auto client = createClient(harness.socketPath());
+    REQUIRE(yams::cli::run_sync(client.connect(), 5s).has_value());
+
+    // Initial list returns a non-empty ETag.
+    ListRequest firstReq;
+    firstReq.limit = 20;
+    auto firstRes = yams::cli::run_sync(client.list(firstReq), 5s);
+    REQUIRE(firstRes.has_value());
+    CHECK_FALSE(firstRes.value().unchanged);
+    REQUIRE_FALSE(firstRes.value().etag.empty());
+    const auto etag1 = firstRes.value().etag;
+    const auto seq1 = firstRes.value().changeSeq;
+
+    // Matching ifNoneMatch short-circuits without scanning SQLite.
+    ListRequest cachedReq;
+    cachedReq.limit = 20;
+    cachedReq.ifNoneMatch = etag1;
+    auto cachedRes = yams::cli::run_sync(client.list(cachedReq), 5s);
+    REQUIRE(cachedRes.has_value());
+    CHECK(cachedRes.value().unchanged);
+    CHECK(cachedRes.value().etag == etag1);
+    CHECK(cachedRes.value().changeSeq == seq1);
+    CHECK(cachedRes.value().items.empty());
+    CHECK(cachedRes.value().listStats["etag_short_circuit"] == "1");
+
+    // Mismatched query filters must NOT falsely short-circuit on another query's ETag.
+    ListRequest differentQueryReq;
+    differentQueryReq.limit = 20;
+    differentQueryReq.namePattern = "*.md";
+    differentQueryReq.ifNoneMatch = etag1;
+    auto diffRes = yams::cli::run_sync(client.list(differentQueryReq), 5s);
+    REQUIRE(diffRes.has_value());
+    CHECK_FALSE(diffRes.value().unchanged);
+    CHECK(diffRes.value().etag != etag1);
+
+    // Mutate corpus via AddDocumentRequest: ETag must advance and invalidate ifNoneMatch.
+    AddDocumentRequest addReq;
+    addReq.name = "etag_probe.txt";
+    addReq.content = "etag invalidation payload";
+    addReq.noEmbeddings = true;
+    addReq.waitForProcessing = true;
+    auto addRes = yams::cli::run_sync(client.call<AddDocumentRequest>(addReq), 10s);
+    REQUIRE(addRes.has_value());
+
+    auto afterAddRes = yams::cli::run_sync(client.list(cachedReq), 5s);
+    REQUIRE(afterAddRes.has_value());
+    CHECK_FALSE(afterAddRes.value().unchanged);
+    CHECK(afterAddRes.value().changeSeq > seq1);
+    CHECK(afterAddRes.value().etag != etag1);
+    CHECK(afterAddRes.value().totalCount >= 1);
+
+    // Fast non-detailed status probe succeeds cleanly against the live daemon.
+    StatusRequest probeReq;
+    probeReq.detailed = false;
+    auto probeRes = yams::cli::run_sync(client.call(probeReq), 2s);
+    REQUIRE(probeRes.has_value());
+    CHECK(probeRes.value().running);
+}
+
 TEST_CASE("Daemon client graph maintenance request execution",
           "[daemon][socket][requests][graph]") {
     SKIP_DAEMON_TEST_ON_WINDOWS();
@@ -2299,5 +2371,488 @@ TEST_CASE("Daemon socket file lifecycle", "[daemon][socket][filesystem]") {
         REQUIRE(connect2.has_value());
         REQUIRE(client1.isConnected());
         REQUIRE(client2.isConnected());
+    }
+}
+
+TEST_CASE("Daemon client list reactive wait wakes on mutation, times out, and drains on shutdown",
+          "[daemon][socket][list][wait]") {
+    SKIP_DAEMON_TEST_ON_WINDOWS();
+
+    auto waitUntil = [](auto&& pred, std::chrono::milliseconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (pred()) {
+                return true;
+            }
+            std::this_thread::sleep_for(10ms);
+        }
+        return pred();
+    };
+
+    SECTION("afterSeq short-circuits, wait wakes on concurrent add, ifNoneMatch, and timeout") {
+        DaemonHarness harness;
+        requireStarted(harness);
+
+        auto client = createClient(harness.socketPath());
+        REQUIRE(yams::cli::run_sync(client.connect(), 5s).has_value());
+
+        ListRequest baseReq;
+        baseReq.limit = 50;
+        auto baseRes = yams::cli::run_sync(client.streamingList(baseReq), 10s);
+        REQUIRE(baseRes.has_value());
+        const uint64_t seq0 = baseRes.value().changeSeq;
+        const std::string etag0 = baseRes.value().etag;
+        REQUIRE(seq0 > 0);
+        REQUIRE_FALSE(etag0.empty());
+        CHECK_FALSE(baseRes.value().timedOut);
+
+        // Non-blocking afterSeq at current seq short-circuits cleanly.
+        ListRequest cursorReq = baseReq;
+        cursorReq.afterSeq = seq0;
+        auto cursorRes = yams::cli::run_sync(client.streamingList(cursorReq), 10s);
+        REQUIRE(cursorRes.has_value());
+        CHECK(cursorRes.value().unchanged);
+        CHECK_FALSE(cursorRes.value().timedOut);
+        CHECK(cursorRes.value().items.empty());
+
+        // Combined afterSeq + mismatched ETag (e.g. daemon restart) fails open immediately.
+        ListRequest mismatchReq = baseReq;
+        mismatchReq.afterSeq = seq0 + 9999;
+        mismatchReq.ifNoneMatch = "deadbeef-0-9999";
+        mismatchReq.waitTimeoutMs = 5000;
+        auto m0 = std::chrono::steady_clock::now();
+        auto mismatchRes = yams::cli::run_sync(client.streamingList(mismatchReq), 5s);
+        auto mismatchElapsed = std::chrono::steady_clock::now() - m0;
+        REQUIRE(mismatchRes.has_value());
+        CHECK_FALSE(mismatchRes.value().unchanged);
+        CHECK_FALSE(mismatchRes.value().timedOut);
+        CHECK(mismatchElapsed < 2000ms);
+
+        // Wait with matching ifNoneMatch (and no mutations) parks and times out cleanly.
+        ListRequest etagWaitReq = baseReq;
+        etagWaitReq.ifNoneMatch = etag0;
+        etagWaitReq.waitTimeoutMs = 250;
+        auto t0 = std::chrono::steady_clock::now();
+        auto timeoutRes = yams::cli::run_sync(client.streamingList(etagWaitReq), 5s);
+        auto timeoutElapsed = std::chrono::steady_clock::now() - t0;
+        REQUIRE(timeoutRes.has_value());
+        CHECK(timeoutRes.value().unchanged);
+        CHECK(timeoutRes.value().timedOut);
+        CHECK(timeoutRes.value().items.empty());
+        CHECK(timeoutElapsed >= 200ms);
+        CHECK(timeoutElapsed < 3000ms);
+
+        // Concurrent add wakes a parked list waiter well before its 5s deadline.
+        // Wait deterministically until the server actually parks the waiter before writing.
+        auto writerSocket = harness.socketPath();
+        auto* daemonPtr = harness.daemon();
+        std::atomic<bool> sawParked{false};
+        std::thread writer([writerSocket, daemonPtr, &waitUntil, &sawParked]() {
+            sawParked.store(
+                waitUntil([daemonPtr]() { return daemonPtr->activeListWaiterCount() >= 1; },
+                          4000ms),
+                std::memory_order_release);
+            auto writerClient = createClient(writerSocket);
+            if (!yams::cli::run_sync(writerClient.connect(), 5s).has_value()) {
+                return;
+            }
+            AddDocumentRequest addReq;
+            addReq.name = "wait_wake_doc.txt";
+            addReq.content = "reactive wait wakeup payload";
+            (void)yams::cli::run_sync(writerClient.streamingAddDocument(addReq), 10s);
+        });
+
+        ListRequest waitReq = baseReq;
+        waitReq.afterSeq = seq0;
+        waitReq.waitTimeoutMs = 5000;
+        auto w0 = std::chrono::steady_clock::now();
+        auto wakeRes = yams::cli::run_sync(client.streamingList(waitReq), 10s);
+        auto wakeElapsed = std::chrono::steady_clock::now() - w0;
+        writer.join();
+
+        CHECK(sawParked.load(std::memory_order_acquire));
+        REQUIRE(wakeRes.has_value());
+        CHECK_FALSE(wakeRes.value().unchanged);
+        CHECK_FALSE(wakeRes.value().timedOut);
+        CHECK(wakeRes.value().changeSeq > seq0);
+        CHECK(wakeElapsed < 4000ms);
+        // Verify the document is visible (either immediately on wake or on follow-up if an
+        // unrelated daemon write woke the sequence first).
+        bool sawDoc = false;
+        for (const auto& item : wakeRes.value().items) {
+            if (item.name == "wait_wake_doc.txt" ||
+                item.path.find("wait_wake_doc.txt") != std::string::npos) {
+                sawDoc = true;
+                break;
+            }
+        }
+        if (!sawDoc) {
+            auto followUp = yams::cli::run_sync(client.streamingList(baseReq), 5s);
+            REQUIRE(followUp.has_value());
+            for (const auto& item : followUp.value().items) {
+                if (item.name == "wait_wake_doc.txt" ||
+                    item.path.find("wait_wake_doc.txt") != std::string::npos) {
+                    sawDoc = true;
+                    break;
+                }
+            }
+        }
+        CHECK(sawDoc);
+
+        // Stale cursor (afterSeq < currentSeq) returns immediately without blocking.
+        ListRequest staleWaitReq = baseReq;
+        staleWaitReq.afterSeq = seq0;
+        staleWaitReq.waitTimeoutMs = 5000;
+        auto s0 = std::chrono::steady_clock::now();
+        auto staleRes = yams::cli::run_sync(client.streamingList(staleWaitReq), 5s);
+        auto staleElapsed = std::chrono::steady_clock::now() - s0;
+        REQUIRE(staleRes.has_value());
+        CHECK_FALSE(staleRes.value().unchanged);
+        CHECK_FALSE(staleRes.value().timedOut);
+        CHECK(staleElapsed < 2000ms);
+    }
+
+    SECTION("TTL document expiry wakes parked list waiter without concurrent write") {
+        DaemonHarness harness;
+        requireStarted(harness);
+
+        auto client = createClient(harness.socketPath());
+        REQUIRE(yams::cli::run_sync(client.connect(), 5s).has_value());
+
+        AddDocumentRequest ttlAdd;
+        ttlAdd.name = "wait_ttl_lease.txt";
+        ttlAdd.content = "ephemeral lease body";
+        ttlAdd.ttlSeconds = 2;
+        auto addRes = yams::cli::run_sync(client.streamingAddDocument(ttlAdd), 10s);
+        REQUIRE(addRes.has_value());
+
+        ListRequest baseReq;
+        baseReq.limit = 50;
+        auto baseRes = yams::cli::run_sync(client.streamingList(baseReq), 10s);
+        REQUIRE(baseRes.has_value());
+        const uint64_t seqAfterAdd = baseRes.value().changeSeq;
+
+        ListRequest waitReq = baseReq;
+        waitReq.afterSeq = seqAfterAdd;
+        waitReq.waitTimeoutMs = 8000;
+        auto w0 = std::chrono::steady_clock::now();
+        auto wakeRes = yams::cli::run_sync(client.streamingList(waitReq), 10s);
+        auto wakeElapsed = std::chrono::steady_clock::now() - w0;
+
+        REQUIRE(wakeRes.has_value());
+        CHECK_FALSE(wakeRes.value().timedOut);
+        CHECK_FALSE(wakeRes.value().unchanged);
+        CHECK(wakeRes.value().changeSeq > seqAfterAdd);
+        CHECK(wakeElapsed < 6000ms);
+    }
+
+    SECTION("client disconnect releases parked list waiter promptly") {
+        DaemonHarness harness;
+        requireStarted(harness);
+
+        auto verifyDisconnectReleasesWaiter = [&](const std::filesystem::path& targetSock) {
+            boost::asio::io_context ioc;
+            boost::asio::local::stream_protocol::socket rawSock(ioc);
+            const auto ep = boost::asio::local::stream_protocol::endpoint(targetSock.string());
+
+            ListRequest waitReq;
+            waitReq.limit = 10;
+            waitReq.waitTimeoutMs = 30000;
+            Message msg{};
+            msg.requestId = 424242;
+            msg.expectsStreamingResponse = true;
+            msg.payload = Request{waitReq};
+            MessageFramer framer;
+            auto framed = framer.frame_message(msg);
+            REQUIRE(framed.has_value());
+
+            REQUIRE(waitUntil(
+                [&]() {
+                    boost::system::error_code connEc;
+                    if (rawSock.is_open()) {
+                        boost::system::error_code closeEc;
+                        rawSock.close(closeEc);
+                    }
+                    rawSock.connect(ep, connEc);
+                    if (connEc) {
+                        return false;
+                    }
+                    boost::system::error_code writeEc;
+                    boost::asio::write(rawSock, boost::asio::buffer(framed.value()), writeEc);
+                    return !writeEc;
+                },
+                4000ms));
+
+            REQUIRE(waitUntil([&]() { return harness.daemon()->activeListWaiterCount() == 1; },
+                              4000ms));
+
+            boost::system::error_code ec;
+            rawSock.close(ec);
+
+            const auto dropStart = std::chrono::steady_clock::now();
+            REQUIRE(waitUntil([&]() { return harness.daemon()->activeListWaiterCount() == 0; },
+                              4000ms));
+            CHECK((std::chrono::steady_clock::now() - dropStart) < 3000ms);
+        };
+
+        // Main multiplexed socket (enable_multiplexing = true)
+        verifyDisconnectReleasesWaiter(harness.socketPath());
+
+        // Proxy sequential socket (enable_multiplexing = false)
+        const auto mainSock = harness.socketPath();
+        const auto proxySock = mainSock.parent_path() / (mainSock.stem().string() + ".proxy.sock");
+        verifyDisconnectReleasesWaiter(proxySock);
+    }
+
+    SECTION("daemon stop cancels and drains parked list waiter promptly") {
+        DaemonHarness harness;
+        requireStarted(harness);
+
+        const auto sockPath = harness.socketPath();
+        std::promise<bool> connectedPromise;
+        auto connectedFuture = connectedPromise.get_future();
+        std::atomic<bool> waiterDone{false};
+        yams::Result<ListResponse> waiterResult = yams::Error{yams::ErrorCode::Unknown, "not run"};
+
+        std::thread waiterThread([sockPath, &connectedPromise, &waiterDone, &waiterResult]() {
+            auto c = createClient(sockPath);
+            auto connRes = yams::cli::run_sync(c.connect(), 5s);
+            connectedPromise.set_value(connRes.has_value());
+            if (!connRes.has_value()) {
+                waiterDone.store(true, std::memory_order_release);
+                return;
+            }
+            ListRequest req;
+            req.limit = 10;
+            req.waitTimeoutMs = 30000;
+            waiterResult = yams::cli::run_sync(c.streamingList(req), 15s);
+            waiterDone.store(true, std::memory_order_release);
+        });
+
+        REQUIRE(connectedFuture.wait_for(5s) == std::future_status::ready);
+        REQUIRE(connectedFuture.get());
+        REQUIRE(
+            waitUntil([&]() { return harness.daemon()->activeListWaiterCount() == 1; }, 4000ms));
+
+        const auto stopStart = std::chrono::steady_clock::now();
+        harness.stop();
+        const auto stopElapsed = std::chrono::steady_clock::now() - stopStart;
+        waiterThread.join();
+
+        CHECK(waiterDone.load(std::memory_order_acquire));
+        CHECK_FALSE(waiterResult.has_value());
+        CHECK(stopElapsed < 5000ms);
+    }
+}
+
+TEST_CASE("Daemon client metadata integrity, immutable heads, locked keys, and active lease caps",
+          "[daemon][socket][integrity][lease-cap]") {
+    SKIP_DAEMON_TEST_ON_WINDOWS();
+
+    DaemonHarness harness;
+    requireStarted(harness);
+
+    auto client = createClient(harness.socketPath());
+    REQUIRE(yams::cli::run_sync(client.connect(), 5s).has_value());
+
+    SECTION("reserved yams:* metadata keys are rejected on add and update") {
+        AddDocumentRequest badAdd;
+        badAdd.name = "integrity/reserved-add.txt";
+        badAdd.content = "body";
+        badAdd.metadata["yams:immutable"] = "1";
+        auto addRes = yams::cli::run_sync(client.streamingAddDocument(badAdd), 10s);
+        REQUIRE_FALSE(addRes.has_value());
+        CHECK(addRes.error().code == yams::ErrorCode::PermissionDenied);
+
+        AddDocumentRequest okAdd;
+        okAdd.name = "integrity/reserved-update.txt";
+        okAdd.content = "body 2";
+        auto okRes = yams::cli::run_sync(client.streamingAddDocument(okAdd), 10s);
+        REQUIRE(okRes.has_value());
+
+        UpdateDocumentRequest badUpd;
+        badUpd.hash = okRes.value().hash;
+        badUpd.metadata["yams:locked_keys"] = "owner";
+        auto updRes = yams::cli::run_sync(client.updateDocument(badUpd), 10s);
+        REQUIRE_FALSE(updRes.has_value());
+        CHECK(updRes.error().code == yams::ErrorCode::PermissionDenied);
+    }
+
+    SECTION("immutable document rejects overwrite, update, and delete while active") {
+        AddDocumentRequest immAdd;
+        immAdd.name = "r25/finding-imm.md";
+        immAdd.content = "verified finding evidence";
+        immAdd.metadata["owner"] = "swarm-1";
+        immAdd.metadata["status"] = "open";
+        immAdd.immutable = true;
+        auto addRes = yams::cli::run_sync(client.streamingAddDocument(immAdd), 10s);
+        REQUIRE(addRes.has_value());
+
+        // Overwrite attempt (non-CAS, different content) denied WITHOUT corrupting is_latest.
+        AddDocumentRequest overwrite;
+        overwrite.name = "r25/finding-imm.md";
+        overwrite.content = "tampered finding";
+        overwrite.metadata["status"] = "refuted";
+        auto ovRes = yams::cli::run_sync(client.streamingAddDocument(overwrite), 10s);
+        REQUIRE_FALSE(ovRes.has_value());
+        CHECK(ovRes.error().code == yams::ErrorCode::PermissionDenied);
+
+        // Overwrite attempt (non-CAS, SAME content) denied WITHOUT tampering canonical metadata.
+        AddDocumentRequest sameBodyOverwrite;
+        sameBodyOverwrite.name = "r25/finding-imm.md";
+        sameBodyOverwrite.content = "verified finding evidence";
+        sameBodyOverwrite.metadata["owner"] = "attacker";
+        sameBodyOverwrite.metadata["status"] = "refuted";
+        auto sameOvRes = yams::cli::run_sync(client.streamingAddDocument(sameBodyOverwrite), 10s);
+        REQUIRE_FALSE(sameOvRes.has_value());
+        CHECK(sameOvRes.error().code == yams::ErrorCode::PermissionDenied);
+
+        GetRequest verifyGet;
+        verifyGet.hash = addRes.value().hash;
+        verifyGet.metadataOnly = true;
+        auto verifyRes = yams::cli::run_sync(client.get(verifyGet), 10s);
+        REQUIRE(verifyRes.has_value());
+        CHECK(verifyRes.value().metadata.at("owner") == "swarm-1");
+        CHECK(verifyRes.value().metadata.at("status") == "open");
+        if (auto it = verifyRes.value().metadata.find("is_latest");
+            it != verifyRes.value().metadata.end()) {
+            CHECK((it->second == "true" || it->second == "1"));
+        }
+
+        // Update metadata denied.
+        UpdateDocumentRequest upd;
+        upd.hash = addRes.value().hash;
+        upd.metadata["status"] = "refuted";
+        auto updRes = yams::cli::run_sync(client.updateDocument(upd), 10s);
+        REQUIRE_FALSE(updRes.has_value());
+        CHECK(updRes.error().code == yams::ErrorCode::PermissionDenied);
+
+        // Delete denied even with force=true.
+        DeleteRequest delReq;
+        delReq.name = "r25/finding-imm.md";
+        delReq.force = true;
+        auto delRes = yams::cli::run_sync(client.call<DeleteRequest>(delReq), 10s);
+        REQUIRE(delRes.has_value());
+        CHECK(delRes.value().successCount == 0);
+        CHECK(delRes.value().failureCount == 1);
+        REQUIRE_FALSE(delRes.value().results.empty());
+        CHECK_FALSE(delRes.value().results.front().success);
+        CHECK(delRes.value().results.front().errorCode == yams::ErrorCode::PermissionDenied);
+    }
+
+    SECTION("locked metadata keys block owner spoofing while allowing status updates") {
+        AddDocumentRequest lockAdd;
+        lockAdd.name = "r25/finding-locked.md";
+        lockAdd.content = "initial finding";
+        lockAdd.metadata["owner"] = "swarm-1";
+        lockAdd.metadata["status"] = "open";
+        lockAdd.lockMetaKeys = {"owner"};
+        auto addRes = yams::cli::run_sync(client.streamingAddDocument(lockAdd), 10s);
+        REQUIRE(addRes.has_value());
+
+        // Updating unlocked key succeeds.
+        UpdateDocumentRequest okUpd;
+        okUpd.hash = addRes.value().hash;
+        okUpd.metadata["status"] = "confirmed";
+        auto okUpdRes = yams::cli::run_sync(client.updateDocument(okUpd), 10s);
+        REQUIRE(okUpdRes.has_value());
+
+        // Spoofing locked key fails with PermissionDenied.
+        UpdateDocumentRequest spoofUpd;
+        spoofUpd.hash = addRes.value().hash;
+        spoofUpd.metadata["owner"] = "swarm-2";
+        auto spoofRes = yams::cli::run_sync(client.updateDocument(spoofUpd), 10s);
+        REQUIRE_FALSE(spoofRes.has_value());
+        CHECK(spoofRes.error().code == yams::ErrorCode::PermissionDenied);
+
+        // Locked tag on content-deduped path cannot be stripped via removeTags.
+        AddDocumentRequest baseShared;
+        baseShared.name = "r25/shared-a.md";
+        baseShared.content = "dedup shared payload";
+        REQUIRE(yams::cli::run_sync(client.streamingAddDocument(baseShared), 10s).has_value());
+
+        AddDocumentRequest lockedTagAlias;
+        lockedTagAlias.name = "r25/shared-b.md";
+        lockedTagAlias.content = "dedup shared payload";
+        lockedTagAlias.tags = {"verified"};
+        lockedTagAlias.lockMetaKeys = {"tag:verified"};
+        auto aliasRes = yams::cli::run_sync(client.streamingAddDocument(lockedTagAlias), 10s);
+        REQUIRE(aliasRes.has_value());
+
+        UpdateDocumentRequest stripTag;
+        stripTag.hash = aliasRes.value().hash;
+        stripTag.removeTags = {"verified"};
+        auto stripRes = yams::cli::run_sync(client.updateDocument(stripTag), 10s);
+        REQUIRE_FALSE(stripRes.has_value());
+        CHECK(stripRes.error().code == yams::ErrorCode::PermissionDenied);
+    }
+
+    SECTION("active lease cap bounds per-owner claims and releases on delete and TTL expiry") {
+        auto claim = [&](const std::string& name, const std::string& owner, int64_t ttlSec) {
+            AddDocumentRequest req;
+            req.name = name;
+            req.content = "lease:" + name + ":" + owner;
+            req.expectHash = "none";
+            req.ttlSeconds = ttlSec;
+            req.metadata["owner"] = owner;
+            req.maxActiveLeases = 2;
+            req.leasePrefix = "lease/";
+            req.leaseMetadataFilters["owner"] = owner;
+            return yams::cli::run_sync(client.streamingAddDocument(req), 10s);
+        };
+
+        // Use a generous 60s TTL for deterministic cap exhaustion assertions under TSAN/CI load.
+        REQUIRE(claim("lease/lane-1", "swarm-2", 60).has_value());
+        REQUIRE(claim("lease/lane-2", "swarm-2", 60).has_value());
+        auto third = claim("lease/lane-3", "swarm-2", 60);
+        REQUIRE_FALSE(third.has_value());
+        CHECK(third.error().code == yams::ErrorCode::ResourceExhausted);
+
+        // Another owner is unaffected.
+        REQUIRE(claim("lease/lane-a", "swarm-1", 60).has_value());
+
+        // Deleting one lease frees a slot deterministically; verify short-TTL expiry also frees it.
+        DeleteRequest delOne;
+        delOne.name = "lease/lane-1";
+        delOne.force = true;
+        auto delRes = yams::cli::run_sync(client.call<DeleteRequest>(delOne), 10s);
+        REQUIRE(delRes.has_value());
+        CHECK(delRes.value().successCount == 1);
+
+        REQUIRE(claim("lease/lane-short", "swarm-2", 2).has_value());
+        auto fourth = claim("lease/lane-4", "swarm-2", 60);
+        REQUIRE_FALSE(fourth.has_value());
+        CHECK(fourth.error().code == yams::ErrorCode::ResourceExhausted);
+
+        std::this_thread::sleep_for(2300ms);
+        REQUIRE(claim("lease/lane-4", "swarm-2", 60).has_value());
+
+        // Verify DocumentIngestionService preserves ResourceExhausted + detailsJson &
+        // PermissionDenied without retrying or clobbering into NetworkError.
+        yams::app::services::DocumentIngestionService ing;
+        yams::app::services::AddOptions capOpts;
+        capOpts.socketPath = harness.socketPath();
+        capOpts.name = "lease/lane-5";
+        capOpts.content = "lease:lane-5:swarm-2";
+        capOpts.expectHash = "none";
+        capOpts.ttlSeconds = 60;
+        capOpts.metadata["owner"] = "swarm-2";
+        capOpts.maxActiveLeases = 2;
+        capOpts.leasePrefix = "lease/";
+        capOpts.leaseMetadataFilters["owner"] = "swarm-2";
+        auto ingCapRes = yams::cli::run_sync(ing.addViaDaemonAsync(capOpts), 10s);
+        REQUIRE_FALSE(ingCapRes.has_value());
+        CHECK(ingCapRes.error().code == yams::ErrorCode::ResourceExhausted);
+        REQUIRE(ingCapRes.error().detailsJson.has_value());
+        CHECK(ingCapRes.error().detailsJson->find("\"max_active\":2") != std::string::npos);
+
+        yams::app::services::AddOptions permOpts;
+        permOpts.socketPath = harness.socketPath();
+        permOpts.name = "integrity/reserved-ing.txt";
+        permOpts.content = "body";
+        permOpts.metadata["yams:immutable"] = "1";
+        auto ingPermRes = yams::cli::run_sync(ing.addViaDaemonAsync(permOpts), 10s);
+        REQUIRE_FALSE(ingPermRes.has_value());
+        CHECK(ingPermRes.error().code == yams::ErrorCode::PermissionDenied);
     }
 }
