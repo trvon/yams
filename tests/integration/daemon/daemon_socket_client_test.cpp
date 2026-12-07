@@ -28,6 +28,7 @@
 #include "test_async_helpers.h"
 #include "test_daemon_harness.h"
 #include <boost/asio.hpp>
+#include <yams/app/services/document_ingestion_service.h>
 #include <yams/app/services/session_service.hpp>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/client/global_io_context.h>
@@ -2641,5 +2642,217 @@ TEST_CASE("Daemon client list reactive wait wakes on mutation, times out, and dr
         CHECK(waiterDone.load(std::memory_order_acquire));
         CHECK_FALSE(waiterResult.has_value());
         CHECK(stopElapsed < 5000ms);
+    }
+}
+
+TEST_CASE("Daemon client metadata integrity, immutable heads, locked keys, and active lease caps",
+          "[daemon][socket][integrity][lease-cap]") {
+    SKIP_DAEMON_TEST_ON_WINDOWS();
+
+    DaemonHarness harness;
+    requireStarted(harness);
+
+    auto client = createClient(harness.socketPath());
+    REQUIRE(yams::cli::run_sync(client.connect(), 5s).has_value());
+
+    SECTION("reserved yams:* metadata keys are rejected on add and update") {
+        AddDocumentRequest badAdd;
+        badAdd.name = "integrity/reserved-add.txt";
+        badAdd.content = "body";
+        badAdd.metadata["yams:immutable"] = "1";
+        auto addRes = yams::cli::run_sync(client.streamingAddDocument(badAdd), 10s);
+        REQUIRE_FALSE(addRes.has_value());
+        CHECK(addRes.error().code == yams::ErrorCode::PermissionDenied);
+
+        AddDocumentRequest okAdd;
+        okAdd.name = "integrity/reserved-update.txt";
+        okAdd.content = "body 2";
+        auto okRes = yams::cli::run_sync(client.streamingAddDocument(okAdd), 10s);
+        REQUIRE(okRes.has_value());
+
+        UpdateDocumentRequest badUpd;
+        badUpd.hash = okRes.value().hash;
+        badUpd.metadata["yams:locked_keys"] = "owner";
+        auto updRes = yams::cli::run_sync(client.updateDocument(badUpd), 10s);
+        REQUIRE_FALSE(updRes.has_value());
+        CHECK(updRes.error().code == yams::ErrorCode::PermissionDenied);
+    }
+
+    SECTION("immutable document rejects overwrite, update, and delete while active") {
+        AddDocumentRequest immAdd;
+        immAdd.name = "r25/finding-imm.md";
+        immAdd.content = "verified finding evidence";
+        immAdd.metadata["owner"] = "swarm-1";
+        immAdd.metadata["status"] = "open";
+        immAdd.immutable = true;
+        auto addRes = yams::cli::run_sync(client.streamingAddDocument(immAdd), 10s);
+        REQUIRE(addRes.has_value());
+
+        // Overwrite attempt (non-CAS, different content) denied WITHOUT corrupting is_latest.
+        AddDocumentRequest overwrite;
+        overwrite.name = "r25/finding-imm.md";
+        overwrite.content = "tampered finding";
+        overwrite.metadata["status"] = "refuted";
+        auto ovRes = yams::cli::run_sync(client.streamingAddDocument(overwrite), 10s);
+        REQUIRE_FALSE(ovRes.has_value());
+        CHECK(ovRes.error().code == yams::ErrorCode::PermissionDenied);
+
+        // Overwrite attempt (non-CAS, SAME content) denied WITHOUT tampering canonical metadata.
+        AddDocumentRequest sameBodyOverwrite;
+        sameBodyOverwrite.name = "r25/finding-imm.md";
+        sameBodyOverwrite.content = "verified finding evidence";
+        sameBodyOverwrite.metadata["owner"] = "attacker";
+        sameBodyOverwrite.metadata["status"] = "refuted";
+        auto sameOvRes = yams::cli::run_sync(client.streamingAddDocument(sameBodyOverwrite), 10s);
+        REQUIRE_FALSE(sameOvRes.has_value());
+        CHECK(sameOvRes.error().code == yams::ErrorCode::PermissionDenied);
+
+        GetRequest verifyGet;
+        verifyGet.hash = addRes.value().hash;
+        verifyGet.metadataOnly = true;
+        auto verifyRes = yams::cli::run_sync(client.get(verifyGet), 10s);
+        REQUIRE(verifyRes.has_value());
+        CHECK(verifyRes.value().metadata.at("owner") == "swarm-1");
+        CHECK(verifyRes.value().metadata.at("status") == "open");
+        if (auto it = verifyRes.value().metadata.find("is_latest");
+            it != verifyRes.value().metadata.end()) {
+            CHECK((it->second == "true" || it->second == "1"));
+        }
+
+        // Update metadata denied.
+        UpdateDocumentRequest upd;
+        upd.hash = addRes.value().hash;
+        upd.metadata["status"] = "refuted";
+        auto updRes = yams::cli::run_sync(client.updateDocument(upd), 10s);
+        REQUIRE_FALSE(updRes.has_value());
+        CHECK(updRes.error().code == yams::ErrorCode::PermissionDenied);
+
+        // Delete denied even with force=true.
+        DeleteRequest delReq;
+        delReq.name = "r25/finding-imm.md";
+        delReq.force = true;
+        auto delRes = yams::cli::run_sync(client.call<DeleteRequest>(delReq), 10s);
+        REQUIRE(delRes.has_value());
+        CHECK(delRes.value().successCount == 0);
+        CHECK(delRes.value().failureCount == 1);
+        REQUIRE_FALSE(delRes.value().results.empty());
+        CHECK_FALSE(delRes.value().results.front().success);
+        CHECK(delRes.value().results.front().errorCode == yams::ErrorCode::PermissionDenied);
+    }
+
+    SECTION("locked metadata keys block owner spoofing while allowing status updates") {
+        AddDocumentRequest lockAdd;
+        lockAdd.name = "r25/finding-locked.md";
+        lockAdd.content = "initial finding";
+        lockAdd.metadata["owner"] = "swarm-1";
+        lockAdd.metadata["status"] = "open";
+        lockAdd.lockMetaKeys = {"owner"};
+        auto addRes = yams::cli::run_sync(client.streamingAddDocument(lockAdd), 10s);
+        REQUIRE(addRes.has_value());
+
+        // Updating unlocked key succeeds.
+        UpdateDocumentRequest okUpd;
+        okUpd.hash = addRes.value().hash;
+        okUpd.metadata["status"] = "confirmed";
+        auto okUpdRes = yams::cli::run_sync(client.updateDocument(okUpd), 10s);
+        REQUIRE(okUpdRes.has_value());
+
+        // Spoofing locked key fails with PermissionDenied.
+        UpdateDocumentRequest spoofUpd;
+        spoofUpd.hash = addRes.value().hash;
+        spoofUpd.metadata["owner"] = "swarm-2";
+        auto spoofRes = yams::cli::run_sync(client.updateDocument(spoofUpd), 10s);
+        REQUIRE_FALSE(spoofRes.has_value());
+        CHECK(spoofRes.error().code == yams::ErrorCode::PermissionDenied);
+
+        // Locked tag on content-deduped path cannot be stripped via removeTags.
+        AddDocumentRequest baseShared;
+        baseShared.name = "r25/shared-a.md";
+        baseShared.content = "dedup shared payload";
+        REQUIRE(yams::cli::run_sync(client.streamingAddDocument(baseShared), 10s).has_value());
+
+        AddDocumentRequest lockedTagAlias;
+        lockedTagAlias.name = "r25/shared-b.md";
+        lockedTagAlias.content = "dedup shared payload";
+        lockedTagAlias.tags = {"verified"};
+        lockedTagAlias.lockMetaKeys = {"tag:verified"};
+        auto aliasRes = yams::cli::run_sync(client.streamingAddDocument(lockedTagAlias), 10s);
+        REQUIRE(aliasRes.has_value());
+
+        UpdateDocumentRequest stripTag;
+        stripTag.hash = aliasRes.value().hash;
+        stripTag.removeTags = {"verified"};
+        auto stripRes = yams::cli::run_sync(client.updateDocument(stripTag), 10s);
+        REQUIRE_FALSE(stripRes.has_value());
+        CHECK(stripRes.error().code == yams::ErrorCode::PermissionDenied);
+    }
+
+    SECTION("active lease cap bounds per-owner claims and releases on delete and TTL expiry") {
+        auto claim = [&](const std::string& name, const std::string& owner, int64_t ttlSec) {
+            AddDocumentRequest req;
+            req.name = name;
+            req.content = "lease:" + name + ":" + owner;
+            req.expectHash = "none";
+            req.ttlSeconds = ttlSec;
+            req.metadata["owner"] = owner;
+            req.maxActiveLeases = 2;
+            req.leasePrefix = "lease/";
+            req.leaseMetadataFilters["owner"] = owner;
+            return yams::cli::run_sync(client.streamingAddDocument(req), 10s);
+        };
+
+        // Use a generous 60s TTL for deterministic cap exhaustion assertions under TSAN/CI load.
+        REQUIRE(claim("lease/lane-1", "swarm-2", 60).has_value());
+        REQUIRE(claim("lease/lane-2", "swarm-2", 60).has_value());
+        auto third = claim("lease/lane-3", "swarm-2", 60);
+        REQUIRE_FALSE(third.has_value());
+        CHECK(third.error().code == yams::ErrorCode::ResourceExhausted);
+
+        // Another owner is unaffected.
+        REQUIRE(claim("lease/lane-a", "swarm-1", 60).has_value());
+
+        // Deleting one lease frees a slot deterministically; verify short-TTL expiry also frees it.
+        DeleteRequest delOne;
+        delOne.name = "lease/lane-1";
+        delOne.force = true;
+        auto delRes = yams::cli::run_sync(client.call<DeleteRequest>(delOne), 10s);
+        REQUIRE(delRes.has_value());
+        CHECK(delRes.value().successCount == 1);
+
+        REQUIRE(claim("lease/lane-short", "swarm-2", 2).has_value());
+        auto fourth = claim("lease/lane-4", "swarm-2", 60);
+        REQUIRE_FALSE(fourth.has_value());
+        CHECK(fourth.error().code == yams::ErrorCode::ResourceExhausted);
+
+        std::this_thread::sleep_for(2300ms);
+        REQUIRE(claim("lease/lane-4", "swarm-2", 60).has_value());
+
+        // Verify DocumentIngestionService preserves ResourceExhausted + detailsJson &
+        // PermissionDenied without retrying or clobbering into NetworkError.
+        yams::app::services::DocumentIngestionService ing;
+        yams::app::services::AddOptions capOpts;
+        capOpts.socketPath = harness.socketPath();
+        capOpts.name = "lease/lane-5";
+        capOpts.content = "lease:lane-5:swarm-2";
+        capOpts.expectHash = "none";
+        capOpts.ttlSeconds = 60;
+        capOpts.metadata["owner"] = "swarm-2";
+        capOpts.maxActiveLeases = 2;
+        capOpts.leasePrefix = "lease/";
+        capOpts.leaseMetadataFilters["owner"] = "swarm-2";
+        auto ingCapRes = yams::cli::run_sync(ing.addViaDaemonAsync(capOpts), 10s);
+        REQUIRE_FALSE(ingCapRes.has_value());
+        CHECK(ingCapRes.error().code == yams::ErrorCode::ResourceExhausted);
+        REQUIRE(ingCapRes.error().detailsJson.has_value());
+        CHECK(ingCapRes.error().detailsJson->find("\"max_active\":2") != std::string::npos);
+
+        yams::app::services::AddOptions permOpts;
+        permOpts.socketPath = harness.socketPath();
+        permOpts.name = "integrity/reserved-ing.txt";
+        permOpts.content = "body";
+        permOpts.metadata["yams:immutable"] = "1";
+        auto ingPermRes = yams::cli::run_sync(ing.addViaDaemonAsync(permOpts), 10s);
+        REQUIRE_FALSE(ingPermRes.has_value());
+        CHECK(ingPermRes.error().code == yams::ErrorCode::PermissionDenied);
     }
 }

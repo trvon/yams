@@ -752,7 +752,8 @@ ReadySingleFileAddPlan selectReadySingleFileAddPlan(const AddDocumentRequest& re
     // writes, explicit --sync / CAS requests, and small regular files (<= 64 KiB) so immediate
     // read-your-own-writes (add -> get/cat/update/delete) never race the async ingest queue.
     if (!req.content.empty() || req.ttlSeconds > 0 || req.waitForProcessing ||
-        !req.expectHash.empty() || isSmallRegularFileForDefaultSync(req.path)) {
+        !req.expectHash.empty() || req.immutable || !req.lockMetaKeys.empty() ||
+        req.maxActiveLeases > 0 || isSmallRegularFileForDefaultSync(req.path)) {
         plan.synchronous = true;
     }
     return plan;
@@ -1729,9 +1730,36 @@ RequestDispatcher::handleAddDocumentRequest(const AddDocumentRequest& req) {
                     co_return yams::daemon::dispatch::makeErrorResponse(schemaRes.error());
                 }
             }
+            // Reject reserved yams:* metadata keys and invalid --lock-meta keys synchronously
+            // before async queueing / routing so queued adds cannot bypass namespace guards.
+            for (const auto& [k, v] : req.metadata) {
+                (void)v;
+                if (metadata::isReservedMetadataKey(k)) {
+                    co_return yams::daemon::dispatch::makeErrorResponse(
+                        ErrorCode::PermissionDenied,
+                        "Metadata key '" + k + "' uses reserved '" +
+                            std::string(metadata::kReservedMetadataPrefix) + "' namespace");
+                }
+            }
+            for (const auto& lockKey : req.lockMetaKeys) {
+                if (!metadata::isValidLockMetaKey(lockKey)) {
+                    co_return yams::daemon::dispatch::makeErrorResponse(
+                        ErrorCode::InvalidArgument,
+                        "Invalid --lock-meta key '" + lockKey +
+                            "': must be non-empty, non-reserved, and free of commas/spaces");
+                }
+            }
             const bool isDir = (!req.path.empty() && std::filesystem::is_directory(req.path));
+            if ((isDir || req.recursive) &&
+                (req.immutable || !req.lockMetaKeys.empty() || req.maxActiveLeases > 0)) {
+                co_return yams::daemon::dispatch::makeErrorResponse(
+                    ErrorCode::InvalidArgument,
+                    "--immutable, --lock-meta, and --max-active are only supported for "
+                    "single-document adds, not directory or recursive adds");
+            }
             const bool synchronousRequested =
-                req.waitForProcessing || !req.expectHash.empty() ||
+                req.waitForProcessing || !req.expectHash.empty() || req.immutable ||
+                !req.lockMetaKeys.empty() || req.maxActiveLeases > 0 ||
                 (!isDir && !req.recursive && envRequestsSyncSingleFileAdd());
             if (!ResourceGovernor::instance().canAdmitWork()) {
                 if (synchronousRequested) {
@@ -1802,6 +1830,11 @@ RequestDispatcher::handleAddDocumentRequest(const AddDocumentRequest& req) {
             if (!req.expectHash.empty()) {
                 serviceReq.expectHash = req.expectHash;
             }
+            serviceReq.immutable = req.immutable;
+            serviceReq.lockMetaKeys = req.lockMetaKeys;
+            serviceReq.maxActiveLeases = req.maxActiveLeases;
+            serviceReq.leasePrefix = req.leasePrefix;
+            serviceReq.leaseMetadataFilters = req.leaseMetadataFilters;
 
             auto result = co_await yams::daemon::dispatch::offload_to_worker(
                 serviceManager_, "documents.add",

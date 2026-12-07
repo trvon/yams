@@ -235,6 +235,11 @@ message AddDocumentRequest {
   int32 wait_timeout_seconds = 17;
   int64 ttl_seconds = 18;
   string expect_hash = 19;
+  bool immutable = 20;
+  repeated string lock_meta_keys = 21;
+  uint32 max_active_leases = 22;
+  string lease_prefix = 23;
+  repeated KvPair lease_metadata_filters = 24;
   string session_id = 99;
   string instance_id = 100;
 }

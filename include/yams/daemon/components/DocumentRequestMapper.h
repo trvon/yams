@@ -31,6 +31,11 @@ inline app::services::StoreDocumentRequest mapStoreDocumentRequest(const AddDocu
     if (!req.expectHash.empty()) {
         serviceReq.expectHash = req.expectHash;
     }
+    serviceReq.immutable = req.immutable;
+    serviceReq.lockMetaKeys = req.lockMetaKeys;
+    serviceReq.maxActiveLeases = req.maxActiveLeases;
+    serviceReq.leasePrefix = req.leasePrefix;
+    serviceReq.leaseMetadataFilters = req.leaseMetadataFilters;
     return serviceReq;
 }
 

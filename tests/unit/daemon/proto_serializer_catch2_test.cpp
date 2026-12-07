@@ -793,4 +793,37 @@ TEST_CASE("ProtoSerializer ListRequest ifNoneMatch and ListResponse etag/unchang
     }
 }
 
+TEST_CASE("ProtoSerializer AddDocumentRequest integrity and active-lease cap roundtrip",
+          "[proto][serializer][add][integrity][lease-cap]") {
+    AddDocumentRequest req{};
+    req.name = "lease/lane-1";
+    req.content = "lease payload";
+    req.ttlSeconds = 300;
+    req.expectHash = "none";
+    req.immutable = true;
+    req.lockMetaKeys = {"owner", "author"};
+    req.maxActiveLeases = 2;
+    req.leasePrefix = "lease/";
+    req.leaseMetadataFilters["owner"] = "swarm-2";
+
+    Message message{};
+    message.requestId = 9201;
+    message.payload = Request{req};
+
+    const auto encoded = ProtoSerializer::encode_payload(message);
+    REQUIRE(encoded.has_value());
+    const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+    REQUIRE(decoded.has_value());
+    const auto& rt = std::get<AddDocumentRequest>(std::get<Request>(decoded.value().payload));
+    CHECK(rt.name == "lease/lane-1");
+    CHECK(rt.ttlSeconds == 300);
+    CHECK(rt.expectHash == "none");
+    CHECK(rt.immutable);
+    CHECK(rt.lockMetaKeys == std::vector<std::string>{"owner", "author"});
+    CHECK(rt.maxActiveLeases == 2);
+    CHECK(rt.leasePrefix == "lease/");
+    REQUIRE(rt.leaseMetadataFilters.count("owner") == 1);
+    CHECK(rt.leaseMetadataFilters.at("owner") == "swarm-2");
+}
+
 } // namespace yams::daemon::test

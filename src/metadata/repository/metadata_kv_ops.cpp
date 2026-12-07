@@ -250,6 +250,16 @@ Result<void> MetadataRepository::setMetadataBatchCas(
     const auto dedupedEntries = repository::deduplicateMetadataWrites(entries);
     const auto pendingTagKeysByDoc = repository::collectPendingTagKeysByDoc(dedupedEntries);
 
+    for (const auto& [entryDocId, key, val] : dedupedEntries) {
+        (void)entryDocId;
+        (void)val;
+        if (isReservedMetadataKey(key)) {
+            return Error{ErrorCode::PermissionDenied, "Metadata key '" + key + "' uses reserved '" +
+                                                          std::string(kReservedMetadataPrefix) +
+                                                          "' namespace"};
+        }
+    }
+
     auto result = executeQuery<MetadataTagDelta>([&](Database& db) -> Result<MetadataTagDelta> {
         YAMS_TRY(repository::beginTransaction(db));
         bool committed = false;
@@ -258,6 +268,105 @@ Result<void> MetadataRepository::setMetadataBatchCas(
                 repository::rollbackIgnoringErrors(db);
             }
         });
+
+        // Enforce immutability and locked metadata keys on active (non-expired) documents
+        // atomically inside the write transaction.
+        bool docExpired = false;
+        if (hasExpiresAt_) {
+            const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
+            const char* expSql = hasDocumentPaths_
+                                     ? "SELECT expires_at FROM main.documents WHERE id = ? LIMIT 1"
+                                     : "SELECT expires_at FROM documents WHERE id = ? LIMIT 1";
+            YAMS_TRY_UNWRAP(expStmt, db.prepareCached(expSql));
+            YAMS_TRY(expStmt->reset());
+            YAMS_TRY(expStmt->clearBindings());
+            YAMS_TRY(expStmt->bind(1, documentId));
+            YAMS_TRY_UNWRAP(hasDoc, expStmt->step());
+            if (hasDoc && !expStmt->isNull(0) && expStmt->getInt64(0) <= nowEpoch) {
+                docExpired = true;
+            }
+        }
+        if (!docExpired) {
+            std::unordered_set<std::string> lockedKeys;
+            bool isImmutable = false;
+            if (hasDocumentPaths_) {
+                YAMS_TRY_UNWRAP(headStmt,
+                                db.prepareCached("SELECT metadata_json FROM document_path_heads "
+                                                 "WHERE document_id = ? AND deleted = 0"));
+                YAMS_TRY(headStmt->reset());
+                YAMS_TRY(headStmt->clearBindings());
+                YAMS_TRY(headStmt->bind(1, documentId));
+                while (true) {
+                    YAMS_TRY_UNWRAP(hasRow, headStmt->step());
+                    if (!hasRow) {
+                        break;
+                    }
+                    if (!headStmt->isNull(0)) {
+                        const auto parsed =
+                            nlohmann::json::parse(headStmt->getString(0), nullptr, false);
+                        if (parsed.is_object()) {
+                            auto immIt = parsed.find(std::string(kImmutableMetadataKey));
+                            if (immIt != parsed.end() && immIt->is_string() &&
+                                immIt->get<std::string>() == "1") {
+                                isImmutable = true;
+                                break;
+                            }
+                            auto lockIt = parsed.find(std::string(kLockedKeysMetadataKey));
+                            if (lockIt != parsed.end() && lockIt->is_string()) {
+                                for (auto& k :
+                                     parseLockedMetadataKeys(lockIt->get<std::string>())) {
+                                    lockedKeys.insert(std::move(k));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!isImmutable) {
+                YAMS_TRY_UNWRAP(
+                    protStmt,
+                    db.prepareCached("SELECT key, value FROM metadata WHERE document_id = ? "
+                                     "AND key IN ('yams:immutable', 'yams:locked_keys')"));
+                YAMS_TRY(protStmt->reset());
+                YAMS_TRY(protStmt->clearBindings());
+                YAMS_TRY(protStmt->bind(1, documentId));
+                while (true) {
+                    YAMS_TRY_UNWRAP(hasProt, protStmt->step());
+                    if (!hasProt) {
+                        break;
+                    }
+                    if (!protStmt->isNull(0) && !protStmt->isNull(1)) {
+                        const auto k = protStmt->getString(0);
+                        const auto v = protStmt->getString(1);
+                        if (k == kImmutableMetadataKey && v == "1") {
+                            isImmutable = true;
+                            break;
+                        }
+                        if (k == kLockedKeysMetadataKey) {
+                            for (auto& lk : parseLockedMetadataKeys(v)) {
+                                lockedKeys.insert(std::move(lk));
+                            }
+                        }
+                    }
+                }
+            }
+            if (isImmutable) {
+                return Error{ErrorCode::PermissionDenied,
+                             "Document is immutable and cannot be modified while active"};
+            }
+            if (!lockedKeys.empty()) {
+                for (const auto& [entryDocId, key, val] : dedupedEntries) {
+                    (void)entryDocId;
+                    (void)val;
+                    if (lockedKeys.contains(key)) {
+                        return Error{ErrorCode::PermissionDenied,
+                                     "Metadata key '" + key + "' is locked and cannot be modified"};
+                    }
+                }
+            }
+        }
 
         auto buildConflictError = [&](std::string msg) -> Error {
             std::string currentHash;
@@ -365,8 +474,8 @@ Result<void> MetadataRepository::setMetadataBatchCas(
                         locationChanges.emplace_back(key, strVal);
                     }
                 }
-                YAMS_TRY(repository::applyDocumentPathMetadataInTransaction(db, documentId,
-                                                                            locationChanges));
+                YAMS_TRY(repository::applyDocumentPathMetadataInTransaction(
+                    db, documentId, locationChanges, hasExpiresAt_));
             }
         }
 

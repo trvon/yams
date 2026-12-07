@@ -330,9 +330,14 @@ struct AddDocumentRequest {
     bool waitForProcessing = false; // Wait for text extraction to complete before returning
     int waitTimeoutSeconds = 30;    // Max seconds to wait for extraction (0 = no timeout)
 
-    // Scratchpad / TTL / CAS options
+    // Scratchpad / TTL / CAS / integrity / lease-cap options
     int64_t ttlSeconds = 0; // Optional TTL in seconds (0 = never expires)
     std::string expectHash; // Optional CAS precondition ("none" or expected head sha256)
+    bool immutable = false; // Mark path head as write-once immutable while active
+    std::vector<std::string> lockMetaKeys; // Metadata keys locked against modification
+    uint32_t maxActiveLeases = 0;          // Atomic active-lease cap (0 = disabled)
+    std::string leasePrefix;               // Optional path-prefix scope for maxActiveLeases
+    std::map<std::string, std::string> leaseMetadataFilters; // Metadata scope for maxActiveLeases
 };
 
 struct GrepRequest {

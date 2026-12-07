@@ -457,6 +457,21 @@ public:
         cmd->add_flag("--if-not-exists", ifNotExists_,
                       "CAS precondition: fail with conflict if live document already exists at "
                       "path (alias for --expect-hash none)");
+        cmd->add_flag("--immutable", immutable_,
+                      "Mark path head as write-once immutable while active (cannot be "
+                      "overwritten, updated, or deleted until TTL expiry)");
+        cmd->add_option("--lock-meta", lockMetaKeys_,
+                        "Lock metadata key(s) against modification on update or overwrite "
+                        "(repeatable, e.g., --lock-meta owner)");
+        cmd->add_option("--max-active", maxActiveLeases_,
+                        "Atomically enforce maximum live active documents matching "
+                        "--lease-prefix/--lease-meta (0 = disabled)")
+            ->check(CLI::NonNegativeNumber);
+        cmd->add_option("--lease-prefix", leasePrefix_,
+                        "Path prefix scope for --max-active (e.g., lease/)");
+        cmd->add_option("--lease-meta", leaseMetaRaw_,
+                        "Metadata filter scope for --max-active as key=value (repeatable, "
+                        "e.g., --lease-meta owner=swarm-2)");
 
         cmd->add_option("--format", format_, "Output format: text, json")
             ->default_val("text")
@@ -496,6 +511,24 @@ public:
             }
             const std::string effectiveExpectHash =
                 ifNotExists_ ? std::string("none") : yams::common::trimCopy(expectHash_);
+            for (const auto& lockKey : lockMetaKeys_) {
+                if (!metadata::isValidLockMetaKey(lockKey)) {
+                    co_return Error{ErrorCode::InvalidArgument,
+                                    "Invalid --lock-meta key '" + lockKey +
+                                        "': must be non-empty, non-reserved, and free of "
+                                        "commas/spaces"};
+                }
+            }
+            std::map<std::string, std::string> parsedLeaseMeta;
+            if (!leaseMetaRaw_.empty()) {
+                auto lmRes = sanitizeMetadata(leaseMetaRaw_);
+                if (!lmRes) {
+                    co_return lmRes.error();
+                }
+                for (const auto& [k, v] : lmRes.value()) {
+                    parsedLeaseMeta[k] = v;
+                }
+            }
             // Attempt daemon-first add; fall back to service-based local execution
             {
                 // Determine effective paths list (prefer multi-path if provided)
@@ -605,6 +638,33 @@ public:
                 if (!sanitizedMetadataRes)
                     co_return sanitizedMetadataRes.error();
                 const auto& sanitizedMetadata = sanitizedMetadataRes.value();
+                for (const auto& [mk, mv] : sanitizedMetadata) {
+                    (void)mv;
+                    if (metadata::isReservedMetadataKey(mk)) {
+                        co_return Error{ErrorCode::PermissionDenied,
+                                        "Metadata key '" + mk + "' uses reserved '" +
+                                            std::string(metadata::kReservedMetadataPrefix) +
+                                            "' namespace"};
+                    }
+                }
+                const bool hasSingleDocIntegrityFlags =
+                    immutable_ || !lockMetaKeys_.empty() || maxActiveLeases_ > 0;
+                if (hasSingleDocIntegrityFlags) {
+                    bool hasDirTarget = recursive_;
+                    for (const auto& p : paths) {
+                        std::error_code dirEc;
+                        if (p.string() != "-" && std::filesystem::is_directory(p, dirEc)) {
+                            hasDirTarget = true;
+                            break;
+                        }
+                    }
+                    if (hasDirTarget) {
+                        co_return Error{
+                            ErrorCode::InvalidArgument,
+                            "--immutable, --lock-meta, and --max-active are only supported for "
+                            "single-document adds, not directory or recursive adds"};
+                    }
+                }
 
                 std::string sanitizedCollection = yams::common::trimCopy(collection_);
                 if (hasUnsupportedControlChars(sanitizedCollection)) {
@@ -780,6 +840,11 @@ public:
                     if (!effectiveExpectHash.empty()) {
                         aopts.expectHash = effectiveExpectHash;
                     }
+                    aopts.immutable = immutable_;
+                    aopts.lockMetaKeys = lockMetaKeys_;
+                    aopts.maxActiveLeases = static_cast<uint32_t>(maxActiveLeases_);
+                    aopts.leasePrefix = leasePrefix_;
+                    aopts.leaseMetadataFilters = parsedLeaseMeta;
                     return aopts;
                 };
 
@@ -866,6 +931,8 @@ public:
                             successfulRequests++;
                         } else if (result.error().code != ErrorCode::Conflict &&
                                    result.error().code != ErrorCode::InvalidArgument &&
+                                   result.error().code != ErrorCode::PermissionDenied &&
+                                   result.error().code != ErrorCode::ResourceExhausted &&
                                    cli_->getAppContext()) {
                             // Socket-only client builds cannot fall back to embedded daemon mode.
                             // Stdin is already buffered here, so preserve `yams add -` usability by
@@ -886,6 +953,11 @@ public:
                             if (!effectiveExpectHash.empty()) {
                                 req.expectHash = effectiveExpectHash;
                             }
+                            req.immutable = immutable_;
+                            req.lockMetaKeys = lockMetaKeys_;
+                            req.maxActiveLeases = static_cast<uint32_t>(maxActiveLeases_);
+                            req.leasePrefix = leasePrefix_;
+                            req.leaseMetadataFilters = parsedLeaseMeta;
                             for (const auto& [key, value] : aopts.metadata) {
                                 req.metadata[key] = value;
                             }
@@ -1029,18 +1101,16 @@ private:
                   {"success", false},
                   {"error", err.message},
                   {"code", static_cast<int>(err.code)}};
-        if (err.code == ErrorCode::Conflict && err.detailsJson.has_value() &&
-            !err.detailsJson->empty()) {
+        if ((err.code == ErrorCode::Conflict || err.code == ErrorCode::ResourceExhausted) &&
+            err.detailsJson.has_value() && !err.detailsJson->empty()) {
             const auto parsed = json::parse(*err.detailsJson, nullptr, false);
             if (parsed.is_object()) {
-                if (parsed.contains("current_hash")) {
-                    item["current_hash"] = parsed["current_hash"];
-                }
-                if (parsed.contains("current_version")) {
-                    item["current_version"] = parsed["current_version"];
-                }
-                if (parsed.contains("current_metadata")) {
-                    item["current_metadata"] = parsed["current_metadata"];
+                for (const char* field :
+                     {"current_hash", "current_version", "current_metadata", "active_count",
+                      "max_active", "path_prefix", "lease_metadata"}) {
+                    if (parsed.contains(field)) {
+                        item[field] = parsed[field];
+                    }
                 }
             }
         }
@@ -1574,6 +1644,19 @@ private:
         } else if (!expectHash_.empty()) {
             req.expectHash = yams::common::trimCopy(expectHash_);
         }
+        req.immutable = immutable_;
+        req.lockMetaKeys = lockMetaKeys_;
+        req.maxActiveLeases = static_cast<uint32_t>(maxActiveLeases_);
+        req.leasePrefix = leasePrefix_;
+        if (!leaseMetaRaw_.empty()) {
+            auto lmRes = sanitizeMetadata(leaseMetaRaw_);
+            if (!lmRes) {
+                return lmRes.error();
+            }
+            for (const auto& [k, v] : lmRes.value()) {
+                req.leaseMetadataFilters[k] = v;
+            }
+        }
 
         return documentService->store(req);
     }
@@ -1643,6 +1726,19 @@ private:
             req.expectHash = "none";
         } else if (!expectHash_.empty()) {
             req.expectHash = yams::common::trimCopy(expectHash_);
+        }
+        req.immutable = immutable_;
+        req.lockMetaKeys = lockMetaKeys_;
+        req.maxActiveLeases = static_cast<uint32_t>(maxActiveLeases_);
+        req.leasePrefix = leasePrefix_;
+        if (!leaseMetaRaw_.empty()) {
+            auto lmRes = sanitizeMetadata(leaseMetaRaw_);
+            if (!lmRes) {
+                return lmRes.error();
+            }
+            for (const auto& [k, v] : lmRes.value()) {
+                req.leaseMetadataFilters[k] = v;
+            }
         }
 
         return documentService->store(req);
@@ -1790,10 +1886,15 @@ private:
     // Session isolation options (PBI-082)
     bool bypassSession_ = false;
 
-    // Scratchpad / TTL / CAS options
+    // Scratchpad / TTL / CAS / integrity / lease-cap options
     std::string ttlRaw_;
     std::string expectHash_;
     bool ifNotExists_ = false;
+    bool immutable_ = false;
+    std::vector<std::string> lockMetaKeys_;
+    int maxActiveLeases_ = 0;
+    std::string leasePrefix_;
+    std::vector<std::string> leaseMetaRaw_;
     std::string format_ = "text";
     bool hashOnly_ = false;
 

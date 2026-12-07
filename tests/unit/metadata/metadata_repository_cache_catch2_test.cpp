@@ -555,3 +555,232 @@ TEST_CASE("MetadataRepository: TTL expiry listener does not deadlock and concurr
     std::error_code ec;
     std::filesystem::remove(dbPath, ec);
 }
+
+TEST_CASE("MetadataRepository: immutable path heads, locked metadata keys, reserved namespace, "
+          "and atomic active-lease caps",
+          "[metadata][integrity][lease-cap][catch2]") {
+    using yams::ErrorCode;
+    const auto dbPath = tempDbPath("integrity_lease_cap_test");
+    ConnectionPoolConfig cfg;
+    cfg.minConnections = 1;
+    cfg.maxConnections = 4;
+    ConnectionPool pool(dbPath.string(), cfg);
+    REQUIRE(pool.initialize().has_value());
+
+    MetadataRepository repo(pool);
+
+    SECTION("reserved yams:* namespace is rejected by setMetadataBatchCas") {
+        auto doc = mk("/notes/reserved.txt", "reserved_hash_1");
+        auto idRes = repo.insertDocumentWithMetadataCas(doc, {{"owner", MetadataValue("swarm-1")}},
+                                                        "none", nullptr, false, true);
+        REQUIRE(idRes.has_value());
+        auto bad =
+            repo.setMetadataBatchCas(idRes.value(), {{"yams:immutable", MetadataValue("1")}}, {});
+        REQUIRE_FALSE(bad.has_value());
+        CHECK(bad.error().code == ErrorCode::PermissionDenied);
+    }
+
+    SECTION("immutable head blocks CAS overwrite, non-CAS overwrite, metadata edit, and retire "
+            "until TTL expiry") {
+        auto doc = mk("/r25/finding-1", "finding_hash_1");
+        const auto expTime =
+            std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()) +
+            std::chrono::seconds(2);
+        doc.expiresAt = expTime;
+        auto idRes = repo.insertDocumentWithMetadataCas(
+            doc,
+            {{"owner", MetadataValue("swarm-1")},
+             {"status", MetadataValue("open")},
+             {std::string(kImmutableMetadataKey), MetadataValue("1")}},
+            "none", nullptr, false, true);
+        REQUIRE(idRes.has_value());
+        CHECK(repo.isPathImmutable("/r25/finding-1").value());
+        CHECK(repo.isDocumentImmutable(idRes.value()).value());
+
+        // CAS overwrite even with matching expectHash is denied.
+        auto overwriteDoc = mk("/r25/finding-1", "finding_hash_tampered");
+        auto casOverwrite =
+            repo.insertDocumentWithMetadataCas(overwriteDoc, {{"status", MetadataValue("refuted")}},
+                                               "finding_hash_1", nullptr, false, true);
+        REQUIRE_FALSE(casOverwrite.has_value());
+        CHECK(casOverwrite.error().code == ErrorCode::PermissionDenied);
+
+        // Non-CAS path-head overwrite is denied.
+        auto nonCasDoc = mk("/r25/finding-1", "finding_hash_tampered_2");
+        auto nonCasId = repo.insertDocument(nonCasDoc);
+        REQUIRE(nonCasId.has_value());
+        auto nonCasHead = repo.recordDocumentPath(nonCasDoc, nonCasId.value(),
+                                                  {{"status", MetadataValue("refuted")}});
+        REQUIRE_FALSE(nonCasHead.has_value());
+        CHECK(nonCasHead.error().code == ErrorCode::PermissionDenied);
+
+        // Metadata update is denied.
+        auto metaEdit =
+            repo.setMetadataBatchCas(idRes.value(), {{"status", MetadataValue("refuted")}}, {});
+        REQUIRE_FALSE(metaEdit.has_value());
+        CHECK(metaEdit.error().code == ErrorCode::PermissionDenied);
+
+        // Path retirement is denied while active.
+        auto retireRes = repo.retireDocumentPath("/r25/finding-1");
+        REQUIRE_FALSE(retireRes.has_value());
+        CHECK(retireRes.error().code == ErrorCode::PermissionDenied);
+
+        // Once TTL expires, immutability lifts cleanly.
+        std::this_thread::sleep_until(expTime + std::chrono::milliseconds(100));
+        CHECK_FALSE(repo.isPathImmutable("/r25/finding-1").value());
+        CHECK_FALSE(repo.isDocumentImmutable(idRes.value()).value());
+        auto afterExp = repo.insertDocumentWithMetadataCas(
+            mk("/r25/finding-1", "finding_hash_after_ttl"), {{"status", MetadataValue("reopened")}},
+            "none", nullptr, false, true);
+        REQUIRE(afterExp.has_value());
+    }
+
+    SECTION("locked metadata keys block tampering on update and path overwrite while permitting "
+            "other edits") {
+        auto doc = mk("/r25/finding-locked", "locked_hash_1");
+        auto idRes = repo.insertDocumentWithMetadataCas(
+            doc,
+            {{"owner", MetadataValue("swarm-1")},
+             {"status", MetadataValue("open")},
+             {std::string(kLockedKeysMetadataKey), MetadataValue("owner")}},
+            "none", nullptr, false, true);
+        REQUIRE(idRes.has_value());
+
+        // Unlocked key update succeeds.
+        REQUIRE(
+            repo.setMetadataBatchCas(idRes.value(), {{"status", MetadataValue("confirmed")}}, {})
+                .has_value());
+
+        // Locked key update is denied.
+        auto spoof =
+            repo.setMetadataBatchCas(idRes.value(), {{"owner", MetadataValue("swarm-2")}}, {});
+        REQUIRE_FALSE(spoof.has_value());
+        CHECK(spoof.error().code == ErrorCode::PermissionDenied);
+
+        // Overwrite trying to change owner is denied.
+        auto badOverwrite = repo.insertDocumentWithMetadataCas(
+            mk("/r25/finding-locked", "locked_hash_2"), {{"owner", MetadataValue("swarm-2")}},
+            "locked_hash_1", nullptr, false, true);
+        REQUIRE_FALSE(badOverwrite.has_value());
+        CHECK(badOverwrite.error().code == ErrorCode::PermissionDenied);
+
+        // Overwrite trying to inject a locked-but-absent key is denied.
+        auto absentLockDoc = mk("/r25/finding-absent-lock", "absent_lock_hash_1");
+        auto absentId = repo.insertDocumentWithMetadataCas(
+            absentLockDoc,
+            {{"status", MetadataValue("open")},
+             {std::string(kLockedKeysMetadataKey), MetadataValue("owner")}},
+            "none", nullptr, false, true);
+        REQUIRE(absentId.has_value());
+        auto injectLocked = repo.insertDocumentWithMetadataCas(
+            mk("/r25/finding-absent-lock", "absent_lock_hash_2"),
+            {{"owner", MetadataValue("attacker")}}, "absent_lock_hash_1", nullptr, false, true);
+        REQUIRE_FALSE(injectLocked.has_value());
+        CHECK(injectLocked.error().code == ErrorCode::PermissionDenied);
+
+        // Overwrite preserving owner succeeds AND retains lock on the new head.
+        auto okOverwrite = repo.insertDocumentWithMetadataCas(
+            mk("/r25/finding-locked", "locked_hash_3"),
+            {{"owner", MetadataValue("swarm-1")}, {"status", MetadataValue("v2")}}, "locked_hash_1",
+            nullptr, false, true);
+        REQUIRE(okOverwrite.has_value());
+        auto spoofAfterOverwrite = repo.setMetadataBatchCas(
+            okOverwrite.value(), {{"owner", MetadataValue("swarm-9")}}, {});
+        REQUIRE_FALSE(spoofAfterOverwrite.has_value());
+        CHECK(spoofAfterOverwrite.error().code == ErrorCode::PermissionDenied);
+    }
+
+    SECTION("active lease cap enforces atomic limit under concurrency and releases on retire/TTL") {
+        ActiveLeaseCap cap;
+        cap.maxActive = 2;
+        cap.pathPrefix = "lease/";
+        cap.metadataFilters = {{"owner", "swarm-2"}};
+
+        // 8 concurrent threads race to claim 8 distinct lease/lane-* paths for swarm-2 with cap=2.
+        std::atomic<int> succeeded{0};
+        std::atomic<int> capExhausted{0};
+        std::mutex winMu;
+        std::string heldPath;
+        std::string heldHash;
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 8; ++i) {
+            threads.emplace_back([&, i]() {
+                auto d =
+                    mk("/lease/lane-" + std::to_string(i), "lease_race_hash_" + std::to_string(i));
+                d.expiresAt =
+                    std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()) +
+                    std::chrono::seconds(2);
+                auto r = repo.insertDocumentWithMetadataCas(
+                    d, {{"owner", MetadataValue("swarm-2")}}, "none", nullptr, false, true, cap);
+                if (r) {
+                    succeeded.fetch_add(1, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lk(winMu);
+                    if (heldPath.empty()) {
+                        heldPath = d.filePath;
+                        heldHash = d.sha256Hash;
+                    }
+                } else if (r.error().code == ErrorCode::ResourceExhausted) {
+                    capExhausted.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (auto& t : threads) {
+            t.join();
+        }
+        CHECK(succeeded.load() == 2);
+        CHECK(capExhausted.load() == 6);
+
+        // Different owner is unaffected by swarm-2's cap.
+        ActiveLeaseCap otherCap = cap;
+        otherCap.metadataFilters = {{"owner", "swarm-1"}};
+        auto otherRes = repo.insertDocumentWithMetadataCas(
+            mk("/lease/lane-other", "lease_other_hash"), {{"owner", MetadataValue("swarm-1")}},
+            "none", nullptr, false, true, otherCap);
+        REQUIRE(otherRes.has_value());
+
+        // Different prefix is unaffected (leases under lease/ do not count against notes/).
+        ActiveLeaseCap notesCap = cap;
+        notesCap.pathPrefix = "notes/";
+        auto nonLease = repo.insertDocumentWithMetadataCas(mk("/notes/unrelated", "unrelated_hash"),
+                                                           {{"owner", MetadataValue("swarm-2")}},
+                                                           "none", nullptr, false, true, notesCap);
+        REQUIRE(nonLease.has_value());
+
+        // Prefix normalization handles ./lease/ and lease// and does not match leases/.
+        ActiveLeaseCap dotSlashCap = cap;
+        dotSlashCap.pathPrefix = "./lease//";
+        auto dotSlashBlocked = repo.insertDocumentWithMetadataCas(
+            mk("/lease/lane-dotslash", "lease_dotslash_hash"),
+            {{"owner", MetadataValue("swarm-2")}}, "none", nullptr, false, true, dotSlashCap);
+        REQUIRE_FALSE(dotSlashBlocked.has_value());
+        CHECK(dotSlashBlocked.error().code == ErrorCode::ResourceExhausted);
+
+        ActiveLeaseCap leasesCap = cap;
+        leasesCap.pathPrefix = "leases";
+        auto leasesAllowed = repo.insertDocumentWithMetadataCas(
+            mk("/leases/other", "leases_other_hash"), {{"owner", MetadataValue("swarm-2")}}, "none",
+            nullptr, false, true, leasesCap);
+        REQUIRE(leasesAllowed.has_value());
+
+        // Self-renewal of an already-held lease path succeeds even while at cap=2.
+        REQUIRE_FALSE(heldPath.empty());
+        auto renewDoc = mk(heldPath, "lease_renew_hash");
+        renewDoc.expiresAt =
+            std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()) +
+            std::chrono::seconds(2);
+        auto renewRes = repo.insertDocumentWithMetadataCas(
+            renewDoc, {{"owner", MetadataValue("swarm-2")}}, heldHash, nullptr, false, true, cap);
+        REQUIRE(renewRes.has_value());
+
+        // After TTL expiry (2s), swarm-2 can claim again cleanly.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+        auto postTtl = repo.insertDocumentWithMetadataCas(
+            mk("/lease/lane-after-ttl", "lease_after_ttl_hash"),
+            {{"owner", MetadataValue("swarm-2")}}, "none", nullptr, false, true, cap);
+        REQUIRE(postTtl.has_value());
+    }
+
+    pool.shutdown();
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
+}

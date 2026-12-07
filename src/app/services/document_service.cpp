@@ -208,9 +208,9 @@ inline void addMetadataToMap(const std::unordered_map<std::string, std::string>&
 }
 
 bool isAutoManagedDocumentMetadataKey(std::string_view key) {
-    return key == "snapshot_id" || key == "snapshot_time" || key == "snapshot_label" ||
-           key == "mime_type" || key == "no_embeddings" || key == "is_latest" ||
-           key == "series_key" || key == "version" || key == "content_hash";
+    return metadata::isReservedMetadataKey(key) || key == "snapshot_id" || key == "snapshot_time" ||
+           key == "snapshot_label" || key == "mime_type" || key == "no_embeddings" ||
+           key == "is_latest" || key == "series_key" || key == "version" || key == "content_hash";
 }
 
 Result<void> validateStoreDocumentSchemas(const StoreDocumentRequest& req) {
@@ -1291,6 +1291,40 @@ private:
             resp.deleted.push_back(r);
             return;
         }
+        // Reject deleting/retiring active (non-expired) immutable documents.
+        if (target.doc && ctx_.metadataRepo) {
+            if (req.hash.empty() && ctx_.metadataRepo->supportsDocumentPaths()) {
+                auto pathImm = ctx_.metadataRepo->isPathImmutable(target.doc->filePath);
+                if (!pathImm) {
+                    r.errorCode = pathImm.error().code;
+                    r.error = pathImm.error().message;
+                    resp.errors.push_back(r);
+                    return;
+                }
+                if (pathImm.value()) {
+                    r.errorCode = ErrorCode::PermissionDenied;
+                    r.error = "Path '" + target.doc->filePath +
+                              "' is immutable and cannot be deleted while active";
+                    resp.errors.push_back(r);
+                    return;
+                }
+            } else {
+                auto docImm = ctx_.metadataRepo->isDocumentImmutable(target.doc->id);
+                if (!docImm) {
+                    r.errorCode = docImm.error().code;
+                    r.error = docImm.error().message;
+                    resp.errors.push_back(r);
+                    return;
+                }
+                if (docImm.value()) {
+                    r.errorCode = ErrorCode::PermissionDenied;
+                    r.error = "Document '" + target.name +
+                              "' is immutable and cannot be deleted while active";
+                    resp.errors.push_back(r);
+                    return;
+                }
+            }
+        }
         // A name identifies a location, not every reference to its CAS hash.
         // Keep explicit hash deletion and keepRefs' corpus-wide semantics below.
         if (target.doc && req.hash.empty() && ctx_.metadataRepo->supportsDocumentPaths()) {
@@ -1845,6 +1879,22 @@ public:
         if (!ctx_.store) {
             return Error{ErrorCode::NotInitialized, "Content store not available"};
         }
+        // Reject caller writes to the reserved yams:* metadata namespace.
+        for (const auto& [k, v] : req.metadata) {
+            (void)v;
+            if (metadata::isReservedMetadataKey(k)) {
+                return Error{ErrorCode::PermissionDenied,
+                             "Metadata key '" + k + "' uses reserved '" +
+                                 std::string(metadata::kReservedMetadataPrefix) + "' namespace"};
+            }
+        }
+        for (const auto& lockKey : req.lockMetaKeys) {
+            if (!metadata::isValidLockMetaKey(lockKey)) {
+                return Error{ErrorCode::InvalidArgument,
+                             "Invalid --lock-meta key '" + lockKey +
+                                 "': must be non-empty, non-reserved, and free of commas/spaces"};
+            }
+        }
         if (auto schemaCheck = validateStoreDocumentSchemas(req); !schemaCheck) {
             return schemaCheck.error();
         }
@@ -1899,6 +1949,15 @@ public:
             tmpToRemove.reset();
 
             auto tagPairs = buildMetadataTagPairs(md);
+            if (req.immutable) {
+                tagPairs.emplace_back(std::string(metadata::kImmutableMetadataKey),
+                                      metadata::MetadataValue("1"));
+            }
+            if (!req.lockMetaKeys.empty()) {
+                tagPairs.emplace_back(
+                    std::string(metadata::kLockedKeysMetadataKey),
+                    metadata::MetadataValue(metadata::encodeLockedMetadataKeys(req.lockMetaKeys)));
+            }
             auto snapshotRecord = buildIngestSnapshotRecord(req, info, snapshotId, now);
 
             recordDocumentStorePhase("metadata_prepare", metadataPrepareStart);
@@ -1910,18 +1969,45 @@ public:
             // deadlock-free even when store() runs on the daemon io_context.
             metadata::MetadataOpScope metadataScope("app_store_document");
             const auto repoInsertStart = std::chrono::steady_clock::now();
-            const bool useCas = req.expectHash.has_value() && !req.expectHash->empty();
+            const bool explicitCas = (req.expectHash.has_value() && !req.expectHash->empty()) ||
+                                     req.immutable || !req.lockMetaKeys.empty() ||
+                                     req.maxActiveLeases > 0;
+            bool pathProtected = false;
+            if (!explicitCas) {
+                auto protRes = ctx_.metadataRepo->hasActivePathProtection(info.filePath);
+                if (!protRes) {
+                    if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                        (void)ctx_.store->remove(out.hash);
+                    }
+                    return protRes.error();
+                }
+                pathProtected = protRes.value();
+            }
+            const bool useCas = explicitCas || pathProtected;
             if (useCas) {
                 Result<int64_t> casIns =
                     Error{ErrorCode::InternalError, "CAS metadata insert did not run"};
+                std::optional<metadata::ActiveLeaseCap> leaseCap;
+                if (req.maxActiveLeases > 0) {
+                    metadata::ActiveLeaseCap cap;
+                    cap.maxActive = req.maxActiveLeases;
+                    cap.pathPrefix = req.leasePrefix;
+                    cap.metadataFilters.reserve(req.leaseMetadataFilters.size());
+                    for (const auto& [fk, fv] : req.leaseMetadataFilters) {
+                        cap.metadataFilters.emplace_back(fk, fv);
+                    }
+                    leaseCap = std::move(cap);
+                }
+                const std::string expectHashVal =
+                    (req.expectHash && !req.expectHash->empty()) ? *req.expectHash : std::string{};
                 {
                     // Serialize CAS head check + insert against concurrent non-CAS versioning
                     // and path-head updates on the same logical path.
                     std::lock_guard<std::mutex> pathLock(pathVersioningMutexFor(info.filePath));
                     casIns = ctx_.metadataRepo->insertDocumentWithMetadataCas(
-                        info, tagPairs, *req.expectHash, &snapshotRecord,
-                        req.combineMetadataPathTree,
-                        /*initializePathSeriesInTransaction=*/true);
+                        info, tagPairs, expectHashVal, &snapshotRecord, req.combineMetadataPathTree,
+                        /*initializePathSeriesInTransaction=*/true, leaseCap,
+                        /*enforcePathProtection=*/pathProtected);
                 }
                 recordDocumentStorePhase("metadata_insert", repoInsertStart);
                 if (!casIns) {
@@ -2026,6 +2112,41 @@ public:
         if (ctx_.store) {
             for (std::size_t i = 0; i < requests.size(); ++i) {
                 const auto& request = requests[i];
+                bool reservedViolation = false;
+                for (const auto& [k, v] : request.metadata) {
+                    (void)v;
+                    if (metadata::isReservedMetadataKey(k)) {
+                        outcomes[i] = Error{ErrorCode::PermissionDenied,
+                                            "Metadata key '" + k + "' uses reserved '" +
+                                                std::string(metadata::kReservedMetadataPrefix) +
+                                                "' namespace"};
+                        reservedViolation = true;
+                        break;
+                    }
+                }
+                if (reservedViolation) {
+                    continue;
+                }
+                bool invalidLockKey = false;
+                for (const auto& lockKey : request.lockMetaKeys) {
+                    if (!metadata::isValidLockMetaKey(lockKey)) {
+                        outcomes[i] = Error{ErrorCode::InvalidArgument,
+                                            "Invalid --lock-meta key '" + lockKey +
+                                                "': must be non-empty, non-reserved, and free of "
+                                                "commas/spaces"};
+                        invalidLockKey = true;
+                        break;
+                    }
+                }
+                if (invalidLockKey) {
+                    continue;
+                }
+                if (request.immutable || !request.lockMetaKeys.empty() ||
+                    request.maxActiveLeases > 0 ||
+                    (request.expectHash.has_value() && !request.expectHash->empty())) {
+                    outcomes[i] = store(request);
+                    continue;
+                }
                 if (auto schemaCheck = validateStoreDocumentSchemas(request); !schemaCheck) {
                     outcomes[i] = schemaCheck.error();
                     continue;
@@ -3741,6 +3862,38 @@ public:
         // cannot validate against stale snapshots and produce a schema-violating combined state.
         std::lock_guard<std::mutex> docUpdateLock(mutexForDocumentUpdate(target.id));
 
+        YAMS_DCHECK(target.id > 0,
+                    "document metadata updates should target a persisted document id");
+
+        // Reject user writes to reserved yams:* metadata keys and active immutable documents
+        // BEFORE schema validation, backup blob creation, or content store writes.
+        for (const auto& [k, v] : req.keyValues) {
+            (void)v;
+            if (metadata::isReservedMetadataKey(k)) {
+                return Error{ErrorCode::PermissionDenied,
+                             "Metadata key '" + k + "' uses reserved '" +
+                                 std::string(metadata::kReservedMetadataPrefix) + "' namespace"};
+            }
+        }
+        for (const auto& p : req.pairs) {
+            const auto pos = p.find('=');
+            if (pos != std::string::npos) {
+                const auto k = p.substr(0, pos);
+                if (metadata::isReservedMetadataKey(k)) {
+                    return Error{ErrorCode::PermissionDenied,
+                                 "Metadata key '" + k + "' uses reserved '" +
+                                     std::string(metadata::kReservedMetadataPrefix) +
+                                     "' namespace"};
+                }
+            }
+        }
+        if (auto immRes = ctx_.metadataRepo->isDocumentImmutable(target.id); !immRes) {
+            return immRes.error();
+        } else if (immRes.value()) {
+            return Error{ErrorCode::PermissionDenied,
+                         "Document is immutable and cannot be modified while active"};
+        }
+
         if (auto schemaCheck = validateUpdateMetadataSchemas(*ctx_.metadataRepo, target.id, req);
             !schemaCheck) {
             return schemaCheck.error();
@@ -3772,9 +3925,6 @@ public:
             }
         }
 
-        YAMS_DCHECK(target.id > 0,
-                    "document metadata updates should target a persisted document id");
-
         std::optional<std::string> pendingContentHash;
 
         // Handle content update if requested
@@ -3794,9 +3944,15 @@ public:
             } else if (req.atomic) {
                 pendingContentHash = stored.value().contentHash;
             } else {
-                auto updateHash = ctx_.metadataRepo->setMetadata(
-                    target.id, "content_hash", metadata::MetadataValue(stored.value().contentHash));
-                if (updateHash) {
+                auto updateHash = ctx_.metadataRepo->setMetadataBatchCas(
+                    target.id,
+                    {{"content_hash", metadata::MetadataValue(stored.value().contentHash)}}, {});
+                if (!updateHash) {
+                    if (updateHash.error().code == ErrorCode::PermissionDenied ||
+                        updateHash.error().code == ErrorCode::Conflict) {
+                        return updateHash.error();
+                    }
+                } else {
                     resp.contentUpdated = true;
                     resp.hash = stored.value().contentHash;
                 }
@@ -3849,7 +4005,7 @@ public:
                 resp.tagsRemoved++;
             }
 
-            if (!req.expectMetadata.empty()) {
+            if (!req.expectMetadata.empty() || !metadataEntries.empty()) {
                 metadata::MetadataOpScope metadataScope("app_document_update_metadata_cas");
                 std::vector<std::pair<std::string, metadata::MetadataValue>> casUpdates;
                 casUpdates.reserve(metadataEntries.size());
@@ -3860,20 +4016,14 @@ public:
                 auto metadataResult = ctx_.metadataRepo->setMetadataBatchCas(target.id, casUpdates,
                                                                              req.expectMetadata);
                 if (!metadataResult) {
-                    if (metadataResult.error().code == ErrorCode::Conflict) {
+                    if (metadataResult.error().code == ErrorCode::Conflict ||
+                        metadataResult.error().code == ErrorCode::PermissionDenied) {
                         return metadataResult.error();
                     }
                     return Error{ErrorCode::InternalError, "Failed to apply metadata batch: " +
                                                                metadataResult.error().message};
                 }
                 pathMetadataSyncedInCas = true;
-            } else if (!metadataEntries.empty()) {
-                metadata::MetadataOpScope metadataScope("app_document_update_metadata");
-                auto metadataResult = ctx_.metadataRepo->setMetadataBatch(metadataEntries);
-                if (!metadataResult) {
-                    return Error{ErrorCode::InternalError, "Failed to apply metadata batch: " +
-                                                               metadataResult.error().message};
-                }
             }
 
             resp.tagsAdded = req.addTags.size();
@@ -3882,56 +4032,6 @@ public:
                 resp.hash = *pendingContentHash;
             }
         } else {
-            auto applyIndividually = [&]() {
-                for (const auto& [k, v] : req.keyValues) {
-                    auto u =
-                        ctx_.metadataRepo->setMetadata(target.id, k, metadata::MetadataValue(v));
-                    if (!u) {
-                        errors.push_back("Failed to update metadata: " + k);
-                    } else {
-                        count++;
-                    }
-                }
-
-                for (const auto& p : req.pairs) {
-                    auto pos = p.find('=');
-                    if (pos == std::string::npos) {
-                        continue;
-                    }
-                    std::string k = p.substr(0, pos);
-                    std::string v = p.substr(pos + 1);
-                    auto u =
-                        ctx_.metadataRepo->setMetadata(target.id, k, metadata::MetadataValue(v));
-                    if (!u) {
-                        errors.push_back("Failed to update metadata: " + k);
-                    } else {
-                        count++;
-                    }
-                }
-
-                for (const auto& tag : req.addTags) {
-                    auto u = ctx_.metadataRepo->setMetadata(target.id, "tag:" + tag,
-                                                            metadata::MetadataValue(tag));
-                    if (!u) {
-                        errors.push_back("Failed to add tag: " + tag);
-                    } else {
-                        resp.tagsAdded++;
-                    }
-                }
-
-                for (const auto& tag : req.removeTags) {
-                    if (!currentTagSet.contains(tag)) {
-                        continue;
-                    }
-                    auto u = ctx_.metadataRepo->removeMetadata(target.id, "tag:" + tag);
-                    if (!u) {
-                        errors.push_back("Failed to remove tag: " + tag);
-                    } else {
-                        resp.tagsRemoved++;
-                    }
-                }
-            };
-
             std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>> metadataEntries;
             metadataEntries.reserve(static_cast<std::size_t>(req.keyValues.size() +
                                                              req.pairs.size() + req.addTags.size() +
@@ -3965,22 +4065,28 @@ public:
                 batchTagsRemoved++;
             }
 
-            if (metadataEntries.size() > 1) {
+            if (!metadataEntries.empty()) {
                 metadata::MetadataOpScope metadataScope("app_document_update_metadata_non_atomic");
-                auto metadataResult = ctx_.metadataRepo->setMetadataBatch(metadataEntries);
+                std::vector<std::pair<std::string, metadata::MetadataValue>> casUpdates;
+                casUpdates.reserve(metadataEntries.size());
+                for (auto& [docId, key, val] : metadataEntries) {
+                    (void)docId;
+                    casUpdates.emplace_back(std::move(key), std::move(val));
+                }
+                auto metadataResult =
+                    ctx_.metadataRepo->setMetadataBatchCas(target.id, casUpdates, {});
                 if (metadataResult) {
                     count += batchUpdateCount;
                     resp.tagsAdded += batchTagsAdded;
                     resp.tagsRemoved += batchTagsRemoved;
+                    pathMetadataSyncedInCas = true;
+                } else if (metadataResult.error().code == ErrorCode::PermissionDenied ||
+                           metadataResult.error().code == ErrorCode::Conflict) {
+                    return metadataResult.error();
                 } else {
-                    spdlog::debug(
-                        "DocumentService: non-atomic metadata batch failed for doc {}: {}; "
-                        "falling back to per-entry writes",
-                        target.id, metadataResult.error().message);
-                    applyIndividually();
+                    errors.push_back("Failed to update metadata: " +
+                                     metadataResult.error().message);
                 }
-            } else {
-                applyIndividually();
             }
         }
 
@@ -4012,6 +4118,9 @@ public:
                 if (auto mirrored =
                         ctx_.metadataRepo->applyDocumentPathMetadata(target.id, locationChanges);
                     !mirrored) {
+                    if (mirrored.error().code == ErrorCode::PermissionDenied) {
+                        return mirrored.error();
+                    }
                     errors.push_back("Failed to update location metadata: " +
                                      mirrored.error().message);
                 }

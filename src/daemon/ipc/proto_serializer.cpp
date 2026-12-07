@@ -964,6 +964,17 @@ template <> struct ProtoBinding<AddDocumentRequest> {
         if (!r.expectHash.empty()) {
             o->set_expect_hash(yams::common::sanitizeUtf8(r.expectHash));
         }
+        if (r.immutable) {
+            o->set_immutable(true);
+        }
+        set_string_list(r.lockMetaKeys, o->mutable_lock_meta_keys());
+        if (r.maxActiveLeases > 0) {
+            o->set_max_active_leases(r.maxActiveLeases);
+        }
+        if (!r.leasePrefix.empty()) {
+            o->set_lease_prefix(yams::common::sanitizeUtf8(r.leasePrefix));
+        }
+        to_kv_pairs(r.leaseMetadataFilters, o->mutable_lease_metadata_filters());
         if (!r.sessionId.empty()) {
             o->set_session_id(yams::common::sanitizeUtf8(r.sessionId));
         }
@@ -993,6 +1004,11 @@ template <> struct ProtoBinding<AddDocumentRequest> {
         r.waitTimeoutSeconds = i.wait_timeout_seconds();
         r.ttlSeconds = i.ttl_seconds();
         r.expectHash = i.expect_hash();
+        r.immutable = i.immutable();
+        r.lockMetaKeys = get_string_list(i.lock_meta_keys());
+        r.maxActiveLeases = i.max_active_leases();
+        r.leasePrefix = i.lease_prefix();
+        r.leaseMetadataFilters = from_kv_pairs(i.lease_metadata_filters());
         r.sessionId = i.session_id();
         r.instanceId = i.instance_id();
         return r;
