@@ -154,8 +154,8 @@ boost::asio::awaitable<Response> RequestDispatcher::handlePruneRequest(const Pru
             const auto candidateCount = candidates.size();
             workCoordinator->spawnDetached(
                 getWorkerExecutor(),
-                [metaRepo = std::move(metaRepo), documentService = std::move(documentService),
-                 lifecycle, candidates = std::move(candidates)]() -> boost::asio::awaitable<void> {
+                [documentService = std::move(documentService), lifecycle,
+                 candidates = std::move(candidates)]() -> boost::asio::awaitable<void> {
                     uint64_t deleted = 0;
                     uint64_t failed = 0;
                     uint64_t bytesFreed = 0;
@@ -205,23 +205,23 @@ boost::asio::awaitable<Response> RequestDispatcher::handlePruneRequest(const Pru
                             co_return;
                         }
                         try {
-                            auto docLookup = metaRepo->getDocumentByHash(candidate.hash);
-                            if (!docLookup) {
-                                spdlog::warn("Failed to prune {}: {}", candidate.path,
-                                             docLookup.error().message);
-                                ++failed;
-                                continue;
-                            }
-                            if (!docLookup.value().has_value()) {
-                                ++deleted;
-                                continue;
-                            }
-
+                            // Delete by exact path when available so multi-path documents sharing a
+                            // CAS hash retire only the pruned path rather than wiping sibling paths
+                            // via hash-wide deletion. Fall back to hash only when path is empty.
                             app::services::DeleteByNameRequest deleteReq;
-                            deleteReq.hash = candidate.hash;
+                            if (!candidate.path.empty()) {
+                                deleteReq.name = candidate.path;
+                                deleteReq.exactPathOnly = true;
+                            } else {
+                                deleteReq.hash = candidate.hash;
+                            }
                             deleteReq.force = true;
                             auto deleteResult = documentService->deleteByName(deleteReq);
                             if (!deleteResult) {
+                                if (deleteResult.error().code == ErrorCode::NotFound) {
+                                    ++deleted;
+                                    continue;
+                                }
                                 spdlog::warn("Failed to prune {}: {}", candidate.path,
                                              deleteResult.error().message);
                                 ++failed;
@@ -230,6 +230,16 @@ boost::asio::awaitable<Response> RequestDispatcher::handlePruneRequest(const Pru
 
                             const auto& deleteResp = deleteResult.value();
                             if (!deleteResp.errors.empty()) {
+                                const bool allNotFound =
+                                    deleteResp.deleted.empty() &&
+                                    std::all_of(deleteResp.errors.begin(), deleteResp.errors.end(),
+                                                [](const auto& err) {
+                                                    return err.errorCode == ErrorCode::NotFound;
+                                                });
+                                if (allNotFound) {
+                                    ++deleted;
+                                    continue;
+                                }
                                 spdlog::warn(
                                     "Failed to prune {}: {}", candidate.path,
                                     deleteResp.errors.front().error.value_or("delete failed"));
@@ -243,7 +253,7 @@ boost::asio::awaitable<Response> RequestDispatcher::handlePruneRequest(const Pru
                                 if (doc.deleted) {
                                     removed = true;
                                     contentRemoved = contentRemoved || doc.contentRemoved;
-                                    if (lifecycle && !doc.hash.empty()) {
+                                    if (!doc.pathOnly && lifecycle && !doc.hash.empty()) {
                                         lifecycle->onDocumentRemoved(doc.hash);
                                     }
                                 }

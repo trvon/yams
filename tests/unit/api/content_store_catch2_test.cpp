@@ -11,7 +11,10 @@
 #include <yams/api/progress_reporter.h>
 #include <yams/crypto/hasher.h>
 #include <yams/manifest/manifest_manager.h>
+#include <yams/storage/reference_counter.h>
 #include <yams/storage/storage_engine.h>
+
+#include <sqlite3.h>
 
 #include <algorithm>
 #include <array>
@@ -2542,6 +2545,220 @@ TEST_CASE("ContentStore: retrieveBytes rejects bit-flipped direct and manifest b
         auto prefixRes = store->retrieveBytesPrefix(hash, 64);
         REQUIRE_FALSE(prefixRes.has_value());
         CHECK(prefixRes.error().code == ErrorCode::HashMismatch);
+    }
+}
+
+TEST_CASE("ContentStore: removing multi-chunk file with shared chunks deletes its manifest",
+          "[api][content-store][manifest][gc][shared-chunks]") {
+    const fs::path storageDir =
+        fs::temp_directory_path() /
+        ("yams_multichunk_manifest_leak_" + std::to_string(std::random_device{}()));
+    fs::create_directories(storageDir);
+    struct DirCleanup {
+        fs::path path;
+        ~DirCleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{storageDir};
+
+    ContentStoreConfig cfg{};
+    cfg.storagePath = storageDir;
+    cfg.chunkSize = 64 * 1024;
+    cfg.enableCompression = false;
+    cfg.enableDeduplication = true;
+    cfg.gcInterval = std::chrono::seconds{0};
+
+    auto built = ContentStoreBuilder().withConfig(cfg).build();
+    REQUIRE(built.has_value());
+    auto store = std::move(built).value();
+
+    auto makeDeterministicBytes = [](size_t len, uint64_t seed) {
+        std::vector<std::byte> buf(len);
+        uint64_t state = seed;
+        for (size_t i = 0; i < len; ++i) {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            buf[i] = static_cast<std::byte>((state * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+        return buf;
+    };
+
+    // 512 KiB shared prefix + distinct 64 KiB suffixes -> Rabin CDC shares prefix chunks
+    // while creating unique tail chunk(s) for v1 and v2.
+    const auto sharedPrefix = makeDeterministicBytes(512 * 1024, 0x9e3779b97f4a7c15ULL);
+    const auto suffixV1 = makeDeterministicBytes(64 * 1024, 0x1111222233334444ULL);
+    const auto suffixV2 = makeDeterministicBytes(64 * 1024, 0xaaaabbbbccccddddULL);
+
+    std::vector<std::byte> v1 = sharedPrefix;
+    v1.insert(v1.end(), suffixV1.begin(), suffixV1.end());
+    std::vector<std::byte> v2 = sharedPrefix;
+    v2.insert(v2.end(), suffixV2.begin(), suffixV2.end());
+
+    SECTION(
+        "shared prefix + unique tail: remove(v1) + GC deletes v1 manifest and keeps v2 intact") {
+        auto r1 = store->storeBytes(v1);
+        REQUIRE(r1.has_value());
+        const auto v1Hash = r1.value().contentHash;
+
+        auto r2 = store->storeBytes(v2);
+        REQUIRE(r2.has_value());
+        const auto v2Hash = r2.value().contentHash;
+        REQUIRE(v1Hash != v2Hash);
+        REQUIRE(r2.value().bytesDeduped > 0);
+
+        auto rem1 = store->remove(v1Hash);
+        REQUIRE(rem1.has_value());
+        CHECK(rem1.value());
+
+        auto gcRes = store->garbageCollect();
+        REQUIRE(gcRes.has_value());
+
+        auto existsV1 = store->exists(v1Hash);
+        REQUIRE(existsV1.has_value());
+        CHECK_FALSE(existsV1.value());
+        CHECK_FALSE(store->retrieveBytes(v1Hash).has_value());
+
+        auto existsV2 = store->exists(v2Hash);
+        REQUIRE(existsV2.has_value());
+        CHECK(existsV2.value());
+        auto gotV2 = store->retrieveBytes(v2Hash);
+        REQUIRE(gotV2.has_value());
+        CHECK(gotV2.value() == v2);
+
+        CHECK(store->verify().has_value());
+    }
+
+    SECTION("superset file sharing ALL chunks of v1: remove(v1) still removes v1 manifest") {
+        // v1 = sharedPrefix, v2 = sharedPrefix + suffixV2 -> every chunk of v1 is shared with v2.
+        auto r1 = store->storeBytes(sharedPrefix);
+        REQUIRE(r1.has_value());
+        const auto v1Hash = r1.value().contentHash;
+
+        auto r2 = store->storeBytes(v2);
+        REQUIRE(r2.has_value());
+        const auto v2Hash = r2.value().contentHash;
+        REQUIRE(v1Hash != v2Hash);
+
+        auto rem1 = store->remove(v1Hash);
+        REQUIRE(rem1.has_value());
+        CHECK(rem1.value());
+
+        auto existsV1 = store->exists(v1Hash);
+        REQUIRE(existsV1.has_value());
+        CHECK_FALSE(existsV1.value());
+
+        auto existsV2 = store->exists(v2Hash);
+        REQUIRE(existsV2.has_value());
+        CHECK(existsV2.value());
+        auto gotV2 = store->retrieveBytes(v2Hash);
+        REQUIRE(gotV2.has_value());
+        CHECK(gotV2.value() == v2);
+
+        CHECK(store->verify().has_value());
+    }
+
+    SECTION("duplicate store of identical multi-chunk v1 keeps manifest until final remove") {
+        auto r1 = store->storeBytes(v1);
+        REQUIRE(r1.has_value());
+        const auto v1Hash = r1.value().contentHash;
+
+        auto r2 = store->storeBytes(v1);
+        REQUIRE(r2.has_value());
+        REQUIRE(r2.value().contentHash == v1Hash);
+
+        // First remove drops refcount 2 -> 1: manifest must survive and remain retrievable.
+        auto rem1 = store->remove(v1Hash);
+        REQUIRE(rem1.has_value());
+        CHECK(rem1.value());
+        CHECK(store->exists(v1Hash).value());
+        auto gotV1 = store->retrieveBytes(v1Hash);
+        REQUIRE(gotV1.has_value());
+        CHECK(gotV1.value() == v1);
+
+        // Second remove drops refcount 1 -> 0: manifest must be deleted.
+        auto rem2 = store->remove(v1Hash);
+        REQUIRE(rem2.has_value());
+        CHECK(rem2.value());
+        REQUIRE(store->garbageCollect().has_value());
+        CHECK_FALSE(store->exists(v1Hash).value());
+        CHECK(store->verify().has_value());
+    }
+
+    SECTION("legacy pre-upgrade manifest without manifest_references stays safe on re-store and "
+            "rebuild") {
+        // Simulate 2 pre-upgrade duplicate stores of v1, then clear manifest_references as if
+        // refs.db came from an older release.
+        auto r1 = store->storeBytes(v1);
+        REQUIRE(r1.has_value());
+        const auto v1Hash = r1.value().contentHash;
+        auto r2 = store->storeBytes(v1);
+        REQUIRE(r2.has_value());
+        REQUIRE(r2.value().contentHash == v1Hash);
+
+        store.reset();
+        {
+            sqlite3* rawDb = nullptr;
+            const auto refsDbPath = storageDir / "refs.db";
+            REQUIRE(sqlite3_open(refsDbPath.string().c_str(), &rawDb) == SQLITE_OK);
+            REQUIRE(sqlite3_exec(rawDb, "DELETE FROM manifest_references;", nullptr, nullptr,
+                                 nullptr) == SQLITE_OK);
+            sqlite3_close(rawDb);
+        }
+
+        // Reopen and store v1 a 3rd time: legacy manifest must stay untracked rather than
+        // under-seeding a baseline of 1 (which would drop the manifest after 2 removes).
+        auto reopened = ContentStoreBuilder().withConfig(cfg).build();
+        REQUIRE(reopened.has_value());
+        store = std::move(reopened).value();
+
+        auto r3 = store->storeBytes(v1);
+        REQUIRE(r3.has_value());
+        REQUIRE(r3.value().contentHash == v1Hash);
+
+        // Two removes leave chunk refcounts at 1 (3 -> 2 -> 1); v1 must remain intact.
+        REQUIRE(store->remove(v1Hash).value());
+        CHECK(store->exists(v1Hash).value());
+        REQUIRE(store->remove(v1Hash).value());
+        CHECK(store->exists(v1Hash).value());
+        auto stillReadable = store->retrieveBytes(v1Hash);
+        REQUIRE(stillReadable.has_value());
+        CHECK(stillReadable.value() == v1);
+
+        // rebuildReferenceDatabase() restores exact manifest_references rows for live manifests.
+        store.reset();
+        const auto refsDbPath = storageDir / "refs.db";
+        auto rebuildRes = storage::rebuildReferenceDatabase(refsDbPath, storageDir / "objects",
+                                                            storageDir / "manifests");
+        REQUIRE(rebuildRes.has_value());
+        {
+            storage::ReferenceCounter::Config rcCfg{.databasePath = refsDbPath};
+            auto rc = storage::createReferenceCounter(rcCfg);
+            REQUIRE(rc != nullptr);
+            auto mrc = rc->getManifestRefCount(v1Hash + ".manifest");
+            REQUIRE(mrc.has_value());
+            REQUIRE(mrc.value().has_value());
+            CHECK(mrc.value().value() == 1u);
+        }
+
+        // After rebuild, storing v2 (sharing prefix chunks) and removing v1 removes v1's manifest.
+        auto afterRebuild = ContentStoreBuilder().withConfig(cfg).build();
+        REQUIRE(afterRebuild.has_value());
+        store = std::move(afterRebuild).value();
+
+        auto rv2 = store->storeBytes(v2);
+        REQUIRE(rv2.has_value());
+        const auto v2Hash = rv2.value().contentHash;
+
+        REQUIRE(store->remove(v1Hash).value());
+        REQUIRE(store->garbageCollect().has_value());
+        CHECK_FALSE(store->exists(v1Hash).value());
+        CHECK(store->exists(v2Hash).value());
+        auto gotV2 = store->retrieveBytes(v2Hash);
+        REQUIRE(gotV2.has_value());
+        CHECK(gotV2.value() == v2);
+        CHECK(store->verify().has_value());
     }
 }
 

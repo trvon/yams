@@ -27,8 +27,10 @@
 
 #include <spdlog/spdlog.h>
 
+#include <yams/api/content_store_builder.h>
 #include <yams/app/services/graph_context_service.hpp>
 #include <yams/app/services/graph_query_service.hpp>
+#include <yams/app/services/services.hpp>
 #include <yams/app/services/session_service.hpp>
 #include <yams/config/schema_profiles.h>
 #include <yams/crypto/hasher.h>
@@ -501,13 +503,25 @@ public:
     }
 
     Result<std::optional<metadata::DocumentInfo>>
-    findDocumentByExactPath(const std::string&) override {
+    findDocumentByExactPath(const std::string& path) override {
         std::lock_guard<std::mutex> lk(mu_);
         if (exactPathError_) {
             return *exactPathError_;
         }
         if (exactPathDocument_.has_value()) {
             return exactPathDocument_;
+        }
+        for (const auto& doc : docs_) {
+            if (doc.filePath == path) {
+                if (auto throwIt = throwOnLookup_.find(doc.sha256Hash);
+                    throwIt != throwOnLookup_.end()) {
+                    throw std::runtime_error(throwIt->second);
+                }
+                if (missingHashes_.count(doc.sha256Hash) > 0) {
+                    return std::optional<metadata::DocumentInfo>(std::nullopt);
+                }
+                return std::optional<metadata::DocumentInfo>(doc);
+            }
         }
         return std::optional<metadata::DocumentInfo>(std::nullopt);
     }
@@ -1932,6 +1946,148 @@ TEST_CASE("RequestDispatcher: prune handler covers parsing and execution branche
         CHECK(pruneResp.categoryCounts.at("logs") == 1);
         CHECK(pruneResp.categoryCounts.at("temp") == 1);
     }
+}
+
+TEST_CASE("RequestDispatcher: prune preserves surviving paths that share a CAS hash",
+          "[daemon][prune][dispatcher][shared-hash]") {
+    const auto tempDir = makeTempDir("yams_prune_shared_hash_");
+    const auto dbPath =
+        yams::test::migrated_metadata_db_template().clone("yams_prune_shared_hash_db_");
+
+    // Declared first so temp artifacts are removed last, even on early REQUIRE failure.
+    struct TempArtifactCleanup {
+        std::filesystem::path dir;
+        std::filesystem::path db;
+        ~TempArtifactCleanup() {
+            yams::test::remove_sqlite_artifacts(db);
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } tempCleanup{tempDir, dbPath};
+
+    metadata::ConnectionPoolConfig poolCfg;
+    poolCfg.minConnections = 1;
+    poolCfg.maxConnections = 4;
+    auto pool = std::make_shared<metadata::ConnectionPool>(dbPath.string(), poolCfg);
+    REQUIRE(pool->initialize().has_value());
+
+    struct PoolShutdownGuard {
+        std::shared_ptr<metadata::ConnectionPool>& poolRef;
+        ~PoolShutdownGuard() {
+            if (poolRef) {
+                poolRef->shutdown();
+                poolRef.reset();
+            }
+        }
+    } poolShutdownGuard{pool};
+
+    auto repo = std::make_shared<metadata::MetadataRepository>(
+        *pool, nullptr, metadata::MetadataRepository::SchemaBootstrapMode::AssumeReady);
+    REQUIRE(repo->supportsDocumentPaths());
+
+    auto storeRes = api::ContentStoreBuilder()
+                        .withStoragePath(tempDir / "storage")
+                        .withChunkSize(65536)
+                        .withCompression(false)
+                        .withDeduplication(true)
+                        .build();
+    REQUIRE(storeRes.has_value());
+    std::shared_ptr<api::IContentStore> store(std::move(storeRes).value());
+
+    DaemonConfig cfg;
+    cfg.dataDir = tempDir;
+
+    StubLifecycle lifecycle;
+    StateComponent state;
+    state.readiness.contentStoreReady.store(true, std::memory_order_relaxed);
+    state.readiness.metadataRepoReady.store(true, std::memory_order_relaxed);
+    DaemonLifecycleFsm lifecycleFsm;
+    ServiceManager svc(cfg, state, lifecycleFsm);
+    svc.__test_setMetadataRepo(repo);
+    svc.__test_setContentStore(store);
+
+    // Stop and join WorkCoordinator (including detached prune coroutines) before releasing
+    // repo/store/pool or deleting temp files.
+    struct ServiceShutdownGuard {
+        ServiceManager& svcRef;
+        ~ServiceShutdownGuard() {
+            svcRef.shutdown();
+            svcRef.__test_setMetadataRepo(nullptr);
+            svcRef.__test_setContentStore(nullptr);
+        }
+    } serviceShutdownGuard{svc};
+
+    auto docSvc = app::services::makeDocumentService(svc.getAppContext());
+    REQUIRE(docSvc != nullptr);
+
+    auto storeFile = [&](const std::string& relPath, const std::string& content) {
+        const auto diskPath = tempDir / "corpus" / relPath;
+        std::filesystem::create_directories(diskPath.parent_path());
+        {
+            std::ofstream out(diskPath, std::ios::binary | std::ios::trunc);
+            out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        }
+        app::services::StoreDocumentRequest sreq;
+        sreq.path = diskPath.string();
+        sreq.name = relPath;
+        auto res = docSvc->store(sreq);
+        if (!res) {
+            FAIL("store failed for " << relPath << ": " << res.error().message);
+        }
+        return res.value().hash;
+    };
+
+    // Order A: prune target stored first, surviving source file stored second (empty SHA-256).
+    const std::string emptyHashLog = storeFile("logs/empty.log", "");
+    const std::string emptyHashPy = storeFile("src/__init__.py", "");
+    REQUIRE(emptyHashLog == emptyHashPy);
+
+    // Order B: surviving source file stored first, prune target stored second (shared non-empty).
+    const std::string sharedPayload = "shared-identical-payload-bytes";
+    const std::string sharedHashPy = storeFile("src/keep.py", sharedPayload);
+    const std::string sharedHashLog = storeFile("logs/dup.log", sharedPayload);
+    REQUIRE(sharedHashPy == sharedHashLog);
+
+    // Confirm all four logical paths are indexed before prune runs.
+    REQUIRE(repo->findDocumentByExactPath("logs/empty.log").value().has_value());
+    REQUIRE(repo->findDocumentByExactPath("src/__init__.py").value().has_value());
+    REQUIRE(repo->findDocumentByExactPath("src/keep.py").value().has_value());
+    REQUIRE(repo->findDocumentByExactPath("logs/dup.log").value().has_value());
+
+    RequestDispatcher dispatcher(&lifecycle, &svc, &state);
+
+    PruneRequest req;
+    req.dryRun = false;
+    req.categories = {"logs"};
+
+    auto resp = dispatchRequest(dispatcher, Request{req});
+    REQUIRE(std::holds_alternative<PruneResponse>(resp));
+
+    // Wait until both pruned log paths are gone from exact path lookup.
+    REQUIRE(waitForCondition([&] {
+        auto log1 = repo->findDocumentByExactPath("logs/empty.log");
+        auto log2 = repo->findDocumentByExactPath("logs/dup.log");
+        return log1 && !log1.value().has_value() && log2 && !log2.value().has_value();
+    }));
+
+    // Surviving non-log paths sharing the exact same hashes must remain indexed and readable!
+    auto pyInit = repo->findDocumentByExactPath("src/__init__.py");
+    REQUIRE(pyInit.has_value());
+    REQUIRE(pyInit.value().has_value());
+    CHECK(pyInit.value()->sha256Hash == emptyHashPy);
+    auto pyInitBytes = store->retrieveBytes(emptyHashPy);
+    REQUIRE(pyInitBytes.has_value());
+    CHECK(pyInitBytes.value().empty());
+
+    auto pyKeep = repo->findDocumentByExactPath("src/keep.py");
+    REQUIRE(pyKeep.has_value());
+    REQUIRE(pyKeep.value().has_value());
+    CHECK(pyKeep.value()->sha256Hash == sharedHashPy);
+    auto pyKeepBytes = store->retrieveBytes(sharedHashPy);
+    REQUIRE(pyKeepBytes.has_value());
+    std::string retrieved(reinterpret_cast<const char*>(pyKeepBytes.value().data()),
+                          pyKeepBytes.value().size());
+    CHECK(retrieved == sharedPayload);
 }
 
 TEST_CASE("RequestDispatcher: model handlers cover validation and status branches",

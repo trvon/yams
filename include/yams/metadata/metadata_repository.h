@@ -757,6 +757,31 @@ public:
                                const std::vector<std::pair<std::string, MetadataValue>>& metadata);
     Result<void> deleteDocument(int64_t id) override;
     Result<size_t> deleteDocumentsBatch(const std::vector<int64_t>& ids) override;
+
+    /// Pre-delete counter snapshot for callers that delete a `documents` row directly in a
+    /// coordinated SQLite transaction (e.g., `KnowledgeGraphStore::deleteDocumentGraphData`).
+    struct ExternalDocumentDeleteSnapshot {
+        int64_t documentId{0};
+        bool found{false};
+        uint64_t fileSize{0};
+        uint64_t pathDepth{0};
+        uint64_t cachedPathDepthMaxBefore{0};
+        bool wasExtracted{false};
+        bool wasIndexed{false};
+        bool wasEmbedded{false};
+        std::string fileExtension;
+        std::string filePath;
+        int64_t tagCountDelta{0};
+        int64_t docsWithTagsDelta{0};
+    };
+
+    /// Capture document counters/tags before an external SQLite delete commits.
+    ExternalDocumentDeleteSnapshot snapshotDocumentForExternalDelete(int64_t id);
+
+    /// Synchronize cached counters, path/query/enumeration caches, and CorpusStats after an
+    /// external SQLite transaction has deleted the document row described by @p snapshot.
+    void notifyDocumentDeleted(const ExternalDocumentDeleteSnapshot& snapshot,
+                               const std::string& fallbackFilePath = {});
     Result<size_t> updateDocumentsMimeBatch(
         const std::vector<std::pair<int64_t, std::string>>& idMimePairs) override;
 

@@ -1565,6 +1565,127 @@ Result<void> MetadataRepository::updateDocument(const DocumentInfo& info) {
     return result;
 }
 
+namespace {
+
+constexpr const char* kSelectDocumentDeleteCountersSql = R"(
+    SELECT d.content_extracted,
+           d.file_size,
+           d.file_extension,
+           d.path_depth,
+           CASE WHEN EXISTS(
+               SELECT 1 FROM documents_fts WHERE rowid = d.id
+           ) THEN 1 ELSE 0 END,
+           COALESCE(des.has_embedding, 0),
+           d.file_path
+    FROM documents d
+    LEFT JOIN document_embeddings_status des ON des.document_id = d.id
+    WHERE d.id = ?
+)";
+
+Result<MetadataRepository::ExternalDocumentDeleteSnapshot>
+readDocumentDeleteSnapshotInDb(Database& db, int64_t id, uint64_t cachedPathDepthMaxBefore) {
+    MetadataRepository::ExternalDocumentDeleteSnapshot snap;
+    snap.documentId = id;
+    snap.cachedPathDepthMaxBefore = cachedPathDepthMaxBefore;
+
+    YAMS_TRY_UNWRAP(metadataTagDelta, calculateDocumentDeleteTagDelta(db, id));
+    snap.tagCountDelta = metadataTagDelta.tagCountDelta;
+    snap.docsWithTagsDelta = metadataTagDelta.docsWithTagsDelta;
+
+    auto checkStmt = db.prepareCached(kSelectDocumentDeleteCountersSql);
+    if (!checkStmt) {
+        return checkStmt.error();
+    }
+    auto& stmt = *checkStmt.value();
+    YAMS_TRY(stmt.bind(1, id));
+    YAMS_TRY_UNWRAP(hasRow, stmt.step());
+    if (hasRow) {
+        snap.found = true;
+        snap.wasExtracted = stmt.getInt(0) != 0;
+        snap.fileSize = static_cast<uint64_t>(std::max<int64_t>(stmt.getInt64(1), 0));
+        snap.fileExtension = stmt.getString(2);
+        snap.pathDepth = static_cast<uint64_t>(std::max(stmt.getInt(3), 0));
+        snap.wasIndexed = stmt.getInt(4) != 0;
+        snap.wasEmbedded = stmt.getInt(5) != 0;
+        snap.filePath = stmt.getString(6);
+    }
+    return snap;
+}
+
+} // namespace
+
+MetadataRepository::ExternalDocumentDeleteSnapshot
+MetadataRepository::snapshotDocumentForExternalDelete(int64_t id) {
+    const auto cachedPathDepthMaxBefore = cachedPathDepthMax_.load(std::memory_order_relaxed);
+    auto snapResult = executeReadQuery<ExternalDocumentDeleteSnapshot>(
+        [&](Database& db) -> Result<ExternalDocumentDeleteSnapshot> {
+            return readDocumentDeleteSnapshotInDb(db, id, cachedPathDepthMaxBefore);
+        });
+    if (!snapResult) {
+        spdlog::warn("Failed to snapshot document {} before external delete: {}", id,
+                     snapResult.error().message);
+        ExternalDocumentDeleteSnapshot empty;
+        empty.documentId = id;
+        empty.cachedPathDepthMaxBefore = cachedPathDepthMaxBefore;
+        return empty;
+    }
+    return std::move(snapResult).value();
+}
+
+void MetadataRepository::notifyDocumentDeleted(const ExternalDocumentDeleteSnapshot& snapshot,
+                                               const std::string& fallbackFilePath) {
+    if (snapshot.found) {
+        core::saturating_sub(cachedDocumentCount_, uint64_t{1});
+        saturatingSubBytes(cachedTotalSizeBytes_, snapshot.fileSize);
+        applyExtensionStatsDelta(cachedCodeDocCount_, cachedProseDocCount_, cachedBinaryDocCount_,
+                                 snapshot.fileExtension, -1);
+        saturatingSubBytes(cachedPathDepthSum_, snapshot.pathDepth);
+        if (snapshot.pathDepth == snapshot.cachedPathDepthMaxBefore) {
+            auto maxResult = executeReadQuery<uint64_t>(
+                [&](Database& db) -> Result<uint64_t> { return queryCurrentPathDepthMaxInDb(db); });
+            if (maxResult) {
+                reconcileCachedPathDepthMax(cachedPathDepthMax_, snapshot.cachedPathDepthMaxBefore,
+                                            maxResult.value());
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(extensionStatsMutex_);
+            updateExtensionCountMap(cachedExtensionCounts_, snapshot.fileExtension, -1);
+        }
+        if (snapshot.wasExtracted) {
+            core::saturating_sub(cachedExtractedCount_, uint64_t{1});
+        }
+        if (snapshot.wasIndexed) {
+            core::saturating_sub(cachedIndexedCount_, uint64_t{1});
+        }
+        if (snapshot.wasEmbedded) {
+            core::saturating_sub(cachedEmbeddedCount_, uint64_t{1});
+        }
+        MetadataTagDelta tagDelta{.tagCountDelta = snapshot.tagCountDelta,
+                                  .docsWithTagsDelta = snapshot.docsWithTagsDelta};
+        applyMetadataTagDelta(cachedTagCount_, cachedDocsWithTags_, cachedDocumentCount_, tagDelta);
+    } else {
+        // Pre-delete snapshot missed (e.g., transient read error); force counter re-hydration
+        // on the next stats/write path so cached counts self-heal instead of drifting.
+        countersInitialized_.store(false, std::memory_order_release);
+    }
+
+    std::vector<std::string> stalePaths;
+    if (!snapshot.filePath.empty()) {
+        stalePaths.push_back(snapshot.filePath);
+    }
+    if (!fallbackFilePath.empty() && fallbackFilePath != snapshot.filePath) {
+        stalePaths.push_back(fallbackFilePath);
+    }
+    if (!stalePaths.empty()) {
+        invalidatePathCache(stalePaths);
+    }
+
+    invalidateQueryCache();
+    metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+    signalCorpusStatsStale();
+}
+
 Result<void> MetadataRepository::deleteDocument(int64_t id) {
     const auto cachedPathDepthMaxBeforeMutation =
         cachedPathDepthMax_.load(std::memory_order_relaxed);
@@ -1582,52 +1703,13 @@ Result<void> MetadataRepository::deleteDocument(int64_t id) {
             });
 
             // Query document flags before deletion to update counters
-            bool wasExtracted = false;
-            bool wasIndexed = false;
-            bool wasEmbedded = false;
-            uint64_t priorFileSize = 0;
-            std::string priorExtension;
-            std::string deletedFilePath;
-            int priorPathDepth = 0;
-            YAMS_TRY_UNWRAP(metadataTagDelta, calculateDocumentDeleteTagDelta(db, id));
-            {
-                // Use prepareCached for better performance on repeated deletes.
-                // wasIndexed checks actual FTS row presence; wasEmbedded checks
-                // document_embeddings_status.has_embedding.
-                auto checkStmt = db.prepareCached(R"(
-                SELECT d.content_extracted,
-                       d.file_size,
-                       d.file_extension,
-                       d.path_depth,
-                       CASE WHEN EXISTS(
-                           SELECT 1 FROM documents_fts WHERE rowid = d.id
-                       ) THEN 1 ELSE 0 END,
-                       COALESCE(des.has_embedding, 0),
-                       d.file_path
-                FROM documents d
-                LEFT JOIN document_embeddings_status des ON des.document_id = d.id
-                WHERE d.id = ?
-            )");
-                if (checkStmt) {
-                    auto& stmt = *checkStmt.value();
-                    stmt.bind(1, id);
-                    if (auto stepRes = stmt.step(); stepRes && stepRes.value()) {
-                        wasExtracted = stmt.getInt(0) != 0;
-                        priorFileSize =
-                            static_cast<uint64_t>(std::max<int64_t>(stmt.getInt64(1), 0));
-                        priorExtension = stmt.getString(2);
-                        priorPathDepth = stmt.getInt(3);
-                        wasIndexed = stmt.getInt(4) != 0;
-                        wasEmbedded = stmt.getInt(5) != 0;
-                        deletedFilePath = stmt.getString(6);
-                    }
-                }
-            }
+            YAMS_TRY_UNWRAP(
+                snap, readDocumentDeleteSnapshotInDb(db, id, cachedPathDepthMaxBeforeMutation));
 
             // The content FTS5 table is a standard (own-content) virtual table that does NOT
             // participate in foreign-key cascade, so its row must be removed explicitly within
             // this transaction; otherwise it leaks and yields stale matches for a deleted id.
-            if (wasIndexed) {
+            if (snap.wasIndexed) {
                 if (auto fts5 = db.hasFTS5(); fts5 && fts5.value()) {
                     auto ftsStmt = db.prepareCached("DELETE FROM documents_fts WHERE rowid = ?");
                     if (!ftsStmt)
@@ -1657,17 +1739,17 @@ Result<void> MetadataRepository::deleteDocument(int64_t id) {
 
             DeleteDocumentResult deleteResult;
             if (db.changes() > 0) {
-                const auto priorDepth = static_cast<uint64_t>(std::max(priorPathDepth, 0));
                 deleteResult.deleted = true;
-                deleteResult.totalSizeBytesRemoved = priorFileSize;
-                deleteResult.pathDepthSumRemoved = priorDepth;
-                deleteResult.extractedRemoved = wasExtracted;
-                deleteResult.indexedRemoved = wasIndexed;
-                deleteResult.embeddedRemoved = wasEmbedded;
-                deleteResult.removedExtension = std::move(priorExtension);
-                deleteResult.removedFilePath = std::move(deletedFilePath);
-                deleteResult.metadataTagDelta = metadataTagDelta;
-                if (priorDepth == cachedPathDepthMaxBeforeMutation) {
+                deleteResult.totalSizeBytesRemoved = snap.fileSize;
+                deleteResult.pathDepthSumRemoved = snap.pathDepth;
+                deleteResult.extractedRemoved = snap.wasExtracted;
+                deleteResult.indexedRemoved = snap.wasIndexed;
+                deleteResult.embeddedRemoved = snap.wasEmbedded;
+                deleteResult.removedExtension = std::move(snap.fileExtension);
+                deleteResult.removedFilePath = std::move(snap.filePath);
+                deleteResult.metadataTagDelta = {.tagCountDelta = snap.tagCountDelta,
+                                                 .docsWithTagsDelta = snap.docsWithTagsDelta};
+                if (snap.pathDepth == cachedPathDepthMaxBeforeMutation) {
                     YAMS_TRY_UNWRAP(recomputedMax, queryCurrentPathDepthMaxInDb(db));
                     recomputedPathDepthMax = recomputedMax;
                     shouldRefreshPathDepthMax = true;

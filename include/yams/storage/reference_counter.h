@@ -11,6 +11,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ranges>
 #include <shared_mutex>
 #include <span>
@@ -34,7 +35,7 @@ struct RefCounterCommitPhaseTiming {
 };
 
 struct RefDelta {
-    enum class Type { Increment, Decrement, Prune };
+    enum class Type { Increment, Decrement, Prune, IncrementManifest, DecrementManifest };
     Type type{Type::Increment};
     std::string blockHash;
     size_t compressedSize{0};
@@ -107,6 +108,12 @@ public:
     virtual Result<uint64_t> getRefCount(std::string_view blockHash) const = 0;
     virtual Result<bool> hasReferences(std::string_view blockHash) const = 0;
     virtual Result<RefCountStats> getStats() const = 0;
+    // Manifest reference counts are tracked separately from block_references so block stats,
+    // GC, and repair only see CAS data blocks. Returns nullopt if unsupported by a test double.
+    virtual Result<std::optional<uint64_t>>
+    getManifestRefCount(std::string_view /*manifestHash*/) const {
+        return std::optional<uint64_t>{std::nullopt};
+    }
 
     // Transaction support
     class ITransaction {
@@ -125,6 +132,8 @@ public:
         void increment(std::string_view blockHash) { increment(blockHash, 1, 1); }
         virtual void decrement(std::string_view blockHash) = 0;
         virtual void pruneReference(std::string_view blockHash) = 0;
+        virtual void incrementManifest(std::string_view /*manifestHash*/) {}
+        virtual void decrementManifest(std::string_view /*manifestHash*/) {}
         virtual Result<void> commit() = 0;
         virtual void rollback() = 0;
         virtual bool isActive() const = 0;
@@ -217,6 +226,8 @@ public:
     Result<uint64_t> getRefCount(std::string_view blockHash) const override;
     Result<bool> hasReferences(std::string_view blockHash) const override;
     Result<RefCountStats> getStats() const override;
+    Result<std::optional<uint64_t>>
+    getManifestRefCount(std::string_view manifestHash) const override;
 
     // Get unreferenced blocks for garbage collection
     Result<std::vector<std::string>>
@@ -242,6 +253,8 @@ public:
                        size_t uncompressedSize) override;
         void decrement(std::string_view blockHash) override;
         void pruneReference(std::string_view blockHash) override;
+        void incrementManifest(std::string_view manifestHash) override;
+        void decrementManifest(std::string_view manifestHash) override;
 
         // Batch operations for efficiency
         template <BlockHashRange R> void incrementBatch(R&& hashes, size_t blockSize = 1) {
@@ -276,7 +289,7 @@ public:
 
         // Track operations for potential rollback
         struct Operation {
-            enum class Type { Increment, Decrement };
+            enum class Type { Increment, Decrement, IncrementManifest, DecrementManifest };
             Type type;
             std::string blockHash;
             size_t compressedSize;

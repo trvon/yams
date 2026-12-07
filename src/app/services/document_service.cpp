@@ -1228,6 +1228,12 @@ private:
         }
 
         if (ctx_.kgStore) {
+            // Capture MetadataRepository counters/tags before removeFromIndex and
+            // deleteDocumentGraphData remove the FTS, metadata, embedding, and document rows.
+            std::optional<metadata::MetadataRepository::ExternalDocumentDeleteSnapshot> deleteSnap;
+            if (ctx_.metadataRepo) {
+                deleteSnap = ctx_.metadataRepo->snapshotDocumentForExternalDelete(doc.id);
+            }
             // documents_fts is a contentless_delete=1 FTS5 virtual table and does not cascade
             // when deleteDocumentGraphData runs DELETE FROM documents WHERE id = ?.
             (void)ctx_.metadataRepo->removeFromIndex(doc.id);
@@ -1240,6 +1246,13 @@ private:
                 r.error =
                     "Failed to delete metadata and graph data: " + cleanupResult.error().message;
                 return false;
+            }
+            if (ctx_.metadataRepo) {
+                if (cleanupResult.value().documentsDeleted > 0 && deleteSnap) {
+                    ctx_.metadataRepo->notifyDocumentDeleted(*deleteSnap, doc.filePath);
+                } else {
+                    ctx_.metadataRepo->signalCorpusStatsStale();
+                }
             }
         } else {
             auto metaResult = ctx_.metadataRepo->deleteDocument(doc.id);

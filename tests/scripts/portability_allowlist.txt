@@ -67,7 +67,7 @@ plugins/onnx/onnx_plugin.cpp:82:portability/env-read # reviewed raw environment 
 plugins/ort_runtime/ort_runtime_loader.cpp:137:portability/env-read # reviewed raw environment read
 plugins/ort_runtime/ort_runtime_loader.cpp:140:portability/env-read # reviewed raw environment read
 plugins/ort_runtime/ort_runtime_loader.cpp:148:portability/env-read # reviewed raw environment read
-src/app/services/document_service.cpp:1550:portability/env-read # reviewed raw environment read
+src/app/services/document_service.cpp:1563:portability/env-read # reviewed raw environment read
 src/app/services/search_service.cpp:516:portability/env-read # reviewed raw environment read
 src/cli/commands/add_command.cpp:341:portability/env-read # reviewed raw environment read
 src/cli/commands/search_command.cpp:1090:portability/env-read # reviewed raw environment read
@@ -90,8 +90,8 @@ src/search/search_engine.cpp:81:portability/env-read # reviewed raw environment 
 src/search/search_engine.cpp:90:portability/env-read # reviewed raw environment read
 src/search/search_engine.cpp:930:portability/env-read # reviewed raw environment read
 src/search/search_lexical_pipeline.cpp:559:portability/env-read # reviewed raw environment read
-src/storage/reference_counter.cpp:211:portability/env-read # reviewed raw environment read
-src/storage/reference_counter.cpp:268:portability/env-read # reviewed raw environment read
+src/storage/reference_counter.cpp:215:portability/env-read # reviewed raw environment read
+src/storage/reference_counter.cpp:272:portability/env-read # reviewed raw environment read
 src/storage/reference_db.cpp:357:portability/path-cstr # std::string filename, not filesystem::path
 src/storage/s3_signer.cpp:83:portability/env-read # reviewed raw environment read
 src/storage/s3_signer.cpp:159:portability/env-read # reviewed raw environment read
@@ -250,7 +250,7 @@ tests/unit/cli/version_generated_header_catch2_test.cpp:83:portability/env-read 
 tests/unit/daemon/components/vector_system_manager_test.cpp:129:portability/env-read # reviewed raw environment read
 tests/unit/daemon/components/vector_system_manager_test.cpp:130:portability/env-read # reviewed raw environment read
 tests/unit/daemon/daemon_catch2_test.cpp:1436:portability/env-read # reviewed raw environment read
-tests/unit/daemon/daemon_metrics_status_test.cpp:979:portability/env-read # reviewed raw environment read
+tests/unit/daemon/daemon_metrics_status_test.cpp:993:portability/env-read # reviewed raw environment read
 tests/unit/daemon/onnx_embedding_diagnostic_test.cpp:36:portability/env-read # reviewed raw environment read
 tests/unit/daemon/onnx_embedding_diagnostic_test.cpp:44:portability/env-read # reviewed raw environment read
 tests/unit/daemon/onnx_embedding_diagnostic_test.cpp:52:portability/env-read # reviewed raw environment read

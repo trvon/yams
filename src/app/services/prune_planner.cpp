@@ -119,7 +119,12 @@ buildPruneCandidates(std::span<const metadata::DocumentInfo> docs, const PruneCo
 Result<std::vector<PruneCandidate>>
 queryPruneCandidates(metadata::MetadataRepository& repo, const PruneConfig& config,
                      const std::shared_ptr<api::IContentStore>& contentStore) {
-    auto docsResult = repo.queryDocuments(metadata::DocumentQueryOptions{});
+    metadata::DocumentQueryOptions queryOpts;
+    if (repo.supportsDocumentPaths()) {
+        queryOpts.usePathLocations = true;
+        queryOpts.currentPathsOnly = true;
+    }
+    auto docsResult = repo.queryDocuments(queryOpts);
     if (!docsResult) {
         return Error{docsResult.error().code,
                      "Failed to query documents for prune: " + docsResult.error().message};
