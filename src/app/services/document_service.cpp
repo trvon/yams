@@ -2299,12 +2299,32 @@ public:
                                   .normalizedPath];
         }
 
+        std::unordered_set<std::string> retainedBatchHashes;
+        retainedBatchHashes.reserve(pendingMetadata.size());
+        for (std::size_t idx = 0; idx < pendingMetadata.size(); ++idx) {
+            if (insertedResults[idx]) {
+                const auto& outcome = outcomes[pendingMetadata[idx].requestIndex];
+                if (outcome && *outcome && !outcome->value().hash.empty()) {
+                    retainedBatchHashes.insert(outcome->value().hash);
+                }
+            }
+        }
+
         for (std::size_t idx = 0; idx < pendingMetadata.size(); ++idx) {
             auto& pending = pendingMetadata[idx];
             const auto& inserted = insertedResults[idx];
             if (!inserted) {
                 spdlog::warn("Batch metadata insert failed for {}: {}", pending.info.filePath,
                              inserted.error().message);
+                auto& priorOutcome = outcomes[pending.requestIndex];
+                if (ctx_.store && priorOutcome && *priorOutcome) {
+                    const auto& storedResp = priorOutcome->value();
+                    if (storedResp.bytesStored > 0 && storedResp.bytesDeduped == 0 &&
+                        !storedResp.hash.empty() &&
+                        !retainedBatchHashes.contains(storedResp.hash)) {
+                        (void)ctx_.store->remove(storedResp.hash);
+                    }
+                }
                 outcomes[pending.requestIndex] = inserted.error();
                 continue;
             }
@@ -3926,9 +3946,24 @@ public:
         }
 
         std::optional<std::string> pendingContentHash;
+        std::optional<std::string> newlyStoredContentHash;
 
         // Handle content update if requested
         if (!req.newContent.empty() && ctx_.store) {
+            // Preflight locked content_hash before writing a new blob so PermissionDenied never
+            // orphans newly stored content.
+            if (auto lockMetaRes = ctx_.metadataRepo->getMetadata(
+                    target.id, std::string(metadata::kLockedKeysMetadataKey));
+                lockMetaRes && lockMetaRes.value().has_value()) {
+                const auto lockedKeys =
+                    metadata::parseLockedMetadataKeys(lockMetaRes.value()->asString());
+                if (std::find(lockedKeys.begin(), lockedKeys.end(), "content_hash") !=
+                    lockedKeys.end()) {
+                    return Error{ErrorCode::PermissionDenied,
+                                 "Metadata key 'content_hash' is locked and cannot be modified"};
+                }
+            }
+
             std::istringstream contentStream(req.newContent);
 
             api::ContentMetadata contentMeta;
@@ -3941,20 +3976,31 @@ public:
                     return Error{ErrorCode::InternalError,
                                  "Failed to update content: " + stored.error().message};
                 }
-            } else if (req.atomic) {
-                pendingContentHash = stored.value().contentHash;
             } else {
-                auto updateHash = ctx_.metadataRepo->setMetadataBatchCas(
-                    target.id,
-                    {{"content_hash", metadata::MetadataValue(stored.value().contentHash)}}, {});
-                if (!updateHash) {
-                    if (updateHash.error().code == ErrorCode::PermissionDenied ||
-                        updateHash.error().code == ErrorCode::Conflict) {
-                        return updateHash.error();
+                const bool storedFreshBlob =
+                    stored.value().bytesStored > 0 && stored.value().bytesDeduped == 0;
+                if (req.atomic) {
+                    pendingContentHash = stored.value().contentHash;
+                    if (storedFreshBlob) {
+                        newlyStoredContentHash = stored.value().contentHash;
                     }
                 } else {
-                    resp.contentUpdated = true;
-                    resp.hash = stored.value().contentHash;
+                    auto updateHash = ctx_.metadataRepo->setMetadataBatchCas(
+                        target.id,
+                        {{"content_hash", metadata::MetadataValue(stored.value().contentHash)}},
+                        {});
+                    if (!updateHash) {
+                        if (storedFreshBlob) {
+                            (void)ctx_.store->remove(stored.value().contentHash);
+                        }
+                        if (updateHash.error().code == ErrorCode::PermissionDenied ||
+                            updateHash.error().code == ErrorCode::Conflict) {
+                            return updateHash.error();
+                        }
+                    } else {
+                        resp.contentUpdated = true;
+                        resp.hash = stored.value().contentHash;
+                    }
                 }
             }
         }
@@ -4016,6 +4062,9 @@ public:
                 auto metadataResult = ctx_.metadataRepo->setMetadataBatchCas(target.id, casUpdates,
                                                                              req.expectMetadata);
                 if (!metadataResult) {
+                    if (newlyStoredContentHash.has_value() && ctx_.store) {
+                        (void)ctx_.store->remove(*newlyStoredContentHash);
+                    }
                     if (metadataResult.error().code == ErrorCode::Conflict ||
                         metadataResult.error().code == ErrorCode::PermissionDenied) {
                         return metadataResult.error();
@@ -4084,8 +4133,35 @@ public:
                            metadataResult.error().code == ErrorCode::Conflict) {
                     return metadataResult.error();
                 } else {
-                    errors.push_back("Failed to update metadata: " +
-                                     metadataResult.error().message);
+                    // Preserve non-atomic per-entry fallback using the guarded CAS path so
+                    // partial updates remain policy-enforced and synced to document_paths.
+                    std::size_t appliedEntries = 0;
+                    for (const auto& entry : casUpdates) {
+                        auto singleRes =
+                            ctx_.metadataRepo->setMetadataBatchCas(target.id, {entry}, {});
+                        if (singleRes) {
+                            ++appliedEntries;
+                            if (entry.first.starts_with("tag:")) {
+                                if (entry.second.asString().empty()) {
+                                    resp.tagsRemoved++;
+                                } else {
+                                    resp.tagsAdded++;
+                                }
+                            } else {
+                                count++;
+                            }
+                        } else if (singleRes.error().code == ErrorCode::PermissionDenied ||
+                                   singleRes.error().code == ErrorCode::Conflict) {
+                            return singleRes.error();
+                        } else {
+                            errors.push_back("Failed to set '" + entry.first +
+                                             "': " + singleRes.error().message);
+                        }
+                    }
+                    pathMetadataSyncedInCas = true;
+                    if (appliedEntries == 0 && !errors.empty()) {
+                        return Error{ErrorCode::InternalError, errors.front()};
+                    }
                 }
             }
         }

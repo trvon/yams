@@ -1498,6 +1498,7 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
 
             for (auto& item : items) {
                 const auto itemDerived = computePathDerivedValues(item.info.filePath);
+                std::vector<std::string> inheritedLockedKeys;
                 if (hasDocumentPaths_ && !itemDerived.normalizedPath.empty()) {
                     const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
                                               std::chrono::system_clock::now().time_since_epoch())
@@ -1562,6 +1563,7 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                                                              itemDerived.normalizedPath + "'"};
                                         }
                                     }
+                                    inheritedLockedKeys = existingLocked;
                                 }
                             }
                         }
@@ -1569,9 +1571,22 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                 }
 
                 std::vector<repository::MetadataWriteEntry> metadataWrites;
-                metadataWrites.reserve(item.tags.size() + 3);
+                metadataWrites.reserve(item.tags.size() + 4);
                 for (const auto& [key, value] : item.tags) {
                     metadataWrites.emplace_back(0, key, value);
+                }
+                if (!inheritedLockedKeys.empty()) {
+                    std::vector<std::string> mergedLocked = std::move(inheritedLockedKeys);
+                    for (const auto& [k, v] : item.tags) {
+                        if (k == kLockedKeysMetadataKey) {
+                            auto extra = parseLockedMetadataKeys(v.asString());
+                            mergedLocked.insert(mergedLocked.end(), extra.begin(), extra.end());
+                        }
+                    }
+                    const std::string encodedLocked =
+                        encodeLockedMetadataKeys(std::move(mergedLocked));
+                    metadataWrites.emplace_back(0, std::string(kLockedKeysMetadataKey),
+                                                MetadataValue(encodedLocked));
                 }
 
                 YAMS_TRY_UNWRAP(inserted, insertOrLookupDocumentRow(db, item.info, hasPathIndexing_,
