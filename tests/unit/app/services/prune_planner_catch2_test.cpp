@@ -675,4 +675,111 @@ TEST_CASE_METHOD(
         REQUIRE(checkEmptyHeads.has_value());
         CHECK(checkEmptyHeads.value() == 0);
     }
+
+    SECTION("Legacy row rename tombstones old path and activates tombstoned destination") {
+        // Retired destination tombstone.
+        auto deadDest = makeDocInfo("/workspace/logs/legacy_dest.log", "dead-dest-hash");
+        deadDest.fileExtension = ".log";
+        auto deadDestId = repo->insertDocument(deadDest);
+        REQUIRE(deadDestId.has_value());
+        deadDest.id = deadDestId.value();
+        REQUIRE(repo->recordDocumentPath(deadDest, deadDest.id, {}).has_value());
+        REQUIRE(repo->retireDocumentPath("/workspace/logs/legacy_dest.log").has_value());
+
+        // Two legacy rows (no document_path_heads row) at the same old path.
+        auto legacyV1 = makeDocInfo("/workspace/logs/legacy_src.log", "legacy-v1-hash");
+        legacyV1.fileExtension = ".log";
+        legacyV1.modifiedTime = agedSec;
+        REQUIRE(repo->insertDocument(legacyV1).has_value());
+
+        auto legacyV2 = makeDocInfo("/workspace/logs/legacy_src.log", "legacy-v2-hash");
+        legacyV2.fileExtension = ".log";
+        legacyV2.modifiedTime = agedSec;
+        auto legacyV2Id = repo->insertDocument(legacyV2);
+        REQUIRE(legacyV2Id.has_value());
+        legacyV2.id = legacyV2Id.value();
+        REQUIRE(repo->setMetadata(legacyV2.id, "tag:legacy-tag", MetadataValue("legacy-tag"))
+                    .has_value());
+
+        // Rename legacyV2 onto the tombstoned destination.
+        legacyV2.filePath = "/workspace/logs/legacy_dest.log";
+        legacyV2.fileName = "legacy_dest.log";
+        REQUIRE(repo->updateDocument(legacyV2).has_value());
+
+        // Old path must be tombstoned (must not expose legacyV1).
+        auto oldExact = repo->findDocumentByExactPath("/workspace/logs/legacy_src.log");
+        REQUIRE(oldExact.has_value());
+        CHECK_FALSE(oldExact.value().has_value());
+
+        // Destination must be visible (not hidden by prior tombstone) with seeded metadata.
+        auto destExact = repo->findDocumentByExactPath("/workspace/logs/legacy_dest.log");
+        REQUIRE(destExact.has_value());
+        REQUIRE(destExact.value().has_value());
+        CHECK(destExact.value()->sha256Hash == "legacy-v2-hash");
+
+        auto destMeta =
+            repo->getDocumentPathMetadata("/workspace/logs/legacy_dest.log", legacyV2.id);
+        REQUIRE(destMeta.has_value());
+        REQUIRE(destMeta.value().has_value());
+        CHECK(destMeta.value()->at("tag:legacy-tag").asString() == "legacy-tag");
+        CHECK(destMeta.value()->at("version").asString() == "2");
+        CHECK(destMeta.value()->at("series_key").asString() == "/workspace/logs/legacy_dest.log");
+        CHECK(destMeta.value()->at("is_latest").asString() == "1");
+    }
+
+    SECTION("Renaming a superseded doc does not retire another document's active head") {
+        auto v1 = makeDocInfo("/workspace/logs/shared_owner.log", "owner-v1-hash");
+        v1.fileExtension = ".log";
+        v1.modifiedTime = agedSec;
+        auto v1Id = repo->insertDocument(v1);
+        REQUIRE(v1Id.has_value());
+        v1.id = v1Id.value();
+        REQUIRE(repo->recordDocumentPath(v1, v1.id, {}).has_value());
+
+        auto v2 = makeDocInfo("/workspace/logs/shared_owner.log", "owner-v2-hash");
+        v2.fileExtension = ".log";
+        v2.modifiedTime = nowSec;
+        auto v2Id = repo->insertDocument(v2);
+        REQUIRE(v2Id.has_value());
+        v2.id = v2Id.value();
+        REQUIRE(repo->recordDocumentPath(v2, v2.id, {}).has_value());
+
+        // Rename superseded v1 elsewhere; v2 must remain the active head at shared_owner.log.
+        v1.filePath = "/workspace/logs/archived_v1.log";
+        v1.fileName = "archived_v1.log";
+        REQUIRE(repo->updateDocument(v1).has_value());
+
+        auto activeOwner = repo->findDocumentByExactPath("/workspace/logs/shared_owner.log");
+        REQUIRE(activeOwner.has_value());
+        REQUIRE(activeOwner.value().has_value());
+        CHECK(activeOwner.value()->sha256Hash == "owner-v2-hash");
+
+        auto archived = repo->findDocumentByExactPath("/workspace/logs/archived_v1.log");
+        REQUIRE(archived.has_value());
+        REQUIRE(archived.value().has_value());
+        CHECK(archived.value()->sha256Hash == "owner-v1-hash");
+    }
+
+    SECTION("URI filePath keeps scheme double-slash intact across updateDocument") {
+        DocumentInfo urlDoc;
+        urlDoc.filePath = "https://example.org/docs/report.pdf?dl=1";
+        urlDoc.fileName = "https://example.org/docs/report.pdf?dl=1";
+        urlDoc.sha256Hash = "url-scheme-preserve-hash";
+        urlDoc.mimeType = "application/pdf";
+        urlDoc.modifiedTime = nowSec;
+        auto urlId = repo->insertDocument(urlDoc);
+        REQUIRE(urlId.has_value());
+        urlDoc.id = urlId.value();
+        REQUIRE(repo->recordDocumentPath(urlDoc, urlDoc.id, {}).has_value());
+
+        urlDoc.fileName = "report.pdf";
+        urlDoc.fileExtension = ".pdf";
+        REQUIRE(repo->updateDocument(urlDoc).has_value());
+
+        auto fetched = repo->getDocument(urlDoc.id);
+        REQUIRE(fetched.has_value());
+        REQUIRE(fetched.value().has_value());
+        CHECK(fetched.value()->filePath == "https://example.org/docs/report.pdf?dl=1");
+        CHECK(fetched.value()->fileName == "report.pdf");
+    }
 }

@@ -1534,8 +1534,11 @@ Result<void> MetadataRepository::updateDocument(const DocumentInfo& info) {
         const auto nextDerived = computePathDerivedValues(info.filePath);
         priorNormalizedPath = priorDerived.normalizedPath;
         nextNormalizedPath = nextDerived.normalizedPath;
+        const bool isUriPath = info.filePath.find("://") != std::string::npos;
+        const bool normalizeFilePath =
+            !isUriPath && !nextDerived.normalizedPath.empty() && info.filePath != priorFilePath;
         const std::string& effectiveFilePath =
-            !nextDerived.normalizedPath.empty() ? nextDerived.normalizedPath : info.filePath;
+            normalizeFilePath ? nextDerived.normalizedPath : info.filePath;
         const bool pathRenamed = !priorDerived.normalizedPath.empty() &&
                                  priorDerived.normalizedPath != nextDerived.normalizedPath;
         const bool pathNormalizedChanged = effectiveFilePath != info.filePath;
@@ -1606,18 +1609,24 @@ Result<void> MetadataRepository::updateDocument(const DocumentInfo& info) {
                     YAMS_TRY(headStmt->execute());
                 }
             } else {
+                bool sourceRowExists = false;
                 bool hasActiveHead = false;
                 std::string metadataJson;
                 {
-                    YAMS_TRY_UNWRAP(selectHead,
-                                    db.prepareCached(
-                                        "SELECT metadata_json FROM document_path_heads "
-                                        "WHERE document_id = ? AND file_path = ? AND deleted = 0"));
-                    YAMS_TRY(selectHead->bindAll(info.id, priorDerived.normalizedPath));
+                    YAMS_TRY_UNWRAP(
+                        selectHead,
+                        db.prepareCached("SELECT document_id, deleted, metadata_json "
+                                         "FROM document_path_heads WHERE file_path = ?"));
+                    YAMS_TRY(selectHead->bind(1, priorDerived.normalizedPath));
                     YAMS_TRY_UNWRAP(stepped, selectHead->step());
-                    hasActiveHead = stepped;
-                    if (hasActiveHead) {
-                        metadataJson = selectHead->getString(0);
+                    sourceRowExists = stepped;
+                    if (sourceRowExists) {
+                        const int64_t sourceDocId = selectHead->getInt64(0);
+                        const bool sourceDeleted = selectHead->getInt(1) != 0;
+                        if (sourceDocId == info.id && !sourceDeleted) {
+                            hasActiveHead = true;
+                            metadataJson = selectHead->getString(2);
+                        }
                     }
                 }
 
@@ -1625,80 +1634,114 @@ Result<void> MetadataRepository::updateDocument(const DocumentInfo& info) {
                     // Tombstone rather than hard-delete so superseded historical rows at the old
                     // path cannot be resurrected by documentPathQueryCte branch2 and revision
                     // numbers remain monotonic if the old path is later recreated.
+                    YAMS_TRY_UNWRAP(retireOldHead,
+                                    db.prepareCached(
+                                        "UPDATE document_path_heads SET deleted = 1 "
+                                        "WHERE document_id = ? AND file_path = ? AND deleted = 0"));
+                    YAMS_TRY(retireOldHead->bindAll(info.id, priorDerived.normalizedPath));
+                    YAMS_TRY(retireOldHead->execute());
+                } else if (!sourceRowExists) {
+                    // Legacy row without a source head: insert a tombstone at the old path
+                    // (without disturbing any other document's active head) so older legacy
+                    // versions at that path cannot resurface via documentPathQueryCte branch2.
+                    const auto slash = priorDerived.normalizedPath.rfind('/');
+                    const std::string priorFileName =
+                        slash == std::string::npos ? priorDerived.normalizedPath
+                                                   : priorDerived.normalizedPath.substr(slash + 1);
+                    YAMS_TRY_UNWRAP(insertOldTombstone, db.prepareCached(R"(
+                        INSERT OR IGNORE INTO document_path_heads
+                            (file_path, document_id, file_name, file_extension, path_prefix,
+                             reverse_path, path_hash, parent_hash, path_depth, revision,
+                             indexed_time, modified_time, metadata_json, deleted)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, '{}', 1)
+                    )"));
+                    YAMS_TRY(insertOldTombstone->bindAll(
+                        priorDerived.normalizedPath, info.id, priorFileName, priorExtension,
+                        priorDerived.pathPrefix, priorDerived.reversePath, priorDerived.pathHash,
+                        priorDerived.parentHash, priorDerived.pathDepth, info.indexedTime,
+                        info.modifiedTime));
+                    YAMS_TRY(insertOldTombstone->execute());
+                }
+
+                if (!nextDerived.normalizedPath.empty()) {
+                    bool targetFound = false;
+                    int64_t targetDocId = 0;
+                    int64_t targetRevision = 0;
+                    bool targetDeleted = false;
                     {
                         YAMS_TRY_UNWRAP(
-                            retireOldHead,
-                            db.prepareCached(
-                                "UPDATE document_path_heads SET deleted = 1 "
-                                "WHERE document_id = ? AND file_path = ? AND deleted = 0"));
-                        YAMS_TRY(retireOldHead->bindAll(info.id, priorDerived.normalizedPath));
-                        YAMS_TRY(retireOldHead->execute());
+                            targetStmt,
+                            db.prepareCached("SELECT document_id, revision, deleted "
+                                             "FROM document_path_heads WHERE file_path = ?"));
+                        YAMS_TRY(targetStmt->bind(1, nextDerived.normalizedPath));
+                        YAMS_TRY_UNWRAP(stepped, targetStmt->step());
+                        targetFound = stepped;
+                        if (targetFound) {
+                            targetDocId = targetStmt->getInt64(0);
+                            targetRevision = targetStmt->getInt64(1);
+                            targetDeleted = targetStmt->getInt(2) != 0;
+                        }
                     }
 
-                    if (!nextDerived.normalizedPath.empty()) {
-                        bool targetFound = false;
-                        int64_t targetDocId = 0;
-                        int64_t targetRevision = 0;
-                        bool targetDeleted = false;
-                        {
-                            YAMS_TRY_UNWRAP(
-                                targetStmt,
-                                db.prepareCached("SELECT document_id, revision, deleted "
-                                                 "FROM document_path_heads WHERE file_path = ?"));
-                            YAMS_TRY(targetStmt->bind(1, nextDerived.normalizedPath));
-                            YAMS_TRY_UNWRAP(stepped, targetStmt->step());
-                            targetFound = stepped;
-                            if (targetFound) {
-                                targetDocId = targetStmt->getInt64(0);
-                                targetRevision = targetStmt->getInt64(1);
-                                targetDeleted = targetStmt->getInt(2) != 0;
-                            }
-                        }
+                    const int64_t nextRevision =
+                        targetFound
+                            ? ((targetDocId != info.id || targetDeleted) ? (targetRevision + 1)
+                                                                         : targetRevision)
+                            : int64_t{1};
 
-                        const int64_t nextRevision =
-                            targetFound
-                                ? ((targetDocId != info.id || targetDeleted) ? (targetRevision + 1)
-                                                                             : targetRevision)
-                                : int64_t{1};
-
-                        auto parsed = nlohmann::json::parse(metadataJson, nullptr, false);
+                    nlohmann::json parsed;
+                    if (hasActiveHead) {
+                        parsed = nlohmann::json::parse(metadataJson, nullptr, false);
                         if (!parsed.is_object()) {
                             parsed = nlohmann::json::object();
                         }
-                        parsed["series_key"] = nextDerived.normalizedPath;
-                        parsed["version"] = std::to_string(nextRevision);
-                        parsed["is_latest"] = "1";
-                        metadataJson = parsed.dump();
-
-                        {
-                            YAMS_TRY_UNWRAP(upsertNewHead, db.prepareCached(R"(
-                                INSERT INTO document_path_heads
-                                    (file_path, document_id, file_name, file_extension, path_prefix,
-                                     reverse_path, path_hash, parent_hash, path_depth, revision,
-                                     indexed_time, modified_time, metadata_json, deleted)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                                ON CONFLICT(file_path) DO UPDATE SET
-                                    document_id = excluded.document_id,
-                                    file_name = excluded.file_name,
-                                    file_extension = excluded.file_extension,
-                                    path_prefix = excluded.path_prefix,
-                                    reverse_path = excluded.reverse_path,
-                                    path_hash = excluded.path_hash,
-                                    parent_hash = excluded.parent_hash,
-                                    path_depth = excluded.path_depth,
-                                    revision = excluded.revision,
-                                    indexed_time = excluded.indexed_time,
-                                    modified_time = excluded.modified_time,
-                                    metadata_json = excluded.metadata_json,
-                                    deleted = 0
-                            )"));
-                            YAMS_TRY(upsertNewHead->bindAll(
-                                nextDerived.normalizedPath, info.id, nextFileName,
-                                info.fileExtension, nextDerived.pathPrefix, nextDerived.reversePath,
-                                nextDerived.pathHash, nextDerived.parentHash, nextDerived.pathDepth,
-                                nextRevision, info.indexedTime, info.modifiedTime, metadataJson));
-                            YAMS_TRY(upsertNewHead->execute());
+                    } else {
+                        parsed = nlohmann::json::object();
+                        YAMS_TRY_UNWRAP(
+                            metaStmt, db.prepareCached(
+                                          "SELECT key, value FROM metadata WHERE document_id = ?"));
+                        YAMS_TRY(metaStmt->bind(1, info.id));
+                        while (true) {
+                            YAMS_TRY_UNWRAP(hasMetaRow, metaStmt->step());
+                            if (!hasMetaRow) {
+                                break;
+                            }
+                            parsed[metaStmt->getString(0)] = metaStmt->getString(1);
                         }
+                    }
+                    parsed["series_key"] = nextDerived.normalizedPath;
+                    parsed["version"] = std::to_string(nextRevision);
+                    parsed["is_latest"] = "1";
+                    metadataJson = parsed.dump();
+
+                    {
+                        YAMS_TRY_UNWRAP(upsertNewHead, db.prepareCached(R"(
+                            INSERT INTO document_path_heads
+                                (file_path, document_id, file_name, file_extension, path_prefix,
+                                 reverse_path, path_hash, parent_hash, path_depth, revision,
+                                 indexed_time, modified_time, metadata_json, deleted)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                            ON CONFLICT(file_path) DO UPDATE SET
+                                document_id = excluded.document_id,
+                                file_name = excluded.file_name,
+                                file_extension = excluded.file_extension,
+                                path_prefix = excluded.path_prefix,
+                                reverse_path = excluded.reverse_path,
+                                path_hash = excluded.path_hash,
+                                parent_hash = excluded.parent_hash,
+                                path_depth = excluded.path_depth,
+                                revision = excluded.revision,
+                                indexed_time = excluded.indexed_time,
+                                modified_time = excluded.modified_time,
+                                metadata_json = excluded.metadata_json,
+                                deleted = 0
+                        )"));
+                        YAMS_TRY(upsertNewHead->bindAll(
+                            nextDerived.normalizedPath, info.id, nextFileName, info.fileExtension,
+                            nextDerived.pathPrefix, nextDerived.reversePath, nextDerived.pathHash,
+                            nextDerived.parentHash, nextDerived.pathDepth, nextRevision,
+                            info.indexedTime, info.modifiedTime, metadataJson));
+                        YAMS_TRY(upsertNewHead->execute());
                     }
                 }
             }
