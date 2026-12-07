@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -60,6 +61,10 @@
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/dispatch.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/redirect_error.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <yams/extraction/extraction_util.h>
 #include <yams/metadata/metadata_repository.h>
@@ -180,15 +185,367 @@ template <typename T> void fnv1aMixPod(uint64_t& h, const T& v) {
 }
 } // namespace
 
+struct RequestDispatcher::ListWaitHub
+    : std::enable_shared_from_this<RequestDispatcher::ListWaitHub> {
+    struct Waiter {
+        boost::asio::strand<boost::asio::any_io_executor> strand;
+        std::shared_ptr<boost::asio::steady_timer> timer;
+        uint64_t targetSeq{0};
+        std::atomic<bool> notified{false};
+        std::atomic<bool> cancelled{false};
+        bool finished{false}; // Accessed strictly on strand
+
+        Waiter(boost::asio::strand<boost::asio::any_io_executor> s, uint64_t target)
+            : strand(std::move(s)), timer(std::make_shared<boost::asio::steady_timer>(strand)),
+              targetSeq(target) {}
+    };
+
+    static constexpr std::size_t kMaxWaiters = 64;
+
+    mutable std::mutex mutex_;
+    std::condition_variable drainCv_;
+    bool shuttingDown_{false};
+    std::size_t activeCalls_{0};
+    std::weak_ptr<metadata::IMetadataRepository> repo_;
+    uint64_t listenerId_{0};
+    std::vector<std::shared_ptr<Waiter>> waiters_;
+
+    bool isShuttingDown() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return shuttingDown_;
+    }
+
+    std::size_t activeWaiterCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return waiters_.size();
+    }
+
+    bool tryBeginCall() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shuttingDown_) {
+            return false;
+        }
+        ++activeCalls_;
+        return true;
+    }
+
+    void endCall() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (activeCalls_ > 0) {
+            --activeCalls_;
+        }
+        if (activeCalls_ == 0) {
+            drainCv_.notify_all();
+        }
+    }
+
+    void ensureListener(const std::shared_ptr<metadata::IMetadataRepository>& repo) {
+        if (!repo) {
+            return;
+        }
+        std::shared_ptr<metadata::IMetadataRepository> oldRepo;
+        uint64_t oldId = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (shuttingDown_) {
+                return;
+            }
+            auto existing = repo_.lock();
+            if (existing.get() == repo.get() && listenerId_ != 0) {
+                return;
+            }
+            oldRepo = std::move(existing);
+            oldId = listenerId_;
+            repo_.reset();
+            listenerId_ = 0;
+        }
+        if (oldRepo && oldId != 0) {
+            oldRepo->removeChangeListener(oldId);
+        }
+        std::weak_ptr<ListWaitHub> weakSelf = shared_from_this();
+        const uint64_t newId = repo->addChangeListener([weakSelf](uint64_t newSeq) {
+            if (auto self = weakSelf.lock()) {
+                self->onSequenceChanged(newSeq);
+            }
+        });
+        std::shared_ptr<metadata::IMetadataRepository> staleRepo;
+        uint64_t staleId = 0;
+        bool undoNew = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto existing = repo_.lock();
+            if (shuttingDown_ || (existing.get() == repo.get() && listenerId_ != 0)) {
+                undoNew = true;
+            } else {
+                if (existing && listenerId_ != 0) {
+                    staleRepo = std::move(existing);
+                    staleId = listenerId_;
+                }
+                repo_ = repo;
+                listenerId_ = newId;
+            }
+        }
+        if (staleRepo && staleId != 0) {
+            staleRepo->removeChangeListener(staleId);
+        }
+        if (undoNew && newId != 0) {
+            repo->removeChangeListener(newId);
+        }
+    }
+
+    bool registerWaiter(const std::shared_ptr<Waiter>& waiter) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shuttingDown_ || waiters_.size() >= kMaxWaiters) {
+            return false;
+        }
+        waiters_.push_back(waiter);
+        return true;
+    }
+
+    void unregisterWaiter(const Waiter* waiter) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        waiters_.erase(std::remove_if(waiters_.begin(), waiters_.end(),
+                                      [waiter](const std::shared_ptr<Waiter>& w) {
+                                          return w.get() == waiter;
+                                      }),
+                       waiters_.end());
+    }
+
+    void onSequenceChanged(uint64_t newSeq) {
+        std::vector<std::shared_ptr<Waiter>> toWake;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = waiters_.begin();
+            while (it != waiters_.end()) {
+                if (newSeq > (*it)->targetSeq) {
+                    (*it)->notified.store(true, std::memory_order_release);
+                    toWake.push_back(std::move(*it));
+                    it = waiters_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto& w : toWake) {
+            boost::asio::post(w->strand, [w]() {
+                if (!w->finished) {
+                    w->timer->cancel();
+                }
+            });
+        }
+    }
+
+    void shutdown() {
+        std::vector<std::shared_ptr<Waiter>> toWake;
+        std::shared_ptr<metadata::IMetadataRepository> repo;
+        uint64_t listenerId = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            shuttingDown_ = true;
+            toWake.swap(waiters_);
+            repo = repo_.lock();
+            listenerId = listenerId_;
+            repo_.reset();
+            listenerId_ = 0;
+        }
+        if (repo && listenerId != 0) {
+            repo->removeChangeListener(listenerId);
+        }
+        for (auto& w : toWake) {
+            w->cancelled.store(true, std::memory_order_release);
+            boost::asio::post(w->strand, [w]() {
+                if (!w->finished) {
+                    w->timer->cancel();
+                }
+            });
+        }
+        // Bounded checked drain: wait until active waitForListChange coroutines unwind so
+        // shutdownIpcLayer() does not destroy IOCoordinator while detached waiters are still
+        // resuming out of waitForListChange.
+        std::unique_lock<std::mutex> lock(mutex_);
+        drainCv_.wait_for(lock, std::chrono::seconds(2), [this]() { return activeCalls_ == 0; });
+    }
+};
+
 RequestDispatcher::RequestDispatcher(IDaemonLifecycle* lifecycle, ServiceManager* serviceManager,
                                      StateComponent* state)
     : lifecycle_(lifecycle), serviceManager_(serviceManager), state_(state),
-      etagEpoch_(makeDispatcherEtagEpoch()) {}
+      etagEpoch_(makeDispatcherEtagEpoch()), listWaitHub_(std::make_shared<ListWaitHub>()) {}
 
 RequestDispatcher::RequestDispatcher(IDaemonLifecycle* lifecycle, ServiceManager* serviceManager,
                                      StateComponent* state, DaemonMetrics* metrics)
     : lifecycle_(lifecycle), serviceManager_(serviceManager), state_(state), metrics_(metrics),
-      etagEpoch_(makeDispatcherEtagEpoch()) {}
+      etagEpoch_(makeDispatcherEtagEpoch()), listWaitHub_(std::make_shared<ListWaitHub>()) {}
+
+RequestDispatcher::~RequestDispatcher() {
+    cancelPendingWaits();
+}
+
+void RequestDispatcher::cancelPendingWaits() {
+    if (listWaitHub_) {
+        listWaitHub_->shutdown();
+    }
+}
+
+std::size_t RequestDispatcher::activeListWaiterCount() const {
+    return listWaitHub_ ? listWaitHub_->activeWaiterCount() : 0;
+}
+
+boost::asio::awaitable<RequestDispatcher::ListWaitOutcome>
+RequestDispatcher::waitForListChange(const std::shared_ptr<metadata::IMetadataRepository>& metaRepo,
+                                     uint64_t baselineSeq, uint32_t waitTimeoutMs,
+                                     const std::shared_ptr<RequestContext>& requestContext) {
+    if (!metaRepo || !listWaitHub_ || waitTimeoutMs == 0) {
+        co_return ListWaitOutcome::TimedOut;
+    }
+    if (requestContext && requestContext->canceled.load(std::memory_order_acquire)) {
+        co_return ListWaitOutcome::Canceled;
+    }
+    if (!listWaitHub_->tryBeginCall()) {
+        co_return ListWaitOutcome::ShuttingDown;
+    }
+    struct ActiveCallGuard {
+        std::shared_ptr<ListWaitHub> hub;
+        ~ActiveCallGuard() {
+            if (hub) {
+                hub->endCall();
+            }
+        }
+    } activeCallGuard{listWaitHub_};
+
+    if (!ResourceGovernor::instance().canAdmitWork()) {
+        co_return ListWaitOutcome::Busy;
+    }
+
+    constexpr uint32_t kMaxWaitMs = 60000;
+    const uint32_t clampedMs = std::min(waitTimeoutMs, kMaxWaitMs);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(clampedMs);
+
+    listWaitHub_->ensureListener(metaRepo);
+    auto callerExec = co_await boost::asio::this_coro::executor;
+
+    auto fetchSeq = [&]() -> boost::asio::awaitable<uint64_t> {
+        if (auto fastSeq = metaRepo->tryGetChangeSequence(); fastSeq.has_value()) {
+            co_return *fastSeq;
+        }
+        auto seqRes = co_await yams::daemon::dispatch::offload_to_worker(
+            serviceManager_, "documents.list.wait_seq",
+            [metaRepo]() -> Result<uint64_t> { return metaRepo->getChangeSequence(); });
+        if (seqRes) {
+            co_return seqRes.value();
+        }
+        co_return baselineSeq;
+    };
+
+    for (;;) {
+        if (listWaitHub_->isShuttingDown()) {
+            co_return ListWaitOutcome::ShuttingDown;
+        }
+        if (requestContext && requestContext->canceled.load(std::memory_order_acquire)) {
+            co_return ListWaitOutcome::Canceled;
+        }
+        const uint64_t currentSeq = co_await fetchSeq();
+        if (currentSeq > baselineSeq) {
+            co_return ListWaitOutcome::Changed;
+        }
+
+        const auto nowSteady = std::chrono::steady_clock::now();
+        if (nowSteady >= deadline) {
+            co_return ListWaitOutcome::TimedOut;
+        }
+
+        const int64_t remainingMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - nowSteady).count();
+        if (remainingMs <= 0) {
+            co_return ListWaitOutcome::TimedOut;
+        }
+
+        // Cap sleep to the nearest TTL document expiry so waiters wake promptly when a lease/TTL
+        // expires without any concurrent write. Guard multiplication against int64 overflow.
+        int64_t sleepMs = remainingMs;
+        const int64_t nextExp = metaRepo->getNextExpiryEpoch();
+        if (nextExp > 0) {
+            const int64_t nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                                         std::chrono::system_clock::now().time_since_epoch())
+                                         .count();
+            if (nextExp <= nowEpoch) {
+                const uint64_t seqAfterExp = co_await fetchSeq();
+                if (seqAfterExp > baselineSeq) {
+                    co_return ListWaitOutcome::Changed;
+                }
+                sleepMs = std::min<int64_t>(sleepMs, 100);
+            } else {
+                const int64_t deltaSec = nextExp - nowEpoch;
+                if (deltaSec <= (sleepMs / 1000) + 1) {
+                    const int64_t msUntilExp = deltaSec * 1000 + 50;
+                    sleepMs = std::min<int64_t>(sleepMs, std::max<int64_t>(50, msUntilExp));
+                }
+            }
+        }
+
+        auto strand = boost::asio::make_strand(callerExec);
+        auto waiter = std::make_shared<ListWaitHub::Waiter>(strand, baselineSeq);
+        if (!listWaitHub_->registerWaiter(waiter)) {
+            if (listWaitHub_->isShuttingDown()) {
+                co_return ListWaitOutcome::ShuttingDown;
+            }
+            co_return ListWaitOutcome::Busy;
+        }
+
+        if (requestContext) {
+            std::weak_ptr<ListWaitHub::Waiter> weakWaiter = waiter;
+            requestContext->setCancelCallback([weakWaiter]() {
+                if (auto w = weakWaiter.lock()) {
+                    w->cancelled.store(true, std::memory_order_release);
+                    boost::asio::post(w->strand, [w]() {
+                        if (!w->finished) {
+                            w->timer->cancel();
+                        }
+                    });
+                }
+            });
+        }
+
+        struct WaiterCleanup {
+            std::shared_ptr<ListWaitHub> hub;
+            std::shared_ptr<ListWaitHub::Waiter> waiter;
+            std::shared_ptr<RequestContext> reqCtx;
+            ~WaiterCleanup() {
+                if (reqCtx) {
+                    reqCtx->setCancelCallback(nullptr);
+                }
+                if (hub && waiter) {
+                    hub->unregisterWaiter(waiter.get());
+                }
+            }
+        } cleanup{listWaitHub_, waiter, requestContext};
+
+        // Lost-wakeup guard: re-check sequence after registering in hub.
+        if (co_await fetchSeq() > baselineSeq) {
+            co_return ListWaitOutcome::Changed;
+        }
+        if (listWaitHub_->isShuttingDown()) {
+            co_return ListWaitOutcome::ShuttingDown;
+        }
+        if (requestContext && requestContext->canceled.load(std::memory_order_acquire)) {
+            co_return ListWaitOutcome::Canceled;
+        }
+
+        auto waitOnStrand = [waiter, sleepMs]() -> boost::asio::awaitable<void> {
+            if (waiter->notified.load(std::memory_order_acquire) ||
+                waiter->cancelled.load(std::memory_order_acquire)) {
+                waiter->finished = true;
+                co_return;
+            }
+            waiter->timer->expires_after(std::chrono::milliseconds(sleepMs));
+            boost::system::error_code ec;
+            co_await waiter->timer->async_wait(
+                boost::asio::redirect_error(boost::asio::use_awaitable, ec));
+            waiter->finished = true;
+        };
+        co_await boost::asio::co_spawn(strand, std::move(waitOnStrand), boost::asio::use_awaitable);
+    }
+}
 
 bool RequestDispatcher::listRequestHasRelativeTimeFilter(const ListRequest& req) {
     return req.showChanges || !req.sinceTime.empty() || !req.createdAfter.empty() ||

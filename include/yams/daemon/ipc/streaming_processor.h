@@ -72,6 +72,7 @@ private:
         uint64_t changeSeq{0};
         std::string etag;
         bool unchanged{false};
+        bool timedOut{false};
     };
 
     struct GrepState {

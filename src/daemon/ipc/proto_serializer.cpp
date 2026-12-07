@@ -735,6 +735,12 @@ template <> struct ProtoBinding<ListRequest> {
         if (!r.ifNoneMatch.empty()) {
             o->set_if_none_match(yams::common::sanitizeUtf8(r.ifNoneMatch));
         }
+        if (r.waitTimeoutMs > 0) {
+            o->set_wait_timeout_ms(r.waitTimeoutMs);
+        }
+        if (r.afterSeq > 0) {
+            o->set_after_seq(r.afterSeq);
+        }
         if (!r.sessionId.empty()) {
             o->set_session_id(yams::common::sanitizeUtf8(r.sessionId));
         }
@@ -786,6 +792,8 @@ template <> struct ProtoBinding<ListRequest> {
         r.latestPerName = i.latest_per_name();
         r.collection = i.collection();
         r.ifNoneMatch = i.if_none_match();
+        r.waitTimeoutMs = i.wait_timeout_ms();
+        r.afterSeq = i.after_seq();
         r.sessionId = i.session_id();
         r.instanceId = i.instance_id();
         return r;
@@ -1479,6 +1487,9 @@ template <> struct ProtoBinding<ListResponse> {
         if (r.unchanged) {
             o->set_unchanged(true);
         }
+        if (r.timedOut) {
+            o->set_timed_out(true);
+        }
     }
     static ListResponse get(const Envelope& env) {
         const auto& i = env.list_response();
@@ -1489,6 +1500,7 @@ template <> struct ProtoBinding<ListResponse> {
         r.changeSeq = i.change_seq();
         r.etag = i.etag();
         r.unchanged = i.unchanged();
+        r.timedOut = i.timed_out();
         reserve_from_proto_size(r.items, i.items_size());
         for (const auto& le : i.items()) {
             ListEntry e{};

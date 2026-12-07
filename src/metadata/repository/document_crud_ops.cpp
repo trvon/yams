@@ -512,6 +512,7 @@ std::unordered_map<std::string, MetadataInsertPhaseTiming> getMetadataInsertPhas
 // Document operations
 Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
     YAMS_ZONE_SCOPED_N("MetadataRepo::insertDocument");
+    bool shouldBumpChangeSeq = false;
     auto res = executeQuery<int64_t>([&](Database& db) -> Result<int64_t> {
         // Build INSERT OR IGNORE SQL based on whether path indexing columns exist
         std::string sql = "INSERT OR IGNORE INTO documents (file_path, file_name, file_extension, "
@@ -605,7 +606,7 @@ Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
                 cachedExtractedCount_.fetch_add(1, std::memory_order_relaxed);
             }
 
-            bumpChangeSequence(1);
+            shouldBumpChangeSeq = true;
             spdlog::debug("Inserted new document with hash {} (id={})", info.sha256Hash, docId);
         } else {
             // Document already exists (INSERT was ignored), retrieve existing ID
@@ -630,7 +631,7 @@ Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
             if (hasExpiresAt_) {
                 YAMS_TRY_UNWRAP(expiryChanged, mergeExistingDocumentExpiresAt(db, docId, info));
                 if (expiryChanged) {
-                    bumpChangeSequence(1);
+                    shouldBumpChangeSeq = true;
                 }
             }
             spdlog::debug("Document with hash {} already exists (id={}), using existing",
@@ -639,8 +640,15 @@ Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
 
         return docId;
     });
-    if (res && hasExpiresAt_) {
-        noteDocumentExpiry(info.expiresAt);
+    if (res) {
+        // Publish expiry tracking BEFORE bumping change sequence so woken waiters immediately
+        // observe the updated nextExpiryEpoch_.
+        if (hasExpiresAt_) {
+            noteDocumentExpiry(info.expiresAt);
+        }
+        if (shouldBumpChangeSeq) {
+            bumpChangeSequence(1);
+        }
     }
     return res;
 }
@@ -773,6 +781,9 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadata(
             cachedExtractedCount_.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    if (hasExpiresAt_) {
+        noteDocumentExpiry(info.expiresAt);
+    }
     if (update.metadataWriteCount > 0) {
         signalCorpusStatsStale();
         if (update.metadataTagDelta.tagCountDelta > 0) {
@@ -794,9 +805,6 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadata(
         bumpChangeSequence(update.metadataWriteCount);
     } else if (update.insertedNewDocument || update.expiryModified) {
         bumpChangeSequence(1);
-    }
-    if (hasExpiresAt_) {
-        noteDocumentExpiry(info.expiresAt);
     }
     recordMetadataInsertPhase("cache_update", cacheUpdateStart);
     return update.docId;
@@ -1200,6 +1208,9 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
             cachedExtractedCount_.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    if (hasExpiresAt_) {
+        noteDocumentExpiry(info.expiresAt);
+    }
     if (update.metadataWriteCount > 0 || hasDocumentPaths_) {
         signalCorpusStatsStale();
         if (update.metadataTagDelta.tagCountDelta > 0) {
@@ -1214,9 +1225,6 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
         bumpChangeSequence(std::max<uint64_t>(update.metadataWriteCount, 1));
     } else if (update.insertedNewDocument || update.expiryModified) {
         bumpChangeSequence(1);
-    }
-    if (hasExpiresAt_) {
-        noteDocumentExpiry(info.expiresAt);
     }
     invalidatePathCache(derived.normalizedPath);
     return update.docId;
@@ -1375,6 +1383,9 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                 cachedExtractedCount_.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        if (hasExpiresAt_) {
+            noteDocumentExpiry(info.expiresAt);
+        }
         if (update.metadataWriteCount > 0) {
             signalCorpusStatsStale();
             if (update.metadataTagDelta.tagCountDelta > 0) {
@@ -1390,9 +1401,6 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
             bumpChangeSequence(update.metadataWriteCount);
         } else if (update.insertedNewDocument || update.expiryModified) {
             bumpChangeSequence(1);
-        }
-        if (hasExpiresAt_) {
-            noteDocumentExpiry(info.expiresAt);
         }
     }
     return outcomes;
@@ -1516,7 +1524,7 @@ Result<void> MetadataRepository::replaceDocumentAndMetadata(
 
     invalidatePathCache({priorFilePath, info.filePath});
     signalCorpusStatsStale();
-    metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+    bumpChangeSequence(1);
     return {};
 }
 
@@ -1844,7 +1852,7 @@ Result<void> MetadataRepository::updateDocument(const DocumentInfo& info) {
         return Result<void>();
     });
     if (result && updated) {
-        metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+        bumpChangeSequence(1);
         std::vector<std::string> stale;
         auto addStale = [&](const std::string& p) {
             if (!p.empty() && std::find(stale.begin(), stale.end(), p) == stale.end()) {
@@ -1978,7 +1986,7 @@ void MetadataRepository::notifyDocumentDeleted(const ExternalDocumentDeleteSnaps
     }
 
     invalidateQueryCache();
-    metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+    bumpChangeSequence(1);
     signalCorpusStatsStale();
 }
 
@@ -2097,7 +2105,7 @@ Result<void> MetadataRepository::deleteDocument(int64_t id) {
 
     // Signal enumeration & FTS query cache invalidation (document deletion cascades to metadata)
     invalidateQueryCache();
-    metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+    bumpChangeSequence(1);
     return Result<void>();
 }
 
@@ -2281,7 +2289,7 @@ Result<size_t> MetadataRepository::deleteDocumentsBatch(const std::vector<int64_
         invalidateQueryCache();
 
         // Signal enumeration cache invalidation
-        metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+        bumpChangeSequence(1);
         return batchResult.deletedCount;
     }
     return result.error();

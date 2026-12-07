@@ -434,3 +434,124 @@ TEST_CASE("MetadataRepository: getChangeSequence advances on mutations and TTL e
     std::error_code ec;
     std::filesystem::remove(dbPath, ec);
 }
+
+TEST_CASE("MetadataRepository: change listeners fire outside lock and support unsubscribe",
+          "[metadata][cache][wait][catch2]") {
+    const auto dbPath = tempDbPath("change_listener_test");
+    ConnectionPoolConfig cfg;
+    cfg.minConnections = 1;
+    cfg.maxConnections = 2;
+    ConnectionPool pool(dbPath.string(), cfg);
+    REQUIRE(pool.initialize().has_value());
+
+    MetadataRepository repo(pool);
+    std::vector<uint64_t> seen;
+    uint64_t selfRemoveId = 0;
+    std::atomic<int> selfRemoveCalls{0};
+
+    const uint64_t watchId = repo.addChangeListener([&](uint64_t seq) { seen.push_back(seq); });
+    REQUIRE(watchId != 0);
+
+    // Re-entrant removal from inside callback must not deadlock (callbacks run outside lock).
+    selfRemoveId = repo.addChangeListener([&](uint64_t) {
+        selfRemoveCalls.fetch_add(1, std::memory_order_relaxed);
+        repo.removeChangeListener(selfRemoveId);
+    });
+    REQUIRE(selfRemoveId != 0);
+
+    auto doc = mk("/wait/item.txt", "wait_hash_1");
+    auto idRes = repo.insertDocument(doc);
+    REQUIRE(idRes.has_value());
+    REQUIRE(seen.size() == 1);
+    CHECK(seen.back() == repo.getChangeSequence());
+    CHECK(selfRemoveCalls.load() == 1);
+
+    REQUIRE(repo.setMetadata(idRes.value(), "status", MetadataValue("open")).has_value());
+    REQUIRE(seen.size() == 2);
+    CHECK(seen[1] > seen[0]);
+    CHECK(selfRemoveCalls.load() == 1); // Already unsubscribed itself
+
+    // Next expiry epoch tracks TTL docs.
+    CHECK(repo.getNextExpiryEpoch() == 0);
+    auto ttlDoc = mk("/wait/lease.txt", "wait_hash_ttl");
+    const auto futureExp =
+        std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()) +
+        std::chrono::seconds(30);
+    ttlDoc.expiresAt = futureExp;
+    REQUIRE(repo.insertDocument(ttlDoc).has_value());
+    CHECK(repo.getNextExpiryEpoch() ==
+          std::chrono::duration_cast<std::chrono::seconds>(futureExp.time_since_epoch()).count());
+    REQUIRE(seen.size() == 3);
+
+    repo.removeChangeListener(watchId);
+    REQUIRE(repo.deleteDocument(idRes.value()).has_value());
+    CHECK(seen.size() == 3); // No further callbacks after removeChangeListener
+
+    pool.shutdown();
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
+}
+
+TEST_CASE("MetadataRepository: TTL expiry listener does not deadlock and concurrent register/bump "
+          "is TSAN-clean",
+          "[metadata][cache][wait][tsan][catch2]") {
+    const auto dbPath = tempDbPath("change_listener_stress");
+    ConnectionPoolConfig cfg;
+    cfg.minConnections = 1;
+    cfg.maxConnections = 4;
+    ConnectionPool pool(dbPath.string(), cfg);
+    REQUIRE(pool.initialize().has_value());
+
+    MetadataRepository repo(pool);
+
+    // 1. Re-entrant getChangeSequence() inside listener triggered by TTL expiry must not deadlock
+    //    on nextExpiryRefreshMutex_.
+    std::atomic<uint64_t> expiryObservedSeq{0};
+    const uint64_t expListenerId = repo.addChangeListener([&](uint64_t seq) {
+        // Re-entering getChangeSequence() here would deadlock if bumpChangeSequence ran under
+        // nextExpiryRefreshMutex_.
+        const uint64_t inside = repo.getChangeSequence();
+        if (inside >= seq) {
+            expiryObservedSeq.store(inside, std::memory_order_release);
+        }
+    });
+    auto ttlDoc = mk("/wait/exp_reentrant.txt", "wait_exp_reentrant_hash");
+    ttlDoc.expiresAt = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()) +
+                       std::chrono::seconds(2);
+    REQUIRE(repo.insertDocument(ttlDoc).has_value());
+    const uint64_t beforeExp = repo.getChangeSequence();
+    std::this_thread::sleep_until(*ttlDoc.expiresAt + std::chrono::milliseconds(100));
+    CHECK_FALSE(repo.tryGetChangeSequence().has_value());
+    const uint64_t afterExp = repo.getChangeSequence();
+    CHECK(afterExp > beforeExp);
+    CHECK(expiryObservedSeq.load(std::memory_order_acquire) >= afterExp);
+    CHECK(repo.tryGetChangeSequence().has_value());
+    repo.removeChangeListener(expListenerId);
+
+    // 2. Concurrent writers + listener churn (TSAN race & Dekker coverage).
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> callbacks{0};
+    std::thread listenerThread([&]() {
+        for (int i = 0; i < 64 && !stop.load(std::memory_order_acquire); ++i) {
+            const uint64_t id = repo.addChangeListener(
+                [&](uint64_t) { callbacks.fetch_add(1, std::memory_order_relaxed); });
+            std::this_thread::yield();
+            repo.removeChangeListener(id);
+        }
+    });
+    std::thread writerThread([&]() {
+        for (int i = 0; i < 32; ++i) {
+            auto d = mk("/wait/stress_" + std::to_string(i) + ".txt",
+                        "wait_stress_hash_" + std::to_string(i));
+            (void)repo.insertDocument(d);
+        }
+        stop.store(true, std::memory_order_release);
+    });
+    writerThread.join();
+    listenerThread.join();
+    CHECK(repo.getChangeSequence() > afterExp);
+
+    pool.shutdown();
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
+}

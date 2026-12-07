@@ -1142,6 +1142,10 @@ void YamsDaemon::shutdownIpcLayer() noexcept {
     spdlog::debug("Socket server and IOCoordinator stopped");
 }
 
+std::size_t YamsDaemon::activeListWaiterCount() const {
+    return requestDispatcher_ ? requestDispatcher_->activeListWaiterCount() : 0;
+}
+
 Result<void> YamsDaemon::stop() {
     detail::DaemonStopStateView stopState{
         running_, stopRequested_, initWaiterThread_,   stop_mutex_,
@@ -1211,6 +1215,11 @@ Result<void> YamsDaemon::stop() {
                 spdlog::debug("Stopping metrics polling...");
                 metricsHandle->stopPolling();
                 spdlog::debug("Metrics polling stopped");
+            }
+
+            // Wake any parked reactive list waiters before tearing down IPC sockets.
+            if (requestDispatcher_) {
+                requestDispatcher_->cancelPendingWaits();
             }
 
             // Stop the IPC layer before ServiceManager tears down the WorkCoordinator.

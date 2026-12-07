@@ -169,6 +169,8 @@ message ListRequest {
   bool latest_per_name = 38;
   string collection = 39;
   string if_none_match = 40;
+  uint32 wait_timeout_ms = 41;
+  uint64 after_seq = 42;
   string session_id = 99;
   string instance_id = 100;
 }
@@ -479,6 +481,7 @@ message ListResponse {
   uint64 change_seq = 5;
   string etag = 6;
   bool unchanged = 7;
+  bool timed_out = 8;
 }
 
 message StatusResponse {

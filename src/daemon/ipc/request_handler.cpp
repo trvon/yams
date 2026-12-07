@@ -187,12 +187,18 @@ bool RequestHandler::is_request_canceled(uint64_t request_id) {
 }
 
 void RequestHandler::cancelOutstandingRequests() noexcept {
-    std::lock_guard<std::mutex> lock(ctx_mtx_);
-    for (const auto& contextEntry : contexts_) {
-        const auto& context = contextEntry.second;
-        if (context) {
-            context->canceled.store(true, std::memory_order_release);
+    std::vector<std::shared_ptr<RequestContext>> toCancel;
+    {
+        std::lock_guard<std::mutex> lock(ctx_mtx_);
+        toCancel.reserve(contexts_.size());
+        for (const auto& contextEntry : contexts_) {
+            if (contextEntry.second) {
+                toCancel.push_back(contextEntry.second);
+            }
         }
+    }
+    for (const auto& context : toCancel) {
+        context->cancel();
     }
 }
 
@@ -750,6 +756,9 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                                 searchRequest->cancellationSignal =
                                     std::shared_ptr<const std::atomic<bool>>(
                                         requestContext, &requestContext->canceled);
+                            } else if (auto* listRequest =
+                                           std::get_if<ListRequest>(&routed_request)) {
+                                listRequest->requestContext = requestContext;
                             }
                             const bool long_running_stream =
                                 std::holds_alternative<RepairRequest>(routed_request) ||

@@ -357,7 +357,7 @@ MetadataRepository::recordDocumentPathsBatch(std::span<const DocumentPathRecordI
         });
     });
     if (result)
-        metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+        bumpChangeSequence(1);
     return result;
 }
 
@@ -394,7 +394,7 @@ Result<void> MetadataRepository::retireDocumentPath(const std::string& path) {
         return statement.value().execute();
     });
     if (result)
-        metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+        bumpChangeSequence(1);
     return result;
 }
 
@@ -616,7 +616,7 @@ Result<void> MetadataRepository::applyDocumentPathMetadata(
         });
     });
     if (result)
-        metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+        bumpChangeSequence(1);
     return result;
 }
 
@@ -635,7 +635,7 @@ Result<void> MetadataRepository::setDocumentPathName(int64_t documentId, const s
         return update.value().execute();
     });
     if (result) {
-        metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+        bumpChangeSequence(1);
         invalidatePathCache(normalized);
     }
     return result;

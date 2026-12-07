@@ -189,6 +189,11 @@ public:
         cmd->add_option("--if-none-match", ifNoneMatch_,
                         "Skip query and return unchanged if index ETag matches (from prior JSON "
                         "output)");
+        cmd->add_option("--after-seq", afterSeq_,
+                        "Return unchanged if index change_seq has not advanced past this cursor");
+        cmd->add_option("--wait", waitSeconds_,
+                        "Block up to N seconds (1-60) waiting for an index change before listing")
+            ->check(CLI::Range(0, 60));
 
         // Snapshot operations (Task 043-05b)
         cmd->add_flag("--snapshots", listSnapshots_, "List all available snapshots");
@@ -344,6 +349,12 @@ public:
             if (!ifNoneMatch_.empty()) {
                 dreq.ifNoneMatch = ifNoneMatch_;
             }
+            if (afterSeq_ > 0) {
+                dreq.afterSeq = afterSeq_;
+            }
+            if (waitSeconds_ > 0) {
+                dreq.waitTimeoutMs = static_cast<uint32_t>(std::min(waitSeconds_, 60)) * 1000U;
+            }
 
             // Name pattern filtering (detect local file path and normalize)
             if (!namePattern_.empty()) {
@@ -357,7 +368,8 @@ public:
             std::optional<ui::SpinnerRunner> spinner;
             if (showSpinner) {
                 spinner.emplace();
-                spinner->start("Listing documents...");
+                spinner->start(waitSeconds_ > 0 ? "Waiting for document changes..."
+                                                : "Listing documents...");
             }
 
             auto render = [&](const yams::daemon::ListResponse& rawResp) -> Result<void> {
@@ -379,13 +391,22 @@ public:
                         output["offset"] = offset_;
                         output["has_more"] = false;
                         output["unchanged"] = true;
+                        if (waitSeconds_ > 0 || resp.timedOut) {
+                            output["timed_out"] = resp.timedOut;
+                        }
                         output["change_seq"] = resp.changeSeq;
                         if (!resp.etag.empty()) {
                             output["etag"] = resp.etag;
                         }
                         std::cout << output.dump(2) << std::endl;
                     } else if (verbose_ && !pathsOnly_ && effectiveFormat == "table") {
-                        std::cout << "Unchanged (etag=" << resp.etag << ")\n";
+                        if (resp.timedOut) {
+                            std::cout << "Timed out (change_seq=" << resp.changeSeq << ")\n";
+                        } else if (!resp.etag.empty()) {
+                            std::cout << "Unchanged (etag=" << resp.etag << ")\n";
+                        } else {
+                            std::cout << "Unchanged (change_seq=" << resp.changeSeq << ")\n";
+                        }
                     }
                     return Result<void>();
                 }
@@ -467,7 +488,7 @@ public:
                     std::max<std::size_t>(resp.totalCount, effectiveOffset + documents.size());
 
                 if (effectiveFormat == "json") {
-                    outputJson(documents, totalFound, resp.changeSeq, resp.etag);
+                    outputJson(documents, totalFound, resp.changeSeq, resp.etag, resp.timedOut);
                 } else if (effectiveFormat == "csv") {
                     outputCsv(documents);
                 } else if (effectiveFormat == "minimal") {
@@ -484,13 +505,17 @@ public:
                 const auto explicitDataDir = (cli_ && cli_->hasExplicitDataDir())
                                                  ? cli_->getDataPath()
                                                  : std::filesystem::path{};
+                const bool requiresLiveDaemon = dreq.waitTimeoutMs > 0 || dreq.afterSeq > 0;
                 yams::cli::CliDaemonRequestOptions daemonOpts;
-                daemonOpts.accessPolicy = yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback;
+                daemonOpts.accessPolicy =
+                    requiresLiveDaemon ? yams::cli::CliDaemonAccessPolicy::RequireSocket
+                                       : yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback;
                 daemonOpts.enableChunkedResponses = enableStreaming_;
-                daemonOpts.requestTimeout = std::chrono::milliseconds(30000);
-                daemonOpts.headerTimeout = std::chrono::milliseconds(30000);
-                daemonOpts.bodyTimeout = std::chrono::milliseconds(120000);
-                daemonOpts.singleUseConnections = cliOneShot;
+                const auto waitExtraMs = std::chrono::milliseconds(dreq.waitTimeoutMs);
+                daemonOpts.requestTimeout = std::chrono::milliseconds(30000) + waitExtraMs;
+                daemonOpts.headerTimeout = std::chrono::milliseconds(30000) + waitExtraMs;
+                daemonOpts.bodyTimeout = std::chrono::milliseconds(120000) + waitExtraMs;
+                daemonOpts.singleUseConnections = cliOneShot || dreq.waitTimeoutMs > 0;
 
                 auto preparedRes =
                     yams::cli::prepare_cli_retrieval(getExecutor(), explicitDataDir, daemonOpts);
@@ -523,6 +548,9 @@ public:
                 // so an embedded ServiceManager cannot retain conflicting database ownership.
                 prepared.options.transport.reset();
                 prepared.plan.config.transport.reset();
+                if (requiresLiveDaemon) {
+                    return res.error();
+                }
                 return yams::cli::detail::daemon_error_or_local_fallback(
                     res.error(), "list", [&]() { return executeWithServices(&spinner); });
             }
@@ -2216,7 +2244,7 @@ private:
     }
 
     void outputJson(const std::vector<EnhancedDocumentInfo>& documents, std::size_t totalFound,
-                    uint64_t changeSeq = 0, const std::string& etag = {}) {
+                    uint64_t changeSeq = 0, const std::string& etag = {}, bool timedOut = false) {
         json output;
         json docs = json::array();
 
@@ -2282,10 +2310,15 @@ private:
         if (hasMore) {
             output["next_offset"] = effectiveOffset + documents.size();
         }
+        if (changeSeq > 0) {
+            output["change_seq"] = changeSeq;
+        }
         if (!etag.empty()) {
             output["unchanged"] = false;
-            output["change_seq"] = changeSeq;
             output["etag"] = etag;
+        }
+        if (waitSeconds_ > 0 || timedOut) {
+            output["timed_out"] = timedOut;
         }
 
         std::cout << output.dump(2) << std::endl;
@@ -2551,6 +2584,8 @@ private:
     bool showDeleted_ = false;
     std::string changeWindow_;
     std::string ifNoneMatch_;
+    uint64_t afterSeq_ = 0;
+    int waitSeconds_ = 0;
 
     // Tag filtering
     std::string filterTags_;

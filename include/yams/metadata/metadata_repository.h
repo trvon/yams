@@ -620,6 +620,15 @@ public:
     /// Lock-free hint indicating whether a known TTL expiry has elapsed and getChangeSequence()
     /// may perform a read query to refresh the next upcoming expiry.
     virtual bool hasElapsedExpiry() const { return false; }
+    /// Non-blocking change sequence read that never touches SQLite. Returns std::nullopt when an
+    /// elapsed TTL expiry requires an offloaded refresh via getChangeSequence().
+    virtual std::optional<uint64_t> tryGetChangeSequence() const { return std::nullopt; }
+    /// Returns the earliest known upcoming document expiry epoch (seconds), or 0 if none.
+    virtual int64_t getNextExpiryEpoch() const { return 0; }
+    /// Register a lightweight callback invoked outside internal locks when change sequence
+    /// advances. Returns an opaque listener ID (0 if unsupported).
+    virtual uint64_t addChangeListener(std::function<void(uint64_t)> /*callback*/) { return 0; }
+    virtual void removeChangeListener(uint64_t /*listenerId*/) {}
 
     // Repositories without attempt fencing fail closed rather than publishing legacy readiness.
     virtual Result<EmbeddingDerivationToken> beginDocumentEmbeddingDerivation(const std::string&,
@@ -1067,6 +1076,10 @@ public:
     void signalCorpusStatsStale() override;
     uint64_t getChangeSequence() override;
     bool hasElapsedExpiry() const override;
+    std::optional<uint64_t> tryGetChangeSequence() const override;
+    int64_t getNextExpiryEpoch() const override;
+    uint64_t addChangeListener(std::function<void(uint64_t)> callback) override;
+    void removeChangeListener(uint64_t listenerId) override;
 
     // Component-owned metrics (lock-free, updated on insert/delete)
     uint64_t getCachedDocumentCount() const noexcept {
@@ -1432,9 +1445,14 @@ private:
     };
     mutable std::unique_ptr<EnumerationCache> cachedEnumerations_;
     mutable std::shared_mutex enumerationCacheMutex_;
-    mutable std::atomic<uint64_t> metadataChangeCounter_{0};
+    // Starts at 1 so every valid change_seq is non-zero and 0 unambiguously means "unset".
+    mutable std::atomic<uint64_t> metadataChangeCounter_{1};
     mutable std::atomic<int64_t> nextExpiryEpoch_{0};
     mutable std::mutex nextExpiryRefreshMutex_;
+    mutable std::mutex changeListenersMutex_;
+    std::unordered_map<uint64_t, std::function<void(uint64_t)>> changeListeners_;
+    std::atomic<uint64_t> nextChangeListenerId_{1};
+    std::atomic<std::size_t> changeListenerCount_{0};
     void bumpChangeSequence(uint64_t delta = 1) const;
     void noteDocumentExpiry(const std::optional<std::chrono::sys_seconds>& expiresAt) const;
     void refreshNextExpiryEpochLocked(int64_t nowEpoch);

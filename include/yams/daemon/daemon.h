@@ -258,6 +258,7 @@ public:
     bool isStopRequested() const { return stopRequested_.load(); }
 
     const StateComponent& getState() const { return state_; }
+    std::size_t activeListWaiterCount() const;
     // Lifecycle FSM accessor
     const DaemonLifecycleFsm& getLifecycle() const { return lifecycleFsm_; }
     // Mark or clear subsystem degradation (sticky until cleared by operator action)

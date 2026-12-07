@@ -121,6 +121,9 @@ TimeoutCategory getTimeoutCategory(const Request& req) {
 
 // Requests that should use fresh, single-use connections (avoid pooled reuse)
 bool requires_single_use_connection(const Request& req) {
+    if (const auto* lr = std::get_if<ListRequest>(&req); lr && lr->waitTimeoutMs > 0) {
+        return true;
+    }
     return std::holds_alternative<StatusRequest>(req) ||
            std::holds_alternative<PruneRequest>(req) || std::holds_alternative<RepairRequest>(req);
 }
@@ -142,6 +145,16 @@ std::chrono::milliseconds getTimeoutForCategory(TimeoutCategory cat) {
         default:
             return std::chrono::milliseconds(120000); // 120s
     }
+}
+
+std::chrono::milliseconds minimumRequestTimeoutFloor(const Request& req) {
+    auto floor = getTimeoutForCategory(getTimeoutCategory(req));
+    if (const auto* lr = std::get_if<ListRequest>(&req); lr && lr->waitTimeoutMs > 0) {
+        const auto waitFloor = std::chrono::milliseconds(
+            static_cast<int64_t>(std::min<uint32_t>(lr->waitTimeoutMs, 60000U)) + 5000);
+        floor = std::max(floor, waitFloor);
+    }
+    return floor;
 }
 
 Error makeNotReadyErrorFromStatus(const StatusResponse& status, std::string_view operation) {
@@ -962,7 +975,7 @@ boost::asio::awaitable<Result<Response>> DaemonClient::sendRequest(Request&& req
             // Use request-type-aware timeout without shortening configured limits
             auto opts = impl->transportOptions_;
             opts.socketPath = selectedSocket;
-            auto timeout = getTimeoutForCategory(getTimeoutCategory(templateReq));
+            auto timeout = minimumRequestTimeoutFloor(templateReq);
             opts.requestTimeout = std::max(opts.requestTimeout, timeout);
             opts.headerTimeout = std::max(opts.headerTimeout, timeout);
             opts.bodyTimeout = std::max(opts.bodyTimeout, timeout);
@@ -1043,6 +1056,7 @@ void DaemonClient::StreamingListHandler::onHeaderReceived(const Response& header
         changeSeq_ = 0;
         etag_.clear();
         unchanged_ = false;
+        timedOut_ = false;
 
         // Store total count from header
         totalCount_ = listRes->totalCount;
@@ -1051,6 +1065,7 @@ void DaemonClient::StreamingListHandler::onHeaderReceived(const Response& header
         changeSeq_ = listRes->changeSeq;
         etag_ = listRes->etag;
         unchanged_ = listRes->unchanged;
+        timedOut_ = listRes->timedOut;
 
         // Pre-allocate results vector if we know the size
         if (totalCount_ > 0 && limit_ > 0) {
@@ -1148,6 +1163,9 @@ bool DaemonClient::StreamingListHandler::onChunkReceived(const Response& chunkRe
         if (listRes->unchanged) {
             unchanged_ = true;
         }
+        if (listRes->timedOut) {
+            timedOut_ = true;
+        }
 
         // Process items in this chunk
         for (const auto& item : listRes->items) {
@@ -1233,6 +1251,7 @@ Result<ListResponse> DaemonClient::StreamingListHandler::getResults() const {
     response.changeSeq = changeSeq_;
     response.etag = etag_;
     response.unchanged = unchanged_;
+    response.timedOut = timedOut_;
 
     return response;
 }
@@ -1569,7 +1588,7 @@ DaemonClient::sendRequestStreaming(const Request& req,
             // Use request-type-aware timeout without shortening configured limits
             auto opts = impl->transportOptions_;
             opts.socketPath = selectedSocket;
-            auto timeout = getTimeoutForCategory(getTimeoutCategory(templateReq));
+            auto timeout = minimumRequestTimeoutFloor(templateReq);
             opts.requestTimeout = std::max(opts.requestTimeout, timeout);
             opts.headerTimeout = std::max(opts.headerTimeout, timeout);
             opts.bodyTimeout = std::max(opts.bodyTimeout, timeout);

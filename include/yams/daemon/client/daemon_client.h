@@ -310,6 +310,7 @@ public:
         uint64_t changeSeq_ = 0;
         std::string etag_;
         bool unchanged_ = false;
+        bool timedOut_ = false;
     };
 
     // Streaming response handler for grep

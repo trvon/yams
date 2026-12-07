@@ -209,6 +209,7 @@ StreamingRequestProcessor::process_streaming_impl(Request request) {
                 list_->changeSeq = l->changeSeq;
                 list_->etag = std::move(l->etag);
                 list_->unchanged = l->unchanged;
+                list_->timedOut = l->timedOut;
                 list_->pos = 0;
             }
             pending_request_.emplace(std::make_unique<Request>(std::move(request)));
@@ -475,6 +476,7 @@ boost::asio::awaitable<RequestProcessor::ResponseChunk> StreamingRequestProcesso
                     list_->changeSeq = l->changeSeq;
                     list_->etag = std::move(l->etag);
                     list_->unchanged = l->unchanged;
+                    list_->timedOut = l->timedOut;
                     list_->pos = 0;
                 } else {
                     spdlog::debug("[SRP] next_chunk: List got non-ListResponse, resetting");
@@ -563,6 +565,7 @@ boost::asio::awaitable<RequestProcessor::ResponseChunk> StreamingRequestProcesso
                 chunk.changeSeq = st.changeSeq;
                 chunk.etag = st.etag;
                 chunk.unchanged = st.unchanged;
+                chunk.timedOut = st.timedOut;
             }
             chunk.items.reserve(end - start);
             for (std::size_t i = start; i < end; ++i) {

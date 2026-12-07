@@ -1200,27 +1200,96 @@ boost::asio::awaitable<Response> RequestDispatcher::handleListRequest(const List
         bool hasSeq = false;
         std::string etagBefore;
         const bool allowEtag = !listRequestHasRelativeTimeFilter(req);
+        std::shared_ptr<metadata::IMetadataRepository> metaRepo;
         if (serviceManager_) {
-            if (auto metaRepo = serviceManager_->getMetadataRepo()) {
-                if (metaRepo->hasElapsedExpiry()) {
-                    auto seqRes = co_await yams::daemon::dispatch::offload_to_worker(
-                        serviceManager_, "documents.list.seq",
-                        [metaRepo]() -> Result<uint64_t> { return metaRepo->getChangeSequence(); });
-                    if (seqRes) {
-                        seqBefore = seqRes.value();
-                        hasSeq = true;
-                    }
-                } else {
-                    seqBefore = metaRepo->getChangeSequence();
-                    hasSeq = true;
-                }
-                if (allowEtag && hasSeq) {
-                    etagBefore = formatListEtag(seqBefore, req);
-                }
+            metaRepo = serviceManager_->getMetadataRepo();
+        }
+        auto readCurrentSeq = [&]() -> boost::asio::awaitable<bool> {
+            seqBefore = 0;
+            if (!metaRepo) {
+                co_return false;
+            }
+            if (auto fastSeq = metaRepo->tryGetChangeSequence(); fastSeq.has_value()) {
+                seqBefore = *fastSeq;
+                co_return true;
+            }
+            auto seqRes = co_await yams::daemon::dispatch::offload_to_worker(
+                serviceManager_, "documents.list.seq",
+                [metaRepo]() -> Result<uint64_t> { return metaRepo->getChangeSequence(); });
+            if (seqRes) {
+                seqBefore = seqRes.value();
+                co_return true;
+            }
+            co_return false;
+        };
+        if (metaRepo) {
+            hasSeq = co_await readCurrentSeq();
+            if (allowEtag && hasSeq) {
+                etagBefore = formatListEtag(seqBefore, req);
             }
         }
-        if (allowEtag && !req.ifNoneMatch.empty() && !etagBefore.empty() &&
-            req.ifNoneMatch == etagBefore) {
+        // When both afterSeq and ifNoneMatch are supplied, require the ETag to match as well so a
+        // daemon restart (epoch reset) or filter change cannot spuriously treat an old cursor as
+        // unchanged or park waiting for a stale high sequence number.
+        const bool etagMatches = allowEtag && !etagBefore.empty() && !req.ifNoneMatch.empty() &&
+                                 req.ifNoneMatch == etagBefore;
+        const bool afterSeqMatches = req.afterSeq > 0 && hasSeq && seqBefore <= req.afterSeq &&
+                                     (req.ifNoneMatch.empty() || etagMatches);
+
+        if (req.waitTimeoutMs > 0 && hasSeq && metaRepo) {
+            uint64_t waitBaselineSeq = seqBefore;
+            bool shouldWait = false;
+            if (req.afterSeq > 0) {
+                waitBaselineSeq = req.afterSeq;
+                shouldWait = afterSeqMatches;
+            } else if (!req.ifNoneMatch.empty()) {
+                waitBaselineSeq = seqBefore;
+                shouldWait = etagMatches;
+            } else {
+                waitBaselineSeq = seqBefore;
+                shouldWait = true;
+            }
+            if (shouldWait) {
+                const auto outcome = co_await waitForListChange(
+                    metaRepo, waitBaselineSeq, req.waitTimeoutMs, req.requestContext);
+                if (outcome == ListWaitOutcome::Busy) {
+                    co_return admission::makeBusyError(
+                        "List wait concurrency limit reached",
+                        admission::captureSnapshot(serviceManager_, state_));
+                }
+                if (outcome == ListWaitOutcome::ShuttingDown) {
+                    co_return yams::daemon::dispatch::makeErrorResponse(ErrorCode::InvalidState,
+                                                                        "Daemon is shutting down");
+                }
+                if (outcome == ListWaitOutcome::Canceled) {
+                    co_return yams::daemon::dispatch::makeErrorResponse(
+                        ErrorCode::OperationCancelled, "List wait canceled");
+                }
+                hasSeq = co_await readCurrentSeq();
+                etagBefore = (allowEtag && hasSeq) ? formatListEtag(seqBefore, req) : std::string{};
+                if (outcome == ListWaitOutcome::TimedOut &&
+                    (!hasSeq || seqBefore <= waitBaselineSeq)) {
+                    ListResponse timedOutResp;
+                    timedOutResp.totalCount = 0;
+                    timedOutResp.queryInfo = "timed_out";
+                    timedOutResp.changeSeq = seqBefore;
+                    timedOutResp.etag = etagBefore;
+                    timedOutResp.unchanged = true;
+                    timedOutResp.timedOut = true;
+                    timedOutResp.listStats["wait_timed_out"] = "1";
+                    co_return timedOutResp;
+                }
+            }
+        } else if (afterSeqMatches) {
+            ListResponse unchangedResp;
+            unchangedResp.totalCount = 0;
+            unchangedResp.queryInfo = "unchanged";
+            unchangedResp.changeSeq = seqBefore;
+            unchangedResp.etag = etagBefore;
+            unchangedResp.unchanged = true;
+            unchangedResp.listStats["after_seq_short_circuit"] = "1";
+            co_return unchangedResp;
+        } else if (req.afterSeq == 0 && etagMatches) {
             ListResponse unchangedResp;
             unchangedResp.totalCount = 0;
             unchangedResp.queryInfo = "unchanged";

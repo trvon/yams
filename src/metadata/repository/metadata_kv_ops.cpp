@@ -79,7 +79,7 @@ Result<bool> MetadataRepository::completeKnowledgeGraphEnrichment(int64_t docume
         return db.changes() == 1;
     });
     if (result && result.value()) {
-        metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+        bumpChangeSequence(1);
     }
     return result;
 }
@@ -121,7 +121,7 @@ Result<size_t> MetadataRepository::completeKnowledgeGraphEnrichmentBatch(
         return updated;
     });
     if (result && result.value() > 0) {
-        metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+        bumpChangeSequence(1);
     }
     return result;
 }
@@ -156,7 +156,7 @@ Result<void> MetadataRepository::setMetadata(int64_t documentId, const std::stri
     signalCorpusStatsStale();
     applyMetadataTagDelta(cachedTagCount_, cachedDocsWithTags_, cachedDocumentCount_,
                           result.value());
-    metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+    bumpChangeSequence(1);
     return {};
 }
 
@@ -223,7 +223,7 @@ Result<void> MetadataRepository::setMetadataBatch(
     signalCorpusStatsStale();
     applyMetadataTagDelta(cachedTagCount_, cachedDocsWithTags_, cachedDocumentCount_,
                           result.value());
-    metadataChangeCounter_.fetch_add(dedupedEntries.size(), std::memory_order_release);
+    bumpChangeSequence(dedupedEntries.size());
     if (traceMetadataBatch) {
         const auto totalUs = std::chrono::duration_cast<std::chrono::microseconds>(
                                  std::chrono::steady_clock::now() - overallStart)
@@ -383,7 +383,7 @@ Result<void> MetadataRepository::setMetadataBatchCas(
         signalCorpusStatsStale();
         applyMetadataTagDelta(cachedTagCount_, cachedDocsWithTags_, cachedDocumentCount_,
                               result.value());
-        metadataChangeCounter_.fetch_add(dedupedEntries.size(), std::memory_order_release);
+        bumpChangeSequence(dedupedEntries.size());
     }
     return {};
 }
@@ -529,7 +529,7 @@ Result<void> MetadataRepository::removeMetadata(int64_t documentId, const std::s
     signalCorpusStatsStale();
     applyMetadataTagDelta(cachedTagCount_, cachedDocsWithTags_, cachedDocumentCount_,
                           result.value());
-    metadataChangeCounter_.fetch_add(1, std::memory_order_release);
+    bumpChangeSequence(1);
     return {};
 }
 
@@ -579,7 +579,7 @@ Result<void> MetadataRepository::removeMetadataBatch(
     signalCorpusStatsStale();
     applyMetadataTagDelta(cachedTagCount_, cachedDocsWithTags_, cachedDocumentCount_,
                           result.value());
-    metadataChangeCounter_.fetch_add(removedRows, std::memory_order_release);
+    bumpChangeSequence(removedRows);
     return {};
 }
 } // namespace yams::metadata

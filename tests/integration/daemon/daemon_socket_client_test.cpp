@@ -34,6 +34,7 @@
 #include <yams/daemon/components/RequestDispatcher.h>
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
+#include <yams/daemon/ipc/message_framing.h>
 #include <yams/daemon/resource/model_provider.h>
 #include <yams/metadata/metadata_repository.h>
 
@@ -2369,5 +2370,264 @@ TEST_CASE("Daemon socket file lifecycle", "[daemon][socket][filesystem]") {
         REQUIRE(connect2.has_value());
         REQUIRE(client1.isConnected());
         REQUIRE(client2.isConnected());
+    }
+}
+
+TEST_CASE("Daemon client list reactive wait wakes on mutation, times out, and drains on shutdown",
+          "[daemon][socket][list][wait]") {
+    SKIP_DAEMON_TEST_ON_WINDOWS();
+
+    auto waitUntil = [](auto&& pred, std::chrono::milliseconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (pred()) {
+                return true;
+            }
+            std::this_thread::sleep_for(10ms);
+        }
+        return pred();
+    };
+
+    SECTION("afterSeq short-circuits, wait wakes on concurrent add, ifNoneMatch, and timeout") {
+        DaemonHarness harness;
+        requireStarted(harness);
+
+        auto client = createClient(harness.socketPath());
+        REQUIRE(yams::cli::run_sync(client.connect(), 5s).has_value());
+
+        ListRequest baseReq;
+        baseReq.limit = 50;
+        auto baseRes = yams::cli::run_sync(client.streamingList(baseReq), 10s);
+        REQUIRE(baseRes.has_value());
+        const uint64_t seq0 = baseRes.value().changeSeq;
+        const std::string etag0 = baseRes.value().etag;
+        REQUIRE(seq0 > 0);
+        REQUIRE_FALSE(etag0.empty());
+        CHECK_FALSE(baseRes.value().timedOut);
+
+        // Non-blocking afterSeq at current seq short-circuits cleanly.
+        ListRequest cursorReq = baseReq;
+        cursorReq.afterSeq = seq0;
+        auto cursorRes = yams::cli::run_sync(client.streamingList(cursorReq), 10s);
+        REQUIRE(cursorRes.has_value());
+        CHECK(cursorRes.value().unchanged);
+        CHECK_FALSE(cursorRes.value().timedOut);
+        CHECK(cursorRes.value().items.empty());
+
+        // Combined afterSeq + mismatched ETag (e.g. daemon restart) fails open immediately.
+        ListRequest mismatchReq = baseReq;
+        mismatchReq.afterSeq = seq0 + 9999;
+        mismatchReq.ifNoneMatch = "deadbeef-0-9999";
+        mismatchReq.waitTimeoutMs = 5000;
+        auto m0 = std::chrono::steady_clock::now();
+        auto mismatchRes = yams::cli::run_sync(client.streamingList(mismatchReq), 5s);
+        auto mismatchElapsed = std::chrono::steady_clock::now() - m0;
+        REQUIRE(mismatchRes.has_value());
+        CHECK_FALSE(mismatchRes.value().unchanged);
+        CHECK_FALSE(mismatchRes.value().timedOut);
+        CHECK(mismatchElapsed < 2000ms);
+
+        // Wait with matching ifNoneMatch (and no mutations) parks and times out cleanly.
+        ListRequest etagWaitReq = baseReq;
+        etagWaitReq.ifNoneMatch = etag0;
+        etagWaitReq.waitTimeoutMs = 250;
+        auto t0 = std::chrono::steady_clock::now();
+        auto timeoutRes = yams::cli::run_sync(client.streamingList(etagWaitReq), 5s);
+        auto timeoutElapsed = std::chrono::steady_clock::now() - t0;
+        REQUIRE(timeoutRes.has_value());
+        CHECK(timeoutRes.value().unchanged);
+        CHECK(timeoutRes.value().timedOut);
+        CHECK(timeoutRes.value().items.empty());
+        CHECK(timeoutElapsed >= 200ms);
+        CHECK(timeoutElapsed < 3000ms);
+
+        // Concurrent add wakes a parked list waiter well before its 5s deadline.
+        // Wait deterministically until the server actually parks the waiter before writing.
+        auto writerSocket = harness.socketPath();
+        auto* daemonPtr = harness.daemon();
+        std::atomic<bool> sawParked{false};
+        std::thread writer([writerSocket, daemonPtr, &waitUntil, &sawParked]() {
+            sawParked.store(
+                waitUntil([daemonPtr]() { return daemonPtr->activeListWaiterCount() >= 1; },
+                          4000ms),
+                std::memory_order_release);
+            auto writerClient = createClient(writerSocket);
+            if (!yams::cli::run_sync(writerClient.connect(), 5s).has_value()) {
+                return;
+            }
+            AddDocumentRequest addReq;
+            addReq.name = "wait_wake_doc.txt";
+            addReq.content = "reactive wait wakeup payload";
+            (void)yams::cli::run_sync(writerClient.streamingAddDocument(addReq), 10s);
+        });
+
+        ListRequest waitReq = baseReq;
+        waitReq.afterSeq = seq0;
+        waitReq.waitTimeoutMs = 5000;
+        auto w0 = std::chrono::steady_clock::now();
+        auto wakeRes = yams::cli::run_sync(client.streamingList(waitReq), 10s);
+        auto wakeElapsed = std::chrono::steady_clock::now() - w0;
+        writer.join();
+
+        CHECK(sawParked.load(std::memory_order_acquire));
+        REQUIRE(wakeRes.has_value());
+        CHECK_FALSE(wakeRes.value().unchanged);
+        CHECK_FALSE(wakeRes.value().timedOut);
+        CHECK(wakeRes.value().changeSeq > seq0);
+        CHECK(wakeElapsed < 4000ms);
+        // Verify the document is visible (either immediately on wake or on follow-up if an
+        // unrelated daemon write woke the sequence first).
+        bool sawDoc = false;
+        for (const auto& item : wakeRes.value().items) {
+            if (item.name == "wait_wake_doc.txt" ||
+                item.path.find("wait_wake_doc.txt") != std::string::npos) {
+                sawDoc = true;
+                break;
+            }
+        }
+        if (!sawDoc) {
+            auto followUp = yams::cli::run_sync(client.streamingList(baseReq), 5s);
+            REQUIRE(followUp.has_value());
+            for (const auto& item : followUp.value().items) {
+                if (item.name == "wait_wake_doc.txt" ||
+                    item.path.find("wait_wake_doc.txt") != std::string::npos) {
+                    sawDoc = true;
+                    break;
+                }
+            }
+        }
+        CHECK(sawDoc);
+
+        // Stale cursor (afterSeq < currentSeq) returns immediately without blocking.
+        ListRequest staleWaitReq = baseReq;
+        staleWaitReq.afterSeq = seq0;
+        staleWaitReq.waitTimeoutMs = 5000;
+        auto s0 = std::chrono::steady_clock::now();
+        auto staleRes = yams::cli::run_sync(client.streamingList(staleWaitReq), 5s);
+        auto staleElapsed = std::chrono::steady_clock::now() - s0;
+        REQUIRE(staleRes.has_value());
+        CHECK_FALSE(staleRes.value().unchanged);
+        CHECK_FALSE(staleRes.value().timedOut);
+        CHECK(staleElapsed < 2000ms);
+    }
+
+    SECTION("TTL document expiry wakes parked list waiter without concurrent write") {
+        DaemonHarness harness;
+        requireStarted(harness);
+
+        auto client = createClient(harness.socketPath());
+        REQUIRE(yams::cli::run_sync(client.connect(), 5s).has_value());
+
+        AddDocumentRequest ttlAdd;
+        ttlAdd.name = "wait_ttl_lease.txt";
+        ttlAdd.content = "ephemeral lease body";
+        ttlAdd.ttlSeconds = 2;
+        auto addRes = yams::cli::run_sync(client.streamingAddDocument(ttlAdd), 10s);
+        REQUIRE(addRes.has_value());
+
+        ListRequest baseReq;
+        baseReq.limit = 50;
+        auto baseRes = yams::cli::run_sync(client.streamingList(baseReq), 10s);
+        REQUIRE(baseRes.has_value());
+        const uint64_t seqAfterAdd = baseRes.value().changeSeq;
+
+        ListRequest waitReq = baseReq;
+        waitReq.afterSeq = seqAfterAdd;
+        waitReq.waitTimeoutMs = 8000;
+        auto w0 = std::chrono::steady_clock::now();
+        auto wakeRes = yams::cli::run_sync(client.streamingList(waitReq), 10s);
+        auto wakeElapsed = std::chrono::steady_clock::now() - w0;
+
+        REQUIRE(wakeRes.has_value());
+        CHECK_FALSE(wakeRes.value().timedOut);
+        CHECK_FALSE(wakeRes.value().unchanged);
+        CHECK(wakeRes.value().changeSeq > seqAfterAdd);
+        CHECK(wakeElapsed < 6000ms);
+    }
+
+    SECTION("client disconnect releases parked list waiter promptly") {
+        DaemonHarness harness;
+        requireStarted(harness);
+
+        // Open a raw client socket, send a long-wait ListRequest frame, wait until parked,
+        // then abruptly close the socket and verify the server releases the waiter slot promptly.
+        auto sockPath = harness.socketPath();
+        boost::asio::io_context ioc;
+        boost::asio::local::stream_protocol::socket rawSock(ioc);
+        const auto ep = boost::asio::local::stream_protocol::endpoint(sockPath.string());
+        REQUIRE(waitUntil(
+            [&]() {
+                boost::system::error_code connEc;
+                if (rawSock.is_open()) {
+                    boost::system::error_code closeEc;
+                    rawSock.close(closeEc);
+                }
+                rawSock.connect(ep, connEc);
+                return !connEc;
+            },
+            3000ms));
+
+        ListRequest waitReq;
+        waitReq.limit = 10;
+        waitReq.waitTimeoutMs = 30000;
+        Message msg{};
+        msg.requestId = 424242;
+        msg.expectsStreamingResponse = true;
+        msg.payload = Request{waitReq};
+        MessageFramer framer;
+        auto framed = framer.frame_message(msg);
+        REQUIRE(framed.has_value());
+        boost::asio::write(rawSock, boost::asio::buffer(framed.value()));
+
+        REQUIRE(
+            waitUntil([&]() { return harness.daemon()->activeListWaiterCount() == 1; }, 4000ms));
+
+        boost::system::error_code ec;
+        rawSock.close(ec);
+
+        const auto dropStart = std::chrono::steady_clock::now();
+        REQUIRE(
+            waitUntil([&]() { return harness.daemon()->activeListWaiterCount() == 0; }, 4000ms));
+        CHECK((std::chrono::steady_clock::now() - dropStart) < 3000ms);
+    }
+
+    SECTION("daemon stop cancels and drains parked list waiter promptly") {
+        DaemonHarness harness;
+        requireStarted(harness);
+
+        const auto sockPath = harness.socketPath();
+        std::promise<bool> connectedPromise;
+        auto connectedFuture = connectedPromise.get_future();
+        std::atomic<bool> waiterDone{false};
+        yams::Result<ListResponse> waiterResult = yams::Error{yams::ErrorCode::Unknown, "not run"};
+
+        std::thread waiterThread([sockPath, &connectedPromise, &waiterDone, &waiterResult]() {
+            auto c = createClient(sockPath);
+            auto connRes = yams::cli::run_sync(c.connect(), 5s);
+            connectedPromise.set_value(connRes.has_value());
+            if (!connRes.has_value()) {
+                waiterDone.store(true, std::memory_order_release);
+                return;
+            }
+            ListRequest req;
+            req.limit = 10;
+            req.waitTimeoutMs = 30000;
+            waiterResult = yams::cli::run_sync(c.streamingList(req), 15s);
+            waiterDone.store(true, std::memory_order_release);
+        });
+
+        REQUIRE(connectedFuture.wait_for(5s) == std::future_status::ready);
+        REQUIRE(connectedFuture.get());
+        REQUIRE(
+            waitUntil([&]() { return harness.daemon()->activeListWaiterCount() == 1; }, 4000ms));
+
+        const auto stopStart = std::chrono::steady_clock::now();
+        harness.stop();
+        const auto stopElapsed = std::chrono::steady_clock::now() - stopStart;
+        waiterThread.join();
+
+        CHECK(waiterDone.load(std::memory_order_acquire));
+        CHECK_FALSE(waiterResult.has_value());
+        CHECK(stopElapsed < 5000ms);
     }
 }

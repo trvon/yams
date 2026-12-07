@@ -7,6 +7,8 @@
 
 namespace yams::daemon {
 
+struct RequestContext;
+
 // ============================================================================
 // Request Types
 // ============================================================================
@@ -205,7 +207,9 @@ struct ListRequest {
     std::string instanceId;  // Instance-level isolation
     std::string ifNoneMatch; // Optional ETag for 304-equivalent unchanged short-circuit
 
-    // 32-bit integral fields
+    // 32-bit / 64-bit integral fields
+    uint64_t afterSeq = 0;      // Wait until change sequence advances past afterSeq
+    uint32_t waitTimeoutMs = 0; // Long-poll wait timeout in ms (0 = immediate, server-capped 60s)
     int offset = 0;
     int recentCount = 0; // 0 means not set, show all
     int snippetLength = 50;
@@ -228,6 +232,8 @@ struct ListRequest {
     bool matchAllTags = false;    // require all tags vs any tag
     bool matchAllMetadata = true; // AND vs OR for metadata filters (default AND)
     bool latestPerName = false;   // collapse versions per path to current live head
+    // Daemon-internal per-request cancellation context (not serialized over IPC).
+    std::shared_ptr<RequestContext> requestContext;
 };
 
 struct ShutdownRequest {

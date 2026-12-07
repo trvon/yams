@@ -3494,7 +3494,55 @@ void MetadataRepository::bumpChangeSequence(uint64_t delta) const {
     if (delta == 0) {
         return;
     }
-    metadataChangeCounter_.fetch_add(delta, std::memory_order_release);
+    // seq_cst pairs with addChangeListener()'s seq_cst store of changeListenerCount_ + caller's
+    // seq_cst load of metadataChangeCounter_ (Dekker protocol) to prevent lost wakeups.
+    const uint64_t nextSeq =
+        metadataChangeCounter_.fetch_add(delta, std::memory_order_seq_cst) + delta;
+    if (changeListenerCount_.load(std::memory_order_seq_cst) == 0) {
+        return;
+    }
+    std::vector<std::function<void(uint64_t)>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(changeListenersMutex_);
+        snapshot.reserve(changeListeners_.size());
+        for (const auto& [id, cb] : changeListeners_) {
+            (void)id;
+            if (cb) {
+                snapshot.push_back(cb);
+            }
+        }
+    }
+    for (const auto& cb : snapshot) {
+        try {
+            cb(nextSeq);
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
+    }
+}
+
+uint64_t MetadataRepository::addChangeListener(std::function<void(uint64_t)> callback) {
+    if (!callback) {
+        return 0;
+    }
+    const uint64_t id = nextChangeListenerId_.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(changeListenersMutex_);
+    changeListeners_.emplace(id, std::move(callback));
+    changeListenerCount_.store(changeListeners_.size(), std::memory_order_seq_cst);
+    return id;
+}
+
+void MetadataRepository::removeChangeListener(uint64_t listenerId) {
+    if (listenerId == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(changeListenersMutex_);
+    if (changeListeners_.erase(listenerId) > 0) {
+        changeListenerCount_.store(changeListeners_.size(), std::memory_order_seq_cst);
+    }
+}
+
+int64_t MetadataRepository::getNextExpiryEpoch() const {
+    return nextExpiryEpoch_.load(std::memory_order_acquire);
 }
 
 void MetadataRepository::noteDocumentExpiry(
@@ -3550,6 +3598,13 @@ void MetadataRepository::refreshNextExpiryEpochLocked(int64_t nowEpoch) {
     }
 }
 
+std::optional<uint64_t> MetadataRepository::tryGetChangeSequence() const {
+    if (hasElapsedExpiry()) {
+        return std::nullopt;
+    }
+    return metadataChangeCounter_.load(std::memory_order_seq_cst);
+}
+
 uint64_t MetadataRepository::getChangeSequence() {
     const int64_t nextExp = nextExpiryEpoch_.load(std::memory_order_acquire);
     if (nextExp > 0) {
@@ -3557,15 +3612,24 @@ uint64_t MetadataRepository::getChangeSequence() {
                                   std::chrono::system_clock::now().time_since_epoch())
                                   .count();
         if (nowEpoch >= nextExp) {
-            std::lock_guard<std::mutex> lock(nextExpiryRefreshMutex_);
-            const int64_t lockedNext = nextExpiryEpoch_.load(std::memory_order_acquire);
-            if (lockedNext > 0 && nowEpoch >= lockedNext) {
+            bool expired = false;
+            {
+                std::lock_guard<std::mutex> lock(nextExpiryRefreshMutex_);
+                const int64_t lockedNext = nextExpiryEpoch_.load(std::memory_order_acquire);
+                if (lockedNext > 0 && nowEpoch >= lockedNext) {
+                    // Refresh nextExpiryEpoch_ BEFORE notifying listeners so woken waiters do not
+                    // observe a stale elapsed expiry and stampede into SQLite.
+                    refreshNextExpiryEpochLocked(nowEpoch);
+                    expired = true;
+                }
+            }
+            if (expired) {
+                // Invoke change listeners strictly outside nextExpiryRefreshMutex_.
                 bumpChangeSequence(1);
-                refreshNextExpiryEpochLocked(nowEpoch);
             }
         }
     }
-    return metadataChangeCounter_.load(std::memory_order_acquire);
+    return metadataChangeCounter_.load(std::memory_order_seq_cst);
 }
 
 // -----------------------------------------------------------------------------

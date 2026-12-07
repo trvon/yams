@@ -749,6 +749,48 @@ TEST_CASE("ProtoSerializer ListRequest ifNoneMatch and ListResponse etag/unchang
         CHECK(rt.unchanged);
         CHECK(rt.queryInfo == "unchanged");
     }
+    SECTION("ListRequest waitTimeoutMs and afterSeq roundtrip") {
+        ListRequest req{};
+        req.limit = 25;
+        req.afterSeq = 12345;
+        req.waitTimeoutMs = 15000;
+
+        Message message{};
+        message.requestId = 9103;
+        message.payload = Request{req};
+
+        const auto encoded = ProtoSerializer::encode_payload(message);
+        REQUIRE(encoded.has_value());
+        const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+        REQUIRE(decoded.has_value());
+        const auto& rt = std::get<ListRequest>(std::get<Request>(decoded.value().payload));
+        CHECK(rt.limit == 25);
+        CHECK(rt.afterSeq == 12345);
+        CHECK(rt.waitTimeoutMs == 15000);
+    }
+
+    SECTION("ListResponse timedOut roundtrip") {
+        ListResponse resp{};
+        resp.totalCount = 0;
+        resp.queryInfo = "timed_out";
+        resp.changeSeq = 12345;
+        resp.unchanged = true;
+        resp.timedOut = true;
+
+        Message message{};
+        message.requestId = 9104;
+        message.payload = Response{resp};
+
+        const auto encoded = ProtoSerializer::encode_payload(message);
+        REQUIRE(encoded.has_value());
+        const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+        REQUIRE(decoded.has_value());
+        const auto& rt = std::get<ListResponse>(std::get<Response>(decoded.value().payload));
+        CHECK(rt.changeSeq == 12345);
+        CHECK(rt.unchanged);
+        CHECK(rt.timedOut);
+        CHECK(rt.queryInfo == "timed_out");
+    }
 }
 
 } // namespace yams::daemon::test

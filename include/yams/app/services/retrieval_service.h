@@ -118,9 +118,11 @@ struct ListOptions {
     std::string changeWindow = "24h";
     std::string filterTags;
     std::string namePattern;
-    std::string sessionId;   // filter by session ID
-    std::string collection;  // filter by collection name (always ANDed)
-    std::string ifNoneMatch; // Optional ETag for 304-equivalent unchanged short-circuit
+    std::string sessionId;      // filter by session ID
+    std::string collection;     // filter by collection name (always ANDed)
+    std::string ifNoneMatch;    // Optional ETag for 304-equivalent unchanged short-circuit
+    uint64_t afterSeq = 0;      // Optional change_seq cursor for reactive long-poll
+    uint32_t waitTimeoutMs = 0; // Optional max wait in ms for change_seq > cursor (clamped to 60s)
     int offset = 0;
     int recentCount = 0;
     int snippetLength = 50;

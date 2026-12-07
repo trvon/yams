@@ -154,6 +154,8 @@ static yams::daemon::ListRequest makeListRequest(const ListOptions& req_opts) {
     req.sessionId = req_opts.sessionId;
     req.collection = req_opts.collection;
     req.ifNoneMatch = req_opts.ifNoneMatch;
+    req.afterSeq = req_opts.afterSeq;
+    req.waitTimeoutMs = req_opts.waitTimeoutMs;
     return req;
 }
 
@@ -288,9 +290,20 @@ Result<yams::daemon::ListResponse> RetrievalService::list(const ListOptions& req
                                                           const RetrievalOptions& opts) const {
     auto req = makeListRequest(req_opts);
 
-    auto client = getOrCreateClient(opts);
+    RetrievalOptions effectiveOpts = opts;
+    if (req.waitTimeoutMs > 0) {
+        const int clampedWaitMs = static_cast<int>(std::min<uint32_t>(req.waitTimeoutMs, 60000U));
+        const int minTimeoutMs = clampedWaitMs + 10000;
+        effectiveOpts.requestTimeoutMs = std::max(effectiveOpts.requestTimeoutMs, minTimeoutMs);
+        effectiveOpts.headerTimeoutMs = std::max(effectiveOpts.headerTimeoutMs, minTimeoutMs);
+        effectiveOpts.bodyTimeoutMs = std::max(effectiveOpts.bodyTimeoutMs, minTimeoutMs);
+        effectiveOpts.singleUseConnections = true;
+    }
+
+    auto client = getOrCreateClient(effectiveOpts);
     return runClientCallWithTimeout<yams::daemon::ListResponse>(
-        opts, "list", [client, req = std::move(req)]() { return client->streamingList(req); });
+        effectiveOpts, "list",
+        [client, req = std::move(req)]() { return client->streamingList(req); });
 }
 
 Result<void> RetrievalService::getToStdout(const GetInitOptions& req_opts,
