@@ -1,10 +1,12 @@
 #include "document_paths.h"
 #include "result_helpers.hpp"
 
+#include <sqlite3.h>
 #include <nlohmann/json.hpp>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/path_utils.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 
@@ -444,6 +446,92 @@ MetadataRepository::getDocumentPathReferences(int64_t documentId) {
                 result.push_back(mapDocumentRow(statement.value()));
             }
             return result;
+        });
+}
+
+Result<std::unordered_set<int64_t>>
+MetadataRepository::getReferencedDocumentIds(std::span<const int64_t> documentIds) {
+    if (documentIds.empty()) {
+        return std::unordered_set<int64_t>{};
+    }
+
+    std::vector<int64_t> uniqueIds(documentIds.begin(), documentIds.end());
+    std::sort(uniqueIds.begin(), uniqueIds.end());
+    uniqueIds.erase(std::unique(uniqueIds.begin(), uniqueIds.end()), uniqueIds.end());
+
+    return executeReadQuery<std::unordered_set<int64_t>>(
+        [&](Database& db) -> Result<std::unordered_set<int64_t>> {
+            const int variableLimit =
+                sqlite3_limit(db.rawHandle(), SQLITE_LIMIT_VARIABLE_NUMBER, -1);
+            if (variableLimit < 2) {
+                return Error{ErrorCode::InvalidArgument,
+                             "SQLite variable limit cannot fit a path reference batch query"};
+            }
+
+            std::unordered_set<int64_t> referenced;
+            referenced.reserve(uniqueIds.size());
+
+            if (!hasDocumentPaths_) {
+                const auto batchSize =
+                    std::min<std::size_t>(500, static_cast<std::size_t>(variableLimit));
+                for (std::size_t offset = 0; offset < uniqueIds.size(); offset += batchSize) {
+                    const auto count = std::min(batchSize, uniqueIds.size() - offset);
+                    std::string sql = "SELECT id FROM documents WHERE id IN (";
+                    for (std::size_t i = 0; i < count; ++i) {
+                        if (i > 0) {
+                            sql += ',';
+                        }
+                        sql += '?';
+                    }
+                    sql += ')';
+                    YAMS_TRY_UNWRAP(stmt, db.prepare(sql));
+                    for (std::size_t i = 0; i < count; ++i) {
+                        YAMS_TRY(stmt.bind(static_cast<int>(i + 1), uniqueIds[offset + i]));
+                    }
+                    while (true) {
+                        YAMS_TRY_UNWRAP(hasRow, stmt.step());
+                        if (!hasRow) {
+                            break;
+                        }
+                        referenced.insert(stmt.getInt64(0));
+                    }
+                }
+                return referenced;
+            }
+
+            // documentPathQueryCte(currentOnly=true) binds documentIds in both branch1 and
+            // branch2 (2 * count placeholders).
+            const auto batchSize =
+                std::min<std::size_t>(250, static_cast<std::size_t>(variableLimit / 2));
+            for (std::size_t offset = 0; offset < uniqueIds.size(); offset += batchSize) {
+                const auto count = std::min(batchSize, uniqueIds.size() - offset);
+                std::span<const int64_t> chunk(uniqueIds.data() + offset, count);
+                std::vector<repository::BindParam> cteParams;
+                const std::string sql = repository::documentPathQueryCte(
+                                            /*currentOnly=*/true,
+                                            /*includeExpired=*/false, hasExpiresAt_,
+                                            /*topKLimit=*/0, /*orderByIndexedDesc=*/false,
+                                            /*orderByNameAsc=*/false,
+                                            /*metadataFilters=*/nullptr, &cteParams, chunk) +
+                                        "SELECT DISTINCT id FROM documents";
+                YAMS_TRY_UNWRAP(stmt, db.prepare(sql));
+                int paramIndex = 1;
+                for (const auto& param : cteParams) {
+                    if (param.type == repository::BindParam::Type::Text) {
+                        YAMS_TRY(stmt.bind(paramIndex++, param.text));
+                    } else {
+                        YAMS_TRY(stmt.bind(paramIndex++, param.integer));
+                    }
+                }
+                while (true) {
+                    YAMS_TRY_UNWRAP(hasRow, stmt.step());
+                    if (!hasRow) {
+                        break;
+                    }
+                    referenced.insert(stmt.getInt64(0));
+                }
+            }
+            return referenced;
         });
 }
 

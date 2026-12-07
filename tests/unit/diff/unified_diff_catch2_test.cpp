@@ -13,8 +13,10 @@
 #include <iostream>
 #include <optional>
 #include <random>
+#include <span>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1028,5 +1030,378 @@ TEST_CASE("CLI snapshot diff covers tree, flat, json, stats, verbose, filters, a
             runCliFull({"yams", "--data-dir", ws.dataDir.string(), "diff", "s1", "s-empty"});
         CHECK(emptyTree.code != 0);
         CHECK((emptyTree.out + emptyTree.err).find("missing tree metadata") != std::string::npos);
+    }
+}
+
+namespace yams::cli {
+Result<yams::diff::UnifiedDiffResult>
+diffDocumentPairFromStore(api::IContentStore& contentStore, const std::string& hashA,
+                          std::string_view mimeTypeA, const std::string& hashB,
+                          std::string_view mimeTypeB, const yams::diff::UnifiedDiffOptions& opts);
+} // namespace yams::cli
+
+namespace {
+
+class CountingMockContentStore final : public yams::api::IContentStore {
+public:
+    void put(const std::string& hash, std::string_view data) {
+        std::vector<std::byte> bytes(data.size());
+        if (!data.empty()) {
+            std::memcpy(bytes.data(), data.data(), data.size());
+        }
+        blobs_[hash] = std::move(bytes);
+    }
+
+    yams::Result<yams::api::StoreResult> store(const std::filesystem::path&,
+                                               const yams::api::ContentMetadata&,
+                                               yams::api::ProgressCallback) override {
+        return yams::Error{yams::ErrorCode::NotImplemented, "unused"};
+    }
+    yams::Result<yams::api::RetrieveResult> retrieve(const std::string&,
+                                                     const std::filesystem::path&,
+                                                     yams::api::ProgressCallback) override {
+        return yams::Error{yams::ErrorCode::NotImplemented, "unused"};
+    }
+    yams::Result<yams::api::StoreResult> storeStream(std::istream&,
+                                                     const yams::api::ContentMetadata&,
+                                                     yams::api::ProgressCallback) override {
+        return yams::Error{yams::ErrorCode::NotImplemented, "unused"};
+    }
+    yams::Result<yams::api::RetrieveResult> retrieveStream(const std::string&, std::ostream&,
+                                                           yams::api::ProgressCallback) override {
+        return yams::Error{yams::ErrorCode::NotImplemented, "unused"};
+    }
+    yams::Result<yams::api::StoreResult> storeBytes(std::span<const std::byte>,
+                                                    const yams::api::ContentMetadata&) override {
+        return yams::Error{yams::ErrorCode::NotImplemented, "unused"};
+    }
+    yams::Result<std::vector<std::byte>> retrieveBytes(const std::string& hash) override {
+        ++retrieveBytesCalls;
+        auto it = blobs_.find(hash);
+        if (it == blobs_.end()) {
+            return yams::Error{yams::ErrorCode::NotFound, "missing blob"};
+        }
+        return it->second;
+    }
+    yams::Result<std::vector<std::byte>> retrieveBytesPrefix(const std::string& hash,
+                                                             std::size_t maxBytes) override {
+        ++retrieveBytesPrefixCalls;
+        auto it = blobs_.find(hash);
+        if (it == blobs_.end()) {
+            return yams::Error{yams::ErrorCode::NotFound, "missing blob"};
+        }
+        const std::size_t take = std::min(maxBytes, it->second.size());
+        return std::vector<std::byte>(it->second.begin(),
+                                      it->second.begin() + static_cast<std::ptrdiff_t>(take));
+    }
+    yams::Result<RawContent> retrieveRaw(const std::string&) override {
+        return yams::Error{yams::ErrorCode::NotImplemented, "unused"};
+    }
+    std::future<yams::Result<RawContent>> retrieveRawAsync(const std::string&) override {
+        std::promise<yams::Result<RawContent>> p;
+        p.set_value(yams::Error{yams::ErrorCode::NotImplemented, "unused"});
+        return p.get_future();
+    }
+    yams::Result<bool> exists(const std::string& hash) const override {
+        return blobs_.find(hash) != blobs_.end();
+    }
+    yams::Result<bool> remove(const std::string&) override { return false; }
+    yams::Result<yams::api::ContentMetadata> getMetadata(const std::string&) const override {
+        return yams::Error{yams::ErrorCode::NotImplemented, "unused"};
+    }
+    yams::Result<void> updateMetadata(const std::string&,
+                                      const yams::api::ContentMetadata&) override {
+        return {};
+    }
+    std::vector<yams::Result<yams::api::StoreResult>>
+    storeBatch(const std::vector<std::filesystem::path>&,
+               const std::vector<yams::api::ContentMetadata>&) override {
+        return {};
+    }
+    std::vector<yams::Result<bool>> removeBatch(const std::vector<std::string>&) override {
+        return {};
+    }
+    yams::api::ContentStoreStats getStats() const override { return {}; }
+    yams::api::HealthStatus checkHealth() const override { return {}; }
+    yams::Result<void> verify(yams::api::ProgressCallback) override { return {}; }
+    yams::Result<void> compact(yams::api::ProgressCallback) override { return {}; }
+    yams::Result<void> garbageCollect(yams::api::ProgressCallback) override { return {}; }
+
+    std::size_t retrieveBytesCalls = 0;
+    std::size_t retrieveBytesPrefixCalls = 0;
+
+private:
+    std::unordered_map<std::string, std::vector<std::byte>> blobs_;
+};
+
+} // namespace
+
+TEST_CASE("UnifiedDiff interned-ID Myers handles large common-prefix JSON/log lines and multi-hunk "
+          "edits",
+          "[diff][interning][catch2]") {
+    using namespace yams::diff;
+
+    const std::string longPrefix(200, 'x');
+    std::string a;
+    std::string b;
+    for (int i = 0; i < 400; ++i) {
+        const std::string line = "{\"ts\":\"2026-12-07T00:00:00Z\",\"pad\":\"" + longPrefix +
+                                 "\",\"seq\":" + std::to_string(i) + "}\n";
+        a += line;
+        if (i == 50) {
+            b += "{\"ts\":\"2026-12-07T00:00:00Z\",\"pad\":\"" + longPrefix +
+                 "\",\"seq\":50,\"edited\":true}\n";
+        } else if (i == 200) {
+            // Deleted line 200
+        } else if (i == 350) {
+            b += line;
+            b += "{\"ts\":\"2026-12-07T00:00:00Z\",\"pad\":\"" + longPrefix +
+                 "\",\"seq\":350.5,\"inserted\":true}\n";
+        } else {
+            b += line;
+        }
+    }
+
+    const auto res = computeUnifiedDiff(a, b);
+    CHECK_FALSE(res.identical);
+    CHECK_FALSE(res.binary);
+    CHECK_FALSE(res.truncated);
+    CHECK(res.additions == 2);
+    CHECK(res.deletions == 2);
+    CHECK(res.hunks.size() == 3);
+    assertDeletesBeforeAddsInAllHunks(res);
+
+    const auto applied = applyUnifiedDiffHunks(a, res);
+    REQUIRE(applied.has_value());
+    CHECK(applied.value() == b);
+
+    // Line differing only in trailing newline must not collide in interning table
+    const auto eofRes = computeUnifiedDiff("same\nlast\n", "same\nlast");
+    CHECK_FALSE(eofRes.identical);
+    CHECK(eofRes.additions == 1);
+    CHECK(eofRes.deletions == 1);
+    const auto eofApplied = applyUnifiedDiffHunks("same\nlast\n", eofRes);
+    REQUIRE(eofApplied.has_value());
+    CHECK(eofApplied.value() == "same\nlast");
+}
+
+TEST_CASE("DiffCommand store helpers short-circuit same-hash and binary prefix without full reads",
+          "[cli][diff][perf][catch2]") {
+    CountingMockContentStore store;
+    const std::string hashA(64, 'a');
+    const std::string hashB(64, 'b');
+
+    yams::diff::UnifiedDiffOptions opts;
+    opts.labelA = "a/doc";
+    opts.labelB = "b/doc";
+
+    SECTION("same-hash short-circuits with zero storage reads") {
+        auto textRes = yams::cli::diffDocumentPairFromStore(store, hashA, "text/plain", hashA,
+                                                            "text/plain", opts);
+        REQUIRE(textRes.has_value());
+        CHECK(textRes.value().identical);
+        CHECK_FALSE(textRes.value().binary);
+        CHECK(store.retrieveBytesPrefixCalls == 0);
+        CHECK(store.retrieveBytesCalls == 0);
+
+        auto binRes = yams::cli::diffDocumentPairFromStore(store, hashA, "application/octet-stream",
+                                                           hashA, "application/octet-stream", opts);
+        REQUIRE(binRes.has_value());
+        CHECK(binRes.value().identical);
+        CHECK(binRes.value().binary);
+        CHECK(store.retrieveBytesPrefixCalls == 0);
+        CHECK(store.retrieveBytesCalls == 0);
+
+        // Raw CAS hash with empty MIME types probes only the 8 KiB prefix so identical binary
+        // blobs are still reported as binary without loading full content.
+        std::string largeBin(32768, 'X');
+        largeBin[64] = '\0';
+        store.put(hashB, largeBin);
+        auto rawBinRes = yams::cli::diffDocumentPairFromStore(store, hashB, "", hashB, "", opts);
+        REQUIRE(rawBinRes.has_value());
+        CHECK(rawBinRes.value().identical);
+        CHECK(rawBinRes.value().binary);
+        CHECK(store.retrieveBytesPrefixCalls == 1);
+        CHECK(store.retrieveBytesCalls == 0);
+    }
+
+    SECTION("binary 8 KiB prefix probe never calls retrieveBytes on large blobs") {
+        std::string largeBinA(32768, 'A');
+        largeBinA[100] = '\0';
+        std::string largeBinB(32768, 'B');
+        largeBinB[200] = '\0';
+        store.put(hashA, largeBinA);
+        store.put(hashB, largeBinB);
+
+        auto res = yams::cli::diffDocumentPairFromStore(store, hashA, "", hashB, "", opts);
+        REQUIRE(res.has_value());
+        CHECK(res.value().binary);
+        CHECK_FALSE(res.value().identical);
+        CHECK(res.value().unifiedText == "Binary files a/doc and b/doc differ\n");
+        CHECK(store.retrieveBytesPrefixCalls == 2);
+        CHECK(store.retrieveBytesCalls == 0);
+    }
+
+    SECTION("small text files reuse 8 KiB prefix buffer with zero retrieveBytes calls") {
+        store.put(hashA, "line1\nline2\n");
+        store.put(hashB, "line1\nline2-mod\n");
+
+        auto res = yams::cli::diffDocumentPairFromStore(store, hashA, "text/plain", hashB,
+                                                        "text/plain", opts);
+        REQUIRE(res.has_value());
+        CHECK_FALSE(res.value().binary);
+        CHECK(res.value().additions == 1);
+        CHECK(res.value().deletions == 1);
+        CHECK(store.retrieveBytesPrefixCalls == 2);
+        CHECK(store.retrieveBytesCalls == 0);
+    }
+
+    SECTION("exact 8192-byte text files fall back to retrieveBytes and diff accurately without "
+            "truncation") {
+        // Construct two 8192-byte text files differing only in the final line at the boundary.
+        std::string exactA;
+        std::string exactB;
+        exactA.reserve(8192);
+        exactB.reserve(8192);
+        for (int i = 0; i < 255; ++i) {
+            std::string line = "0123456789abcdef0123456789abcde\n"; // 32 bytes
+            exactA += line;
+            exactB += line;
+        }
+        exactA += "final-line-aaaaaaaaaaaaaaaaaaaa\n"; // 32 bytes -> total 8192 bytes
+        exactB += "final-line-bbbbbbbbbbbbbbbbbbbb\n"; // 32 bytes -> total 8192 bytes
+        REQUIRE(exactA.size() == 8192);
+        REQUIRE(exactB.size() == 8192);
+        store.put(hashA, exactA);
+        store.put(hashB, exactB);
+
+        auto res = yams::cli::diffDocumentPairFromStore(store, hashA, "text/plain", hashB,
+                                                        "text/plain", opts);
+        REQUIRE(res.has_value());
+        CHECK_FALSE(res.value().binary);
+        CHECK_FALSE(res.value().truncated);
+        CHECK(res.value().additions == 1);
+        CHECK(res.value().deletions == 1);
+        CHECK(res.value().unifiedText.find("-final-line-aaaaaaaaaaaaaaaaaaaa\n") !=
+              std::string::npos);
+        CHECK(res.value().unifiedText.find("+final-line-bbbbbbbbbbbbbbbbbbbb\n") !=
+              std::string::npos);
+        CHECK(store.retrieveBytesPrefixCalls == 2);
+        CHECK(store.retrieveBytesCalls == 2);
+    }
+
+    SECTION("large text files (> 8 KiB) load full bytes via zero-copy view and diff accurately") {
+        std::string bigA;
+        std::string bigB;
+        for (int i = 0; i < 600; ++i) {
+            std::string line = "entry-" + std::to_string(i) + "-padding-payload-text\n";
+            bigA += line;
+            bigB += (i == 550) ? "entry-550-MODIFIED-payload-text\n" : line;
+        }
+        REQUIRE(bigA.size() > 8192);
+        store.put(hashA, bigA);
+        store.put(hashB, bigB);
+
+        auto res = yams::cli::diffDocumentPairFromStore(store, hashA, "text/plain", hashB,
+                                                        "text/plain", opts);
+        REQUIRE(res.has_value());
+        CHECK_FALSE(res.value().binary);
+        CHECK(res.value().additions == 1);
+        CHECK(res.value().deletions == 1);
+        CHECK(store.retrieveBytesPrefixCalls == 2);
+        CHECK(store.retrieveBytesCalls == 2);
+    }
+}
+
+TEST_CASE("CLI diff short-circuits identical snapshot roots and recurses nested subtrees",
+          "[cli][diff][snapshot][perf][catch2]") {
+    TempCliWorkspace ws;
+    const std::string hKeep = ws.addNamed("keep.txt", "keep\n");
+    const std::string hModOld = ws.addNamed("mod_old.txt", "old\n");
+    const std::string hModNew = ws.addNamed("mod_new.txt", "new\n");
+
+    std::string nestedRootA;
+    std::string nestedRootB;
+    {
+        yams::cli::YamsCLI cli;
+        cli.setDataPath(ws.dataDir);
+        REQUIRE(cli.ensureStorageInitialized().has_value());
+        auto contentStore = cli.getContentStore();
+        REQUIRE(contentStore != nullptr);
+
+        auto storeTree = [&](yams::metadata::TreeNode& tree) -> std::string {
+            auto bytes = tree.serialize();
+            std::vector<std::byte> raw(bytes.size());
+            std::memcpy(raw.data(), bytes.data(), bytes.size());
+            auto stored = contentStore->storeBytes(raw);
+            REQUIRE(stored.has_value());
+            return stored.value().contentHash;
+        };
+
+        yams::metadata::TreeNode subA;
+        subA.addEntry(yams::metadata::TreeEntry{0100644, "deep.txt", hModOld, false, 4});
+        const std::string subAHash = storeTree(subA);
+
+        yams::metadata::TreeNode subB;
+        subB.addEntry(yams::metadata::TreeEntry{0100644, "deep.txt", hModNew, false, 4});
+        const std::string subBHash = storeTree(subB);
+
+        yams::metadata::TreeNode rootA;
+        rootA.addEntry(yams::metadata::TreeEntry{0100644, "keep.txt", hKeep, false, 5});
+        rootA.addEntry(yams::metadata::TreeEntry{040000, "sub", subAHash, true, 0});
+        nestedRootA = storeTree(rootA);
+
+        yams::metadata::TreeNode rootB;
+        rootB.addEntry(yams::metadata::TreeEntry{0100644, "keep.txt", hKeep, false, 5});
+        rootB.addEntry(yams::metadata::TreeEntry{040000, "sub", subBHash, true, 0});
+        nestedRootB = storeTree(rootB);
+    }
+
+    const std::string unstoredRootHash(64, '9');
+    sqlite3* db = nullptr;
+    const fs::path dbPath = ws.dataDir / "yams.db";
+    REQUIRE(sqlite3_open(dbPath.string().c_str(), &db) == SQLITE_OK);
+    auto execSql = [&](const std::string& sql) {
+        char* err = nullptr;
+        const int rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &err);
+        if (err) {
+            INFO(err);
+            sqlite3_free(err);
+        }
+        REQUIRE(rc == SQLITE_OK);
+    };
+    execSql("INSERT INTO tree_snapshots (snapshot_id, snapshot_label, directory_path, "
+            "tree_root_hash, created_at) VALUES ('same-1', 'S1', '/tmp/s', '" +
+            unstoredRootHash + "', 1000);");
+    execSql("INSERT INTO tree_snapshots (snapshot_id, snapshot_label, directory_path, "
+            "tree_root_hash, created_at) VALUES ('same-2', 'S2', '/tmp/s', '" +
+            unstoredRootHash + "', 2000);");
+    execSql("INSERT INTO tree_snapshots (snapshot_id, snapshot_label, directory_path, "
+            "tree_root_hash, created_at) VALUES ('nested-a', 'NA', '/tmp/s', '" +
+            nestedRootA + "', 3000);");
+    execSql("INSERT INTO tree_snapshots (snapshot_id, snapshot_label, directory_path, "
+            "tree_root_hash, created_at) VALUES ('nested-b', 'NB', '/tmp/s', '" +
+            nestedRootB + "', 4000);");
+    sqlite3_close(db);
+
+    SECTION("identical tree_root_hash succeeds without loading unstored CAS root") {
+        const auto [rc, out] = runCli({"yams", "--data-dir", ws.dataDir.string(), "diff", "same-1",
+                                       "same-2", "--format", "json"});
+        INFO(out);
+        REQUIRE(rc == 0);
+        const auto j = parseJsonPayload(out);
+        CHECK(j.at("summary").at("total") == 0);
+        CHECK(j.at("changes").empty());
+    }
+
+    SECTION("nested snapshot diff loads child subtrees recursively") {
+        const auto [rc, out] = runCli({"yams", "--data-dir", ws.dataDir.string(), "diff",
+                                       "nested-a", "nested-b", "--format", "json"});
+        INFO(out);
+        REQUIRE(rc == 0);
+        const auto j = parseJsonPayload(out);
+        REQUIRE(j.at("changes").size() == 1);
+        CHECK(j.at("changes").at(0).at("type") == "modified");
+        CHECK(j.at("changes").at(0).at("path") == "sub/deep.txt");
     }
 }

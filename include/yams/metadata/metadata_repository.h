@@ -200,7 +200,10 @@ struct DocumentQueryOptions {
     std::optional<std::string> fileNamePattern;
     std::optional<std::string> extension{};
     std::vector<std::string> extensions{};
+    bool extensionsCaseInsensitive{false};
     std::optional<std::string> mimeType{};
+    std::optional<int64_t> minFileSize{};
+    std::optional<int64_t> maxFileSize{};
     bool textOnly{false};
     bool binaryOnly{false};
     std::vector<std::string> tags{};
@@ -534,6 +537,33 @@ public:
         return Error{ErrorCode::NotImplemented, "getDocumentSnapshots"};
     }
 
+    /// Batch variant of getDocumentSnapshots across multiple document IDs (replaces N+1 queries).
+    virtual Result<std::unordered_map<int64_t, std::vector<DocumentSnapshotEntry>>>
+    getDocumentSnapshotsBatch(std::span<const int64_t> documentIds) {
+        std::unordered_map<int64_t, std::vector<DocumentSnapshotEntry>> out;
+        out.reserve(documentIds.size());
+        for (const int64_t id : documentIds) {
+            if (out.contains(id)) {
+                continue;
+            }
+            auto single = getDocumentSnapshots(id);
+            if (!single) {
+                return single.error();
+            }
+            out.emplace(id, std::move(single).value());
+        }
+        return out;
+    }
+
+    /// Returns series_key values whose version count exceeds keepLatest using covering index
+    /// idx_metadata_key_value without scanning documents. When limit > 0, stops after limit keys.
+    virtual Result<std::vector<std::string>> findOverCapVersionSeries(std::size_t keepLatest,
+                                                                      std::size_t limit = 0) {
+        (void)keepLatest;
+        (void)limit;
+        return Error{ErrorCode::NotImplemented, "findOverCapVersionSeries"};
+    }
+
     /// Move up to maxSnapshots legacy snapshot_id:<id>/snapshot_time:<id> metadata pairs into
     /// document_snapshots and delete them. Returns how many were moved; 0 means none remain.
     virtual Result<std::size_t> migrateLegacySnapshotKeys(std::size_t maxSnapshots) {
@@ -757,6 +787,31 @@ public:
                                const std::vector<std::pair<std::string, MetadataValue>>& metadata);
     Result<void> deleteDocument(int64_t id) override;
     Result<size_t> deleteDocumentsBatch(const std::vector<int64_t>& ids) override;
+
+    /// Pre-delete counter snapshot for callers that delete a `documents` row directly in a
+    /// coordinated SQLite transaction (e.g., `KnowledgeGraphStore::deleteDocumentGraphData`).
+    struct ExternalDocumentDeleteSnapshot {
+        int64_t documentId{0};
+        bool found{false};
+        uint64_t fileSize{0};
+        uint64_t pathDepth{0};
+        uint64_t cachedPathDepthMaxBefore{0};
+        bool wasExtracted{false};
+        bool wasIndexed{false};
+        bool wasEmbedded{false};
+        std::string fileExtension;
+        std::string filePath;
+        int64_t tagCountDelta{0};
+        int64_t docsWithTagsDelta{0};
+    };
+
+    /// Capture document counters/tags before an external SQLite delete commits.
+    ExternalDocumentDeleteSnapshot snapshotDocumentForExternalDelete(int64_t id);
+
+    /// Synchronize cached counters, path/query/enumeration caches, and CorpusStats after an
+    /// external SQLite transaction has deleted the document row described by @p snapshot.
+    void notifyDocumentDeleted(const ExternalDocumentDeleteSnapshot& snapshot,
+                               const std::string& fallbackFilePath = {});
     Result<size_t> updateDocumentsMimeBatch(
         const std::vector<std::pair<int64_t, std::string>>& idMimePairs) override;
 
@@ -948,6 +1003,10 @@ public:
     Result<std::vector<DocumentInfo>>
     findDocumentsBySnapshotLabel(const std::string& snapshotLabel) override;
     Result<std::vector<DocumentSnapshotEntry>> getDocumentSnapshots(int64_t documentId) override;
+    Result<std::unordered_map<int64_t, std::vector<DocumentSnapshotEntry>>>
+    getDocumentSnapshotsBatch(std::span<const int64_t> documentIds) override;
+    Result<std::vector<std::string>> findOverCapVersionSeries(std::size_t keepLatest,
+                                                              std::size_t limit = 0) override;
     Result<std::size_t> migrateLegacySnapshotKeys(std::size_t maxSnapshots) override;
 
     Result<std::optional<DocumentInfo>> findDocumentByExactPath(const std::string& path) override;
@@ -1226,6 +1285,10 @@ public:
     Result<void> retireDocumentPath(const std::string& path);
     Result<std::optional<int64_t>> getPathHeadRevision(const std::string& path);
     Result<std::vector<DocumentInfo>> getDocumentPathReferences(int64_t documentId);
+    /// Batch version of getDocumentPathReferences emptiness check: returns the subset of
+    /// `documentIds` that still have at least one live path reference.
+    Result<std::unordered_set<int64_t>>
+    getReferencedDocumentIds(std::span<const int64_t> documentIds);
     Result<std::optional<std::unordered_map<std::string, MetadataValue>>>
     getDocumentPathMetadata(const std::string& path, int64_t documentId);
     Result<std::vector<std::optional<std::unordered_map<std::string, MetadataValue>>>>

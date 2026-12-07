@@ -855,6 +855,14 @@ struct PruneVersionsRequest {
     std::size_t keepLatest{1};
     std::optional<std::string> seriesKey{};
     bool dryRun{true};
+    /// Optional cap on deletions attempted per call (0 = unlimited). Enables callers
+    /// (such as background coroutines) to process in bounded batches and yield between them.
+    std::size_t maxDeletions{0};
+    /// Optional batch granularity for checking `shouldContinue` (0 defaults to 8).
+    std::size_t batchSize{8};
+    /// Optional cooperative yield/cancellation predicate checked before each deletion batch.
+    /// Returning false stops further deletions cleanly and returns the partial response.
+    std::function<bool()> shouldContinue{};
 };
 
 class IDocumentService {

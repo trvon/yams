@@ -171,6 +171,10 @@ struct ReferenceCounter::Impl {
     static constexpr auto INSERT_TRANSACTION_STMT = "insert_transaction";
     static constexpr auto UPDATE_TRANSACTION_STMT = "update_transaction";
     static constexpr auto INSERT_OP_STMT = "insert_op";
+    static constexpr auto INCREMENT_MANIFEST_STMT = "increment_manifest";
+    static constexpr auto DECREMENT_MANIFEST_STMT = "decrement_manifest";
+    static constexpr auto PRUNE_MANIFEST_STMT = "prune_manifest";
+    static constexpr auto GET_MANIFEST_REF_COUNT_STMT = "get_manifest_ref_count";
 
     explicit Impl(Config cfg) : config(std::move(cfg)) {}
 };
@@ -300,6 +304,15 @@ constexpr auto kInlineReferenceSchemaSql = R"(
         CHECK (ref_count >= 0),
         CHECK (block_size > 0),
         CHECK (uncompressed_size IS NULL OR uncompressed_size >= block_size)
+    );
+
+    -- Separate manifest reference counts (independent of shared chunk ref counts)
+    CREATE TABLE IF NOT EXISTS manifest_references (
+        manifest_hash TEXT PRIMARY KEY,
+        ref_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        last_accessed INTEGER NOT NULL,
+        CHECK (ref_count >= 0)
     );
 
     -- Transaction log for crash recovery and atomicity
@@ -472,6 +485,14 @@ constexpr auto kInlineReferenceSchemaSql = R"(
 constexpr auto kReferenceSchemaBootstrapSql = R"(
     CREATE INDEX IF NOT EXISTS idx_unref_order ON block_references(ref_count, last_accessed);
 
+    CREATE TABLE IF NOT EXISTS manifest_references (
+        manifest_hash TEXT PRIMARY KEY,
+        ref_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        last_accessed INTEGER NOT NULL,
+        CHECK (ref_count >= 0)
+    );
+
     -- Ensure total_uncompressed_bytes stat exists (for schema upgrades)
     INSERT OR IGNORE INTO ref_statistics (stat_name, stat_value, updated_at)
     VALUES ('total_uncompressed_bytes', 0, strftime('%s', 'now'));
@@ -623,6 +644,29 @@ std::unique_ptr<StatementCache> createReferenceStatementCache(Database& db) {
             updated_at = strftime('%s', 'now')
         WHERE stat_name = ?
     )");
+
+    stmtCache->get("increment_manifest", R"(
+        INSERT INTO manifest_references (manifest_hash, ref_count, created_at, last_accessed)
+        VALUES (?, 1, strftime('%s', 'now'), strftime('%s', 'now'))
+        ON CONFLICT(manifest_hash) DO UPDATE SET
+            ref_count = ref_count + 1,
+            last_accessed = strftime('%s', 'now')
+    )");
+
+    stmtCache->get("decrement_manifest", R"(
+        UPDATE manifest_references
+        SET ref_count = ref_count - 1,
+            last_accessed = strftime('%s', 'now')
+        WHERE manifest_hash = ? AND ref_count > 0
+    )");
+
+    stmtCache->get("prune_manifest", R"(
+        DELETE FROM manifest_references
+        WHERE manifest_hash = ? AND ref_count = 0
+    )");
+
+    stmtCache->get("get_manifest_ref_count",
+                   "SELECT ref_count FROM manifest_references WHERE manifest_hash = ?");
 
     return stmtCache;
 }
@@ -801,6 +845,39 @@ Result<bool> ReferenceCounter::hasReferences(std::string_view blockHash) const {
         return Result<bool>(result.error());
     }
     return result.value() > 0;
+}
+
+Result<std::optional<uint64_t>>
+ReferenceCounter::getManifestRefCount(std::string_view manifestHash) const {
+    try {
+        std::unique_lock lock(pImpl->dbMutex);
+
+        auto stmt = pImpl->stmtCache->get(Impl::GET_MANIFEST_REF_COUNT_STMT, "");
+        stmt.bind(1, manifestHash);
+
+        if (stmt.step()) {
+            return std::optional<uint64_t>{static_cast<uint64_t>(stmt.getInt64(0))};
+        }
+
+        return std::optional<uint64_t>{std::nullopt};
+    } catch (const std::exception& e) {
+        spdlog::error("Failed to get manifest reference count for {}: {}", manifestHash, e.what());
+        return Result<std::optional<uint64_t>>(ErrorCode::DatabaseError);
+    }
+}
+
+Result<void> ReferenceCounter::deleteManifestRef(std::string_view manifestHash) {
+    try {
+        std::unique_lock lock(pImpl->dbMutex);
+
+        auto stmt = pImpl->stmtCache->get(Impl::PRUNE_MANIFEST_STMT, "");
+        stmt.bind(1, manifestHash);
+        stmt.execute();
+        return {};
+    } catch (const std::exception& e) {
+        spdlog::error("Failed to delete manifest reference row for {}: {}", manifestHash, e.what());
+        return Result<void>(ErrorCode::DatabaseError);
+    }
 }
 
 Result<bool>
@@ -1103,6 +1180,32 @@ void ReferenceCounter::Transaction::pruneReference(std::string_view blockHash) {
     prunedHashes_.emplace_back(blockHash);
 }
 
+void ReferenceCounter::Transaction::incrementManifest(std::string_view manifestHash) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    YAMS_DCHECK(active_, "Transaction must be active for incrementManifest");
+    if (!active_) {
+        throw std::runtime_error("Transaction is not active");
+    }
+    operations_.push_back({.type = Operation::Type::IncrementManifest,
+                           .blockHash = std::string(manifestHash),
+                           .compressedSize = 0,
+                           .uncompressedSize = 0,
+                           .delta = 1});
+}
+
+void ReferenceCounter::Transaction::decrementManifest(std::string_view manifestHash) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    YAMS_DCHECK(active_, "Transaction must be active for decrementManifest");
+    if (!active_) {
+        throw std::runtime_error("Transaction is not active");
+    }
+    operations_.push_back({.type = Operation::Type::DecrementManifest,
+                           .blockHash = std::string(manifestHash),
+                           .compressedSize = 0,
+                           .uncompressedSize = 0,
+                           .delta = -1});
+}
+
 // Commit transaction
 Result<void> ReferenceCounter::Transaction::commit() {
     std::lock_guard<std::mutex> stateLock(stateMutex_);
@@ -1131,18 +1234,40 @@ Result<void> ReferenceCounter::Transaction::commit() {
             // Apply all queued operations atomically
             const auto applyOpsStart = std::chrono::steady_clock::now();
             for (const auto& op : operations_) {
-                if (op.type == Operation::Type::Increment) {
-                    auto stmt =
-                        counter_->pImpl->stmtCache->get(ReferenceCounter::Impl::INCREMENT_STMT, "");
-                    stmt.bind(1, op.blockHash);
-                    stmt.bind(2, static_cast<int64_t>(op.compressedSize));
-                    stmt.bind(3, static_cast<int64_t>(op.uncompressedSize));
-                    stmt.execute();
-                } else {
-                    auto stmt =
-                        counter_->pImpl->stmtCache->get(ReferenceCounter::Impl::DECREMENT_STMT, "");
-                    stmt.bind(1, op.blockHash);
-                    stmt.execute();
+                switch (op.type) {
+                    case Operation::Type::Increment: {
+                        auto stmt = counter_->pImpl->stmtCache->get(
+                            ReferenceCounter::Impl::INCREMENT_STMT, "");
+                        stmt.bind(1, op.blockHash);
+                        stmt.bind(2, static_cast<int64_t>(op.compressedSize));
+                        stmt.bind(3, static_cast<int64_t>(op.uncompressedSize));
+                        stmt.execute();
+                        break;
+                    }
+                    case Operation::Type::Decrement: {
+                        auto stmt = counter_->pImpl->stmtCache->get(
+                            ReferenceCounter::Impl::DECREMENT_STMT, "");
+                        stmt.bind(1, op.blockHash);
+                        stmt.execute();
+                        break;
+                    }
+                    case Operation::Type::IncrementManifest: {
+                        auto stmt = counter_->pImpl->stmtCache->get(
+                            ReferenceCounter::Impl::INCREMENT_MANIFEST_STMT, "");
+                        stmt.bind(1, op.blockHash);
+                        stmt.execute();
+                        break;
+                    }
+                    case Operation::Type::DecrementManifest: {
+                        // Leave ref_count = 0 durably in manifest_references until physical
+                        // manifest removal succeeds and calls deleteManifestRef(), so a retry
+                        // after failed physical cleanup skips committed chunk decrements.
+                        auto stmt = counter_->pImpl->stmtCache->get(
+                            ReferenceCounter::Impl::DECREMENT_MANIFEST_STMT, "");
+                        stmt.bind(1, op.blockHash);
+                        stmt.execute();
+                        break;
+                    }
                 }
             }
             recordRefCounterCommitPhase("apply_ops", applyOpsStart);
@@ -1161,12 +1286,16 @@ Result<void> ReferenceCounter::Transaction::commit() {
             recordRefCounterCommitPhase("prune_refs", pruneRefsStart);
 
             if (auditEnabled) {
-                // Record all operations in audit log during commit
+                // Record block operations in audit log during commit
                 const auto auditRowsStart = std::chrono::steady_clock::now();
                 if (!operations_.empty()) {
                     auto stmt =
                         counter_->pImpl->stmtCache->get(ReferenceCounter::Impl::INSERT_OP_STMT, "");
                     for (const auto& op : operations_) {
+                        if (op.type != Operation::Type::Increment &&
+                            op.type != Operation::Type::Decrement) {
+                            continue;
+                        }
                         stmt.reset();
                         stmt.bind(1, transactionId_);
                         stmt.bind(2, op.blockHash);
@@ -1331,6 +1460,8 @@ ReferenceCounter::commitTransactionBatches(std::span<const RefTransactionBatch> 
             auto incrementStmt = pImpl->stmtCache->get(Impl::INCREMENT_STMT, "");
             auto decrementStmt = pImpl->stmtCache->get(Impl::DECREMENT_STMT, "");
             auto pruneStmt = pImpl->stmtCache->get(Impl::PRUNE_REF_STMT, "");
+            auto incrementManifestStmt = pImpl->stmtCache->get(Impl::INCREMENT_MANIFEST_STMT, "");
+            auto decrementManifestStmt = pImpl->stmtCache->get(Impl::DECREMENT_MANIFEST_STMT, "");
             auto updateStatsStmt = pImpl->stmtCache->get(Impl::UPDATE_STATS_STMT, "");
 
             for (const auto& batch : batches) {
@@ -1361,6 +1492,16 @@ ReferenceCounter::commitTransactionBatches(std::span<const RefTransactionBatch> 
                             pruneStmt.bind(1, op.blockHash);
                             pruneStmt.execute();
                             break;
+                        case RefDelta::Type::IncrementManifest:
+                            incrementManifestStmt.reset();
+                            incrementManifestStmt.bind(1, op.blockHash);
+                            incrementManifestStmt.execute();
+                            break;
+                        case RefDelta::Type::DecrementManifest:
+                            decrementManifestStmt.reset();
+                            decrementManifestStmt.bind(1, op.blockHash);
+                            decrementManifestStmt.execute();
+                            break;
                     }
                     detail::recordRefCounterWriterValue("committed_ops", 1);
                 }
@@ -1370,9 +1511,10 @@ ReferenceCounter::commitTransactionBatches(std::span<const RefTransactionBatch> 
                     const auto auditRowsStart = std::chrono::steady_clock::now();
                     for (const auto& op : batch.operations) {
                         // ref_transaction_ops enforces CHECK (operation IN ('INCREMENT',
-                        // 'DECREMENT')). Match Transaction::commit() by omitting Prune from the
-                        // audit table.
-                        if (op.type == RefDelta::Type::Prune) {
+                        // 'DECREMENT')). Match Transaction::commit() by recording only block
+                        // increments and decrements.
+                        if (op.type != RefDelta::Type::Increment &&
+                            op.type != RefDelta::Type::Decrement) {
                             continue;
                         }
                         insertOpStmt->reset();
@@ -1390,6 +1532,8 @@ ReferenceCounter::commitTransactionBatches(std::span<const RefTransactionBatch> 
                                 insertOpStmt->bind(5, static_cast<int64_t>(op.compressedSize));
                                 break;
                             case RefDelta::Type::Prune:
+                            case RefDelta::Type::IncrementManifest:
+                            case RefDelta::Type::DecrementManifest:
                                 break;
                         }
                         insertOpStmt->execute();

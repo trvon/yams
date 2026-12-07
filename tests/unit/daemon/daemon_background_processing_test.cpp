@@ -23,8 +23,13 @@
 #include <unordered_map>
 #include <vector>
 #include "../../common/test_helpers_catch2.h"
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <yams/api/content_store.h>
+#include <yams/api/content_store_builder.h>
+#include <yams/app/services/services.hpp>
 #include <yams/daemon/components/BackgroundTaskManager.h>
 #include <yams/daemon/components/DaemonLifecycleFsm.h>
 #include <yams/daemon/components/IngestService.h>
@@ -37,6 +42,7 @@
 #include <yams/daemon/components/WorkCoordinator.h>
 #include <yams/daemon/daemon.h>
 #include <yams/extraction/content_extractor.h>
+#include <yams/metadata/connection_pool.h>
 #include <yams/metadata/metadata_repository.h>
 
 using namespace yams;
@@ -1802,6 +1808,7 @@ TEST_CASE("BackgroundTaskManager periodic maintenance respects ResourceGovernor 
         ~GovernorResetGuard() {
             ResourceGovernor::instance().testing_setPressureState(ResourcePressureLevel::Normal,
                                                                   std::chrono::steady_clock::now());
+            ResourceGovernor::instance().testing_updateScalingCaps(ResourcePressureLevel::Normal);
             ResourceGovernor::instance().testing_resetDeferralGates();
             ResourceGovernor::instance().testing_restoreStartupTime(prevStartup);
         }
@@ -1821,4 +1828,216 @@ TEST_CASE("BackgroundTaskManager periodic maintenance respects ResourceGovernor 
     ResourceGovernor::instance().testing_setPressureState(ResourcePressureLevel::Normal,
                                                           std::chrono::steady_clock::now());
     CHECK(BackgroundTaskManager::periodicMaintenanceAdmitted(DeferrableWork::RepairScan));
+}
+
+TEST_CASE("Document retention yields and defers cleanly under ResourceGovernor pressure",
+          "[daemon][background][resource-governor][retention]") {
+    using yams::daemon::BackgroundTaskManager;
+    using yams::daemon::DeferrableWork;
+    using yams::daemon::ResourceGovernor;
+    using yams::daemon::ResourcePressureLevel;
+
+    struct GovernorResetGuard {
+        std::chrono::steady_clock::time_point prevStartup;
+        GovernorResetGuard() : prevStartup(ResourceGovernor::instance().testing_endStartupGrace()) {
+            ResourceGovernor::instance().testing_resetDeferralGates();
+            ResourceGovernor::instance().testing_setPressureState(ResourcePressureLevel::Normal,
+                                                                  std::chrono::steady_clock::now());
+        }
+        ~GovernorResetGuard() {
+            ResourceGovernor::instance().testing_setPressureState(ResourcePressureLevel::Normal,
+                                                                  std::chrono::steady_clock::now());
+            ResourceGovernor::instance().testing_updateScalingCaps(ResourcePressureLevel::Normal);
+            ResourceGovernor::instance().testing_resetDeferralGates();
+            ResourceGovernor::instance().testing_restoreStartupTime(prevStartup);
+        }
+    };
+
+    GovernorResetGuard guard;
+
+    auto tempDir = std::filesystem::temp_directory_path() /
+                   ("yams_retention_gov_" +
+                    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(tempDir);
+    struct DirCleanup {
+        std::filesystem::path dir;
+        ~DirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{tempDir};
+
+    auto pool = std::make_shared<yams::metadata::ConnectionPool>((tempDir / "meta.db").string());
+    REQUIRE(pool->initialize().has_value());
+    auto repo = std::make_shared<yams::metadata::MetadataRepository>(*pool);
+
+    yams::api::ContentStoreBuilder storeBuilder;
+    auto storeRes = storeBuilder.withStoragePath(tempDir / "storage").build();
+    REQUIRE(storeRes.has_value());
+    std::shared_ptr<yams::api::IContentStore> store(std::move(storeRes).value());
+
+    yams::app::services::AppContext appCtx;
+    appCtx.store = store;
+    appCtx.metadataRepo = repo;
+    auto docService = yams::app::services::makeDocumentService(appCtx);
+
+    // Seed 20 versions of one series (19 superseded when keepLatest=1).
+    const std::string seriesPath = "/governor/series.txt";
+    for (int v = 1; v <= 20; ++v) {
+        yams::app::services::StoreDocumentRequest req;
+        req.name = seriesPath;
+        req.content = "version payload number " + std::to_string(v);
+        auto stored = docService->store(req);
+        REQUIRE(stored.has_value());
+    }
+
+    // 1. Under Critical pressure, shouldContinue rejects work immediately -> 0 deletions.
+    ResourceGovernor::instance().testing_setPressureState(ResourcePressureLevel::Critical,
+                                                          std::chrono::steady_clock::now());
+    {
+        auto deferred = docService->pruneVersions({
+            .keepLatest = 1,
+            .seriesKey = seriesPath,
+            .dryRun = false,
+            .maxDeletions = 8,
+            .batchSize = 8,
+            .shouldContinue =
+                []() {
+                    return BackgroundTaskManager::periodicMaintenanceAdmitted(
+                        DeferrableWork::RepairScan);
+                },
+        });
+        REQUIRE(deferred.has_value());
+        CHECK(deferred.value().deleted.empty());
+    }
+
+    // 2. Under Normal pressure, bounded batch stops at 8 deletions and triggers pressure
+    //    check between batches cleanly.
+    ResourceGovernor::instance().testing_setPressureState(ResourcePressureLevel::Normal,
+                                                          std::chrono::steady_clock::now());
+    std::size_t checks = 0;
+    {
+        auto partial = docService->pruneVersions({
+            .keepLatest = 1,
+            .seriesKey = seriesPath,
+            .dryRun = false,
+            .maxDeletions = 0,
+            .batchSize = 8,
+            .shouldContinue =
+                [&checks]() {
+                    if (++checks >= 2) {
+                        ResourceGovernor::instance().testing_setPressureState(
+                            ResourcePressureLevel::Critical, std::chrono::steady_clock::now());
+                        ResourceGovernor::instance().testing_updateScalingCaps(
+                            ResourcePressureLevel::Critical);
+                    }
+                    return BackgroundTaskManager::periodicMaintenanceAdmitted(
+                        DeferrableWork::RepairScan);
+                },
+        });
+        REQUIRE(partial.has_value());
+        CHECK(partial.value().deleted.size() == 8);
+        CHECK(checks == 2);
+    }
+
+    // 3. Once pressure returns to Normal, remaining 11 superseded versions drain cleanly.
+    ResourceGovernor::instance().testing_setPressureState(ResourcePressureLevel::Normal,
+                                                          std::chrono::steady_clock::now());
+    ResourceGovernor::instance().testing_updateScalingCaps(ResourcePressureLevel::Normal);
+    {
+        auto drained = docService->pruneVersions({
+            .keepLatest = 1,
+            .seriesKey = seriesPath,
+            .dryRun = false,
+            .maxDeletions = 0,
+            .batchSize = 8,
+            .shouldContinue =
+                []() {
+                    return BackgroundTaskManager::periodicMaintenanceAdmitted(
+                        DeferrableWork::RepairScan);
+                },
+        });
+        REQUIRE(drained.has_value());
+        CHECK(drained.value().deleted.size() == 11);
+    }
+}
+
+TEST_CASE("BackgroundTaskManager retention tick honors single forced run without double-checking",
+          "[daemon][background][resource-governor][retention]") {
+    using yams::daemon::BackgroundTaskManager;
+
+    auto tempDir = std::filesystem::temp_directory_path() /
+                   ("yams_retention_forced_run_" +
+                    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(tempDir);
+    struct DirCleanup {
+        std::filesystem::path dir;
+        ~DirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{tempDir};
+
+    auto pool = std::make_shared<yams::metadata::ConnectionPool>((tempDir / "meta.db").string());
+    REQUIRE(pool->initialize().has_value());
+    auto repo = std::make_shared<yams::metadata::MetadataRepository>(*pool);
+
+    yams::api::ContentStoreBuilder storeBuilder;
+    auto storeRes = storeBuilder.withStoragePath(tempDir / "storage").build();
+    REQUIRE(storeRes.has_value());
+    std::shared_ptr<yams::api::IContentStore> store(std::move(storeRes).value());
+
+    yams::app::services::AppContext appCtx;
+    appCtx.store = store;
+    appCtx.metadataRepo = repo;
+    auto docService = yams::app::services::makeDocumentService(appCtx);
+
+    // Seed 20 versions (19 superseded with keepLatest=1).
+    const std::string seriesPath = "/governor/forced_run_series.txt";
+    for (int v = 1; v <= 20; ++v) {
+        yams::app::services::StoreDocumentRequest req;
+        req.name = seriesPath;
+        req.content = "forced-run payload " + std::to_string(v);
+        REQUIRE(docService->store(req).has_value());
+    }
+
+    boost::asio::io_context io;
+    std::atomic<bool> stopFlag{false};
+
+    // Simulate ResourceGovernor starvation guard granting a single forced run under sustained
+    // elevated pressure: first admission check returns true, subsequent checks return false.
+    std::size_t admitCalls = 0;
+    auto forcedOnceAdmit = [&admitCalls]() { return (++admitCalls == 1); };
+
+    auto fut1 = boost::asio::co_spawn(
+        io.get_executor(),
+        BackgroundTaskManager::runDocumentRetentionTick(appCtx, /*keepLatest=*/1, io.get_executor(),
+                                                        stopFlag, forcedOnceAdmit,
+                                                        /*batchSize=*/8,
+                                                        /*maxCandidatesPerTick=*/256),
+        boost::asio::use_future);
+    io.run();
+
+    // First batch MUST execute (8 deletions), then yield and defer on the second admission check.
+    CHECK(fut1.get() == 8);
+    CHECK(admitCalls == 2);
+
+    // Remaining 11 superseded versions drain across two yielded batches (8 + 3) in one scan.
+    io.restart();
+    std::size_t normalAdmitCalls = 0;
+    auto alwaysAdmit = [&normalAdmitCalls]() {
+        ++normalAdmitCalls;
+        return true;
+    };
+    auto fut2 = boost::asio::co_spawn(
+        io.get_executor(),
+        BackgroundTaskManager::runDocumentRetentionTick(appCtx, /*keepLatest=*/1, io.get_executor(),
+                                                        stopFlag, alwaysAdmit,
+                                                        /*batchSize=*/8,
+                                                        /*maxCandidatesPerTick=*/256),
+        boost::asio::use_future);
+    io.run();
+
+    CHECK(fut2.get() == 11);
+    CHECK(normalAdmitCalls == 2);
 }

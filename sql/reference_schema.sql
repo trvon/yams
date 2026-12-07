@@ -33,6 +33,16 @@ CREATE INDEX IF NOT EXISTS idx_last_accessed ON block_references(last_accessed);
 -- Index for size-based queries
 CREATE INDEX IF NOT EXISTS idx_block_size ON block_references(block_size);
 
+-- Separate manifest reference counts so multi-chunk manifest lifetime is independent
+-- of shared chunk reference counts without polluting block_references stats/GC/repair.
+CREATE TABLE IF NOT EXISTS manifest_references (
+    manifest_hash TEXT PRIMARY KEY,
+    ref_count INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    last_accessed INTEGER NOT NULL,
+    CHECK (ref_count >= 0)
+);
+
 -- Transaction log for crash recovery and atomicity
 CREATE TABLE IF NOT EXISTS ref_transactions (
     transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,

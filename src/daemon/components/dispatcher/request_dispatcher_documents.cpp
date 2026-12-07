@@ -2079,10 +2079,9 @@ boost::asio::awaitable<Response> RequestDispatcher::handleCancelRequest(const Ca
 
 boost::asio::awaitable<Response>
 RequestDispatcher::handleFileHistoryRequest(const FileHistoryRequest& req) {
-    spdlog::info("[FileHistory] Handler entered, filepath={}", req.filepath);
+    spdlog::debug("[FileHistory] Handler entered, filepath={}", req.filepath);
     co_return co_await yams::daemon::dispatch::guard_await(
         "fileHistory", [this, req]() -> boost::asio::awaitable<Response> {
-            spdlog::info("[FileHistory] Inside guard_await lambda");
             auto appContext = serviceManager_->getAppContext();
             if (!appContext.metadataRepo) {
                 co_return yams::daemon::dispatch::makeErrorResponse(
@@ -2094,190 +2093,231 @@ RequestDispatcher::handleFileHistoryRequest(const FileHistoryRequest& req) {
                     ErrorCode::InvalidArgument, "Invalid filepath: path must not be empty");
             }
 
-            // Preserve relative non-existent logical names (e.g. "r19/swarm12/x") without
-            // prepending daemon cwd; only canonicalize absolute paths or existing on-disk files.
-            std::string normalizedPath = req.filepath;
-            try {
-                std::filesystem::path rawPath(req.filepath);
-                if (rawPath.is_absolute()) {
-                    normalizedPath = rawPath.lexically_normal().string();
-                } else {
-                    std::error_code ec;
-                    if (std::filesystem::exists(rawPath, ec) && !ec) {
-                        auto canonical = std::filesystem::weakly_canonical(rawPath, ec);
-                        if (!ec) {
-                            normalizedPath = canonical.string();
+            co_return co_await yams::daemon::dispatch::offload_to_worker(
+                serviceManager_, "documents.file_history",
+                [appContext = std::move(appContext), filepath = req.filepath]() -> Response {
+                    // Preserve relative non-existent logical names (e.g. "r19/swarm12/x") without
+                    // prepending daemon cwd; only canonicalize absolute paths or existing on-disk
+                    // files.
+                    std::string normalizedPath = filepath;
+                    try {
+                        std::filesystem::path rawPath(filepath);
+                        if (rawPath.is_absolute()) {
+                            normalizedPath = rawPath.lexically_normal().string();
                         } else {
-                            std::error_code absEc;
-                            auto absPath = std::filesystem::absolute(rawPath, absEc);
-                            normalizedPath = absEc ? rawPath.lexically_normal().string()
-                                                   : absPath.lexically_normal().string();
+                            std::error_code ec;
+                            if (std::filesystem::exists(rawPath, ec) && !ec) {
+                                auto canonical = std::filesystem::weakly_canonical(rawPath, ec);
+                                if (!ec) {
+                                    normalizedPath = canonical.string();
+                                } else {
+                                    std::error_code absEc;
+                                    auto absPath = std::filesystem::absolute(rawPath, absEc);
+                                    normalizedPath = absEc ? rawPath.lexically_normal().string()
+                                                           : absPath.lexically_normal().string();
+                                }
+                            } else {
+                                std::replace(normalizedPath.begin(), normalizedPath.end(), '\\',
+                                             '/');
+                                while (normalizedPath.size() > 2 && normalizedPath[0] == '.' &&
+                                       normalizedPath[1] == '/') {
+                                    normalizedPath.erase(0, 2);
+                                }
+                            }
+                        }
+                    } catch (const std::exception& e) {
+                        return yams::daemon::dispatch::makeErrorResponse(ErrorCode::InvalidArgument,
+                                                                         "Invalid filepath: " +
+                                                                             std::string(e.what()));
+                    }
+
+                    FileHistoryResponse response;
+                    response.filepath = normalizedPath;
+
+                    spdlog::debug("[FileHistory] Collecting version history for: {}",
+                                  normalizedPath);
+                    auto historyEntriesRes = metadata::collectDocumentVersionHistory(
+                        *appContext.metadataRepo, normalizedPath);
+                    if (historyEntriesRes && historyEntriesRes.value().empty()) {
+                        // Backward compatibility: callers that canonicalize bare logical names
+                        // (e.g. added via --name doc.txt) against cwd send "<cwd>/doc.txt". Fall
+                        // back ONLY to bare-name documents whose stored path has no directory
+                        // component, avoiding cross-directory basename pollution.
+                        const std::filesystem::path normFsPath(normalizedPath);
+                        const auto filename = normFsPath.filename().string();
+                        if (normFsPath.is_absolute() && !filename.empty() &&
+                            filename != normalizedPath) {
+                            auto bareRes = metadata::collectDocumentVersionHistory(
+                                *appContext.metadataRepo, filename);
+                            if (bareRes && !bareRes.value().empty()) {
+                                std::vector<metadata::DocumentVersionEntry> bareOnly;
+                                for (auto& entry : bareRes.value()) {
+                                    std::string stored = entry.document.filePath;
+                                    std::replace(stored.begin(), stored.end(), '\\', '/');
+                                    while (stored.size() > 2 && stored[0] == '.' &&
+                                           stored[1] == '/') {
+                                        stored.erase(0, 2);
+                                    }
+                                    if (stored == filename) {
+                                        bareOnly.push_back(std::move(entry));
+                                    }
+                                }
+                                if (!bareOnly.empty()) {
+                                    historyEntriesRes = std::move(bareOnly);
+                                }
+                            }
+                        }
+                    }
+                    if (!historyEntriesRes || historyEntriesRes.value().empty()) {
+                        spdlog::debug("[FileHistory] No documents found for: {}", normalizedPath);
+                        response.found = false;
+                        response.message = "File not found in index";
+                        return response;
+                    }
+
+                    auto matchingEntries = std::move(historyEntriesRes.value());
+                    // collectDocumentVersionHistory returns ascending order; reverse so newest
+                    // versions are kept first when capping at maxDocsToProcess.
+                    std::reverse(matchingEntries.begin(), matchingEntries.end());
+
+                    // Limit processing to prevent timeout on large result sets
+                    const size_t maxDocsToProcess = 100;
+                    const size_t docsToProcess = std::min(matchingEntries.size(), maxDocsToProcess);
+
+                    spdlog::debug("[FileHistory] Processing {} matching documents (max {})",
+                                  matchingEntries.size(), docsToProcess);
+
+                    if (matchingEntries.size() > maxDocsToProcess) {
+                        spdlog::warn(
+                            "[FileHistory] Found {} documents, limiting to {} to prevent timeout",
+                            matchingEntries.size(), maxDocsToProcess);
+                    }
+
+                    std::vector<int64_t> docIds;
+                    docIds.reserve(docsToProcess);
+                    for (size_t idx = 0; idx < docsToProcess; ++idx) {
+                        docIds.push_back(matchingEntries[idx].document.id);
+                    }
+
+                    auto snapshotsBatchRes =
+                        appContext.metadataRepo->getDocumentSnapshotsBatch(docIds);
+                    const bool hasSnapshotBatch = snapshotsBatchRes.has_value();
+                    if (!hasSnapshotBatch) {
+                        spdlog::debug(
+                            "[FileHistory] Batch snapshot load failed ({}); falling back per-doc",
+                            snapshotsBatchRes.error().message);
+                    }
+
+                    bool anySnapshotMembership = false;
+                    for (size_t idx = 0; idx < docsToProcess; ++idx) {
+                        const auto& entry = matchingEntries[idx];
+                        const auto& doc = entry.document;
+                        spdlog::debug(
+                            "[FileHistory] Processing doc {}/{}: id={}, path={}, version={}",
+                            idx + 1, docsToProcess, doc.id, doc.filePath, entry.version);
+
+                        const std::vector<metadata::DocumentSnapshotEntry>* docSnapshots = nullptr;
+                        std::vector<metadata::DocumentSnapshotEntry> fallbackSnapshots;
+                        if (hasSnapshotBatch) {
+                            const auto snapIt = snapshotsBatchRes.value().find(doc.id);
+                            if (snapIt != snapshotsBatchRes.value().end()) {
+                                docSnapshots = &snapIt->second;
+                            }
+                        } else {
+                            auto singleRes = appContext.metadataRepo->getDocumentSnapshots(doc.id);
+                            if (!singleRes) {
+                                spdlog::debug("[FileHistory] Failed to get snapshots for doc {}: "
+                                              "{}",
+                                              doc.id, singleRes.error().message);
+                                continue;
+                            }
+                            fallbackSnapshots = std::move(singleRes).value();
+                            docSnapshots = &fallbackSnapshots;
+                        }
+
+                        const auto docSeconds = std::chrono::duration_cast<std::chrono::seconds>(
+                                                    doc.indexedTime.time_since_epoch())
+                                                    .count();
+
+                        if (docSnapshots == nullptr || docSnapshots->empty()) {
+                            FileVersion fv;
+                            fv.snapshotId.clear();
+                            fv.hash = doc.sha256Hash;
+                            fv.size = static_cast<uint64_t>(std::max<int64_t>(doc.fileSize, 0));
+                            fv.indexedTimestamp = docSeconds;
+                            fv.version = entry.version;
+                            response.versions.push_back(std::move(fv));
+                            continue;
+                        }
+
+                        anySnapshotMembership = true;
+                        std::unordered_map<std::string, int64_t> snapshotTimes;
+                        std::vector<std::string> snapshotIds;
+                        snapshotTimes.reserve(docSnapshots->size());
+                        snapshotIds.reserve(docSnapshots->size());
+                        for (const auto& snap : *docSnapshots) {
+                            snapshotTimes[snap.snapshotId] = snap.snapshotTimeMicros;
+                            snapshotIds.push_back(snap.snapshotId);
+                        }
+
+                        for (const auto& snapshotId : snapshotIds) {
+                            FileVersion fv;
+                            fv.snapshotId = snapshotId;
+                            fv.hash = doc.sha256Hash;
+                            fv.size = static_cast<uint64_t>(std::max<int64_t>(doc.fileSize, 0));
+                            fv.version = entry.version;
+
+                            int64_t snapshotMicros = 0;
+                            auto timeIt = snapshotTimes.find(snapshotId);
+                            if (timeIt == snapshotTimes.end()) {
+                                timeIt = snapshotTimes.find("");
+                            }
+                            if (timeIt != snapshotTimes.end()) {
+                                snapshotMicros = timeIt->second;
+                            }
+                            fv.indexedTimestamp =
+                                snapshotMicros > 0 ? (snapshotMicros / 1000000) : docSeconds;
+
+                            spdlog::debug(
+                                "[FileHistory] Adding version: snapshot={}, hash={}, ver={}",
+                                fv.snapshotId, fv.hash.substr(0, 8), fv.version);
+                            response.versions.push_back(std::move(fv));
+                        }
+                    }
+
+                    response.found = !response.versions.empty();
+                    response.totalVersions = static_cast<uint32_t>(response.versions.size());
+
+                    if (response.found) {
+                        // Sort deterministically by version descending, then timestamp descending.
+                        std::sort(response.versions.begin(), response.versions.end(),
+                                  [](const FileVersion& a, const FileVersion& b) {
+                                      if (a.version != b.version) {
+                                          return a.version > b.version;
+                                      }
+                                      if (a.indexedTimestamp != b.indexedTimestamp) {
+                                          return a.indexedTimestamp > b.indexedTimestamp;
+                                      }
+                                      return a.hash > b.hash;
+                                  });
+                        if (matchingEntries.size() > maxDocsToProcess) {
+                            response.message = "Found " + std::to_string(matchingEntries.size()) +
+                                               " versions (showing first " +
+                                               std::to_string(docsToProcess) + ")";
+                        } else if (anySnapshotMembership) {
+                            response.message = "Found " + std::to_string(response.totalVersions) +
+                                               " version(s) across snapshots";
+                        } else {
+                            response.message =
+                                "Found " + std::to_string(response.totalVersions) + " version(s)";
                         }
                     } else {
-                        std::replace(normalizedPath.begin(), normalizedPath.end(), '\\', '/');
-                        while (normalizedPath.size() > 2 && normalizedPath[0] == '.' &&
-                               normalizedPath[1] == '/') {
-                            normalizedPath.erase(0, 2);
-                        }
+                        response.message = "File not found in index";
                     }
-                }
-            } catch (const std::exception& e) {
-                co_return yams::daemon::dispatch::makeErrorResponse(
-                    ErrorCode::InvalidArgument, "Invalid filepath: " + std::string(e.what()));
-            }
 
-            FileHistoryResponse response;
-            response.filepath = normalizedPath;
-
-            spdlog::info("[FileHistory] Collecting version history for: {}", normalizedPath);
-            auto historyEntriesRes =
-                metadata::collectDocumentVersionHistory(*appContext.metadataRepo, normalizedPath);
-            if (historyEntriesRes && historyEntriesRes.value().empty()) {
-                // Backward compatibility: callers that canonicalize bare logical names (e.g.
-                // added via --name doc.txt) against cwd send "<cwd>/doc.txt". Fall back ONLY to
-                // bare-name documents whose stored path has no directory component, avoiding
-                // cross-directory basename pollution.
-                const std::filesystem::path normFsPath(normalizedPath);
-                const auto filename = normFsPath.filename().string();
-                if (normFsPath.is_absolute() && !filename.empty() && filename != normalizedPath) {
-                    auto bareRes =
-                        metadata::collectDocumentVersionHistory(*appContext.metadataRepo, filename);
-                    if (bareRes && !bareRes.value().empty()) {
-                        std::vector<metadata::DocumentVersionEntry> bareOnly;
-                        for (auto& entry : bareRes.value()) {
-                            std::string stored = entry.document.filePath;
-                            std::replace(stored.begin(), stored.end(), '\\', '/');
-                            while (stored.size() > 2 && stored[0] == '.' && stored[1] == '/') {
-                                stored.erase(0, 2);
-                            }
-                            if (stored == filename) {
-                                bareOnly.push_back(std::move(entry));
-                            }
-                        }
-                        if (!bareOnly.empty()) {
-                            historyEntriesRes = std::move(bareOnly);
-                        }
-                    }
-                }
-            }
-            if (!historyEntriesRes || historyEntriesRes.value().empty()) {
-                spdlog::info("[FileHistory] No documents found for: {}", normalizedPath);
-                response.found = false;
-                response.message = "File not found in index";
-                co_return response;
-            }
-
-            auto matchingEntries = std::move(historyEntriesRes.value());
-            // collectDocumentVersionHistory returns ascending order; reverse so newest versions
-            // are kept first when capping at maxDocsToProcess.
-            std::reverse(matchingEntries.begin(), matchingEntries.end());
-
-            // Limit processing to prevent timeout on large result sets
-            const size_t maxDocsToProcess = 100;
-            size_t docsToProcess = std::min(matchingEntries.size(), maxDocsToProcess);
-
-            spdlog::info("[FileHistory] Processing {} matching documents (max {})",
-                         matchingEntries.size(), docsToProcess);
-
-            if (matchingEntries.size() > maxDocsToProcess) {
-                spdlog::warn("[FileHistory] Found {} documents, limiting to {} to prevent timeout",
-                             matchingEntries.size(), maxDocsToProcess);
-            }
-
-            bool anySnapshotMembership = false;
-            for (size_t idx = 0; idx < docsToProcess; ++idx) {
-                const auto& entry = matchingEntries[idx];
-                const auto& doc = entry.document;
-                spdlog::debug("[FileHistory] Processing doc {}/{}: id={}, path={}, version={}",
-                              idx + 1, docsToProcess, doc.id, doc.filePath, entry.version);
-
-                // Membership rows plus any legacy snapshot_id:<id> keys not yet backfilled.
-                auto snapshotsRes = appContext.metadataRepo->getDocumentSnapshots(doc.id);
-                if (!snapshotsRes) {
-                    spdlog::debug("[FileHistory] Failed to get snapshots for doc {}: {}", doc.id,
-                                  snapshotsRes.error().message);
-                    continue;
-                }
-
-                const auto docSeconds = std::chrono::duration_cast<std::chrono::seconds>(
-                                            doc.indexedTime.time_since_epoch())
-                                            .count();
-
-                if (snapshotsRes.value().empty()) {
-                    FileVersion fv;
-                    fv.snapshotId.clear();
-                    fv.hash = doc.sha256Hash;
-                    fv.size = static_cast<uint64_t>(std::max<int64_t>(doc.fileSize, 0));
-                    fv.indexedTimestamp = docSeconds;
-                    fv.version = entry.version;
-                    response.versions.push_back(std::move(fv));
-                    continue;
-                }
-
-                anySnapshotMembership = true;
-                std::unordered_map<std::string, int64_t> snapshotTimes;
-                std::vector<std::string> snapshotIds;
-                for (const auto& snap : snapshotsRes.value()) {
-                    snapshotTimes[snap.snapshotId] = snap.snapshotTimeMicros;
-                    snapshotIds.push_back(snap.snapshotId);
-                }
-
-                for (const auto& snapshotId : snapshotIds) {
-                    FileVersion fv;
-                    fv.snapshotId = snapshotId;
-                    fv.hash = doc.sha256Hash;
-                    fv.size = static_cast<uint64_t>(std::max<int64_t>(doc.fileSize, 0));
-                    fv.version = entry.version;
-
-                    int64_t snapshotMicros = 0;
-                    auto timeIt = snapshotTimes.find(snapshotId);
-                    if (timeIt == snapshotTimes.end()) {
-                        timeIt = snapshotTimes.find("");
-                    }
-                    if (timeIt != snapshotTimes.end()) {
-                        snapshotMicros = timeIt->second;
-                    }
-                    fv.indexedTimestamp =
-                        snapshotMicros > 0 ? (snapshotMicros / 1000000) : docSeconds;
-
-                    spdlog::debug("[FileHistory] Adding version: snapshot={}, hash={}, ver={}",
-                                  fv.snapshotId, fv.hash.substr(0, 8), fv.version);
-                    response.versions.push_back(std::move(fv));
-                }
-            }
-
-            response.found = !response.versions.empty();
-            response.totalVersions = static_cast<uint32_t>(response.versions.size());
-
-            if (response.found) {
-                // Sort deterministically by version descending, then timestamp descending.
-                std::sort(response.versions.begin(), response.versions.end(),
-                          [](const FileVersion& a, const FileVersion& b) {
-                              if (a.version != b.version) {
-                                  return a.version > b.version;
-                              }
-                              if (a.indexedTimestamp != b.indexedTimestamp) {
-                                  return a.indexedTimestamp > b.indexedTimestamp;
-                              }
-                              return a.hash > b.hash;
-                          });
-                if (matchingEntries.size() > maxDocsToProcess) {
-                    response.message = "Found " + std::to_string(matchingEntries.size()) +
-                                       " versions (showing first " + std::to_string(docsToProcess) +
-                                       ")";
-                } else if (anySnapshotMembership) {
-                    response.message = "Found " + std::to_string(response.totalVersions) +
-                                       " version(s) across snapshots";
-                } else {
-                    response.message =
-                        "Found " + std::to_string(response.totalVersions) + " version(s)";
-                }
-            } else {
-                response.message = "File not found in index";
-            }
-
-            spdlog::info("[FileHistory] Returning {} versions", response.totalVersions);
-            co_return response;
+                    spdlog::debug("[FileHistory] Returning {} versions", response.totalVersions);
+                    return response;
+                });
         });
 }
 

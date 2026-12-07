@@ -27,6 +27,7 @@
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/migration.h>
 #include <yams/search/search_engine.h>
+#include <yams/storage/corpus_stats.h>
 #include <yams/vector/vector_database.h>
 
 #include "tests/common/test_helpers_catch2.h"
@@ -3090,4 +3091,82 @@ mode = "error"
     }
 
     yams::config::clearSchemaProfilesCache();
+}
+
+TEST_CASE("DocumentService: KG-backed delete keeps MetadataRepository counters and caches in sync",
+          "[document-service][kg][delete][cache]") {
+    DocumentFixture fixture;
+
+    auto kgStoreRes = yams::metadata::makeSqliteKnowledgeGraphStore(*fixture.pool_);
+    REQUIRE(kgStoreRes.has_value());
+    std::shared_ptr<KnowledgeGraphStore> kgStore = std::move(kgStoreRes).value();
+    fixture.appContext_.kgStore = kgStore;
+    fixture.metadataRepo_->setKnowledgeGraphStore(kgStore);
+    fixture.documentService_ = makeDocumentService(fixture.appContext_);
+
+    // Prime counters (matches daemon startup) and populate CorpusStats / path caches.
+    fixture.metadataRepo_->initializeCounters();
+
+    const auto initialCountRes = fixture.metadataRepo_->getDocumentCount();
+    REQUIRE(initialCountRes.has_value());
+    const auto initialStatsRes = fixture.metadataRepo_->getCorpusStats();
+    REQUIRE(initialStatsRes.has_value());
+    const int64_t baseCount = initialCountRes.value();
+    const int64_t baseBytes = initialStatsRes.value().totalSizeBytes;
+
+    const std::string payloadA = "kg-cache-sync-document-alpha-payload";
+    const std::string payloadB = "kg-cache-sync-document-beta-payload-longer";
+
+    StoreDocumentRequest reqA;
+    reqA.name = "kg_sync/alpha.txt";
+    reqA.content = payloadA;
+    reqA.tags = {"alpha-tag"};
+    auto storedA = fixture.documentService_->store(reqA);
+    REQUIRE(storedA.has_value());
+
+    StoreDocumentRequest reqB;
+    reqB.name = "kg_sync/beta.txt";
+    reqB.content = payloadB;
+    reqB.tags = {"beta-tag"};
+    auto storedB = fixture.documentService_->store(reqB);
+    REQUIRE(storedB.has_value());
+
+    // Populate caches before deletion.
+    REQUIRE(
+        fixture.metadataRepo_->findDocumentByExactPath("kg_sync/alpha.txt").value().has_value());
+    auto statsBefore = fixture.metadataRepo_->getCorpusStats();
+    REQUIRE(statsBefore.has_value());
+    REQUIRE(statsBefore.value().docCount == baseCount + 2);
+    REQUIRE(fixture.metadataRepo_->getCachedDocumentCount() ==
+            static_cast<uint64_t>(baseCount + 2));
+    REQUIRE(statsBefore.value().totalSizeBytes ==
+            baseBytes + static_cast<int64_t>(payloadA.size() + payloadB.size()));
+
+    // Delete alpha.txt through DocumentService with active kgStore.
+    DeleteByNameRequest delReq;
+    delReq.name = "kg_sync/alpha.txt";
+    delReq.exactPathOnly = true;
+    delReq.force = true;
+    auto delRes = fixture.documentService_->deleteByName(delReq);
+    REQUIRE(delRes.has_value());
+    REQUIRE(delRes.value().errors.empty());
+    REQUIRE(delRes.value().deleted.size() == 1);
+    REQUIRE(delRes.value().deleted[0].deleted);
+
+    // Immediately verify DB count, cached counter, CorpusStats, and exact path lookup.
+    auto countAfter = fixture.metadataRepo_->getDocumentCount();
+    REQUIRE(countAfter.has_value());
+    CHECK(countAfter.value() == baseCount + 1);
+    CHECK(fixture.metadataRepo_->getCachedDocumentCount() == static_cast<uint64_t>(baseCount + 1));
+
+    auto statsAfter = fixture.metadataRepo_->getCorpusStats();
+    REQUIRE(statsAfter.has_value());
+    CHECK(statsAfter.value().docCount == baseCount + 1);
+    CHECK(statsAfter.value().totalSizeBytes == baseBytes + static_cast<int64_t>(payloadB.size()));
+    CHECK(statsAfter.value().docsWithTags == statsBefore.value().docsWithTags - 1);
+    CHECK(statsAfter.value().tagCount == statsBefore.value().tagCount - 1);
+
+    auto lookupAfter = fixture.metadataRepo_->findDocumentByExactPath("kg_sync/alpha.txt");
+    REQUIRE(lookupAfter.has_value());
+    CHECK_FALSE(lookupAfter.value().has_value());
 }

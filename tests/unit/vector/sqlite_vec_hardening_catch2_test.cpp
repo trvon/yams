@@ -9,6 +9,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "../../common/test_helpers_catch2.h"
+
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -193,6 +195,13 @@ struct HardeningFixture {
         sqlite3_finalize(stmt);
     }
 
+    // CI runs unit tests with vectors disabled and sqlite-vec init skipped. These cases
+    // exercise VectorDatabase and SqliteVecBackend directly, so clear vector-disable env vars.
+    yams::test::ScopedEnvVar disableVectors{"YAMS_DISABLE_VECTORS", std::nullopt};
+    yams::test::ScopedEnvVar disableVector{"YAMS_DISABLE_VECTOR", std::nullopt};
+    yams::test::ScopedEnvVar disableVectorDb{"YAMS_DISABLE_VECTOR_DB", std::nullopt};
+    yams::test::ScopedEnvVar skipVecInit{"YAMS_SQLITE_VEC_SKIP_INIT", std::nullopt};
+    yams::test::ScopedEnvVar inMemory{"YAMS_VDB_IN_MEMORY", std::nullopt};
     spdlog::level::level_enum prevLogLevel{spdlog::level::info};
     std::vector<std::string> tempFiles;
     static inline std::atomic<int> tempCounter{0};

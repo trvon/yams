@@ -7,13 +7,20 @@
 #include <yams/daemon/components/HostPressure.h>
 
 #include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/awaitable.hpp>
 #include <boost/asio/steady_timer.hpp>
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
+
+namespace yams::app::services {
+struct AppContext;
+} // namespace yams::app::services
 
 namespace yams::daemon {
 
@@ -55,6 +62,18 @@ public:
     /// document retention, scheduled auto-repair) is admitted by ResourceGovernor.
     static bool
     periodicMaintenanceAdmitted(DeferrableWork kind = DeferrableWork::RepairScan) noexcept;
+
+    /// Execute one bounded document-retention pass: checks `admitBatch` once for the initial
+    /// batch (reusing that admission for batch 0 so a ResourceGovernor starvation-guard forced
+    /// run is not consumed twice), selects up to `maxCandidatesPerTick` candidates once, and
+    /// deletes them in yielded slices of `batchSize`, re-checking `admitBatch` only between
+    /// subsequent batches and `stopFlag` before each deletion.
+    static boost::asio::awaitable<std::size_t>
+    runDocumentRetentionTick(const yams::app::services::AppContext& appCtx, std::size_t keepLatest,
+                             const boost::asio::any_io_executor& executor,
+                             const std::atomic<bool>& stopFlag,
+                             std::function<bool()> admitBatch = {}, std::size_t batchSize = 8,
+                             std::size_t maxCandidatesPerTick = 256);
 
     /**
      * @brief Dependency injection structure for BackgroundTaskManager.

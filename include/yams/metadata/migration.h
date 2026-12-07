@@ -317,6 +317,8 @@ private:
     static Migration convertDocumentsFtsToContentless();
     // Version 52: Add transparent Zstd content_blob + content_encoding columns to document_content.
     static Migration addCompressedDocumentContentColumns();
+    // Version 53: Add covering index on metadata(document_id, key, value) for CAS/lineage lookups.
+    static Migration addMetadataDocKeyValueIndex();
 };
 
 /**

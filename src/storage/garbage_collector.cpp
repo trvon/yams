@@ -704,6 +704,11 @@ Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
                 blocksRecorded++;
             }
 
+            // Record one live manifest reference for every valid manifest found on disk.
+            for (const auto& docHash : manifestedDocHashes) {
+                txn->incrementManifest(docHash + std::string(kManifestKeySuffix));
+            }
+
             auto commitResult = txn->commit();
             if (!commitResult) {
                 fs::remove(tempDbPath, rmEc);

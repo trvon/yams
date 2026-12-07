@@ -1,8 +1,11 @@
 #pragma once
 
+#include <cstddef>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 #include <yams/core/types.h>
 #include <yams/metadata/tree_builder.h>
@@ -41,6 +44,11 @@ struct TreeChange {
 };
 
 /**
+ * @brief Callback for loading child TreeNodes by content hash during recursive diffing
+ */
+using SubtreeLoader = std::function<Result<TreeNode>(std::string_view)>;
+
+/**
  * @brief Options for diff computation
  */
 struct DiffOptions {
@@ -48,6 +56,8 @@ struct DiffOptions {
     bool compareSubtrees = true;              ///< Use O(log n) subtree hash comparison
     bool includeUnchanged = false;            ///< Include unchanged entries in output
     std::vector<std::string> excludePatterns; ///< Glob patterns to exclude
+    SubtreeLoader subtreeLoader{};            ///< Optional loader for recursive subtree diffing
+    std::size_t maxDepth = 64;                ///< Maximum recursion depth when loading subtrees
 
     DiffOptions() = default;
 };
@@ -125,10 +135,21 @@ public:
 
 private:
     /**
-     * @brief Recursively compare two tree nodes
+     * @brief Recursively compare two tree nodes via O(N+M) sorted merge
      */
-    void diffTrees(const TreeNode& baseTree, const TreeNode& targetTree,
-                   const std::string& basePath, DiffResult& result, const DiffOptions& options);
+    Result<void> diffTrees(const TreeNode& baseTree, const TreeNode& targetTree,
+                           const std::string& basePath, DiffResult& result,
+                           const DiffOptions& options, std::size_t depth,
+                           std::unordered_set<std::string>& activeBaseHashes,
+                           std::unordered_set<std::string>& activeTargetHashes);
+
+    /**
+     * @brief Emit leaf changes for a purely added or deleted directory subtree
+     */
+    Result<void> collectSubtreeEntries(const TreeEntry& dirEntry, const std::string& fullPath,
+                                       ChangeType changeType, DiffResult& result,
+                                       const DiffOptions& options, std::size_t depth,
+                                       std::unordered_set<std::string>& activeHashes);
 
     /**
      * @brief Detect renames by matching hashes

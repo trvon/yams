@@ -3634,7 +3634,7 @@ public:
         }
 
         Database& db = **conn_;
-        auto edgeStmtResult = db.prepare(R"(
+        auto edgeStmtResult = db.prepareCached(R"(
             DELETE FROM kg_edges
             WHERE CASE WHEN json_valid(properties)
                        THEN json_extract(properties, '$.source_file') END = ?
@@ -3643,15 +3643,15 @@ public:
         if (!edgeStmtResult) {
             return edgeStmtResult.error();
         }
-        auto edgeStmt = std::exchange(edgeStmtResult.value(), Statement{});
+        auto edgeStmt = std::move(edgeStmtResult).value();
 
-        auto docNodeStmtResult = db.prepare("DELETE FROM kg_nodes WHERE node_key = ?");
+        auto docNodeStmtResult = db.prepareCached("DELETE FROM kg_nodes WHERE node_key = ?");
         if (!docNodeStmtResult) {
             return docNodeStmtResult.error();
         }
-        auto docNodeStmt = std::exchange(docNodeStmtResult.value(), Statement{});
+        auto docNodeStmt = std::move(docNodeStmtResult).value();
 
-        auto hashNodeStmtResult = db.prepare(R"(
+        auto hashNodeStmtResult = db.prepareCached(R"(
             DELETE FROM kg_nodes
             WHERE CASE WHEN json_valid(properties)
                        THEN json_extract(properties, '$.document_hash') END = ?
@@ -3660,9 +3660,9 @@ public:
         if (!hashNodeStmtResult) {
             return hashNodeStmtResult.error();
         }
-        auto hashNodeStmt = std::exchange(hashNodeStmtResult.value(), Statement{});
+        auto hashNodeStmt = std::move(hashNodeStmtResult).value();
 
-        auto pathNodeStmtResult = db.prepare(R"(
+        auto pathNodeStmtResult = db.prepareCached(R"(
             DELETE FROM kg_nodes
             WHERE (CASE WHEN json_valid(properties)
                        THEN json_extract(properties, '$.file_path') END = ?
@@ -3673,13 +3673,13 @@ public:
         if (!pathNodeStmtResult) {
             return pathNodeStmtResult.error();
         }
-        auto pathNodeStmt = std::exchange(pathNodeStmtResult.value(), Statement{});
+        auto pathNodeStmt = std::move(pathNodeStmtResult).value();
 
-        auto documentStmtResult = db.prepare("DELETE FROM documents WHERE id = ?");
+        auto documentStmtResult = db.prepareCached("DELETE FROM documents WHERE id = ?");
         if (!documentStmtResult) {
             return documentStmtResult.error();
         }
-        auto documentStmt = std::exchange(documentStmtResult.value(), Statement{});
+        auto documentStmt = std::move(documentStmtResult).value();
 
         const auto executeDelete = [&](Statement& stmt,
                                        const auto& bindValues) -> Result<std::int64_t> {
@@ -3710,7 +3710,7 @@ public:
         for (const auto& target : targets) {
             if (!target.sourceFile.empty()) {
                 auto deletedEdges = executeDelete(
-                    edgeStmt, [&](Statement& stmt) { return stmt.bind(1, target.sourceFile); });
+                    *edgeStmt, [&](Statement& stmt) { return stmt.bind(1, target.sourceFile); });
                 if (!deletedEdges) {
                     return deletedEdges.error();
                 }
@@ -3722,7 +3722,7 @@ public:
             if (!target.documentHash.empty()) {
                 const std::string docNodeKey = "doc:" + target.documentHash;
                 auto deletedDocNode = executeDelete(
-                    docNodeStmt, [&](Statement& stmt) { return stmt.bind(1, docNodeKey); });
+                    *docNodeStmt, [&](Statement& stmt) { return stmt.bind(1, docNodeKey); });
                 if (!deletedDocNode) {
                     return deletedDocNode.error();
                 }
@@ -3730,7 +3730,7 @@ public:
                     return added.error();
                 }
 
-                auto deletedHashNodes = executeDelete(hashNodeStmt, [&](Statement& stmt) {
+                auto deletedHashNodes = executeDelete(*hashNodeStmt, [&](Statement& stmt) {
                     return stmt.bind(1, target.documentHash);
                 });
                 if (!deletedHashNodes) {
@@ -3743,7 +3743,7 @@ public:
             }
 
             if (!target.sourceFile.empty()) {
-                auto deletedPathNodes = executeDelete(pathNodeStmt, [&](Statement& stmt) {
+                auto deletedPathNodes = executeDelete(*pathNodeStmt, [&](Statement& stmt) {
                     auto firstBind = stmt.bind(1, target.sourceFile);
                     if (!firstBind) {
                         return firstBind;
@@ -3760,8 +3760,9 @@ public:
             }
 
             if (target.documentId != 0) {
-                auto deletedDocument = executeDelete(
-                    documentStmt, [&](Statement& stmt) { return stmt.bind(1, target.documentId); });
+                auto deletedDocument = executeDelete(*documentStmt, [&](Statement& stmt) {
+                    return stmt.bind(1, target.documentId);
+                });
                 if (!deletedDocument) {
                     return deletedDocument.error();
                 }

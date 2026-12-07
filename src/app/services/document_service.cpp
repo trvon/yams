@@ -1228,6 +1228,12 @@ private:
         }
 
         if (ctx_.kgStore) {
+            // Capture MetadataRepository counters/tags before removeFromIndex and
+            // deleteDocumentGraphData remove the FTS, metadata, embedding, and document rows.
+            std::optional<metadata::MetadataRepository::ExternalDocumentDeleteSnapshot> deleteSnap;
+            if (ctx_.metadataRepo) {
+                deleteSnap = ctx_.metadataRepo->snapshotDocumentForExternalDelete(doc.id);
+            }
             // documents_fts is a contentless_delete=1 FTS5 virtual table and does not cascade
             // when deleteDocumentGraphData runs DELETE FROM documents WHERE id = ?.
             (void)ctx_.metadataRepo->removeFromIndex(doc.id);
@@ -1240,6 +1246,13 @@ private:
                 r.error =
                     "Failed to delete metadata and graph data: " + cleanupResult.error().message;
                 return false;
+            }
+            if (ctx_.metadataRepo) {
+                if (cleanupResult.value().documentsDeleted > 0 && deleteSnap) {
+                    ctx_.metadataRepo->notifyDocumentDeleted(*deleteSnap, doc.filePath);
+                } else {
+                    ctx_.metadataRepo->signalCorpusStatsStale();
+                }
             }
         } else {
             auto metaResult = ctx_.metadataRepo->deleteDocument(doc.id);
@@ -4063,20 +4076,42 @@ public:
 
         DeleteByNameResponse response;
         response.dryRun = req.dryRun;
+        if (candidates.value().empty()) {
+            return response;
+        }
+
+        // An older canonical version can still be current content at another location.
+        // Batch-query live path references once instead of issuing an N+1 query per candidate.
+        std::unordered_set<int64_t> referencedIds;
+        if (ctx_.metadataRepo->supportsDocumentPaths()) {
+            std::vector<int64_t> candidateIds;
+            candidateIds.reserve(candidates.value().size());
+            for (const auto& candidate : candidates.value()) {
+                candidateIds.push_back(candidate.document.id);
+            }
+            auto referencedRes = ctx_.metadataRepo->getReferencedDocumentIds(candidateIds);
+            if (!referencedRes) {
+                return referencedRes.error();
+            }
+            referencedIds = std::move(referencedRes).value();
+        }
+
+        const std::size_t checkInterval = req.batchSize > 0 ? req.batchSize : std::size_t{8};
+        std::size_t attempted = 0;
+
         DeleteByNameRequest deleteRequest;
         deleteRequest.dryRun = req.dryRun;
         deleteRequest.force = true;
         for (const auto& candidate : candidates.value()) {
-            // An older canonical version can still be current content at another location.
-            // Exclude it in both preview and apply before removing any CAS bytes.
-            if (ctx_.metadataRepo->supportsDocumentPaths()) {
-                auto references =
-                    ctx_.metadataRepo->getDocumentPathReferences(candidate.document.id);
-                if (!references) {
-                    return references.error();
-                }
-                if (!references.value().empty()) {
-                    continue;
+            if (!referencedIds.empty() && referencedIds.contains(candidate.document.id)) {
+                continue;
+            }
+            if (req.maxDeletions > 0 && attempted >= req.maxDeletions) {
+                break;
+            }
+            if (req.shouldContinue && (attempted == 0 || attempted % checkInterval == 0)) {
+                if (!req.shouldContinue()) {
+                    break;
                 }
             }
             DeleteTarget target;
@@ -4087,6 +4122,7 @@ public:
             // Retention selects historical content, not the current head at its former path.
             deleteRequest.hash = target.hash;
             executeDeleteTarget(deleteRequest, target, response);
+            ++attempted;
         }
         response.count = response.deleted.size() + response.errors.size();
         return response;

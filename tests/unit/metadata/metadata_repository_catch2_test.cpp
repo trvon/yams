@@ -6818,6 +6818,21 @@ TEST_CASE("Migration v52: transparent Zstd document_content compression, preview
                                    [](const Migration& m) { return m.version == 52; });
             REQUIRE(it != allMigrations.end());
             REQUIRE(it->upFunc(db).has_value());
+
+            // Upgrade from v52 to v53 creates covering index idx_metadata_doc_key_value and is
+            // idempotent.
+            REQUIRE(mm.migrateTo(53).has_value());
+            auto idxStmt = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND "
+                                      "name='idx_metadata_doc_key_value'");
+            REQUIRE(idxStmt.has_value());
+            auto hasIdx = idxStmt.value().step();
+            REQUIRE(hasIdx.has_value());
+            CHECK(hasIdx.value() == true);
+
+            auto it53 = std::find_if(allMigrations.begin(), allMigrations.end(),
+                                     [](const Migration& m) { return m.version == 53; });
+            REQUIRE(it53 != allMigrations.end());
+            REQUIRE(db.execute(it53->upSQL).has_value());
         }
 
         yams::test::remove_sqlite_artifacts(dbPath);
