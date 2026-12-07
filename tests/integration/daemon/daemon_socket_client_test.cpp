@@ -2549,46 +2549,58 @@ TEST_CASE("Daemon client list reactive wait wakes on mutation, times out, and dr
         DaemonHarness harness;
         requireStarted(harness);
 
-        // Open a raw client socket, send a long-wait ListRequest frame, wait until parked,
-        // then abruptly close the socket and verify the server releases the waiter slot promptly.
-        auto sockPath = harness.socketPath();
-        boost::asio::io_context ioc;
-        boost::asio::local::stream_protocol::socket rawSock(ioc);
-        const auto ep = boost::asio::local::stream_protocol::endpoint(sockPath.string());
-        REQUIRE(waitUntil(
-            [&]() {
-                boost::system::error_code connEc;
-                if (rawSock.is_open()) {
-                    boost::system::error_code closeEc;
-                    rawSock.close(closeEc);
-                }
-                rawSock.connect(ep, connEc);
-                return !connEc;
-            },
-            3000ms));
+        auto verifyDisconnectReleasesWaiter = [&](const std::filesystem::path& targetSock) {
+            boost::asio::io_context ioc;
+            boost::asio::local::stream_protocol::socket rawSock(ioc);
+            const auto ep = boost::asio::local::stream_protocol::endpoint(targetSock.string());
 
-        ListRequest waitReq;
-        waitReq.limit = 10;
-        waitReq.waitTimeoutMs = 30000;
-        Message msg{};
-        msg.requestId = 424242;
-        msg.expectsStreamingResponse = true;
-        msg.payload = Request{waitReq};
-        MessageFramer framer;
-        auto framed = framer.frame_message(msg);
-        REQUIRE(framed.has_value());
-        boost::asio::write(rawSock, boost::asio::buffer(framed.value()));
+            ListRequest waitReq;
+            waitReq.limit = 10;
+            waitReq.waitTimeoutMs = 30000;
+            Message msg{};
+            msg.requestId = 424242;
+            msg.expectsStreamingResponse = true;
+            msg.payload = Request{waitReq};
+            MessageFramer framer;
+            auto framed = framer.frame_message(msg);
+            REQUIRE(framed.has_value());
 
-        REQUIRE(
-            waitUntil([&]() { return harness.daemon()->activeListWaiterCount() == 1; }, 4000ms));
+            REQUIRE(waitUntil(
+                [&]() {
+                    boost::system::error_code connEc;
+                    if (rawSock.is_open()) {
+                        boost::system::error_code closeEc;
+                        rawSock.close(closeEc);
+                    }
+                    rawSock.connect(ep, connEc);
+                    if (connEc) {
+                        return false;
+                    }
+                    boost::system::error_code writeEc;
+                    boost::asio::write(rawSock, boost::asio::buffer(framed.value()), writeEc);
+                    return !writeEc;
+                },
+                4000ms));
 
-        boost::system::error_code ec;
-        rawSock.close(ec);
+            REQUIRE(waitUntil([&]() { return harness.daemon()->activeListWaiterCount() == 1; },
+                              4000ms));
 
-        const auto dropStart = std::chrono::steady_clock::now();
-        REQUIRE(
-            waitUntil([&]() { return harness.daemon()->activeListWaiterCount() == 0; }, 4000ms));
-        CHECK((std::chrono::steady_clock::now() - dropStart) < 3000ms);
+            boost::system::error_code ec;
+            rawSock.close(ec);
+
+            const auto dropStart = std::chrono::steady_clock::now();
+            REQUIRE(waitUntil([&]() { return harness.daemon()->activeListWaiterCount() == 0; },
+                              4000ms));
+            CHECK((std::chrono::steady_clock::now() - dropStart) < 3000ms);
+        };
+
+        // Main multiplexed socket (enable_multiplexing = true)
+        verifyDisconnectReleasesWaiter(harness.socketPath());
+
+        // Proxy sequential socket (enable_multiplexing = false)
+        const auto mainSock = harness.socketPath();
+        const auto proxySock = mainSock.parent_path() / (mainSock.stem().string() + ".proxy.sock");
+        verifyDisconnectReleasesWaiter(proxySock);
     }
 
     SECTION("daemon stop cancels and drains parked list waiter promptly") {

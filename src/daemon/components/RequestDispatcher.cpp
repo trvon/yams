@@ -335,7 +335,7 @@ struct RequestDispatcher::ListWaitHub
         }
     }
 
-    void shutdown() {
+    bool shutdown(std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
         std::vector<std::shared_ptr<Waiter>> toWake;
         std::shared_ptr<metadata::IMetadataRepository> repo;
         uint64_t listenerId = 0;
@@ -359,11 +359,16 @@ struct RequestDispatcher::ListWaitHub
                 }
             });
         }
-        // Bounded checked drain: wait until active waitForListChange coroutines unwind so
-        // shutdownIpcLayer() does not destroy IOCoordinator while detached waiters are still
-        // resuming out of waitForListChange.
+        // Bounded checked drain: wait until active waitForListChange coroutines unwind.
+        // Callers observe the return value so shutdown can re-verify after IPC teardown.
         std::unique_lock<std::mutex> lock(mutex_);
-        drainCv_.wait_for(lock, std::chrono::seconds(2), [this]() { return activeCalls_ == 0; });
+        const bool drained =
+            drainCv_.wait_for(lock, timeout, [this]() { return activeCalls_ == 0; });
+        if (!drained) {
+            spdlog::warn("ListWaitHub::shutdown timed out after {}ms with {} active wait call(s)",
+                         timeout.count(), activeCalls_);
+        }
+        return drained;
     }
 };
 
@@ -378,13 +383,11 @@ RequestDispatcher::RequestDispatcher(IDaemonLifecycle* lifecycle, ServiceManager
       etagEpoch_(makeDispatcherEtagEpoch()), listWaitHub_(std::make_shared<ListWaitHub>()) {}
 
 RequestDispatcher::~RequestDispatcher() {
-    cancelPendingWaits();
+    (void)cancelPendingWaits();
 }
 
-void RequestDispatcher::cancelPendingWaits() {
-    if (listWaitHub_) {
-        listWaitHub_->shutdown();
-    }
+bool RequestDispatcher::cancelPendingWaits(std::chrono::milliseconds timeout) {
+    return listWaitHub_ ? listWaitHub_->shutdown(timeout) : true;
 }
 
 std::size_t RequestDispatcher::activeListWaiterCount() const {
@@ -395,13 +398,15 @@ boost::asio::awaitable<RequestDispatcher::ListWaitOutcome>
 RequestDispatcher::waitForListChange(const std::shared_ptr<metadata::IMetadataRepository>& metaRepo,
                                      uint64_t baselineSeq, uint32_t waitTimeoutMs,
                                      const std::shared_ptr<RequestContext>& requestContext) {
-    if (!metaRepo || !listWaitHub_ || waitTimeoutMs == 0) {
+    auto hub = listWaitHub_;
+    auto* svcMgr = serviceManager_;
+    if (!metaRepo || !hub || waitTimeoutMs == 0) {
         co_return ListWaitOutcome::TimedOut;
     }
     if (requestContext && requestContext->canceled.load(std::memory_order_acquire)) {
         co_return ListWaitOutcome::Canceled;
     }
-    if (!listWaitHub_->tryBeginCall()) {
+    if (!hub->tryBeginCall()) {
         co_return ListWaitOutcome::ShuttingDown;
     }
     struct ActiveCallGuard {
@@ -411,7 +416,7 @@ RequestDispatcher::waitForListChange(const std::shared_ptr<metadata::IMetadataRe
                 hub->endCall();
             }
         }
-    } activeCallGuard{listWaitHub_};
+    } activeCallGuard{hub};
 
     if (!ResourceGovernor::instance().canAdmitWork()) {
         co_return ListWaitOutcome::Busy;
@@ -421,15 +426,18 @@ RequestDispatcher::waitForListChange(const std::shared_ptr<metadata::IMetadataRe
     const uint32_t clampedMs = std::min(waitTimeoutMs, kMaxWaitMs);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(clampedMs);
 
-    listWaitHub_->ensureListener(metaRepo);
+    hub->ensureListener(metaRepo);
     auto callerExec = co_await boost::asio::this_coro::executor;
 
-    auto fetchSeq = [&]() -> boost::asio::awaitable<uint64_t> {
+    auto fetchSeq = [hub, svcMgr, metaRepo, baselineSeq]() -> boost::asio::awaitable<uint64_t> {
         if (auto fastSeq = metaRepo->tryGetChangeSequence(); fastSeq.has_value()) {
             co_return *fastSeq;
         }
+        if (hub->isShuttingDown() || !svcMgr) {
+            co_return baselineSeq;
+        }
         auto seqRes = co_await yams::daemon::dispatch::offload_to_worker(
-            serviceManager_, "documents.list.wait_seq",
+            svcMgr, "documents.list.wait_seq",
             [metaRepo]() -> Result<uint64_t> { return metaRepo->getChangeSequence(); });
         if (seqRes) {
             co_return seqRes.value();
@@ -438,7 +446,7 @@ RequestDispatcher::waitForListChange(const std::shared_ptr<metadata::IMetadataRe
     };
 
     for (;;) {
-        if (listWaitHub_->isShuttingDown()) {
+        if (hub->isShuttingDown()) {
             co_return ListWaitOutcome::ShuttingDown;
         }
         if (requestContext && requestContext->canceled.load(std::memory_order_acquire)) {
@@ -485,8 +493,8 @@ RequestDispatcher::waitForListChange(const std::shared_ptr<metadata::IMetadataRe
 
         auto strand = boost::asio::make_strand(callerExec);
         auto waiter = std::make_shared<ListWaitHub::Waiter>(strand, baselineSeq);
-        if (!listWaitHub_->registerWaiter(waiter)) {
-            if (listWaitHub_->isShuttingDown()) {
+        if (!hub->registerWaiter(waiter)) {
+            if (hub->isShuttingDown()) {
                 co_return ListWaitOutcome::ShuttingDown;
             }
             co_return ListWaitOutcome::Busy;
@@ -518,13 +526,13 @@ RequestDispatcher::waitForListChange(const std::shared_ptr<metadata::IMetadataRe
                     hub->unregisterWaiter(waiter.get());
                 }
             }
-        } cleanup{listWaitHub_, waiter, requestContext};
+        } cleanup{hub, waiter, requestContext};
 
         // Lost-wakeup guard: re-check sequence after registering in hub.
         if (co_await fetchSeq() > baselineSeq) {
             co_return ListWaitOutcome::Changed;
         }
-        if (listWaitHub_->isShuttingDown()) {
+        if (hub->isShuttingDown()) {
             co_return ListWaitOutcome::ShuttingDown;
         }
         if (requestContext && requestContext->canceled.load(std::memory_order_acquire)) {

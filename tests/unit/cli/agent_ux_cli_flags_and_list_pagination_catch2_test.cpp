@@ -844,4 +844,16 @@ TEST_CASE("ListCommand JSON metadata default, --include-metadata, --no-truncate,
         INFO(badOut);
         CHECK(badRc != 0);
     }
+
+    SECTION("--wait rejects 0 while omitting --wait remains valid") {
+        const auto [zeroRc, zeroOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "--wait", "0"});
+        INFO(zeroOut);
+        CHECK(zeroRc != 0);
+
+        const auto [okRc, okOut] =
+            runCli({"yams", "--data-dir", ws.dataDir.string(), "list", "--format", "json"});
+        INFO(okOut);
+        CHECK(okRc == 0);
+    }
 }

@@ -841,16 +841,94 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                             }
                         }
                     } else {
-                        struct CompletionMark {
+                        std::shared_ptr<RequestContext> requestContext;
+                        {
+                            std::lock_guard<std::mutex> lk(ctx_mtx_);
+                            requestContext = std::make_shared<RequestContext>();
+                            requestContext->start = std::chrono::steady_clock::now();
+                            contexts_[message.requestId] = requestContext;
+                            RequestContextRegistry::instance().register_context(message.requestId,
+                                                                                requestContext);
+                        }
+                        auto routed_request = std::move(*request_ptr);
+                        if (auto* searchRequest = std::get_if<SearchRequest>(&routed_request)) {
+                            searchRequest->cancellationSignal =
+                                std::shared_ptr<const std::atomic<bool>>(requestContext,
+                                                                         &requestContext->canceled);
+                        } else if (auto* listRequest = std::get_if<ListRequest>(&routed_request)) {
+                            listRequest->requestContext = requestContext;
+                        }
+
+                        auto watchDone = std::make_shared<std::atomic<bool>>(false);
+                        auto watchFired = std::make_shared<std::atomic<bool>>(false);
+                        bool watchArmed = false;
+                        if (auto* listRequest = std::get_if<ListRequest>(&routed_request);
+                            listRequest && listRequest->waitTimeoutMs > 0) {
+                            watchArmed = true;
+                            std::weak_ptr<boost::asio::local::stream_protocol::socket> weakSock =
+                                sock;
+                            sock->async_wait(boost::asio::socket_base::wait_read,
+                                             [weakSock, requestContext, watchDone,
+                                              watchFired](const boost::system::error_code& ec) {
+                                                 watchFired->store(true, std::memory_order_release);
+                                                 if (watchDone->load(std::memory_order_acquire) ||
+                                                     ec == boost::asio::error::operation_aborted) {
+                                                     return;
+                                                 }
+                                                 if (ec) {
+                                                     requestContext->cancel();
+                                                     return;
+                                                 }
+                                                 if (auto s = weakSock.lock()) {
+                                                     boost::system::error_code availEc;
+                                                     const std::size_t avail =
+                                                         s->available(availEc);
+                                                     if (availEc || avail == 0) {
+                                                         requestContext->cancel();
+                                                     }
+                                                 }
+                                             });
+                        }
+
+                        struct SequentialCleanup {
+                            RequestHandler* self;
+                            uint64_t req_id;
+                            std::shared_ptr<boost::asio::local::stream_protocol::socket> sock;
+                            std::shared_ptr<std::atomic<bool>> watchDone;
+                            std::shared_ptr<std::atomic<bool>> watchFired;
+                            bool watchArmed;
                             std::shared_ptr<std::atomic<size_t>> completed_requests;
-                            ~CompletionMark() {
+                            ~SequentialCleanup() {
+                                if (watchArmed && watchDone) {
+                                    watchDone->store(true, std::memory_order_release);
+                                    if (sock && sock->is_open() &&
+                                        (!watchFired ||
+                                         !watchFired->load(std::memory_order_acquire))) {
+                                        boost::system::error_code cancelEc;
+                                        sock->cancel(cancelEc);
+                                    }
+                                }
+                                if (self) {
+                                    {
+                                        std::lock_guard<std::mutex> lk(self->ctx_mtx_);
+                                        auto it = self->contexts_.find(req_id);
+                                        if (it != self->contexts_.end()) {
+                                            it->second->completed.store(true,
+                                                                        std::memory_order_relaxed);
+                                            self->contexts_.erase(it);
+                                        }
+                                    }
+                                    RequestContextRegistry::instance().deregister_context(req_id);
+                                }
                                 if (completed_requests) {
                                     completed_requests->fetch_add(1, std::memory_order_release);
                                 }
                             }
-                        } completion_mark{completed_requests};
+                        } cleanup{this,       message.requestId, sock, watchDone, watchFired,
+                                  watchArmed, completed_requests};
+
                         auto handle_result = co_await handle_streaming_request(
-                            *sock, *request_ptr, message.requestId, &fsm,
+                            *sock, routed_request, message.requestId, &fsm,
                             message.expectsStreamingResponse);
                         if (!handle_result) {
                             // Downgrade common client-initiated close errors to debug to avoid

@@ -193,7 +193,7 @@ public:
                         "Return unchanged if index change_seq has not advanced past this cursor");
         cmd->add_option("--wait", waitSeconds_,
                         "Block up to N seconds (1-60) waiting for an index change before listing")
-            ->check(CLI::Range(0, 60));
+            ->check(CLI::Range(1, 60));
 
         // Snapshot operations (Task 043-05b)
         cmd->add_flag("--snapshots", listSnapshots_, "List all available snapshots");

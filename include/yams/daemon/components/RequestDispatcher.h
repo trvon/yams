@@ -104,7 +104,8 @@ public:
     ~RequestDispatcher();
 
     // Wake and cancel any parked reactive list waiters (e.g. during daemon shutdown).
-    void cancelPendingWaits();
+    // Returns true if all active wait calls drained within timeout, false if any remain active.
+    bool cancelPendingWaits(std::chrono::milliseconds timeout = std::chrono::seconds(2));
     // Current count of active parked reactive list waiters (for diagnostics & tests).
     std::size_t activeListWaiterCount() const;
 
