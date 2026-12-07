@@ -73,6 +73,7 @@ struct RerankStageRequest {
     std::shared_ptr<metadata::MetadataRepository> metadataRepo{};
     std::shared_ptr<const simeon::StaticEmbedding> staticEmbedding{};
     SimeonLexicalBackend* simeonLexical{nullptr};
+    bool simeonLexicalFused{false};
     CrossRerankScorerFn crossReranker{};
     std::string_view crossRerankScoringMode{};
     const std::vector<SearchResult>* graphlessPostFusionSnapshot{nullptr};

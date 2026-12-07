@@ -1045,6 +1045,12 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
         }
     }
 
+    const bool simeonLexicalFused =
+        workingConfig.simeonTextWeight > 0.0f &&
+        std::any_of(allComponentResults.begin(), allComponentResults.end(),
+                    [](const ComponentResult& comp) {
+                        return comp.source == ComponentResult::Source::SimeonText;
+                    });
     const detail::SearchRerankPipelinePlan rerankPlan = detail::buildSearchRerankPipelinePlan(
         workingConfig, response.results.size(), kgScorer_ != nullptr);
     auto rerankOutcome = detail::runSearchRerankStage(detail::RerankStageRequest{
@@ -1058,6 +1064,7 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
         .metadataRepo = metadataRepo_,
         .staticEmbedding = staticEmbedding_,
         .simeonLexical = simeonLexical_.get(),
+        .simeonLexicalFused = simeonLexicalFused,
         .crossReranker = crossReranker_,
         .crossRerankScoringMode = crossRerankScoringMode_,
         .graphlessPostFusionSnapshot = &graphlessPostFusionSnapshot,

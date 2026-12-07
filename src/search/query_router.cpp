@@ -125,13 +125,17 @@ std::optional<RouteMatch<QueryIntent>> IntentRouteFamily::classify(std::string_v
 std::optional<RouteMatch<QueryCommunity>> CommunityRouteFamily::classify(std::string_view query,
                                                                          const Context& context) {
     if (context.intent == QueryIntent::Code || context.intent == QueryIntent::Path) {
-        if (!context.routeContext.corpusUsesCodeProfile) {
-            return RouteMatch<QueryCommunity>{QueryCommunity::Code, 0.98f, "code_or_path_intent"};
+        if (isShortQueryBudgeted(context.intent, query)) {
+            if (!context.routeContext.corpusUsesCodeProfile) {
+                return RouteMatch<QueryCommunity>{QueryCommunity::Code, 0.98f,
+                                                  "code_or_path_intent"};
+            }
+            return std::nullopt;
         }
-        return std::nullopt;
-    }
-
-    if (context.intent != QueryIntent::Prose && context.intent != QueryIntent::Mixed) {
+        // Prose-length queries containing a CamelCase token or slash (e.g., biomedical claims
+        // with "mRNAs" or "Fz/PCP") fall through to prose community checks below instead of
+        // forcing a Code community override.
+    } else if (context.intent != QueryIntent::Prose && context.intent != QueryIntent::Mixed) {
         return std::nullopt;
     }
 

@@ -1482,52 +1482,285 @@ Result<void> MetadataRepository::updateDocument(const DocumentInfo& info) {
     bool shouldRefreshPathDepthMax = false;
     uint64_t recomputedPathDepthMax = 0;
     std::string priorFilePath;
+    std::string priorNormalizedPath;
+    std::string nextNormalizedPath;
+    bool updated = false;
 
     auto result = executeQuery<void>([&](Database& db) -> Result<void> {
+        shouldRefreshPathDepthMax = false;
+        recomputedPathDepthMax = 0;
+        priorFilePath.clear();
+        priorNormalizedPath.clear();
+        nextNormalizedPath.clear();
+        updated = false;
+
         int64_t priorFileSize = info.fileSize;
         std::string priorExtension = info.fileExtension;
         int priorPathDepth = info.pathDepth;
         bool priorContentExtracted = info.contentExtracted;
+        int effectivePathDepth = info.pathDepth;
 
-        auto priorStmt = db.prepareCached(
-            "SELECT file_size, file_extension, path_depth, content_extracted, file_path "
-            "FROM documents WHERE id = ?");
-        if (priorStmt) {
-            auto& stmt = *priorStmt.value();
-            YAMS_TRY(stmt.bind(1, info.id));
-            if (auto stepRes = stmt.step(); stepRes && stepRes.value()) {
-                priorFileSize = stmt.getInt64(0);
-                priorExtension = stmt.getString(1);
-                priorPathDepth = stmt.getInt(2);
-                priorContentExtracted = stmt.getInt(3) != 0;
-                priorFilePath = stmt.getString(4);
+        // Keep retry ownership at executeQueryOnPool and reserve the write lock up front so
+        // the SELECT -> UPDATE sequence cannot fail on a WAL read-to-write lock upgrade.
+        YAMS_TRY(beginTransaction(db));
+        repository::ScopedRollbackGuard rollbackGuard(db);
+
+        bool hasPrior = false;
+        {
+            YAMS_TRY_UNWRAP(
+                priorStmt,
+                db.prepareCached(
+                    "SELECT file_size, file_extension, path_depth, content_extracted, file_path "
+                    "FROM documents WHERE id = ?"));
+            YAMS_TRY(priorStmt->bind(1, info.id));
+            YAMS_TRY_UNWRAP(stepped, priorStmt->step());
+            hasPrior = stepped;
+            if (hasPrior) {
+                priorFileSize = priorStmt->getInt64(0);
+                priorExtension = priorStmt->getString(1);
+                priorPathDepth = priorStmt->getInt(2);
+                priorContentExtracted = priorStmt->getInt(3) != 0;
+                priorFilePath = priorStmt->getString(4);
             }
         }
 
-        // Use prepareCached for better performance on repeated updates
-        YAMS_TRY_UNWRAP(cachedStmt, db.prepareCached(R"(
-            UPDATE documents SET
-                file_path = ?, file_name = ?, file_extension = ?,
-                file_size = ?, sha256_hash = ?, mime_type = ?,
-                created_time = ?, modified_time = ?, indexed_time = ?,
-                content_extracted = ?, extraction_status = ?,
-                extraction_error = ?, repair_status = ?, repair_attempted_at = ?,
-                repair_attempts = ?, path_prefix = ?, reverse_path = ?,
-                path_hash = ?, parent_hash = ?, path_depth = ?
-            WHERE id = ?
-        )"));
+        if (!hasPrior) {
+            YAMS_TRY(commitOrRollback(db));
+            rollbackGuard.dismiss();
+            return Result<void>();
+        }
 
-        auto& stmt = *cachedStmt;
-        YAMS_TRY(stmt.bindAll(
-            info.filePath, info.fileName, info.fileExtension, info.fileSize, info.sha256Hash,
-            info.mimeType, info.createdTime, info.modifiedTime, info.indexedTime,
-            info.contentExtracted ? 1 : 0, ExtractionStatusUtils::toString(info.extractionStatus),
-            info.extractionError, RepairStatusUtils::toString(info.repairStatus),
-            info.repairAttemptedAt, info.repairAttempts, info.pathPrefix, info.reversePath,
-            info.pathHash, info.parentHash, info.pathDepth, info.id));
+        const auto priorDerived = computePathDerivedValues(priorFilePath);
+        const auto nextDerived = computePathDerivedValues(info.filePath);
+        priorNormalizedPath = priorDerived.normalizedPath;
+        nextNormalizedPath = nextDerived.normalizedPath;
+        const bool isUriPath = info.filePath.find("://") != std::string::npos;
+        const bool normalizeFilePath =
+            !isUriPath && !nextDerived.normalizedPath.empty() && info.filePath != priorFilePath;
+        const std::string& effectiveFilePath =
+            normalizeFilePath ? nextDerived.normalizedPath : info.filePath;
+        const bool pathRenamed = !priorDerived.normalizedPath.empty() &&
+                                 priorDerived.normalizedPath != nextDerived.normalizedPath;
+        const bool pathNormalizedChanged = effectiveFilePath != info.filePath;
+        const bool recomputeDerived =
+            pathNormalizedChanged ||
+            (pathRenamed && (info.pathHash.empty() || info.pathHash == priorDerived.pathHash));
 
-        YAMS_TRY(stmt.execute());
-        if (db.changes() > 0) {
+        const std::string& effectivePathPrefix =
+            recomputeDerived ? nextDerived.pathPrefix : info.pathPrefix;
+        const std::string& effectiveReversePath =
+            recomputeDerived ? nextDerived.reversePath : info.reversePath;
+        const std::string& effectivePathHash =
+            recomputeDerived ? nextDerived.pathHash : info.pathHash;
+        const std::string& effectiveParentHash =
+            recomputeDerived ? nextDerived.parentHash : info.parentHash;
+        effectivePathDepth = recomputeDerived ? nextDerived.pathDepth : info.pathDepth;
+
+        {
+            // Use prepareCached for better performance on repeated updates
+            YAMS_TRY_UNWRAP(cachedStmt, db.prepareCached(R"(
+                UPDATE documents SET
+                    file_path = ?, file_name = ?, file_extension = ?,
+                    file_size = ?, sha256_hash = ?, mime_type = ?,
+                    created_time = ?, modified_time = ?, indexed_time = ?,
+                    content_extracted = ?, extraction_status = ?,
+                    extraction_error = ?, repair_status = ?, repair_attempted_at = ?,
+                    repair_attempts = ?, path_prefix = ?, reverse_path = ?,
+                    path_hash = ?, parent_hash = ?, path_depth = ?
+                WHERE id = ?
+            )"));
+
+            YAMS_TRY(cachedStmt->bindAll(
+                effectiveFilePath, info.fileName, info.fileExtension, info.fileSize,
+                info.sha256Hash, info.mimeType, info.createdTime, info.modifiedTime,
+                info.indexedTime, info.contentExtracted ? 1 : 0,
+                ExtractionStatusUtils::toString(info.extractionStatus), info.extractionError,
+                RepairStatusUtils::toString(info.repairStatus), info.repairAttemptedAt,
+                info.repairAttempts, effectivePathPrefix, effectiveReversePath, effectivePathHash,
+                effectiveParentHash, effectivePathDepth, info.id));
+
+            YAMS_TRY(cachedStmt->execute());
+            updated = db.changes() > 0;
+        }
+
+        if (updated && hasDocumentPaths_) {
+            std::string nextFileName = info.fileName;
+            if (nextFileName.empty() && !nextDerived.normalizedPath.empty()) {
+                const auto slash = nextDerived.normalizedPath.rfind('/');
+                nextFileName = slash == std::string::npos
+                                   ? nextDerived.normalizedPath
+                                   : nextDerived.normalizedPath.substr(slash + 1);
+            }
+
+            if (!pathRenamed) {
+                if (!priorDerived.normalizedPath.empty()) {
+                    YAMS_TRY_UNWRAP(headStmt, db.prepareCached(R"(
+                        UPDATE document_path_heads SET
+                            file_name = ?, file_extension = ?, path_prefix = ?, reverse_path = ?,
+                            path_hash = ?, parent_hash = ?, path_depth = ?,
+                            indexed_time = ?, modified_time = ?
+                        WHERE document_id = ? AND file_path = ? AND deleted = 0
+                    )"));
+                    YAMS_TRY(headStmt->bindAll(
+                        nextFileName, info.fileExtension, nextDerived.pathPrefix,
+                        nextDerived.reversePath, nextDerived.pathHash, nextDerived.parentHash,
+                        nextDerived.pathDepth, info.indexedTime, info.modifiedTime, info.id,
+                        priorDerived.normalizedPath));
+                    YAMS_TRY(headStmt->execute());
+                }
+            } else {
+                bool sourceRowExists = false;
+                bool hasActiveHead = false;
+                std::string metadataJson;
+                {
+                    YAMS_TRY_UNWRAP(
+                        selectHead,
+                        db.prepareCached("SELECT document_id, deleted, metadata_json "
+                                         "FROM document_path_heads WHERE file_path = ?"));
+                    YAMS_TRY(selectHead->bind(1, priorDerived.normalizedPath));
+                    YAMS_TRY_UNWRAP(stepped, selectHead->step());
+                    sourceRowExists = stepped;
+                    if (sourceRowExists) {
+                        const int64_t sourceDocId = selectHead->getInt64(0);
+                        const bool sourceDeleted = selectHead->getInt(1) != 0;
+                        if (sourceDocId == info.id && !sourceDeleted) {
+                            hasActiveHead = true;
+                            metadataJson = selectHead->getString(2);
+                        }
+                    }
+                }
+
+                if (hasActiveHead) {
+                    // Tombstone rather than hard-delete so superseded historical rows at the old
+                    // path cannot be resurrected by documentPathQueryCte branch2 and revision
+                    // numbers remain monotonic if the old path is later recreated.
+                    YAMS_TRY_UNWRAP(retireOldHead,
+                                    db.prepareCached(
+                                        "UPDATE document_path_heads SET deleted = 1 "
+                                        "WHERE document_id = ? AND file_path = ? AND deleted = 0"));
+                    YAMS_TRY(retireOldHead->bindAll(info.id, priorDerived.normalizedPath));
+                    YAMS_TRY(retireOldHead->execute());
+                } else if (!sourceRowExists) {
+                    // Legacy row without a source head: insert a tombstone at the old path
+                    // (without disturbing any other document's active head) so older legacy
+                    // versions at that path cannot resurface via documentPathQueryCte branch2.
+                    const auto slash = priorDerived.normalizedPath.rfind('/');
+                    const std::string priorFileName =
+                        slash == std::string::npos ? priorDerived.normalizedPath
+                                                   : priorDerived.normalizedPath.substr(slash + 1);
+                    YAMS_TRY_UNWRAP(insertOldTombstone, db.prepareCached(R"(
+                        INSERT OR IGNORE INTO document_path_heads
+                            (file_path, document_id, file_name, file_extension, path_prefix,
+                             reverse_path, path_hash, parent_hash, path_depth, revision,
+                             indexed_time, modified_time, metadata_json, deleted)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, '{}', 1)
+                    )"));
+                    YAMS_TRY(insertOldTombstone->bindAll(
+                        priorDerived.normalizedPath, info.id, priorFileName, priorExtension,
+                        priorDerived.pathPrefix, priorDerived.reversePath, priorDerived.pathHash,
+                        priorDerived.parentHash, priorDerived.pathDepth, info.indexedTime,
+                        info.modifiedTime));
+                    YAMS_TRY(insertOldTombstone->execute());
+                }
+
+                if (!nextDerived.normalizedPath.empty()) {
+                    bool targetFound = false;
+                    int64_t targetDocId = 0;
+                    int64_t targetRevision = 0;
+                    bool targetDeleted = false;
+                    {
+                        YAMS_TRY_UNWRAP(
+                            targetStmt,
+                            db.prepareCached("SELECT document_id, revision, deleted "
+                                             "FROM document_path_heads WHERE file_path = ?"));
+                        YAMS_TRY(targetStmt->bind(1, nextDerived.normalizedPath));
+                        YAMS_TRY_UNWRAP(stepped, targetStmt->step());
+                        targetFound = stepped;
+                        if (targetFound) {
+                            targetDocId = targetStmt->getInt64(0);
+                            targetRevision = targetStmt->getInt64(1);
+                            targetDeleted = targetStmt->getInt(2) != 0;
+                        }
+                    }
+
+                    const int64_t nextRevision =
+                        targetFound
+                            ? ((targetDocId != info.id || targetDeleted) ? (targetRevision + 1)
+                                                                         : targetRevision)
+                            : int64_t{1};
+
+                    nlohmann::json parsed;
+                    if (hasActiveHead) {
+                        parsed = nlohmann::json::parse(metadataJson, nullptr, false);
+                        if (!parsed.is_object()) {
+                            parsed = nlohmann::json::object();
+                        }
+                    } else {
+                        parsed = nlohmann::json::object();
+                        YAMS_TRY_UNWRAP(
+                            metaStmt, db.prepareCached(
+                                          "SELECT key, value FROM metadata WHERE document_id = ?"));
+                        YAMS_TRY(metaStmt->bind(1, info.id));
+                        while (true) {
+                            YAMS_TRY_UNWRAP(hasMetaRow, metaStmt->step());
+                            if (!hasMetaRow) {
+                                break;
+                            }
+                            parsed[metaStmt->getString(0)] = metaStmt->getString(1);
+                        }
+                    }
+                    parsed["series_key"] = nextDerived.normalizedPath;
+                    parsed["version"] = std::to_string(nextRevision);
+                    parsed["is_latest"] = "1";
+                    metadataJson = parsed.dump();
+
+                    {
+                        YAMS_TRY_UNWRAP(upsertNewHead, db.prepareCached(R"(
+                            INSERT INTO document_path_heads
+                                (file_path, document_id, file_name, file_extension, path_prefix,
+                                 reverse_path, path_hash, parent_hash, path_depth, revision,
+                                 indexed_time, modified_time, metadata_json, deleted)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                            ON CONFLICT(file_path) DO UPDATE SET
+                                document_id = excluded.document_id,
+                                file_name = excluded.file_name,
+                                file_extension = excluded.file_extension,
+                                path_prefix = excluded.path_prefix,
+                                reverse_path = excluded.reverse_path,
+                                path_hash = excluded.path_hash,
+                                parent_hash = excluded.parent_hash,
+                                path_depth = excluded.path_depth,
+                                revision = excluded.revision,
+                                indexed_time = excluded.indexed_time,
+                                modified_time = excluded.modified_time,
+                                metadata_json = excluded.metadata_json,
+                                deleted = 0
+                        )"));
+                        YAMS_TRY(upsertNewHead->bindAll(
+                            nextDerived.normalizedPath, info.id, nextFileName, info.fileExtension,
+                            nextDerived.pathPrefix, nextDerived.reversePath, nextDerived.pathHash,
+                            nextDerived.parentHash, nextDerived.pathDepth, nextRevision,
+                            info.indexedTime, info.modifiedTime, metadataJson));
+                        YAMS_TRY(upsertNewHead->execute());
+                    }
+                }
+            }
+        }
+
+        if (updated) {
+            const auto priorDepth = static_cast<uint64_t>(std::max(priorPathDepth, 0));
+            const auto nextDepth = static_cast<uint64_t>(std::max(effectivePathDepth, 0));
+            if (priorDepth == cachedPathDepthMaxBeforeMutation && nextDepth < priorDepth) {
+                YAMS_TRY_UNWRAP(recomputedMax, queryCurrentPathDepthMaxInDb(db));
+                recomputedPathDepthMax = recomputedMax;
+                shouldRefreshPathDepthMax = true;
+            }
+        }
+
+        YAMS_TRY(commitOrRollback(db));
+        rollbackGuard.dismiss();
+
+        if (updated) {
             const auto nextSize = static_cast<uint64_t>(std::max<int64_t>(info.fileSize, 0));
             const auto prevSize = static_cast<uint64_t>(std::max<int64_t>(priorFileSize, 0));
             if (nextSize >= prevSize) {
@@ -1540,12 +1773,7 @@ Result<void> MetadataRepository::updateDocument(const DocumentInfo& info) {
             applyExtensionStatsDelta(cachedCodeDocCount_, cachedProseDocCount_,
                                      cachedBinaryDocCount_, info.fileExtension, 1);
             const auto priorDepth = static_cast<uint64_t>(std::max(priorPathDepth, 0));
-            const auto nextDepth = static_cast<uint64_t>(std::max(info.pathDepth, 0));
-            if (priorDepth == cachedPathDepthMaxBeforeMutation && nextDepth < priorDepth) {
-                YAMS_TRY_UNWRAP(recomputedMax, queryCurrentPathDepthMaxInDb(db));
-                recomputedPathDepthMax = recomputedMax;
-                shouldRefreshPathDepthMax = true;
-            }
+            const auto nextDepth = static_cast<uint64_t>(std::max(effectivePathDepth, 0));
             saturatingSubBytes(cachedPathDepthSum_, priorDepth);
             cachedPathDepthSum_.fetch_add(nextDepth, std::memory_order_relaxed);
             updateCachedPathDepthMax(cachedPathDepthMax_, nextDepth);
@@ -1571,14 +1799,18 @@ Result<void> MetadataRepository::updateDocument(const DocumentInfo& info) {
         }
         return Result<void>();
     });
-    if (result) {
+    if (result && updated) {
+        metadataChangeCounter_.fetch_add(1, std::memory_order_release);
         std::vector<std::string> stale;
-        if (!priorFilePath.empty()) {
-            stale.push_back(priorFilePath);
-        }
-        if (info.filePath != priorFilePath) {
-            stale.push_back(info.filePath);
-        }
+        auto addStale = [&](const std::string& p) {
+            if (!p.empty() && std::find(stale.begin(), stale.end(), p) == stale.end()) {
+                stale.push_back(p);
+            }
+        };
+        addStale(priorFilePath);
+        addStale(priorNormalizedPath);
+        addStale(info.filePath);
+        addStale(nextNormalizedPath);
         invalidatePathCache(stale);
         invalidateQueryCache();
     }

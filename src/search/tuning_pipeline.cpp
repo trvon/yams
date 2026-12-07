@@ -55,8 +55,8 @@ std::optional<TuningState> tuningOverrideForCommunity(QueryCommunity community,
 }
 
 SearchEngineConfig::NavigationZoomLevel
-effectiveZoomLevelForIntent(SearchEngineConfig::NavigationZoomLevel configured,
-                            QueryIntent intent) {
+effectiveZoomLevelForIntent(SearchEngineConfig::NavigationZoomLevel configured, QueryIntent intent,
+                            std::string_view query) {
     if (configured != SearchEngineConfig::NavigationZoomLevel::Auto) {
         return configured;
     }
@@ -64,7 +64,9 @@ effectiveZoomLevelForIntent(SearchEngineConfig::NavigationZoomLevel configured,
     switch (intent) {
         case QueryIntent::Code:
         case QueryIntent::Path:
-            return SearchEngineConfig::NavigationZoomLevel::Street;
+            return isShortQueryBudgeted(intent, query)
+                       ? SearchEngineConfig::NavigationZoomLevel::Street
+                       : SearchEngineConfig::NavigationZoomLevel::Neighborhood;
         case QueryIntent::Prose:
         case QueryIntent::Mixed:
             return SearchEngineConfig::NavigationZoomLevel::Neighborhood;
@@ -92,8 +94,8 @@ QueryPolicyResolution resolveQueryPolicy(std::string_view query,
 
     resolution.zoomLevelInferredFromIntent =
         baseConfig.zoomLevel == SearchEngineConfig::NavigationZoomLevel::Auto;
-    resolution.effectiveZoomLevel =
-        effectiveZoomLevelForIntent(baseConfig.zoomLevel, resolution.routeDecision.intent.label);
+    resolution.effectiveZoomLevel = effectiveZoomLevelForIntent(
+        baseConfig.zoomLevel, resolution.routeDecision.intent.label, query);
 
     TunedParams params = baseParams;
     params.zoomLevel = resolution.effectiveZoomLevel;

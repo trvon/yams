@@ -195,7 +195,8 @@ void appendDirectSimeonLexicalBatch(
     const std::string& query, SimeonLexicalBackend::QuerySession* session,
     std::string* lastSimeonRouteRecipe, QueryIntent queryIntent, const SearchEngineConfig& config,
     size_t limit, std::unordered_set<std::string>& seenHashes,
-    std::vector<ComponentResult>& results, QueryExpansionStats* expansionStats) {
+    std::vector<ComponentResult>& results, QueryExpansionStats* expansionStats,
+    size_t startRank = 0) {
     auto directResults = makeDirectSimeonLexicalResults(
         metadataRepo, query, session, lastSimeonRouteRecipe, limit, expansionStats);
     if (!directResults || directResults->results.empty()) {
@@ -203,10 +204,9 @@ void appendDirectSimeonLexicalBatch(
     }
 
     const size_t beforeAppend = results.size();
-    // Preserve Simeon's corpus-wide rank (startRank=0) rather than burying full-corpus BM25
-    // hits behind partial implicit-AND FTS5 results.
     appendLexicalBatchAtRank(query, queryIntent, config, *directResults, 1.0f, true, &seenHashes,
-                             ComponentResult::Source::SimeonText, results, expansionStats, 0);
+                             ComponentResult::Source::SimeonText, results, expansionStats,
+                             startRank);
     if (expansionStats != nullptr) {
         expansionStats->simeonDirectAddedCount +=
             results.size() > beforeAppend ? results.size() - beforeAppend : 0;
@@ -218,13 +218,19 @@ Fts5CandidatePoolStats fetchFts5CandidatePool(
     SimeonLexicalBackend::QuerySession* session, std::string* lastSimeonRouteRecipe,
     const std::string& query, QueryIntent queryIntent, const SearchEngineConfig& config,
     size_t limit, QueryExpansionStats* expansionStats, std::vector<ComponentResult>& results,
-    std::unordered_set<std::string>& seenHashes,
+    std::unordered_set<std::string>& seenHashes, std::unordered_set<std::string>& simeonSeenHashes,
     const std::function<std::vector<std::string>(const std::string&, size_t)>& subPhraseGenerator) {
     Fts5CandidatePoolStats stats;
-    std::unordered_set<std::string> simeonSeenHashes;
-    simeonSeenHashes.reserve(limit * 2);
 
-    auto fts5Results = metadataRepo->searchCandidates(query, static_cast<int>(limit), 0);
+    // Natural-language prose and plain short queries (excluding short Code/Path lookups) rarely
+    // match every term under strict implicit-AND FTS5; allow BM25 OR fallback when AND hits are
+    // sparse so Source::Text stays active alongside SimeonText.
+    const bool useNlOrFallback =
+        config.textWeight > 0.0f &&
+        (queryIntent == QueryIntent::Prose || queryIntent == QueryIntent::Mixed ||
+         !isShortQueryBudgeted(queryIntent, query));
+    auto fts5Results = metadataRepo->searchCandidates(query, static_cast<int>(limit), 0,
+                                                      std::nullopt, useNlOrFallback);
     stats.baseFtsSucceeded = static_cast<bool>(fts5Results);
     if (!stats.baseFtsSucceeded) {
         spdlog::debug("FTS5 search failed, continuing with fallback expansion: {}",
@@ -233,8 +239,27 @@ Fts5CandidatePoolStats fetchFts5CandidatePool(
 
     if (stats.baseFtsSucceeded) {
         stats.baseFtsHitCount = fts5Results.value().results.size();
-        appendLexicalBatch(query, queryIntent, config, fts5Results.value(), 1.0f, true, &seenHashes,
-                           ComponentResult::Source::Text, results, expansionStats);
+        appendLexicalBatchAtRank(query, queryIntent, config, fts5Results.value(), 1.0f, true,
+                                 &seenHashes, ComponentResult::Source::Text, results,
+                                 expansionStats, seenHashes.size());
+    }
+
+    // Populate corpus-wide SimeonText at rank 0..limit-1 using its own dedupe set (independent of
+    // FTS5 seenHashes) so FTS5 and SimeonText each preserve their true full-corpus ranks. When
+    // full-corpus direct Simeon actually populated candidates, skip redundant FTS5-subset Simeon
+    // rescoring (top-limit corpus-wide matches are already populated; tail FTS5 docs outside
+    // top-limit can have 0 Simeon score and would only add noise and latency). If searchTop() or
+    // hydration fails/returns empty, fall back to rescoring the FTS5 subset.
+    bool directSimeonPopulated = false;
+    if (session != nullptr && config.simeonTextWeight > 0.0f) {
+        const size_t beforeDirect = simeonSeenHashes.size();
+        appendDirectSimeonLexicalBatch(metadataRepo, query, session, lastSimeonRouteRecipe,
+                                       queryIntent, config, limit, simeonSeenHashes, results,
+                                       expansionStats, /*startRank=*/0);
+        directSimeonPopulated = simeonSeenHashes.size() > beforeDirect;
+    }
+
+    if (stats.baseFtsSucceeded && !directSimeonPopulated) {
         appendSimeonLexicalBatch(query, session, lastSimeonRouteRecipe, queryIntent, config,
                                  fts5Results.value(), 1.0f, simeonSeenHashes, results,
                                  expansionStats);
@@ -294,12 +319,14 @@ Fts5CandidatePoolStats fetchFts5CandidatePool(
                 }
                 const float penalty = std::clamp(config.subPhraseExpansionPenalty, 0.1f, 1.0f);
                 const size_t beforeAppend = results.size();
-                appendLexicalBatch(query, queryIntent, config, expandedResults.value(), penalty,
-                                   true, &seenHashes, ComponentResult::Source::Text, results,
-                                   expansionStats);
-                appendSimeonLexicalBatch(query, session, lastSimeonRouteRecipe, queryIntent, config,
-                                         expandedResults.value(), penalty, simeonSeenHashes,
-                                         results, expansionStats);
+                appendLexicalBatchAtRank(query, queryIntent, config, expandedResults.value(),
+                                         penalty, true, &seenHashes, ComponentResult::Source::Text,
+                                         results, expansionStats, seenHashes.size());
+                if (!directSimeonPopulated) {
+                    appendSimeonLexicalBatch(query, session, lastSimeonRouteRecipe, queryIntent,
+                                             config, expandedResults.value(), penalty,
+                                             simeonSeenHashes, results, expansionStats);
+                }
                 if (expansionStats != nullptr) {
                     expansionStats->subPhraseFtsAddedCount =
                         results.size() > beforeAppend ? (results.size() - beforeAppend) : 0;
@@ -380,8 +407,9 @@ void applyAggressiveFtsFallback(
             continue;
         }
         totalAggressiveHits += clauseResults.value().results.size();
-        appendLexicalBatch(query, queryIntent, config, clauseResults.value(), clause.penalty, true,
-                           &seenHashes, ComponentResult::Source::Text, results, expansionStats);
+        appendLexicalBatchAtRank(query, queryIntent, config, clauseResults.value(), clause.penalty,
+                                 true, &seenHashes, ComponentResult::Source::Text, results,
+                                 expansionStats, seenHashes.size());
     }
 
     if (expansionStats != nullptr) {
@@ -410,6 +438,7 @@ void applyGraphExpansionTerms(
 
     size_t totalGraphHits = 0;
     const size_t beforeGraph = results.size();
+    size_t graphRankBase = 0;
     for (const auto& term : graphTerms) {
         auto graphResults = metadataRepo->searchCandidates(term.text, static_cast<int>(limit), 0);
         if (!graphResults) {
@@ -418,9 +447,11 @@ void applyGraphExpansionTerms(
         totalGraphHits += graphResults.value().results.size();
         const float penalty = std::clamp(
             config.graphExpansionFtsPenalty * std::clamp(term.score, 0.2f, 1.0f), 0.1f, 1.0f);
-        appendLexicalBatch(query, queryIntent, config, graphResults.value(), penalty, true,
-                           &seenHashes, ComponentResult::Source::GraphText, results,
-                           expansionStats);
+        const size_t beforeTerm = results.size();
+        appendLexicalBatchAtRank(query, queryIntent, config, graphResults.value(), penalty, true,
+                                 &seenHashes, ComponentResult::Source::GraphText, results,
+                                 expansionStats, graphRankBase);
+        graphRankBase += results.size() > beforeTerm ? results.size() - beforeTerm : 0;
     }
 
     if (expansionStats != nullptr) {
@@ -509,25 +540,28 @@ std::vector<ComponentResult> queryFullTextPipeline(
 
     std::unordered_set<std::string> seenHashes;
     seenHashes.reserve(limit * 2);
+    std::unordered_set<std::string> simeonSeenHashes;
+    simeonSeenHashes.reserve(limit * 2);
 
     std::optional<SimeonLexicalBackend::QuerySession> queryScores;
     if (backend && backend->ready()) {
         queryScores.emplace(*backend, query, config.simeonBanditArm);
     }
     auto* session = queryScores ? &*queryScores : nullptr;
-    const auto poolStats = fetchFts5CandidatePool(metadataRepo, session, lastSimeonRouteRecipe,
-                                                  query, queryIntent, config, limit, expansionStats,
-                                                  results, seenHashes, subPhraseGenerator);
+    const auto poolStats = fetchFts5CandidatePool(
+        metadataRepo, session, lastSimeonRouteRecipe, query, queryIntent, config, limit,
+        expansionStats, results, seenHashes, simeonSeenHashes, subPhraseGenerator);
     const size_t baseFtsHitCount = poolStats.baseFtsHitCount;
     const bool baseFtsSucceeded = poolStats.baseFtsSucceeded;
 
     const bool weakLexicalPool = baseFtsHitCount < config.weakQueryMinTextHits ||
                                  results.size() < config.weakQueryMinTextHits;
     const bool underfilledLexicalPool = session != nullptr && baseFtsHitCount < limit;
-    if (weakLexicalPool || underfilledLexicalPool) {
+    if (session != nullptr && config.simeonTextWeight <= 0.0f &&
+        (weakLexicalPool || underfilledLexicalPool)) {
         appendDirectSimeonLexicalBatch(metadataRepo, query, session, lastSimeonRouteRecipe,
-                                       queryIntent, config, limit, seenHashes, results,
-                                       expansionStats);
+                                       queryIntent, config, limit, simeonSeenHashes, results,
+                                       expansionStats, /*startRank=*/simeonSeenHashes.size());
     }
 
     if (config.enableSubPhraseRescoring && !results.empty()) {
