@@ -89,7 +89,7 @@ src/metadata/versioning_util.cpp:395:portability/env-read # reviewed raw environ
 src/search/search_engine.cpp:81:portability/env-read # reviewed raw environment read
 src/search/search_engine.cpp:90:portability/env-read # reviewed raw environment read
 src/search/search_engine.cpp:930:portability/env-read # reviewed raw environment read
-src/search/search_lexical_pipeline.cpp:590:portability/env-read # reviewed raw environment read
+src/search/search_lexical_pipeline.cpp:593:portability/env-read # reviewed raw environment read
 src/storage/reference_counter.cpp:215:portability/env-read # reviewed raw environment read
 src/storage/reference_counter.cpp:272:portability/env-read # reviewed raw environment read
 src/storage/reference_db.cpp:357:portability/path-cstr # std::string filename, not filesystem::path

@@ -246,14 +246,17 @@ Fts5CandidatePoolStats fetchFts5CandidatePool(
 
     // Populate corpus-wide SimeonText at rank 0..limit-1 using its own dedupe set (independent of
     // FTS5 seenHashes) so FTS5 and SimeonText each preserve their true full-corpus ranks. When
-    // full-corpus direct Simeon ran, skip redundant FTS5-subset Simeon rescoring (top-limit
-    // corpus-wide matches are already populated; tail FTS5 docs outside top-limit can have 0
-    // Simeon score and would only add noise and latency).
-    const bool directSimeonPopulated = session != nullptr && config.simeonTextWeight > 0.0f;
-    if (directSimeonPopulated) {
+    // full-corpus direct Simeon actually populated candidates, skip redundant FTS5-subset Simeon
+    // rescoring (top-limit corpus-wide matches are already populated; tail FTS5 docs outside
+    // top-limit can have 0 Simeon score and would only add noise and latency). If searchTop() or
+    // hydration fails/returns empty, fall back to rescoring the FTS5 subset.
+    bool directSimeonPopulated = false;
+    if (session != nullptr && config.simeonTextWeight > 0.0f) {
+        const size_t beforeDirect = simeonSeenHashes.size();
         appendDirectSimeonLexicalBatch(metadataRepo, query, session, lastSimeonRouteRecipe,
                                        queryIntent, config, limit, simeonSeenHashes, results,
                                        expansionStats, /*startRank=*/0);
+        directSimeonPopulated = simeonSeenHashes.size() > beforeDirect;
     }
 
     if (stats.baseFtsSucceeded && !directSimeonPopulated) {
