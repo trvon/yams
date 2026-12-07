@@ -859,10 +859,24 @@ ReferenceCounter::getManifestRefCount(std::string_view manifestHash) const {
             return std::optional<uint64_t>{static_cast<uint64_t>(stmt.getInt64(0))};
         }
 
-        return std::optional<uint64_t>{uint64_t{0}};
+        return std::optional<uint64_t>{std::nullopt};
     } catch (const std::exception& e) {
         spdlog::error("Failed to get manifest reference count for {}: {}", manifestHash, e.what());
         return Result<std::optional<uint64_t>>(ErrorCode::DatabaseError);
+    }
+}
+
+Result<void> ReferenceCounter::deleteManifestRef(std::string_view manifestHash) {
+    try {
+        std::unique_lock lock(pImpl->dbMutex);
+
+        auto stmt = pImpl->stmtCache->get(Impl::PRUNE_MANIFEST_STMT, "");
+        stmt.bind(1, manifestHash);
+        stmt.execute();
+        return {};
+    } catch (const std::exception& e) {
+        spdlog::error("Failed to delete manifest reference row for {}: {}", manifestHash, e.what());
+        return Result<void>(ErrorCode::DatabaseError);
     }
 }
 
@@ -1245,14 +1259,13 @@ Result<void> ReferenceCounter::Transaction::commit() {
                         break;
                     }
                     case Operation::Type::DecrementManifest: {
+                        // Leave ref_count = 0 durably in manifest_references until physical
+                        // manifest removal succeeds and calls deleteManifestRef(), so a retry
+                        // after failed physical cleanup skips committed chunk decrements.
                         auto stmt = counter_->pImpl->stmtCache->get(
                             ReferenceCounter::Impl::DECREMENT_MANIFEST_STMT, "");
                         stmt.bind(1, op.blockHash);
                         stmt.execute();
-                        auto pruneStmt = counter_->pImpl->stmtCache->get(
-                            ReferenceCounter::Impl::PRUNE_MANIFEST_STMT, "");
-                        pruneStmt.bind(1, op.blockHash);
-                        pruneStmt.execute();
                         break;
                     }
                 }
@@ -1449,7 +1462,6 @@ ReferenceCounter::commitTransactionBatches(std::span<const RefTransactionBatch> 
             auto pruneStmt = pImpl->stmtCache->get(Impl::PRUNE_REF_STMT, "");
             auto incrementManifestStmt = pImpl->stmtCache->get(Impl::INCREMENT_MANIFEST_STMT, "");
             auto decrementManifestStmt = pImpl->stmtCache->get(Impl::DECREMENT_MANIFEST_STMT, "");
-            auto pruneManifestStmt = pImpl->stmtCache->get(Impl::PRUNE_MANIFEST_STMT, "");
             auto updateStatsStmt = pImpl->stmtCache->get(Impl::UPDATE_STATS_STMT, "");
 
             for (const auto& batch : batches) {
@@ -1489,9 +1501,6 @@ ReferenceCounter::commitTransactionBatches(std::span<const RefTransactionBatch> 
                             decrementManifestStmt.reset();
                             decrementManifestStmt.bind(1, op.blockHash);
                             decrementManifestStmt.execute();
-                            pruneManifestStmt.reset();
-                            pruneManifestStmt.bind(1, op.blockHash);
-                            pruneManifestStmt.execute();
                             break;
                     }
                     detail::recordRefCounterWriterValue("committed_ops", 1);

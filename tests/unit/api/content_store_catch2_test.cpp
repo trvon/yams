@@ -2760,6 +2760,88 @@ TEST_CASE("ContentStore: removing multi-chunk file with shared chunks deletes it
         CHECK(gotV2.value() == v2);
         CHECK(store->verify().has_value());
     }
+
+    SECTION("retry after failed physical manifest removal skips committed chunk decrements") {
+        auto r1 = store->storeBytes(v1);
+        REQUIRE(r1.has_value());
+        const auto v1Hash = r1.value().contentHash;
+
+        auto r2 = store->storeBytes(v2);
+        REQUIRE(r2.has_value());
+        const auto v2Hash = r2.value().contentHash;
+        REQUIRE(v1Hash != v2Hash);
+        REQUIRE(r2.value().bytesDeduped > 0);
+
+        const auto refsDbPath = storageDir / "refs.db";
+        const std::string v1ManifestKey = v1Hash + ".manifest";
+
+        // Simulate a prior remove(v1) whose decrement transaction committed (manifest ref_count
+        // reached 0 and shared prefix chunks dropped 2 -> 1) before physical manifest removal
+        // failed.
+        store.reset();
+        uint64_t totalRefsBeforeRetry = 0;
+        {
+            sqlite3* rawDb = nullptr;
+            REQUIRE(sqlite3_open(refsDbPath.string().c_str(), &rawDb) == SQLITE_OK);
+            const std::string setPendingSql =
+                "UPDATE manifest_references SET ref_count = 0 WHERE manifest_hash = '" +
+                v1ManifestKey + "';";
+            REQUIRE(sqlite3_exec(rawDb, setPendingSql.c_str(), nullptr, nullptr, nullptr) ==
+                    SQLITE_OK);
+            // Simulate the committed decrement of shared prefix chunks (2 -> 1) from the first
+            // attempt so a buggy retry would drop them 1 -> 0 and let GC destroy v2.
+            REQUIRE(sqlite3_exec(rawDb,
+                                 "UPDATE block_references SET ref_count = ref_count - 1 "
+                                 "WHERE ref_count = 2;",
+                                 nullptr, nullptr, nullptr) == SQLITE_OK);
+            sqlite3_stmt* sumStmt = nullptr;
+            REQUIRE(sqlite3_prepare_v2(rawDb,
+                                       "SELECT COALESCE(SUM(ref_count), 0) FROM block_references;",
+                                       -1, &sumStmt, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_step(sumStmt) == SQLITE_ROW);
+            totalRefsBeforeRetry = static_cast<uint64_t>(sqlite3_column_int64(sumStmt, 0));
+            sqlite3_finalize(sumStmt);
+            sqlite3_close(rawDb);
+        }
+        REQUIRE(totalRefsBeforeRetry > 0);
+
+        // Retry remove(v1): must delete the physical manifest and prune the 0-ref row WITHOUT
+        // decrementing any chunk refcounts a second time.
+        auto reopened = ContentStoreBuilder().withConfig(cfg).build();
+        REQUIRE(reopened.has_value());
+        store = std::move(reopened).value();
+
+        auto retryRes = store->remove(v1Hash);
+        REQUIRE(retryRes.has_value());
+        CHECK(retryRes.value());
+
+        store.reset();
+        {
+            storage::ReferenceCounter::Config rcCfg{.databasePath = refsDbPath};
+            auto rc = storage::createReferenceCounter(rcCfg);
+            REQUIRE(rc != nullptr);
+            auto mrc = rc->getManifestRefCount(v1ManifestKey);
+            REQUIRE(mrc.has_value());
+            CHECK_FALSE(mrc.value().has_value());
+
+            auto stats = rc->getStats();
+            REQUIRE(stats.has_value());
+            CHECK(stats.value().totalReferences == totalRefsBeforeRetry);
+        }
+
+        // GC must keep every shared chunk live for v2, and v2 must verify and read cleanly.
+        auto afterRetry = ContentStoreBuilder().withConfig(cfg).build();
+        REQUIRE(afterRetry.has_value());
+        store = std::move(afterRetry).value();
+
+        REQUIRE(store->garbageCollect().has_value());
+        CHECK_FALSE(store->exists(v1Hash).value());
+        CHECK(store->exists(v2Hash).value());
+        auto gotV2 = store->retrieveBytes(v2Hash);
+        REQUIRE(gotV2.has_value());
+        CHECK(gotV2.value() == v2);
+        CHECK(store->verify().has_value());
+    }
 }
 
 // NOLINTEND(bugprone-chained-comparison)

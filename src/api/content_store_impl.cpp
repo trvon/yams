@@ -1256,70 +1256,86 @@ public:
         }
 
         // Check whether this manifest has a dedicated reference count in manifest_references
-        // (independent of shared chunk refcounts). Legacy pre-upgrade manifests or test doubles
-        // without manifest_references rows fall back to checking whether every chunk remains live.
+        // (independent of shared chunk refcounts).
+        // - value > 0: tracked live manifest -> decrement chunks + manifest refcount.
+        // - value == 0: chunks were already decremented in an earlier attempt whose physical
+        //   manifest removal failed -> skip chunk decrements and only retry physical cleanup.
+        // - nullopt: legacy pre-upgrade manifest (or test double without manifest tracking) ->
+        //   decrement chunks and fall back to checking whether every chunk remains live.
         auto manifestRefBefore = refCounter_->getManifestRefCount(manifestHash);
         if (!manifestRefBefore) {
             return Result<bool>(manifestRefBefore.error());
         }
+        const bool pendingPhysicalRemoval =
+            manifestRefBefore.value().has_value() && manifestRefBefore.value().value() == 0;
         const bool trackedManifestRef =
             manifestRefBefore.value().has_value() && manifestRefBefore.value().value() > 0;
 
-        // Begin transaction
-        auto transaction = refCounter_->beginTransaction();
+        if (!pendingPhysicalRemoval) {
+            // Begin transaction
+            auto transaction = refCounter_->beginTransaction();
 
-        // Queue every decrement on the transaction so a failed commit cannot leak partial
-        // reference-count updates.
-        for (const auto& chunk : manifest.value().chunks) {
-            transaction->decrement(chunk.hash);
-        }
-        if (trackedManifestRef) {
-            transaction->decrementManifest(manifestHash);
-        }
-
-        // Commit the decrement so subsequent ref-count probes observe the new counts.
-        // Physical chunk eviction is the garbage collector's job for blocks at zero refs.
-        auto commitResult = transaction->commit();
-        if (!commitResult) {
-            transaction->rollback();
-            return Result<bool>(commitResult.error());
-        }
-
-        bool stillReferenced = false;
-        if (trackedManifestRef) {
-            auto remainingManifestRefs = refCounter_->getManifestRefCount(manifestHash);
-            if (!remainingManifestRefs) {
-                return Result<bool>(remainingManifestRefs.error());
-            }
-            stillReferenced = remainingManifestRefs.value().has_value() &&
-                              remainingManifestRefs.value().value() > 0;
-        } else {
-            // Legacy/untracked manifest fallback: a manifest can only still have another live
-            // reference if EVERY one of its chunks still has ref_count > 0. If any unique chunk
-            // dropped to zero, this manifest's last reference is gone and it must be removed so
-            // GC cannot leave a dangling manifest behind.
-            stillReferenced = !manifest.value().chunks.empty();
+            // Queue every decrement on the transaction so a failed commit cannot leak partial
+            // reference-count updates.
             for (const auto& chunk : manifest.value().chunks) {
-                auto refCount = refCounter_->getRefCount(chunk.hash);
-                if (!refCount) {
-                    return Result<bool>(refCount.error());
+                transaction->decrement(chunk.hash);
+            }
+            if (trackedManifestRef) {
+                transaction->decrementManifest(manifestHash);
+            }
+
+            // Commit the decrement so subsequent ref-count probes observe the new counts.
+            // Physical chunk eviction is the garbage collector's job for blocks at zero refs.
+            auto commitResult = transaction->commit();
+            if (!commitResult) {
+                transaction->rollback();
+                return Result<bool>(commitResult.error());
+            }
+
+            bool stillReferenced = false;
+            if (trackedManifestRef) {
+                auto remainingManifestRefs = refCounter_->getManifestRefCount(manifestHash);
+                if (!remainingManifestRefs) {
+                    return Result<bool>(remainingManifestRefs.error());
                 }
-                if (refCount.value() == 0) {
-                    stillReferenced = false;
-                    break;
+                stillReferenced = remainingManifestRefs.value().has_value() &&
+                                  remainingManifestRefs.value().value() > 0;
+            } else {
+                // Legacy/untracked manifest fallback: a manifest can only still have another live
+                // reference if EVERY one of its chunks still has ref_count > 0. If any unique chunk
+                // dropped to zero, this manifest's last reference is gone and it must be removed so
+                // GC cannot leave a dangling manifest behind.
+                stillReferenced = !manifest.value().chunks.empty();
+                for (const auto& chunk : manifest.value().chunks) {
+                    auto refCount = refCounter_->getRefCount(chunk.hash);
+                    if (!refCount) {
+                        return Result<bool>(refCount.error());
+                    }
+                    if (refCount.value() == 0) {
+                        stillReferenced = false;
+                        break;
+                    }
                 }
             }
-        }
-        if (stillReferenced) {
-            spdlog::debug("Dropped one reference to content {}; still referenced, manifest kept",
-                          hash);
-            return Result<bool>(true);
+            if (stillReferenced) {
+                spdlog::debug(
+                    "Dropped one reference to content {}; still referenced, manifest kept", hash);
+                return Result<bool>(true);
+            }
         }
 
-        // Last reference dropped: remove manifest and metadata.
+        // Last reference dropped (or retrying physical removal after a committed zero-ref state):
+        // remove manifest first, then prune the zero-ref manifest_references row.
         auto removeResult = storage_->remove(manifestHash);
         if (!removeResult) {
             return Result<bool>(removeResult.error());
+        }
+        if (trackedManifestRef || pendingPhysicalRemoval) {
+            auto cleanupRef = refCounter_->deleteManifestRef(manifestHash);
+            if (!cleanupRef) {
+                spdlog::warn("Removed manifest {} but failed to prune zero-ref row: {}",
+                             manifestHash, cleanupRef.error().message);
+            }
         }
         {
             std::unique_lock lock(metadataMutex_);
@@ -2197,11 +2213,12 @@ private:
             if (!current) {
                 return current.error();
             }
-            if (current.value().has_value() && current.value().value() == 0) {
-                // Legacy pre-upgrade manifest has no manifest_references row. Leave it untracked
-                // rather than guessing a baseline count so remove() stays on the
-                // ALL(chunk.refCount > 0) fallback until drained or rebuildReferenceDatabase()
-                // runs.
+            if (!current.value().has_value()) {
+                // Legacy pre-upgrade manifest has no manifest_references row (or test double
+                // does not support manifest refcounts). Leave it untracked rather than guessing
+                // a baseline count so remove() stays on the ALL(chunk.refCount > 0) fallback
+                // until drained or rebuildReferenceDatabase() runs. Note: a row with ref_count=0
+                // represents pending physical removal and is resurrected 0 -> 1 below.
                 return {};
             }
         }

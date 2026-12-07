@@ -109,11 +109,16 @@ public:
     virtual Result<bool> hasReferences(std::string_view blockHash) const = 0;
     virtual Result<RefCountStats> getStats() const = 0;
     // Manifest reference counts are tracked separately from block_references so block stats,
-    // GC, and repair only see CAS data blocks. Returns nullopt if unsupported by a test double.
+    // GC, and repair only see CAS data blocks. Returns nullopt if no manifest_references row
+    // exists (legacy untracked manifest) or if unsupported by a test double; returns 0 when a
+    // tracked manifest was decremented to zero and is awaiting physical manifest removal.
     virtual Result<std::optional<uint64_t>>
     getManifestRefCount(std::string_view /*manifestHash*/) const {
         return std::optional<uint64_t>{std::nullopt};
     }
+    // Delete a manifest_references row once physical manifest removal has succeeded (only deletes
+    // rows still at ref_count = 0 so a concurrent resurrection is never removed).
+    virtual Result<void> deleteManifestRef(std::string_view /*manifestHash*/) { return {}; }
 
     // Transaction support
     class ITransaction {
@@ -228,6 +233,7 @@ public:
     Result<RefCountStats> getStats() const override;
     Result<std::optional<uint64_t>>
     getManifestRefCount(std::string_view manifestHash) const override;
+    Result<void> deleteManifestRef(std::string_view manifestHash) override;
 
     // Get unreferenced blocks for garbage collection
     Result<std::vector<std::string>>
