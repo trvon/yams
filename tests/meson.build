@@ -910,6 +910,14 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
+    'name': 'embed_job_seams',
+    'sources': files('unit/daemon/components/embed_job_seams_catch2_test.cpp'),
+    'deps': embedding_service_test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'embedding'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
     'name': 'simeon_entity_extractor',
     'sources': files('unit/daemon/components/simeon_entity_extractor_catch2_test.cpp'),
     'deps': test_deps,
@@ -1910,6 +1918,8 @@ if catch2_dep.found()
       'unit/search/lexical_rerank_catch2_test.cpp',
       'unit/search/final_result_order_catch2_test.cpp',
       'unit/search/search_vector_pipeline_catch2_test.cpp',
+      'unit/search/search_fanout_timeout_catch2_test.cpp',
+      'unit/search/search_fusion_rerank_stage_catch2_test.cpp',
       'unit/search/search_facets_catch2_test.cpp',
     ),
     'deps': test_deps,
@@ -2376,6 +2386,14 @@ if catch2_dep.found()
     'sources': files('unit/vector/vector_database_edge_catch2_test.cpp'),
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'vector'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
+    'name': 'vector_sqlite_hardening',
+    'sources': files('unit/vector/sqlite_vec_hardening_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'vector', 'concurrency'],
     'timeout': 60,
   }]
 

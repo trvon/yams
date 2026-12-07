@@ -12,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <queue>
 #include <string>
@@ -47,12 +48,37 @@ public:
         graphService_ = std::move(graphService);
     }
 
-    void setConfig(const KGScoringConfig& cfg) override { cfg_ = cfg; }
-    const KGScoringConfig& getConfig() const override { return cfg_; }
+    void setConfig(const KGScoringConfig& cfg) override {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        cfg_ = cfg;
+    }
+    KGScoringConfig getConfig() const override {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        return cfg_;
+    }
 
     Result<std::unordered_map<std::string, KGScore>>
     score(const std::string& query_text, const std::vector<std::string>& candidate_ids) override {
-        last_expl_.clear();
+        KGScoringConfig cfgCopy;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            cfgCopy = cfg_;
+        }
+        std::vector<KGExplain> localExpl;
+        auto res = score(query_text, candidate_ids, cfgCopy, &localExpl);
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            last_expl_ = std::move(localExpl);
+        }
+        return res;
+    }
+
+    Result<std::unordered_map<std::string, KGScore>>
+    score(const std::string& query_text, const std::vector<std::string>& candidate_ids,
+          const KGScoringConfig& cfg, std::vector<KGExplain>* explanations_out) override {
+        if (explanations_out != nullptr) {
+            explanations_out->clear();
+        }
 
         if (!store_) {
             return Error{ErrorCode::InvalidState, "SimpleKGScorer: no KnowledgeGraphStore set"};
@@ -80,7 +106,7 @@ public:
 
         // Resolve aliases/phrases to nodes (budget-aware)
         for (const auto& a : query_aliases) {
-            if (timedOut(t0))
+            if (timedOut(t0, cfg))
                 break;
 
             // Try exact first
@@ -132,9 +158,9 @@ public:
         // Pre-compute the 1-hop neighbor union for structural scoring in one batched
         // fetch instead of one statement per query node.
         std::unordered_set<std::int64_t> query_neighbor_union;
-        if (!query_nodes.empty() && !timedOut(t0)) {
+        if (!query_nodes.empty() && !timedOut(t0, cfg)) {
             std::vector<std::int64_t> sources(query_nodes.begin(), query_nodes.end());
-            auto edges = store_->getEdgesFromBatch(sources, std::nullopt, cfg_.max_neighbors);
+            auto edges = store_->getEdgesFromBatch(sources, std::nullopt, cfg.max_neighbors);
             if (!edges)
                 return edges.error();
             for (const auto& [src, outgoing] : edges.value()) {
@@ -147,42 +173,54 @@ public:
         // 2) Score each candidate
         std::unordered_map<std::string, KGScore> out;
         out.reserve(candidate_ids.size());
-        last_expl_.reserve(candidate_ids.size());
+        if (explanations_out != nullptr) {
+            explanations_out->reserve(candidate_ids.size());
+        }
 
         for (const auto& cid : candidate_ids) {
-            if (timedOut(t0))
+            if (timedOut(t0, cfg))
                 break;
 
             KGScore s{};
             KGExplain expl;
-            expl.id = cid;
-            expl.components["query_node_count"] = static_cast<double>(query_nodes.size());
-            expl.components["query_neighbor_count"] =
-                static_cast<double>(query_neighbor_union.size());
+            if (explanations_out != nullptr) {
+                expl.id = cid;
+                expl.components["query_node_count"] = static_cast<double>(query_nodes.size());
+                expl.components["query_neighbor_count"] =
+                    static_cast<double>(query_neighbor_union.size());
+            }
 
             // Resolve candidate as document id (numeric id, hash, or path)
             auto docIdOpt = resolveDocumentId(cid);
             if (!docIdOpt.has_value()) {
                 // If not numeric, emit zeros (missing id implies zero by contract)
-                expl.reasons.emplace_back("Candidate could not be resolved to a document id");
-                last_expl_.push_back(std::move(expl));
+                if (explanations_out != nullptr) {
+                    expl.reasons.emplace_back("Candidate could not be resolved to a document id");
+                    explanations_out->push_back(std::move(expl));
+                }
                 out.emplace(cid, s);
                 continue;
             }
             const auto docId = docIdOpt.value();
-            expl.components["resolved_document_id"] = static_cast<double>(docId);
+            if (explanations_out != nullptr) {
+                expl.components["resolved_document_id"] = static_cast<double>(docId);
+            }
 
             // Fetch document entities
             auto entsR = store_->getDocEntitiesForDocument(docId, 2000, 0);
             if (!entsR) {
                 // If doc lookup fails, keep zero scores (do not hard-fail the whole batch)
-                expl.reasons.emplace_back("Document entity lookup failed");
-                last_expl_.push_back(std::move(expl));
+                if (explanations_out != nullptr) {
+                    expl.reasons.emplace_back("Document entity lookup failed");
+                    explanations_out->push_back(std::move(expl));
+                }
                 out.emplace(cid, s);
                 continue;
             }
             const auto& ents = entsR.value();
-            expl.components["candidate_doc_entity_count"] = static_cast<double>(ents.size());
+            if (explanations_out != nullptr) {
+                expl.components["candidate_doc_entity_count"] = static_cast<double>(ents.size());
+            }
 
             // Build candidate node set
             std::unordered_set<std::int64_t> cand_nodes;
@@ -220,7 +258,9 @@ public:
                     bestQueryCoverage = std::max(bestQueryCoverage, clamp01(surfaceScore));
                 }
             }
-            expl.components["candidate_node_count"] = static_cast<double>(cand_nodes.size());
+            if (explanations_out != nullptr) {
+                expl.components["candidate_node_count"] = static_cast<double>(cand_nodes.size());
+            }
 
             // Entity score: Jaccard between query_nodes and cand_nodes
             const float entity = jaccard(query_nodes, cand_nodes);
@@ -256,9 +296,9 @@ public:
             if (!cand_nodes.empty() && (!query_neighbor_union.empty() || !query_nodes.empty())) {
                 std::unordered_set<std::string> rels;
                 auto accepts = [&](std::string_view rel) {
-                    if (!cfg_.relation_allow.empty()) {
+                    if (!cfg.relation_allow.empty()) {
                         bool ok = false;
-                        for (const auto& a : cfg_.relation_allow) {
+                        for (const auto& a : cfg.relation_allow) {
                             if (rel == a) {
                                 ok = true;
                                 break;
@@ -267,7 +307,7 @@ public:
                         if (!ok)
                             return false;
                     }
-                    for (const auto& b : cfg_.relation_block) {
+                    for (const auto& b : cfg.relation_block) {
                         if (rel == b)
                             return false;
                     }
@@ -275,9 +315,9 @@ public:
                 };
 
                 for (auto nid : cand_nodes) {
-                    if (timedOut(t0))
+                    if (timedOut(t0, cfg))
                         break;
-                    auto edgesR = store_->getEdgesFrom(nid, std::nullopt, cfg_.max_neighbors, 0);
+                    auto edgesR = store_->getEdgesFrom(nid, std::nullopt, cfg.max_neighbors, 0);
                     if (!edgesR) {
                         continue;
                     }
@@ -292,65 +332,71 @@ public:
                 }
                 if (!rels.empty()) {
                     // Normalize by allowed relation universe when provided, else by a soft cap.
-                    const float denom = !cfg_.relation_allow.empty()
-                                            ? static_cast<float>(cfg_.relation_allow.size())
+                    const float denom = !cfg.relation_allow.empty()
+                                            ? static_cast<float>(cfg.relation_allow.size())
                                             : 8.0f;
                     s.features["feature_relation_diversity_ratio"] =
                         std::min(1.0f, static_cast<float>(rels.size()) / std::max(1.0f, denom));
                 }
 
                 // Path support score (budget-aware; optional)
-                if (cfg_.enable_path_enumeration && cfg_.max_hops > 0) {
+                if (cfg.enable_path_enumeration && cfg.max_hops > 0) {
                     s.features["feature_path_support_score"] =
-                        pathSupportScore(query_nodes, cand_nodes, t0);
+                        pathSupportScore(query_nodes, cand_nodes, t0, cfg);
                 }
             }
             out.emplace(cid, s);
 
             // Explanations (best-effort)
-            if (!query_nodes.empty() && !cand_nodes.empty()) {
-                expl.components["entity_jaccard"] = static_cast<double>(s.entity);
-                expl.components["neighbor_overlap"] = static_cast<double>(s.structural);
-                if (auto it = s.features.find("feature_entity_overlap_ratio");
-                    it != s.features.end())
-                    expl.components["entity_overlap_ratio"] = it->second;
-                if (auto it = s.features.find("feature_query_coverage_ratio");
-                    it != s.features.end())
-                    expl.components["query_coverage_ratio"] = it->second;
-                if (s.entity > 0.0f) {
-                    expl.reasons.emplace_back("Shares linked entities with query");
+            if (explanations_out != nullptr) {
+                if (!query_nodes.empty() && !cand_nodes.empty()) {
+                    expl.components["entity_jaccard"] = static_cast<double>(s.entity);
+                    expl.components["neighbor_overlap"] = static_cast<double>(s.structural);
+                    if (auto it = s.features.find("feature_entity_overlap_ratio");
+                        it != s.features.end())
+                        expl.components["entity_overlap_ratio"] = it->second;
+                    if (auto it = s.features.find("feature_query_coverage_ratio");
+                        it != s.features.end())
+                        expl.components["query_coverage_ratio"] = it->second;
+                    if (s.entity > 0.0f) {
+                        expl.reasons.emplace_back("Shares linked entities with query");
+                    }
+                    if (s.structural > 0.0f) {
+                        expl.reasons.emplace_back(
+                            "Candidate entities are neighbors of query-linked entities");
+                    }
+                    if (bestSurfaceSignal > 0.0f) {
+                        expl.components["surface_match_score"] = bestSurfaceSignal;
+                        expl.components["surface_type_weight"] = bestTypeWeight;
+                        expl.reasons.emplace_back(
+                            "Candidate entity labels overlap query phrases: " + bestSurfaceLabel);
+                    }
+                } else {
+                    if (query_nodes.empty()) {
+                        expl.reasons.emplace_back(
+                            "No query entities resolved from KG aliases/labels");
+                    }
+                    if (cand_nodes.empty()) {
+                        expl.reasons.emplace_back("Candidate has no linked KG entities");
+                    }
+                    if (bestSurfaceSignal > 0.0f) {
+                        expl.components["surface_match_score"] = bestSurfaceSignal;
+                        expl.components["surface_type_weight"] = bestTypeWeight;
+                        expl.reasons.emplace_back(
+                            "Candidate entity labels overlap query phrases: " + bestSurfaceLabel);
+                    }
                 }
-                if (s.structural > 0.0f) {
-                    expl.reasons.emplace_back(
-                        "Candidate entities are neighbors of query-linked entities");
-                }
-                if (bestSurfaceSignal > 0.0f) {
-                    expl.components["surface_match_score"] = bestSurfaceSignal;
-                    expl.components["surface_type_weight"] = bestTypeWeight;
-                    expl.reasons.emplace_back("Candidate entity labels overlap query phrases: " +
-                                              bestSurfaceLabel);
-                }
-            } else {
-                if (query_nodes.empty()) {
-                    expl.reasons.emplace_back("No query entities resolved from KG aliases/labels");
-                }
-                if (cand_nodes.empty()) {
-                    expl.reasons.emplace_back("Candidate has no linked KG entities");
-                }
-                if (bestSurfaceSignal > 0.0f) {
-                    expl.components["surface_match_score"] = bestSurfaceSignal;
-                    expl.components["surface_type_weight"] = bestTypeWeight;
-                    expl.reasons.emplace_back("Candidate entity labels overlap query phrases: " +
-                                              bestSurfaceLabel);
-                }
+                explanations_out->push_back(std::move(expl));
             }
-            last_expl_.push_back(std::move(expl));
         }
 
         return out;
     }
 
-    std::vector<KGExplain> getLastExplanations() const override { return last_expl_; }
+    std::vector<KGExplain> getLastExplanations() const override {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        return last_expl_;
+    }
 
 private:
     // Helpers
@@ -589,26 +635,27 @@ private:
                                                        static_cast<float>(cand_nodes.size()));
     }
 
-    // Budget-aware, small-path support score. Enumerate paths up to cfg_.max_hops from query
+    // Budget-aware, small-path support score. Enumerate paths up to cfg.max_hops from query
     // nodes toward candidate nodes. Each discovered path contributes hop_decay^length. The final
     // score is normalized by max_paths (soft cap) and clamped to [0,1]. Relation filters are
     // honored when present by expanding via getEdgesFrom; otherwise we use fast neighbors().
     float pathSupportScore(const std::unordered_set<std::int64_t>& query_nodes,
                            const std::unordered_set<std::int64_t>& cand_nodes,
-                           const std::chrono::steady_clock::time_point& t0) {
-        if (!cfg_.enable_path_enumeration || cfg_.max_hops == 0 || query_nodes.empty() ||
+                           const std::chrono::steady_clock::time_point& t0,
+                           const KGScoringConfig& cfg) const {
+        if (!cfg.enable_path_enumeration || cfg.max_hops == 0 || query_nodes.empty() ||
             cand_nodes.empty()) {
             return 0.0f;
         }
-        const float decay = std::max(0.0f, std::min(1.0f, cfg_.hop_decay));
-        const std::size_t max_paths = std::max<std::size_t>(1, cfg_.max_paths);
+        const float decay = std::max(0.0f, std::min(1.0f, cfg.hop_decay));
+        const std::size_t max_paths = std::max<std::size_t>(1, cfg.max_paths);
         std::size_t paths_found = 0;
         double score_acc = 0.0;
 
         auto accepts = [&](std::string_view rel) {
-            if (!cfg_.relation_allow.empty()) {
+            if (!cfg.relation_allow.empty()) {
                 bool ok = false;
-                for (const auto& a : cfg_.relation_allow) {
+                for (const auto& a : cfg.relation_allow) {
                     if (rel == a) {
                         ok = true;
                         break;
@@ -617,7 +664,7 @@ private:
                 if (!ok)
                     return false;
             }
-            for (const auto& b : cfg_.relation_block) {
+            for (const auto& b : cfg.relation_block) {
                 if (rel == b)
                     return false;
             }
@@ -625,7 +672,7 @@ private:
         };
 
         for (auto q : query_nodes) {
-            if (timedOut(t0))
+            if (timedOut(t0, cfg))
                 break;
             // BFS up to max_hops. P8: propagate a per-path weight = min(edge.weight)
             // along the traversal. When all edges have weight 1.0 (KGEdge default),
@@ -636,11 +683,11 @@ private:
             qq.emplace(q, 0, 1.0f);
             visited.insert(q);
             while (!qq.empty()) {
-                if (timedOut(t0))
+                if (timedOut(t0, cfg))
                     break;
                 auto [node, depth, pathWeight] = qq.front();
                 qq.pop();
-                if (depth > cfg_.max_hops)
+                if (depth > cfg.max_hops)
                     continue;
                 if (depth > 0 && cand_nodes.find(node) != cand_nodes.end()) {
                     // Found a path of length=depth
@@ -650,11 +697,11 @@ private:
                         goto end_enum;
                     // Continue search to possibly find different candidates; do not early return
                 }
-                if (depth == cfg_.max_hops)
+                if (depth == cfg.max_hops)
                     continue;
 
-                if (!cfg_.relation_allow.empty() || !cfg_.relation_block.empty()) {
-                    auto edgesR = store_->getEdgesFrom(node, std::nullopt, cfg_.max_neighbors, 0);
+                if (!cfg.relation_allow.empty() || !cfg.relation_block.empty()) {
+                    auto edgesR = store_->getEdgesFrom(node, std::nullopt, cfg.max_neighbors, 0);
                     if (!edgesR)
                         continue;
                     for (const auto& e : edgesR.value()) {
@@ -666,7 +713,7 @@ private:
                         qq.emplace(e.dstNodeId, depth + 1, std::min(pathWeight, edgeW));
                     }
                 } else {
-                    auto nbR = store_->neighbors(node, cfg_.max_neighbors);
+                    auto nbR = store_->neighbors(node, cfg.max_neighbors);
                     if (!nbR)
                         continue;
                     for (auto nxt : nbR.value()) {
@@ -818,14 +865,16 @@ private:
         return out;
     }
 
-    bool timedOut(const std::chrono::steady_clock::time_point& t0) const {
-        if (cfg_.budget.count() <= 0)
+    static bool timedOut(const std::chrono::steady_clock::time_point& t0,
+                         const KGScoringConfig& cfg) {
+        if (cfg.budget.count() <= 0)
             return false;
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0);
-        return elapsed > cfg_.budget;
+        return elapsed > cfg.budget;
     }
 
+    mutable std::mutex stateMutex_;
     KGScoringConfig cfg_{};
     std::shared_ptr<KnowledgeGraphStore> store_;
     std::shared_ptr<IGraphQueryService> graphService_; // Optional: enhanced traversal

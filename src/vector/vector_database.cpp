@@ -15,6 +15,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
@@ -48,7 +49,7 @@ public:
         backend_config.sqlite_cache_size_kb = config_.sqlite_cache_size_kb;
         backend_config.sqlite_wal_autocheckpoint_pages = config_.sqlite_wal_autocheckpoint_pages;
         backend_config.sqlite_journal_size_limit_bytes = config_.sqlite_journal_size_limit_bytes;
-        backend_ = std::make_unique<SqliteVecBackend>(backend_config);
+        backend_ = std::make_shared<SqliteVecBackend>(backend_config);
     }
 
     bool initialize() {
@@ -226,10 +227,10 @@ public:
 
     void close() {
         std::unique_lock<std::shared_mutex> lock(mutex_);
+        initialized_.store(false, std::memory_order_release);
         if (backend_) {
             backend_->close();
         }
-        initialized_.store(false, std::memory_order_release);
         clearError();
     }
 
@@ -677,9 +678,20 @@ public:
             return Error{ErrorCode::InvalidArgument, "forEachDocumentLevelVector visitor is empty"};
         }
 
-        std::shared_lock<std::shared_mutex> lock(mutex_);
-        return backend_->forEachDocumentLevelVector(
-            [&](VectorRecord&& rec) { return visitor(std::move(rec)); });
+        // Snapshot a shared_ptr to the backend under the facade shared_lock and release the
+        // facade lock before iterating so re-entrant reader, writer (e.g. markAsStale), or
+        // close() calls from inside visitor cannot deadlock, while keeping the backend alive
+        // even if VectorDatabase is closed or destroyed mid-iteration.
+        std::shared_ptr<IVectorBackend> backend;
+        {
+            std::shared_lock<std::shared_mutex> lock(mutex_);
+            if (!initialized_ || !backend_) {
+                return Error{ErrorCode::NotInitialized, "Database not initialized"};
+            }
+            backend = backend_;
+        }
+
+        return backend->forEachDocumentLevelVector(visitor);
     }
 
     Result<bool> hasEmbeddingChecked(const std::string& document_hash) const {
@@ -1160,7 +1172,7 @@ private:
     void clearError() const { has_error_.store(false, std::memory_order_release); }
 
     VectorDatabaseConfig config_;
-    std::unique_ptr<IVectorBackend> backend_;
+    std::shared_ptr<IVectorBackend> backend_;
     std::atomic<bool> initialized_;
     mutable std::atomic<bool> has_error_;
     mutable std::string last_error_;

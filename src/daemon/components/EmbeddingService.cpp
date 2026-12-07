@@ -1,3 +1,5 @@
+#include "embed_job_chunk_planner.h"
+#include "embed_result_flusher.h"
 #include "embedding_derivation_policy.h"
 #include "embedding_input_selection.h"
 #include "embedding_job_split.h"
@@ -48,7 +50,6 @@
 #include <yams/ingest/ingest_helpers.h>
 #include <yams/metadata/knowledge_graph_store.h>
 #include <yams/metadata/metadata_repository.h>
-#include <yams/vector/document_chunker.h>
 #include <yams/vector/vector_database.h>
 
 namespace yams {
@@ -1789,12 +1790,21 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         };
     bool insideDocumentBoundary = false;
     bool documentBoundaryFailed = false;
+    std::string documentBoundaryFailureDetail;
     auto finishMonitor = [&](std::string phase, std::string detail) {
+        if (phase == "failed") {
+            documentBoundaryFailed = true;
+            if (documentBoundaryFailureDetail.empty() && !detail.empty()) {
+                documentBoundaryFailureDetail = detail;
+            }
+        }
         if (insideDocumentBoundary) {
-            documentBoundaryFailed |= phase == "failed";
             return;
         }
         withMonitor([&](InternalEventBus::EmbedJobMonitor& mon) {
+            if (mon.done) {
+                return;
+            }
             mon.phase = std::move(phase);
             mon.detail = std::move(detail);
             mon.processedDocs = mon.succeededDocs + mon.failedDocs + mon.skippedDocs;
@@ -2039,13 +2049,6 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
     // Phase 1: Gather all document content and metadata
     // ============================================================
     const auto tGather = std::chrono::steady_clock::now();
-    struct DocData {
-        std::string hash;
-        std::string text;
-        std::string fileName;
-        std::string filePath;
-        std::string mimeType;
-    };
     const auto chunkPolicy = ConfigResolver::resolveEmbeddingChunkingPolicy();
     const auto selectionCfg = ConfigResolver::resolveEmbeddingSelectionPolicy();
     const auto preparationRecipe = embed::embeddingPreparationRecipe(chunkPolicy, selectionCfg);
@@ -2168,7 +2171,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
     // remain job-scoped; this is not a recursive singleton job.
     auto processDocuments = [&](std::size_t first,
                                 std::size_t last) -> boost::asio::awaitable<void> {
-        std::vector<DocData> docsToEmbed;
+        std::vector<embed::EmbedJobDocument> docsToEmbed;
         docsToEmbed.reserve(job.hashes.size());
         std::vector<std::pair<std::string, std::string>> semanticSourceDocuments;
         semanticSourceDocuments.reserve(job.hashes.size());
@@ -2176,8 +2179,6 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         // Phase 2: optional prepared payload from post-ingest.
         std::vector<InternalEventBus::EmbedPreparedDoc*> preparedDocPtr;
         preparedDocPtr.reserve(job.hashes.size());
-        std::vector<bool> docHasPreparedChunks;
-        docHasPreparedChunks.reserve(job.hashes.size());
 
         std::vector<std::string> skippedGatherHashes;
         skippedGatherHashes.reserve(job.hashes.size());
@@ -2220,7 +2221,6 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                 docsToEmbed.push_back({hash, usePrepared ? std::string{} : text, docInfo.fileName,
                                        docInfo.filePath, docInfo.mimeType});
                 preparedDocPtr.push_back(usePrepared ? prepared : nullptr);
-                docHasPreparedChunks.push_back(usePrepared);
             } catch (const std::exception& e) {
                 spdlog::error("EmbeddingService: exception gathering {}: {}", hash, e.what());
                 failedGather++;
@@ -2310,57 +2310,18 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         // ============================================================
         updateMonitor("chunking", "chunking gathered documents");
         const auto tChunk = std::chrono::steady_clock::now();
-        struct ChunkInfo {
-            size_t docIdx;       // Index into docsToEmbed
-            std::string chunkId; // Unique chunk ID
-            std::string content; // Chunk text
-            size_t startOffset;
-            size_t endOffset;
-            bool prepared;
-        };
-        std::vector<ChunkInfo> allChunks;
-        std::vector<std::string> docPreviews;
-        docPreviews.resize(docsToEmbed.size());
 
-        auto strategy = chunkPolicy.strategy;
-        const auto& ccfg = chunkPolicy.config;
-        const bool chunkCfgOverridden = chunkPolicy.overridden;
-
-        if (timingEnabled && chunkCfgOverridden) {
+        if (timingEnabled && chunkPolicy.overridden) {
+            const auto& ccfg = chunkPolicy.config;
             spdlog::info("[EmbeddingService] job={} chunk_cfg strategy={} target={} min={} max={} "
                          "overlap_size={} "
                          "overlap_pct={:.3f} preserve_sentences={} use_tokens={}",
-                         jobTag, static_cast<int>(strategy), ccfg.target_chunk_size,
+                         jobTag, static_cast<int>(chunkPolicy.strategy), ccfg.target_chunk_size,
                          ccfg.min_chunk_size, ccfg.max_chunk_size, ccfg.overlap_size,
                          ccfg.overlap_percentage, ccfg.preserve_sentences,
                          ccfg.use_token_count ? 1 : 0);
         }
-        uint64_t totalDocChars = 0;
-        uint64_t totalChunkChars = 0;
 
-        // Pre-fill previews + chunks from prepared payload when available.
-        for (size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
-            const auto* pd = preparedDocPtr[docIdx];
-            if (!pd) {
-                continue;
-            }
-            if (!pd->chunks.empty()) {
-                const auto& first = pd->chunks.front().content;
-                docPreviews[docIdx] = first.size() <= 1000 ? first : first.substr(0, 1000);
-            } else {
-                docPreviews[docIdx].clear();
-            }
-
-            for (auto& c : pd->chunks) {
-                totalChunkChars += static_cast<uint64_t>(c.content.size());
-                allChunks.push_back({docIdx, std::move(c.chunkId), std::move(c.content),
-                                     c.startOffset, c.endOffset, true});
-            }
-        }
-
-        // Chunk any remaining docs the legacy way.
-        const bool needChunker = std::any_of(docHasPreparedChunks.begin(),
-                                             docHasPreparedChunks.end(), [](bool v) { return !v; });
         auto markChunkingAborted = [&](bool cancelled) {
             std::vector<std::string> hashesToUpdate;
             hashesToUpdate.reserve(docsToEmbed.size());
@@ -2391,344 +2352,61 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
             finishMonitor("failed", "embedding service shutting down during chunking");
         };
 
-        struct ChunkBuildResult {
-            uint64_t docChars{0};
-            uint64_t chunkChars{0};
-            std::string preview;
-            std::vector<ChunkInfo> chunks;
-            std::exception_ptr error;
-        };
+        auto plan = embed::planEmbedJobChunks(docsToEmbed, preparedDocPtr, chunkPolicy,
+                                              selectionCfg, [&]() -> embed::ChunkPlanAbortReason {
+                                                  if (isJobCanceled()) {
+                                                      return embed::ChunkPlanAbortReason::Cancelled;
+                                                  }
+                                                  if (stop_.load(std::memory_order_acquire)) {
+                                                      return embed::ChunkPlanAbortReason::Shutdown;
+                                                  }
+                                                  return embed::ChunkPlanAbortReason::None;
+                                              });
 
-        std::vector<ChunkBuildResult> chunkResults(docsToEmbed.size());
-        bool abortedDuringChunking = false;
-
-        auto buildChunksForDoc = [&](std::size_t docIdx) {
-            if (preparedDocPtr[docIdx]) {
-                return;
-            }
-            if (isJobCanceled()) {
-                abortedDuringChunking = true;
-                return;
-            }
-            if (stop_.load(std::memory_order_acquire)) {
-                abortedDuringChunking = true;
-                return;
-            }
-
-            auto& result = chunkResults[docIdx];
-            const auto& doc = docsToEmbed[docIdx];
-            result.docChars = static_cast<uint64_t>(doc.text.size());
-            result.preview = doc.text.size() <= 1000 ? doc.text : doc.text.substr(0, 1000);
-
-            if (!needChunker) {
-                return;
-            }
-
-            auto localChunker = yams::vector::createChunker(strategy, ccfg, nullptr);
-            if (!localChunker) {
-                return;
-            }
-
-            auto chunks = localChunker->chunkDocument(doc.text, doc.hash);
-            if (chunks.empty()) {
-                result.chunks.push_back({docIdx, yams::vector::utils::generateChunkId(doc.hash, 0),
-                                         doc.text, 0, doc.text.size(), false});
-                result.chunkChars += static_cast<uint64_t>(doc.text.size());
-                return;
-            }
-
-            result.chunks.reserve(chunks.size());
-            for (std::size_t i = 0; i < chunks.size(); ++i) {
-                auto& c = chunks[i];
-                std::string chunkId;
-                if (c.chunk_id.empty()) {
-                    chunkId = yams::vector::utils::generateChunkId(doc.hash, i);
-                } else {
-                    chunkId = std::move(c.chunk_id);
-                }
-                result.chunkChars += static_cast<uint64_t>(c.content.size());
-                result.chunks.push_back({docIdx, std::move(chunkId), std::move(c.content),
-                                         c.start_offset, c.end_offset, false});
-            }
-        };
-
-        for (std::size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
-            try {
-                buildChunksForDoc(docIdx);
-            } catch (...) {
-                chunkResults[docIdx].error = std::current_exception();
-            }
-        }
-
-        for (std::size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
-            if (chunkResults[docIdx].error) {
-                std::rethrow_exception(chunkResults[docIdx].error);
-            }
-        }
-        if (abortedDuringChunking) {
-            markChunkingAborted(isJobCanceled());
+        if (plan.aborted) {
+            markChunkingAborted(plan.cancelled || isJobCanceled());
             co_return;
         }
 
-        for (std::size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
-            if (preparedDocPtr[docIdx]) {
-                continue;
+        if (!documentAtATime) {
+            preparedDocPtr.clear();
+            for (auto& candidate : candidates) {
+                candidate.prepared = nullptr;
             }
-            auto& result = chunkResults[docIdx];
-            totalDocChars += result.docChars;
-            docPreviews[docIdx] = std::move(result.preview);
-            totalChunkChars += result.chunkChars;
-            allChunks.insert(allChunks.end(), std::make_move_iterator(result.chunks.begin()),
-                             std::make_move_iterator(result.chunks.end()));
-            std::string{}.swap(docsToEmbed[docIdx].text);
+            std::vector<InternalEventBus::EmbedPreparedDoc>{}.swap(job.preparedDocs);
         }
 
+        auto& allChunks = plan.allChunks;
         spdlog::debug("EmbeddingService: chunked {} documents into {} chunks", docsToEmbed.size(),
-                      allChunks.size());
-        // Host-side retained bytes for this job. Prepared payload already moved into allChunks;
-        // provider workspace is not observable here and is deliberately not estimated as if it
-        // were.
+                      plan.preSelectionChunkCount);
+        // Host-side retained bytes for this job. Prepared payload has been moved into
+        // allChunks and released; provider workspace is not observable here and is deliberately
+        // not estimated as if it were.
         spdlog::debug("EmbeddingService: job={} retained host_bytes={} prepared_bytes={}", jobTag,
                       embed::chunkPayloadBytes(allChunks),
                       embed::preparedPayloadBytes(job.preparedDocs));
         updateMonitorCounts([&](InternalEventBus::EmbedJobMonitor& mon) {
             if (documentAtATime) {
-                mon.totalChunks += allChunks.size();
+                mon.totalChunks += plan.preSelectionChunkCount;
             } else {
-                mon.totalChunks = allChunks.size();
+                mon.totalChunks = plan.preSelectionChunkCount;
             }
             mon.processedDocs = approxProcessedDocs(mon);
             mon.detail = "chunked docs=" + std::to_string(docsToEmbed.size()) +
-                         " chunks=" + std::to_string(allChunks.size());
+                         " chunks=" + std::to_string(plan.preSelectionChunkCount);
         });
 
         if (selectionCfg.mode != ConfigResolver::EmbeddingSelectionPolicy::Mode::Full &&
-            !allChunks.empty()) {
-            auto looksLikeHeading = [](const std::string& text) {
-                if (text.empty()) {
-                    return false;
-                }
-                std::size_t lineEnd = text.find('\n');
-                if (lineEnd == std::string::npos) {
-                    lineEnd = text.size();
-                }
-                std::string firstLine = text.substr(0, lineEnd);
-                firstLine.erase(firstLine.begin(),
-                                std::find_if(firstLine.begin(), firstLine.end(),
-                                             [](unsigned char ch) { return !std::isspace(ch); }));
-                firstLine.erase(std::find_if(firstLine.rbegin(), firstLine.rend(),
-                                             [](unsigned char ch) { return !std::isspace(ch); })
-                                    .base(),
-                                firstLine.end());
-                if (firstLine.empty()) {
-                    return false;
-                }
-                if (firstLine.rfind("#", 0) == 0 || firstLine.rfind("##", 0) == 0) {
-                    return true;
-                }
-                if (firstLine.size() <= 120 && firstLine.back() == ':') {
-                    return true;
-                }
-                int alpha = 0;
-                int upper = 0;
-                for (unsigned char ch : firstLine) {
-                    if (std::isalpha(ch)) {
-                        ++alpha;
-                        if (std::isupper(ch)) {
-                            ++upper;
-                        }
-                    }
-                }
-                return alpha >= 6 && upper >= (alpha * 8) / 10;
-            };
-
-            std::vector<std::vector<std::size_t>> perDocChunkIdx(docsToEmbed.size());
-            for (std::size_t idx = 0; idx < allChunks.size(); ++idx) {
-                auto docIdx = allChunks[idx].docIdx;
-                if (docIdx >= perDocChunkIdx.size()) {
-                    continue;
-                }
-                if (docHasPreparedChunks[docIdx]) {
-                    continue;
-                }
-                perDocChunkIdx[docIdx].push_back(idx);
-            }
-
-            std::vector<ChunkInfo> selectedChunks;
-            selectedChunks.reserve(allChunks.size());
-            std::size_t droppedChunks = 0;
-            std::size_t totalSelectedChars = 0;
-
-            // Keep prepared chunks untouched.
-            for (const auto& c : allChunks) {
-                if (c.prepared) {
-                    totalSelectedChars += c.content.size();
-                    selectedChunks.push_back(c);
-                }
-            }
-
-            struct SelectionResult {
-                std::vector<ChunkInfo> chunks;
-                std::size_t droppedChunks{0};
-                std::size_t selectedChars{0};
-                std::exception_ptr error;
-            };
-
-            std::vector<SelectionResult> selectionResults(perDocChunkIdx.size());
-            auto selectChunksForDoc = [&](std::size_t docIdx) {
-                const auto& chunkIndexes = perDocChunkIdx[docIdx];
-                if (chunkIndexes.empty()) {
-                    return;
-                }
-
-                auto& out = selectionResults[docIdx];
-                std::size_t effectiveMaxChunks = selectionCfg.maxChunksPerDoc;
-                std::size_t effectiveMaxChars = selectionCfg.maxCharsPerDoc;
-                if (selectionCfg.mode == ConfigResolver::EmbeddingSelectionPolicy::Mode::Adaptive) {
-                    const std::size_t localChunkCount = chunkIndexes.size();
-                    if (effectiveMaxChunks > 0) {
-                        effectiveMaxChunks = std::min<std::size_t>(
-                            std::max<std::size_t>(effectiveMaxChunks, 4u),
-                            std::max<std::size_t>(effectiveMaxChunks,
-                                                  4u + (localChunkCount / 12u)));
-                    }
-                    if (effectiveMaxChars > 0) {
-                        effectiveMaxChars = std::max<std::size_t>(effectiveMaxChars,
-                                                                  16000u + localChunkCount * 256u);
-                    }
-                }
-
-                if (selectionCfg.strategy ==
-                    ConfigResolver::EmbeddingSelectionPolicy::Strategy::IntroHeadings) {
-                    std::size_t selectedCount = 0;
-                    std::size_t selectedChars = 0;
-                    bool pickedAny = false;
-
-                    for (std::size_t rank = 0; rank < chunkIndexes.size(); ++rank) {
-                        if (effectiveMaxChunks > 0 && selectedCount >= effectiveMaxChunks) {
-                            break;
-                        }
-                        const auto idx = chunkIndexes[rank];
-                        const auto& chunk = allChunks[idx];
-                        if (rank != 0 && !looksLikeHeading(chunk.content)) {
-                            continue;
-                        }
-                        const auto chunkSize = chunk.content.size();
-                        if (effectiveMaxChars > 0 && selectedChars > 0 &&
-                            (selectedChars + chunkSize) > effectiveMaxChars) {
-                            continue;
-                        }
-                        out.chunks.push_back(std::move(allChunks[idx]));
-                        pickedAny = true;
-                        selectedCount += 1;
-                        selectedChars += chunkSize;
-                    }
-
-                    if (!pickedAny) {
-                        const auto fallbackIdx = chunkIndexes.front();
-                        selectedChars += allChunks[fallbackIdx].content.size();
-                        out.chunks.push_back(std::move(allChunks[fallbackIdx]));
-                        selectedCount = 1;
-                    }
-                    out.selectedChars = selectedChars;
-                    out.droppedChunks = chunkIndexes.size() - selectedCount;
-                    return;
-                }
-
-                struct ScoredChunk {
-                    double score;
-                    std::size_t idx;
-                };
-                std::vector<ScoredChunk> scored;
-                scored.reserve(chunkIndexes.size());
-
-                for (std::size_t rank = 0; rank < chunkIndexes.size(); ++rank) {
-                    const auto idx = chunkIndexes[rank];
-                    const auto& chunk = allChunks[idx];
-                    const auto chunkSize = chunk.content.size();
-                    double score = 1.0 / (1.0 + static_cast<double>(rank));
-                    if (rank == 0) {
-                        score += selectionCfg.introBoost;
-                    }
-                    if (looksLikeHeading(chunk.content)) {
-                        score += selectionCfg.headingBoost;
-                    }
-                    if (chunkSize >= 200 && chunkSize <= 1600) {
-                        score += 0.25;
-                    } else if (chunkSize < 80) {
-                        score -= 0.15;
-                    }
-                    scored.push_back(ScoredChunk{score, idx});
-                }
-
-                std::stable_sort(
-                    scored.begin(), scored.end(),
-                    [](const ScoredChunk& a, const ScoredChunk& b) { return a.score > b.score; });
-
-                std::size_t selectedCount = 0;
-                std::size_t selectedChars = 0;
-                for (const auto& item : scored) {
-                    if (effectiveMaxChunks > 0 && selectedCount >= effectiveMaxChunks) {
-                        break;
-                    }
-                    const auto chunkSize = allChunks[item.idx].content.size();
-                    if (effectiveMaxChars > 0 && selectedChars > 0 &&
-                        (selectedChars + chunkSize) > effectiveMaxChars) {
-                        continue;
-                    }
-                    out.chunks.push_back(std::move(allChunks[item.idx]));
-                    selectedCount += 1;
-                    selectedChars += chunkSize;
-                }
-
-                if (selectedCount == 0) {
-                    const auto fallbackIdx = chunkIndexes.front();
-                    selectedChars += allChunks[fallbackIdx].content.size();
-                    out.chunks.push_back(std::move(allChunks[fallbackIdx]));
-                    selectedCount = 1;
-                }
-
-                out.selectedChars = selectedChars;
-                out.droppedChunks = chunkIndexes.size() - selectedCount;
-            };
-
-            for (std::size_t docIdx = 0; docIdx < perDocChunkIdx.size(); ++docIdx) {
-                try {
-                    selectChunksForDoc(docIdx);
-                } catch (...) {
-                    selectionResults[docIdx].error = std::current_exception();
-                }
-            }
-
-            for (const auto& result : selectionResults) {
-                if (result.error) {
-                    std::rethrow_exception(result.error);
-                }
-            }
-
-            for (auto& result : selectionResults) {
-                droppedChunks += result.droppedChunks;
-                totalSelectedChars += result.selectedChars;
-                selectedChunks.insert(selectedChunks.end(),
-                                      std::make_move_iterator(result.chunks.begin()),
-                                      std::make_move_iterator(result.chunks.end()));
-            }
-
-            if (!selectedChunks.empty()) {
-                allChunks = std::move(selectedChunks);
-                totalChunkChars = totalSelectedChars;
-                if (timingEnabled || poolDebug) {
-                    spdlog::info("[EmbeddingService] chunk_selection mode={} selected_chunks={} "
-                                 "dropped_chunks={} "
-                                 "max_chunks_per_doc={} max_chars_per_doc={} selected_chars={}",
-                                 selectionCfg.mode ==
-                                         ConfigResolver::EmbeddingSelectionPolicy::Mode::Budgeted
-                                     ? "budgeted"
-                                     : "adaptive",
-                                 allChunks.size(), droppedChunks, selectionCfg.maxChunksPerDoc,
-                                 selectionCfg.maxCharsPerDoc, totalChunkChars);
-                }
-            }
+            !allChunks.empty() && (timingEnabled || poolDebug)) {
+            spdlog::info("[EmbeddingService] chunk_selection mode={} selected_chunks={} "
+                         "dropped_chunks={} "
+                         "max_chunks_per_doc={} max_chars_per_doc={} selected_chars={}",
+                         selectionCfg.mode ==
+                                 ConfigResolver::EmbeddingSelectionPolicy::Mode::Budgeted
+                             ? "budgeted"
+                             : "adaptive",
+                         allChunks.size(), plan.droppedChunks, selectionCfg.maxChunksPerDoc,
+                         selectionCfg.maxCharsPerDoc, plan.totalChunkChars);
         }
 
         logPhase("chunk", tChunk,
@@ -2738,41 +2416,14 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                              docsToEmbed.empty() ? 0.0
                                                  : (static_cast<double>(allChunks.size()) /
                                                     static_cast<double>(docsToEmbed.size())),
-                             totalDocChars,
+                             plan.totalDocChars,
                              docsToEmbed.empty() ? 0.0
-                                                 : (static_cast<double>(totalDocChars) /
+                                                 : (static_cast<double>(plan.totalDocChars) /
                                                     static_cast<double>(docsToEmbed.size())),
-                             totalChunkChars,
+                             plan.totalChunkChars,
                              allChunks.empty() ? 0.0
-                                               : (static_cast<double>(totalChunkChars) /
+                                               : (static_cast<double>(plan.totalChunkChars) /
                                                   static_cast<double>(allChunks.size()))));
-
-        auto markAllFailed = [&]() {
-            countedFailureDocs += docsToEmbed.size();
-            failed_.fetch_add(docsToEmbed.size());
-            if (documentAtATime) {
-                updateMonitorCounts([&](InternalEventBus::EmbedJobMonitor& mon) {
-                    mon.failedDocs += docsToEmbed.size();
-                    mon.processedDocs = mon.succeededDocs + mon.failedDocs + mon.skippedDocs;
-                });
-            }
-            std::vector<std::string> failedHashes;
-            failedHashes.reserve(docsToEmbed.size());
-            for (const auto& doc : docsToEmbed) {
-                failedHashes.push_back(doc.hash);
-            }
-            enqueueAttemptRepairStatusUpdate(std::move(failedHashes),
-                                             metadata::RepairStatus::Failed,
-                                             "EmbeddingService::chunkFailed");
-            finishMonitor("failed", "embedding job failed");
-        };
-
-        struct DocEmbeddingAccumulator {
-            std::vector<float> sumEmbedding;
-            std::vector<std::string> sourceChunkIds;
-        };
-        std::vector<DocEmbeddingAccumulator> docAccumulators(docsToEmbed.size());
-        std::vector<bool> docFailed(docsToEmbed.size(), false);
 
         // ============================================================
         // Phase 3: Batch embedding call with sub-batching to avoid timeouts
@@ -2881,52 +2532,60 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         const auto tInsert = std::chrono::steady_clock::now();
         const std::size_t insertChunkSize =
             std::clamp<std::size_t>(std::max<std::size_t>(64u, kMaxBatchSize * 2u), 64u, 512u);
-        std::vector<yams::vector::VectorRecord> insertBuffer;
-        insertBuffer.reserve(insertChunkSize);
-        std::unordered_map<std::string, std::pair<std::size_t, std::size_t>> persistedRecordCounts;
 
-        std::size_t insertedChunkRecords = 0;
-        std::size_t insertedDocRecords = 0;
-        auto flushInsertBuffer = [&]() -> bool {
-            if (insertBuffer.empty()) {
-                return true;
-            }
-            if (!vdb->insertVectorsBatch(insertBuffer)) {
-                logPhase("vdb_insert", tInsert,
-                         fmt::format(
-                             "chunk_records={} doc_records={} pending={} chunk_size={} result=fail "
-                             "err='{}'",
-                             insertedChunkRecords, insertedDocRecords, insertBuffer.size(),
-                             insertChunkSize, vdb->getLastError()));
-                spdlog::error("EmbeddingService: vector insert failed (pending={}): {}",
-                              insertBuffer.size(), vdb->getLastError());
-                return false;
-            }
-
-            for (const auto& record : insertBuffer) {
-                auto& persistedCounts = persistedRecordCounts[record.document_hash];
-                if (record.level == yams::vector::EmbeddingLevel::DOCUMENT) {
-                    ++insertedDocRecords;
-                    ++persistedCounts.second;
-                } else {
-                    ++insertedChunkRecords;
-                    ++persistedCounts.first;
+        std::vector<embed::EmbedResultDocMeta> flusherDocs;
+        flusherDocs.reserve(docsToEmbed.size());
+        for (const auto& doc : docsToEmbed) {
+            flusherDocs.push_back({doc.hash, doc.fileName, doc.filePath, doc.mimeType});
+        }
+        embed::EmbedResultFlusher flusher(
+            embed::EmbedResultFlusherConfig{insertChunkSize, embeddingSpaceIdentity,
+                                            embeddingProviderVersion},
+            std::move(flusherDocs), std::move(plan.docPreviews),
+            [&](const std::vector<yams::vector::VectorRecord>& batch) -> Result<void> {
+                if (!vdb->insertVectorsBatch(batch)) {
+                    return Error{ErrorCode::DatabaseError, vdb->getLastError()};
                 }
-            }
+                return Result<void>();
+            });
 
-            insertBuffer.clear();
-            return true;
+        auto logVdbInsertFailure = [&](const Error& err) {
+            logPhase(
+                "vdb_insert", tInsert,
+                fmt::format("chunk_records={} doc_records={} pending={} chunk_size={} result=fail "
+                            "err='{}'",
+                            flusher.insertedChunkRecords(), flusher.insertedDocRecords(),
+                            flusher.pendingBufferSize(), flusher.insertChunkSize(), err.message));
+            spdlog::error("EmbeddingService: vector insert failed (pending={}): {}",
+                          flusher.pendingBufferSize(), err.message);
         };
 
-        auto dropBufferedRecordsForDocument = [&](std::string_view documentHash) {
-            if (insertBuffer.empty()) {
-                return;
+        auto markAllFailed = [&](std::string_view detail = "embedding job failed",
+                                 bool countAsDropped = false) {
+            std::vector<std::string> failedHashes;
+            failedHashes.reserve(docsToEmbed.size());
+            for (std::size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
+                const auto rollback = flusher.rollbackDocument(docIdx);
+                if (rollback.newlyFailed) {
+                    failedHashes.push_back(rollback.docHash);
+                }
             }
-            insertBuffer.erase(std::remove_if(insertBuffer.begin(), insertBuffer.end(),
-                                              [&](const yams::vector::VectorRecord& record) {
-                                                  return record.document_hash == documentHash;
-                                              }),
-                               insertBuffer.end());
+            const std::size_t newlyFailedCount = failedHashes.size();
+            if (newlyFailedCount > 0) {
+                countedFailureDocs += newlyFailedCount;
+                failed_.fetch_add(newlyFailedCount, std::memory_order_relaxed);
+                if (countAsDropped) {
+                    InternalEventBus::instance().incEmbedDropped(newlyFailedCount);
+                }
+                updateMonitorCounts([&](InternalEventBus::EmbedJobMonitor& mon) {
+                    mon.failedDocs += newlyFailedCount;
+                    mon.processedDocs = mon.succeededDocs + mon.failedDocs + mon.skippedDocs;
+                });
+                enqueueAttemptRepairStatusUpdate(std::move(failedHashes),
+                                                 metadata::RepairStatus::Failed,
+                                                 "EmbeddingService::chunkFailed");
+            }
+            finishMonitor("failed", std::string(detail));
         };
 
         auto advancePastDocumentChunks = [&](std::size_t cursor, std::size_t docIdx) {
@@ -2937,45 +2596,26 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         };
 
         auto markDocumentFailed = [&](std::size_t docIdx, const std::string& reason) {
-            if (docIdx >= docsToEmbed.size() || docFailed[docIdx]) {
+            const auto rollback = flusher.rollbackDocument(docIdx);
+            if (!rollback.newlyFailed) {
                 return;
             }
 
-            const auto& doc = docsToEmbed[docIdx];
-            docFailed[docIdx] = true;
-            dropBufferedRecordsForDocument(doc.hash);
-
-            if (auto it = persistedRecordCounts.find(doc.hash); it != persistedRecordCounts.end()) {
-                insertedChunkRecords = insertedChunkRecords >= it->second.first
-                                           ? insertedChunkRecords - it->second.first
-                                           : 0;
-                insertedDocRecords = insertedDocRecords >= it->second.second
-                                         ? insertedDocRecords - it->second.second
-                                         : 0;
-                persistedRecordCounts.erase(it);
-            }
-
-            // Do not delete by hash: another attempt may already have committed vectors.
-            // Begin invalidates readiness; generation-scoped partial-vector cleanup is separate.
-
-            auto& acc = docAccumulators[docIdx];
-            acc.sumEmbedding.clear();
-            acc.sourceChunkIds.clear();
-            docPreviews[docIdx].clear();
-
+            documentBoundaryFailed = true;
             countedFailureDocs += 1;
             failed_.fetch_add(1, std::memory_order_relaxed);
-            enqueueAttemptRepairStatusUpdate(std::vector<std::string>{doc.hash},
+            enqueueAttemptRepairStatusUpdate(std::vector<std::string>{rollback.docHash},
                                              metadata::RepairStatus::Failed,
                                              "EmbeddingService::embeddingFailed");
             updateMonitorCounts([&](InternalEventBus::EmbedJobMonitor& mon) {
                 mon.failedDocs += 1;
                 mon.processedDocs = approxProcessedDocs(mon);
-                mon.detail = "failed document " +
-                             doc.hash.substr(0, std::min<std::size_t>(12, doc.hash.size()));
+                mon.detail =
+                    "failed document " +
+                    rollback.docHash.substr(0, std::min<std::size_t>(12, rollback.docHash.size()));
             });
             spdlog::warn("EmbeddingService: skipping document {} after embedding failure: {}",
-                         doc.hash, reason);
+                         rollback.docHash, reason);
         };
 
         std::vector<std::size_t> subChunkIndices;
@@ -2989,7 +2629,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                 std::vector<std::string> pendingHashes;
                 pendingHashes.reserve(docsToEmbed.size());
                 for (std::size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
-                    if (!docFailed[docIdx]) {
+                    if (!flusher.isDocumentFailed(docIdx)) {
                         pendingHashes.push_back(docsToEmbed[docIdx].hash);
                         (void)vdb->deleteVectorsByDocument(docsToEmbed[docIdx].hash);
                     }
@@ -3007,9 +2647,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                     "EmbeddingService: aborting job={} before infer sub-batch start={} (chunks={} "
                     "docs={}) due to shutdown",
                     jobTag, start, allChunks.size(), docsToEmbed.size());
-                if (start == 0) {
-                    markAllFailed();
-                }
+                markAllFailed("Embedding service stopping", /*countAsDropped=*/true);
                 co_return;
             }
             const std::size_t take = std::min(adaptiveBatchCap, allChunks.size() - start);
@@ -3189,36 +2827,11 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
             for (size_t local = 0; local < batchEmbeddings.size(); ++local) {
                 const size_t chunkIdx = start + local;
                 auto& chunk = allChunks[chunkIdx];
-                auto& emb = batchEmbeddings[local];
-                const auto& doc = docsToEmbed[chunk.docIdx];
-
-                auto& acc = docAccumulators[chunk.docIdx];
-                if (acc.sumEmbedding.empty()) {
-                    acc.sumEmbedding.assign(emb.size(), 0.0f);
-                }
-                const size_t dim = std::min(acc.sumEmbedding.size(), emb.size());
-                for (size_t j = 0; j < dim; ++j) {
-                    acc.sumEmbedding[j] += emb[j];
-                }
-                acc.sourceChunkIds.push_back(chunk.chunkId);
-
-                yams::vector::VectorRecord rec;
-                rec.document_hash = doc.hash;
-                rec.chunk_id = chunk.chunkId;
-                rec.embedding = std::move(emb);
-                rec.model_id = embeddingSpaceIdentity;
-                rec.model_version = embeddingProviderVersion;
-                rec.embedding_dim = rec.embedding.size();
-                rec.content = std::move(subBatch[local]);
-                rec.start_offset = chunk.startOffset;
-                rec.end_offset = chunk.endOffset;
-                rec.level = yams::vector::EmbeddingLevel::CHUNK;
-                rec.metadata["name"] = doc.fileName;
-                rec.metadata["mime_type"] = doc.mimeType;
-                rec.metadata["path"] = doc.filePath;
-                insertBuffer.push_back(std::move(rec));
-
-                if (insertBuffer.size() >= insertChunkSize && !flushInsertBuffer()) {
+                auto appendRes = flusher.appendChunkEmbedding(embed::ChunkEmbeddingInput{
+                    chunk.docIdx, chunk.chunkId, std::move(subBatch[local]), chunk.startOffset,
+                    chunk.endOffset, std::move(batchEmbeddings[local])});
+                if (!appendRes) {
+                    logVdbInsertFailure(appendRes.error());
                     markAllFailed();
                     co_return;
                 }
@@ -3235,81 +2848,30 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
             start = end;
         }
 
-        if (!flushInsertBuffer()) {
-            markAllFailed();
-            co_return;
-        }
-
-        std::vector<bool> docInserted(docsToEmbed.size(), false);
-        for (size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
-            auto& acc = docAccumulators[docIdx];
-            if (acc.sourceChunkIds.empty() || acc.sumEmbedding.empty()) {
-                continue;
-            }
-
-            float norm = 0.0f;
-            for (float v : acc.sumEmbedding) {
-                norm += v * v;
-            }
-            if (norm > 0.0f) {
-                norm = std::sqrt(norm);
-                for (float& v : acc.sumEmbedding) {
-                    v /= norm;
-                }
-            }
-
-            const auto& doc = docsToEmbed[docIdx];
-            semanticSourceDocuments.emplace_back(doc.hash, doc.filePath);
-            yams::vector::VectorRecord docRec;
-            docRec.document_hash = doc.hash;
-            docRec.chunk_id = yams::vector::utils::generateChunkId(doc.hash, 999999);
-            docRec.embedding = std::move(acc.sumEmbedding);
-            docRec.model_id = embeddingSpaceIdentity;
-            docRec.model_version = embeddingProviderVersion;
-            docRec.embedding_dim = docRec.embedding.size();
-            docRec.content = std::move(docPreviews[docIdx]);
-            docRec.level = yams::vector::EmbeddingLevel::DOCUMENT;
-            docRec.source_chunk_ids = std::move(acc.sourceChunkIds);
-            docRec.metadata["name"] = doc.fileName;
-            docRec.metadata["mime_type"] = doc.mimeType;
-            docRec.metadata["path"] = doc.filePath;
-            insertBuffer.push_back(std::move(docRec));
-            docInserted[docIdx] = true;
-
-            if (insertBuffer.size() >= insertChunkSize && !flushInsertBuffer()) {
-                markAllFailed();
-                co_return;
-            }
-        }
-
-        if (!flushInsertBuffer()) {
+        if (auto finalizeRes = flusher.finalizeDocuments(semanticSourceDocuments); !finalizeRes) {
+            logVdbInsertFailure(finalizeRes.error());
             markAllFailed();
             co_return;
         }
 
         logPhase("build_records", tBuild,
                  fmt::format("docs={} chunks={} chunk_records={} doc_records={}",
-                             docsToEmbed.size(), allChunks.size(), insertedChunkRecords,
-                             insertedDocRecords));
+                             docsToEmbed.size(), allChunks.size(), flusher.insertedChunkRecords(),
+                             flusher.insertedDocRecords()));
 
-        logPhase(
-            "vdb_insert", tInsert,
-            fmt::format("chunk_records={} doc_records={} total_records={} chunk_size={} result=ok",
-                        insertedChunkRecords, insertedDocRecords,
-                        insertedChunkRecords + insertedDocRecords, insertChunkSize));
+        logPhase("vdb_insert", tInsert,
+                 fmt::format("chunk_records={} doc_records={} total_records={} chunk_size={} "
+                             "result=ok",
+                             flusher.insertedChunkRecords(), flusher.insertedDocRecords(),
+                             flusher.insertedChunkRecords() + flusher.insertedDocRecords(),
+                             flusher.insertChunkSize()));
 
         // Update metadata and repair status for all succeeded documents (single transaction each).
         // Keep semantic graph timing separate: graph construction is part of post-ingest retrieval
         // quality, but it should not be hidden inside "metadata_update" when diagnosing ingestion
         // throughput.
         const auto tMeta = std::chrono::steady_clock::now();
-        std::vector<std::string> successHashes;
-        successHashes.reserve(docsToEmbed.size());
-        for (std::size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
-            if (!docFailed[docIdx] && docInserted[docIdx]) {
-                successHashes.push_back(docsToEmbed[docIdx].hash);
-            }
-        }
+        auto successHashes = flusher.succeededDocumentHashes();
         const auto successCount = successHashes.size();
 
         if (!successHashes.empty()) {
@@ -3411,7 +2973,8 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         }
 
         logPoolState("job_end");
-        finishMonitor("completed", "embedding job completed");
+        finishMonitor(documentBoundaryFailed ? "failed" : "completed",
+                      documentBoundaryFailed ? "embedding job failed" : "embedding job completed");
 
         spdlog::debug("EmbeddingService: batch complete (succeeded={}, skipped={}, failed={})",
                       successCount, skipped, failedGather + (docsToEmbed.size() - successCount));
@@ -3452,9 +3015,11 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
     finishMonitor(isJobCanceled()          ? "cancelled"
                   : documentBoundaryFailed ? "failed"
                                            : "completed",
-                  isJobCanceled()          ? "embedding job canceled"
-                  : documentBoundaryFailed ? "embedding job failed"
-                                           : "embedding job completed");
+                  isJobCanceled() ? "embedding job canceled"
+                  : documentBoundaryFailed
+                      ? (documentBoundaryFailureDetail.empty() ? std::string{"embedding job failed"}
+                                                               : documentBoundaryFailureDetail)
+                      : "embedding job completed");
 }
 
 } // namespace daemon

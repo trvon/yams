@@ -1,8 +1,10 @@
 #include <yams/daemon/components/embed_preparer.h>
 
-#include <algorithm>
-#include <cctype>
+#include "embed_job_chunk_planner.h"
+
 #include <span>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <yams/crypto/hasher.h>
@@ -10,55 +12,6 @@
 #include <yams/vector/vector_database.h>
 
 namespace yams::daemon::embed {
-
-namespace {
-
-bool looksLikeHeading(const std::string& text) {
-    if (text.empty()) {
-        return false;
-    }
-    std::size_t lineEnd = text.find('\n');
-    if (lineEnd == std::string::npos) {
-        lineEnd = text.size();
-    }
-    std::string firstLine = text.substr(0, lineEnd);
-    firstLine.erase(firstLine.begin(),
-                    std::find_if(firstLine.begin(), firstLine.end(),
-                                 [](unsigned char ch) { return !std::isspace(ch); }));
-    firstLine.erase(std::find_if(firstLine.rbegin(), firstLine.rend(),
-                                 [](unsigned char ch) { return !std::isspace(ch); })
-                        .base(),
-                    firstLine.end());
-
-    if (firstLine.empty()) {
-        return false;
-    }
-    if (firstLine.rfind("#", 0) == 0) {
-        return true;
-    }
-    if (firstLine.size() <= 120 && firstLine.back() == ':') {
-        return true;
-    }
-
-    int alpha = 0;
-    int upper = 0;
-    for (unsigned char ch : firstLine) {
-        if (std::isalpha(ch)) {
-            ++alpha;
-            if (std::isupper(ch)) {
-                ++upper;
-            }
-        }
-    }
-    return alpha >= 6 && upper >= (alpha * 8) / 10;
-}
-
-struct ScoredChunk {
-    double score;
-    std::size_t idx;
-};
-
-} // namespace
 
 std::optional<InternalEventBus::EmbedPreparedDoc>
 prepareEmbedPreparedDoc(const EmbedSourceDoc& src, yams::vector::DocumentChunker& chunker,
@@ -85,100 +38,22 @@ prepareEmbedPreparedDoc(const EmbedSourceDoc& src, yams::vector::DocumentChunker
         return doc;
     }
 
-    const bool fullMode =
-        selectionPolicy.mode == ConfigResolver::EmbeddingSelectionPolicy::Mode::Full;
-    std::size_t effectiveMaxChunks = fullMode ? 0u : selectionPolicy.maxChunksPerDoc;
-    std::size_t effectiveMaxChars = fullMode ? 0u : selectionPolicy.maxCharsPerDoc;
-
-    if (!fullMode &&
-        selectionPolicy.mode == ConfigResolver::EmbeddingSelectionPolicy::Mode::Adaptive) {
-        const std::size_t localChunkCount = chunks.size();
-        if (effectiveMaxChunks > 0) {
-            effectiveMaxChunks = std::min<std::size_t>(
-                std::max<std::size_t>(effectiveMaxChunks, 4u),
-                std::max<std::size_t>(effectiveMaxChunks, 4u + (localChunkCount / 12u)));
-        }
-        if (effectiveMaxChars > 0) {
-            effectiveMaxChars =
-                std::max<std::size_t>(effectiveMaxChars, 16000u + localChunkCount * 256u);
-        }
+    std::vector<std::string_view> chunkContents;
+    chunkContents.reserve(chunks.size());
+    for (const auto& c : chunks) {
+        chunkContents.emplace_back(c.content);
     }
 
-    std::vector<ScoredChunk> scored;
-    scored.reserve(chunks.size());
-    if (selectionPolicy.strategy ==
-        ConfigResolver::EmbeddingSelectionPolicy::Strategy::IntroHeadings) {
-        // Preserve original order; selection loop below will filter.
-        for (std::size_t rank = 0; rank < chunks.size(); ++rank) {
-            scored.push_back(ScoredChunk{0.0, rank});
-        }
-    } else {
-        for (std::size_t rank = 0; rank < chunks.size(); ++rank) {
-            const auto& c = chunks[rank];
-            const auto chunkSize = c.content.size();
-
-            double score = 1.0 / (1.0 + static_cast<double>(rank));
-            if (rank == 0) {
-                score += selectionPolicy.introBoost;
-            }
-            if (looksLikeHeading(c.content)) {
-                score += selectionPolicy.headingBoost;
-            }
-            if (chunkSize >= 200 && chunkSize <= 1600) {
-                score += 0.25;
-            } else if (chunkSize < 80) {
-                score -= 0.15;
-            }
-            scored.push_back(ScoredChunk{score, rank});
-        }
-
-        std::stable_sort(
-            scored.begin(), scored.end(),
-            [](const ScoredChunk& a, const ScoredChunk& b) { return a.score > b.score; });
-    }
-
-    std::size_t selectedCount = 0;
-    std::size_t selectedChars = 0;
-
-    for (const auto& item : scored) {
-        if (effectiveMaxChunks > 0 && selectedCount >= effectiveMaxChunks) {
-            break;
-        }
-        const auto idx = item.idx;
-
-        if (selectionPolicy.strategy ==
-                ConfigResolver::EmbeddingSelectionPolicy::Strategy::IntroHeadings &&
-            idx != 0 && !looksLikeHeading(chunks[idx].content)) {
-            continue;
-        }
-        const auto chunkSize = chunks[idx].content.size();
-        if (effectiveMaxChars > 0 && selectedChars > 0 &&
-            (selectedChars + chunkSize) > effectiveMaxChars) {
-            continue;
-        }
-
+    const auto selectedIndices = selectChunkIndices(chunkContents, selectionPolicy);
+    doc.chunks.reserve(selectedIndices.size());
+    for (const std::size_t idx : selectedIndices) {
+        auto& chunk = chunks[idx];
         InternalEventBus::EmbedPreparedChunk out;
-        out.chunkId = chunks[idx].chunk_id.empty()
-                          ? yams::vector::utils::generateChunkId(src.hash, idx)
-                          : chunks[idx].chunk_id;
-        out.content = std::move(chunks[idx].content);
-        out.startOffset = chunks[idx].start_offset;
-        out.endOffset = chunks[idx].end_offset;
-        doc.chunks.push_back(std::move(out));
-
-        selectedCount += 1;
-        selectedChars += chunkSize;
-    }
-
-    if (doc.chunks.empty()) {
-        const auto idx = 0u;
-        InternalEventBus::EmbedPreparedChunk out;
-        out.chunkId = chunks[idx].chunk_id.empty()
-                          ? yams::vector::utils::generateChunkId(src.hash, idx)
-                          : chunks[idx].chunk_id;
-        out.content = std::move(chunks[idx].content);
-        out.startOffset = chunks[idx].start_offset;
-        out.endOffset = chunks[idx].end_offset;
+        out.chunkId = chunk.chunk_id.empty() ? yams::vector::utils::generateChunkId(src.hash, idx)
+                                             : std::move(chunk.chunk_id);
+        out.content = std::move(chunk.content);
+        out.startOffset = chunk.start_offset;
+        out.endOffset = chunk.end_offset;
         doc.chunks.push_back(std::move(out));
     }
 

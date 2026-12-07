@@ -4,14 +4,13 @@
 #include <yams/search/evidence_search_pipeline.h>
 
 #include <spdlog/spdlog.h>
-#include "concept_boost_internal.h"
 #include "cross_rerank_internal.h"
 #include "final_result_order_internal.h"
 #include "lexical_rerank_internal.h"
-#include "search_component_fanout_internal.h"
+#include "search_fanout_executor.h"
+#include "search_fusion_stage.h"
 #include "search_lexical_pipeline_internal.h"
-#include "search_vector_pipeline_internal.h"
-#include "search_vector_stage.h"
+#include "search_rerank_stage.h"
 #include <yams/common/string_utils.h>
 #include <yams/config/detail/config_parse_utils.h>
 #include <yams/core/assert.hpp>
@@ -20,13 +19,11 @@
 #include <yams/crypto/hasher.h>
 #include <yams/metadata/knowledge_graph_store.h>
 #include <yams/metadata/metadata_repository.h>
-#include <yams/search/concept_resolver.h>
 #include <yams/search/graph_expansion.h>
 #include <yams/search/kg_scorer.h>
 #include <yams/search/kg_scorer_simple.h>
 #include <yams/search/lexical_scoring.h>
 #include <yams/search/query_expansion.h>
-#include <yams/search/query_qualifiers.hpp>
 #include <yams/search/query_router.h>
 #include <yams/search/query_text_utils.h>
 #include <yams/search/search_execution_context.h>
@@ -40,7 +37,6 @@
 #include <yams/search/tuner_mab.h>
 #include <yams/search/tuning_features.h>
 #include <yams/search/tuning_pipeline.h>
-#include <yams/topology/topology_baseline.h>
 #include <yams/topology/topology_metadata_store.h>
 #include <yams/vector/embedding_generator.h>
 #include <yams/vector/simeon_embedding_backend.h>
@@ -53,10 +49,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <future>
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <string>
@@ -65,348 +61,21 @@
 #include <unordered_set>
 
 #include <nlohmann/json.hpp>
-#include <boost/asio/post.hpp>
 
 #include "yams/profiling.h"
-#include <yams/app/services/simd_memmem.hpp>
-
-#if YAMS_HAS_FLAT_MAP
-#include <flat_map>
-#endif
 
 #if YAMS_HAS_RANGES
 #include <ranges>
 #endif
 
 namespace yams::search {
-namespace compat {
-
-#if YAMS_HAS_FLAT_MAP
-template <typename Key, typename Value, typename Compare = std::less<Key>,
-          typename KeyContainer = std::vector<Key>, typename MappedContainer = std::vector<Value>>
-using flat_map = std::flat_map<Key, Value, Compare, KeyContainer, MappedContainer>;
-
-template <typename Map> inline void reserve_if_needed(Map&, size_t) {
-    // std::flat_map doesn't have reserve(), do nothing
-}
-#else
-template <typename Key, typename Value, typename Compare = std::less<Key>>
-using flat_map = std::unordered_map<Key, Value>;
-
-template <typename Map> inline void reserve_if_needed(Map& m, size_t n) {
-    m.reserve(n);
-}
-#endif
-
-} // namespace compat
 
 namespace {
 
 using json = nlohmann::json;
 
-using detail::allocateBalancedRouteQuotas;
-using detail::postWork;
-
-/// Relaxed-threshold retry bookkeeping for one sequence of vector queries.
-struct RelaxedVectorRetryStats {
-    bool applied = false;
-    bool attempted = false;
-    int primaryHitCount = 0;
-    int retryThresholdMilli = 0;
-};
-
-/// Everything the posted vector work reads and writes besides its request. Captured by shared_ptr,
-/// so a completion after `componentTimeout` lands here and not in the search frame, which has
-/// moved on (or returned). The frame adopts it only once the component has finished.
-struct VectorStageState {
-    SearchEngineConfig config;
-    bool relaxedRetryEnabled = false;
-    RelaxedVectorRetryStats relaxedRetry;
-    detail::VectorStageOutcome outcome;
-};
-
-/// Vector query with the relaxed-threshold retry. `config` and `stats` must outlive the returned
-/// callable; the repository and vector database are held by value so the callable does not depend
-/// on the engine.
-auto makeQueryVectorWithRelaxedRetry(
-    std::shared_ptr<yams::metadata::MetadataRepository> metadataRepo,
-    std::shared_ptr<vector::VectorDatabase> vectorDb, const SearchEngineConfig& config,
-    bool relaxedRetryEnabled, RelaxedVectorRetryStats& stats) {
-    return [metadataRepo = std::move(metadataRepo), vectorDb = std::move(vectorDb), &config,
-            relaxedRetryEnabled,
-            &stats](const std::vector<float>& embedding, size_t limit,
-                    const std::unordered_set<std::string>* candidates = nullptr,
-                    vector::VectorSearchDiagnostics* diagnostics = nullptr,
-                    vector::CandidateFilterMode candidateFilterMode =
-                        vector::CandidateFilterMode::BackendDefault)
-               -> Result<std::vector<ComponentResult>> {
-        const auto runVectorQuery = [&](const SearchEngineConfig& queryConfig) {
-            vector::VectorSearchDiagnostics sample;
-            sample.collectVisitedDocumentHashes =
-                diagnostics != nullptr && diagnostics->collectVisitedDocumentHashes;
-            auto result = candidates != nullptr
-                              ? detail::queryVectorIndexPipeline(metadataRepo, vectorDb, embedding,
-                                                                 queryConfig, limit, *candidates,
-                                                                 candidateFilterMode, &sample)
-                              : detail::queryVectorIndexPipeline(metadataRepo, vectorDb, embedding,
-                                                                 queryConfig, limit, &sample);
-            if (diagnostics != nullptr) {
-                detail::mergeVectorSearchDiagnostics(*diagnostics, sample);
-            }
-            return result;
-        };
-
-        auto primary = runVectorQuery(config);
-        if (primary) {
-            stats.primaryHitCount = static_cast<int>(primary.value().size());
-        }
-        if (!relaxedRetryEnabled || !primary || !primary.value().empty()) {
-            return primary;
-        }
-
-        SearchEngineConfig relaxedConfig = config;
-        const float relaxedThreshold = std::min(config.similarityThreshold, 0.20f);
-        if (!(relaxedThreshold + 1e-6f < config.similarityThreshold)) {
-            return primary;
-        }
-
-        stats.attempted = true;
-        relaxedConfig.similarityThreshold = relaxedThreshold;
-        auto retried = runVectorQuery(relaxedConfig);
-        if (retried && !retried.value().empty()) {
-            stats.applied = true;
-            stats.retryThresholdMilli =
-                static_cast<int>(std::lround(static_cast<double>(relaxedThreshold) * 1000.0));
-            spdlog::debug(
-                "Vector search retry: relaxed threshold {:.3f} -> {:.3f} yielded {} results",
-                config.similarityThreshold, relaxedThreshold, retried.value().size());
-            return retried;
-        }
-
-        return primary;
-    };
-}
-
-std::vector<std::string>
-resolveDocumentIdsForTrace(const std::shared_ptr<yams::metadata::MetadataRepository>& metadataRepo,
-                           const std::vector<std::string>& documentHashes) {
-    if (!metadataRepo || documentHashes.empty()) {
-        return {};
-    }
-
-    auto documents = metadataRepo->batchGetDocumentsByHash(documentHashes);
-    if (!documents) {
-        return {};
-    }
-
-    std::vector<std::string> documentIds;
-    documentIds.reserve(documentHashes.size());
-    for (const auto& hash : documentHashes) {
-        const auto it = documents.value().find(hash);
-        if (it == documents.value().end()) {
-            continue;
-        }
-        documentIds.push_back(documentIdForTrace(it->second.filePath, hash));
-    }
-    std::ranges::sort(documentIds);
-    return documentIds;
-}
-
-std::optional<std::int64_t>
-resolveGraphCandidateDocumentId(const std::shared_ptr<yams::metadata::KnowledgeGraphStore>& kgStore,
-                                std::string_view candidateId) {
-    if (!kgStore || candidateId.empty()) {
-        return std::nullopt;
-    }
-
-    auto byHash = kgStore->getDocumentIdByHash(candidateId);
-    if (byHash && byHash.value().has_value()) {
-        return byHash.value();
-    }
-
-    auto byPath = kgStore->getDocumentIdByPath(candidateId);
-    if (byPath && byPath.value().has_value()) {
-        return byPath.value();
-    }
-
-    return std::nullopt;
-}
-
-std::optional<std::int64_t>
-resolveGraphCandidateNodeId(const std::shared_ptr<yams::metadata::KnowledgeGraphStore>& kgStore,
-                            std::string_view candidateId) {
-    if (!kgStore) {
-        return std::nullopt;
-    }
-
-    auto directNode = kgStore->getNodeByKey(std::string(candidateId));
-    if (directNode && directNode.value().has_value()) {
-        return directNode.value()->id; // NOLINT(bugprone-unchecked-optional-access) — guarded above
-    }
-
-    auto docId = resolveGraphCandidateDocumentId(kgStore, candidateId);
-    if (!docId.has_value()) {
-        return std::nullopt;
-    }
-
-    auto docHash = kgStore->getDocumentHashById(*docId);
-    if (!docHash || !docHash.value().has_value() ||
-        docHash.value()->empty()) { // NOLINT(bugprone-unchecked-optional-access) — short-circuit:
-                                    // .value() only called when docHash is non-empty
-        return std::nullopt;
-    }
-
-    auto node = kgStore->getNodeByKey(
-        "doc:" + *docHash.value()); // NOLINT(bugprone-unchecked-optional-access) — guarded above
-    if (!node || !node.value().has_value()) {
-        auto fallbackNode = kgStore->getNodeByKey("doc:" + std::string(candidateId));
-        if (fallbackNode && fallbackNode.value().has_value()) {
-            // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-            return fallbackNode.value()
-                ->id; // NOLINT(bugprone-unchecked-optional-access) — guarded above
-        }
-        return std::nullopt;
-    }
-    return node.value()->id; // NOLINT(bugprone-unchecked-optional-access) — guarded above
-}
-
-std::vector<float> computeReciprocalCommunitySupport(
-    const std::shared_ptr<yams::metadata::KnowledgeGraphStore>& kgStore,
-    const std::vector<std::string>& candidateIds, std::size_t maxNeighbors,
-    float referenceCommunitySize = 0.0f, std::size_t* supportedDocCountOut = nullptr,
-    std::size_t* edgeCountOut = nullptr, std::size_t* largestCommunityOut = nullptr,
-    float decayHalfLifeDays = 0.0f, float minEdgeWeight = 0.0f) {
-    std::vector<float> support(candidateIds.size(), 0.0f);
-    if (!kgStore || candidateIds.size() < 2) {
-        return support;
-    }
-
-    std::unordered_map<std::int64_t, std::size_t> indexByNodeId;
-    indexByNodeId.reserve(candidateIds.size());
-    for (std::size_t i = 0; i < candidateIds.size(); ++i) {
-        auto nodeId = resolveGraphCandidateNodeId(kgStore, candidateIds[i]);
-        if (nodeId.has_value()) {
-            indexByNodeId.emplace(*nodeId, i);
-        }
-    }
-    if (indexByNodeId.size() < 2) {
-        return support;
-    }
-
-    // P8: compute decayed weight from (edge.weight, edge.createdTime).
-    // halfLife==0 disables decay so the effective weight is just edge.weight,
-    // which preserves pre-P8 binary behavior when minEdgeWeight==0 (any
-    // reciprocal link counts) and every incoming edge has weight>0.
-    const std::int64_t nowSeconds = std::chrono::duration_cast<std::chrono::seconds>(
-                                        std::chrono::system_clock::now().time_since_epoch())
-                                        .count();
-    const double kLn2 = 0.6931471805599453;
-    auto decayedWeight = [&](const yams::metadata::KGEdge& edge) -> float {
-        float w = edge.weight > 0.0f ? edge.weight : 0.0f;
-        if (decayHalfLifeDays > 0.0f && edge.createdTime.has_value()) {
-            const double ageSeconds = static_cast<double>(nowSeconds - *edge.createdTime);
-            if (ageSeconds > 0.0) {
-                const double ageDays = ageSeconds / 86400.0;
-                const double factor =
-                    std::exp(-kLn2 * ageDays / static_cast<double>(decayHalfLifeDays));
-                w = static_cast<float>(static_cast<double>(w) * factor);
-            }
-        }
-        return w;
-    };
-
-    // outgoingWeight[i][j] is the decayed weight of the edge from i->j, if any.
-    std::vector<std::unordered_map<std::size_t, float>> outgoingWeight(candidateIds.size());
-    std::vector<std::vector<std::size_t>> reciprocalAdj(candidateIds.size());
-
-    for (const auto& [nodeId, idx] : indexByNodeId) {
-        auto edgesResult =
-            kgStore->getEdgesFrom(nodeId, std::string_view("semantic_neighbor"), maxNeighbors, 0);
-        if (!edgesResult) {
-            continue;
-        }
-        for (const auto& edge : edgesResult.value()) {
-            auto it = indexByNodeId.find(edge.dstNodeId);
-            if (it == indexByNodeId.end() || it->second == idx) {
-                continue;
-            }
-            const float w = decayedWeight(edge);
-            if (w < minEdgeWeight) {
-                continue;
-            }
-            auto& slot = outgoingWeight[idx][it->second];
-            slot = std::max(slot, w);
-        }
-    }
-
-    std::size_t reciprocalEdgeCount = 0;
-    for (std::size_t i = 0; i < outgoingWeight.size(); ++i) {
-        for (const auto& [neighbor, w] : outgoingWeight[i]) {
-            if (neighbor <= i) {
-                continue;
-            }
-            auto reverseIt = outgoingWeight[neighbor].find(i);
-            if (reverseIt != outgoingWeight[neighbor].end()) {
-                reciprocalAdj[i].push_back(neighbor);
-                reciprocalAdj[neighbor].push_back(i);
-                ++reciprocalEdgeCount;
-            }
-        }
-    }
-
-    std::vector<bool> visited(candidateIds.size(), false);
-    std::size_t supportedDocCount = 0;
-    std::size_t largestCommunity = 0;
-    for (std::size_t i = 0; i < reciprocalAdj.size(); ++i) {
-        if (visited[i] || reciprocalAdj[i].empty()) {
-            continue;
-        }
-        std::vector<std::size_t> component;
-        std::vector<std::size_t> stack = {i};
-        visited[i] = true;
-        while (!stack.empty()) {
-            const auto cur = stack.back();
-            stack.pop_back();
-            component.push_back(cur);
-            for (const auto neighbor : reciprocalAdj[cur]) {
-                if (visited[neighbor]) {
-                    continue;
-                }
-                visited[neighbor] = true;
-                stack.push_back(neighbor);
-            }
-        }
-
-        if (component.size() < 2) {
-            continue;
-        }
-
-        supportedDocCount += component.size();
-        largestCommunity = std::max(largestCommunity, component.size());
-        // Corpus-adaptive normalization: when a reference community size is supplied, normalize
-        // against it so the absolute signal magnitude is stable across candidate-set widths.
-        // Fall back to the legacy candidate-set-adaptive denominator when no reference is given.
-        const float denom = referenceCommunitySize > 1.0f
-                                ? referenceCommunitySize - 1.0f
-                                : static_cast<float>(candidateIds.size() - 1);
-        const float normalized =
-            std::clamp(static_cast<float>(component.size() - 1) / denom, 0.0f, 1.0f);
-        for (const auto member : component) {
-            support[member] = std::max(support[member], normalized);
-        }
-    }
-
-    if (supportedDocCountOut) {
-        *supportedDocCountOut = supportedDocCount;
-    }
-    if (edgeCountOut) {
-        *edgeCountOut = reciprocalEdgeCount;
-    }
-    if (largestCommunityOut) {
-        *largestCommunityOut = largestCommunity;
-    }
-    return support;
-}
+using detail::PreFusionDocSignal;
+using detail::PreFusionSignalMap;
 
 bool envFlagEnabled(const char* name) {
     if (const char* env = std::getenv(name)) { // NOLINT(concurrency-mt-unsafe) — read-only; env
@@ -520,25 +189,6 @@ SearchSourceGate buildSearchSourceGate(const SearchEngineConfig& config, const S
     gate.graphRerankConfigured = config.enableGraphRerank && kgScorerAvailable;
     gate.crossRerankConfigured = config.enableReranking && config.rerankTopK > 0;
     return gate;
-}
-
-using detail::SearchCandidateFanout;
-
-struct SearchRerankPipelinePlan {
-    bool graphEnabled = false;
-    bool crossEnabled = false;
-    size_t graphWindow = 0;
-    size_t crossWindow = 0;
-};
-
-SearchRerankPipelinePlan buildSearchRerankPipelinePlan(const SearchEngineConfig& config,
-                                                       size_t resultCount, bool kgScorerAvailable) {
-    SearchRerankPipelinePlan plan;
-    plan.graphEnabled = config.enableGraphRerank && kgScorerAvailable && resultCount > 0;
-    plan.graphWindow = plan.graphEnabled ? std::min(config.graphRerankTopN, resultCount) : 0;
-    plan.crossEnabled = config.enableReranking && config.rerankTopK > 0;
-    plan.crossWindow = plan.crossEnabled ? std::min(config.rerankTopK, resultCount) : 0;
-    return plan;
 }
 
 struct SearchTopKLimitOutcome {
@@ -744,260 +394,6 @@ applySearchTopKLimit(std::vector<SearchResult>& results, const SearchEngineConfi
     return outcome;
 }
 
-struct PreFusionDocSignal {
-    bool hasAnchoring = false;
-    bool hasVector = false;
-    double maxVectorRaw = 0.0;
-    size_t bestVectorRank = std::numeric_limits<size_t>::max();
-    size_t bestTextRank = std::numeric_limits<size_t>::max();
-    std::unordered_set<ComponentResult::Source> sources;
-};
-
-using PreFusionSignalMap = std::unordered_map<std::string, PreFusionDocSignal>;
-
-std::vector<GraphExpansionSeedDoc>
-collectGraphSeedDocs(const std::vector<ComponentResult>& componentResults, size_t maxDocs) {
-    struct SeedAccumulator {
-        std::string documentHash;
-        std::string filePath;
-        float score = 0.0f;
-    };
-
-    std::unordered_map<std::string, SeedAccumulator> bestByDoc;
-    bestByDoc.reserve(componentResults.size());
-    for (const auto& comp : componentResults) {
-        const std::string docKey = documentIdForTrace(comp.filePath, comp.documentHash);
-        if (docKey.empty()) {
-            continue;
-        }
-
-        float sourceBoost = 1.0f;
-        switch (comp.source) {
-            case ComponentResult::Source::Text:
-            case ComponentResult::Source::SimeonText:
-            case ComponentResult::Source::GraphText:
-            case ComponentResult::Source::Vector:
-            case ComponentResult::Source::GraphVector:
-            case ComponentResult::Source::EntityVector:
-            case ComponentResult::Source::KnowledgeGraph:
-                sourceBoost = 1.0f;
-                break;
-            case ComponentResult::Source::PathTree:
-                sourceBoost = 0.70f;
-                break;
-            case ComponentResult::Source::Tag:
-            case ComponentResult::Source::Metadata:
-                sourceBoost = 0.60f;
-                break;
-            case ComponentResult::Source::Unknown:
-                sourceBoost = 0.50f;
-                break;
-        }
-        const float weightedScore = comp.score * sourceBoost;
-
-        auto it = bestByDoc.find(docKey);
-        if (it == bestByDoc.end() || weightedScore > it->second.score) {
-            bestByDoc[docKey] = SeedAccumulator{comp.documentHash, comp.filePath, weightedScore};
-        }
-    }
-
-    std::vector<GraphExpansionSeedDoc> docs;
-    docs.reserve(bestByDoc.size());
-    for (const auto& [_, seed] : bestByDoc) {
-        docs.push_back({seed.documentHash, seed.filePath, seed.score});
-    }
-    std::stable_sort(docs.begin(), docs.end(),
-                     [](const auto& a, const auto& b) { return a.score > b.score; });
-    if (docs.size() > maxDocs) {
-        docs.resize(maxDocs);
-    }
-    return docs;
-}
-
-PreFusionSignalMap buildPreFusionSignalMap(const std::vector<ComponentResult>& componentResults) {
-    PreFusionSignalMap signals;
-    signals.reserve(componentResults.size());
-
-    for (const auto& comp : componentResults) {
-        const std::string docId = documentIdForTrace(comp.filePath, comp.documentHash);
-        if (docId.empty()) {
-            continue;
-        }
-
-        auto& signal = signals[docId];
-        signal.sources.insert(comp.source);
-        if (isVectorComponent(comp.source)) {
-            signal.hasVector = true;
-            signal.maxVectorRaw = std::max(signal.maxVectorRaw,
-                                           std::clamp(static_cast<double>(comp.score), 0.0, 1.0));
-            signal.bestVectorRank = std::min(signal.bestVectorRank, comp.rank);
-        }
-        if (isTextAnchoringComponent(comp.source)) {
-            signal.hasAnchoring = true;
-        }
-        if (comp.source == ComponentResult::Source::Text ||
-            comp.source == ComponentResult::Source::SimeonText) {
-            signal.bestTextRank = std::min(signal.bestTextRank, comp.rank);
-        }
-    }
-
-    return signals;
-}
-
-// ── Path-seed helpers (merged from CorpusAdapter) ────────────────────────
-
-bool looksStructured(std::string_view query) {
-    return query.find('=') != std::string_view::npos || query.find('/') != std::string_view::npos ||
-           query.find('\\') != std::string_view::npos ||
-           query.find('.') != std::string_view::npos || query.find('#') != std::string_view::npos;
-}
-
-bool isWordChar(unsigned char ch) noexcept {
-    return std::isalnum(ch) || ch == '_' || ch == '-' || ch == '.' || ch == '/' || ch == '\\' ||
-           ch == '#';
-}
-
-const std::unordered_set<std::string_view>& englishStopwords() {
-    static const std::unordered_set<std::string_view> kStopwords = {
-        "a",    "an",   "and", "are",  "as",    "at",    "be",     "by",    "can", "could", "do",
-        "does", "did",  "for", "from", "has",   "have",  "how",    "i",     "in",  "into",  "is",
-        "it",   "lets", "of",  "on",   "or",    "our",   "should", "that",  "the", "their", "this",
-        "to",   "us",   "we",  "what", "where", "which", "with",   "would", "you", "your"};
-    return kStopwords;
-}
-
-bool isStopword(std::string_view token) {
-    return englishStopwords().contains(token);
-}
-
-std::vector<std::string> tokenizeQueryTerms(std::string_view query) {
-    std::vector<std::string> terms;
-    std::size_t pos = 0;
-    while (pos < query.size()) {
-        while (pos < query.size() && !isWordChar(static_cast<unsigned char>(query[pos]))) {
-            ++pos;
-        }
-        const std::size_t start = pos;
-        while (pos < query.size() && isWordChar(static_cast<unsigned char>(query[pos]))) {
-            ++pos;
-        }
-        if (pos > start) {
-            std::string term = yams::common::asciiToLowerCopy(query.substr(start, pos - start));
-            while (!term.empty() &&
-                   (term.front() == '.' || term.front() == '-' || term.front() == '#')) {
-                term.erase(term.begin());
-            }
-            while (!term.empty() &&
-                   (term.back() == '.' || term.back() == '-' || term.back() == '#')) {
-                term.pop_back();
-            }
-            if (term.size() > 1)
-                terms.push_back(std::move(term));
-        }
-    }
-    return terms;
-}
-
-struct PathQuerySeed {
-    std::string text;
-    std::string kind;
-    float weight{1.0f};
-};
-
-void addUniquePathSeed(std::vector<PathQuerySeed>& seeds, std::unordered_set<std::string>& seen,
-                       std::string text, std::string kind, float weight) {
-    text = yams::common::trimCopy(text);
-    if (text.size() < 2)
-        return;
-    std::string key = yams::common::asciiToLowerCopy(text);
-    if (!seen.insert(key).second)
-        return;
-    seeds.push_back(PathQuerySeed{std::move(text), std::move(kind), weight});
-}
-
-std::vector<PathQuerySeed> buildPathSeedsFromQuery(std::string_view query,
-                                                   std::size_t maxSeeds = 8) {
-    std::vector<PathQuerySeed> seeds;
-    std::unordered_set<std::string> seen;
-    seeds.reserve(maxSeeds);
-
-    const std::string whole = yams::common::trimCopy(query);
-    if ((looksStructured(query) || query.size() <= 64) && !whole.empty()) {
-        addUniquePathSeed(seeds, seen, whole, "whole_query", looksStructured(query) ? 1.0f : 0.82f);
-    }
-
-    for (const auto& term : tokenizeQueryTerms(query)) {
-        if (seeds.size() >= maxSeeds)
-            break;
-        if (term.find('=') != std::string::npos)
-            continue;
-        const bool pathish =
-            term.find('/') != std::string::npos || term.find('\\') != std::string::npos ||
-            term.find('.') != std::string::npos || term.find('_') != std::string::npos ||
-            term.find('-') != std::string::npos || term.find('#') != std::string::npos;
-        if (pathish && term.size() >= 3) {
-            addUniquePathSeed(seeds, seen, term, "structured_token", 0.95f);
-        }
-    }
-
-    std::vector<std::string> contentTerms;
-    for (auto& term : tokenizeQueryTerms(query)) {
-        if (term.find('=') != std::string::npos || term.size() < 3 || isStopword(term))
-            continue;
-        std::size_t start = 0;
-        for (std::size_t i = 0; i <= term.size(); ++i) {
-            if (i == term.size() || term[i] == '/' || term[i] == '\\' || term[i] == '.' ||
-                term[i] == '_' || term[i] == '-') {
-                if (i > start + 2)
-                    contentTerms.push_back(term.substr(start, i - start));
-                start = i + 1;
-            }
-        }
-        contentTerms.push_back(std::move(term));
-    }
-
-    for (const auto& term : contentTerms) {
-        if (seeds.size() >= maxSeeds)
-            break;
-        addUniquePathSeed(seeds, seen, term, "content_term", 0.70f);
-    }
-
-    for (std::size_t i = 0; i < contentTerms.size() && seeds.size() < maxSeeds; ++i) {
-        std::string phrase;
-        for (std::size_t j = i; j < std::min(contentTerms.size(), i + 3) && seeds.size() < maxSeeds;
-             ++j) {
-            if (!phrase.empty())
-                phrase.push_back(' ');
-            phrase += contentTerms[j];
-            if (j > i && phrase.size() <= 48) {
-                addUniquePathSeed(seeds, seen, phrase, "content_phrase", 0.62f);
-            }
-        }
-    }
-
-    return seeds;
-}
-
-// ── End path-seed helpers ────────────────────────────────────────────────
-
-std::string_view::size_type ci_find(std::string_view haystack, std::string_view needle) {
-    if (needle.empty()) {
-        return 0;
-    }
-    if (needle.size() > haystack.size()) {
-        return std::string_view::npos;
-    }
-
-    // Pre-lowercase the needle once, then use SIMD-accelerated CI memmem.
-    std::string needleLower(needle);
-    std::transform(needleLower.begin(), needleLower.end(), needleLower.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-
-    size_t pos = yams::app::services::simdMemmemCI(haystack.data(), haystack.size(),
-                                                   needleLower.data(), needleLower.size());
-    return (pos == yams::app::services::kMemmemNpos) ? std::string_view::npos : pos;
-}
-
 } // namespace
 
 #if YAMS_HAS_RANGES
@@ -1121,7 +517,7 @@ public:
     }
 
     void setSimeonLexicalBackend(std::unique_ptr<SimeonLexicalBackend> backend) {
-        simeonLexical_ = std::move(backend);
+        simeonLexical_ = std::shared_ptr<SimeonLexicalBackend>(std::move(backend));
         if (simeonLexical_ && metadataRepo_) {
             auto build = simeonLexical_->buildAsync(metadataRepo_);
             if (!build) {
@@ -1159,34 +555,6 @@ public:
 private:
     Result<SearchResponse> searchInternal(const std::string& query, const SearchParams& params);
 
-    Result<std::vector<ComponentResult>>
-    queryFullText(const std::string& query, QueryIntent queryIntent,
-                  const SearchEngineConfig& config, size_t limit,
-                  QueryExpansionStats* expansionStats = nullptr,
-                  const std::vector<GraphExpansionTerm>* graphExpansionTerms = nullptr,
-                  std::string* simeonRouteRecipe = nullptr);
-
-    Result<std::vector<ComponentResult>> queryPathTree(const std::string& query, size_t limit);
-    Result<std::vector<ComponentResult>>
-    queryKnowledgeGraph(const std::string& query, size_t limit,
-                        const std::vector<QueryConcept>* concepts = nullptr);
-    Result<std::vector<ComponentResult>>
-    queryVectorIndex(const std::vector<float>& embedding, const SearchEngineConfig& config,
-                     size_t limit, vector::VectorSearchDiagnostics* diagnostics = nullptr);
-    Result<std::vector<ComponentResult>>
-    queryVectorIndex(const std::vector<float>& embedding, const SearchEngineConfig& config,
-                     size_t limit, const std::unordered_set<std::string>& candidates,
-                     vector::CandidateFilterMode candidateFilterMode,
-                     vector::VectorSearchDiagnostics* diagnostics = nullptr);
-    Result<std::vector<ComponentResult>> queryEntityVectors(const std::vector<float>& embedding,
-                                                            const SearchEngineConfig& config,
-                                                            size_t limit);
-
-    Result<std::vector<ComponentResult>> queryTags(const std::vector<std::string>& tags,
-                                                   bool matchAll, size_t limit);
-    Result<std::vector<ComponentResult>> queryMetadata(const std::string& query,
-                                                       const SearchParams& params, size_t limit);
-
     std::shared_ptr<yams::metadata::MetadataRepository> metadataRepo_;
     std::shared_ptr<vector::VectorDatabase> vectorDb_;
     std::shared_ptr<vector::EmbeddingGenerator> embeddingGen_;
@@ -1201,7 +569,7 @@ private:
     SearchEngine::CrossRerankScorer crossReranker_;
     std::shared_ptr<const simeon::StaticEmbedding> staticEmbedding_;
     std::string crossRerankScoringMode_ = "unknown";
-    std::unique_ptr<SimeonLexicalBackend> simeonLexical_;
+    std::shared_ptr<SimeonLexicalBackend> simeonLexical_;
     // Per-profile simeon bandit arms. Each corpus profile learns independently
     // which simeon recipe works best via UCB1 from proxy rewards. Training-free.
     using ProfileKey = std::string;
@@ -1237,7 +605,6 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
     stats_.totalQueries.fetch_add(1, std::memory_order_relaxed);
     const std::uint64_t simeonScoreMicrosBefore =
         simeonLexical_ ? simeonLexical_->scoreMicrosTotal() : 0;
-    std::string simeonRouteRecipe;
     std::string selectedSimeonBanditArm;
     ProfileKey selectedSimeonBanditProfile;
 
@@ -1248,11 +615,6 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
     std::vector<std::string> skipped;
     std::map<std::string, int64_t> componentTiming;
     const bool stageTraceEnabled = envFlagEnabled("YAMS_SEARCH_STAGE_TRACE");
-    std::vector<std::string> preFusionDocIds;
-    PreFusionSignalMap preFusionSignals;
-    std::vector<SearchResult> postFusionSnapshot;
-    std::vector<SearchResult> graphlessPostFusionSnapshot;
-    std::vector<SearchResult> postGraphSnapshot;
     size_t fusionDroppedDocCount = 0;
     size_t anchoredPreFusionDocCount = 0;
     size_t anchoredFusionDroppedDocCount = 0;
@@ -1262,40 +624,7 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
     size_t vectorOnlyBelowThreshold = 0;
     size_t vectorOnlyAboveThreshold = 0;
     size_t vectorOnlyNearMissEligible = 0;
-    bool graphRerankApplied = false;
-    bool crossRerankApplied = false;
-    double rerankGuardScoreGap = 0.0;
-    size_t graphRerankGuardReplacementCount = 0;
-    size_t graphMatchedCandidates = 0;
-    size_t graphPositiveSignalCandidates = 0;
-    size_t graphBoostedDocs = 0;
-    float graphMaxSignal = 0.0f;
-    size_t graphQueryConceptCount = 0;
-    json rerankWindowTrace = json::array();
-    QueryExpansionStats textExpansionStats;
-    size_t multiVectorGeneratedPhrases = 0;
-    size_t multiVectorPhraseHits = 0;
-    size_t multiVectorAddedNewCount = 0;
-    size_t multiVectorReplacedBaseCount = 0;
-    size_t graphDocExpansionTermCount = 0;
-    size_t graphDocExpansionFtsHitCount = 0;
-    size_t graphDocExpansionFtsAddedCount = 0;
-    size_t graphVectorGeneratedTerms = 0;
-    size_t graphVectorRawHitCount = 0;
-    size_t graphVectorAddedNewCount = 0;
-    size_t graphVectorReplacedBaseCount = 0;
-    size_t graphVectorBlockedUncorroboratedCount = 0;
-    size_t graphVectorBlockedMissingTextAnchorCount = 0;
-    size_t graphVectorBlockedMissingBaselineTextAnchorCount = 0;
     bool relaxedVectorRetryEnabled = false;
-    // Written by the sequential vector path directly, or adopted from the parallel stage's own
-    // state once that component has finished.
-    RelaxedVectorRetryStats relaxedVectorRetryStats;
-    vector::VectorSearchDiagnostics vectorSearchDiagnostics;
-    TopologyEvidenceByCandidate topologyCandidateEvidence;
-    bool weakQueryFanoutBoostApplied = false;
-    size_t effectiveVectorMaxResults = 0;
-    size_t effectiveEntityVectorMaxResults = 0;
     SearchEngineConfig workingConfig = config_;
     std::optional<SearchTuner::Snapshot> tunerSnapshot;
 
@@ -1479,12 +808,6 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
     relaxedVectorRetryEnabled = intent == QueryIntent::Prose && queryTokenCount >= 6 &&
                                 workingConfig.similarityThreshold > 0.20f;
 
-    // Frame-bound variant for the sequential vector path; the parallel vector stage builds its own
-    // from VectorStageState so a late completion never touches this frame.
-    const auto queryVectorWithRelaxedRetry =
-        makeQueryVectorWithRelaxedRetry(metadataRepo_, vectorDb_, workingConfig,
-                                        relaxedVectorRetryEnabled, relaxedVectorRetryStats);
-
     spdlog::debug("Query intent: {}, retrieval={}, zoom={} ({})", queryIntentToString(intent),
                   queryRetrievalModeToString(retrievalMode),
                   SearchEngineConfig::navigationZoomLevelToString(effectiveZoomLevel),
@@ -1492,132 +815,8 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
 
     SearchTraceCollector traceCollector(workingConfig, stageTraceEnabled);
 
-    // Embedding generation may be launched eagerly or lazily depending on tiering strategy.
-    std::optional<std::vector<float>> queryEmbedding;
     const bool needsEmbedding =
         (workingConfig.vectorWeight > 0.0f || workingConfig.entityVectorWeight > 0.0f);
-    std::shared_future<std::pair<std::vector<float>, int64_t>> embeddingFuture;
-    std::chrono::steady_clock::time_point embStart;
-    bool embeddingStarted = false;
-    bool embeddingAwaited = false;
-    bool embeddingFailed = false;
-    std::string embeddingStatus = needsEmbedding ? "not_started" : "not_needed";
-    const size_t vectorDbEmbeddingDim = vectorDb_ ? vectorDb_->getConfig().embedding_dim : 0;
-    size_t queryEmbeddingDim = 0;
-    std::string semanticTierSkipReason;
-    std::string vectorTierSkipReason;
-    auto launchEmbeddingIfNeeded = [&]() {
-        if (!embeddingStarted && needsEmbedding && embeddingGen_) {
-            traceCollector.markStageAttempted("embedding");
-            embStart = std::chrono::steady_clock::now();
-            // The task owns its inputs so a canceled search can stop waiting for it.
-            embeddingFuture = postWork(
-                                  [generator = embeddingGen_, queryText = query]() {
-                                      YAMS_ZONE_SCOPED_N("embedding::generate_async");
-                                      const auto workerStart = std::chrono::steady_clock::now();
-                                      auto vec = generator->generateEmbedding(queryText);
-                                      const auto elapsedUs = static_cast<int64_t>(
-                                          std::chrono::duration_cast<std::chrono::microseconds>(
-                                              std::chrono::steady_clock::now() - workerStart)
-                                              .count());
-                                      return std::make_pair(std::move(vec), elapsedUs);
-                                  },
-                                  executor_)
-                                  .share();
-            embeddingStarted = true;
-            embeddingStatus = "launched";
-        }
-    };
-
-    // Preserve overlap with the lexical tiers unless daemon-aware budgeting asks us to
-    // prove lexical strength before paying semantic costs.
-    if (!delayEmbeddingUntilTier1) {
-        launchEmbeddingIfNeeded();
-    }
-
-    std::future<Result<QueryConceptResult>> conceptFuture;
-    std::chrono::steady_clock::time_point conceptStart;
-    std::vector<QueryConcept> concepts;
-    bool conceptsMaterialized = false;
-    std::vector<GraphExpansionTerm> graphExpansionTerms;
-    std::vector<GraphExpansionTerm> docSeedGraphTerms;
-    bool graphExpansionMaterialized = false;
-    size_t graphQueryNeighborSeedDocCount = 0;
-    if (conceptExtractor_ && !params.semanticOnly &&
-        workingConfig.conceptExtractionBackend ==
-            SearchEngineConfig::ConceptExtractionBackend::GlinerWithFallback) {
-        conceptStart = std::chrono::steady_clock::now();
-        // The task owns its inputs so a canceled search can stop waiting for it.
-        conceptFuture = postWork(
-            [extractor = conceptExtractor_, queryText = query]() {
-                YAMS_ZONE_SCOPED_N("concepts::extract_async");
-                return extractor(queryText, {});
-            },
-            executor_);
-    }
-
-    // Wait for a background future, giving up once the request or host is canceled. Returns true
-    // when the future is ready. Only futures whose tasks own their inputs may be abandoned.
-    const auto waitUnlessCanceled = [&cancellationRequested](auto& future,
-                                                             std::chrono::milliseconds budget) {
-        constexpr auto kCancellationPollInterval = std::chrono::milliseconds(5);
-        const auto deadline = budget.count() > 0 ? std::chrono::steady_clock::now() + budget
-                                                 : std::chrono::steady_clock::time_point::max();
-        while (future.wait_for(kCancellationPollInterval) != std::future_status::ready) {
-            if (cancellationRequested() || std::chrono::steady_clock::now() >= deadline) {
-                return false;
-            }
-        }
-        return true;
-    };
-
-    auto waitForBackgroundPreparation = [&]() {
-        if (embeddingFuture.valid()) {
-            (void)waitUnlessCanceled(embeddingFuture, std::chrono::milliseconds(0));
-        }
-        if (conceptFuture.valid()) {
-            (void)waitUnlessCanceled(conceptFuture, std::chrono::milliseconds(0));
-        }
-    };
-
-    // Helper to await embedding result when needed (called before vector search)
-    auto awaitEmbedding = [&]() {
-        launchEmbeddingIfNeeded();
-        if (embeddingFuture.valid() && !queryEmbedding.has_value()) {
-            embeddingAwaited = true;
-            try {
-                while (embeddingFuture.wait_for(std::chrono::milliseconds(5)) !=
-                       std::future_status::ready) {
-                    if (cancellationRequested()) {
-                        embeddingStatus = "canceled";
-                        return;
-                    }
-                }
-                const auto& [embResult, embWorkerUs] = embeddingFuture.get();
-                componentTiming["embedding"] = embWorkerUs;
-                if (!embResult.empty()) {
-                    queryEmbedding = embResult;
-                    embeddingStatus = "ready";
-                } else {
-                    embeddingStatus = "empty_result";
-                }
-            } catch (const std::exception& e) {
-                spdlog::warn("Failed to generate query embedding: {}", e.what());
-                embeddingFailed = true;
-                embeddingStatus = "failed";
-                auto embEnd = std::chrono::steady_clock::now();
-                componentTiming["embedding"] =
-                    std::chrono::duration_cast<std::chrono::microseconds>(embEnd - embStart)
-                        .count();
-                traceCollector.markStageFailure("embedding", componentTiming["embedding"]);
-            }
-            if (!embeddingFailed) {
-                traceCollector.markValueStageResult("embedding", queryEmbedding.has_value(),
-                                                    componentTiming["embedding"]);
-            }
-        }
-    };
-
     const size_t userLimit =
         params.limit > 0 ? static_cast<size_t>(params.limit) : workingConfig.maxResults;
     const size_t semanticRescueProbeWindow =
@@ -1650,1242 +849,78 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
     traceCollector.markStageConfigured("graph_rerank", sourceGate.graphRerankConfigured);
     traceCollector.markStageConfigured("cross_rerank", sourceGate.crossRerankConfigured);
 
-    auto hasVectorTierDimMismatch = [&]() {
-        if (!queryEmbedding.has_value() || !vectorDb_) {
-            return false;
-        }
-        queryEmbeddingDim = queryEmbedding.value().size();
-        if (queryEmbeddingDim == 0 || vectorDbEmbeddingDim == 0 ||
-            queryEmbeddingDim == vectorDbEmbeddingDim) {
-            return false;
-        }
-        if (vectorTierSkipReason.empty()) {
-            vectorTierSkipReason =
-                "embedding_dim_mismatch(db=" + std::to_string(vectorDbEmbeddingDim) +
-                ",query=" + std::to_string(queryEmbeddingDim) + ")";
-        }
-        return true;
-    };
-
-    auto markVectorTierDimMismatch = [&]() {
-        if (vectorTierSkipReason.empty()) {
-            return;
-        }
-        traceCollector.markStageSkipped("vector", vectorTierSkipReason);
-        traceCollector.markStageSkipped("entity_vector", vectorTierSkipReason);
-    };
-
-    // Raw-scale lexical evidence for the semantic-budget KG skip. The fused score is batch
-    // normalized (top is always 1.0), so it cannot judge strength.
-    auto recordSemanticBudgetLexicalEvidence =
-        [&](const std::vector<ComponentResult>& componentResults) {
-            const auto signal = detail::classifyTier1TextSignal(
-                componentResults, detail::kSemanticBudgetMinTextHits,
-                detail::kSemanticBudgetMinTopTextScore);
-            response.debugStats["semantic_budget_lexical_hits"] = std::to_string(signal.textHits);
-            response.debugStats["semantic_budget_top_text_score"] =
-                fmt::format("{:.4f}", signal.topTextScore);
-            return signal.strong;
-        };
-
-    auto materializeConcepts = [&](bool waitIfConfigured) {
-        if (conceptsMaterialized) {
-            return;
-        }
-
-        bool conceptTimedOut = false;
-        if (conceptFuture.valid()) {
-            std::future_status conceptStatus = std::future_status::deferred;
-            if (waitIfConfigured) {
-                // componentTimeout == 0 means "no deadline", but the wait still ends when the
-                // request or the host (daemon shutdown) is canceled.
-                conceptStatus = waitUnlessCanceled(conceptFuture, workingConfig.componentTimeout)
-                                    ? std::future_status::ready
-                                    : std::future_status::timeout;
-            } else {
-                conceptStatus = conceptFuture.wait_for(std::chrono::seconds(0));
-            }
-
-            if (conceptStatus == std::future_status::ready) {
-                auto conceptEnd = std::chrono::steady_clock::now();
-                componentTiming["concepts"] =
-                    std::chrono::duration_cast<std::chrono::microseconds>(conceptEnd - conceptStart)
-                        .count();
-                auto conceptResult = conceptFuture.get();
-                conceptsMaterialized = true;
-                if (conceptResult) {
-                    const auto& extracted = conceptResult.value().concepts;
-                    concepts.reserve(extracted.size());
-                    for (const auto& conceptItem : extracted) {
-                        if (conceptItem.confidence >= workingConfig.conceptMinConfidence) {
-                            concepts.push_back(conceptItem);
-                        }
-                    }
-                    if (concepts.size() > workingConfig.conceptMaxCount) {
-                        concepts.resize(workingConfig.conceptMaxCount);
-                    }
-                }
-            } else if (waitIfConfigured && conceptStatus == std::future_status::timeout) {
-                timedOut.push_back("concepts");
-                conceptsMaterialized = true;
-                conceptTimedOut = true;
-                traceCollector.markStageTimeout("concepts");
-            }
-        } else {
-            // Concept backend is Fallback — no GLiNER future. Mark as
-            // materialized so the fallback enrichment below runs.
-            conceptsMaterialized = true;
-        }
-
-        if (conceptsMaterialized && concepts.size() < workingConfig.conceptMaxCount) {
-            enrichWithFallbackConcepts(query, concepts, workingConfig.conceptMaxCount);
-        }
-
-        if (conceptsMaterialized && !conceptTimedOut) {
-            traceCollector.markValueStageResult("concepts", !concepts.empty(),
-                                                componentTiming["concepts"]);
-        }
-    };
-
-    auto materializeGraphExpansionTerms = [&](bool waitForConcepts) {
-        if (graphExpansionMaterialized || !workingConfig.enableGraphQueryExpansion) {
-            return;
-        }
-        if (waitForConcepts) {
-            materializeConcepts(true);
-        }
-        graphExpansionTerms = generateGraphExpansionTerms(
-            kgStore_, query, concepts,
-            GraphExpansionConfig{.maxTerms = workingConfig.graphExpansionMaxTerms,
-                                 .maxSeeds = workingConfig.graphExpansionMaxSeeds,
-                                 .maxNeighbors = workingConfig.graphMaxNeighbors});
-
-        if (vectorDb_ && embeddingGen_ && workingConfig.graphExpansionQueryNeighborK > 0) {
-            awaitEmbedding();
-            if (queryEmbedding.has_value()) {
-                yams::vector::VectorSearchParams params;
-                params.k = workingConfig.graphExpansionQueryNeighborK + 6;
-                params.similarity_threshold = workingConfig.graphExpansionQueryNeighborMinScore;
-                auto neighbors = vectorDb_->search(queryEmbedding.value(), params);
-
-                std::vector<GraphExpansionSeedDoc> seedDocs;
-                seedDocs.reserve(workingConfig.graphExpansionQueryNeighborK);
-                std::unordered_set<std::string> seenHashes;
-                seenHashes.reserve(workingConfig.graphExpansionQueryNeighborK * 2);
-                for (const auto& rec : neighbors) {
-                    if (seedDocs.size() >= workingConfig.graphExpansionQueryNeighborK) {
-                        break;
-                    }
-                    if (rec.level != yams::vector::EmbeddingLevel::DOCUMENT ||
-                        rec.document_hash.empty() || !seenHashes.insert(rec.document_hash).second) {
-                        continue;
-                    }
-                    auto pathIt = rec.metadata.find("path");
-                    seedDocs.push_back(
-                        {.documentHash = rec.document_hash,
-                         .filePath = pathIt != rec.metadata.end() ? pathIt->second : "",
-                         .score = rec.relevance_score});
-                }
-                graphQueryNeighborSeedDocCount = seedDocs.size();
-
-                // Only let query-neighbor docs elaborate an already graph-grounded query.
-                // Pure vector-neighbor fanout can drift and perturb ranking without any
-                // graph/text anchor from the query itself.
-                if (!seedDocs.empty() && !graphExpansionTerms.empty()) {
-                    auto neighborTerms = generateGraphExpansionTermsFromDocuments(
-                        kgStore_, query, concepts, seedDocs,
-                        GraphExpansionConfig{.maxTerms = workingConfig.graphExpansionMaxTerms,
-                                             .maxSeeds = workingConfig.graphExpansionMaxSeeds,
-                                             .maxNeighbors = workingConfig.graphMaxNeighbors});
-                    std::unordered_map<std::string, size_t> termIndex;
-                    termIndex.reserve(graphExpansionTerms.size());
-                    for (size_t i = 0; i < graphExpansionTerms.size(); ++i) {
-                        termIndex[graphExpansionTerms[i].text] = i;
-                    }
-                    for (const auto& term : neighborTerms) {
-                        if (auto it = termIndex.find(term.text); it != termIndex.end()) {
-                            graphExpansionTerms[it->second].score =
-                                std::max(graphExpansionTerms[it->second].score, term.score);
-                        } else {
-                            termIndex[term.text] = graphExpansionTerms.size();
-                            graphExpansionTerms.push_back(term);
-                        }
-                    }
-                    std::stable_sort(
-                        graphExpansionTerms.begin(), graphExpansionTerms.end(),
-                        [](const auto& a, const auto& b) { return a.score > b.score; });
-                    if (graphExpansionTerms.size() > workingConfig.graphExpansionMaxTerms) {
-                        graphExpansionTerms.resize(workingConfig.graphExpansionMaxTerms);
-                    }
-                }
-            }
-        }
-        graphExpansionMaterialized = true;
-    };
-
-    if (workingConfig.enableGraphQueryExpansion && workingConfig.waitForConceptExtraction) {
-        materializeGraphExpansionTerms(true);
-    }
-
     spdlog::debug("Search limit: userLimit={}, fusionCandidateLimit={}, textMax={}, vectorMax={}",
                   userLimit, fusionCandidateLimit, workingConfig.textMaxResults,
                   workingConfig.vectorMaxResults);
 
-    std::vector<ComponentResult> allComponentResults;
-    const auto configuredTopologyRoutingMode = resolveTopologyRoutingMode(workingConfig);
-    const bool topologyFreshnessGatePassed = freshness.topologyRoutingUsable();
-    const auto topologyRoutingMode = topologyFreshnessGatePassed
-                                         ? configuredTopologyRoutingMode
-                                         : SearchEngineConfig::TopologyRoutingMode::Disabled;
-    response.debugStats["topology_routing_freshness_gate"] =
-        topologyFreshnessGatePassed ? "1" : "0";
-    std::unordered_set<std::string> topologyMedoidHashes;
-    bool topologyWeakQueryNarrowApplied = false;
-    std::string topologySkipReason;
-    std::vector<std::string> topologyWeakQueryAddedCandidateHashes;
-    // Filled by the parallel vector stage (component::vector); default-valued when the stage does
-    // not run. The rescue identities feed the fusion and final-window rescue gates below.
-    detail::VectorStageOutcome vectorStage;
-    allComponentResults.reserve(sourceGate.estimatedCandidateCapacity(workingConfig));
-
-    detail::ComponentFanoutCollector fanoutCollector(
-        workingConfig, traceCollector,
-        detail::ComponentFanoutSinks{allComponentResults, componentTiming, contributing, failed,
-                                     timedOut, stats_.timedOutQueries},
-        searchExecutionContext.cancellationSignal, searchExecutionContext.hostCancellationSignal);
-
-    if (workingConfig.enableParallelExecution) [[likely]] {
-        YAMS_ZONE_SCOPED_N("search_engine::fanout_parallel");
-        SearchCandidateFanout fanout;
-
-        auto schedule = [&](const char* name, float weight,
-                            [[maybe_unused]] std::atomic<uint64_t>& queryCount,
-                            [[maybe_unused]] std::atomic<uint64_t>& avgTime,
-                            auto&& fn) -> std::future<Result<std::vector<ComponentResult>>> {
-            if (weight <= 0.0f) {
-                // A disabled source is skipped, not degraded (SearchObservability).
-                skipped.push_back(name);
-                traceCollector.markStageSkipped(name, "disabled_by_weight");
-            }
-            return detail::scheduleComponent(weight, executor_, std::forward<decltype(fn)>(fn));
-        };
-
-        auto collectIf = [&](std::future<Result<std::vector<ComponentResult>>>& future,
-                             const char* name, std::atomic<uint64_t>& queryCount,
-                             std::atomic<uint64_t>& avgTime) {
-            return fanoutCollector.collectAndRecord(future, name, queryCount, avgTime);
-        };
-        auto waitForFanout = [&]() {
-            for (auto* future : {&fanout.text, &fanout.path, &fanout.tag, &fanout.metadata,
-                                 &fanout.vector, &fanout.entityVector, &fanout.kg}) {
-                if (future->valid()) {
-                    future->wait();
-                }
-            }
-        };
-
-        {
-            // === TIERED EXECUTION ===
-            // Tier 1: Fast text-based components (FTS5 + path_tree)
-            // Tier 2: Slower semantic components (vector) - only if Tier 1 insufficient
-            YAMS_ZONE_SCOPED_N("search_engine::tiered_execution");
-
-            // --- TIER 1: Text + Path (fast, high precision) ---
-            fanout.text = schedule(
-                "text", workingConfig.textWeight, stats_.textQueries, stats_.avgTextTimeMicros,
-                [this, &query, intent, &workingConfig, &textExpansionStats, &graphExpansionTerms,
-                 &simeonRouteRecipe]() {
-                    YAMS_ZONE_SCOPED_N("component::text");
-                    return queryFullText(query, intent, workingConfig, workingConfig.textMaxResults,
-                                         &textExpansionStats, &graphExpansionTerms,
-                                         &simeonRouteRecipe);
-                });
-
-            // Overlap global vector retrieval with Tier 1 text when vector does not narrow to
-            // Tier 1 candidates (Disabled / Shadow / Augment all run the same global vector leg).
-            // If weak-query boost changes effectiveVectorMaxResults after Tier 1, Tier 2 falls
-            // back to a fresh query so ranking stays bit-identical.
-            struct PrefetchedGlobalVector {
-                SearchEngineConfig config;
-                bool relaxedRetryEnabled{false};
-                RelaxedVectorRetryStats relaxedRetry;
-                vector::VectorSearchDiagnostics diag;
-                Result<std::vector<ComponentResult>> results{std::vector<ComponentResult>{}};
-                bool executed{false};
-            };
-            std::shared_ptr<PrefetchedGlobalVector> prefetchedGlobalVector;
-            std::future<void> prefetchedGlobalVectorFuture;
-            std::size_t prefetchedVectorLimit = 0;
-            const bool canPrefetchGlobalVector =
-                executor_ != nullptr && embeddingStarted && !delayEmbeddingUntilTier1 &&
-                !workingConfig.tieredNarrowVectorSearch && workingConfig.vectorWeight > 0.0f &&
-                (workingConfig.textWeight > 0.0f || workingConfig.simeonTextWeight > 0.0f) &&
-                vectorDb_ != nullptr &&
-                (topologyRoutingMode == SearchEngineConfig::TopologyRoutingMode::Disabled ||
-                 workingConfig.topologyVectorPolicy ==
-                     SearchEngineConfig::TopologyVectorPolicy::Shadow ||
-                 workingConfig.topologyVectorPolicy ==
-                     SearchEngineConfig::TopologyVectorPolicy::Augment);
-            if (canPrefetchGlobalVector) {
-                prefetchedVectorLimit =
-                    semanticBudgetActive
-                        ? std::min(workingConfig.vectorMaxResults,
-                                   std::max<std::size_t>(
-                                       1, workingConfig.semanticBudgetVectorMaxResults))
-                        : workingConfig.vectorMaxResults;
-                prefetchedGlobalVector = std::make_shared<PrefetchedGlobalVector>();
-                prefetchedGlobalVector->config = workingConfig;
-                prefetchedGlobalVector->relaxedRetryEnabled = relaxedVectorRetryEnabled;
-                prefetchedGlobalVectorFuture = postWork(
-                    [embFuture = embeddingFuture, state = prefetchedGlobalVector,
-                     repo = metadataRepo_, vdb = vectorDb_, limit = prefetchedVectorLimit,
-                     expectedDim = vectorDbEmbeddingDim]() {
-                        YAMS_ZONE_SCOPED_N("component::vector_prefetch");
-                        try {
-                            const auto& [emb, _] = embFuture.get();
-                            if (emb.empty() || (expectedDim > 0 && emb.size() != expectedDim)) {
-                                return;
-                            }
-                            auto queryFn = makeQueryVectorWithRelaxedRetry(
-                                repo, vdb, state->config, state->relaxedRetryEnabled,
-                                state->relaxedRetry);
-                            state->results = queryFn(emb, limit, nullptr, &state->diag,
-                                                     vector::CandidateFilterMode::BackendDefault);
-                            state->executed = true;
-                        } catch (...) {
-                            state->executed = false;
-                        }
-                    },
-                    executor_);
-            }
-
-            fanout.path =
-                schedule("path", workingConfig.pathTreeWeight, stats_.pathTreeQueries,
-                         stats_.avgPathTreeTimeMicros, [this, &query, &workingConfig]() {
-                             YAMS_ZONE_SCOPED_N("component::path");
-                             return queryPathTree(query, workingConfig.pathTreeMaxResults);
-                         });
-
-            // Tags and metadata are also fast, run in Tier 1
-            if (!params.tags.empty()) {
-                fanout.tag = schedule("tag", workingConfig.tagWeight, stats_.tagQueries,
-                                      stats_.avgTagTimeMicros, [this, &params, &workingConfig]() {
-                                          YAMS_ZONE_SCOPED_N("component::tag");
-                                          return queryTags(params.tags, params.matchAllTags,
-                                                           workingConfig.tagMaxResults);
-                                      });
-            }
-
-            fanout.metadata =
-                schedule("metadata", workingConfig.metadataWeight, stats_.metadataQueries,
-                         stats_.avgMetadataTimeMicros, [this, &query, &params, &workingConfig]() {
-                             YAMS_ZONE_SCOPED_N("component::metadata");
-                             return queryMetadata(query, params, workingConfig.metadataMaxResults);
-                         });
-
-            // Collect Tier 1 results
-            collectIf(fanout.text, "text", stats_.textQueries, stats_.avgTextTimeMicros);
-            collectIf(fanout.path, "path", stats_.pathTreeQueries, stats_.avgPathTreeTimeMicros);
-            collectIf(fanout.tag, "tag", stats_.tagQueries, stats_.avgTagTimeMicros);
-            collectIf(fanout.metadata, "metadata", stats_.metadataQueries,
-                      stats_.avgMetadataTimeMicros);
-            if (cancellationRequested()) {
-                waitForFanout();
-                waitForBackgroundPreparation();
-                return Error{ErrorCode::OperationCancelled, "Search request canceled"};
-            }
-
-            const bool needTier1Candidates =
-                workingConfig.tieredNarrowVectorSearch ||
-                topologyRoutingMode != SearchEngineConfig::TopologyRoutingMode::Disabled;
-            std::unordered_set<std::string> tier1Candidates;
-            std::vector<yams::topology::WeightedDocumentSeed> topologySeedEvidence;
-            if (needTier1Candidates) {
-                tier1Candidates.reserve(allComponentResults.size());
-                for (const auto& r : allComponentResults) {
-                    if (!r.documentHash.empty()) {
-                        tier1Candidates.insert(r.documentHash);
-                    }
-                }
-                if (topologyRoutingMode != SearchEngineConfig::TopologyRoutingMode::Disabled) {
-                    topologySeedEvidence = rankTopologySeedEvidence(
-                        allComponentResults, workingConfig.topologyMaxSeedDocuments);
-                }
-            }
-
-            const size_t tier1CandidateCount = tier1Candidates.size();
-            if (needTier1Candidates) {
-                spdlog::debug("Tiered search: {} unique candidates from Tier 1",
-                              tier1CandidateCount);
-            }
-
-            std::unordered_set<std::string> tier2Candidates = tier1Candidates;
-            const auto baselineTier2Candidates =
-                std::make_shared<const std::unordered_set<std::string>>(tier2Candidates);
-
-            // --- TIER 2: Vector search is a peer retriever; always run when the embedding
-            // leg is available. Narrowing to Tier 1 candidates is still an opt-in knob.
-            YAMS_ZONE_SCOPED_N("search_engine::tier2_semantic");
-
-            const auto tier1TextSignal = detail::classifyTier1TextSignal(
-                allComponentResults, workingConfig.weakQueryMinTextHits,
-                workingConfig.weakQueryMinTopTextScore);
-            const size_t tier1TextHits = tier1TextSignal.textHits;
-            const float tier1TopTextScore = tier1TextSignal.topTextScore;
-
-            effectiveVectorMaxResults = workingConfig.vectorMaxResults;
-            effectiveEntityVectorMaxResults = workingConfig.entityVectorMaxResults;
-            const bool weakTier1Query = !tier1TextSignal.strong;
-            if (workingConfig.enableWeakQueryFanoutBoost && weakTier1Query) {
-                effectiveVectorMaxResults = static_cast<size_t>(
-                    std::ceil(static_cast<double>(workingConfig.vectorMaxResults) *
-                              workingConfig.weakQueryVectorFanoutMultiplier));
-                effectiveEntityVectorMaxResults = static_cast<size_t>(
-                    std::ceil(static_cast<double>(workingConfig.entityVectorMaxResults) *
-                              workingConfig.weakQueryEntityVectorFanoutMultiplier));
-                weakQueryFanoutBoostApplied = true;
-                spdlog::debug(
-                    "Tiered search: weak-query fanout boost applied (text_hits={}, "
-                    "top_text_score={:.3f}, vector_max={} -> {}, entity_vector_max={} -> {})",
-                    tier1TextHits, tier1TopTextScore, workingConfig.vectorMaxResults,
-                    effectiveVectorMaxResults, workingConfig.entityVectorMaxResults,
-                    effectiveEntityVectorMaxResults);
-            }
-
-            // F3a: G1 "adaptive vector skip" removed. Vector is a peer retriever — it
-            // always runs when the embedding leg is available. Budget guards remain
-            // (short-query / memory pressure) because they are a resource concern, not
-            // a quality gate.
-            const bool semanticBudgetCapApplied = semanticBudgetActive;
-            if (semanticBudgetCapApplied) {
-                effectiveVectorMaxResults = std::min(
-                    effectiveVectorMaxResults,
-                    std::max<std::size_t>(1, workingConfig.semanticBudgetVectorMaxResults));
-                effectiveEntityVectorMaxResults = std::min(
-                    effectiveEntityVectorMaxResults,
-                    std::max<std::size_t>(1, workingConfig.semanticBudgetEntityVectorMaxResults));
-                response.debugStats["semantic_budget_vector_cap"] =
-                    std::to_string(effectiveVectorMaxResults);
-                response.debugStats["semantic_budget_entity_vector_cap"] =
-                    std::to_string(effectiveEntityVectorMaxResults);
-                spdlog::debug("Tiered search: semantic budget cap applied (vector_max={}, "
-                              "entity_vector_max={}, text_hits={}, top_text_score={:.3f})",
-                              effectiveVectorMaxResults, effectiveEntityVectorMaxResults,
-                              tier1TextHits, tier1TopTextScore);
-            }
-
-            // Always materialize the query embedding when semantic search is configured so later
-            // post-fusion steps are not blocked by adaptive lexical skipping.
-            awaitEmbedding();
-            if (cancellationRequested()) {
-                waitForFanout();
-                waitForBackgroundPreparation();
-                return Error{ErrorCode::OperationCancelled, "Search request canceled"};
-            }
-
-            // Optional GraphNeighbors seed ANN (config topologyGraphVectorSeedProbe).
-            // Product default is 0; k>0 is opt-in / ablation only.
-            std::vector<std::string> vectorSeedHashes;
-            std::vector<yams::topology::WeightedDocumentSeed> vectorSeedEvidence;
-            const std::size_t graphVectorSeedProbe = workingConfig.topologyGraphVectorSeedProbe;
-            const bool mayExpandTopology =
-                topologyRoutingMayExpand(topologyRoutingMode, weakTier1Query);
-            if (mayExpandTopology &&
-                workingConfig.topologyExpansionSource ==
-                    SearchEngineConfig::TopologyExpansionSource::GraphNeighbors &&
-                graphVectorSeedProbe > 0 && queryEmbedding.has_value() && vectorDb_ &&
-                !hasVectorTierDimMismatch()) {
-                auto probe = detail::queryVectorIndexPipeline(metadataRepo_, vectorDb_,
-                                                              queryEmbedding.value(), workingConfig,
-                                                              graphVectorSeedProbe);
-                if (probe) {
-                    vectorSeedEvidence =
-                        rankTopologyVectorSeedEvidence(probe.value(), graphVectorSeedProbe);
-                    vectorSeedHashes.reserve(vectorSeedEvidence.size());
-                    for (const auto& seed : vectorSeedEvidence) {
-                        vectorSeedHashes.push_back(seed.documentHash);
-                    }
-                }
-            }
-
-            TopologyAssistStageRequest topologyAssistReq;
-            topologyAssistReq.query = query;
-            topologyAssistReq.config = workingConfig;
-            topologyAssistReq.routingMode = topologyRoutingMode;
-            topologyAssistReq.weakTier1Query = weakTier1Query;
-            topologyAssistReq.tier1SeedEvidence = topologySeedEvidence;
-            topologyAssistReq.tier1SeedHashes.reserve(topologySeedEvidence.size());
-            for (const auto& seed : topologySeedEvidence) {
-                topologyAssistReq.tier1SeedHashes.push_back(seed.documentHash);
-            }
-            const bool vectorBackendSupportsAllowedSetAnn =
-                vectorDb_ &&
-                vectorDb_->getConfig().search_engine == vector::VectorSearchEngine::SimeonPqAdc;
-            const bool vectorBackendSupportsRoutedCandidates =
-                vectorBackendSupportsAllowedSetAnn ||
-                (vectorDb_ &&
-                 vectorDb_->getConfig().search_engine == vector::VectorSearchEngine::ExactScan);
-            // RouteOnly serves uncertified routes, so it runs only behind the evaluation gate;
-            // without it the policy downgrades to Shadow and the debug stats say so.
-            const bool topologyVectorPolicyDowngraded =
-                workingConfig.topologyVectorPolicy ==
-                    SearchEngineConfig::TopologyVectorPolicy::RouteOnly &&
-                !workingConfig.allowUncertifiedRouteOnly;
-            const auto topologyVectorPolicy = topologyVectorPolicyDowngraded
-                                                  ? SearchEngineConfig::TopologyVectorPolicy::Shadow
-                                                  : workingConfig.topologyVectorPolicy;
-            const bool topologyVectorRouteOnly =
-                topologyVectorPolicy == SearchEngineConfig::TopologyVectorPolicy::RouteOnly;
-            const bool deferTopologyMemberLimitToVectorRanker =
-                vectorBackendSupportsAllowedSetAnn &&
-                (topologyVectorPolicy == SearchEngineConfig::TopologyVectorPolicy::Narrow ||
-                 topologyVectorRouteOnly);
-            if (deferTopologyMemberLimitToVectorRanker) {
-                topologyAssistReq.config.topologyMaxDocs = 0;
-            }
-            topologyAssistReq.existingCandidateHashes = tier2Candidates;
-            topologyAssistReq.queryEmbedding = queryEmbedding;
-            topologyAssistReq.queryEmbeddingSpaceIdentity =
-                embeddingGen_ ? embeddingGen_->getEmbeddingSpaceIdentity() : std::string{};
-            topologyAssistReq.metadataRepo = metadataRepo_;
-            topologyAssistReq.kgStore = kgStore_;
-            topologyAssistReq.snapshotCache = topologySnapshotCache_;
-            topologyAssistReq.expectedTopologyEpoch = freshness.topologyEpoch;
-            topologyAssistReq.vectorSeedHashes = std::move(vectorSeedHashes);
-            topologyAssistReq.vectorSeedEvidence = std::move(vectorSeedEvidence);
-            topologyAssistReq.maxVectorSeeds = graphVectorSeedProbe;
-            topologyAssistReq.collectGraphDiagnostics = stageTraceEnabled;
-
-            auto topologyAssist = runTopologyAssistStage(topologyAssistReq);
-            auto& topologySession = topologyAssist.session;
-            topologySkipReason =
-                topologyFreshnessGatePassed ? topologyAssist.skipReason : "artifacts_not_fresh";
-            topologyWeakQueryAddedCandidateHashes = topologySession.addedCandidateHashes;
-            const bool topologyVectorShadow =
-                topologyVectorPolicy == SearchEngineConfig::TopologyVectorPolicy::Shadow;
-            const bool topologyVectorAugment =
-                topologyVectorPolicy == SearchEngineConfig::TopologyVectorPolicy::Augment;
-            if (!topologyVectorShadow) {
-                topologyCandidateEvidence = deriveTopologyCandidateEvidence(
-                    topologySession, workingConfig.topologyEvidenceWeight);
-                topologyMedoidHashes = topologySession.medoidHashes;
-            }
-            const bool topologyVectorFilterEligible =
-                !topologyVectorShadow && topologySession.certificate.eligibleForTrialNarrowing() &&
-                topologyVectorPolicy == SearchEngineConfig::TopologyVectorPolicy::Narrow &&
-                topologySession.certificate.hasUsefulRoute();
-            const bool topologyVectorAllowedSetAnnEligible =
-                topologyVectorFilterEligible && vectorBackendSupportsAllowedSetAnn;
-            const std::size_t topologyVectorResultLimit =
-                topologyVectorShadow || topologyVectorAugment
-                    ? workingConfig.resolvedTopologyExpansionOutputLimit(effectiveVectorMaxResults)
-                : deferTopologyMemberLimitToVectorRanker && workingConfig.topologyMaxDocs > 0
-                    ? std::min(effectiveVectorMaxResults, workingConfig.topologyMaxDocs)
-                    : effectiveVectorMaxResults;
-            topologyWeakQueryNarrowApplied = false;
-            setDebug(response.debugStats, metrics::kTopologyVectorPolicy,
-                     SearchEngineConfig::topologyVectorPolicyToString(
-                         workingConfig.topologyVectorPolicy));
-            if (topologyVectorPolicyDowngraded) {
-                setDebug(response.debugStats, metrics::kTopologyVectorPolicyDowngraded,
-                         "uncertified");
-            }
-            setDebug(response.debugStats, metrics::kTopologyExpansionOutputBudget,
-                     std::to_string(topologyVectorResultLimit));
-            response.debugStats["topology_vector_seed_probe"] =
-                std::to_string(graphVectorSeedProbe);
-            response.debugStats["topology_graph_weighted_seed_ranking"] =
-                workingConfig.topologyGraphWeightedSeedRanking ? "1" : "0";
-            if (topologyAssist.vectorSeedsAdded > 0) {
-                response.debugStats["topology_vector_seeds_added"] =
-                    std::to_string(topologyAssist.vectorSeedsAdded);
-            }
-            if (!topologyVectorShadow) {
-                for (const auto& hash : topologyWeakQueryAddedCandidateHashes) {
-                    tier2Candidates.insert(hash);
-                }
-            }
-            // The vector stage reads a snapshot of the certificate; route work observed by the
-            // stage is applied to the session after the component is collected.
-            auto topologyRouteCertificate =
-                std::make_shared<const TopologyRouteCertificate>(topologySession.certificate);
-            std::shared_ptr<const std::unordered_set<std::string>> topologyRouteAllowedDocuments(
-                topologyRouteCertificate, &topologyRouteCertificate->allowedDocumentHashes);
-            std::shared_ptr<const std::vector<std::unordered_set<std::string>>>
-                topologyRouteAllowedDocumentGroups(
-                    topologyRouteCertificate, &topologyRouteCertificate->allowedDocumentHashGroups);
-            auto topologyRouteQuotas = allocateBalancedRouteQuotas(
-                *topologyRouteAllowedDocumentGroups, topologyVectorResultLimit);
-            // Road-expanded groups ride beside the certificate, never inside it: RouteOnly and
-            // Augment query them as extra routes with their own quota share and cap.
-            auto topologyRoadDocumentGroups =
-                std::make_shared<const std::vector<std::unordered_set<std::string>>>(
-                    topologyVectorRouteOnly || topologyVectorAugment
-                        ? topologySession.roadExpandedDocumentHashGroups
-                        : std::vector<std::unordered_set<std::string>>{});
-            auto topologyRoadQuotas =
-                allocateBalancedRouteQuotas(*topologyRoadDocumentGroups, topologyVectorResultLimit);
-
-            // Decide whether to narrow vector search to Tier 1 candidates
-            // Narrow if: config enabled AND Tier 1 has enough candidates
-            const bool shouldNarrow =
-                workingConfig.tieredNarrowVectorSearch &&
-                baselineTier2Candidates->size() >= workingConfig.tieredMinCandidates;
-
-            std::size_t vectorSearchCandidateBudget = 0;
-            std::size_t vectorSearchDistanceEvaluationBudget = vectorSearchCandidateBudget;
-            if (vectorDb_) {
-                const auto& vectorConfig = vectorDb_->getConfig();
-                const auto vectorCount = vectorDb_->getVectorCount();
-                switch (vectorConfig.search_engine) {
-                    case vector::VectorSearchEngine::Vec0L2:
-                        vectorSearchCandidateBudget =
-                            vectorConfig.vec0_phss_enabled
-                                ? std::min(vectorCount, std::max(effectiveVectorMaxResults,
-                                                                 vectorConfig.vec0_phss_candidates))
-                                : vectorCount;
-                        vectorSearchDistanceEvaluationBudget =
-                            vectorSearchCandidateBudget +
-                            std::min(vectorSearchCandidateBudget, effectiveVectorMaxResults);
-                        break;
-                    case vector::VectorSearchEngine::SimeonPqAdc:
-                        vectorSearchCandidateBudget = vectorCount;
-                        vectorSearchDistanceEvaluationBudget =
-                            vectorCount +
-                            std::min(vectorCount, effectiveVectorMaxResults *
-                                                      vectorConfig.simeon_pq_rerank_factor);
-                        break;
-                    case vector::VectorSearchEngine::ExactScan:
-                        vectorSearchCandidateBudget = vectorCount;
-                        vectorSearchDistanceEvaluationBudget = vectorCount;
-                        break;
-                }
-            }
-            setDebug(response.debugStats, metrics::kVectorSearchCandidateBudget,
-                     std::to_string(vectorSearchCandidateBudget));
-            setDebug(response.debugStats, metrics::kVectorSearchResultBudget,
-                     std::to_string(effectiveVectorMaxResults));
-            setDebug(response.debugStats, metrics::kVectorSearchDistanceEvaluationBudget,
-                     std::to_string(vectorSearchDistanceEvaluationBudget));
-
-            recordTopologyRoutingDebug(
-                response, workingConfig, topologyRoutingMode, topologySession, topologySkipReason,
-                tier2Candidates.size(),
-                TopologyRoutingDebugOptions{.shadowEvaluation = topologyVectorShadow,
-                                            .includeDetailedTrace = stageTraceEnabled});
-            setDebugBool(response.debugStats, metrics::kTopologyWeakQueryNarrowApplied,
-                         topologyWeakQueryNarrowApplied);
-
-            traceCollector.recordStageCounter("vector", "budget_guard_skip", 0);
-            traceCollector.recordStageCounter("vector", "budget_guard_cap_applied",
-                                              semanticBudgetCapApplied ? 1 : 0);
-            traceCollector.recordStageCounter("vector", "should_narrow_applied",
-                                              shouldNarrow ? 1 : 0);
-            traceCollector.recordStageCounter(
-                "vector", "candidate_budget",
-                static_cast<std::int64_t>(vectorSearchCandidateBudget));
-            traceCollector.recordStageCounter(
-                "vector", "distance_evaluation_budget",
-                static_cast<std::int64_t>(vectorSearchDistanceEvaluationBudget));
-            traceCollector.recordStageCounter("vector", "effective_max_results",
-                                              static_cast<std::int64_t>(effectiveVectorMaxResults));
-            traceCollector.recordStageCounter("vector", "weak_query_fanout_boost_applied",
-                                              weakQueryFanoutBoostApplied ? 1 : 0);
-            traceCollector.recordStageCounter("vector", "tier2_candidates_size",
-                                              static_cast<std::int64_t>(tier2Candidates.size()));
-            traceCollector.recordStageCounter("vector", "tier1_text_hits",
-                                              static_cast<std::int64_t>(tier1TextHits));
-            traceCollector.recordStageCounter(
-                "vector", "tier1_top_text_score_milli",
-                static_cast<std::int64_t>(
-                    std::llround(static_cast<double>(tier1TopTextScore) * 1000.0)));
-
-            std::size_t topologyVectorGlobalFillCount = 0;
-            // Owned by the posted vector work and adopted into `vectorStage` only once the
-            // component has finished, so the work never writes into this frame: the request is
-            // moved into the lambda, and the query wrapper, its config and its relaxed-retry stats
-            // live in the shared state rather than in frame locals or the engine.
-            std::shared_ptr<VectorStageState> vectorStageState;
-            if (queryEmbedding.has_value() && vectorDb_ && !hasVectorTierDimMismatch()) {
-                vectorStageState = std::make_shared<VectorStageState>();
-                vectorStageState->config = workingConfig;
-                vectorStageState->relaxedRetryEnabled = relaxedVectorRetryEnabled;
-                detail::VectorStageRequest vectorStageRequest;
-                vectorStageRequest.queryEmbedding = queryEmbedding.value();
-                auto baseQueryVector = makeQueryVectorWithRelaxedRetry(
-                    metadataRepo_, vectorDb_, vectorStageState->config,
-                    vectorStageState->relaxedRetryEnabled, vectorStageState->relaxedRetry);
-                const bool adoptPrefetch = prefetchedGlobalVectorFuture.valid() &&
-                                           prefetchedGlobalVector != nullptr &&
-                                           effectiveVectorMaxResults == prefetchedVectorLimit;
-                if (adoptPrefetch) {
-                    auto sharedPrefetchFuture = std::make_shared<std::future<void>>(
-                        std::move(prefetchedGlobalVectorFuture));
-                    vectorStageRequest.queryVector =
-                        [baseQueryVector = std::move(baseQueryVector),
-                         prefetchFuture = std::move(sharedPrefetchFuture),
-                         prefetchState = prefetchedGlobalVector, stageState = vectorStageState,
-                         prefetchLimit = prefetchedVectorLimit](
-                            const std::vector<float>& emb, std::size_t limit,
-                            const std::unordered_set<std::string>* candidates,
-                            vector::VectorSearchDiagnostics* diagnostics,
-                            vector::CandidateFilterMode candidateFilterMode)
-                        -> Result<std::vector<ComponentResult>> {
-                        if (candidates == nullptr && limit == prefetchLimit &&
-                            candidateFilterMode == vector::CandidateFilterMode::BackendDefault &&
-                            prefetchFuture && prefetchFuture->valid()) {
-                            prefetchFuture->get();
-                            if (prefetchState->executed) {
-                                stageState->relaxedRetry = prefetchState->relaxedRetry;
-                                if (diagnostics != nullptr) {
-                                    *diagnostics = prefetchState->diag;
-                                }
-                                return std::move(prefetchState->results);
-                            }
-                        }
-                        return baseQueryVector(emb, limit, candidates, diagnostics,
-                                               candidateFilterMode);
-                    };
-                } else {
-                    vectorStageRequest.queryVector = std::move(baseQueryVector);
-                }
-                vectorStageRequest.baselineCandidates = baselineTier2Candidates;
-                vectorStageRequest.shadow = topologyVectorShadow;
-                vectorStageRequest.augment = topologyVectorAugment;
-                vectorStageRequest.routeOnly = topologyVectorRouteOnly;
-                vectorStageRequest.filterEligible = topologyVectorFilterEligible;
-                vectorStageRequest.allowedSetAnnEligible = topologyVectorAllowedSetAnnEligible;
-                vectorStageRequest.narrowToBaseline = shouldNarrow;
-                vectorStageRequest.stageTraceEnabled = stageTraceEnabled;
-                vectorStageRequest.backendSupportsRoutedCandidates =
-                    vectorBackendSupportsRoutedCandidates;
-                vectorStageRequest.backendSupportsAllowedSetAnn =
-                    vectorBackendSupportsAllowedSetAnn;
-                vectorStageRequest.maxResults = effectiveVectorMaxResults;
-                vectorStageRequest.routedResultLimit = topologyVectorResultLimit;
-                vectorStageRequest.routeQuotas = std::move(topologyRouteQuotas);
-                vectorStageRequest.routeWorkBudget = workingConfig.topologyRouteWorkBudget;
-                vectorStageRequest.certificate = topologyRouteCertificate;
-                vectorStageRequest.allowedDocuments = topologyRouteAllowedDocuments;
-                vectorStageRequest.allowedDocumentGroups = topologyRouteAllowedDocumentGroups;
-                vectorStageRequest.roadDocumentGroups = topologyRoadDocumentGroups;
-                vectorStageRequest.roadQuotas = std::move(topologyRoadQuotas);
-                vectorStageRequest.roadResultLimit = topologyVectorResultLimit;
-                if (topologyVectorRouteOnly || topologyVectorAugment) {
-                    vectorStageRequest.roadWalkWindow = topologySession.roadWalkWindowRequested;
-                    vectorStageRequest.roadWalkIndex = topologySession.roadWalkIndex;
-                }
-                fanout.vector =
-                    schedule("vector", workingConfig.vectorWeight, stats_.vectorQueries,
-                             stats_.avgVectorTimeMicros,
-                             [request = std::move(vectorStageRequest), state = vectorStageState]() {
-                                 YAMS_ZONE_SCOPED_N("component::vector");
-                                 state->outcome = detail::runVectorCandidateStage(request);
-                                 return std::move(state->outcome.results);
-                             });
-
-                fanout.entityVector = schedule(
-                    "entity_vector", workingConfig.entityVectorWeight, stats_.entityVectorQueries,
-                    stats_.avgEntityVectorTimeMicros,
-                    [this, &queryEmbedding, &workingConfig, effectiveEntityVectorMaxResults]() {
-                        YAMS_ZONE_SCOPED_N("component::entity_vector");
-                        return queryEntityVectors(queryEmbedding.value(), workingConfig,
-                                                  effectiveEntityVectorMaxResults);
-                    });
-            } else if (hasVectorTierDimMismatch()) {
-                markVectorTierDimMismatch();
-            }
-
-            if (kgStore_) {
-                if (workingConfig.graphUseQueryConcepts && workingConfig.waitForConceptExtraction) {
-                    materializeConcepts(true);
-                }
-                fanout.kg = schedule(
-                    "kg", workingConfig.kgWeight, stats_.kgQueries, stats_.avgKgTimeMicros,
-                    [this, &query, &workingConfig, &concepts]() {
-                        YAMS_ZONE_SCOPED_N("component::kg");
-                        return queryKnowledgeGraph(query, workingConfig.kgMaxResults, &concepts);
-                    });
-            }
-
-            // Collect Tier 2 results (always collect, never skip)
-            const auto vectorStatus = collectIf(fanout.vector, "vector", stats_.vectorQueries,
-                                                stats_.avgVectorTimeMicros);
-            // Adopt the stage state only when the posted work has finished (its future was ready,
-            // with a result or an error). After a timeout or cancellation the work may still be
-            // running and keeps writing into its own state, which is dropped with the shared_ptr;
-            // `vectorStage` then stays default-valued, so the diagnostics merge and the route-work
-            // application below are no-ops.
-            if (vectorStageState && (vectorStatus == detail::ComponentStatus::Success ||
-                                     vectorStatus == detail::ComponentStatus::Failed)) {
-                vectorStage = std::move(vectorStageState->outcome);
-                relaxedVectorRetryStats = vectorStageState->relaxedRetry;
-            }
-            // vector_search_* reports the global queries plus committed (Narrow) or unioned
-            // (Augment) routed queries. Shadow's routed query is counterfactual: it feeds the
-            // route-work record only.
-            if (vectorStage.globalDiag.accumulatedSamples > 0) {
-                detail::mergeVectorSearchDiagnostics(vectorSearchDiagnostics,
-                                                     vectorStage.globalDiag);
-            }
-            if (!topologyVectorShadow && vectorStage.routedDiag.accumulatedSamples > 0) {
-                detail::mergeVectorSearchDiagnostics(vectorSearchDiagnostics,
-                                                     vectorStage.routedDiag);
-            }
-            if (vectorStage.routeWork.has_value()) {
-                topologySession.certificate.work = vectorStage.routeWork->work;
-                topologySession.certificate.admission.work = vectorStage.routeWork->admissionWork;
-            }
-            collectIf(fanout.entityVector, "entity_vector", stats_.entityVectorQueries,
-                      stats_.avgEntityVectorTimeMicros);
-            collectIf(fanout.kg, "kg", stats_.kgQueries, stats_.avgKgTimeMicros);
-            if (cancellationRequested()) {
-                waitForFanout();
-                waitForBackgroundPreparation();
-                return Error{ErrorCode::OperationCancelled, "Search request canceled"};
-            }
-            topologyWeakQueryNarrowApplied = vectorStage.filterApplied;
-            recordTopologyRouteAdmissionDebug(response, topologySession);
-            // Certification is read after the observed route work has been applied above. The
-            // candidate source is the stage's own report; "none" means no vector leg was scheduled.
-            setDebugBool(response.debugStats, metrics::kTopologyRouteCertified,
-                         topologySession.certificate.action() == TopologyRouteAction::Narrow);
-            setDebug(response.debugStats, metrics::kVectorCandidateSourceEffective,
-                     queryEmbedding.has_value() && vectorDb_ && !hasVectorTierDimMismatch()
-                         ? detail::vectorCandidateSourceToString(vectorStage.candidateSource)
-                         : "none");
-            setDebugBool(response.debugStats, metrics::kTopologyWeakQueryNarrowApplied,
-                         topologyWeakQueryNarrowApplied);
-            setDebugBool(response.debugStats, metrics::kTopologyVectorFilterApplied,
-                         vectorStage.filterApplied);
-            setDebugBool(response.debugStats, metrics::kTopologyVectorFilterFallback,
-                         vectorStage.filterFallback);
-            setDebug(response.debugStats, metrics::kTopologyVectorFilterMatched,
-                     std::to_string(vectorStage.filterMatched));
-            setDebug(response.debugStats, metrics::kTopologyVectorFilterRemoved,
-                     std::to_string(vectorStage.filterRemoved));
-            setDebugBool(response.debugStats, metrics::kTopologyVectorAllowedSetAnnApplied,
-                         vectorStage.allowedSetAnnApplied);
-            setDebugBool(response.debugStats, metrics::kTopologyVectorAllowedSetAnnFallback,
-                         vectorStage.allowedSetAnnFallback);
-            setDebug(response.debugStats, metrics::kTopologyVectorGlobalFillCount,
-                     std::to_string(topologyVectorGlobalFillCount));
-            if (topologySession.roadHopsRequested > 0) {
-                setDebug(response.debugStats, metrics::kTopologyRoadCandidatesAdded,
-                         std::to_string(vectorStage.roadResultsAdded));
-            }
-            if (topologySession.roadWalkWindowRequested > 0) {
-                setDebug(response.debugStats, metrics::kTopologyRoadWalkWindowApplied,
-                         std::to_string(vectorStage.roadWalkWindowApplied));
-                setDebug(response.debugStats, metrics::kTopologyRoadWalkAnchors,
-                         std::to_string(vectorStage.roadWalkAnchors));
-                setDebug(response.debugStats, metrics::kTopologyRoadWalkCandidatesAdded,
-                         std::to_string(vectorStage.roadWalkResultsAdded));
-            }
-            setDebugBool(response.debugStats, metrics::kTopologyCandidateRescueAttempted,
-                         vectorStage.rescueAttempted);
-            setDebugBool(response.debugStats, metrics::kTopologyCandidateRescueApplied,
-                         vectorStage.rescueApplied);
-            setDebug(response.debugStats, metrics::kTopologyCandidateRescueAddedCandidates,
-                     std::to_string(vectorStage.rescueAdded));
-            setDebug(response.debugStats, metrics::kTopologyCandidateRescueNovelCandidates,
-                     std::to_string(vectorStage.rescueNovel));
-            setDebug(response.debugStats, metrics::kTopologyCandidateRescueEvidenceRescues,
-                     std::to_string(vectorStage.evidenceRescues));
-            setDebug(response.debugStats, metrics::kTopologyCandidateRescueDuplicateCandidates,
-                     std::to_string(vectorStage.rescueDuplicates));
-            setDebug(response.debugStats, metrics::kTopologyShadowRetainedCandidates,
-                     std::to_string(vectorStage.shadowRetainedCandidates));
-            setDebug(response.debugStats, metrics::kTopologyShadowRemovedCandidates,
-                     std::to_string(vectorStage.shadowRemovedCandidates));
-            if (stageTraceEnabled) {
-                setDebug(response.debugStats, metrics::kTopologyShadowRetainedCandidateDocIds,
-                         joinWithTab(vectorStage.shadowRetainedDocIds));
-                setDebug(response.debugStats, metrics::kTopologyShadowRemovedCandidateDocIds,
-                         joinWithTab(vectorStage.shadowRemovedDocIds));
-                setDebug(response.debugStats, metrics::kTopologyCandidateRescueAddedCandidateHashes,
-                         joinWithTab(vectorStage.rescueAddedHashes));
-                setDebug(response.debugStats, metrics::kTopologyCandidateRescueAddedCandidateDocIds,
-                         joinWithTab(vectorStage.rescueAddedDocIds));
-                setDebug(response.debugStats, metrics::kTopologyCandidateRescueNovelCandidateHashes,
-                         joinWithTab(vectorStage.rescueNovelHashes));
-                setDebug(response.debugStats, metrics::kTopologyCandidateRescueNovelCandidateDocIds,
-                         joinWithTab(vectorStage.rescueNovelDocIds));
-                setDebug(response.debugStats, metrics::kTopologyCandidateRescueEvidenceRescueHashes,
-                         joinWithTab(vectorStage.evidenceRescueHashes));
-                setDebug(response.debugStats, metrics::kTopologyCandidateRescueEvidenceRescueDocIds,
-                         joinWithTab(vectorStage.evidenceRescueDocIds));
-                setDebug(response.debugStats,
-                         metrics::kTopologyCandidateRescueScoredCandidateDocIds,
-                         joinWithTab(vectorStage.rescueScoredDocIds));
-                setDebug(response.debugStats,
-                         metrics::kTopologyCandidateRescueExactScoredCandidateDocIds,
-                         joinWithTab(vectorStage.rescueExactScoredDocIds));
-                setDebug(response.debugStats,
-                         metrics::kTopologyCandidateRescueExactScoredCandidateRows,
-                         vectorStage.rescueExactScoredRows);
-                setDebug(response.debugStats,
-                         metrics::kTopologyCandidateRescueExactCandidateHashesRequested,
-                         std::to_string(vectorStage.rescueExactCandidateHashesRequested));
-                setDebug(response.debugStats,
-                         metrics::kTopologyCandidateRescueExactRowsVisitedStatus,
-                         vectorStage.rescueExactRowsVisitedObserved ? "observed" : "unavailable");
-                setDebug(response.debugStats, metrics::kTopologyCandidateRescueExactRowsVisited,
-                         std::to_string(vectorStage.rescueExactRowsVisited));
-                setDebug(response.debugStats,
-                         metrics::kTopologyCandidateRescueExactDistanceEvaluationsStatus,
-                         vectorStage.rescueExactDistanceEvaluationsObserved ? "observed"
-                                                                            : "unavailable");
-                setDebug(response.debugStats,
-                         metrics::kTopologyCandidateRescueExactDistanceEvaluations,
-                         std::to_string(vectorStage.rescueExactDistanceEvaluations));
-                setDebug(response.debugStats, metrics::kTopologyCandidateRescueExactReturnedRows,
-                         std::to_string(vectorStage.rescueExactReturnedRows));
-                setDebug(response.debugStats,
-                         metrics::kTopologyCandidateRescueExactMatchedDocuments,
-                         std::to_string(vectorStage.rescueExactMatchedDocumentHashes.size()));
-                setDebug(response.debugStats,
-                         metrics::kTopologyCandidateRescueExactMatchedDocumentHashes,
-                         joinWithTab(vectorStage.rescueExactMatchedDocumentHashes));
-                const auto topologyCandidateRescueExactMatchedDocumentDocIds =
-                    resolveDocumentIdsForTrace(metadataRepo_,
-                                               vectorStage.rescueExactMatchedDocumentHashes);
-                setDebug(response.debugStats,
-                         metrics::kTopologyCandidateRescueExactMatchedDocumentDocIds,
-                         joinWithTab(topologyCandidateRescueExactMatchedDocumentDocIds));
-            }
-            traceCollector.recordStageCounter("vector", "topology_filter_applied",
-                                              vectorStage.filterApplied ? 1 : 0);
-            traceCollector.recordStageCounter("vector", "topology_filter_fallback",
-                                              vectorStage.filterFallback ? 1 : 0);
-            traceCollector.recordStageCounter("vector", "topology_filter_removed",
-                                              static_cast<std::int64_t>(vectorStage.filterRemoved));
-            traceCollector.recordStageCounter("vector", "topology_allowed_set_ann_applied",
-                                              vectorStage.allowedSetAnnApplied ? 1 : 0);
-            traceCollector.recordStageCounter("vector", "topology_allowed_set_ann_fallback",
-                                              vectorStage.allowedSetAnnFallback ? 1 : 0);
-            traceCollector.recordStageCounter(
-                "vector", "topology_global_fill_count",
-                static_cast<std::int64_t>(topologyVectorGlobalFillCount));
-            traceCollector.recordStageCounter("vector", "topology_candidate_rescue_added",
-                                              static_cast<std::int64_t>(vectorStage.rescueAdded));
-            traceCollector.recordStageCounter("vector", "topology_candidate_rescue_novel",
-                                              static_cast<std::int64_t>(vectorStage.rescueNovel));
-            traceCollector.recordStageCounter(
-                "vector", "topology_candidate_evidence_rescues",
-                static_cast<std::int64_t>(vectorStage.evidenceRescues));
-        }
-    } else {
-        auto runSequential = [&](auto queryFn, const char* name, float weight,
-                                 std::atomic<uint64_t>& queryCount,
-                                 std::atomic<uint64_t>& avgTime) {
-            if (weight <= 0.0f) {
-                skipped.push_back(name);
-                traceCollector.markStageSkipped(name, "disabled_by_weight");
-                return;
-            }
-
-            traceCollector.markStageAttempted(name);
-            YAMS_ZONE_SCOPED_DYN(name, std::char_traits<char>::length(name));
-            auto start = std::chrono::steady_clock::now();
-            auto results = queryFn();
-            auto end = std::chrono::steady_clock::now();
-            auto duration =
-                std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
-
-            componentTiming[name] = duration;
-
-            if (results) {
-                traceCollector.markStageResult(name, results.value(), duration,
-                                               !results.value().empty());
-                if (!results.value().empty()) {
-                    allComponentResults.insert(allComponentResults.end(), results.value().begin(),
-                                               results.value().end());
-                    contributing.push_back(name);
-                }
-                queryCount.fetch_add(1, std::memory_order_relaxed);
-                avgTime.store(duration, std::memory_order_relaxed);
-            } else {
-                failed.push_back(name);
-                traceCollector.markStageFailure(name, duration);
-            }
-        };
-
-        runSequential(
-            [&]() {
-                return queryFullText(query, intent, workingConfig, workingConfig.textMaxResults,
-                                     &textExpansionStats, &graphExpansionTerms, &simeonRouteRecipe);
-            },
-            "text", workingConfig.textWeight, stats_.textQueries, stats_.avgTextTimeMicros);
-
-        runSequential([&]() { return queryPathTree(query, workingConfig.pathTreeMaxResults); },
-                      "path", workingConfig.pathTreeWeight, stats_.pathTreeQueries,
-                      stats_.avgPathTreeTimeMicros);
-
-        if (!params.tags.empty()) {
-            runSequential(
-                [&]() {
-                    return queryTags(params.tags, params.matchAllTags, workingConfig.tagMaxResults);
-                },
-                "tag", workingConfig.tagWeight, stats_.tagQueries, stats_.avgTagTimeMicros);
-        }
-
-        runSequential(
-            [&]() { return queryMetadata(query, params, workingConfig.metadataMaxResults); },
-            "metadata", workingConfig.metadataWeight, stats_.metadataQueries,
-            stats_.avgMetadataTimeMicros);
-
-        const bool strongBudgetLexical =
-            semanticBudgetActive && recordSemanticBudgetLexicalEvidence(allComponentResults);
-        if (semanticBudgetActive && strongBudgetLexical) {
-            semanticTierSkipReason = "budget_guard_strong_lexical";
-            response.debugStats["semantic_budget_skip_reason"] = semanticTierSkipReason;
-            skipped.push_back("kg");
-            traceCollector.markStageSkipped("kg", semanticTierSkipReason);
-        }
-        {
-            if (kgStore_ && !(semanticBudgetActive && strongBudgetLexical)) {
-                if (workingConfig.graphUseQueryConcepts && workingConfig.waitForConceptExtraction) {
-                    materializeConcepts(true);
-                }
-                runSequential(
-                    [&]() {
-                        return queryKnowledgeGraph(query, workingConfig.kgMaxResults, &concepts);
-                    },
-                    "kg", workingConfig.kgWeight, stats_.kgQueries, stats_.avgKgTimeMicros);
-            }
-
-            // Await embedding after lexical stages if budgeted, otherwise it may already be ready.
-            awaitEmbedding();
-            if (queryEmbedding.has_value() && vectorDb_ && !hasVectorTierDimMismatch()) {
-                effectiveVectorMaxResults = workingConfig.vectorMaxResults;
-                effectiveEntityVectorMaxResults = workingConfig.entityVectorMaxResults;
-                if (semanticBudgetActive) {
-                    effectiveVectorMaxResults = std::min(
-                        effectiveVectorMaxResults,
-                        std::max<std::size_t>(1, workingConfig.semanticBudgetVectorMaxResults));
-                    effectiveEntityVectorMaxResults =
-                        std::min(effectiveEntityVectorMaxResults,
-                                 std::max<std::size_t>(
-                                     1, workingConfig.semanticBudgetEntityVectorMaxResults));
-                    response.debugStats["semantic_budget_vector_cap"] =
-                        std::to_string(effectiveVectorMaxResults);
-                    response.debugStats["semantic_budget_entity_vector_cap"] =
-                        std::to_string(effectiveEntityVectorMaxResults);
-                }
-                runSequential(
-                    [&]() {
-                        return queryVectorWithRelaxedRetry(queryEmbedding.value(),
-                                                           effectiveVectorMaxResults, nullptr,
-                                                           &vectorSearchDiagnostics);
-                    },
-                    "vector", workingConfig.vectorWeight, stats_.vectorQueries,
-                    stats_.avgVectorTimeMicros);
-
-                runSequential(
-                    [&]() {
-                        return queryEntityVectors(queryEmbedding.value(), workingConfig,
-                                                  effectiveEntityVectorMaxResults);
-                    },
-                    "entity_vector", workingConfig.entityVectorWeight, stats_.entityVectorQueries,
-                    stats_.avgEntityVectorTimeMicros);
-
-            } else if (hasVectorTierDimMismatch()) {
-                markVectorTierDimMismatch();
-            }
-            // The sequential path runs the plain global vector query; topology routing never
-            // narrows or replaces it here.
-            setDebugBool(response.debugStats, metrics::kTopologyRouteCertified, false);
-            setDebug(response.debugStats, metrics::kVectorCandidateSourceEffective,
-                     queryEmbedding.has_value() && vectorDb_ && !hasVectorTierDimMismatch()
-                         ? "ann"
-                         : "none");
-        }
+    detail::SearchFanoutSinks fanoutSinks{
+        .response = response,
+        .componentTiming = componentTiming,
+        .contributing = contributing,
+        .failed = failed,
+        .timedOut = timedOut,
+        .skipped = skipped,
+        .traceCollector = traceCollector,
+        .stats = stats_,
+    };
+    auto fanoutResult = detail::executeSearchFanout(
+        detail::SearchFanoutRequest{
+            .query = query,
+            .params = params,
+            .intent = intent,
+            .workingConfig = workingConfig,
+            .executionContext = searchExecutionContext,
+            .delayEmbeddingUntilTier1 = delayEmbeddingUntilTier1,
+            .relaxedVectorRetryEnabled = relaxedVectorRetryEnabled,
+            .stageTraceEnabled = stageTraceEnabled,
+            .estimatedCandidateCapacity = sourceGate.estimatedCandidateCapacity(workingConfig),
+            .metadataRepo = metadataRepo_,
+            .vectorDb = vectorDb_,
+            .embeddingGen = embeddingGen_,
+            .kgStore = kgStore_,
+            .topologySnapshotCache = topologySnapshotCache_,
+            .simeonLexical = simeonLexical_,
+            .conceptExtractor = conceptExtractor_,
+            .executor = executor_,
+        },
+        fanoutSinks);
+    if (!fanoutResult) {
+        return fanoutResult.error();
     }
-
-    if (workingConfig.enableGraphQueryExpansion && kgStore_ && metadataRepo_ &&
-        !allComponentResults.empty()) {
-        const auto seedDocs =
-            collectGraphSeedDocs(allComponentResults, workingConfig.graphExpansionMaxSeeds * 2);
-        docSeedGraphTerms = generateGraphExpansionTermsFromDocuments(
-            kgStore_, query, concepts, seedDocs,
-            GraphExpansionConfig{.maxTerms = workingConfig.graphExpansionMaxTerms,
-                                 .maxSeeds = workingConfig.graphExpansionMaxSeeds,
-                                 .maxNeighbors = workingConfig.graphMaxNeighbors});
-        graphDocExpansionTermCount = docSeedGraphTerms.size();
-
-        if (!docSeedGraphTerms.empty()) {
-            std::unordered_set<std::string> existingDocIds;
-            existingDocIds.reserve(allComponentResults.size() * 2);
-            for (const auto& comp : allComponentResults) {
-                const auto docId = documentIdForTrace(comp.filePath, comp.documentHash);
-                if (!docId.empty()) {
-                    existingDocIds.insert(docId);
-                }
-            }
-
-            const auto graphDocStats = detail::appendGraphDocumentExpansionTerms(
-                metadataRepo_, workingConfig, docSeedGraphTerms, existingDocIds,
-                allComponentResults, &textExpansionStats);
-            graphDocExpansionFtsHitCount += graphDocStats.rawHitCount;
-            graphDocExpansionFtsAddedCount += graphDocStats.addedCount;
-
-            if (graphDocExpansionFtsAddedCount > 0) {
-                contributing.push_back("graph_doc_text");
-            }
-            spdlog::debug(
-                "graph_doc_text: seed_docs={} terms={} raw_hits={} added={} for query '{}'",
-                seedDocs.size(), docSeedGraphTerms.size(), graphDocExpansionFtsHitCount,
-                graphDocExpansionFtsAddedCount, query.substr(0, 60));
-        }
-    }
-
-    // ============================================================================
-    // Auxiliary vector expansion: sub-phrases and graph-derived labels both run additional
-    // vector searches and merge into the vector component before fusion.
-    // ============================================================================
-    if ((workingConfig.enableMultiVectorQuery || workingConfig.enableGraphQueryExpansion) &&
-        queryEmbedding.has_value() && vectorDb_ && embeddingGen_) {
-        YAMS_ZONE_SCOPED_N("multi_vector::sub_phrase_search");
-        auto mvStart = std::chrono::steady_clock::now();
-
-        auto subPhrases = detail::generateQuerySubPhrases(metadataRepo_, query,
-                                                          workingConfig.multiVectorMaxPhrases);
-        if (!workingConfig.enableMultiVectorQuery) {
-            subPhrases.clear();
-        }
-        multiVectorGeneratedPhrases = subPhrases.size();
-        if (!graphExpansionMaterialized) {
-            materializeGraphExpansionTerms(workingConfig.waitForConceptExtraction);
-        }
-        auto graphTerms = graphExpansionTerms;
-        for (const auto& term : docSeedGraphTerms) {
-            auto it = std::find_if(graphTerms.begin(), graphTerms.end(), [&](const auto& existing) {
-                return existing.text == term.text;
-            });
-            if (it == graphTerms.end()) {
-                graphTerms.push_back(term);
-            } else {
-                it->score = std::max(it->score, term.score);
-            }
-        }
-        std::stable_sort(graphTerms.begin(), graphTerms.end(),
-                         [](const auto& a, const auto& b) { return a.score > b.score; });
-        if (graphTerms.size() > workingConfig.graphExpansionMaxTerms) {
-            graphTerms.resize(workingConfig.graphExpansionMaxTerms);
-        }
-        if (!workingConfig.enableGraphQueryExpansion ||
-            textExpansionStats.graphExpansionFtsAddedCount == 0) {
-            graphTerms.clear();
-        }
-        graphVectorGeneratedTerms = graphTerms.size();
-        size_t multiVecHits = 0;
-        size_t baseVectorCount = 0;
-
-        if (!subPhrases.empty() || !graphTerms.empty()) {
-            spdlog::debug("multi_vector: generated {} sub-phrases from query '{}'",
-                          subPhrases.size(), query.substr(0, 60));
-            spdlog::debug("graph_vector: generated {} graph terms from query '{}'",
-                          graphTerms.size(), query.substr(0, 60));
-
-            std::vector<detail::AuxiliaryVectorCandidateBatch> subPhraseCandidates;
-            subPhraseCandidates.reserve(subPhrases.size());
-            std::vector<detail::AuxiliaryVectorCandidateBatch> graphTermCandidates;
-            graphTermCandidates.reserve(graphTerms.size());
-
-            for (size_t pi = 0; pi < subPhrases.size(); ++pi) {
-                try {
-                    auto subEmbedding = embeddingGen_->generateEmbedding(subPhrases[pi]);
-                    if (subEmbedding.empty()) {
-                        continue;
-                    }
-
-                    auto subResults = queryVectorIndex(subEmbedding, workingConfig,
-                                                       workingConfig.vectorMaxResults);
-                    if (!subResults || subResults.value().empty()) {
-                        continue;
-                    }
-                    subPhraseCandidates.push_back({.query = subPhrases[pi],
-                                                   .queryIndex = pi,
-                                                   .candidates = std::move(subResults.value())});
-                } catch (const std::exception& e) {
-                    spdlog::warn("multi_vector: sub-phrase embedding failed for '{}': {}",
-                                 subPhrases[pi], e.what());
-                }
-            }
-
-            for (size_t gi = 0; gi < graphTerms.size(); ++gi) {
-                try {
-                    auto graphEmbedding = embeddingGen_->generateEmbedding(graphTerms[gi].text);
-                    if (graphEmbedding.empty()) {
-                        continue;
-                    }
-                    auto graphResults = queryVectorIndex(graphEmbedding, workingConfig,
-                                                         workingConfig.vectorMaxResults);
-                    if (!graphResults || graphResults.value().empty()) {
-                        continue;
-                    }
-                    graphTermCandidates.push_back({.query = graphTerms[gi].text,
-                                                   .queryIndex = gi,
-                                                   .weight = graphTerms[gi].score,
-                                                   .candidates = std::move(graphResults.value())});
-                } catch (const std::exception& e) {
-                    spdlog::warn("graph_vector: term embedding failed for '{}': {}",
-                                 graphTerms[gi].text, e.what());
-                }
-            }
-
-            auto merged = detail::mergeAuxiliaryVectorCandidates(
-                std::move(allComponentResults), std::move(subPhraseCandidates),
-                std::move(graphTermCandidates), workingConfig);
-            allComponentResults = std::move(merged.components);
-            baseVectorCount = merged.stats.baseVectorCount;
-            multiVectorPhraseHits = merged.stats.multiVectorRawHitCount;
-            multiVecHits = merged.stats.multiVectorMergedCount;
-            multiVectorAddedNewCount = merged.stats.multiVectorAddedNewCount;
-            multiVectorReplacedBaseCount = merged.stats.multiVectorReplacedBaseCount;
-            graphVectorRawHitCount = merged.stats.graphVectorRawHitCount;
-            graphVectorAddedNewCount = merged.stats.graphVectorAddedNewCount;
-            graphVectorReplacedBaseCount = merged.stats.graphVectorReplacedBaseCount;
-            graphVectorBlockedUncorroboratedCount =
-                merged.stats.graphVectorBlockedUncorroboratedCount;
-            graphVectorBlockedMissingTextAnchorCount =
-                merged.stats.graphVectorBlockedMissingTextAnchorCount;
-            graphVectorBlockedMissingBaselineTextAnchorCount =
-                merged.stats.graphVectorBlockedMissingBaselineTextAnchorCount;
-        }
-
-        auto mvEnd = std::chrono::steady_clock::now();
-        auto mvDuration =
-            std::chrono::duration_cast<std::chrono::microseconds>(mvEnd - mvStart).count();
-        componentTiming["multi_vector"] = mvDuration;
-        if (multiVecHits > 0) {
-            contributing.push_back("multi_vector");
-        }
-        if (graphVectorAddedNewCount > 0 || graphVectorReplacedBaseCount > 0) {
-            contributing.push_back("graph_vector");
-        }
-        std::vector<ComponentResult> traceMultiVectorResults;
-        for (const auto& comp : allComponentResults) {
-            if (comp.source == ComponentResult::Source::Vector ||
-                comp.source == ComponentResult::Source::EntityVector ||
-                comp.source == ComponentResult::Source::GraphVector) {
-                traceMultiVectorResults.push_back(comp);
-            }
-        }
-        traceCollector.markStageResult("multi_vector", traceMultiVectorResults, mvDuration,
-                                       multiVecHits > 0 || graphVectorAddedNewCount > 0 ||
-                                           graphVectorReplacedBaseCount > 0);
-        spdlog::debug(
-            "multi_vector: merged {} vector updates from {} sub-phrases "
-            "(raw_hits={}, added={}, replaced={}, base_vectors={}, final_components={}) in {}us",
-            multiVecHits, subPhrases.size(), multiVectorPhraseHits, multiVectorAddedNewCount,
-            multiVectorReplacedBaseCount, baseVectorCount, allComponentResults.size(), mvDuration);
-        spdlog::debug(
-            "graph_vector: merged graph terms={} raw_hits={} added={} replaced={} in {}us",
-            graphTerms.size(), graphVectorRawHitCount, graphVectorAddedNewCount,
-            graphVectorReplacedBaseCount, mvDuration);
-    }
+    auto fanoutOutcome = std::move(fanoutResult.value());
+    auto& allComponentResults = fanoutOutcome.allComponentResults;
+    const auto& topologyCandidateEvidence = fanoutOutcome.topologyCandidateEvidence;
+    const auto& topologyMedoidHashes = fanoutOutcome.topologyMedoidHashes;
+    const auto& textExpansionStats = fanoutOutcome.textExpansionStats;
+    const auto& docSeedGraphTerms = fanoutOutcome.docSeedGraphTerms;
+    const auto& simeonRouteRecipe = fanoutOutcome.simeonRouteRecipe;
+    const auto& relaxedVectorRetryStats = fanoutOutcome.relaxedVectorRetryStats;
+    const auto& vectorSearchDiagnostics = fanoutOutcome.vectorSearchDiagnostics;
+    const auto& embeddingStatus = fanoutOutcome.embeddingStatus;
+    const size_t vectorDbEmbeddingDim = fanoutOutcome.vectorDbEmbeddingDim;
+    const size_t queryEmbeddingDim = fanoutOutcome.queryEmbeddingDim;
+    const auto& vectorTierSkipReason = fanoutOutcome.vectorTierSkipReason;
+    const bool weakQueryFanoutBoostApplied = fanoutOutcome.weakQueryFanoutBoostApplied;
+    size_t effectiveVectorMaxResults = fanoutOutcome.effectiveVectorMaxResults;
+    size_t effectiveEntityVectorMaxResults = fanoutOutcome.effectiveEntityVectorMaxResults;
+    const size_t graphQueryNeighborSeedDocCount = fanoutOutcome.graphQueryNeighborSeedDocCount;
+    const size_t graphDocExpansionTermCount = fanoutOutcome.graphDocExpansionTermCount;
+    const size_t graphDocExpansionFtsHitCount = fanoutOutcome.graphDocExpansionFtsHitCount;
+    const size_t graphDocExpansionFtsAddedCount = fanoutOutcome.graphDocExpansionFtsAddedCount;
+    const size_t multiVectorGeneratedPhrases = fanoutOutcome.multiVectorGeneratedPhrases;
+    const size_t multiVectorPhraseHits = fanoutOutcome.multiVectorPhraseHits;
+    const size_t multiVectorAddedNewCount = fanoutOutcome.multiVectorAddedNewCount;
+    const size_t multiVectorReplacedBaseCount = fanoutOutcome.multiVectorReplacedBaseCount;
+    const size_t graphVectorGeneratedTerms = fanoutOutcome.graphVectorGeneratedTerms;
+    const size_t graphVectorRawHitCount = fanoutOutcome.graphVectorRawHitCount;
+    const size_t graphVectorAddedNewCount = fanoutOutcome.graphVectorAddedNewCount;
+    const size_t graphVectorReplacedBaseCount = fanoutOutcome.graphVectorReplacedBaseCount;
+    const size_t graphVectorBlockedUncorroboratedCount =
+        fanoutOutcome.graphVectorBlockedUncorroboratedCount;
+    const size_t graphVectorBlockedMissingTextAnchorCount =
+        fanoutOutcome.graphVectorBlockedMissingTextAnchorCount;
+    const size_t graphVectorBlockedMissingBaselineTextAnchorCount =
+        fanoutOutcome.graphVectorBlockedMissingBaselineTextAnchorCount;
 
     YAMS_PLOT("component_results_count", static_cast<int64_t>(allComponentResults.size()));
 
@@ -2893,7 +928,7 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
     // hit counts (pre-fusion) and whether an embedding was available.
     // NOLINTNEXTLINE(concurrency-mt-unsafe) — debug env var; not modified concurrently
     if (const char* env = std::getenv("YAMS_SEARCH_DIAG"); env && std::string(env) == "1") {
-        const bool embeddingsAvailable = queryEmbedding.has_value();
+        const bool embeddingsAvailable = fanoutOutcome.hasQueryEmbedding;
         spdlog::warn("[search_diag] query='{}' components: contributing={} failed={} timed_out={} "
                      "skipped={} embedding={} pre_fusion_total={} "
                      "weights(text={},simeon_text={},vector={},entity_vector={},kg={},path={},tag={"
@@ -2914,21 +949,6 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
             }
             spdlog::warn("[search_diag] timing: {}", timingStr);
         }
-    }
-
-    preFusionDocIds = collectUniqueComponentDocIds(allComponentResults);
-    preFusionSignals = buildPreFusionSignalMap(allComponentResults);
-    // Fused scores are normalised to the top hit, so a query that matches no indexed term can
-    // still return results scored 1.0. Report how many documents a text component matched.
-    {
-        std::unordered_set<std::string> lexicalDocs;
-        for (const auto& comp : allComponentResults) {
-            if (comp.source == ComponentResult::Source::Text ||
-                comp.source == ComponentResult::Source::SimeonText) {
-                lexicalDocs.insert(comp.documentHash);
-            }
-        }
-        response.debugStats["lexical_hits"] = std::to_string(lexicalDocs.size());
     }
 
     // Join per-query traces back to the active simeon encoder recipe.
@@ -2956,57 +976,43 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
         }
     }
 
-    // Per-query vectorOnlyThreshold relaxation: when a query produces no
-    // anchored/text results at all, lower the threshold so vector-only docs
-    // are not needlessly filtered.  This helps benchmark corpora (SciFact)
-    // where semantic similarity dominates and lexical anchoring is scarce.
-    bool noAnchorThresholdRelaxed = false;
-    if (workingConfig.vectorOnlyThreshold > 0.50f) {
-        bool hasAnyAnchor = false;
-        for (const auto& cr : allComponentResults) {
-            if (isTextAnchoringComponent(cr.source)) {
-                hasAnyAnchor = true;
-                break;
-            }
-        }
-        if (!hasAnyAnchor && !allComponentResults.empty()) {
-            workingConfig.vectorOnlyThreshold = 0.50f;
-            noAnchorThresholdRelaxed = true;
-        }
+    auto fusionStageResult = detail::runSearchFusionStage(detail::FusionStageRequest{
+        .allComponentResults = allComponentResults,
+        .topologyCandidateEvidence = topologyCandidateEvidence,
+        .topologyMedoidHashes = topologyMedoidHashes,
+        .workingConfig = workingConfig,
+        .stageTraceEnabled = stageTraceEnabled,
+    });
+    if (!fusionStageResult) {
+        return Error{fusionStageResult.error().code, fusionStageResult.error().message};
     }
+    auto fusionOutcome = std::move(fusionStageResult.value());
+    if (fusionOutcome.noAnchorThresholdRelaxed) {
+        workingConfig.vectorOnlyThreshold = fusionOutcome.effectiveVectorOnlyThreshold;
+    }
+    const bool noAnchorThresholdRelaxed = fusionOutcome.noAnchorThresholdRelaxed;
+    const auto& preFusionDocIds = fusionOutcome.preFusionDocIds;
+    const auto& preFusionSignals = fusionOutcome.preFusionSignals;
+    const auto& postFusionAllDocIds = fusionOutcome.postFusionAllDocIds;
+    const std::size_t postFusionResultCount = fusionOutcome.postFusionResultCount;
+    const auto& postFusionSnapshot = fusionOutcome.postFusionSnapshot;
+    const auto& graphlessPostFusionSnapshot = fusionOutcome.graphlessPostFusionSnapshot;
 
-    const auto fuseCandidatePool =
-        [&](const std::vector<ComponentResult>& components,
-            bool recordEvidenceTrace) -> Result<std::vector<yams::metadata::SearchResult>> {
-        EvidenceSearchPipeline evidencePipeline;
-        auto evidenceResult = evidencePipeline.execute(components, topologyCandidateEvidence,
-                                                       workingConfig, workingConfig.maxResults);
-        if (!evidenceResult) {
-            return Error{evidenceResult.error().code, evidenceResult.error().message};
-        }
-        if (recordEvidenceTrace) {
-            const auto& trace = evidenceResult.value().trace;
-            setDebug(response.debugStats, metrics::kCandidatePipelineInputComponents,
-                     std::to_string(trace.inputComponents));
-            setDebug(response.debugStats, metrics::kCandidatePipelineAggregatedCandidates,
-                     std::to_string(trace.aggregatedCandidates));
-            setDebug(response.debugStats, metrics::kCandidatePipelineFusedCandidates,
-                     std::to_string(trace.fusedCandidates));
-            setDebug(response.debugStats, metrics::kCandidatePipelineFinalCandidates,
-                     std::to_string(trace.finalCandidates));
-            setDebug(response.debugStats, metrics::kCandidatePipelineTopologyAnnotatedCandidates,
-                     std::to_string(trace.topologyAnnotatedCandidates));
-        }
-        return std::move(evidenceResult.value().results);
-    };
-
-    {
-        YAMS_ZONE_SCOPED_N("fusion::candidate_pipeline");
-        auto fused = fuseCandidatePool(allComponentResults, true);
-        if (!fused) {
-            return Error{fused.error().code, fused.error().message};
-        }
-        response.results = std::move(fused.value());
+    response.results = std::move(fusionOutcome.results);
+    response.debugStats["lexical_hits"] = std::to_string(fusionOutcome.lexicalHitCount);
+    setDebug(response.debugStats, metrics::kCandidatePipelineInputComponents,
+             std::to_string(fusionOutcome.evidenceTrace.inputComponents));
+    setDebug(response.debugStats, metrics::kCandidatePipelineAggregatedCandidates,
+             std::to_string(fusionOutcome.evidenceTrace.aggregatedCandidates));
+    setDebug(response.debugStats, metrics::kCandidatePipelineFusedCandidates,
+             std::to_string(fusionOutcome.evidenceTrace.fusedCandidates));
+    setDebug(response.debugStats, metrics::kCandidatePipelineFinalCandidates,
+             std::to_string(fusionOutcome.evidenceTrace.finalCandidates));
+    setDebug(response.debugStats, metrics::kCandidatePipelineTopologyAnnotatedCandidates,
+             std::to_string(fusionOutcome.evidenceTrace.topologyAnnotatedCandidates));
+    if (fusionOutcome.medoidBoostEvaluated) {
+        response.debugStats["topology_medoid_boosted"] =
+            std::to_string(fusionOutcome.medoidBoostedCount);
     }
 
     // Record simeon bandit reward for the arm selected this query after fusion populates results.
@@ -3038,421 +1044,105 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
             }
         }
     }
-    const std::size_t postFusionResultCount = response.results.size();
-    std::vector<std::string> postFusionAllDocIds = collectRankedResultDocIds(response.results);
-    YAMS_DCHECK(postFusionAllDocIds.size() == postFusionResultCount,
-                "post-fusion doc ID count must match result count");
-    YAMS_PLOT("search.post_fusion_results", postFusionResultCount);
-    if (!topologyMedoidHashes.empty() && workingConfig.topologyMedoidBoost > 0.0f &&
-        !response.results.empty()) {
-        bool needsSort = false;
-        size_t boostedMedoids = 0;
-        const double boost = 1.0 + static_cast<double>(workingConfig.topologyMedoidBoost);
-        for (auto& result : response.results) {
-            if (topologyMedoidHashes.contains(result.document.sha256Hash)) {
-                result.score *= boost;
-                needsSort = true;
-                ++boostedMedoids;
-            }
-        }
-        if (needsSort) {
-            std::stable_sort(response.results.begin(), response.results.end(),
-                             [](const auto& a, const auto& b) { return a.score > b.score; });
-        }
-        response.debugStats["topology_medoid_boosted"] = std::to_string(boostedMedoids);
-    }
-    if (stageTraceEnabled) {
-        postFusionSnapshot = response.results;
-        postFusionAllDocIds = collectRankedResultDocIds(postFusionSnapshot);
-        std::vector<ComponentResult> graphlessComponentResults;
-        graphlessComponentResults.reserve(allComponentResults.size());
-        for (const auto& comp : allComponentResults) {
-            if (comp.source == ComponentResult::Source::GraphText ||
-                comp.source == ComponentResult::Source::GraphVector) {
-                continue;
-            }
-            graphlessComponentResults.push_back(comp);
-        }
-        if (graphlessComponentResults.size() != allComponentResults.size()) {
-            auto graphlessFused = fuseCandidatePool(graphlessComponentResults, false);
-            if (!graphlessFused) {
-                return Error{graphlessFused.error().code, graphlessFused.error().message};
-            }
-            graphlessPostFusionSnapshot = std::move(graphlessFused.value());
-        } else {
-            graphlessPostFusionSnapshot = postFusionSnapshot;
-        }
-    }
 
-    SearchRerankPipelinePlan rerankPlan =
-        buildSearchRerankPipelinePlan(workingConfig, response.results.size(), kgScorer_ != nullptr);
-
-    // Diagnostic: log graph reranker gate status once per benchmark run.
-    {
-        static std::atomic<bool> gsLogged{false};
-        if (!gsLogged.exchange(true, std::memory_order_relaxed)) {
-            // Verify entities are in the KG by querying the store directly.
-            size_t firstDocEntityCount = 0;
-            if (kgScorer_ && !response.results.empty()) {
-                const auto& first = response.results[0];
-                std::string hash = first.document.sha256Hash;
-                if (auto docIdRes = kgStore_->getDocumentIdByHash(hash)) {
-                    auto entities =
-                        kgStore_->getDocEntitiesForDocument(docIdRes.value().value(), 5, 0);
-                    if (entities) {
-                        firstDocEntityCount = entities.value().size();
-                    }
+    const detail::SearchRerankPipelinePlan rerankPlan = detail::buildSearchRerankPipelinePlan(
+        workingConfig, response.results.size(), kgScorer_ != nullptr);
+    auto rerankOutcome = detail::runSearchRerankStage(detail::RerankStageRequest{
+        .results = response.results,
+        .query = query,
+        .workingConfig = workingConfig,
+        .rerankPlan = rerankPlan,
+        .kgScorer = kgScorer_,
+        .kgStore = kgStore_,
+        .topologySnapshotCache = topologySnapshotCache_,
+        .metadataRepo = metadataRepo_,
+        .staticEmbedding = staticEmbedding_,
+        .simeonLexical = simeonLexical_.get(),
+        .crossReranker = crossReranker_,
+        .crossRerankScoringMode = crossRerankScoringMode_,
+        .graphlessPostFusionSnapshot = &graphlessPostFusionSnapshot,
+        .stageTraceEnabled = stageTraceEnabled,
+        .gateDiagnostic =
+            detail::GraphGateDiagnosticContext{
+                .shortQueryBudgeted = shortQueryBudgeted,
+                .corpusWarming = corpusWarming,
+                .lexicalReady = freshness.lexicalReady,
+                .awaitingDrain = freshness.awaitingDrain,
+                .postIngestInFlight = freshness.postIngestInFlight,
+                .postIngestQueued = freshness.postIngestQueued,
+            },
+        .materializeConcepts =
+            [&conceptSession = fanoutOutcome.conceptSession, &query, &workingConfig,
+             &searchExecutionContext, &componentTiming, &timedOut,
+             &traceCollector](bool waitIfConfigured, bool collectTexts) {
+                conceptSession.materialize(query, workingConfig, waitIfConfigured,
+                                           searchExecutionContext.cancellationSignal,
+                                           searchExecutionContext.hostCancellationSignal,
+                                           componentTiming, timedOut, traceCollector);
+                std::vector<std::string> texts;
+                if (!collectTexts) {
+                    return texts;
                 }
-            }
-            spdlog::debug(
-                "[graph_rerank-gate] enable={} kgScorer={} results={} resultSize={} "
-                "shortQueryBudgeted={} corpusWarming={} bypassWarmingGate={} "
-                "lexicalReady={} awaitingDrain={} postIngestInflight={} postIngestQueued={} "
-                "firstDocEntities={}",
-                workingConfig.enableGraphRerank ? 1 : 0, kgScorer_ ? 1 : 0,
-                !response.results.empty() ? 1 : 0, response.results.size(),
-                shortQueryBudgeted ? 1 : 0, corpusWarming ? 1 : 0,
-                workingConfig.bypassCorpusWarmingGate ? 1 : 0, freshness.lexicalReady ? 1 : 0,
-                freshness.awaitingDrain ? 1 : 0, freshness.postIngestInFlight,
-                freshness.postIngestQueued, firstDocEntityCount);
-        }
-    }
-
-    if (rerankPlan.graphEnabled) {
-        YAMS_ZONE_SCOPED_N("graph::rerank");
-        const auto graphRerankStart = std::chrono::steady_clock::now();
-
-        materializeConcepts(workingConfig.graphUseQueryConcepts &&
-                            workingConfig.waitForConceptExtraction);
-        graphQueryConceptCount = concepts.size();
-
-        const size_t rerankWindow = rerankPlan.graphWindow;
-        if (rerankWindow > 0) {
-            KGScoringConfig graphCfg = kgScorer_->getConfig();
-            graphCfg.max_neighbors = workingConfig.graphMaxNeighbors;
-            graphCfg.max_hops = workingConfig.graphMaxHops;
-            graphCfg.budget =
-                std::chrono::milliseconds(std::max(0, workingConfig.graphScoringBudgetMs));
-            graphCfg.enable_path_enumeration = workingConfig.graphEnablePathEnumeration;
-            graphCfg.max_paths = workingConfig.graphMaxPaths;
-            graphCfg.hop_decay = std::clamp(workingConfig.graphHopDecay, 0.0f, 1.0f);
-            kgScorer_->setConfig(graphCfg);
-
-            std::vector<std::string> candidateIds;
-            candidateIds.reserve(rerankWindow);
-            for (size_t i = 0; i < rerankWindow; ++i) {
-                const auto& res = response.results[i];
-                if (!res.document.sha256Hash.empty()) {
-                    candidateIds.push_back(res.document.sha256Hash);
-                } else if (!res.document.filePath.empty()) {
-                    candidateIds.push_back(res.document.filePath);
-                } else {
-                    candidateIds.push_back(
-                        documentIdForTrace(res.document.filePath, res.document.sha256Hash));
+                texts.reserve(conceptSession.concepts.size());
+                for (const auto& conceptItem : conceptSession.concepts) {
+                    texts.push_back(conceptItem.text);
                 }
-            }
+                return texts;
+            },
+    });
 
-            std::string graphQuery = query;
-            if (workingConfig.graphUseQueryConcepts && !concepts.empty()) {
-                std::unordered_set<std::string> seenConcepts;
-                for (const auto& conceptItem : concepts) {
-                    if (conceptItem.text.empty() || !seenConcepts.insert(conceptItem.text).second) {
-                        continue;
-                    }
-                    if (graphQuery.find(conceptItem.text) == std::string::npos) {
-                        graphQuery.push_back(' ');
-                        graphQuery += conceptItem.text;
-                    }
-                }
-            }
+    const bool graphRerankApplied = rerankOutcome.graphRerankApplied;
+    const bool crossRerankApplied = rerankOutcome.crossRerankApplied;
+    const double rerankGuardScoreGap = rerankOutcome.rerankGuardScoreGap;
+    const std::size_t graphRerankGuardReplacementCount =
+        rerankOutcome.graphRerankGuardReplacementCount;
+    const std::size_t graphMatchedCandidates = rerankOutcome.graphMatchedCandidates;
+    const std::size_t graphPositiveSignalCandidates = rerankOutcome.graphPositiveSignalCandidates;
+    const std::size_t graphBoostedDocs = rerankOutcome.graphBoostedDocs;
+    const float graphMaxSignal = rerankOutcome.graphMaxSignal;
+    const std::size_t graphQueryConceptCount = rerankOutcome.graphQueryConceptCount;
+    const auto& postGraphSnapshot = rerankOutcome.postGraphSnapshot;
 
-            auto graphScoresResult = kgScorer_->score(graphQuery, candidateIds);
-            if (graphScoresResult) {
-                const auto& graphScores = graphScoresResult.value();
-                const auto graphExplanations = kgScorer_->getLastExplanations();
-                bool boosted = false;
-                const float minSignal = std::max(0.0f, workingConfig.graphRerankMinSignal);
-                const float maxBoost = std::max(0.0f, workingConfig.graphRerankMaxBoost);
-                const float rerankWeight = std::max(0.0f, workingConfig.graphRerankWeight);
-                const float communityWeight =
-                    std::clamp(workingConfig.graphCommunityWeight, 0.0f, 1.0f);
-                const float baseSignalWeight = std::max(0.0f, 1.0f - communityWeight);
-                std::size_t graphCommunitySupportedDocs = 0;
-                std::size_t graphCommunityEdges = 0;
-                std::size_t graphLargestCommunity = 0;
-                double graphCommunitySignalMass = 0.0;
-                std::size_t graphCommunityBoostedDocs = 0;
-                std::vector<float> communitySupport;
-                const char* graphCommunitySourceUsed = "reciprocal_edges";
-                if (workingConfig.graphCommunitySource ==
-                        SearchEngineConfig::GraphCommunitySource::TopologySnapshot &&
-                    topologySnapshotCache_) {
-                    // Co-membership from the resident snapshot: no per-candidate edge reads.
-                    auto lookup = topologySnapshotCache_->get(0, false);
-                    if (lookup && lookup.value().snapshot) {
-                        TopologyCommunityStats communityStats;
-                        communitySupport = topologyCommunitySupport(
-                            *lookup.value().snapshot, candidateIds,
-                            workingConfig.graphCommunityReferenceSize, &communityStats);
-                        graphCommunitySupportedDocs = communityStats.supportedDocs;
-                        graphLargestCommunity = communityStats.largestCommunity;
-                        graphCommunitySourceUsed = "topology_snapshot";
-                    }
-                }
-                if (communitySupport.empty()) {
-                    communitySupport = computeReciprocalCommunitySupport(
-                        kgStore_, candidateIds,
-                        std::max<std::size_t>(8, workingConfig.graphMaxNeighbors),
-                        workingConfig.graphCommunityReferenceSize, &graphCommunitySupportedDocs,
-                        &graphCommunityEdges, &graphLargestCommunity,
-                        workingConfig.graphCommunityDecayHalfLifeDays,
-                        workingConfig.graphCommunityMinEdgeWeight);
-                }
-                response.debugStats["graph_community_source"] = graphCommunitySourceUsed;
-
-                std::vector<float> rawSignals(rerankWindow, 0.0f);
-                std::vector<float> lexicalAnchors(rerankWindow, 0.0f);
-                std::vector<float> queryCoverages(rerankWindow, 0.0f);
-                float maxRawSignal = 0.0f;
-                float maxLexicalAnchor = 0.0f;
-                size_t topSignalIndex = rerankWindow;
-
-                for (size_t i = 0; i < rerankWindow; ++i) {
-                    const auto& candidateId = candidateIds[i];
-                    const auto& result = response.results[i];
-                    auto scoreIt = graphScores.find(candidateId);
-                    if (scoreIt != graphScores.end()) {
-                        graphMatchedCandidates++;
-                    }
-
-                    const auto getFeature = [&scoreIt, &graphScores](const char* key) {
-                        if (scoreIt == graphScores.end()) {
-                            return 0.0f;
-                        }
-                        auto featureIt = scoreIt->second.features.find(key);
-                        return featureIt != scoreIt->second.features.end() ? featureIt->second
-                                                                           : 0.0f;
-                    };
-
-                    const float queryCoverage =
-                        std::clamp(getFeature("feature_query_coverage_ratio"), 0.0f, 1.0f);
-                    queryCoverages[i] = queryCoverage;
-                    const float pathSupport =
-                        std::clamp(getFeature("feature_path_support_score"), 0.0f, 1.0f);
-                    const float entitySignal =
-                        scoreIt != graphScores.end() ? scoreIt->second.entity : 0.0f;
-                    const float structuralSignal =
-                        scoreIt != graphScores.end() ? scoreIt->second.structural : 0.0f;
-                    const float communitySignal = i < communitySupport.size()
-                                                      ? std::clamp(communitySupport[i], 0.0f, 1.0f)
-                                                      : 0.0f;
-                    const float lexicalAnchor =
-                        std::clamp(static_cast<float>(result.keywordScore.value_or(0.0) +
-                                                      result.pathScore.value_or(0.0) +
-                                                      result.tagScore.value_or(0.0)),
-                                   0.0f, 1.0f);
-                    lexicalAnchors[i] = lexicalAnchor;
-                    maxLexicalAnchor = std::max(maxLexicalAnchor, lexicalAnchor);
-                    graphCommunitySignalMass += communitySignal;
-
-                    // Composite graph relevance signal (per-profile weights).
-                    const float rawSignal =
-                        std::clamp((entitySignal * workingConfig.graphEntitySignalWeight +
-                                    structuralSignal * workingConfig.graphStructuralSignalWeight +
-                                    queryCoverage * workingConfig.graphCoverageSignalWeight +
-                                    pathSupport * workingConfig.graphPathSignalWeight) *
-                                           baseSignalWeight +
-                                       communitySignal * communityWeight,
-                                   0.0f, 1.0f);
-                    rawSignals[i] = rawSignal;
-                    maxRawSignal = std::max(maxRawSignal, rawSignal);
-                    if (rawSignal > 0.0f) {
-                        graphPositiveSignalCandidates++;
-                    }
-                    if (topSignalIndex >= rerankWindow || rawSignal > rawSignals[topSignalIndex]) {
-                        topSignalIndex = i;
-                    }
-                }
-                graphMaxSignal = maxRawSignal;
-
-                for (size_t i = 0; i < rerankWindow; ++i) {
-                    const auto& candidateId = candidateIds[i];
-                    auto scoreIt = graphScores.find(candidateId);
-                    if (scoreIt == graphScores.end()) {
-                        continue;
-                    }
-
-                    const float signal = rawSignals[i];
-                    if (signal < minSignal) {
-                        continue;
-                    }
-
-                    const float normalizedSignal =
-                        maxRawSignal > 0.0f ? signal / maxRawSignal : 0.0f;
-                    const float effectiveSignal =
-                        std::clamp(signal * 0.6f + normalizedSignal * 0.4f, 0.0f, 1.0f);
-                    const float lexicalAnchorRatio =
-                        maxLexicalAnchor > 0.0f ? lexicalAnchors[i] / maxLexicalAnchor : 0.0f;
-                    const float corrobFloor = workingConfig.graphCorroborationFloor;
-                    const float corroboration =
-                        std::clamp(corrobFloor + (1.0f - corrobFloor) * std::max(lexicalAnchorRatio,
-                                                                                 queryCoverages[i]),
-                                   0.0f, 1.0f);
-                    const float rankPrior = 1.0f / std::sqrt(1.0f + static_cast<float>(i));
-                    const float guardedSignal =
-                        std::clamp(effectiveSignal * corroboration * rankPrior, 0.0f, 1.0f);
-
-                    const float boost = std::min(maxBoost, rerankWeight * guardedSignal);
-                    if (boost <= 0.0f) {
-                        continue;
-                    }
-
-                    response.results[i].score *= (1.0 + static_cast<double>(boost));
-                    response.results[i].kgScore = response.results[i].kgScore.value_or(0.0) + boost;
-                    boosted = true;
-                    graphBoostedDocs++;
-                    if (communityWeight > 0.0f && i < communitySupport.size() &&
-                        communitySupport[i] > 0.0f) {
-                        graphCommunityBoostedDocs++;
-                    }
-                }
-
-                if (!boosted && workingConfig.graphFallbackToTopSignal &&
-                    topSignalIndex < rerankWindow && rawSignals[topSignalIndex] > 0.0f) {
-                    const float fallbackBoost =
-                        std::min(maxBoost * 0.5f, rerankWeight * rawSignals[topSignalIndex]);
-                    if (fallbackBoost > 0.0f) {
-                        response.results[topSignalIndex].score *=
-                            (1.0 + static_cast<double>(fallbackBoost));
-                        response.results[topSignalIndex].kgScore =
-                            response.results[topSignalIndex].kgScore.value_or(0.0) + fallbackBoost;
-                        boosted = true;
-                        graphBoostedDocs++;
-                    }
-                }
-
-                if (boosted) {
-                    std::sort(response.results.begin(), response.results.end(),
-                              [](const SearchResult& a, const SearchResult& b) {
-                                  return a.score > b.score;
-                              });
-                    graphRerankApplied = true;
-                    contributing.push_back("graph_rerank");
-                } else {
-                    skipped.push_back("graph_rerank");
-                    traceCollector.markStageSkipped("graph_rerank", "no_positive_graph_signal");
-                }
-
-                if (stageTraceEnabled) {
-                    json graphExplainJson = json::array();
-                    for (size_t i = 0; i < std::min(graphExplanations.size(), rerankWindow); ++i) {
-                        const auto& expl = graphExplanations[i];
-                        const float communitySignal =
-                            i < communitySupport.size()
-                                ? std::clamp(communitySupport[i], 0.0f, 1.0f)
-                                : 0.0f;
-                        graphExplainJson.push_back({
-                            {"doc_id", expl.id},
-                            {"components", expl.components},
-                            {"community_signal", communitySignal},
-                            {"reasons", expl.reasons},
-                        });
-                    }
-                    response.debugStats["graph_explanations_json"] = graphExplainJson.dump();
-                    response.debugStats["graph_doc_probe_json"] =
-                        buildGraphDocProbeJson(kgStore_, response.results, rerankWindow).dump();
-                }
-                response.debugStats["graph_community_supported_docs"] =
-                    std::to_string(graphCommunitySupportedDocs);
-                response.debugStats["graph_community_edge_count"] =
-                    std::to_string(graphCommunityEdges);
-                response.debugStats["graph_community_largest_size"] =
-                    std::to_string(graphLargestCommunity);
-                response.debugStats["graph_community_signal_mass"] =
-                    fmt::format("{:.4f}", graphCommunitySignalMass);
-                response.debugStats["graph_community_boosted_docs"] =
-                    std::to_string(graphCommunityBoostedDocs);
-                response.debugStats["graph_community_weight"] =
-                    fmt::format("{:.4f}", communityWeight);
-            } else {
+    if (rerankOutcome.graphRerankRan) {
+        componentTiming["graph_rerank"] = rerankOutcome.graphRerankTimeMicros;
+        switch (rerankOutcome.graphRerankStatus) {
+            case detail::RerankSubstageStatus::Applied:
+                contributing.push_back("graph_rerank");
+                traceCollector.markStageResult("graph_rerank", {},
+                                               rerankOutcome.graphRerankTimeMicros, true);
+                break;
+            case detail::RerankSubstageStatus::Skipped:
+                skipped.push_back("graph_rerank");
+                traceCollector.markStageSkipped("graph_rerank",
+                                                rerankOutcome.graphRerankSkipReason);
+                break;
+            case detail::RerankSubstageStatus::Failed:
                 failed.push_back("graph_rerank");
                 traceCollector.markStageFailure("graph_rerank");
-                spdlog::debug("[graph_rerank] KG scoring failed: {}",
-                              graphScoresResult.error().message);
-            }
+                break;
+            case detail::RerankSubstageStatus::NotRun:
+                break;
         }
-
-        if (graphRerankApplied && !graphlessPostFusionSnapshot.empty()) {
-            const size_t guardWindow =
-                std::min(response.results.size(), std::min(graphlessPostFusionSnapshot.size(),
-                                                           workingConfig.graphRerankTopN));
-            if (guardWindow > 0) {
-                const auto lexicalAnchorScore = [](const SearchResult& r) {
-                    return r.keywordScore.value_or(0.0) + r.graphTextScore.value_or(0.0) +
-                           r.pathScore.value_or(0.0) + r.tagScore.value_or(0.0);
-                };
-
-                std::vector<std::string> protectedIds;
-                protectedIds.reserve(guardWindow);
-                std::unordered_map<std::string, SearchResult> graphlessById;
-                graphlessById.reserve(guardWindow);
-                for (size_t i = 0; i < guardWindow; ++i) {
-                    const auto docId =
-                        documentIdForTrace(graphlessPostFusionSnapshot[i].document.filePath,
-                                           graphlessPostFusionSnapshot[i].document.sha256Hash);
-                    if (docId.empty() ||
-                        lexicalAnchorScore(graphlessPostFusionSnapshot[i]) <= 0.0) {
-                        continue;
-                    }
-                    protectedIds.push_back(docId);
-                    graphlessById.emplace(docId, graphlessPostFusionSnapshot[i]);
-                }
-
-                if (!protectedIds.empty()) {
-                    const auto actualTopIds =
-                        collectRankedResultDocIds(response.results, guardWindow);
-                    std::unordered_set<std::string> protectedSet(protectedIds.begin(),
-                                                                 protectedIds.end());
-                    std::unordered_set<std::string> actualTopSet(actualTopIds.begin(),
-                                                                 actualTopIds.end());
-
-                    std::vector<std::string> displacedProtectedIds;
-                    displacedProtectedIds.reserve(protectedIds.size());
-                    for (const auto& docId : protectedIds) {
-                        if (!actualTopSet.contains(docId)) {
-                            displacedProtectedIds.push_back(docId);
-                        }
-                    }
-
-                    size_t displacedCursor = 0;
-                    for (size_t i = 0;
-                         i < guardWindow && displacedCursor < displacedProtectedIds.size(); ++i) {
-                        const auto actualId =
-                            documentIdForTrace(response.results[i].document.filePath,
-                                               response.results[i].document.sha256Hash);
-                        if (protectedSet.contains(actualId)) {
-                            continue;
-                        }
-
-                        auto restoreIt =
-                            graphlessById.find(displacedProtectedIds[displacedCursor++]);
-                        if (restoreIt == graphlessById.end()) {
-                            continue;
-                        }
-                        response.results[i] = restoreIt->second;
-                        ++graphRerankGuardReplacementCount;
-                    }
-                }
-            }
+        if (rerankOutcome.graphCommunityStatsRecorded) {
+            response.debugStats["graph_community_source"] = rerankOutcome.graphCommunitySourceUsed;
+            response.debugStats["graph_community_supported_docs"] =
+                std::to_string(rerankOutcome.graphCommunitySupportedDocs);
+            response.debugStats["graph_community_edge_count"] =
+                std::to_string(rerankOutcome.graphCommunityEdges);
+            response.debugStats["graph_community_largest_size"] =
+                std::to_string(rerankOutcome.graphLargestCommunity);
+            response.debugStats["graph_community_signal_mass"] =
+                fmt::format("{:.4f}", rerankOutcome.graphCommunitySignalMass);
+            response.debugStats["graph_community_boosted_docs"] =
+                std::to_string(rerankOutcome.graphCommunityBoostedDocs);
+            response.debugStats["graph_community_weight"] =
+                fmt::format("{:.4f}", rerankOutcome.graphCommunityWeight);
         }
-
-        const auto graphRerankEnd = std::chrono::steady_clock::now();
-        componentTiming["graph_rerank"] =
-            std::chrono::duration_cast<std::chrono::microseconds>(graphRerankEnd - graphRerankStart)
-                .count();
-        if (graphRerankApplied) {
-            traceCollector.markStageResult("graph_rerank", {}, componentTiming["graph_rerank"],
-                                           true);
+        if (rerankOutcome.graphTraceJsonRecorded) {
+            response.debugStats["graph_explanations_json"] =
+                std::move(rerankOutcome.graphExplanationsJson);
+            response.debugStats["graph_doc_probe_json"] =
+                std::move(rerankOutcome.graphDocProbeJson);
         }
 
         // Diagnostic: log graph reranker activity periodically so we can trace
@@ -3463,100 +1153,23 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
             if ((n % 50) == 0 || n == 1) {
                 spdlog::info("[graph_rerank] n={} window={} matched={} applied={} concepts={} "
                              "skipped={} failed={} budget_ms={} elapsed_us={}",
-                             n, rerankWindow, graphMatchedCandidates, graphRerankApplied ? 1 : 0,
-                             graphQueryConceptCount, skipped.size(), failed.size(),
-                             workingConfig.graphScoringBudgetMs, componentTiming["graph_rerank"]);
+                             n, rerankOutcome.graphRerankWindow, graphMatchedCandidates,
+                             graphRerankApplied ? 1 : 0, graphQueryConceptCount, skipped.size(),
+                             failed.size(), workingConfig.graphScoringBudgetMs,
+                             rerankOutcome.graphRerankTimeMicros);
             }
         }
     }
 
-    if (stageTraceEnabled) {
-        postGraphSnapshot = response.results;
-    }
-
-    if (workingConfig.lexicalRerankDepth > 0 && metadataRepo_ && !response.results.empty()) {
-        YAMS_ZONE_SCOPED_N("search::lexical_rerank");
-        const auto lexicalStart = std::chrono::steady_clock::now();
-        auto repo = metadataRepo_;
-        detail::SemanticScorerFn semanticScorer;
-        if (auto table = staticEmbedding_) {
-            semanticScorer = [repo, table](const std::string& q,
-                                           const std::vector<std::string>& hashes)
-                -> Result<std::unordered_map<std::string, double>> {
-                return detail::staticEmbeddingScores(*table, *repo, q, hashes);
-            };
-        }
-        auto* simeonLex = simeonLexical_.get();
-        auto lexical = detail::applyLexicalDeepRerank(
-            response.results, query, workingConfig,
-            [repo, simeonLex, &query, &results = response.results,
-             arm = workingConfig.simeonBanditArm](const std::vector<std::string>& terms,
-                                                  const std::vector<std::string>& hashes)
-                -> Result<std::unordered_map<std::string, double>> {
-                // Prefer the in-RAM Simeon lexical index (reusing the cached query score vector
-                // from queryFullTextPipeline) to avoid SQLite FTS5's full posting-list scan in
-                // bm25ForDocuments. Fall back to FTS5 if Simeon is unavailable or any doc id is
-                // unpopulated.
-                if (simeonLex && simeonLex->ready() && !hashes.empty()) {
-                    std::vector<std::int64_t> docIds(hashes.size(), 0);
-                    std::vector<std::string> missingHashes;
-                    std::vector<std::size_t> missingIndices;
-                    for (std::size_t i = 0; i < hashes.size(); ++i) {
-                        if (i < results.size() && results[i].document.sha256Hash == hashes[i] &&
-                            results[i].document.id > 0) {
-                            docIds[i] = results[i].document.id;
-                        } else {
-                            missingHashes.push_back(hashes[i]);
-                            missingIndices.push_back(i);
-                        }
-                    }
-                    if (!missingHashes.empty()) {
-                        auto resolved = repo->batchGetDocumentsByHash(missingHashes);
-                        if (resolved) {
-                            const auto& docMap = resolved.value();
-                            for (std::size_t m = 0; m < missingHashes.size(); ++m) {
-                                if (auto it = docMap.find(missingHashes[m]);
-                                    it != docMap.end() && it->second.id > 0) {
-                                    const std::size_t idx = missingIndices[m];
-                                    docIds[idx] = it->second.id;
-                                    if (idx < results.size() &&
-                                        results[idx].document.sha256Hash == missingHashes[m]) {
-                                        results[idx].document.id = it->second.id;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    const bool allResolved = std::all_of(docIds.begin(), docIds.end(),
-                                                         [](std::int64_t id) { return id > 0; });
-                    if (allResolved) {
-                        SimeonLexicalBackend::QuerySession session(*simeonLex, query, arm);
-                        auto scored = session.score(docIds);
-                        if (scored && scored.value().scores.size() == docIds.size()) {
-                            std::unordered_map<std::string, double> out;
-                            out.reserve(docIds.size());
-                            for (std::size_t i = 0; i < docIds.size(); ++i) {
-                                if (scored.value().scores[i] > 0.0f) {
-                                    out.emplace(hashes[i],
-                                                static_cast<double>(scored.value().scores[i]));
-                                }
-                            }
-                            return out;
-                        }
-                    }
-                }
-                return repo->bm25ForDocuments(terms, hashes);
-            },
-            semanticScorer);
-        componentTiming["lexical_rerank"] = std::chrono::duration_cast<std::chrono::microseconds>(
-                                                std::chrono::steady_clock::now() - lexicalStart)
-                                                .count();
+    if (rerankOutcome.lexicalRerankRan) {
+        const auto& lexical = rerankOutcome.lexicalRerankOutcome;
+        componentTiming["lexical_rerank"] = rerankOutcome.lexicalRerankTimeMicros;
         response.debugStats["lexical_rerank_depth"] = std::to_string(lexical.depth);
         response.debugStats["lexical_rerank_matched"] = std::to_string(lexical.matched);
         response.debugStats["lexical_rerank_applied"] =
-            lexical.status == detail::LexicalRerankOutcome::Status::Applied ? "1" : "0";
+            rerankOutcome.lexicalRerankApplied ? "1" : "0";
         response.debugStats["lexical_rerank_us"] =
-            std::to_string(componentTiming["lexical_rerank"]);
+            std::to_string(rerankOutcome.lexicalRerankTimeMicros);
         response.debugStats["static_rerank_applied"] = lexical.semanticApplied ? "1" : "0";
         response.debugStats["static_rerank_us"] = std::to_string(lexical.semanticMicros);
         response.debugStats["lexical_rerank_bm25_us"] = std::to_string(lexical.lexicalMicros);
@@ -3568,77 +1181,57 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
         }
         if (lexical.status == detail::LexicalRerankOutcome::Status::Failed) {
             response.debugStats["lexical_rerank_error"] = lexical.errorMessage;
-            spdlog::debug("[search] lexical rerank failed: {}", lexical.errorMessage);
         }
     }
 
-    if (rerankPlan.crossEnabled) {
-        const size_t rerankWindow = rerankPlan.crossWindow;
+    if (rerankOutcome.crossRerankRan) {
+        const auto& cross = rerankOutcome.crossRerankOutcome;
         response.debugStats["cross_rerank_configured"] = "1";
-        response.debugStats["cross_rerank_available"] = crossReranker_ ? "1" : "0";
-        response.debugStats["cross_rerank_window"] = std::to_string(rerankWindow);
+        response.debugStats["cross_rerank_available"] =
+            rerankOutcome.crossRerankAvailable ? "1" : "0";
+        response.debugStats["cross_rerank_window"] =
+            std::to_string(rerankOutcome.crossRerankWindow);
         response.debugStats["cross_rerank_snippet_max_chars"] =
             std::to_string(workingConfig.rerankSnippetMaxChars);
-        response.debugStats["cross_rerank_scoring_mode"] = crossRerankScoringMode_;
+        response.debugStats["cross_rerank_scoring_mode"] = rerankOutcome.crossRerankScoringMode;
         response.debugStats["cross_rerank_simeon_outer_maxsim"] =
-            crossRerankScoringMode_ == "simeon_outer_maxsim" ? "1" : "0";
-
-        const auto crossStart = std::chrono::steady_clock::now();
-        auto outcome = detail::applyCrossRerank(response.results, query, workingConfig,
-                                                rerankWindow, crossReranker_, metadataRepo_);
-        const auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
-                                  std::chrono::steady_clock::now() - crossStart)
-                                  .count();
-        componentTiming["cross_rerank"] = duration;
-        rerankGuardScoreGap = outcome.scoreGap;
-
-        if (outcome.attempted) {
+            rerankOutcome.crossRerankSimeonOuterMaxSim ? "1" : "0";
+        componentTiming["cross_rerank"] = rerankOutcome.crossRerankTimeMicros;
+        if (cross.attempted) {
             traceCollector.markStageAttempted("cross_rerank");
         }
-        if (!outcome.errorMessage.empty()) {
-            response.debugStats["cross_rerank_error"] = outcome.errorMessage;
+        if (!cross.errorMessage.empty()) {
+            response.debugStats["cross_rerank_error"] = cross.errorMessage;
         }
-        if (stageTraceEnabled) {
-            for (const auto& docTrace : outcome.docTraces) {
-                rerankWindowTrace.push_back({
-                    {"doc_id", documentIdForTrace(docTrace.filePath, docTrace.documentHash)},
-                    {"original_score", docTrace.originalScore},
-                    {"rerank_score", docTrace.rerankScore},
-                    {"rerank_norm", docTrace.rerankNorm},
-                    {"final_score", docTrace.finalScore},
-                });
-            }
-        }
-
-        switch (outcome.status) {
+        switch (cross.status) {
             case detail::CrossRerankOutcome::Status::Skipped:
-                response.debugStats["cross_rerank_skip_reason"] = outcome.skipReason;
+                response.debugStats["cross_rerank_skip_reason"] = cross.skipReason;
                 skipped.push_back("cross_rerank");
-                traceCollector.markStageSkipped("cross_rerank", outcome.skipReason);
+                traceCollector.markStageSkipped("cross_rerank", cross.skipReason);
                 break;
             case detail::CrossRerankOutcome::Status::Failed:
                 failed.push_back("cross_rerank");
-                traceCollector.markStageFailure("cross_rerank", duration);
+                traceCollector.markStageFailure("cross_rerank",
+                                                rerankOutcome.crossRerankTimeMicros);
                 break;
             case detail::CrossRerankOutcome::Status::Applied:
-                crossRerankApplied = true;
                 contributing.push_back("cross_rerank");
                 response.debugStats["cross_rerank_skip_reason"] = "";
                 response.debugStats["cross_rerank_blend_weight"] =
-                    fmt::format("{:.3f}", outcome.blendWeight);
+                    fmt::format("{:.3f}", cross.blendWeight);
                 response.debugStats["cross_rerank_replace_scores"] =
-                    outcome.replaceScores ? "1" : "0";
+                    cross.replaceScores ? "1" : "0";
                 response.debugStats["cross_rerank_score_gap"] =
-                    fmt::format("{:.6f}", outcome.scoreGap);
-                traceCollector.markStageResult("cross_rerank", outcome.components, duration, true);
+                    fmt::format("{:.6f}", cross.scoreGap);
+                traceCollector.markStageResult("cross_rerank", cross.components,
+                                               rerankOutcome.crossRerankTimeMicros, true);
                 break;
         }
     } else {
         response.debugStats["cross_rerank_configured"] = "0";
-        response.debugStats["cross_rerank_available"] = crossReranker_ ? "1" : "0";
+        response.debugStats["cross_rerank_available"] =
+            rerankOutcome.crossRerankAvailable ? "1" : "0";
     }
-
-    materializeConcepts(workingConfig.waitForConceptExtraction);
 
     const size_t compactRerankWindow = 0;
     if (effectiveVectorMaxResults == 0) {
@@ -3662,11 +1255,6 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
     response.debugStats["vector_db_dim"] = std::to_string(vectorDbEmbeddingDim);
     response.debugStats["query_embedding_dim"] = std::to_string(queryEmbeddingDim);
     response.debugStats["vector_tier_skip_reason"] = vectorTierSkipReason;
-
-    {
-        YAMS_ZONE_SCOPED_N("concepts::boost");
-        detail::applyConceptBoost(response.results, concepts, workingConfig);
-    }
 
     const auto lexicalAnchorScore = [](const SearchResult& r) {
         return detail::finalLexicalAnchorScore(r);
@@ -4088,7 +1676,7 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
         "graph_community_weight",
         fmt::format("{:.4f}", std::clamp(workingConfig.graphCommunityWeight, 0.0f, 1.0f)));
     if (stageTraceEnabled) {
-        response.debugStats["rerank_window_trace_json"] = rerankWindowTrace.dump();
+        response.debugStats["rerank_window_trace_json"] = rerankOutcome.rerankWindowTraceJson;
     }
     if (workingConfig.semanticRescueSlots > 0 && !response.results.empty()) {
         spdlog::debug(
@@ -4506,534 +2094,6 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
     }
 
     return response;
-}
-
-Result<std::vector<ComponentResult>> SearchEngine::Impl::queryPathTree(const std::string& query,
-                                                                       size_t limit) {
-    std::vector<ComponentResult> results;
-    if (!metadataRepo_)
-        return results;
-
-    const auto pathSeeds = buildPathSeedsFromQuery(query);
-    std::unordered_map<std::string, ComponentResult> byHash;
-    byHash.reserve(limit * 2);
-
-    try {
-        for (const auto& seed : pathSeeds) {
-            if (byHash.size() >= limit * 2)
-                break;
-
-            yams::metadata::DocumentQueryOptions options;
-            options.containsFragment = seed.text;
-            options.containsUsesFts = true;
-            options.limit = static_cast<int>(std::max<std::size_t>(8, limit / 2));
-            auto docResults = metadataRepo_->queryDocuments(options);
-            if (!docResults)
-                continue;
-
-            const std::string lowerSeed = yams::common::asciiToLowerCopy(seed.text);
-            for (std::size_t rank = 0; rank < docResults.value().size(); ++rank) {
-                const auto& doc = docResults.value()[rank];
-                if (doc.sha256Hash.empty() && doc.filePath.empty())
-                    continue;
-
-                ComponentResult item;
-                item.documentHash = doc.sha256Hash;
-                item.filePath = doc.filePath;
-                item.source = ComponentResult::Source::PathTree;
-                item.rank = rank;
-                item.snippet = doc.filePath;
-
-                const std::string lowerPath = yams::common::asciiToLowerCopy(doc.filePath);
-                const auto seedPos = lowerPath.find(lowerSeed);
-                float score = 0.48f * seed.weight;
-                if (seedPos != std::string::npos && !lowerPath.empty()) {
-                    const float position =
-                        1.0f - (static_cast<float>(seedPos) / static_cast<float>(lowerPath.size()));
-                    const float coverage =
-                        static_cast<float>(std::min(lowerSeed.size(), lowerPath.size())) /
-                        static_cast<float>(std::max<std::size_t>(1, lowerPath.size()));
-                    score = std::clamp(seed.weight * (0.56f + position * 0.18f + coverage * 0.26f),
-                                       0.0f, 1.0f);
-                }
-                item.score = score;
-                item.debugInfo["seed"] = seed.text;
-                item.debugInfo["seed_kind"] = seed.kind;
-                item.debugInfo["path"] = doc.filePath;
-                item.debugInfo["path_depth"] = std::to_string(doc.pathDepth);
-
-                const std::string& key = doc.sha256Hash.empty() ? doc.filePath : doc.sha256Hash;
-                auto it = byHash.find(key);
-                if (it == byHash.end() || item.score > it->second.score) {
-                    byHash[key] = std::move(item);
-                }
-            }
-        }
-
-        results.reserve(std::min(limit, byHash.size()));
-        for (auto& [_, item] : byHash) {
-            results.push_back(std::move(item));
-        }
-        std::sort(results.begin(), results.end(),
-                  [](const ComponentResult& a, const ComponentResult& b) {
-                      if (a.score != b.score)
-                          return a.score > b.score;
-                      return a.rank < b.rank;
-                  });
-        if (results.size() > limit)
-            results.resize(limit);
-        for (std::size_t i = 0; i < results.size(); ++i)
-            results[i].rank = i;
-
-        spdlog::debug("Path tree query returned {} results for query: {}", results.size(), query);
-    } catch (const std::exception& e) {
-        spdlog::warn("Path tree query exception: {}", e.what());
-    }
-
-    return results;
-}
-
-Result<std::vector<ComponentResult>> SearchEngine::Impl::queryFullText(
-    const std::string& query, QueryIntent queryIntent, const SearchEngineConfig& config,
-    size_t limit, QueryExpansionStats* expansionStats,
-    const std::vector<GraphExpansionTerm>* graphExpansionTerms, std::string* simeonRouteRecipe) {
-    try {
-        return detail::queryFullTextPipeline(
-            metadataRepo_, query, queryIntent, config, limit, expansionStats,
-            [this](const std::string& phraseQuery, size_t maxSubPhrases) {
-                return detail::generateQuerySubPhrases(metadataRepo_, phraseQuery, maxSubPhrases);
-            },
-            [this](const std::string& clauseQuery, size_t maxClauses) {
-                return generateAggressiveFtsFallbackClauses(
-                    clauseQuery, maxClauses,
-                    detail::lookupQueryTermIdf(metadataRepo_, clauseQuery));
-            },
-            [this, graphExpansionTerms, &query, &config]() {
-                if (graphExpansionTerms != nullptr) {
-                    return *graphExpansionTerms;
-                }
-                return generateGraphExpansionTerms(
-                    kgStore_, query, {},
-                    GraphExpansionConfig{.maxTerms = config.graphExpansionMaxTerms,
-                                         .maxSeeds = config.graphExpansionMaxSeeds,
-                                         .maxNeighbors = config.graphMaxNeighbors});
-            },
-            simeonLexical_.get(), simeonRouteRecipe);
-    } catch (const std::exception& e) {
-        spdlog::warn("Full-text query exception: {}", e.what());
-        return std::vector<ComponentResult>{};
-    }
-}
-
-Result<std::vector<ComponentResult>>
-SearchEngine::Impl::queryKnowledgeGraph(const std::string& query, size_t limit,
-                                        const std::vector<QueryConcept>* concepts) {
-    std::vector<ComponentResult> results;
-    results.reserve(limit);
-
-    if (!kgStore_) {
-        return results;
-    }
-
-    try {
-        std::vector<std::string> queryTerms;
-        std::unordered_set<std::string> seenTerms;
-        if (concepts != nullptr) {
-            for (const auto& queryConcept : *concepts) {
-                std::string normalized = normalizeEntityTextForKey(queryConcept.text);
-                if (normalized.size() < 3 || !seenTerms.insert(normalized).second) {
-                    continue;
-                }
-                queryTerms.push_back(queryConcept.text);
-            }
-        }
-
-        // Fall back to token-level alias lookup only when the query was not grounded
-        // to any explicit concepts.
-        if (queryTerms.empty()) {
-            std::vector<std::string> queryTokens = tokenizeKgQuery(query);
-            for (const auto& token : queryTokens) {
-                if (!seenTerms.insert(token).second) {
-                    continue;
-                }
-                queryTerms.push_back(token);
-            }
-        }
-
-        if (queryTerms.empty()) {
-            return results;
-        }
-
-        // Collect aliases from all tokens with score tracking
-        std::vector<metadata::AliasResolution> aliases;
-        std::unordered_map<int64_t, float> nodeIdToScore; // Track best score per node
-
-        // Limit aliases per token to avoid explosion
-        const size_t aliasesPerToken = std::max(size_t(3), limit / queryTerms.size());
-
-        for (const auto& tok : queryTerms) {
-            auto aliasResults = kgStore_->resolveAliasExact(tok, aliasesPerToken);
-            if (!aliasResults || aliasResults.value().empty()) {
-                auto labelMatches = kgStore_->searchNodesByLabel(tok, aliasesPerToken, 0);
-                if (labelMatches && !labelMatches.value().empty()) {
-                    for (const auto& node : labelMatches.value()) {
-                        const float score = tok.find(' ') != std::string::npos ? 0.90f : 0.75f;
-                        auto it = nodeIdToScore.find(node.id);
-                        if (it == nodeIdToScore.end()) {
-                            metadata::AliasResolution alias;
-                            alias.nodeId = node.id;
-                            alias.score = score;
-                            nodeIdToScore[node.id] = score;
-                            aliases.push_back(std::move(alias));
-                        } else {
-                            it->second = std::min(1.0f, it->second + score * 0.5f);
-                        }
-                    }
-                    continue;
-                }
-
-                auto fuzzyResults = kgStore_->resolveAliasFuzzy(tok, aliasesPerToken);
-                if (fuzzyResults && !fuzzyResults.value().empty()) {
-                    for (const auto& alias : fuzzyResults.value()) {
-                        const float score = alias.score * 0.8f;
-                        auto it = nodeIdToScore.find(alias.nodeId);
-                        if (it == nodeIdToScore.end()) {
-                            nodeIdToScore[alias.nodeId] = score;
-                            aliases.push_back(alias);
-                        } else {
-                            it->second = std::min(1.0f, it->second + score * 0.5f);
-                        }
-                    }
-                }
-                continue;
-            }
-
-            for (const auto& alias : aliasResults.value()) {
-                const float score = alias.score;
-                auto it = nodeIdToScore.find(alias.nodeId);
-                if (it == nodeIdToScore.end()) {
-                    nodeIdToScore[alias.nodeId] = score;
-                    aliases.push_back(alias);
-                } else {
-                    it->second = std::min(1.0f, it->second + score * 0.5f);
-                }
-            }
-        }
-
-        spdlog::debug("KG: {} terms -> {} unique aliases", queryTerms.size(), aliases.size());
-        if (aliases.empty()) {
-            return results;
-        }
-
-        // Batch fetch all nodes (single DB query instead of N)
-        std::vector<std::int64_t> nodeIds;
-        nodeIds.reserve(aliases.size());
-        for (const auto& alias : aliases) {
-            nodeIds.push_back(alias.nodeId);
-        }
-
-        auto nodesResult = kgStore_->getNodesByIds(nodeIds);
-        if (!nodesResult) {
-            spdlog::debug("KG batch node fetch failed: {}", nodesResult.error().message);
-            return results;
-        }
-
-        // Build nodeId -> node map for quick lookup
-        compat::flat_map<std::int64_t, size_t> nodeIndexMap;
-        compat::reserve_if_needed(nodeIndexMap, nodesResult.value().size());
-        for (size_t idx = 0; idx < nodesResult.value().size(); ++idx) {
-            nodeIndexMap[nodesResult.value()[idx].id] = idx;
-        }
-
-        // Collect search terms and build term -> alias info mapping
-        // This allows us to do a single batch FTS5 query instead of N queries
-        const size_t maxAliasesToProcess = std::min(aliases.size(), limit);
-        std::vector<std::string> searchTerms;
-        searchTerms.reserve(maxAliasesToProcess);
-
-        // Map: searchTerm -> (aliasIndex, nodeIndex) for score attribution
-        std::unordered_map<std::string, std::vector<std::pair<size_t, size_t>>> termToAliasInfo;
-
-        for (size_t i = 0; i < maxAliasesToProcess; ++i) {
-            const auto& aliasRes = aliases[i];
-            auto nodeIt = nodeIndexMap.find(aliasRes.nodeId);
-            if (nodeIt == nodeIndexMap.end()) {
-                continue;
-            }
-
-            const auto& node = nodesResult.value()[nodeIt->second];
-            std::string searchTerm = node.label.value_or(node.nodeKey);
-
-            // Track which aliases map to this term (for score attribution)
-            termToAliasInfo[searchTerm].emplace_back(i, nodeIt->second);
-
-            // Only add unique terms to the search list
-            if (termToAliasInfo[searchTerm].size() == 1) {
-                searchTerms.push_back(searchTerm);
-            }
-        }
-
-        if (searchTerms.empty()) {
-            return results;
-        }
-
-        // Build batch OR query: "term1" OR "term2" OR "term3"
-        // Escape each term by wrapping in quotes (handles special chars)
-        std::string batchQuery;
-        for (size_t i = 0; i < searchTerms.size(); ++i) {
-            if (i > 0) {
-                batchQuery += " OR ";
-            }
-            // Quote the term to handle special characters
-            batchQuery += '"';
-            for (char c : searchTerms[i]) {
-                if (c == '"') {
-                    batchQuery += "\"\""; // Escape quotes by doubling
-                } else {
-                    batchQuery += c;
-                }
-            }
-            batchQuery += '"';
-        }
-
-        // Single FTS5 query instead of N queries
-        // Request more results since we're batching multiple terms
-        const size_t batchLimit = std::min(limit * 3, static_cast<size_t>(200));
-        auto docResults = metadataRepo_->search(batchQuery, static_cast<int>(batchLimit), 0);
-        if (!docResults) {
-            spdlog::debug("KG batch FTS5 search failed: {}", docResults.error().message);
-            return results;
-        }
-
-        // Process results and attribute scores back to originating aliases
-        std::unordered_map<std::string, size_t> docHashToResultIndex;
-        docHashToResultIndex.reserve(limit);
-
-        for (const auto& searchResult : docResults.value().results) {
-            if (results.size() >= limit) {
-                break;
-            }
-
-            const std::string& docHash = searchResult.document.sha256Hash;
-
-            // Find which search term(s) this result likely matched
-            // Use the snippet or fall back to first matching term
-            float bestScore = 0.0f;
-            std::string bestTerm;
-            size_t bestNodeIdx = 0;
-
-            for (const auto& term : searchTerms) {
-                auto it = termToAliasInfo.find(term);
-                if (it == termToAliasInfo.end())
-                    continue;
-
-                // Check if this term appears in snippet or path (heuristic for match attribution)
-                const bool likelyMatch =
-                    (!searchResult.snippet.empty() &&
-                     ci_find(searchResult.snippet, term) != std::string::npos) ||
-                    ci_find(searchResult.document.filePath, term) != std::string::npos;
-
-                if (likelyMatch || bestScore == 0.0f) {
-                    // Use the highest-scoring alias for this term
-                    for (const auto& [aliasIdx, nodeIdx] : it->second) {
-                        float aliasScore = aliases[aliasIdx].score;
-                        if (aliasScore > bestScore) {
-                            bestScore = aliasScore;
-                            bestTerm = term;
-                            bestNodeIdx = nodeIdx;
-                        }
-                    }
-                }
-            }
-
-            // If no term matched heuristically, use first alias's score
-            if (bestScore == 0.0f && !termToAliasInfo.empty()) {
-                const auto& firstTerm = searchTerms[0];
-                const auto& firstInfo = termToAliasInfo[firstTerm][0];
-                bestScore = aliases[firstInfo.first].score;
-                bestTerm = firstTerm;
-                bestNodeIdx = firstInfo.second;
-            }
-
-            auto existingIt = docHashToResultIndex.find(docHash);
-            if (existingIt != docHashToResultIndex.end()) {
-                // Boost existing result
-                results[existingIt->second].score += bestScore * 0.3f;
-                continue;
-            }
-
-            const auto& node = nodesResult.value()[bestNodeIdx];
-
-            ComponentResult result;
-            result.documentHash = docHash;
-            result.filePath = searchResult.document.filePath;
-            result.score = bestScore * 0.8f;
-            result.source = ComponentResult::Source::KnowledgeGraph;
-            result.rank = results.size();
-            result.snippet = searchResult.snippet.empty()
-                                 ? std::optional<std::string>(bestTerm)
-                                 : std::optional<std::string>(searchResult.snippet);
-            result.debugInfo["node_id"] = std::to_string(node.id);
-            result.debugInfo["node_key"] = node.nodeKey;
-            if (node.type.has_value()) {
-                result.debugInfo["node_type"] = node.type.value();
-            }
-
-            docHashToResultIndex[docHash] = results.size();
-            results.push_back(std::move(result));
-        }
-
-        spdlog::debug("queryKnowledgeGraph: {} results for query '{}' (batch: {} terms)",
-                      results.size(), query.substr(0, 50), searchTerms.size());
-
-    } catch (const std::exception& e) {
-        spdlog::warn("KG query exception: {}", e.what());
-        return results;
-    }
-
-    return results;
-}
-
-Result<std::vector<ComponentResult>>
-SearchEngine::Impl::queryVectorIndex(const std::vector<float>& embedding,
-                                     const SearchEngineConfig& config, size_t limit,
-                                     vector::VectorSearchDiagnostics* diagnostics) {
-    return detail::queryVectorIndexPipeline(metadataRepo_, vectorDb_, embedding, config, limit,
-                                            diagnostics);
-}
-
-Result<std::vector<ComponentResult>> SearchEngine::Impl::queryVectorIndex(
-    const std::vector<float>& embedding, const SearchEngineConfig& config, size_t limit,
-    const std::unordered_set<std::string>& candidates,
-    vector::CandidateFilterMode candidateFilterMode, vector::VectorSearchDiagnostics* diagnostics) {
-    return detail::queryVectorIndexPipeline(metadataRepo_, vectorDb_, embedding, config, limit,
-                                            candidates, candidateFilterMode, diagnostics);
-}
-
-Result<std::vector<ComponentResult>>
-SearchEngine::Impl::queryEntityVectors(const std::vector<float>& embedding,
-                                       const SearchEngineConfig& config, size_t limit) {
-    return detail::queryEntityVectorsPipeline(metadataRepo_, vectorDb_, embedding, config, limit);
-}
-
-Result<std::vector<ComponentResult>>
-SearchEngine::Impl::queryTags(const std::vector<std::string>& tags, bool matchAll, size_t limit) {
-    std::vector<ComponentResult> results;
-    results.reserve(limit);
-
-    if (!metadataRepo_ || tags.empty()) {
-        return results;
-    }
-
-    try {
-        auto tagResults = metadataRepo_->findDocumentsByTags(tags, matchAll);
-        if (!tagResults) {
-            spdlog::debug("Tag search failed: {}", tagResults.error().message);
-            return results;
-        }
-
-        for (size_t rank = 0; rank < tagResults.value().size() && rank < limit; ++rank) {
-            const auto& doc = tagResults.value()[rank];
-
-            ComponentResult result;
-            result.documentHash = doc.sha256Hash;
-            result.filePath = doc.filePath;
-
-            // Score: matchAll=1.0, matchAny uses position-based decay
-            // (avoids N database calls to fetch tags per document)
-            result.score = matchAll ? 1.0f : 1.0f / (1.0f + 0.1f * static_cast<float>(rank));
-
-            result.source = ComponentResult::Source::Tag;
-            result.rank = rank;
-            result.debugInfo["matched_tags"] = std::to_string(tags.size());
-
-            results.push_back(std::move(result));
-        }
-
-        spdlog::debug("Tag query returned {} results for {} tags (matchAll={})", results.size(),
-                      tags.size(), matchAll);
-
-    } catch (const std::exception& e) {
-        spdlog::warn("Tag query exception: {}", e.what());
-        return results;
-    }
-
-    return results;
-}
-
-Result<std::vector<ComponentResult>> SearchEngine::Impl::queryMetadata(const std::string& query,
-                                                                       const SearchParams& params,
-                                                                       size_t limit) {
-    std::vector<ComponentResult> results;
-    results.reserve(limit);
-
-    if (!metadataRepo_)
-        return results;
-
-    const auto queryFilters = yams::search::extractStructuredMetadataQuery(query).filters;
-    bool hasStructFilters = params.mimeType.has_value() || params.extension.has_value() ||
-                            params.modifiedAfter.has_value() || params.modifiedBefore.has_value();
-
-    if (!hasStructFilters && queryFilters.empty())
-        return results;
-
-    try {
-        yams::metadata::DocumentQueryOptions options;
-        options.mimeType = params.mimeType;
-        options.extension = params.extension;
-        options.modifiedAfter = params.modifiedAfter;
-        options.modifiedBefore = params.modifiedBefore;
-        options.limit = static_cast<int>(limit);
-
-        for (const auto& kv : queryFilters) {
-            options.metadataFilters.push_back(kv);
-        }
-
-        auto docResults = metadataRepo_->queryDocuments(options);
-        if (!docResults) {
-            spdlog::debug("Metadata query failed: {}", docResults.error().message);
-            return results;
-        }
-
-        for (size_t rank = 0; rank < docResults.value().size(); ++rank) {
-            const auto& doc = docResults.value()[rank];
-
-            ComponentResult result;
-            result.documentHash = doc.sha256Hash;
-            result.filePath = doc.filePath;
-
-            int filterCount = 0;
-            if (params.mimeType.has_value())
-                filterCount++;
-            if (params.extension.has_value())
-                filterCount++;
-            if (params.modifiedAfter.has_value())
-                filterCount++;
-            if (params.modifiedBefore.has_value())
-                filterCount++;
-            filterCount += static_cast<int>(queryFilters.size());
-
-            result.score = 1.0f;
-            result.source = ComponentResult::Source::Metadata;
-            result.rank = rank;
-            result.debugInfo["filter_count"] = std::to_string(filterCount);
-            if (params.mimeType.has_value())
-                result.debugInfo["mime_type"] = params.mimeType.value();
-            if (params.extension.has_value())
-                result.debugInfo["extension"] = params.extension.value();
-            for (const auto& kv : queryFilters) {
-                result.debugInfo["meta_" + kv.first] = kv.second;
-            }
-
-            results.push_back(std::move(result));
-        }
-
-        spdlog::debug("Metadata query returned {} results", results.size());
-    } catch (const std::exception& e) {
-        spdlog::warn("Metadata query exception: {}", e.what());
-    }
-
-    return results;
 }
 
 Result<void> SearchEngine::Impl::healthCheck() {

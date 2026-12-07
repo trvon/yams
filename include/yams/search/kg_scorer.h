@@ -85,7 +85,7 @@ public:
 
     // Configuration
     virtual void setConfig(const KGScoringConfig& cfg) = 0;
-    virtual const KGScoringConfig& getConfig() const = 0;
+    virtual KGScoringConfig getConfig() const = 0;
 
     /**
      * Score candidate IDs with respect to the query text.
@@ -96,6 +96,32 @@ public:
      */
     virtual Result<std::unordered_map<std::string, KGScore>>
     score(const std::string& query_text, const std::vector<std::string>& candidate_ids) = 0;
+
+    /**
+     * Thread-safe per-call scoring overload that uses `cfg` directly and optionally writes
+     * per-candidate explanations to `explanations_out` without mutating instance state.
+     *
+     * Default implementation preserves config-aware behavior for test doubles and custom
+     * subclasses that only implement the two-argument `score()` by calling `setConfig(cfg)`
+     * before delegating to `score(query_text, candidate_ids)` and copying `getLastExplanations()`
+     * on success. `SimpleKGScorer` overrides this method lock-free without mutating instance
+     * state; custom subclasses used concurrently across queries should override this
+     * four-argument overload directly.
+     */
+    virtual Result<std::unordered_map<std::string, KGScore>>
+    score(const std::string& query_text, const std::vector<std::string>& candidate_ids,
+          const KGScoringConfig& cfg, std::vector<KGExplain>* explanations_out) {
+        setConfig(cfg);
+        auto res = score(query_text, candidate_ids);
+        if (explanations_out != nullptr) {
+            if (res) {
+                *explanations_out = getLastExplanations();
+            } else {
+                explanations_out->clear();
+            }
+        }
+        return res;
+    }
 
     /**
      * Optional: return explanations for the last scoring call.

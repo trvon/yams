@@ -297,6 +297,9 @@ public:
     static void record(EmbeddingService& service, std::string_view phase) {
         service.recordPhaseTiming(phase, std::chrono::steady_clock::now() - 1ms);
     }
+    static void requestStop(EmbeddingService& service) {
+        service.stop_.store(true, std::memory_order_release);
+    }
 };
 
 namespace {
@@ -473,6 +476,8 @@ public:
     std::string version{"v1"};
     bool fail{false};
     std::function<void()> beforeFailure;
+    std::function<Result<std::vector<std::vector<float>>>(const std::vector<std::string>&)>
+        customBatch;
 
     Result<std::vector<float>> generateEmbedding(const std::string&) override {
         if (fail) {
@@ -487,6 +492,9 @@ public:
         if (beforeFailure) {
             auto callback = std::exchange(beforeFailure, {});
             callback();
+        }
+        if (customBatch) {
+            return customBatch(texts);
         }
         if (fail) {
             return Error{ErrorCode::InternalError, "injected inference failure"};
@@ -1811,3 +1819,233 @@ TEST_CASE("prepareEmbedPreparedDoc selects and budgets chunks across policies",
         CHECK(doc->chunks.front().startOffset == 0u);
     }
 }
+
+namespace yams::daemon {
+
+TEST_CASE_METHOD(ServiceDerivationFixture,
+                 "Prepared batch markAllFailed after partial markDocumentFailed does not double "
+                 "count failures",
+                 "[daemon][embedding][embed-accounting]") {
+    const std::string second(64, 'b');
+    metadata::DocumentInfo doc;
+    doc.sha256Hash = second;
+    doc.filePath = "/second-accounting.txt";
+    doc.fileName = "second-accounting.txt";
+    doc.mimeType = "text/plain";
+    auto id = repo->insertDocument(doc);
+    REQUIRE(id);
+    metadata::BatchContentEntry entry;
+    entry.documentId = id.value();
+    entry.contentText = "Second prepared document for failure conservation check.";
+    entry.title = doc.fileName;
+    entry.mimeType = doc.mimeType;
+    entry.extractionMethod = "test";
+    REQUIRE(repo->batchInsertContentAndIndex({entry}));
+
+    InternalEventBus::EmbedJob job;
+    job.hashes = {hash, second};
+    job.modelName = "test-model";
+    job.skipExisting = false;
+    job.updateSemanticGraph = false;
+    auto monitor = std::make_shared<InternalEventBus::EmbedJobMonitor>();
+    job.monitor = monitor;
+
+    const auto chunking = ConfigResolver::resolveEmbeddingChunkingPolicy();
+    const auto selection = ConfigResolver::resolveEmbeddingSelectionPolicy();
+    auto chunker = vector::createChunker(chunking.strategy, chunking.config, nullptr);
+    REQUIRE(chunker);
+    for (const auto& h : job.hashes) {
+        auto found = repo->getDocumentByHash(h);
+        REQUIRE(found);
+        REQUIRE(found.value());
+        auto content = repo->getContent(found.value()->id);
+        REQUIRE(content);
+        REQUIRE(content.value());
+        embed::EmbedSourceDoc source{h, content.value()->contentText, found.value()->fileName,
+                                     found.value()->filePath, found.value()->mimeType};
+        auto payload = embed::prepareEmbedPreparedDoc(source, *chunker, selection);
+        REQUIRE(payload);
+        payload->preparationRecipe = embed::embeddingPreparationRecipe(chunking, selection);
+        job.preparedDocs.push_back(std::move(*payload));
+    }
+
+    // Any multi-chunk batch (texts.size() > 1) fails transiently so adaptiveBatchCap shrinks to 1.
+    // Single-chunk step 1 (doc 0): fail batch + single fallback -> triggers markDocumentFailed(0).
+    // Single-chunk step 2 (doc 1): return mismatched embedding count -> triggers markAllFailed().
+    int singleChunkStep = 0;
+    provider->customBatch =
+        [&](const std::vector<std::string>& texts) -> Result<std::vector<std::vector<float>>> {
+        if (texts.size() > 1) {
+            return Error{ErrorCode::InternalError, "transient split trigger"};
+        }
+        ++singleChunkStep;
+        if (singleChunkStep == 1) {
+            provider->fail = true;
+            return Error{ErrorCode::InternalError, "doc 0 single failure"};
+        }
+        provider->fail = false;
+        return std::vector<std::vector<float>>(2, std::vector<float>(64, 0.125f));
+    };
+
+    writer->start();
+    runner = std::async(std::launch::async, [this] { io.run(); });
+    EmbeddingServiceTimingTestAccess::process(*service, std::move(job));
+    provider->customBatch = {};
+    REQUIRE(writer->flush(5s));
+
+    CHECK(service->failed() == 2u);
+    CHECK(monitor->done);
+    CHECK(monitor->phase == "failed");
+    CHECK(monitor->failedDocs == 2u);
+    CHECK(monitor->succeededDocs + monitor->failedDocs + monitor->skippedDocs ==
+          monitor->totalDocs);
+}
+
+TEST_CASE_METHOD(ServiceDerivationFixture,
+                 "Document-at-a-time per-document failure marks monitor phase failed",
+                 "[daemon][embedding][embed-accounting]") {
+    const std::string second(64, 'c');
+    metadata::DocumentInfo doc;
+    doc.sha256Hash = second;
+    doc.filePath = "/second-doc-at-a-time.txt";
+    doc.fileName = "second-doc-at-a-time.txt";
+    doc.mimeType = "text/plain";
+    auto id = repo->insertDocument(doc);
+    REQUIRE(id);
+    metadata::BatchContentEntry entry;
+    entry.documentId = id.value();
+    entry.contentText = "Second unprepared document that succeeds after first document fails.";
+    entry.title = doc.fileName;
+    entry.mimeType = doc.mimeType;
+    entry.extractionMethod = "test";
+    REQUIRE(repo->batchInsertContentAndIndex({entry}));
+
+    // Unprepared job (preparedDocs empty) executes in documentAtATime mode.
+    InternalEventBus::EmbedJob job;
+    job.hashes = {hash, second};
+    job.modelName = "test-model";
+    job.skipExisting = false;
+    job.updateSemanticGraph = false;
+    auto monitor = std::make_shared<InternalEventBus::EmbedJobMonitor>();
+    job.monitor = monitor;
+
+    // First document fails both batch and single-item fallback -> markDocumentFailed().
+    // Second document succeeds cleanly.
+    int batchCall = 0;
+    provider->customBatch =
+        [&](const std::vector<std::string>& texts) -> Result<std::vector<std::vector<float>>> {
+        ++batchCall;
+        if (batchCall == 1) {
+            provider->fail = true;
+            return Error{ErrorCode::InternalError, "doc 0 inference failure"};
+        }
+        provider->fail = false;
+        return std::vector<std::vector<float>>(texts.size(), std::vector<float>(64, 0.25f));
+    };
+
+    writer->start();
+    runner = std::async(std::launch::async, [this] { io.run(); });
+    EmbeddingServiceTimingTestAccess::process(*service, std::move(job));
+    provider->customBatch = {};
+    REQUIRE(writer->flush(5s));
+
+    CHECK(service->failed() == 1u);
+    CHECK(service->processed() == 1u);
+    CHECK(monitor->done);
+    CHECK(monitor->phase == "failed");
+    CHECK(monitor->succeededDocs == 1u);
+    CHECK(monitor->failedDocs == 1u);
+    CHECK(monitor->processedDocs == 2u);
+}
+
+TEST_CASE_METHOD(ServiceDerivationFixture,
+                 "Mid-inference shutdown stop_ at start > 0 conserves failure accounting and rolls "
+                 "back uncompleted docs",
+                 "[daemon][embedding][embed-accounting][shutdown]") {
+    const std::string second(64, 'd');
+    metadata::DocumentInfo doc;
+    doc.sha256Hash = second;
+    doc.filePath = "/second-mid-stop.txt";
+    doc.fileName = "second-mid-stop.txt";
+    doc.mimeType = "text/plain";
+    auto id = repo->insertDocument(doc);
+    REQUIRE(id);
+    metadata::BatchContentEntry entry;
+    entry.documentId = id.value();
+    entry.contentText = "Second prepared document aborted when stop_ trips at start > 0.";
+    entry.title = doc.fileName;
+    entry.mimeType = doc.mimeType;
+    entry.extractionMethod = "test";
+    REQUIRE(repo->batchInsertContentAndIndex({entry}));
+
+    InternalEventBus::EmbedJob job;
+    job.hashes = {hash, second};
+    job.modelName = "test-model";
+    job.skipExisting = false;
+    job.updateSemanticGraph = false;
+    auto monitor = std::make_shared<InternalEventBus::EmbedJobMonitor>();
+    job.monitor = monitor;
+
+    const auto chunking = ConfigResolver::resolveEmbeddingChunkingPolicy();
+    const auto selection = ConfigResolver::resolveEmbeddingSelectionPolicy();
+    auto chunker = vector::createChunker(chunking.strategy, chunking.config, nullptr);
+    REQUIRE(chunker);
+    for (const auto& h : job.hashes) {
+        auto found = repo->getDocumentByHash(h);
+        REQUIRE(found);
+        REQUIRE(found.value());
+        auto content = repo->getContent(found.value()->id);
+        REQUIRE(content);
+        REQUIRE(content.value());
+        embed::EmbedSourceDoc source{h, content.value()->contentText, found.value()->fileName,
+                                     found.value()->filePath, found.value()->mimeType};
+        auto payload = embed::prepareEmbedPreparedDoc(source, *chunker, selection);
+        REQUIRE(payload);
+        payload->preparationRecipe = embed::embeddingPreparationRecipe(chunking, selection);
+        job.preparedDocs.push_back(std::move(*payload));
+    }
+
+    const auto droppedBefore = InternalEventBus::instance().embedDropped();
+    int singleChunkStep = 0;
+    provider->customBatch =
+        [&](const std::vector<std::string>& texts) -> Result<std::vector<std::vector<float>>> {
+        // Force adaptiveBatchCap down to 1 so inference loops across start == 0 and start == 1.
+        if (texts.size() > 1) {
+            return Error{ErrorCode::InternalError, "transient split trigger"};
+        }
+        ++singleChunkStep;
+        if (singleChunkStep == 1) {
+            EmbeddingServiceTimingTestAccess::requestStop(*service);
+            return std::vector<std::vector<float>>(1, std::vector<float>(64, 0.25f));
+        }
+        return std::vector<std::vector<float>>(texts.size(), std::vector<float>(64, 0.25f));
+    };
+
+    writer->start();
+    runner = std::async(std::launch::async, [this] { io.run(); });
+    EmbeddingServiceTimingTestAccess::process(*service, std::move(job));
+    provider->customBatch = {};
+    REQUIRE(writer->flush(5s));
+
+    CHECK(singleChunkStep == 1);
+    CHECK(service->processed() == 0u);
+    CHECK(service->failed() == 2u);
+    CHECK(InternalEventBus::instance().embedDropped() - droppedBefore == 2u);
+    CHECK(monitor->done);
+    CHECK(monitor->phase == "failed");
+    CHECK(monitor->detail == "Embedding service stopping");
+    CHECK(monitor->succeededDocs == 0u);
+    CHECK(monitor->failedDocs == 2u);
+    CHECK(monitor->processedDocs == 2u);
+
+    for (const auto& h : std::vector<std::string>{hash, second}) {
+        auto found = repo->getDocumentByHash(h);
+        REQUIRE(found);
+        REQUIRE(found.value());
+        CHECK(found.value()->repairStatus == metadata::RepairStatus::Failed);
+        // Buffered chunks from sub-batch 0 were dropped rather than finalized/persisted.
+        CHECK(vectors->getVectorsByDocument(h).empty());
+    }
+}
+
+} // namespace yams::daemon

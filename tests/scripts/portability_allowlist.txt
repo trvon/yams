@@ -86,9 +86,9 @@ src/metadata/repository/search_ops.cpp:115:portability/env-read # reviewed raw e
 src/metadata/repository/search_ops.cpp:129:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:146:portability/env-read # reviewed raw environment read
 src/metadata/versioning_util.cpp:298:portability/env-read # reviewed raw environment read
-src/search/search_engine.cpp:412:portability/env-read # reviewed raw environment read
-src/search/search_engine.cpp:421:portability/env-read # reviewed raw environment read
-src/search/search_engine.cpp:2895:portability/env-read # reviewed raw environment read
+src/search/search_engine.cpp:81:portability/env-read # reviewed raw environment read
+src/search/search_engine.cpp:90:portability/env-read # reviewed raw environment read
+src/search/search_engine.cpp:930:portability/env-read # reviewed raw environment read
 src/search/search_lexical_pipeline.cpp:559:portability/env-read # reviewed raw environment read
 src/storage/reference_counter.cpp:211:portability/env-read # reviewed raw environment read
 src/storage/reference_counter.cpp:268:portability/env-read # reviewed raw environment read
@@ -99,7 +99,7 @@ src/storage/s3_signer.cpp:161:portability/env-read # reviewed raw environment re
 src/storage/s3_signer.cpp:163:portability/env-read # reviewed raw environment read
 src/storage/storage_backend_factory.cpp:566:portability/env-read # reviewed raw environment read
 src/storage/storage_backend_factory.cpp:571:portability/env-read # reviewed raw environment read
-src/vector/sqlite_vec_backend.cpp:963:portability/path-cstr # std::string filename, not filesystem::path
+src/vector/sqlite_vec_schema_conn.cpp:409:portability/path-cstr # std::string filename, not filesystem::path
 tests/benchmarks/beir_loader.h:89:portability/env-read # reviewed raw environment read
 tests/benchmarks/bench_utils.h:42:portability/env-read # reviewed raw environment read
 tests/benchmarks/bench_utils.h:56:portability/env-read # reviewed raw environment read
@@ -284,7 +284,7 @@ tests/unit/repair/embedding_repair_scan_catch2_test.cpp:121:portability/env-read
 tests/unit/repair/embedding_repair_scan_catch2_test.cpp:187:portability/env-read # reviewed raw environment read
 tests/unit/repair/embedding_repair_scan_catch2_test.cpp:229:portability/env-read # reviewed raw environment read
 tests/unit/search/hybrid_search_comprehensive_test.cpp:272:portability/env-read # reviewed raw environment read
-tests/unit/search/kg_scorer_simple_catch2_test.cpp:35:portability/env-read # reviewed raw environment read
+tests/unit/search/kg_scorer_simple_catch2_test.cpp:38:portability/env-read # reviewed raw environment read
 tests/unit/search/search_engine_simeon_lexical_catch2_test.cpp:27:portability/env-read # reviewed raw environment read
 tests/unit/search/simeon_bandit_backend_catch2_test.cpp:30:portability/env-read # reviewed raw environment read
 tests/unit/search/simeon_lexical_backend_catch2_test.cpp:29:portability/env-read # reviewed raw environment read

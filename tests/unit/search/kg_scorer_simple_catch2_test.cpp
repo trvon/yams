@@ -3,11 +3,14 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
@@ -211,6 +214,226 @@ TEST_CASE("SimpleKGScorer - neighbor union is one batched fetch", "[search][kg_s
     // Per-node neighbors() re-prepared once per query node (8); a batch is one IN query.
     CHECK(uncached() - before < 8);
     scorer.reset();
+    store.reset();
+    pool->shutdown();
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
+}
+
+TEST_CASE("SimpleKGScorer - concurrent per-call score isolates configs and explanations",
+          "[search][kg_scorer][concurrency][catch2]") {
+    auto dbPath = tempDbPath("kg_scorer_concurrent_");
+    {
+        auto bootstrap =
+            makeSqliteKnowledgeGraphStore(dbPath.string(), KnowledgeGraphStoreConfig{});
+        REQUIRE(bootstrap.has_value());
+    }
+
+    ConnectionPoolConfig pcfg;
+    pcfg.minConnections = 2;
+    pcfg.maxConnections = 4;
+    auto pool = std::make_shared<ConnectionPool>(dbPath.string(), pcfg);
+    REQUIRE(pool->initialize().has_value());
+    auto repo = std::make_unique<MetadataRepository>(*pool);
+    auto sres = makeSqliteKnowledgeGraphStore(*pool, KnowledgeGraphStoreConfig{});
+    REQUIRE(sres.has_value());
+    std::shared_ptr<KnowledgeGraphStore> store(sres.value().release());
+
+    // Graph: A --(REL_A)--> B, C --(REL_B)--> D, with an extra 2-hop edge A -> B -> E.
+    auto ids = store->upsertNodes(
+        {KGNode{.nodeKey = "ent:a", .label = std::string("AlphaNode"), .type = std::string("gene")},
+         KGNode{.nodeKey = "ent:b", .label = std::string("BetaNode"), .type = std::string("gene")},
+         KGNode{.nodeKey = "ent:c", .label = std::string("GammaNode"), .type = std::string("gene")},
+         KGNode{.nodeKey = "ent:d", .label = std::string("DeltaNode"), .type = std::string("gene")},
+         KGNode{.nodeKey = "ent:e",
+                .label = std::string("EpsilonNode"),
+                .type = std::string("gene")}});
+    REQUIRE(ids.has_value());
+    REQUIRE(ids.value().size() == 5u);
+
+    REQUIRE(store
+                ->addAlias(KGAlias{.nodeId = ids.value()[0],
+                                   .alias = std::string("alpha"),
+                                   .source = std::string("test"),
+                                   .confidence = 1.0f})
+                .has_value());
+    REQUIRE(store
+                ->addAlias(KGAlias{.nodeId = ids.value()[2],
+                                   .alias = std::string("gamma"),
+                                   .source = std::string("test"),
+                                   .confidence = 1.0f})
+                .has_value());
+
+    REQUIRE(store
+                ->addEdge(KGEdge{.srcNodeId = ids.value()[0],
+                                 .dstNodeId = ids.value()[1],
+                                 .relation = std::string("REL_A")})
+                .has_value());
+    REQUIRE(store
+                ->addEdge(KGEdge{.srcNodeId = ids.value()[1],
+                                 .dstNodeId = ids.value()[4],
+                                 .relation = std::string("REL_A")})
+                .has_value());
+    REQUIRE(store
+                ->addEdge(KGEdge{.srcNodeId = ids.value()[2],
+                                 .dstNodeId = ids.value()[3],
+                                 .relation = std::string("REL_B")})
+                .has_value());
+
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+    auto insertDoc = [&](const std::string& name, const std::string& hash) {
+        DocumentInfo d;
+        d.filePath = "/tmp/" + name;
+        d.fileName = name;
+        d.fileExtension = ".txt";
+        d.fileSize = 10;
+        d.sha256Hash = hash;
+        d.mimeType = "text/plain";
+        d.createdTime = now;
+        d.modifiedTime = now;
+        d.indexedTime = now;
+        auto id = repo->insertDocument(d);
+        REQUIRE(id.has_value());
+        return id.value();
+    };
+
+    const auto doc1 = insertDoc("doc_alpha.txt", "hash_alpha");
+    const auto doc2 = insertDoc("doc_gamma.txt", "hash_gamma");
+
+    REQUIRE(
+        store
+            ->addDocEntities(
+                {DocEntity{.documentId = doc1, .entityText = "AlphaNode", .nodeId = ids.value()[0]},
+                 DocEntity{
+                     .documentId = doc1, .entityText = "EpsilonNode", .nodeId = ids.value()[4]},
+                 DocEntity{.documentId = doc2, .entityText = "GammaNode", .nodeId = ids.value()[2]},
+                 DocEntity{
+                     .documentId = doc2, .entityText = "DeltaNode", .nodeId = ids.value()[3]}})
+            .has_value());
+
+    auto scorer = makeSimpleKGScorer(store);
+    REQUIRE(scorer != nullptr);
+
+    // Base scorer config has path enumeration disabled and max_hops=1; concurrent per-call calls
+    // must never mutate it or `getLastExplanations()`.
+    KGScoringConfig baseCfg;
+    baseCfg.max_neighbors = 16;
+    baseCfg.max_hops = 1;
+    baseCfg.enable_path_enumeration = false;
+    baseCfg.budget = std::chrono::seconds(5);
+    scorer->setConfig(baseCfg);
+
+    KGScoringConfig altBaseCfg = baseCfg;
+    altBaseCfg.max_neighbors = 24;
+
+    KGScoringConfig cfgA = baseCfg;
+    cfgA.enable_path_enumeration = true;
+    cfgA.max_hops = 2;
+    cfgA.max_paths = 16;
+
+    KGScoringConfig cfgB = baseCfg;
+    cfgB.enable_path_enumeration = false;
+    cfgB.max_hops = 1;
+
+    const std::string doc1Id = std::to_string(doc1);
+    const std::string doc2Id = std::to_string(doc2);
+    const std::vector<std::string> candsA = {doc1Id};
+    const std::vector<std::string> candsB = {doc2Id};
+
+    constexpr int kIterations = 24;
+    std::atomic<int> failures{0};
+    std::promise<void> go;
+    auto goFuture = go.get_future().share();
+
+    auto workerA = [&]() {
+        goFuture.wait();
+        for (int i = 0; i < kIterations; ++i) {
+            const auto snap = scorer->getConfig();
+            if (snap.enable_path_enumeration || snap.max_hops != 1 ||
+                (snap.max_neighbors != baseCfg.max_neighbors &&
+                 snap.max_neighbors != altBaseCfg.max_neighbors)) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            std::vector<KGExplain> explA;
+            auto res = scorer->score("alpha query", candsA, cfgA, &explA);
+            if (!res || res.value().count(doc1Id) != 1u || explA.size() != 1u ||
+                explA[0].id != doc1Id) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            const auto& score = res.value().at(doc1Id);
+            auto pathIt = score.features.find("feature_path_support_score");
+            if (score.entity <= 0.0f || pathIt == score.features.end() || pathIt->second <= 0.0f) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    };
+
+    auto workerB = [&]() {
+        goFuture.wait();
+        for (int i = 0; i < kIterations; ++i) {
+            const auto snap = scorer->getConfig();
+            if (snap.enable_path_enumeration || snap.max_hops != 1 ||
+                (snap.max_neighbors != baseCfg.max_neighbors &&
+                 snap.max_neighbors != altBaseCfg.max_neighbors)) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            std::vector<KGExplain> explB;
+            auto res = scorer->score("gamma query", candsB, cfgB, &explB);
+            if (!res || res.value().count(doc2Id) != 1u || explB.size() != 1u ||
+                explB[0].id != doc2Id) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            const auto& score = res.value().at(doc2Id);
+            if (score.entity <= 0.0f || score.structural <= 0.0f ||
+                score.features.contains("feature_path_support_score")) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    };
+
+    auto configWorker = [&]() {
+        goFuture.wait();
+        for (int i = 0; i < kIterations; ++i) {
+            scorer->setConfig((i % 2 == 0) ? altBaseCfg : baseCfg);
+            const auto snap = scorer->getConfig();
+            if (snap.enable_path_enumeration || snap.max_hops != 1 ||
+                (snap.max_neighbors != baseCfg.max_neighbors &&
+                 snap.max_neighbors != altBaseCfg.max_neighbors)) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+        scorer->setConfig(baseCfg);
+    };
+
+    std::thread t1(workerA);
+    std::thread t2(workerB);
+    std::thread t3(workerA);
+    std::thread t4(workerB);
+    std::thread t5(configWorker);
+    go.set_value();
+    t1.join();
+    t2.join();
+    t3.join();
+    t4.join();
+    t5.join();
+
+    CHECK(failures.load() == 0);
+    // Base config and legacy last_expl_ remain untouched by per-call overload.
+    const auto finalCfg = scorer->getConfig();
+    CHECK_FALSE(finalCfg.enable_path_enumeration);
+    CHECK(finalCfg.max_hops == 1);
+    CHECK(finalCfg.max_neighbors == baseCfg.max_neighbors);
+    CHECK(scorer->getLastExplanations().empty());
+
+    scorer.reset();
+    repo.reset();
     store.reset();
     pool->shutdown();
     std::error_code ec;

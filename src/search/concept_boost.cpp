@@ -29,11 +29,12 @@ bool containsFast(std::string_view haystack, std::string_view needle) {
 
 } // namespace
 
-void applyConceptBoost(std::vector<SearchResult>& results,
-                       const std::vector<QueryConcept>& concepts, const SearchEngineConfig& config) {
+bool applyConceptBoost(std::vector<SearchResult>& results,
+                       const std::vector<QueryConcept>& concepts,
+                       const SearchEngineConfig& config) {
     if (concepts.empty() || config.conceptBoostWeight <= 0.0F || config.conceptMaxBoost <= 0.0F ||
         results.empty()) {
-        return;
+        return false;
     }
 
     std::vector<std::string> conceptTerms;
@@ -48,7 +49,7 @@ void applyConceptBoost(std::vector<SearchResult>& results,
         conceptTerms.push_back(std::move(lowered));
     }
     if (conceptTerms.empty()) {
-        return;
+        return false;
     }
     std::sort(conceptTerms.begin(), conceptTerms.end());
     conceptTerms.erase(std::unique(conceptTerms.begin(), conceptTerms.end()), conceptTerms.end());
@@ -56,7 +57,7 @@ void applyConceptBoost(std::vector<SearchResult>& results,
     const size_t totalResults = results.size();
     const size_t scanLimit = std::min(config.conceptMaxScanResults, totalResults);
     if (scanLimit == 0) {
-        return;
+        return false;
     }
 
     std::vector<uint32_t> matchCounts(scanLimit, 0);
@@ -93,10 +94,9 @@ void applyConceptBoost(std::vector<SearchResult>& results,
             if (start >= end) {
                 break;
             }
-            futures.push_back(std::async(std::launch::async,
-                                         [start, end, &computeMatches]() {
-                                             return computeMatches(start, end);
-                                         }));
+            futures.push_back(std::async(std::launch::async, [start, end, &computeMatches]() {
+                return computeMatches(start, end);
+            }));
         }
         size_t offset = 0;
         for (auto& future : futures) {
@@ -134,6 +134,7 @@ void applyConceptBoost(std::vector<SearchResult>& results,
         std::sort(results.begin(), results.end(),
                   [](const SearchResult& a, const SearchResult& b) { return a.score > b.score; });
     }
+    return boosted;
 }
 
 } // namespace yams::search::detail

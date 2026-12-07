@@ -276,7 +276,13 @@ if host_machine.system() == 'windows'
 endif
 
 sqlite_vec_backend_lib = static_library('yams_sqlite_vec_backend',
-  ['sqlite_vec_backend.cpp', 'static_cosine_ann_index.cpp'],
+  [
+    'sqlite_vec_schema_conn.cpp',
+    'sqlite_vec_document_store.cpp',
+    'sqlite_vec_entity_store.cpp',
+    'sqlite_vec_ann_index.cpp',
+    'static_cosine_ann_index.cpp',
+  ],
   include_directories: [include_directories('../../include'), include_directories('.'), sqlite_vec_cpp_inc, simeon_inc],
   dependencies: deps_vec + vector_platform_deps,
   # Every TU that includes sqlite-vec's header-only HNSW/distance templates must live here: the
