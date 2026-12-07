@@ -323,6 +323,9 @@ TEST_CASE("SimpleKGScorer - concurrent per-call score isolates configs and expla
     baseCfg.budget = std::chrono::seconds(5);
     scorer->setConfig(baseCfg);
 
+    KGScoringConfig altBaseCfg = baseCfg;
+    altBaseCfg.max_neighbors = 24;
+
     KGScoringConfig cfgA = baseCfg;
     cfgA.enable_path_enumeration = true;
     cfgA.max_hops = 2;
@@ -345,6 +348,13 @@ TEST_CASE("SimpleKGScorer - concurrent per-call score isolates configs and expla
     auto workerA = [&]() {
         goFuture.wait();
         for (int i = 0; i < kIterations; ++i) {
+            const auto snap = scorer->getConfig();
+            if (snap.enable_path_enumeration || snap.max_hops != 1 ||
+                (snap.max_neighbors != baseCfg.max_neighbors &&
+                 snap.max_neighbors != altBaseCfg.max_neighbors)) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             std::vector<KGExplain> explA;
             auto res = scorer->score("alpha query", candsA, cfgA, &explA);
             if (!res || res.value().count(doc1Id) != 1u || explA.size() != 1u ||
@@ -364,6 +374,13 @@ TEST_CASE("SimpleKGScorer - concurrent per-call score isolates configs and expla
     auto workerB = [&]() {
         goFuture.wait();
         for (int i = 0; i < kIterations; ++i) {
+            const auto snap = scorer->getConfig();
+            if (snap.enable_path_enumeration || snap.max_hops != 1 ||
+                (snap.max_neighbors != baseCfg.max_neighbors &&
+                 snap.max_neighbors != altBaseCfg.max_neighbors)) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             std::vector<KGExplain> explB;
             auto res = scorer->score("gamma query", candsB, cfgB, &explB);
             if (!res || res.value().count(doc2Id) != 1u || explB.size() != 1u ||
@@ -380,20 +397,39 @@ TEST_CASE("SimpleKGScorer - concurrent per-call score isolates configs and expla
         }
     };
 
+    auto configWorker = [&]() {
+        goFuture.wait();
+        for (int i = 0; i < kIterations; ++i) {
+            scorer->setConfig((i % 2 == 0) ? altBaseCfg : baseCfg);
+            const auto snap = scorer->getConfig();
+            if (snap.enable_path_enumeration || snap.max_hops != 1 ||
+                (snap.max_neighbors != baseCfg.max_neighbors &&
+                 snap.max_neighbors != altBaseCfg.max_neighbors)) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+        scorer->setConfig(baseCfg);
+    };
+
     std::thread t1(workerA);
     std::thread t2(workerB);
     std::thread t3(workerA);
     std::thread t4(workerB);
+    std::thread t5(configWorker);
     go.set_value();
     t1.join();
     t2.join();
     t3.join();
     t4.join();
+    t5.join();
 
     CHECK(failures.load() == 0);
     // Base config and legacy last_expl_ remain untouched by per-call overload.
-    CHECK_FALSE(scorer->getConfig().enable_path_enumeration);
-    CHECK(scorer->getConfig().max_hops == 1);
+    const auto finalCfg = scorer->getConfig();
+    CHECK_FALSE(finalCfg.enable_path_enumeration);
+    CHECK(finalCfg.max_hops == 1);
+    CHECK(finalCfg.max_neighbors == baseCfg.max_neighbors);
     CHECK(scorer->getLastExplanations().empty());
 
     scorer.reset();

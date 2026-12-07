@@ -89,8 +89,11 @@ SearchEngineConfig baseFusionConfig() {
 
 class StubKGScorer final : public KGScorer {
 public:
-    void setConfig(const KGScoringConfig& cfg) override { cfg_ = cfg; }
-    const KGScoringConfig& getConfig() const override { return cfg_; }
+    void setConfig(const KGScoringConfig& cfg) override {
+        cfg_ = cfg;
+        ++setConfigCalls;
+    }
+    KGScoringConfig getConfig() const override { return cfg_; }
 
     Result<std::unordered_map<std::string, KGScore>>
     score(const std::string& queryText, const std::vector<std::string>& candidateIds) override {
@@ -105,6 +108,7 @@ public:
     std::vector<KGExplain> getLastExplanations() const override { return explanations; }
 
     KGScoringConfig cfg_;
+    std::size_t setConfigCalls{0};
     std::unordered_map<std::string, KGScore> scores;
     std::vector<KGExplain> explanations;
     bool failScoring{false};
@@ -544,6 +548,9 @@ TEST_CASE("runSearchRerankStage propagates cross-rerank, graph-rerank, and conce
         cfg.graphRerankMinSignal = 0.01f;
         cfg.graphCorroborationFloor = 1.0f;
         cfg.graphUseQueryConcepts = true;
+        cfg.graphMaxNeighbors = 42;
+        cfg.graphMaxHops = 3;
+        cfg.graphEnablePathEnumeration = true;
 
         const std::string query = "test";
         const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), true);
@@ -566,6 +573,10 @@ TEST_CASE("runSearchRerankStage propagates cross-rerank, graph-rerank, and conce
         CHECK(outcome.graphBoostedDocs == 1);
         CHECK(outcome.graphQueryConceptCount == 1);
         CHECK(scorer->lastQuery.find("alpha") != std::string::npos);
+        CHECK(scorer->setConfigCalls == 1);
+        CHECK(scorer->getConfig().max_neighbors == 42);
+        CHECK(scorer->getConfig().max_hops == 3);
+        CHECK(scorer->getConfig().enable_path_enumeration);
         CHECK(outcome.graphCommunityStatsRecorded);
         CHECK(outcome.graphTraceJsonRecorded);
         CHECK(outcome.postGraphSnapshot.size() == 2);

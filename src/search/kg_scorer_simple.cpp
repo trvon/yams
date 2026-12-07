@@ -52,7 +52,10 @@ public:
         std::lock_guard<std::mutex> lock(stateMutex_);
         cfg_ = cfg;
     }
-    const KGScoringConfig& getConfig() const override { return cfg_; }
+    KGScoringConfig getConfig() const override {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        return cfg_;
+    }
 
     Result<std::unordered_map<std::string, KGScore>>
     score(const std::string& query_text, const std::vector<std::string>& candidate_ids) override {
