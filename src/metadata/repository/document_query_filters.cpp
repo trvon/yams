@@ -33,8 +33,8 @@ std::string appendMetadataPredicate(bool locations, std::string_view documentId,
     if (!locations) {
         addTextParam(params, key);
         addTextParam(params, value);
-        return "EXISTS (SELECT 1 FROM metadata m WHERE m.document_id = " + std::string(documentId) +
-               " AND m.key = ? AND m.value = ?)";
+        return std::string(documentId) +
+               " IN (SELECT m.document_id FROM metadata m WHERE m.key = ? AND m.value = ?)";
     }
     const auto dot = documentId.find_last_of('.');
     const auto location = std::string(documentId.substr(0, dot + 1)) + "location_metadata";

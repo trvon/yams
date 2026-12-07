@@ -79,13 +79,13 @@ src/daemon/components/RequestDispatcher.cpp:614:portability/env-read # reviewed 
 src/daemon/components/RequestDispatcher.cpp:617:portability/env-read # reviewed raw environment read
 src/metadata/connection_pool.cpp:1037:portability/jthread # feature-test guarded std::jthread
 src/metadata/database.cpp:478:portability/path-cstr # std::string filename, not filesystem::path
-src/metadata/metadata_repository.cpp:309:portability/env-read # reviewed raw environment read
-src/metadata/metadata_repository.cpp:1708:portability/env-read # reviewed raw environment read
-src/metadata/migration.cpp:1604:portability/env-read # reviewed raw environment read
+src/metadata/metadata_repository.cpp:311:portability/env-read # reviewed raw environment read
+src/metadata/metadata_repository.cpp:1710:portability/env-read # reviewed raw environment read
+src/metadata/migration.cpp:1605:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:115:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:129:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:146:portability/env-read # reviewed raw environment read
-src/metadata/versioning_util.cpp:298:portability/env-read # reviewed raw environment read
+src/metadata/versioning_util.cpp:333:portability/env-read # reviewed raw environment read
 src/search/search_engine.cpp:81:portability/env-read # reviewed raw environment read
 src/search/search_engine.cpp:90:portability/env-read # reviewed raw environment read
 src/search/search_engine.cpp:930:portability/env-read # reviewed raw environment read
@@ -250,7 +250,7 @@ tests/unit/cli/version_generated_header_catch2_test.cpp:83:portability/env-read 
 tests/unit/daemon/components/vector_system_manager_test.cpp:129:portability/env-read # reviewed raw environment read
 tests/unit/daemon/components/vector_system_manager_test.cpp:130:portability/env-read # reviewed raw environment read
 tests/unit/daemon/daemon_catch2_test.cpp:1436:portability/env-read # reviewed raw environment read
-tests/unit/daemon/daemon_metrics_status_test.cpp:993:portability/env-read # reviewed raw environment read
+tests/unit/daemon/daemon_metrics_status_test.cpp:1010:portability/env-read # reviewed raw environment read
 tests/unit/daemon/onnx_embedding_diagnostic_test.cpp:36:portability/env-read # reviewed raw environment read
 tests/unit/daemon/onnx_embedding_diagnostic_test.cpp:44:portability/env-read # reviewed raw environment read
 tests/unit/daemon/onnx_embedding_diagnostic_test.cpp:52:portability/env-read # reviewed raw environment read

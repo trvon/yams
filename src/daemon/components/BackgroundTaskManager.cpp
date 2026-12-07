@@ -816,17 +816,56 @@ void BackgroundTaskManager::launchDocumentRetentionTask() {
                     if (!periodicMaintenanceAdmitted()) {
                         spdlog::debug("[DocumentRetention] Deferred by ResourceGovernor");
                     } else {
-                        YAMS_ZONE_SCOPED_N("BackgroundTask::documentRetention");
                         auto documentService =
                             app::services::makeDocumentService(self->getAppContext());
-                        auto result = documentService->pruneVersions(
-                            {.keepLatest = keepLatest, .seriesKey = std::nullopt, .dryRun = false});
-                        if (!result) {
-                            spdlog::warn("[DocumentRetention] prune failed: {}",
-                                         result.error().message);
-                        } else if (result.value().count > 0) {
+                        constexpr std::size_t kRetentionBatchSize = 8;
+                        std::size_t totalDeleted = 0;
+                        while (!stopFlag->load(std::memory_order_acquire)) {
+                            if (!periodicMaintenanceAdmitted()) {
+                                spdlog::debug("[DocumentRetention] Deferred by ResourceGovernor "
+                                              "after {} deletion(s)",
+                                              totalDeleted);
+                                break;
+                            }
+                            std::size_t batchDeleted = 0;
+                            {
+                                YAMS_ZONE_SCOPED_N("BackgroundTask::documentRetention");
+                                auto result = documentService->pruneVersions(
+                                    {.keepLatest = keepLatest,
+                                     .seriesKey = std::nullopt,
+                                     .dryRun = false,
+                                     .maxDeletions = kRetentionBatchSize,
+                                     .batchSize = kRetentionBatchSize,
+                                     .shouldContinue = [&stopFlag]() {
+                                         return !stopFlag->load(std::memory_order_acquire) &&
+                                                periodicMaintenanceAdmitted();
+                                     }});
+                                if (!result) {
+                                    spdlog::warn("[DocumentRetention] prune failed: {}",
+                                                 result.error().message);
+                                    break;
+                                }
+                                if (!result.value().errors.empty()) {
+                                    spdlog::warn("[DocumentRetention] prune batch reported {} "
+                                                 "error(s) (deleted={})",
+                                                 result.value().errors.size(),
+                                                 result.value().deleted.size());
+                                }
+                                batchDeleted = result.value().deleted.size();
+                            }
+                            totalDeleted += batchDeleted;
+                            if (batchDeleted < kRetentionBatchSize) {
+                                break;
+                            }
+                            try {
+                                co_await boost::asio::post(executor, boost::asio::use_awaitable);
+                            } catch (const boost::system::system_error&) {
+                                break;
+                            }
+                        }
+                        if (totalDeleted > 0) {
                             spdlog::info("[DocumentRetention] pruned {} superseded version(s)",
-                                         result.value().deleted.size());
+                                         totalDeleted);
                         }
                     }
                     if (!co_await coWaitForDelay(timer, interval)) {

@@ -502,6 +502,23 @@ public:
         return metadata::legacySnapshotEntries(all.value());
     }
 
+    Result<std::unordered_map<int64_t, std::vector<metadata::DocumentSnapshotEntry>>>
+    getDocumentSnapshotsBatch(std::span<const int64_t> documentIds) override {
+        std::unordered_map<int64_t, std::vector<metadata::DocumentSnapshotEntry>> out;
+        out.reserve(documentIds.size());
+        for (const int64_t id : documentIds) {
+            if (out.contains(id)) {
+                continue;
+            }
+            auto single = getDocumentSnapshots(id);
+            if (!single) {
+                return single.error();
+            }
+            out.emplace(id, std::move(single).value());
+        }
+        return out;
+    }
+
     Result<std::optional<metadata::DocumentInfo>>
     findDocumentByExactPath(const std::string& path) override {
         std::lock_guard<std::mutex> lk(mu_);

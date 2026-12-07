@@ -7,8 +7,10 @@
 #include <string>
 #include <tuple>
 
+#include <sqlite3.h>
 #include <yams/compat/unistd.h>
 #include <yams/metadata/connection_pool.h>
+#include <yams/metadata/database.h>
 #include <yams/metadata/document_metadata.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/path_utils.h>
@@ -521,4 +523,430 @@ TEST_CASE_METHOD(VersioningFixture, "Updating a document's metadata reaches ever
 
     REQUIRE(repo->applyDocumentPathMetadata(id.value(), {{"tag:team-red", std::nullopt}}));
     CHECK(taggedPaths("team-red").empty());
+}
+
+TEST_CASE_METHOD(VersioningFixture,
+                 "Versioning: applyPathSeriesVersioning clears all stale is_latest rows and "
+                 "handles LIKE wildcard paths",
+                 "[versioning][metadata][catch2]") {
+    yams::test::ScopedEnvVar versioning{"YAMS_ENABLE_VERSIONING", std::string{"1"}};
+
+    auto repo = makeRepo();
+
+    SECTION(
+        "clears multiple stale is_latest=true rows out of order and computes true max version") {
+        const std::string path = "/path/stale_series.txt";
+        auto d1 = makeDocInfo(path, "stale_hash_v1", "stale_series.txt");
+        auto d3 = makeDocInfo(path, "stale_hash_v3", "stale_series.txt");
+        auto d2 = makeDocInfo(path, "stale_hash_v2", "stale_series.txt");
+
+        auto id1 = repo->insertDocument(d1);
+        auto id3 = repo->insertDocument(d3);
+        auto id2 = repo->insertDocument(d2);
+        REQUIRE(id1);
+        REQUIRE(id3);
+        REQUIRE(id2);
+
+        // Seed out-of-order versions with TWO stale is_latest=true rows (v1 inserted first, v3
+        // second). An early break on v1 would compute version=2 and leave v3 marked is_latest=true.
+        REQUIRE(repo->setMetadata(id1.value(), "series_key", MetadataValue(path)));
+        REQUIRE(repo->setMetadata(id1.value(), "version", MetadataValue(int64_t{1})));
+        REQUIRE(repo->setMetadata(id1.value(), "is_latest", MetadataValue(true)));
+
+        REQUIRE(repo->setMetadata(id3.value(), "series_key", MetadataValue(path)));
+        REQUIRE(repo->setMetadata(id3.value(), "version", MetadataValue(int64_t{3})));
+        REQUIRE(repo->setMetadata(id3.value(), "is_latest", MetadataValue(true)));
+
+        REQUIRE(repo->setMetadata(id2.value(), "series_key", MetadataValue(path)));
+        REQUIRE(repo->setMetadata(id2.value(), "version", MetadataValue(int64_t{2})));
+        REQUIRE(repo->setMetadata(id2.value(), "is_latest", MetadataValue(false)));
+
+        auto d4 = makeDocInfo(path, "stale_hash_v4", "stale_series.txt");
+        auto id4 = repo->insertDocument(d4);
+        REQUIRE(id4);
+
+        const int64_t assignedVersion =
+            applyPathSeriesVersioning(*repo, path, id4.value(), std::nullopt);
+        CHECK(assignedVersion == 4);
+
+        auto latest1 = repo->getMetadata(id1.value(), "is_latest");
+        auto latest2 = repo->getMetadata(id2.value(), "is_latest");
+        auto latest3 = repo->getMetadata(id3.value(), "is_latest");
+        auto latest4 = repo->getMetadata(id4.value(), "is_latest");
+        auto ver4 = repo->getMetadata(id4.value(), "version");
+        REQUIRE((latest1 && latest1.value().has_value()));
+        REQUIRE((latest2 && latest2.value().has_value()));
+        REQUIRE((latest3 && latest3.value().has_value()));
+        REQUIRE((latest4 && latest4.value().has_value()));
+        REQUIRE((ver4 && ver4.value().has_value()));
+
+        CHECK(latest1.value()->asBoolean() == false);
+        CHECK(latest2.value()->asBoolean() == false);
+        CHECK(latest3.value()->asBoolean() == false);
+        CHECK(latest4.value()->asBoolean() == true);
+        CHECK(ver4.value()->asInteger() == 4);
+    }
+
+    SECTION("paths containing % and _ do not cross-match unrelated series") {
+        const std::string wildcardPath = "/reports/100%_a_b.txt";
+        const std::string otherPath1 = "/reports/100X_a_b.txt";
+        const std::string otherPath2 = "/reports/100%_aXb.txt";
+
+        auto o1 = repo->insertDocument(makeDocInfo(otherPath1, "wild_other_1", "100X_a_b.txt"));
+        auto o2 = repo->insertDocument(makeDocInfo(otherPath2, "wild_other_2", "100%_aXb.txt"));
+        REQUIRE(o1);
+        REQUIRE(o2);
+        REQUIRE(applyPathSeriesVersioning(*repo, otherPath1, o1.value(), std::nullopt) == 1);
+        REQUIRE(applyPathSeriesVersioning(*repo, otherPath2, o2.value(), std::nullopt) == 1);
+        // Bump otherPath1 to version 5 to make cross-series contamination obvious.
+        REQUIRE(repo->setMetadata(o1.value(), "version", MetadataValue(int64_t{5})));
+
+        auto w1 = repo->insertDocument(makeDocInfo(wildcardPath, "wild_target_1", "100%_a_b.txt"));
+        REQUIRE(w1);
+        CHECK(applyPathSeriesVersioning(*repo, wildcardPath, w1.value(), std::nullopt) == 1);
+
+        // Other series must remain is_latest=true and untouched.
+        auto o1Latest = repo->getMetadata(o1.value(), "is_latest");
+        auto o2Latest = repo->getMetadata(o2.value(), "is_latest");
+        REQUIRE((o1Latest && o1Latest.value().has_value()));
+        REQUIRE((o2Latest && o2Latest.value().has_value()));
+        CHECK(o1Latest.value()->asBoolean() == true);
+        CHECK(o2Latest.value()->asBoolean() == true);
+
+        auto w2 = repo->insertDocument(makeDocInfo(wildcardPath, "wild_target_2", "100%_a_b.txt"));
+        REQUIRE(w2);
+        CHECK(applyPathSeriesVersioning(*repo, wildcardPath, w2.value(), std::nullopt) == 2);
+        auto w1Latest = repo->getMetadata(w1.value(), "is_latest");
+        REQUIRE((w1Latest && w1Latest.value().has_value()));
+        CHECK(w1Latest.value()->asBoolean() == false);
+    }
+}
+
+namespace {
+
+int captureExecutedSql(unsigned traceMask, void* ctx, void* /*stmt*/, void* sqlPtr) {
+    if ((traceMask & SQLITE_TRACE_STMT) != 0 && ctx != nullptr && sqlPtr != nullptr) {
+        auto* out = static_cast<std::vector<std::string>*>(ctx);
+        out->emplace_back(static_cast<const char*>(sqlPtr));
+    }
+    return 0;
+}
+
+std::string explainQueryPlanString(Database& db, const std::string& sql) {
+    auto stmtRes = db.prepare("EXPLAIN QUERY PLAN " + sql);
+    REQUIRE(stmtRes);
+    auto stmt = std::move(stmtRes).value();
+    std::string plan;
+    while (true) {
+        auto step = stmt.step();
+        REQUIRE(step);
+        if (!step.value()) {
+            break;
+        }
+        if (!plan.empty()) {
+            plan += '\n';
+        }
+        plan += stmt.getString(3);
+    }
+    return plan;
+}
+
+} // namespace
+
+TEST_CASE_METHOD(VersioningFixture,
+                 "SQL EXPLAIN QUERY PLAN: metadataFilter and CAS lineage queries avoid full scans",
+                 "[versioning][metadata][query-plan][catch2]") {
+    auto dbPath = (testDir / "query_plan.db").string();
+    ConnectionPoolConfig poolCfg;
+    poolCfg.minConnections = 1;
+    poolCfg.maxConnections = 1;
+    pool_ = std::make_shared<ConnectionPool>(dbPath, poolCfg);
+    REQUIRE(pool_->initialize());
+    repo_ = std::make_shared<MetadataRepository>(*pool_);
+
+    // Seed enough rows that full-table vs index costs are unmistakable.
+    for (int i = 0; i < 60; ++i) {
+        const std::string p = "/corpus/doc_" + std::to_string(i) + ".txt";
+        auto doc = makeDocInfo(p, "qp_seed_hash_" + std::to_string(i),
+                               "doc_" + std::to_string(i) + ".txt");
+        auto id = repo_->insertDocumentWithMetadataCas(doc, {}, "none", nullptr, false, true);
+        REQUIRE(id);
+    }
+
+    const std::string hotPath = "/corpus/hot_series.txt";
+    auto casV1 = repo_->insertDocumentWithMetadataCas(
+        makeDocInfo(hotPath, "qp_hot_hash_1", "hot_series.txt"), {}, "none", nullptr, false, true);
+    REQUIRE(casV1);
+
+    std::vector<std::string> capturedSql;
+    struct ScopedSqlTrace {
+        ConnectionPool* pool{nullptr};
+        std::vector<std::string>* out{nullptr};
+
+        ScopedSqlTrace(ConnectionPool& p, std::vector<std::string>& dst) : pool(&p), out(&dst) {
+            out->clear();
+            auto res = pool->withConnection([this](Database& db) -> Result<void> {
+                sqlite3_trace_v2(db.rawHandle(), SQLITE_TRACE_STMT, captureExecutedSql, out);
+                return {};
+            });
+            REQUIRE(res);
+        }
+
+        ~ScopedSqlTrace() {
+            if (pool != nullptr) {
+                (void)pool->withConnection([](Database& db) -> Result<void> {
+                    sqlite3_trace_v2(db.rawHandle(), 0, nullptr, nullptr);
+                    return {};
+                });
+            }
+        }
+
+        ScopedSqlTrace(const ScopedSqlTrace&) = delete;
+        ScopedSqlTrace& operator=(const ScopedSqlTrace&) = delete;
+    };
+
+    // 1. Capture live SQL from queryDocuments({.metadataFilters = {{"series_key", hotPath}}})
+    Result<std::vector<DocumentInfo>> filteredDocs;
+    {
+        ScopedSqlTrace trace(*pool_, capturedSql);
+        DocumentQueryOptions filterOpts;
+        filterOpts.metadataFilters.emplace_back("series_key", hotPath);
+        filteredDocs = repo_->queryDocuments(filterOpts);
+    }
+    REQUIRE(filteredDocs);
+    REQUIRE(filteredDocs.value().size() == 1);
+
+    std::string metadataFilterSql;
+    for (const auto& sql : capturedSql) {
+        if (sql.find("FROM documents") != std::string::npos &&
+            sql.find("metadata") != std::string::npos) {
+            metadataFilterSql = sql;
+            break;
+        }
+    }
+    REQUIRE_FALSE(metadataFilterSql.empty());
+
+    // 2. Capture live SQL from insertDocumentWithMetadataCas (overwrite triggers maxPriorVersion +
+    // priorLatest)
+    Result<int64_t> casV2;
+    {
+        ScopedSqlTrace trace(*pool_, capturedSql);
+        casV2 = repo_->insertDocumentWithMetadataCas(
+            makeDocInfo(hotPath, "qp_hot_hash_2", "hot_series.txt"), {}, "qp_hot_hash_1", nullptr,
+            false, true);
+    }
+    REQUIRE(casV2);
+
+    std::string maxPriorVersionSql;
+    std::string priorLatestSql;
+    for (const auto& sql : capturedSql) {
+        if (sql.find("MAX(CAST(m.value AS INTEGER))") != std::string::npos) {
+            maxPriorVersionSql = sql;
+        } else if (sql.find("m.key = 'is_latest'") != std::string::npos) {
+            priorLatestSql = sql;
+        }
+    }
+    REQUIRE_FALSE(maxPriorVersionSql.empty());
+    REQUIRE_FALSE(priorLatestSql.empty());
+
+    // 3. Capture live SQL from findOverCapVersionSeries(1)
+    Result<std::vector<std::string>> overCap;
+    {
+        ScopedSqlTrace trace(*pool_, capturedSql);
+        overCap = repo_->findOverCapVersionSeries(1);
+    }
+    REQUIRE(overCap);
+    REQUIRE(overCap.value().size() == 1);
+    CHECK(overCap.value().front() == hotPath);
+
+    std::string retentionSql;
+    for (const auto& sql : capturedSql) {
+        if (sql.find("GROUP BY value") != std::string::npos &&
+            sql.find("series_key") != std::string::npos) {
+            retentionSql = sql;
+            break;
+        }
+    }
+    REQUIRE_FALSE(retentionSql.empty());
+
+    // Verify EXPLAIN QUERY PLAN both BEFORE and AFTER ANALYZE.
+    for (int pass = 0; pass < 2; ++pass) {
+        const std::string phase = (pass == 0) ? "before ANALYZE" : "after ANALYZE";
+        auto checkRes = pool_->withConnection([&](Database& db) -> Result<void> {
+            if (pass == 1) {
+                REQUIRE(db.execute("ANALYZE"));
+            }
+
+            const std::string filterPlan = explainQueryPlanString(db, metadataFilterSql);
+            INFO("metadataFilter (" << phase << ") SQL:\n"
+                                    << metadataFilterSql << "\nPlan:\n"
+                                    << filterPlan);
+            CHECK(filterPlan.find("idx_metadata_key_value_doc") != std::string::npos);
+            CHECK(filterPlan.find("SCAN documents") == std::string::npos);
+
+            const std::string maxVerPlan = explainQueryPlanString(db, maxPriorVersionSql);
+            INFO("maxPriorVersion (" << phase << ") SQL:\n"
+                                     << maxPriorVersionSql << "\nPlan:\n"
+                                     << maxVerPlan);
+            CHECK(maxVerPlan.find("idx_metadata_doc_key_value") != std::string::npos);
+            CHECK(maxVerPlan.find("SCAN metadata") == std::string::npos);
+            CHECK(maxVerPlan.find("SCAN m") == std::string::npos);
+
+            const std::string priorLatestPlan = explainQueryPlanString(db, priorLatestSql);
+            INFO("priorLatest (" << phase << ") SQL:\n"
+                                 << priorLatestSql << "\nPlan:\n"
+                                 << priorLatestPlan);
+            CHECK(priorLatestPlan.find("idx_metadata_doc_key_value") != std::string::npos);
+            CHECK(priorLatestPlan.find("SCAN metadata") == std::string::npos);
+            CHECK(priorLatestPlan.find("SCAN m") == std::string::npos);
+
+            const std::string retentionPlan = explainQueryPlanString(db, retentionSql);
+            INFO("findOverCapVersionSeries (" << phase << ") SQL:\n"
+                                              << retentionSql << "\nPlan:\n"
+                                              << retentionPlan);
+            const bool usesCoveringKeyValueIndex =
+                retentionPlan.find("COVERING INDEX idx_metadata_key_value") != std::string::npos ||
+                retentionPlan.find("COVERING INDEX idx_metadata_aggregation_filtered") !=
+                    std::string::npos;
+            CHECK(usesCoveringKeyValueIndex);
+            CHECK(retentionPlan.find("SCAN metadata") == std::string::npos);
+            CHECK(retentionPlan.find("TEMP B-TREE") == std::string::npos);
+            return {};
+        });
+        REQUIRE(checkRes);
+    }
+}
+
+namespace {
+
+class TrackingMetadataRepository : public MetadataRepository {
+public:
+    explicit TrackingMetadataRepository(ConnectionPool& pool) : MetadataRepository(pool) {}
+
+    Result<std::vector<DocumentInfo>> queryDocuments(const DocumentQueryOptions& options) override {
+        ++queryDocumentsCalls;
+        if (options.fileName.has_value()) {
+            ++fileNameQueryCalls;
+        }
+        return MetadataRepository::queryDocuments(options);
+    }
+
+    Result<std::unordered_map<int64_t, std::unordered_map<std::string, MetadataValue>>>
+    getMetadataForDocuments(std::span<const int64_t> documentIds) override {
+        hydratedDocIds.insert(hydratedDocIds.end(), documentIds.begin(), documentIds.end());
+        return MetadataRepository::getMetadataForDocuments(documentIds);
+    }
+
+    void resetCounters() {
+        queryDocumentsCalls = 0;
+        fileNameQueryCalls = 0;
+        hydratedDocIds.clear();
+    }
+
+    std::size_t queryDocumentsCalls{0};
+    std::size_t fileNameQueryCalls{0};
+    std::vector<int64_t> hydratedDocIds;
+};
+
+} // namespace
+
+TEST_CASE_METHOD(VersioningFixture,
+                 "Retention SQL pushdown hydrates only over-cap series across 500 single-version "
+                 "documents",
+                 "[versioning][metadata][retention][catch2]") {
+    auto dbPath = (testDir / "retention_pushdown.db").string();
+    pool_ = std::make_shared<ConnectionPool>(dbPath);
+    REQUIRE(pool_->initialize());
+    auto repo = std::make_shared<TrackingMetadataRepository>(*pool_);
+    repo_ = repo;
+
+    // Seed 500 single-version documents (none should ever be hydrated during retention).
+    for (int i = 0; i < 500; ++i) {
+        const std::string path = "/single/doc_" + std::to_string(i) + ".txt";
+        auto doc = makeDocInfo(path, "single_hash_" + std::to_string(i),
+                               "doc_" + std::to_string(i) + ".txt");
+        auto id = repo->insertDocument(doc);
+        REQUIRE(id);
+        REQUIRE(repo->setMetadataBatch({
+            {id.value(), "series_key", MetadataValue(path)},
+            {id.value(), "version", MetadataValue(int64_t{1})},
+            {id.value(), "is_latest", MetadataValue(true)},
+        }));
+    }
+
+    // Seed 2 multi-version series with 3 versions each (6 docs total, 4 superseded).
+    std::unordered_set<int64_t> expectedSuperseded;
+    for (const std::string& seriesPath : {"/multi/alpha.txt", "/multi/beta.txt"}) {
+        for (int v = 1; v <= 3; ++v) {
+            auto doc =
+                makeDocInfo(seriesPath, seriesPath + "_hash_v" + std::to_string(v), "multi.txt");
+            auto id = repo->insertDocument(doc);
+            REQUIRE(id);
+            REQUIRE(repo->setMetadataBatch({
+                {id.value(), "series_key", MetadataValue(seriesPath)},
+                {id.value(), "version", MetadataValue(int64_t{v})},
+                {id.value(), "is_latest", MetadataValue(v == 3)},
+            }));
+            if (v < 3) {
+                expectedSuperseded.insert(id.value());
+            }
+        }
+    }
+
+    // When keepLatest=1, only the 2 over-cap series (6 docs) should be queried and hydrated.
+    repo->resetCounters();
+    auto candidates = selectVersionRetentionCandidates(*repo, {.keepLatest = 1});
+    REQUIRE(candidates);
+    REQUIRE(candidates.value().size() == 4);
+    for (const auto& c : candidates.value()) {
+        CHECK(expectedSuperseded.contains(c.document.id));
+    }
+    CHECK(repo->hydratedDocIds.size() == 6);
+    CHECK(repo->queryDocumentsCalls == 2);
+
+    // When keepLatest=3, zero series exceed cap: zero document queries and zero metadata
+    // hydrations.
+    repo->resetCounters();
+    auto none = selectVersionRetentionCandidates(*repo, {.keepLatest = 3});
+    REQUIRE(none);
+    CHECK(none.value().empty());
+    CHECK(repo->hydratedDocIds.empty());
+    CHECK(repo->queryDocumentsCalls == 0);
+}
+
+TEST_CASE_METHOD(VersioningFixture,
+                 "collectDocumentVersionHistory skips fileName query when lookup contains '/'",
+                 "[versioning][metadata][history][catch2]") {
+    auto dbPath = (testDir / "history_skip_filename.db").string();
+    pool_ = std::make_shared<ConnectionPool>(dbPath);
+    REQUIRE(pool_->initialize());
+    auto repo = std::make_shared<TrackingMetadataRepository>(*pool_);
+    repo_ = repo;
+
+    const std::string path = "/workspace/src/engine.cpp";
+    auto id1 = repo->insertDocument(makeDocInfo(path, "hist_hash_1", "engine.cpp"));
+    auto id2 = repo->insertDocument(makeDocInfo(path, "hist_hash_2", "engine.cpp"));
+    REQUIRE(id1);
+    REQUIRE(id2);
+    REQUIRE(repo->setMetadataBatch({
+        {id1.value(), "series_key", MetadataValue(path)},
+        {id1.value(), "version", MetadataValue(int64_t{1})},
+        {id1.value(), "is_latest", MetadataValue(false)},
+        {id2.value(), "series_key", MetadataValue(path)},
+        {id2.value(), "version", MetadataValue(int64_t{2})},
+        {id2.value(), "is_latest", MetadataValue(true)},
+    }));
+
+    repo->resetCounters();
+    auto byPath = collectDocumentVersionHistory(*repo, path);
+    REQUIRE(byPath);
+    REQUIRE(byPath.value().size() == 2);
+    CHECK(repo->fileNameQueryCalls == 0);
+
+    // Bare filename lookup still queries fileName and preserves parity.
+    repo->resetCounters();
+    auto byBareName = collectDocumentVersionHistory(*repo, "engine.cpp");
+    REQUIRE(byBareName);
+    REQUIRE(byBareName.value().size() == 2);
+    CHECK(repo->fileNameQueryCalls == 1);
 }

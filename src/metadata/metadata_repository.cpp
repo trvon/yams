@@ -1,5 +1,7 @@
+#include <sqlite3.h>
 #include <spdlog/spdlog.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -4338,45 +4340,157 @@ legacySnapshotEntries(const std::unordered_map<std::string, MetadataValue>& meta
 
 Result<std::vector<DocumentSnapshotEntry>>
 MetadataRepository::getDocumentSnapshots(int64_t documentId) {
-    return executeReadQuery<std::vector<DocumentSnapshotEntry>>(
-        [&](Database& db) -> Result<std::vector<DocumentSnapshotEntry>> {
-            std::map<std::string, std::int64_t> times; // ordered by snapshot id
+    const std::array<int64_t, 1> singleId{documentId};
+    auto batch = getDocumentSnapshotsBatch(singleId);
+    if (!batch) {
+        return batch.error();
+    }
+    auto it = batch.value().find(documentId);
+    if (it == batch.value().end()) {
+        return std::vector<DocumentSnapshotEntry>{};
+    }
+    return std::move(it->second);
+}
 
-            YAMS_TRY_UNWRAP(members,
-                            db.prepare("SELECT snapshot_id, snapshot_time FROM document_snapshots"
-                                       " WHERE document_id = ?"));
-            YAMS_TRY(members.bind(1, documentId));
-            while (true) {
-                YAMS_TRY_UNWRAP(hasRow, members.step());
-                if (!hasRow)
-                    break;
-                times[members.getString(0)] = members.getInt64(1);
+Result<std::unordered_map<int64_t, std::vector<DocumentSnapshotEntry>>>
+MetadataRepository::getDocumentSnapshotsBatch(std::span<const int64_t> documentIds) {
+    if (documentIds.empty()) {
+        return std::unordered_map<int64_t, std::vector<DocumentSnapshotEntry>>{};
+    }
+
+    std::vector<int64_t> uniqueIds(documentIds.begin(), documentIds.end());
+    std::sort(uniqueIds.begin(), uniqueIds.end());
+    uniqueIds.erase(std::unique(uniqueIds.begin(), uniqueIds.end()), uniqueIds.end());
+
+    return executeReadQuery<std::unordered_map<int64_t, std::vector<DocumentSnapshotEntry>>>(
+        [&uniqueIds](Database& db)
+            -> Result<std::unordered_map<int64_t, std::vector<DocumentSnapshotEntry>>> {
+            const int variableLimit =
+                sqlite3_limit(db.rawHandle(), SQLITE_LIMIT_VARIABLE_NUMBER, -1);
+            if (variableLimit < 1) {
+                return Error{ErrorCode::InvalidArgument,
+                             "SQLite variable limit cannot fit a document snapshot batch query"};
+            }
+            const auto batchSize =
+                std::min<std::size_t>(500, static_cast<std::size_t>(variableLimit));
+
+            std::unordered_map<int64_t, std::map<std::string, std::int64_t>> timesByDoc;
+            timesByDoc.reserve(uniqueIds.size());
+            for (const int64_t id : uniqueIds) {
+                timesByDoc.try_emplace(id);
             }
 
-            // Legacy keys the background backfill has not moved yet (idx_metadata_doc_key).
-            YAMS_TRY_UNWRAP(legacy, db.prepare(R"(
-                SELECT key, value FROM metadata
-                WHERE document_id = ?1 AND (key IN ('snapshot_id', 'snapshot_time')
-                    OR key GLOB 'snapshot_id:*' OR key GLOB 'snapshot_time:*')
-            )"));
-            YAMS_TRY(legacy.bind(1, documentId));
-            std::unordered_map<std::string, MetadataValue> legacyKeys;
-            while (true) {
-                YAMS_TRY_UNWRAP(hasRow, legacy.step());
-                if (!hasRow)
-                    break;
-                legacyKeys.emplace(legacy.getString(0), MetadataValue(legacy.getString(1)));
-            }
-            for (auto& entry : legacySnapshotEntries(legacyKeys)) {
-                times.try_emplace(std::move(entry.snapshotId), entry.snapshotTimeMicros);
+            auto runChunkQuery = [&](const std::string& sql, std::size_t count,
+                                     auto&& onStatement) -> Result<void> {
+                if (count == 1) {
+                    YAMS_TRY_UNWRAP(stmt, db.prepareCached(sql));
+                    return onStatement(*stmt);
+                }
+                YAMS_TRY_UNWRAP(stmt, db.prepare(sql));
+                return onStatement(stmt);
+            };
+
+            for (std::size_t offset = 0; offset < uniqueIds.size(); offset += batchSize) {
+                const auto count = std::min(batchSize, uniqueIds.size() - offset);
+                std::string inList;
+                inList.reserve(count * 2);
+                for (std::size_t i = 0; i < count; ++i) {
+                    if (i > 0) {
+                        inList += ',';
+                    }
+                    inList += '?';
+                }
+
+                const std::string membersSql =
+                    "SELECT document_id, snapshot_id, snapshot_time FROM document_snapshots "
+                    "WHERE document_id IN (" +
+                    inList + ")";
+                YAMS_TRY(runChunkQuery(membersSql, count, [&](Statement& members) -> Result<void> {
+                    for (std::size_t i = 0; i < count; ++i) {
+                        YAMS_TRY(members.bind(static_cast<int>(i + 1), uniqueIds[offset + i]));
+                    }
+                    while (true) {
+                        YAMS_TRY_UNWRAP(hasRow, members.step());
+                        if (!hasRow) {
+                            break;
+                        }
+                        timesByDoc[members.getInt64(0)][members.getString(1)] = members.getInt64(2);
+                    }
+                    return {};
+                }));
+
+                // Legacy keys the background backfill has not moved yet
+                // (idx_metadata_doc_key_value / idx_metadata_doc_key).
+                const std::string legacySql =
+                    "SELECT document_id, key, value FROM metadata "
+                    "WHERE document_id IN (" +
+                    inList +
+                    ") AND (key IN ('snapshot_id', 'snapshot_time')"
+                    " OR key GLOB 'snapshot_id:*' OR key GLOB 'snapshot_time:*')";
+                std::unordered_map<int64_t, std::unordered_map<std::string, MetadataValue>>
+                    legacyKeysByDoc;
+                YAMS_TRY(runChunkQuery(legacySql, count, [&](Statement& legacy) -> Result<void> {
+                    for (std::size_t i = 0; i < count; ++i) {
+                        YAMS_TRY(legacy.bind(static_cast<int>(i + 1), uniqueIds[offset + i]));
+                    }
+                    while (true) {
+                        YAMS_TRY_UNWRAP(hasRow, legacy.step());
+                        if (!hasRow) {
+                            break;
+                        }
+                        legacyKeysByDoc[legacy.getInt64(0)].emplace(
+                            legacy.getString(1), MetadataValue(legacy.getString(2)));
+                    }
+                    return {};
+                }));
+                for (const auto& [docId, legacyKeys] : legacyKeysByDoc) {
+                    auto& times = timesByDoc[docId];
+                    for (auto& entry : legacySnapshotEntries(legacyKeys)) {
+                        times.try_emplace(std::move(entry.snapshotId), entry.snapshotTimeMicros);
+                    }
+                }
             }
 
-            std::vector<DocumentSnapshotEntry> out;
-            out.reserve(times.size());
-            for (auto& [id, micros] : times) {
-                out.push_back({.snapshotId = id, .snapshotTimeMicros = micros});
+            std::unordered_map<int64_t, std::vector<DocumentSnapshotEntry>> out;
+            out.reserve(timesByDoc.size());
+            for (auto& [docId, times] : timesByDoc) {
+                std::vector<DocumentSnapshotEntry> entries;
+                entries.reserve(times.size());
+                for (const auto& [snapId, micros] : times) {
+                    entries.push_back({.snapshotId = snapId, .snapshotTimeMicros = micros});
+                }
+                out.emplace(docId, std::move(entries));
             }
             return out;
+        });
+}
+
+Result<std::vector<std::string>>
+MetadataRepository::findOverCapVersionSeries(std::size_t keepLatest) {
+    if (keepLatest == 0) {
+        return Error{ErrorCode::InvalidArgument, "keepLatest must be at least one"};
+    }
+    return executeReadQuery<std::vector<std::string>>(
+        [keepLatest](Database& db) -> Result<std::vector<std::string>> {
+            static constexpr const char* kSql = "SELECT value FROM metadata "
+                                                "WHERE key = 'series_key' "
+                                                "GROUP BY value "
+                                                "HAVING value != '' AND COUNT(*) > ?";
+            YAMS_TRY_UNWRAP(stmt, db.prepareCached(kSql));
+            const auto clampedKeepLatest = std::min<std::size_t>(
+                keepLatest, static_cast<std::size_t>(std::numeric_limits<int64_t>::max()));
+            YAMS_TRY(stmt->bind(1, static_cast<int64_t>(clampedKeepLatest)));
+            std::vector<std::string> seriesKeys;
+            while (true) {
+                YAMS_TRY_UNWRAP(hasRow, stmt->step());
+                if (!hasRow) {
+                    break;
+                }
+                if (!stmt->isNull(0)) {
+                    seriesKeys.push_back(stmt->getString(0));
+                }
+            }
+            return seriesKeys;
         });
 }
 
@@ -4613,89 +4727,95 @@ MetadataRepository::batchGetSnapshotInfo(const std::vector<std::string>& snapsho
 
     return executeReadQuery<std::unordered_map<std::string, SnapshotInfo>>(
         [&snapshotIds](Database& db) -> Result<std::unordered_map<std::string, SnapshotInfo>> {
+            const int variableLimit =
+                sqlite3_limit(db.rawHandle(), SQLITE_LIMIT_VARIABLE_NUMBER, -1);
+            if (variableLimit < 1) {
+                return Error{ErrorCode::InvalidArgument,
+                             "SQLite variable limit cannot fit a snapshot info batch query"};
+            }
+            std::vector<std::string> uniqueIds = snapshotIds;
+            std::sort(uniqueIds.begin(), uniqueIds.end());
+            uniqueIds.erase(std::unique(uniqueIds.begin(), uniqueIds.end()), uniqueIds.end());
+            const auto batchSize =
+                std::min<std::size_t>(500, static_cast<std::size_t>(variableLimit));
+
+            std::unordered_map<std::string, SnapshotInfo> results;
+            results.reserve(uniqueIds.size());
+
             // Members of each requested snapshot: document_snapshots rows, legacy
             // snapshot_id:<id> keys not yet moved, and the latest snapshot_id key. Each source
             // is looked up by id through an index. Label and git commit come from
             // tree_snapshots, falling back to the members' metadata.
-            std::string values;
-            values.reserve(snapshotIds.size() * 4);
-            for (size_t i = 0; i < snapshotIds.size(); ++i) {
-                values += i > 0 ? ",(?)" : "(?)";
-            }
-            std::string sql = R"(
-                WITH ids(snapshot_id) AS (VALUES )" +
-                              values + R"(),
-                member(document_id, snapshot_id) AS (
-                    SELECT ds.document_id, ds.snapshot_id
-                    FROM document_snapshots ds JOIN ids ON ds.snapshot_id = ids.snapshot_id
-                    UNION
-                    SELECT m.document_id, ids.snapshot_id
-                    FROM ids JOIN metadata m ON m.key = 'snapshot_id:' || ids.snapshot_id
-                    UNION
-                    SELECT m.document_id, ids.snapshot_id
-                    FROM ids JOIN metadata m ON m.key = 'snapshot_id' AND m.value = ids.snapshot_id
-                )
-                SELECT
-                    member.snapshot_id,
-                    COUNT(DISTINCT d.id) AS file_count,
-                    MIN(d.indexed_time) AS created_time,
-                    COALESCE(
-                        (SELECT ts.snapshot_label FROM tree_snapshots ts
-                         WHERE ts.snapshot_id = member.snapshot_id),
-                        MAX(CASE WHEN m2.key = 'snapshot_label' THEN m2.value END)) AS label,
-                    COALESCE(
-                        (SELECT ts.git_commit FROM tree_snapshots ts
-                         WHERE ts.snapshot_id = member.snapshot_id),
-                        MAX(CASE WHEN m2.key = 'git_commit' THEN m2.value END)) AS git_commit,
-                    GROUP_CONCAT(DISTINCT SUBSTR(d.file_path, 1,
-                                 INSTR(d.file_path || '/', '/') - 1)) AS root_dirs
-                FROM member
-                JOIN documents d ON d.id = member.document_id
-                LEFT JOIN metadata m2
-                    ON d.id = m2.document_id AND m2.key IN ('snapshot_label', 'git_commit')
-                GROUP BY member.snapshot_id
-            )";
+            for (std::size_t offset = 0; offset < uniqueIds.size(); offset += batchSize) {
+                const auto count = std::min(batchSize, uniqueIds.size() - offset);
+                std::string values;
+                values.reserve(count * 4);
+                for (size_t i = 0; i < count; ++i) {
+                    values += i > 0 ? ",(?)" : "(?)";
+                }
+                std::string sql = R"(
+                    WITH ids(snapshot_id) AS (VALUES )" +
+                                  values + R"(),
+                    member(document_id, snapshot_id) AS (
+                        SELECT ds.document_id, ds.snapshot_id
+                        FROM document_snapshots ds JOIN ids ON ds.snapshot_id = ids.snapshot_id
+                        UNION
+                        SELECT m.document_id, ids.snapshot_id
+                        FROM ids JOIN metadata m ON m.key = 'snapshot_id:' || ids.snapshot_id
+                        UNION
+                        SELECT m.document_id, ids.snapshot_id
+                        FROM ids JOIN metadata m ON m.key = 'snapshot_id' AND m.value = ids.snapshot_id
+                    )
+                    SELECT
+                        member.snapshot_id,
+                        COUNT(DISTINCT d.id) AS file_count,
+                        MIN(d.indexed_time) AS created_time,
+                        COALESCE(
+                            (SELECT ts.snapshot_label FROM tree_snapshots ts
+                             WHERE ts.snapshot_id = member.snapshot_id),
+                            MAX(CASE WHEN m2.key = 'snapshot_label' THEN m2.value END)) AS label,
+                        COALESCE(
+                            (SELECT ts.git_commit FROM tree_snapshots ts
+                             WHERE ts.snapshot_id = member.snapshot_id),
+                            MAX(CASE WHEN m2.key = 'git_commit' THEN m2.value END)) AS git_commit,
+                        GROUP_CONCAT(DISTINCT SUBSTR(d.file_path, 1,
+                                     INSTR(d.file_path || '/', '/') - 1)) AS root_dirs
+                    FROM member
+                    JOIN documents d ON d.id = member.document_id
+                    LEFT JOIN metadata m2
+                        ON d.id = m2.document_id AND m2.key IN ('snapshot_label', 'git_commit')
+                    GROUP BY member.snapshot_id
+                )";
 
-            auto stmtResult = db.prepare(sql);
-            if (!stmtResult)
-                return stmtResult.error();
-
-            Statement stmt = std::move(stmtResult).value();
-
-            // Bind all snapshot IDs
-            int paramIndex = 1;
-            for (const auto& snapshotId : snapshotIds) {
-                auto bindResult = stmt.bind(paramIndex++, snapshotId);
-                if (!bindResult)
-                    return bindResult.error();
-            }
-
-            std::unordered_map<std::string, SnapshotInfo> results;
-            results.reserve(snapshotIds.size());
-
-            while (true) {
-                auto stepResult = stmt.step();
-                if (!stepResult)
-                    return stepResult.error();
-                if (!stepResult.value())
-                    break;
-
-                SnapshotInfo info;
-                std::string snapshotId = stmt.getString(0);
-                info.fileCount = stmt.getInt64(1);
-                info.createdTime = stmt.isNull(2) ? 0 : stmt.getInt64(2);
-                info.label = stmt.isNull(3) ? "" : stmt.getString(3);
-                info.gitCommit = stmt.isNull(4) ? "" : stmt.getString(4);
-
-                // Derive directory path from root dirs
-                if (!stmt.isNull(5)) {
-                    std::string roots = stmt.getString(5);
-                    auto commaPos = roots.find(',');
-                    info.directoryPath =
-                        commaPos != std::string::npos ? roots.substr(0, commaPos) : roots;
+                YAMS_TRY_UNWRAP(stmt, db.prepare(sql));
+                for (std::size_t i = 0; i < count; ++i) {
+                    YAMS_TRY(stmt.bind(static_cast<int>(i + 1), uniqueIds[offset + i]));
                 }
 
-                results[snapshotId] = std::move(info);
+                while (true) {
+                    auto stepResult = stmt.step();
+                    if (!stepResult)
+                        return stepResult.error();
+                    if (!stepResult.value())
+                        break;
+
+                    SnapshotInfo info;
+                    std::string snapshotId = stmt.getString(0);
+                    info.fileCount = stmt.getInt64(1);
+                    info.createdTime = stmt.isNull(2) ? 0 : stmt.getInt64(2);
+                    info.label = stmt.isNull(3) ? "" : stmt.getString(3);
+                    info.gitCommit = stmt.isNull(4) ? "" : stmt.getString(4);
+
+                    // Derive directory path from root dirs
+                    if (!stmt.isNull(5)) {
+                        std::string roots = stmt.getString(5);
+                        auto commaPos = roots.find(',');
+                        info.directoryPath =
+                            commaPos != std::string::npos ? roots.substr(0, commaPos) : roots;
+                    }
+
+                    results[snapshotId] = std::move(info);
+                }
             }
 
             return results;

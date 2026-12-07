@@ -978,24 +978,91 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
             bool pathSeriesInitialized = false;
 
             if (initializePathSeriesInTransaction) {
+                static constexpr const char* kMaxPriorVersionIndexedSql =
+                    "WITH series_docs(doc_id) AS ("
+                    "  SELECT id FROM documents WHERE file_path = ?"
+                    "  UNION"
+                    "  SELECT document_id FROM metadata WHERE key = 'series_key' AND value = ?"
+                    ") "
+                    "SELECT COALESCE(MAX(CAST(m.value AS INTEGER)), 0) "
+                    "FROM series_docs "
+                    "CROSS JOIN metadata m INDEXED BY idx_metadata_doc_key_value "
+                    "  ON m.document_id = series_docs.doc_id "
+                    " AND m.key = 'version' "
+                    "WHERE series_docs.doc_id != ?";
+                static constexpr const char* kMaxPriorVersionFallbackSql =
+                    "WITH series_docs(doc_id) AS ("
+                    "  SELECT id FROM documents WHERE file_path = ?"
+                    "  UNION"
+                    "  SELECT document_id FROM metadata WHERE key = 'series_key' AND value = ?"
+                    ") "
+                    "SELECT COALESCE(MAX(CAST(m.value AS INTEGER)), 0) "
+                    "FROM series_docs "
+                    "CROSS JOIN metadata m "
+                    "  ON m.document_id = series_docs.doc_id "
+                    " AND m.key = 'version' "
+                    "WHERE series_docs.doc_id != ?";
+                static constexpr const char* kPriorLatestIndexedSql =
+                    "WITH series_docs(doc_id) AS ("
+                    "  SELECT id FROM documents WHERE file_path = ?"
+                    "  UNION"
+                    "  SELECT document_id FROM metadata WHERE key = 'series_key' AND value = ?"
+                    ") "
+                    "SELECT m.document_id "
+                    "FROM series_docs "
+                    "CROSS JOIN metadata m INDEXED BY idx_metadata_doc_key_value "
+                    "  ON m.document_id = series_docs.doc_id "
+                    " AND m.key = 'is_latest' "
+                    " AND m.value IN ('1', 'true') "
+                    "WHERE series_docs.doc_id != ?";
+                static constexpr const char* kPriorLatestFallbackSql =
+                    "WITH series_docs(doc_id) AS ("
+                    "  SELECT id FROM documents WHERE file_path = ?"
+                    "  UNION"
+                    "  SELECT document_id FROM metadata WHERE key = 'series_key' AND value = ?"
+                    ") "
+                    "SELECT m.document_id "
+                    "FROM series_docs "
+                    "CROSS JOIN metadata m "
+                    "  ON m.document_id = series_docs.doc_id "
+                    " AND m.key = 'is_latest' "
+                    " AND m.value IN ('1', 'true') "
+                    "WHERE series_docs.doc_id != ?";
+
+                auto prepareSeriesQuery = [&](const char* indexedSql, const char* fallbackSql) {
+                    auto stmt = db.prepareCached(indexedSql);
+                    if (!stmt) {
+                        stmt = db.prepareCached(fallbackSql);
+                    }
+                    return stmt;
+                };
+
+                auto collectPriorLatestUpdates = [&]() -> Result<void> {
+                    YAMS_TRY_UNWRAP(priorStmt, prepareSeriesQuery(kPriorLatestIndexedSql,
+                                                                  kPriorLatestFallbackSql));
+                    YAMS_TRY(priorStmt->reset());
+                    YAMS_TRY(priorStmt->clearBindings());
+                    YAMS_TRY(priorStmt->bindAll(info.filePath, info.filePath, docId));
+                    while (true) {
+                        YAMS_TRY_UNWRAP(hasPrior, priorStmt->step());
+                        if (!hasPrior) {
+                            break;
+                        }
+                        priorLatestUpdates.emplace_back(priorStmt->getInt64(0), "is_latest",
+                                                        MetadataValue(false));
+                    }
+                    return {};
+                };
+
                 if (docIsCanonical && !isIdenticalHeadReadd) {
                     int64_t maxPriorVersion = knownHead.exists ? knownHead.revision : int64_t{0};
                     {
-                        YAMS_TRY_UNWRAP(
-                            maxVerStmt,
-                            db.prepareCached(
-                                "SELECT COALESCE(MAX(CAST(m.value AS INTEGER)), 0) "
-                                "FROM metadata m "
-                                "WHERE m.key = 'version' AND m.document_id != ? AND ("
-                                "  m.document_id IN (SELECT id FROM documents WHERE file_path = ?) "
-                                "  OR m.document_id IN ("
-                                "    SELECT document_id FROM metadata "
-                                "    WHERE key = 'series_key' AND value = ?"
-                                "  )"
-                                ")"));
+                        YAMS_TRY_UNWRAP(maxVerStmt,
+                                        prepareSeriesQuery(kMaxPriorVersionIndexedSql,
+                                                           kMaxPriorVersionFallbackSql));
                         YAMS_TRY(maxVerStmt->reset());
                         YAMS_TRY(maxVerStmt->clearBindings());
-                        YAMS_TRY(maxVerStmt->bindAll(docId, info.filePath, info.filePath));
+                        YAMS_TRY(maxVerStmt->bindAll(info.filePath, info.filePath, docId));
                         YAMS_TRY_UNWRAP(hasMax, maxVerStmt->step());
                         if (hasMax && !maxVerStmt->isNull(0)) {
                             maxPriorVersion = std::max(maxPriorVersion, maxVerStmt->getInt64(0));
@@ -1007,32 +1074,7 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
                         knownHead.revision = maxPriorVersion;
                     }
 
-                    {
-                        YAMS_TRY_UNWRAP(
-                            priorStmt,
-                            db.prepareCached(
-                                "SELECT DISTINCT m.document_id FROM metadata m "
-                                "WHERE m.key = 'is_latest' AND m.value IN ('1', 'true') "
-                                "  AND m.document_id != ? AND ("
-                                "    m.document_id IN (SELECT id FROM documents WHERE file_path = "
-                                "?) "
-                                "    OR m.document_id IN ("
-                                "      SELECT document_id FROM metadata "
-                                "      WHERE key = 'series_key' AND value = ?"
-                                "    )"
-                                "  )"));
-                        YAMS_TRY(priorStmt->reset());
-                        YAMS_TRY(priorStmt->clearBindings());
-                        YAMS_TRY(priorStmt->bindAll(docId, info.filePath, info.filePath));
-                        while (true) {
-                            YAMS_TRY_UNWRAP(hasPrior, priorStmt->step());
-                            if (!hasPrior) {
-                                break;
-                            }
-                            priorLatestUpdates.emplace_back(priorStmt->getInt64(0), "is_latest",
-                                                            MetadataValue(false));
-                        }
-                    }
+                    YAMS_TRY(collectPriorLatestUpdates());
 
                     metadataWrites.emplace_back(0, "version", MetadataValue(newVersion));
                     metadataWrites.emplace_back(0, "is_latest", MetadataValue(true));
@@ -1044,29 +1086,7 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
                     // Alias write (overwrite or post-retirement re-creation): clear is_latest on
                     // any prior canonical row of this series, without touching the shared
                     // canonical row's own series metadata.
-                    YAMS_TRY_UNWRAP(
-                        priorStmt,
-                        db.prepareCached(
-                            "SELECT DISTINCT m.document_id FROM metadata m "
-                            "WHERE m.key = 'is_latest' AND m.value IN ('1', 'true') "
-                            "  AND m.document_id != ? AND ("
-                            "    m.document_id IN (SELECT id FROM documents WHERE file_path = ?) "
-                            "    OR m.document_id IN ("
-                            "      SELECT document_id FROM metadata "
-                            "      WHERE key = 'series_key' AND value = ?"
-                            "    )"
-                            "  )"));
-                    YAMS_TRY(priorStmt->reset());
-                    YAMS_TRY(priorStmt->clearBindings());
-                    YAMS_TRY(priorStmt->bindAll(docId, info.filePath, info.filePath));
-                    while (true) {
-                        YAMS_TRY_UNWRAP(hasPrior, priorStmt->step());
-                        if (!hasPrior) {
-                            break;
-                        }
-                        priorLatestUpdates.emplace_back(priorStmt->getInt64(0), "is_latest",
-                                                        MetadataValue(false));
-                    }
+                    YAMS_TRY(collectPriorLatestUpdates());
                 }
             }
             const auto dedupedMetadataWrites =

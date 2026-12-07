@@ -426,7 +426,8 @@ std::vector<Migration> YamsMetadataMigrations::getAllMigrations() {
             addDocumentExpiresAtColumn(),
             addDocumentPathHeadsSortIndexes(),
             convertDocumentsFtsToContentless(),
-            addCompressedDocumentContentColumns()};
+            addCompressedDocumentContentColumns(),
+            addMetadataDocKeyValueIndex()};
 }
 
 Migration YamsMetadataMigrations::createInitialSchema() {
@@ -4342,6 +4343,22 @@ Migration YamsMetadataMigrations::addCompressedDocumentContentColumns() {
         return {};
     };
 
+    return m;
+}
+
+Migration YamsMetadataMigrations::addMetadataDocKeyValueIndex() {
+    Migration m;
+    m.version = 53;
+    m.name = "Add covering index on metadata(document_id, key, value)";
+    m.created = std::chrono::system_clock::now();
+    m.wrapInTransaction = true;
+    m.upSQL = R"(
+        CREATE INDEX IF NOT EXISTS idx_metadata_doc_key_value
+            ON metadata(document_id, key, value);
+    )";
+    m.downSQL = R"(
+        DROP INDEX IF EXISTS idx_metadata_doc_key_value;
+    )";
     return m;
 }
 

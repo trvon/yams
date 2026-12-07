@@ -534,6 +534,31 @@ public:
         return Error{ErrorCode::NotImplemented, "getDocumentSnapshots"};
     }
 
+    /// Batch variant of getDocumentSnapshots across multiple document IDs (replaces N+1 queries).
+    virtual Result<std::unordered_map<int64_t, std::vector<DocumentSnapshotEntry>>>
+    getDocumentSnapshotsBatch(std::span<const int64_t> documentIds) {
+        std::unordered_map<int64_t, std::vector<DocumentSnapshotEntry>> out;
+        out.reserve(documentIds.size());
+        for (const int64_t id : documentIds) {
+            if (out.contains(id)) {
+                continue;
+            }
+            auto single = getDocumentSnapshots(id);
+            if (!single) {
+                return single.error();
+            }
+            out.emplace(id, std::move(single).value());
+        }
+        return out;
+    }
+
+    /// Returns series_key values whose version count exceeds keepLatest using covering index
+    /// idx_metadata_key_value without scanning documents.
+    virtual Result<std::vector<std::string>> findOverCapVersionSeries(std::size_t keepLatest) {
+        (void)keepLatest;
+        return Error{ErrorCode::NotImplemented, "findOverCapVersionSeries"};
+    }
+
     /// Move up to maxSnapshots legacy snapshot_id:<id>/snapshot_time:<id> metadata pairs into
     /// document_snapshots and delete them. Returns how many were moved; 0 means none remain.
     virtual Result<std::size_t> migrateLegacySnapshotKeys(std::size_t maxSnapshots) {
@@ -973,6 +998,9 @@ public:
     Result<std::vector<DocumentInfo>>
     findDocumentsBySnapshotLabel(const std::string& snapshotLabel) override;
     Result<std::vector<DocumentSnapshotEntry>> getDocumentSnapshots(int64_t documentId) override;
+    Result<std::unordered_map<int64_t, std::vector<DocumentSnapshotEntry>>>
+    getDocumentSnapshotsBatch(std::span<const int64_t> documentIds) override;
+    Result<std::vector<std::string>> findOverCapVersionSeries(std::size_t keepLatest) override;
     Result<std::size_t> migrateLegacySnapshotKeys(std::size_t maxSnapshots) override;
 
     Result<std::optional<DocumentInfo>> findDocumentByExactPath(const std::string& path) override;
@@ -1251,6 +1279,10 @@ public:
     Result<void> retireDocumentPath(const std::string& path);
     Result<std::optional<int64_t>> getPathHeadRevision(const std::string& path);
     Result<std::vector<DocumentInfo>> getDocumentPathReferences(int64_t documentId);
+    /// Batch version of getDocumentPathReferences emptiness check: returns the subset of
+    /// `documentIds` that still have at least one live path reference.
+    Result<std::unordered_set<int64_t>>
+    getReferencedDocumentIds(std::span<const int64_t> documentIds);
     Result<std::optional<std::unordered_map<std::string, MetadataValue>>>
     getDocumentPathMetadata(const std::string& path, int64_t documentId);
     Result<std::vector<std::optional<std::unordered_map<std::string, MetadataValue>>>>
