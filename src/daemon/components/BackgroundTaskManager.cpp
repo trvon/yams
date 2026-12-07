@@ -17,6 +17,7 @@
 #include <yams/daemon/components/TuningSnapshot.h>
 #include <yams/extraction/extraction_util.h>
 #include <yams/metadata/knowledge_graph_store.h>
+#include <yams/metadata/versioning_util.h>
 #include <yams/profiling.h>
 
 #include <boost/asio/awaitable.hpp>
@@ -813,60 +814,11 @@ void BackgroundTaskManager::launchDocumentRetentionTask() {
                 }
 
                 while (!stopFlag->load(std::memory_order_acquire)) {
-                    if (!periodicMaintenanceAdmitted()) {
-                        spdlog::debug("[DocumentRetention] Deferred by ResourceGovernor");
-                    } else {
-                        auto documentService =
-                            app::services::makeDocumentService(self->getAppContext());
-                        constexpr std::size_t kRetentionBatchSize = 8;
-                        std::size_t totalDeleted = 0;
-                        while (!stopFlag->load(std::memory_order_acquire)) {
-                            if (!periodicMaintenanceAdmitted()) {
-                                spdlog::debug("[DocumentRetention] Deferred by ResourceGovernor "
-                                              "after {} deletion(s)",
-                                              totalDeleted);
-                                break;
-                            }
-                            std::size_t batchDeleted = 0;
-                            {
-                                YAMS_ZONE_SCOPED_N("BackgroundTask::documentRetention");
-                                auto result = documentService->pruneVersions(
-                                    {.keepLatest = keepLatest,
-                                     .seriesKey = std::nullopt,
-                                     .dryRun = false,
-                                     .maxDeletions = kRetentionBatchSize,
-                                     .batchSize = kRetentionBatchSize,
-                                     .shouldContinue = [&stopFlag]() {
-                                         return !stopFlag->load(std::memory_order_acquire) &&
-                                                periodicMaintenanceAdmitted();
-                                     }});
-                                if (!result) {
-                                    spdlog::warn("[DocumentRetention] prune failed: {}",
-                                                 result.error().message);
-                                    break;
-                                }
-                                if (!result.value().errors.empty()) {
-                                    spdlog::warn("[DocumentRetention] prune batch reported {} "
-                                                 "error(s) (deleted={})",
-                                                 result.value().errors.size(),
-                                                 result.value().deleted.size());
-                                }
-                                batchDeleted = result.value().deleted.size();
-                            }
-                            totalDeleted += batchDeleted;
-                            if (batchDeleted < kRetentionBatchSize) {
-                                break;
-                            }
-                            try {
-                                co_await boost::asio::post(executor, boost::asio::use_awaitable);
-                            } catch (const boost::system::system_error&) {
-                                break;
-                            }
-                        }
-                        if (totalDeleted > 0) {
-                            spdlog::info("[DocumentRetention] pruned {} superseded version(s)",
-                                         totalDeleted);
-                        }
+                    const auto totalDeleted = co_await runDocumentRetentionTick(
+                        self->getAppContext(), keepLatest, executor, *stopFlag);
+                    if (totalDeleted > 0) {
+                        spdlog::info("[DocumentRetention] pruned {} superseded version(s)",
+                                     totalDeleted);
                     }
                     if (!co_await coWaitForDelay(timer, interval)) {
                         break;
@@ -896,6 +848,118 @@ bool BackgroundTaskManager::periodicMaintenanceAdmitted(DeferrableWork kind) noe
         return false;
     }
     return governor.admitDeferrable(kind);
+}
+
+boost::asio::awaitable<std::size_t> BackgroundTaskManager::runDocumentRetentionTick(
+    const yams::app::services::AppContext& appCtx, std::size_t keepLatest,
+    const boost::asio::any_io_executor& executor, const std::atomic<bool>& stopFlag,
+    std::function<bool()> admitBatch, std::size_t batchSize, std::size_t maxCandidatesPerTick) {
+    if (!appCtx.store || !appCtx.metadataRepo || stopFlag.load(std::memory_order_acquire)) {
+        co_return 0;
+    }
+    if (!admitBatch) {
+        admitBatch = []() { return periodicMaintenanceAdmitted(); };
+    }
+
+    // Consume admission once for the tick and reuse it for batch 0 so a ResourceGovernor
+    // starvation-guard forced run is not rejected by an immediate second check.
+    if (!admitBatch()) {
+        spdlog::debug("[DocumentRetention] Deferred by ResourceGovernor");
+        co_return 0;
+    }
+
+    const std::size_t effectiveBatchSize = std::max<std::size_t>(batchSize, 1);
+    const std::size_t effectiveMaxCandidates = std::max<std::size_t>(maxCandidatesPerTick, 1);
+
+    auto candidatesRes = metadata::selectVersionRetentionCandidates(
+        *appCtx.metadataRepo, {.keepLatest = keepLatest,
+                               .seriesKey = std::nullopt,
+                               .maxCandidates = effectiveMaxCandidates});
+    if (!candidatesRes) {
+        spdlog::warn("[DocumentRetention] candidate selection failed: {}",
+                     candidatesRes.error().message);
+        co_return 0;
+    }
+    const auto& candidates = candidatesRes.value();
+    if (candidates.empty()) {
+        co_return 0;
+    }
+
+    auto documentService = app::services::makeDocumentService(appCtx);
+    const bool checkPathRefs = appCtx.metadataRepo->supportsDocumentPaths();
+    std::size_t totalDeleted = 0;
+
+    for (std::size_t offset = 0, batchIndex = 0; offset < candidates.size();
+         offset += effectiveBatchSize, ++batchIndex) {
+        if (stopFlag.load(std::memory_order_acquire)) {
+            break;
+        }
+        if (batchIndex > 0) {
+            try {
+                co_await boost::asio::post(executor, boost::asio::use_awaitable);
+            } catch (const boost::system::system_error&) {
+                break;
+            }
+            if (stopFlag.load(std::memory_order_acquire)) {
+                break;
+            }
+            if (!admitBatch()) {
+                spdlog::debug("[DocumentRetention] Deferred by ResourceGovernor after {} "
+                              "deletion(s)",
+                              totalDeleted);
+                break;
+            }
+        }
+
+        const std::size_t sliceEnd = std::min(offset + effectiveBatchSize, candidates.size());
+        std::unordered_set<int64_t> referencedIds;
+        if (checkPathRefs) {
+            std::vector<int64_t> sliceIds;
+            sliceIds.reserve(sliceEnd - offset);
+            for (std::size_t i = offset; i < sliceEnd; ++i) {
+                sliceIds.push_back(candidates[i].document.id);
+            }
+            auto referencedRes = appCtx.metadataRepo->getReferencedDocumentIds(sliceIds);
+            if (!referencedRes) {
+                spdlog::warn("[DocumentRetention] live-path reference check failed: {}",
+                             referencedRes.error().message);
+                break;
+            }
+            referencedIds = std::move(referencedRes).value();
+        }
+
+        YAMS_ZONE_SCOPED_N("BackgroundTask::documentRetention");
+        std::size_t batchErrors = 0;
+        std::size_t batchDeleted = 0;
+        for (std::size_t i = offset; i < sliceEnd; ++i) {
+            if (stopFlag.load(std::memory_order_acquire)) {
+                break;
+            }
+            const auto& candidate = candidates[i];
+            if (!referencedIds.empty() && referencedIds.contains(candidate.document.id)) {
+                continue;
+            }
+            app::services::DeleteByNameRequest deleteReq;
+            deleteReq.hash = candidate.document.sha256Hash;
+            deleteReq.dryRun = false;
+            deleteReq.force = true;
+            auto delRes = documentService->deleteByName(deleteReq);
+            if (!delRes) {
+                spdlog::warn("[DocumentRetention] prune delete failed for {}: {}",
+                             candidate.document.sha256Hash, delRes.error().message);
+                ++batchErrors;
+                continue;
+            }
+            batchDeleted += delRes.value().deleted.size();
+            batchErrors += delRes.value().errors.size();
+        }
+        if (batchErrors > 0) {
+            spdlog::warn("[DocumentRetention] prune batch reported {} error(s) (deleted={})",
+                         batchErrors, batchDeleted);
+        }
+        totalDeleted += batchDeleted;
+    }
+    co_return totalDeleted;
 }
 
 void BackgroundTaskManager::launchAutoRepairTask() {

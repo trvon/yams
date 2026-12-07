@@ -950,3 +950,45 @@ TEST_CASE_METHOD(VersioningFixture,
     REQUIRE(byBareName.value().size() == 2);
     CHECK(repo->fileNameQueryCalls == 1);
 }
+
+TEST_CASE_METHOD(VersioningFixture,
+                 "Bounded retention selection caps SQL series lookup and stops series hydration "
+                 "early",
+                 "[versioning][metadata][retention][catch2]") {
+    auto dbPath = (testDir / "retention_bounded.db").string();
+    pool_ = std::make_shared<ConnectionPool>(dbPath);
+    REQUIRE(pool_->initialize());
+    auto repo = std::make_shared<TrackingMetadataRepository>(*pool_);
+    repo_ = repo;
+
+    // Seed 10 over-cap series with 5 versions each (40 superseded candidates when keepLatest=1).
+    for (int s = 0; s < 10; ++s) {
+        const std::string seriesPath = "/bounded/series_" + std::to_string(s) + ".txt";
+        for (int v = 1; v <= 5; ++v) {
+            auto doc =
+                makeDocInfo(seriesPath, "bounded_" + std::to_string(s) + "_v" + std::to_string(v),
+                            "series_" + std::to_string(s) + ".txt");
+            auto id = repo->insertDocument(doc);
+            REQUIRE(id);
+            REQUIRE(repo->setMetadataBatch({
+                {id.value(), "series_key", MetadataValue(seriesPath)},
+                {id.value(), "version", MetadataValue(int64_t{v})},
+                {id.value(), "is_latest", MetadataValue(v == 5)},
+            }));
+        }
+    }
+
+    // 1. SQL LIMIT caps over-cap series returned directly by findOverCapVersionSeries.
+    auto limitedSeries = repo->findOverCapVersionSeries(1, 3);
+    REQUIRE(limitedSeries);
+    CHECK(limitedSeries.value().size() == 3);
+
+    // 2. Requesting maxCandidates=6 stops hydrating after 2 series (4 + 4 >= 6) instead of
+    //    querying all 10 over-cap series.
+    repo->resetCounters();
+    auto bounded = selectVersionRetentionCandidates(*repo, {.keepLatest = 1, .maxCandidates = 6});
+    REQUIRE(bounded);
+    CHECK(bounded.value().size() == 6);
+    CHECK(repo->queryDocumentsCalls == 2);
+    CHECK(repo->hydratedDocIds.size() == 10);
+}

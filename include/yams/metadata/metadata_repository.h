@@ -553,9 +553,11 @@ public:
     }
 
     /// Returns series_key values whose version count exceeds keepLatest using covering index
-    /// idx_metadata_key_value without scanning documents.
-    virtual Result<std::vector<std::string>> findOverCapVersionSeries(std::size_t keepLatest) {
+    /// idx_metadata_key_value without scanning documents. When limit > 0, stops after limit keys.
+    virtual Result<std::vector<std::string>> findOverCapVersionSeries(std::size_t keepLatest,
+                                                                      std::size_t limit = 0) {
         (void)keepLatest;
+        (void)limit;
         return Error{ErrorCode::NotImplemented, "findOverCapVersionSeries"};
     }
 
@@ -1000,7 +1002,8 @@ public:
     Result<std::vector<DocumentSnapshotEntry>> getDocumentSnapshots(int64_t documentId) override;
     Result<std::unordered_map<int64_t, std::vector<DocumentSnapshotEntry>>>
     getDocumentSnapshotsBatch(std::span<const int64_t> documentIds) override;
-    Result<std::vector<std::string>> findOverCapVersionSeries(std::size_t keepLatest) override;
+    Result<std::vector<std::string>> findOverCapVersionSeries(std::size_t keepLatest,
+                                                              std::size_t limit = 0) override;
     Result<std::size_t> migrateLegacySnapshotKeys(std::size_t maxSnapshots) override;
 
     Result<std::optional<DocumentInfo>> findDocumentByExactPath(const std::string& path) override;

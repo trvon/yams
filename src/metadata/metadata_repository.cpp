@@ -4466,21 +4466,34 @@ MetadataRepository::getDocumentSnapshotsBatch(std::span<const int64_t> documentI
 }
 
 Result<std::vector<std::string>>
-MetadataRepository::findOverCapVersionSeries(std::size_t keepLatest) {
+MetadataRepository::findOverCapVersionSeries(std::size_t keepLatest, std::size_t limit) {
     if (keepLatest == 0) {
         return Error{ErrorCode::InvalidArgument, "keepLatest must be at least one"};
     }
     return executeReadQuery<std::vector<std::string>>(
-        [keepLatest](Database& db) -> Result<std::vector<std::string>> {
-            static constexpr const char* kSql = "SELECT value FROM metadata "
-                                                "WHERE key = 'series_key' "
-                                                "GROUP BY value "
-                                                "HAVING value != '' AND COUNT(*) > ?";
-            YAMS_TRY_UNWRAP(stmt, db.prepareCached(kSql));
+        [keepLatest, limit](Database& db) -> Result<std::vector<std::string>> {
+            static constexpr const char* kSqlUnbounded = "SELECT value FROM metadata "
+                                                         "WHERE key = 'series_key' "
+                                                         "GROUP BY value "
+                                                         "HAVING value != '' AND COUNT(*) > ?";
+            static constexpr const char* kSqlLimited = "SELECT value FROM metadata "
+                                                       "WHERE key = 'series_key' "
+                                                       "GROUP BY value "
+                                                       "HAVING value != '' AND COUNT(*) > ? "
+                                                       "LIMIT ?";
+            YAMS_TRY_UNWRAP(stmt, db.prepareCached(limit > 0 ? kSqlLimited : kSqlUnbounded));
             const auto clampedKeepLatest = std::min<std::size_t>(
                 keepLatest, static_cast<std::size_t>(std::numeric_limits<int64_t>::max()));
             YAMS_TRY(stmt->bind(1, static_cast<int64_t>(clampedKeepLatest)));
+            if (limit > 0) {
+                const auto clampedLimit = std::min<std::size_t>(
+                    limit, static_cast<std::size_t>(std::numeric_limits<int64_t>::max()));
+                YAMS_TRY(stmt->bind(2, static_cast<int64_t>(clampedLimit)));
+            }
             std::vector<std::string> seriesKeys;
+            if (limit > 0) {
+                seriesKeys.reserve(std::min<std::size_t>(limit, 1024));
+            }
             while (true) {
                 YAMS_TRY_UNWRAP(hasRow, stmt->step());
                 if (!hasRow) {

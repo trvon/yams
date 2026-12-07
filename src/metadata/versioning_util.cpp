@@ -13,55 +13,14 @@
 
 namespace yams::metadata {
 
-Result<std::vector<VersionRetentionCandidate>>
-selectVersionRetentionCandidates(IMetadataRepository& repo, const VersionRetentionPolicy& policy) {
-    if (policy.keepLatest == 0) {
-        return Error{ErrorCode::InvalidArgument, "keepLatest must be at least one"};
-    }
+namespace {
 
-    std::vector<DocumentInfo> documents;
-    if (policy.seriesKey) {
-        DocumentQueryOptions options;
-        options.metadataFilters.emplace_back("series_key", *policy.seriesKey);
-        auto documentsResult = repo.queryDocuments(options);
-        if (!documentsResult) {
-            return documentsResult.error();
-        }
-        documents = std::move(documentsResult).value();
-    } else {
-        auto overCapSeries = repo.findOverCapVersionSeries(policy.keepLatest);
-        if (!overCapSeries) {
-            if (overCapSeries.error().code != ErrorCode::NotImplemented) {
-                return overCapSeries.error();
-            }
-            auto documentsResult = repo.queryDocuments(DocumentQueryOptions{});
-            if (!documentsResult) {
-                return documentsResult.error();
-            }
-            documents = std::move(documentsResult).value();
-        } else {
-            if (overCapSeries.value().empty()) {
-                return std::vector<VersionRetentionCandidate>{};
-            }
-            std::unordered_set<int64_t> seenDocIds;
-            for (const auto& seriesKey : overCapSeries.value()) {
-                DocumentQueryOptions options;
-                options.metadataFilters.emplace_back("series_key", seriesKey);
-                auto seriesDocs = repo.queryDocuments(options);
-                if (!seriesDocs) {
-                    return seriesDocs.error();
-                }
-                for (auto& doc : seriesDocs.value()) {
-                    if (seenDocIds.insert(doc.id).second) {
-                        documents.push_back(std::move(doc));
-                    }
-                }
-            }
-        }
-    }
-
+Result<void> appendRetentionCandidatesForDocs(IMetadataRepository& repo,
+                                              const std::vector<DocumentInfo>& documents,
+                                              std::size_t keepLatest,
+                                              std::vector<VersionRetentionCandidate>& candidates) {
     if (documents.empty()) {
-        return std::vector<VersionRetentionCandidate>{};
+        return {};
     }
 
     std::vector<int64_t> ids;
@@ -104,7 +63,6 @@ selectVersionRetentionCandidates(IMetadataRepository& repo, const VersionRetenti
             {document, version, seriesIt->second.asString()});
     }
 
-    std::vector<VersionRetentionCandidate> candidates;
     for (auto& entry : series) {
         auto& versions = entry.second;
         std::sort(versions.begin(), versions.end(),
@@ -119,15 +77,119 @@ selectVersionRetentionCandidates(IMetadataRepository& repo, const VersionRetenti
                       }
                       return left.document.indexedTime > right.document.indexedTime;
                   });
-        if (versions.size() > policy.keepLatest) {
-            for (auto it =
-                     std::next(versions.begin(), static_cast<std::ptrdiff_t>(policy.keepLatest));
+        if (versions.size() > keepLatest) {
+            for (auto it = std::next(versions.begin(), static_cast<std::ptrdiff_t>(keepLatest));
                  it != versions.end(); ++it) {
                 if (!latestDocumentIds.contains(it->document.id)) {
                     candidates.push_back(*it);
                 }
             }
         }
+    }
+    return {};
+}
+
+} // namespace
+
+Result<std::vector<VersionRetentionCandidate>>
+selectVersionRetentionCandidates(IMetadataRepository& repo, const VersionRetentionPolicy& policy) {
+    if (policy.keepLatest == 0) {
+        return Error{ErrorCode::InvalidArgument, "keepLatest must be at least one"};
+    }
+
+    std::vector<VersionRetentionCandidate> candidates;
+    if (policy.seriesKey) {
+        DocumentQueryOptions options;
+        options.metadataFilters.emplace_back("series_key", *policy.seriesKey);
+        auto documentsResult = repo.queryDocuments(options);
+        if (!documentsResult) {
+            return documentsResult.error();
+        }
+        if (auto res = appendRetentionCandidatesForDocs(repo, documentsResult.value(),
+                                                        policy.keepLatest, candidates);
+            !res) {
+            return res.error();
+        }
+        if (policy.maxCandidates > 0 && candidates.size() > policy.maxCandidates) {
+            candidates.resize(policy.maxCandidates);
+        }
+        return candidates;
+    }
+
+    auto overCapSeries = repo.findOverCapVersionSeries(policy.keepLatest, policy.maxCandidates);
+    if (!overCapSeries) {
+        if (overCapSeries.error().code != ErrorCode::NotImplemented) {
+            return overCapSeries.error();
+        }
+        auto documentsResult = repo.queryDocuments(DocumentQueryOptions{});
+        if (!documentsResult) {
+            return documentsResult.error();
+        }
+        if (auto res = appendRetentionCandidatesForDocs(repo, documentsResult.value(),
+                                                        policy.keepLatest, candidates);
+            !res) {
+            return res.error();
+        }
+        if (policy.maxCandidates > 0 && candidates.size() > policy.maxCandidates) {
+            candidates.resize(policy.maxCandidates);
+        }
+        return candidates;
+    }
+
+    if (overCapSeries.value().empty()) {
+        return candidates;
+    }
+
+    std::unordered_set<int64_t> seenDocIds;
+    if (policy.maxCandidates > 0) {
+        // Bounded mode: hydrate one over-cap series at a time and stop as soon as we have
+        // collected enough candidates so large backlogs never scan remaining series.
+        candidates.reserve(policy.maxCandidates);
+        for (const auto& seriesKey : overCapSeries.value()) {
+            DocumentQueryOptions options;
+            options.metadataFilters.emplace_back("series_key", seriesKey);
+            auto seriesDocs = repo.queryDocuments(options);
+            if (!seriesDocs) {
+                return seriesDocs.error();
+            }
+            std::vector<DocumentInfo> uniqueDocs;
+            uniqueDocs.reserve(seriesDocs.value().size());
+            for (auto& doc : seriesDocs.value()) {
+                if (seenDocIds.insert(doc.id).second) {
+                    uniqueDocs.push_back(std::move(doc));
+                }
+            }
+            if (auto res = appendRetentionCandidatesForDocs(repo, uniqueDocs, policy.keepLatest,
+                                                            candidates);
+                !res) {
+                return res.error();
+            }
+            if (candidates.size() >= policy.maxCandidates) {
+                candidates.resize(policy.maxCandidates);
+                break;
+            }
+        }
+        return candidates;
+    }
+
+    std::vector<DocumentInfo> documents;
+    for (const auto& seriesKey : overCapSeries.value()) {
+        DocumentQueryOptions options;
+        options.metadataFilters.emplace_back("series_key", seriesKey);
+        auto seriesDocs = repo.queryDocuments(options);
+        if (!seriesDocs) {
+            return seriesDocs.error();
+        }
+        for (auto& doc : seriesDocs.value()) {
+            if (seenDocIds.insert(doc.id).second) {
+                documents.push_back(std::move(doc));
+            }
+        }
+    }
+
+    if (auto res = appendRetentionCandidatesForDocs(repo, documents, policy.keepLatest, candidates);
+        !res) {
+        return res.error();
     }
     return candidates;
 }

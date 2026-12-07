@@ -85,7 +85,7 @@ src/metadata/migration.cpp:1605:portability/env-read # reviewed raw environment 
 src/metadata/repository/search_ops.cpp:115:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:129:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:146:portability/env-read # reviewed raw environment read
-src/metadata/versioning_util.cpp:333:portability/env-read # reviewed raw environment read
+src/metadata/versioning_util.cpp:395:portability/env-read # reviewed raw environment read
 src/search/search_engine.cpp:81:portability/env-read # reviewed raw environment read
 src/search/search_engine.cpp:90:portability/env-read # reviewed raw environment read
 src/search/search_engine.cpp:930:portability/env-read # reviewed raw environment read

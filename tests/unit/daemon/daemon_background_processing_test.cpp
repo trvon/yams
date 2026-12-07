@@ -23,6 +23,9 @@
 #include <unordered_map>
 #include <vector>
 #include "../../common/test_helpers_catch2.h"
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <yams/api/content_store.h>
 #include <yams/api/content_store_builder.h>
@@ -1957,4 +1960,84 @@ TEST_CASE("Document retention yields and defers cleanly under ResourceGovernor p
         REQUIRE(drained.has_value());
         CHECK(drained.value().deleted.size() == 11);
     }
+}
+
+TEST_CASE("BackgroundTaskManager retention tick honors single forced run without double-checking",
+          "[daemon][background][resource-governor][retention]") {
+    using yams::daemon::BackgroundTaskManager;
+
+    auto tempDir = std::filesystem::temp_directory_path() /
+                   ("yams_retention_forced_run_" +
+                    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(tempDir);
+    struct DirCleanup {
+        std::filesystem::path dir;
+        ~DirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{tempDir};
+
+    auto pool = std::make_shared<yams::metadata::ConnectionPool>((tempDir / "meta.db").string());
+    REQUIRE(pool->initialize().has_value());
+    auto repo = std::make_shared<yams::metadata::MetadataRepository>(*pool);
+
+    yams::api::ContentStoreBuilder storeBuilder;
+    auto storeRes = storeBuilder.withStoragePath(tempDir / "storage").build();
+    REQUIRE(storeRes.has_value());
+    std::shared_ptr<yams::api::IContentStore> store(std::move(storeRes).value());
+
+    yams::app::services::AppContext appCtx;
+    appCtx.store = store;
+    appCtx.metadataRepo = repo;
+    auto docService = yams::app::services::makeDocumentService(appCtx);
+
+    // Seed 20 versions (19 superseded with keepLatest=1).
+    const std::string seriesPath = "/governor/forced_run_series.txt";
+    for (int v = 1; v <= 20; ++v) {
+        yams::app::services::StoreDocumentRequest req;
+        req.name = seriesPath;
+        req.content = "forced-run payload " + std::to_string(v);
+        REQUIRE(docService->store(req).has_value());
+    }
+
+    boost::asio::io_context io;
+    std::atomic<bool> stopFlag{false};
+
+    // Simulate ResourceGovernor starvation guard granting a single forced run under sustained
+    // elevated pressure: first admission check returns true, subsequent checks return false.
+    std::size_t admitCalls = 0;
+    auto forcedOnceAdmit = [&admitCalls]() { return (++admitCalls == 1); };
+
+    auto fut1 = boost::asio::co_spawn(
+        io.get_executor(),
+        BackgroundTaskManager::runDocumentRetentionTick(appCtx, /*keepLatest=*/1, io.get_executor(),
+                                                        stopFlag, forcedOnceAdmit,
+                                                        /*batchSize=*/8,
+                                                        /*maxCandidatesPerTick=*/256),
+        boost::asio::use_future);
+    io.run();
+
+    // First batch MUST execute (8 deletions), then yield and defer on the second admission check.
+    CHECK(fut1.get() == 8);
+    CHECK(admitCalls == 2);
+
+    // Remaining 11 superseded versions drain across two yielded batches (8 + 3) in one scan.
+    io.restart();
+    std::size_t normalAdmitCalls = 0;
+    auto alwaysAdmit = [&normalAdmitCalls]() {
+        ++normalAdmitCalls;
+        return true;
+    };
+    auto fut2 = boost::asio::co_spawn(
+        io.get_executor(),
+        BackgroundTaskManager::runDocumentRetentionTick(appCtx, /*keepLatest=*/1, io.get_executor(),
+                                                        stopFlag, alwaysAdmit,
+                                                        /*batchSize=*/8,
+                                                        /*maxCandidatesPerTick=*/256),
+        boost::asio::use_future);
+    io.run();
+
+    CHECK(fut2.get() == 11);
+    CHECK(normalAdmitCalls == 2);
 }
