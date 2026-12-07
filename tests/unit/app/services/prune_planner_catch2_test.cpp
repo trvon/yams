@@ -403,3 +403,276 @@ TEST_CASE_METHOD(PrunePlannerFixture,
         CHECK(sortedHashes(result.value()) == std::vector<std::string>{"cached-dat"});
     }
 }
+
+TEST_CASE_METHOD(PrunePlannerFixture,
+                 "updateDocument syncs document_path_heads modified_time and path rename for prune",
+                 "[prune][app][services][metadata][catch2]") {
+    const auto nowSec = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+
+    auto doc = makeDocInfo("/workspace/logs/aged_via_update.log", "aged-update-hash");
+    doc.fileExtension = ".log";
+    doc.fileSize = 4096;
+    doc.modifiedTime = nowSec;
+    auto inserted = repo->insertDocument(doc);
+    REQUIRE(inserted.has_value());
+    doc.id = inserted.value();
+    const std::vector<std::pair<std::string, MetadataValue>> headMetadata = {
+        {"tag:ci-prune", MetadataValue("ci-prune")},
+    };
+    REQUIRE(repo->recordDocumentPath(doc, doc.id, headMetadata).has_value());
+    auto initialHeadRev = repo->getPathHeadRevision("/workspace/logs/aged_via_update.log");
+    REQUIRE(initialHeadRev.has_value());
+    REQUIRE(initialHeadRev.value().has_value());
+
+    // Initially fresh: must not match olderThan=1d.
+    PruneConfig ageConfig;
+    ageConfig.extensions = {"log"};
+    ageConfig.minAge = std::chrono::hours(24);
+    auto beforeUpdate = queryPruneCandidates(*repo, ageConfig);
+    REQUIRE(beforeUpdate.has_value());
+    CHECK(beforeUpdate.value().empty());
+
+    // Backdate modifiedTime via updateDocument(): document_path_heads must stay in sync so
+    // usePathLocations=true prune queries see the updated timestamp.
+    doc.modifiedTime = nowSec - std::chrono::hours(48);
+    REQUIRE(repo->updateDocument(doc).has_value());
+
+    auto afterUpdate = queryPruneCandidates(*repo, ageConfig);
+    REQUIRE(afterUpdate.has_value());
+    REQUIRE(afterUpdate.value().size() == 1);
+    CHECK(afterUpdate.value()[0].hash == "aged-update-hash");
+    CHECK(afterUpdate.value()[0].path == "/workspace/logs/aged_via_update.log");
+
+    // Path rename via updateDocument() must also move the active document_path_heads entry.
+    doc.filePath = "/workspace/logs/renamed_aged.log";
+    doc.fileName = "renamed_aged.log";
+    REQUIRE(repo->updateDocument(doc).has_value());
+
+    auto afterRename = queryPruneCandidates(*repo, ageConfig);
+    REQUIRE(afterRename.has_value());
+    REQUIRE(afterRename.value().size() == 1);
+    CHECK(afterRename.value()[0].hash == "aged-update-hash");
+    CHECK(afterRename.value()[0].path == "/workspace/logs/renamed_aged.log");
+
+    // Verify metadata_json survived the path-head move and old path no longer resolves.
+    DocumentQueryOptions renamedTagQuery;
+    renamedTagQuery.usePathLocations = true;
+    renamedTagQuery.tags = {"ci-prune"};
+    auto taggedDocs = repo->queryDocuments(renamedTagQuery);
+    REQUIRE(taggedDocs.has_value());
+    REQUIRE(taggedDocs.value().size() == 1);
+    CHECK(taggedDocs.value()[0].filePath == "/workspace/logs/renamed_aged.log");
+
+    DocumentQueryOptions oldPathQuery;
+    oldPathQuery.usePathLocations = true;
+    oldPathQuery.exactPath = "/workspace/logs/aged_via_update.log";
+    auto oldPathDocs = repo->queryDocuments(oldPathQuery);
+    REQUIRE(oldPathDocs.has_value());
+    CHECK(oldPathDocs.value().empty());
+
+    auto oldLookup = repo->findDocumentByExactPath("/workspace/logs/aged_via_update.log");
+    REQUIRE(oldLookup.has_value());
+    CHECK_FALSE(oldLookup.value().has_value());
+
+    auto newHeadRev = repo->getPathHeadRevision("/workspace/logs/renamed_aged.log");
+    REQUIRE(newHeadRev.has_value());
+    REQUIRE(newHeadRev.value().has_value());
+    CHECK(newHeadRev.value().value() == 1);
+
+    auto newMeta = repo->getDocumentPathMetadata("/workspace/logs/renamed_aged.log", doc.id);
+    REQUIRE(newMeta.has_value());
+    REQUIRE(newMeta.value().has_value());
+    CHECK(newMeta.value()->at("series_key").asString() == "/workspace/logs/renamed_aged.log");
+    CHECK(newMeta.value()->at("version").asString() == "1");
+    CHECK(newMeta.value()->at("is_latest").asString() == "1");
+}
+
+TEST_CASE_METHOD(
+    PrunePlannerFixture,
+    "updateDocument path-head edge cases: unnormalized, multi-version, aliases, retired target, "
+    "empty path",
+    "[prune][app][services][metadata][catch2]") {
+    const auto nowSec = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+    const auto agedSec = nowSec - std::chrono::hours(48);
+
+    SECTION("Unnormalized path update and rename never produce duplicate rows") {
+        auto doc = makeDocInfo("/workspace/logs/norm_test.log", "norm-hash");
+        doc.fileExtension = ".log";
+        doc.modifiedTime = nowSec;
+        auto inserted = repo->insertDocument(doc);
+        REQUIRE(inserted.has_value());
+        doc.id = inserted.value();
+        REQUIRE(repo->recordDocumentPath(doc, doc.id, {}).has_value());
+
+        // Same-path update with redundant slashes and '..' segment.
+        doc.filePath = "/workspace/logs/../logs//norm_test.log";
+        doc.modifiedTime = agedSec;
+        REQUIRE(repo->updateDocument(doc).has_value());
+
+        PruneConfig cfg;
+        cfg.extensions = {"log"};
+        cfg.minAge = std::chrono::hours(24);
+        auto res = queryPruneCandidates(*repo, cfg);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value().size() == 1);
+        CHECK(res.value()[0].path == "/workspace/logs/norm_test.log");
+
+        // Unnormalized rename must keep main.documents and document_path_heads aligned.
+        doc.filePath = "/workspace/logs/../logs//norm_renamed.log";
+        doc.fileName = "norm_renamed.log";
+        REQUIRE(repo->updateDocument(doc).has_value());
+
+        auto renamedRes = queryPruneCandidates(*repo, cfg);
+        REQUIRE(renamedRes.has_value());
+        REQUIRE(renamedRes.value().size() == 1);
+        CHECK(renamedRes.value()[0].path == "/workspace/logs/norm_renamed.log");
+    }
+
+    SECTION("Renaming latest version of a multi-version path does not resurrect v1") {
+        auto v1 = makeDocInfo("/workspace/logs/versioned.log", "ver-hash-1");
+        v1.fileExtension = ".log";
+        v1.modifiedTime = agedSec;
+        auto v1Id = repo->insertDocument(v1);
+        REQUIRE(v1Id.has_value());
+        v1.id = v1Id.value();
+        REQUIRE(repo->recordDocumentPath(v1, v1.id, {}).has_value());
+
+        auto v2 = makeDocInfo("/workspace/logs/versioned.log", "ver-hash-2");
+        v2.fileExtension = ".log";
+        v2.modifiedTime = agedSec;
+        auto v2Id = repo->insertDocument(v2);
+        REQUIRE(v2Id.has_value());
+        v2.id = v2Id.value();
+        REQUIRE(repo->recordDocumentPath(v2, v2.id, {}).has_value());
+
+        v2.filePath = "/workspace/logs/versioned_moved.log";
+        v2.fileName = "versioned_moved.log";
+        REQUIRE(repo->updateDocument(v2).has_value());
+
+        // Old path must remain retired (must not fall back to v1 via branch2).
+        auto oldExact = repo->findDocumentByExactPath("/workspace/logs/versioned.log");
+        REQUIRE(oldExact.has_value());
+        CHECK_FALSE(oldExact.value().has_value());
+
+        DocumentQueryOptions oldQuery;
+        oldQuery.usePathLocations = true;
+        oldQuery.exactPath = "/workspace/logs/versioned.log";
+        auto oldDocs = repo->queryDocuments(oldQuery);
+        REQUIRE(oldDocs.has_value());
+        CHECK(oldDocs.value().empty());
+
+        auto newExact = repo->findDocumentByExactPath("/workspace/logs/versioned_moved.log");
+        REQUIRE(newExact.has_value());
+        REQUIRE(newExact.value().has_value());
+        CHECK(newExact.value()->sha256Hash == "ver-hash-2");
+    }
+
+    SECTION("Multi-alias document keeps sibling alias untouched on update and rename") {
+        auto doc = makeDocInfo("/workspace/logs/alias_a.log", "shared-alias-hash");
+        doc.fileExtension = ".log";
+        doc.modifiedTime = nowSec;
+        auto inserted = repo->insertDocument(doc);
+        REQUIRE(inserted.has_value());
+        doc.id = inserted.value();
+        REQUIRE(repo->recordDocumentPath(doc, doc.id, {{"tag:alias", MetadataValue("alias")}})
+                    .has_value());
+
+        auto aliasB = makeDocInfo("/workspace/logs/alias_b.log", "shared-alias-hash");
+        aliasB.fileExtension = ".log";
+        aliasB.modifiedTime = nowSec;
+        REQUIRE(
+            repo->recordDocumentPath(aliasB, doc.id, {{"tag:sibling", MetadataValue("sibling")}})
+                .has_value());
+
+        // Backdate and rename canonical path alias_a -> alias_a2.
+        doc.modifiedTime = agedSec;
+        REQUIRE(repo->updateDocument(doc).has_value());
+
+        auto siblingAfterUpdate = repo->findDocumentByExactPath("/workspace/logs/alias_b.log");
+        REQUIRE(siblingAfterUpdate.has_value());
+        REQUIRE(siblingAfterUpdate.value().has_value());
+        CHECK(siblingAfterUpdate.value()->modifiedTime == nowSec);
+
+        doc.filePath = "/workspace/logs/alias_a2.log";
+        doc.fileName = "alias_a2.log";
+        REQUIRE(repo->updateDocument(doc).has_value());
+
+        auto siblingAfterRename = repo->findDocumentByExactPath("/workspace/logs/alias_b.log");
+        REQUIRE(siblingAfterRename.has_value());
+        REQUIRE(siblingAfterRename.value().has_value());
+        CHECK(siblingAfterRename.value()->modifiedTime == nowSec);
+        auto siblingMeta = repo->getDocumentPathMetadata("/workspace/logs/alias_b.log", doc.id);
+        REQUIRE(siblingMeta.has_value());
+        REQUIRE(siblingMeta.value().has_value());
+        CHECK(siblingMeta.value()->at("tag:sibling").asString() == "sibling");
+    }
+
+    SECTION("Rename onto a retired target bumps revision and keeps metadata version in sync") {
+        auto prior = makeDocInfo("/workspace/logs/retired_target.log", "retired-target-hash");
+        prior.fileExtension = ".log";
+        prior.modifiedTime = nowSec;
+        auto priorId = repo->insertDocument(prior);
+        REQUIRE(priorId.has_value());
+        prior.id = priorId.value();
+        REQUIRE(repo->recordDocumentPath(prior, prior.id, {}).has_value());
+        REQUIRE(repo->retireDocumentPath("/workspace/logs/retired_target.log").has_value());
+
+        auto mover = makeDocInfo("/workspace/logs/mover.log", "mover-hash");
+        mover.fileExtension = ".log";
+        mover.modifiedTime = agedSec;
+        auto moverId = repo->insertDocument(mover);
+        REQUIRE(moverId.has_value());
+        mover.id = moverId.value();
+        REQUIRE(repo->recordDocumentPath(mover, mover.id, {{"tag:moved", MetadataValue("moved")}})
+                    .has_value());
+
+        mover.filePath = "/workspace/logs/retired_target.log";
+        mover.fileName = "retired_target.log";
+        REQUIRE(repo->updateDocument(mover).has_value());
+
+        auto rev = repo->getPathHeadRevision("/workspace/logs/retired_target.log");
+        REQUIRE(rev.has_value());
+        REQUIRE(rev.value().has_value());
+        CHECK(rev.value().value() == 2);
+
+        auto meta = repo->getDocumentPathMetadata("/workspace/logs/retired_target.log", mover.id);
+        REQUIRE(meta.has_value());
+        REQUIRE(meta.value().has_value());
+        CHECK(meta.value()->at("version").asString() == "2");
+        CHECK(meta.value()->at("series_key").asString() == "/workspace/logs/retired_target.log");
+        CHECK(meta.value()->at("is_latest").asString() == "1");
+        CHECK(meta.value()->at("tag:moved").asString() == "moved");
+    }
+
+    SECTION("Clearing filePath via updateDocument does not insert an empty path head") {
+        auto doc = makeDocInfo("/workspace/logs/clear_me.log", "clear-path-hash");
+        doc.fileExtension = ".log";
+        doc.modifiedTime = agedSec;
+        auto inserted = repo->insertDocument(doc);
+        REQUIRE(inserted.has_value());
+        doc.id = inserted.value();
+        REQUIRE(repo->recordDocumentPath(doc, doc.id, {}).has_value());
+
+        doc.filePath.clear();
+        doc.fileName.clear();
+        REQUIRE(repo->updateDocument(doc).has_value());
+
+        auto oldExact = repo->findDocumentByExactPath("/workspace/logs/clear_me.log");
+        REQUIRE(oldExact.has_value());
+        CHECK_FALSE(oldExact.value().has_value());
+
+        auto checkEmptyHeads = pool->withConnection([](Database& db) -> Result<int64_t> {
+            auto stmt = db.prepare("SELECT COUNT(*) FROM document_path_heads WHERE file_path = ''");
+            if (!stmt) {
+                return stmt.error();
+            }
+            auto stepped = stmt.value().step();
+            if (!stepped) {
+                return stepped.error();
+            }
+            return stepped.value() ? stmt.value().getInt64(0) : int64_t{0};
+        });
+        REQUIRE(checkEmptyHeads.has_value());
+        CHECK(checkEmptyHeads.value() == 0);
+    }
+}
