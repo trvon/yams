@@ -3,6 +3,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <unordered_map>
+
 #include <yams/metadata/tree_builder.h>
 #include <yams/metadata/tree_differ.h>
 
@@ -370,4 +372,248 @@ TEST_CASE("TreeDiffer: changeTypeToString", "[unit][metadata][tree_differ]") {
     CHECK(std::string(changeTypeToString(ChangeType::Modified)) == "Modified");
     CHECK(std::string(changeTypeToString(ChangeType::Renamed)) == "Renamed");
     CHECK(std::string(changeTypeToString(ChangeType::Moved)) == "Moved");
+}
+
+TEST_CASE("TreeDiffer: recursive 3-level subtree diff skips unchanged subtrees and detects "
+          "cross-directory renames",
+          "[unit][metadata][tree_differ][recursive]") {
+    auto makeHash = [](char c) { return std::string(64, c); };
+
+    std::unordered_map<std::string, TreeNode> cas;
+    auto putTree = [&](const TreeNode& node) {
+        std::string h = node.computeHash();
+        cas[h] = node;
+        return h;
+    };
+
+    // Unchanged sibling subtree (2 levels deep) — must incur 0 loader calls
+    TreeNode unchangedLeaf;
+    unchangedLeaf.addEntry(TreeEntry{0100644, "static.txt", makeHash('1'), false, 10});
+    const std::string unchangedLeafHash = putTree(unchangedLeaf);
+
+    TreeNode unchangedDir;
+    unchangedDir.addEntry(TreeEntry{040000, "deep", unchangedLeafHash, true, 0});
+    const std::string unchangedDirHash = putTree(unchangedDir);
+
+    // Changed 3-level subtree: src/core/engine/{keep.cpp, edit.cpp, gone.cpp}
+    TreeNode engineBase;
+    engineBase.addEntry(TreeEntry{0100644, "keep.cpp", makeHash('2'), false, 20});
+    engineBase.addEntry(TreeEntry{0100644, "edit.cpp", makeHash('3'), false, 30});
+    engineBase.addEntry(TreeEntry{0100644, "gone.cpp", makeHash('4'), false, 40});
+    const std::string engineBaseHash = putTree(engineBase);
+
+    TreeNode engineTarget;
+    engineTarget.addEntry(TreeEntry{0100644, "keep.cpp", makeHash('2'), false, 20});
+    engineTarget.addEntry(TreeEntry{0100644, "edit.cpp", makeHash('5'), false, 35});
+    engineTarget.addEntry(TreeEntry{0100644, "added.cpp", makeHash('6'), false, 45});
+    const std::string engineTargetHash = putTree(engineTarget);
+
+    TreeNode coreBase;
+    coreBase.addEntry(TreeEntry{040000, "engine", engineBaseHash, true, 0});
+    const std::string coreBaseHash = putTree(coreBase);
+
+    TreeNode coreTarget;
+    coreTarget.addEntry(TreeEntry{040000, "engine", engineTargetHash, true, 0});
+    const std::string coreTargetHash = putTree(coreTarget);
+
+    TreeNode srcBase;
+    srcBase.addEntry(TreeEntry{040000, "core", coreBaseHash, true, 0});
+    const std::string srcBaseHash = putTree(srcBase);
+
+    TreeNode srcTarget;
+    srcTarget.addEntry(TreeEntry{040000, "core", coreTargetHash, true, 0});
+    const std::string srcTargetHash = putTree(srcTarget);
+
+    // Purely deleted directory old_dir containing moved.txt, and purely added new_dir containing
+    // the exact same moved.txt hash -> should be detected as cross-directory Rename!
+    const std::string movedHash = makeHash('7');
+    TreeNode oldDir;
+    oldDir.addEntry(TreeEntry{0100644, "moved.txt", movedHash, false, 70});
+    const std::string oldDirHash = putTree(oldDir);
+
+    TreeNode newDir;
+    newDir.addEntry(TreeEntry{0100644, "moved_here.txt", movedHash, false, 70});
+    const std::string newDirHash = putTree(newDir);
+
+    TreeNode rootBase;
+    rootBase.addEntry(TreeEntry{040000, "unchanged", unchangedDirHash, true, 0});
+    rootBase.addEntry(TreeEntry{040000, "src", srcBaseHash, true, 0});
+    rootBase.addEntry(TreeEntry{040000, "old_dir", oldDirHash, true, 0});
+
+    TreeNode rootTarget;
+    rootTarget.addEntry(TreeEntry{040000, "unchanged", unchangedDirHash, true, 0});
+    rootTarget.addEntry(TreeEntry{040000, "src", srcTargetHash, true, 0});
+    rootTarget.addEntry(TreeEntry{040000, "new_dir", newDirHash, true, 0});
+
+    std::unordered_map<std::string, int> loadCounts;
+    DiffOptions opts;
+    opts.detectRenames = true;
+    opts.subtreeLoader = [&](std::string_view hash) -> yams::Result<TreeNode> {
+        std::string key(hash);
+        ++loadCounts[key];
+        auto it = cas.find(key);
+        if (it == cas.end()) {
+            return yams::Error{yams::ErrorCode::NotFound, "missing subtree"};
+        }
+        return it->second;
+    };
+
+    TreeDiffer differ;
+    auto res = differ.computeDiff(rootBase, rootTarget, opts);
+    REQUIRE(res.has_value());
+    const auto& diff = res.value();
+
+    // Unchanged sibling subtree must never be loaded!
+    CHECK(loadCounts[unchangedDirHash] == 0);
+    CHECK(loadCounts[unchangedLeafHash] == 0);
+
+    CHECK(diff.filesAdded == 1);
+    CHECK(diff.filesDeleted == 1);
+    CHECK(diff.filesModified == 1);
+    CHECK(diff.filesRenamed == 1);
+    REQUIRE(diff.changes.size() == 4);
+
+    bool foundAdded = false;
+    bool foundDeleted = false;
+    bool foundModified = false;
+    bool foundRenamed = false;
+    for (const auto& ch : diff.changes) {
+        if (ch.type == ChangeType::Added && ch.newPath == "src/core/engine/added.cpp") {
+            foundAdded = true;
+        } else if (ch.type == ChangeType::Deleted && ch.oldPath == "src/core/engine/gone.cpp") {
+            foundDeleted = true;
+        } else if (ch.type == ChangeType::Modified && ch.newPath == "src/core/engine/edit.cpp") {
+            foundModified = true;
+        } else if (ch.type == ChangeType::Renamed && ch.oldPath == "old_dir/moved.txt" &&
+                   ch.newPath == "new_dir/moved_here.txt" && ch.newHash == movedHash) {
+            foundRenamed = true;
+        }
+    }
+    CHECK(foundAdded);
+    CHECK(foundDeleted);
+    CHECK(foundModified);
+    CHECK(foundRenamed);
+}
+
+TEST_CASE("TreeDiffer: recursive diff respects maxDepth and guards cycles",
+          "[unit][metadata][tree_differ][recursive]") {
+    const std::string cyclicA(64, 'a');
+    const std::string cyclicB(64, 'b');
+
+    TreeNode nodeA;
+    nodeA.addEntry(TreeEntry{040000, "loop", cyclicA, true, 0});
+
+    TreeNode nodeB;
+    nodeB.addEntry(TreeEntry{040000, "loop", cyclicB, true, 0});
+
+    DiffOptions opts;
+    opts.maxDepth = 8;
+    int calls = 0;
+    opts.subtreeLoader = [&](std::string_view hash) -> yams::Result<TreeNode> {
+        ++calls;
+        if (hash == cyclicA) {
+            return nodeA;
+        }
+        return nodeB;
+    };
+
+    TreeDiffer differ;
+    auto res = differ.computeDiff(nodeA, nodeB, opts);
+    REQUIRE(res.has_value());
+    CHECK(calls <= 4);
+    CHECK(res.value().changes.size() == 1);
+    CHECK(res.value().changes[0].type == ChangeType::Modified);
+    CHECK(res.value().changes[0].isDirectory);
+}
+
+TEST_CASE("TreeDiffer: maxDepth=1 symmetrically expands modified and added/deleted directories",
+          "[unit][metadata][tree_differ][recursive]") {
+    auto makeHash = [](char c) { return std::string(64, c); };
+
+    std::unordered_map<std::string, TreeNode> cas;
+    auto putTree = [&](const TreeNode& node) {
+        std::string h = node.computeHash();
+        cas[h] = node;
+        return h;
+    };
+
+    const std::string movedHash = makeHash('9');
+
+    // Modified directory at depth 0: mod_dir/item.txt changes hash
+    TreeNode modBase;
+    modBase.addEntry(TreeEntry{0100644, "item.txt", makeHash('1'), false, 10});
+    const std::string modBaseHash = putTree(modBase);
+
+    TreeNode modTarget;
+    modTarget.addEntry(TreeEntry{0100644, "item.txt", makeHash('2'), false, 12});
+    const std::string modTargetHash = putTree(modTarget);
+
+    // Purely deleted dir old_dir/moved.txt + purely added dir new_dir/moved_here.txt (same file
+    // hash, different dir hashes so maxDepth=0 sees separate dir add/delete while maxDepth=1
+    // expands both and detects the cross-directory file rename).
+    TreeNode oldDir;
+    oldDir.addEntry(TreeEntry{0100644, "moved.txt", movedHash, false, 40});
+    const std::string oldDirHash = putTree(oldDir);
+
+    TreeNode newDir;
+    newDir.addEntry(TreeEntry{0100644, "moved_here.txt", movedHash, false, 40});
+    const std::string newDirHash = putTree(newDir);
+
+    TreeNode rootBase;
+    rootBase.addEntry(TreeEntry{040000, "mod_dir", modBaseHash, true, 0});
+    rootBase.addEntry(TreeEntry{040000, "old_dir", oldDirHash, true, 0});
+
+    TreeNode rootTarget;
+    rootTarget.addEntry(TreeEntry{040000, "mod_dir", modTargetHash, true, 0});
+    rootTarget.addEntry(TreeEntry{040000, "new_dir", newDirHash, true, 0});
+
+    int loaderCalls = 0;
+    DiffOptions opts;
+    opts.detectRenames = true;
+    opts.subtreeLoader = [&](std::string_view hash) -> yams::Result<TreeNode> {
+        ++loaderCalls;
+        auto it = cas.find(std::string(hash));
+        if (it == cas.end()) {
+            return yams::Error{yams::ErrorCode::NotFound, "missing subtree"};
+        }
+        return it->second;
+    };
+
+    TreeDiffer differ;
+
+    SECTION("maxDepth=0 loads zero child subtrees symmetrically") {
+        opts.maxDepth = 0;
+        auto res = differ.computeDiff(rootBase, rootTarget, opts);
+        REQUIRE(res.has_value());
+        CHECK(loaderCalls == 0);
+        CHECK(res.value().changes.size() == 3);
+        CHECK(res.value().dirsAdded == 1);
+        CHECK(res.value().dirsDeleted == 1);
+    }
+
+    SECTION("maxDepth=1 loads 1 level for both modified and added/deleted dirs and detects "
+            "cross-dir rename") {
+        opts.maxDepth = 1;
+        auto res = differ.computeDiff(rootBase, rootTarget, opts);
+        REQUIRE(res.has_value());
+        CHECK(loaderCalls == 4); // modBase, modTarget, oldDir, newDir
+        CHECK(res.value().filesModified == 1);
+        CHECK(res.value().filesRenamed == 1);
+        CHECK(res.value().filesAdded == 0);
+        CHECK(res.value().filesDeleted == 0);
+        REQUIRE(res.value().changes.size() == 2);
+
+        bool foundMod = false;
+        bool foundRename = false;
+        for (const auto& ch : res.value().changes) {
+            if (ch.type == ChangeType::Modified && ch.newPath == "mod_dir/item.txt") {
+                foundMod = true;
+            } else if (ch.type == ChangeType::Renamed && ch.oldPath == "old_dir/moved.txt" &&
+                       ch.newPath == "new_dir/moved_here.txt" && ch.newHash == movedHash) {
+                foundRename = true;
+            }
+        }
+        CHECK(foundMod);
+        CHECK(foundRename);
+    }
 }

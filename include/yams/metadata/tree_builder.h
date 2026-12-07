@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -99,6 +100,13 @@ public:
      * @return TreeNode instance or error
      */
     static Result<TreeNode> deserialize(std::span<const uint8_t> data);
+
+    /**
+     * @brief Deserialize tree node from raw CAS byte span without copying
+     * @param data Serialized tree data
+     * @return TreeNode instance or error
+     */
+    static Result<TreeNode> deserialize(std::span<const std::byte> data);
 
     /**
      * @brief Get total number of entries

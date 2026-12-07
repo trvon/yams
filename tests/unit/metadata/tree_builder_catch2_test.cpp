@@ -593,3 +593,118 @@ TEST_CASE("TreeBuilder: snapshot root stability — same dir produces same root 
     REQUIRE(tree2.has_value());
     CHECK(tree1.value().size() == tree2.value().size());
 }
+
+TEST_CASE("TreeNode: hex LUT round-trip across all byte values and malformed input rejection",
+          "[unit][metadata][tree_builder]") {
+    // 8 entries covering all 256 byte values 0x00..0xFF, mixing uppercase and lowercase hex.
+    TreeNode node;
+    std::vector<std::string> expectedLowerHashes;
+    for (int group = 0; group < 8; ++group) {
+        std::string hex;
+        std::string lowerHex;
+        hex.reserve(64);
+        lowerHex.reserve(64);
+        static constexpr char kLower[] = "0123456789abcdef";
+        static constexpr char kUpper[] = "0123456789ABCDEF";
+        for (int j = 0; j < 32; ++j) {
+            const uint8_t b = static_cast<uint8_t>(group * 32 + j);
+            const char* lut = ((group + j) % 2 == 0) ? kUpper : kLower;
+            hex.push_back(lut[b >> 4]);
+            hex.push_back(lut[b & 0x0F]);
+            lowerHex.push_back(kLower[b >> 4]);
+            lowerHex.push_back(kLower[b & 0x0F]);
+        }
+        TreeEntry entry;
+        entry.mode = 0100644;
+        entry.name = "byte_group_" + std::to_string(group) + ".bin";
+        entry.hash = hex;
+        entry.isDirectory = false;
+        node.addEntry(entry);
+        expectedLowerHashes.push_back(lowerHex);
+    }
+
+    auto serialized = node.serialize();
+    REQUIRE_FALSE(serialized.empty());
+
+    // Round-trip via std::span<const uint8_t>
+    auto decUint8 = TreeNode::deserialize(std::span<const uint8_t>(serialized));
+    REQUIRE(decUint8.has_value());
+    REQUIRE(decUint8.value().size() == 8);
+    for (size_t i = 0; i < 8; ++i) {
+        CHECK(decUint8.value().entries()[i].hash == expectedLowerHashes[i]);
+    }
+
+    // Round-trip via zero-copy std::span<const std::byte>
+    std::span<const std::byte> byteSpan(reinterpret_cast<const std::byte*>(serialized.data()),
+                                        serialized.size());
+    auto decByte = TreeNode::deserialize(byteSpan);
+    REQUIRE(decByte.has_value());
+    REQUIRE(decByte.value().size() == 8);
+    CHECK(decByte.value().computeHash() == node.computeHash());
+
+    SECTION("malformed hex hashes are rejected without corrupting sibling valid entries") {
+        TreeNode mixed;
+        TreeEntry valid{0100644, "good.txt", std::string(64, 'a'), false, 1};
+        TreeEntry badChar{0100644, "bad_char.txt", "zz" + std::string(62, 'a'), false, 1};
+        TreeEntry badSlash{0100644, "bad_slash.txt", "//" + std::string(62, '0'), false, 1};
+        TreeEntry badLen{0100644, "bad_len.txt", "abcd", false, 1};
+        mixed.addEntry(valid);
+        mixed.addEntry(badChar);
+        mixed.addEntry(badSlash);
+        mixed.addEntry(badLen);
+
+        auto bytes = mixed.serialize();
+        auto parsed = TreeNode::deserialize(bytes);
+        REQUIRE(parsed.has_value());
+        REQUIRE(parsed.value().size() == 1);
+        CHECK(parsed.value().entries()[0].name == "good.txt");
+        CHECK(parsed.value().entries()[0].hash == valid.hash);
+    }
+
+    SECTION("deserialize rejects malformed mode without throwing") {
+        const std::string badMode = "notanumber file.txt";
+        std::vector<uint8_t> buf(badMode.begin(), badMode.end());
+        buf.push_back(0);
+        buf.resize(buf.size() + 32, 0xAB);
+        auto parsed = TreeNode::deserialize(buf);
+        REQUIRE_FALSE(parsed.has_value());
+        CHECK(parsed.error().code == ErrorCode::InvalidArgument);
+    }
+}
+
+TEST_CASE("TreeBuilder: storeTree hash matches TreeNode::computeHash and buffered file read "
+          "handles empty and >64 KiB files",
+          "[unit][metadata][tree_builder]") {
+    TreeBuilderFixture fix;
+
+    // Verify storeTree (via buildFromEntries) produces exact same hash as TreeNode::computeHash()
+    std::vector<TreeEntry> entries = {
+        TreeEntry{0100644, "b.txt", std::string(64, 'b'), false, 12},
+        TreeEntry{0100644, "a.txt", std::string(64, 'a'), false, 34},
+    };
+    TreeNode expectedNode(entries);
+    const std::string expectedHash = expectedNode.computeHash();
+
+    auto storedHashRes = fix.builder_->buildFromEntries(entries);
+    REQUIRE(storedHashRes.has_value());
+    CHECK(storedHashRes.value() == expectedHash);
+
+    // Verify buffered read handles empty file and >64 KiB file identically across repeated builds
+    fix.createFile(fix.tempDir_ / "empty.txt", "");
+    std::string bigPayload(100 * 1024, '\0');
+    for (size_t i = 0; i < bigPayload.size(); ++i) {
+        bigPayload[i] = static_cast<char>('a' + (i % 26));
+    }
+    fix.createFile(fix.tempDir_ / "big.txt", bigPayload);
+
+    auto dirHash = fix.builder_->buildFromDirectory(fix.tempDir_.string());
+    REQUIRE(dirHash.has_value());
+    auto rootTree = fix.builder_->getTree(dirHash.value());
+    REQUIRE(rootTree.has_value());
+    REQUIRE(rootTree.value().size() == 2);
+    CHECK(rootTree.value().entries()[0].name == "big.txt");
+    CHECK(rootTree.value().entries()[1].name == "empty.txt");
+    // SHA-256 of empty content
+    CHECK(rootTree.value().entries()[1].hash ==
+          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+}

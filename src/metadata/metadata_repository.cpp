@@ -921,13 +921,17 @@ MetadataRepository::generateValueCountsCacheKey(const std::vector<std::string>& 
         cacheKey += ';';
     }
     if (!options.extensions.empty()) {
-        cacheKey += "exts:";
+        cacheKey += options.extensionsCaseInsensitive ? "extsci:" : "exts:";
         for (const auto& ext : options.extensions) {
             cacheKey += ext;
             cacheKey += ',';
         }
         cacheKey += ';';
     }
+    if (options.minFileSize)
+        cacheKey += "minfs:" + std::to_string(*options.minFileSize) + ";";
+    if (options.maxFileSize)
+        cacheKey += "maxfs:" + std::to_string(*options.maxFileSize) + ";";
     if (options.mimeType) {
         cacheKey += "mt:";
         cacheKey += *options.mimeType;
@@ -982,6 +986,7 @@ static bool requiresDocumentJoin(const DocumentQueryOptions& options) {
            options.containsFragment.has_value() || options.likePattern.has_value() ||
            options.fileName.has_value() || options.fileNamePattern.has_value() ||
            options.extension.has_value() || !options.extensions.empty() ||
+           options.minFileSize.has_value() || options.maxFileSize.has_value() ||
            options.mimeType.has_value() || options.textOnly || options.binaryOnly ||
            options.createdAfter.has_value() || options.createdBefore.has_value() ||
            options.modifiedAfter.has_value() || options.modifiedBefore.has_value() ||

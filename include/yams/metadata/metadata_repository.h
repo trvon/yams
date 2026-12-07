@@ -200,7 +200,10 @@ struct DocumentQueryOptions {
     std::optional<std::string> fileNamePattern;
     std::optional<std::string> extension{};
     std::vector<std::string> extensions{};
+    bool extensionsCaseInsensitive{false};
     std::optional<std::string> mimeType{};
+    std::optional<int64_t> minFileSize{};
+    std::optional<int64_t> maxFileSize{};
     bool textOnly{false};
     bool binaryOnly{false};
     std::vector<std::string> tags{};

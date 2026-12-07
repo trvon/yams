@@ -12,6 +12,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -839,11 +840,8 @@ private:
                         if (!bytesRes) {
                             return;
                         }
-                        std::vector<uint8_t> raw(bytesRes.value().size());
-                        for (size_t i = 0; i < bytesRes.value().size(); ++i) {
-                            raw[i] = static_cast<uint8_t>(bytesRes.value()[i]);
-                        }
-                        auto nodeRes = metadata::TreeNode::deserialize(raw);
+                        auto nodeRes = metadata::TreeNode::deserialize(
+                            std::span<const std::byte>(bytesRes.value()));
                         if (!nodeRes) {
                             return;
                         }
