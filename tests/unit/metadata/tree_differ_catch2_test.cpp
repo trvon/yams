@@ -471,6 +471,8 @@ TEST_CASE("TreeDiffer: recursive 3-level subtree diff skips unchanged subtrees a
     CHECK(diff.filesDeleted == 1);
     CHECK(diff.filesModified == 1);
     CHECK(diff.filesRenamed == 1);
+    CHECK(diff.dirsAdded == 1);
+    CHECK(diff.dirsDeleted == 1);
     REQUIRE(diff.changes.size() == 4);
 
     bool foundAdded = false;
@@ -598,6 +600,8 @@ TEST_CASE("TreeDiffer: maxDepth=1 symmetrically expands modified and added/delet
         REQUIRE(res.has_value());
         CHECK(loaderCalls == 4); // modBase, modTarget, oldDir, newDir
         CHECK(res.value().filesModified == 1);
+        CHECK(res.value().dirsAdded == 1);
+        CHECK(res.value().dirsDeleted == 1);
         CHECK(res.value().filesRenamed == 1);
         CHECK(res.value().filesAdded == 0);
         CHECK(res.value().filesDeleted == 0);

@@ -40,7 +40,16 @@ diffDocumentPairFromStore(api::IContentStore& contentStore, const std::string& h
                           std::string_view mimeTypeB, const yams::diff::UnifiedDiffOptions& opts) {
     constexpr std::size_t kBinaryProbeBytes = 8192;
 
-    // Same-hash zero-I/O short-circuit: identical content hashes never require reading blobs.
+    auto asStringView = [](const std::vector<std::byte>& bytes) noexcept -> std::string_view {
+        if (bytes.empty()) {
+            return {};
+        }
+        return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+    };
+
+    // Same-hash short-circuit: identical content hashes never require loading full blobs.
+    // When MIME metadata is available, classify with zero I/O; for raw CAS hashes without MIME
+    // metadata, probe only the 8 KiB prefix so identical binaries are still classified accurately.
     if (!hashA.empty() && hashA == hashB) {
         yams::diff::UnifiedDiffResult result;
         result.identical = true;
@@ -48,16 +57,17 @@ diffDocumentPairFromStore(api::IContentStore& contentStore, const std::string& h
         if (!mime.empty()) {
             result.binary =
                 detection::FileTypeDetector::instance().isBinaryMimeType(std::string(mime));
+        } else {
+            auto prefixRes = contentStore.retrieveBytesPrefix(hashA, kBinaryProbeBytes);
+            if (!prefixRes) {
+                return Error{ErrorCode::NotFound,
+                             fmt::format("Failed to retrieve content for '{}': {}", hashA,
+                                         prefixRes.error().message)};
+            }
+            result.binary = yams::diff::isBinaryContent(asStringView(prefixRes.value()));
         }
         return result;
     }
-
-    auto asStringView = [](const std::vector<std::byte>& bytes) noexcept -> std::string_view {
-        if (bytes.empty()) {
-            return {};
-        }
-        return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
-    };
 
     // Probe 8 KiB prefix on each side first so binary files short-circuit without loading full
     // blobs from CAS.

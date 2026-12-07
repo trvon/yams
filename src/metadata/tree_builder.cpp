@@ -307,43 +307,54 @@ Result<std::string> TreeBuilder::buildTreeRecursive(const std::string& dirPath,
                 entry.size = 0;
 
             } else if (dirEntry.is_regular_file()) {
-                // Read file content with pre-sized buffered I/O (fallback to chunked read for
-                // special/unseekable files).
-                std::ifstream file(pathStr, std::ios::binary | std::ios::ate);
+                // Read file content with pre-sized buffered I/O without seeking (so special or
+                // unseekable files never hit seekg failbit and hash as empty).
+                std::ifstream file(pathStr, std::ios::binary);
                 if (!file) {
                     return Error(ErrorCode::IOError,
                                  fmt::format("Failed to open file: {}", pathStr));
                 }
 
-                std::vector<uint8_t> content;
-                const auto endPos = file.tellg();
-                if (endPos > 0) {
-                    file.seekg(0, std::ios::beg);
-                    content.resize(static_cast<std::size_t>(endPos));
-                    file.read(reinterpret_cast<char*>(content.data()),
-                              static_cast<std::streamsize>(content.size()));
-                    if (file.bad()) {
-                        return Error(ErrorCode::IOError,
-                                     fmt::format("Failed to read file: {}", pathStr));
-                    }
-                    content.resize(static_cast<std::size_t>(file.gcount()));
-                } else if (endPos < 0) {
-                    file.clear();
-                    file.seekg(0, std::ios::beg);
+                auto readRemaining = [&](std::vector<uint8_t>& out) -> Result<void> {
                     std::array<char, 65536> buf{};
                     while (file.read(buf.data(), static_cast<std::streamsize>(buf.size())) ||
                            file.gcount() > 0) {
                         const auto n = static_cast<std::size_t>(file.gcount());
-                        const auto prev = content.size();
-                        content.resize(prev + n);
-                        std::memcpy(content.data() + prev, buf.data(), n);
+                        const auto prev = out.size();
+                        out.resize(prev + n);
+                        std::memcpy(out.data() + prev, buf.data(), n);
                         if (file.eof()) {
                             break;
                         }
                     }
-                    if (file.bad()) {
+                    if (file.bad() || (file.fail() && !file.eof())) {
                         return Error(ErrorCode::IOError,
                                      fmt::format("Failed to read file: {}", pathStr));
+                    }
+                    return {};
+                };
+
+                std::vector<uint8_t> content;
+                std::error_code sizeEc;
+                const auto fileSize = dirEntry.file_size(sizeEc);
+                if (!sizeEc && fileSize > 0) {
+                    content.resize(static_cast<std::size_t>(fileSize));
+                    file.read(reinterpret_cast<char*>(content.data()),
+                              static_cast<std::streamsize>(content.size()));
+                    const auto bytesRead = static_cast<std::size_t>(file.gcount());
+                    if (file.bad() || (file.fail() && !file.eof())) {
+                        return Error(ErrorCode::IOError,
+                                     fmt::format("Failed to read file: {}", pathStr));
+                    }
+                    content.resize(bytesRead);
+                    if (!file.eof() && bytesRead == static_cast<std::size_t>(fileSize)) {
+                        if (auto drainRes = readRemaining(content); !drainRes) {
+                            return drainRes.error();
+                        }
+                    }
+                } else {
+                    if (auto drainRes = readRemaining(content); !drainRes) {
+                        return drainRes.error();
                     }
                 }
 

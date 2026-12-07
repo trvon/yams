@@ -191,6 +191,14 @@ Result<void> TreeDiffer::collectSubtreeEntries(const TreeEntry& dirEntry,
         return {};
     }
 
+    // Account for this expanded directory in summary counts while emitting only descendant
+    // changes so recursive snapshot diffs do not duplicate directory rows alongside their files.
+    if (changeType == ChangeType::Added) {
+        result.dirsAdded++;
+    } else if (changeType == ChangeType::Deleted) {
+        result.dirsDeleted++;
+    }
+
     for (const auto& child : subTree.entries()) {
         const std::string childPath = fullPath.empty() ? child.name : fullPath + "/" + child.name;
         if (shouldExclude(childPath, options.excludePatterns)) {

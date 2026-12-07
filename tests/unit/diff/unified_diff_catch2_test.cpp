@@ -1211,6 +1211,18 @@ TEST_CASE("DiffCommand store helpers short-circuit same-hash and binary prefix w
         CHECK(binRes.value().binary);
         CHECK(store.retrieveBytesPrefixCalls == 0);
         CHECK(store.retrieveBytesCalls == 0);
+
+        // Raw CAS hash with empty MIME types probes only the 8 KiB prefix so identical binary
+        // blobs are still reported as binary without loading full content.
+        std::string largeBin(32768, 'X');
+        largeBin[64] = '\0';
+        store.put(hashB, largeBin);
+        auto rawBinRes = yams::cli::diffDocumentPairFromStore(store, hashB, "", hashB, "", opts);
+        REQUIRE(rawBinRes.has_value());
+        CHECK(rawBinRes.value().identical);
+        CHECK(rawBinRes.value().binary);
+        CHECK(store.retrieveBytesPrefixCalls == 1);
+        CHECK(store.retrieveBytesCalls == 0);
     }
 
     SECTION("binary 8 KiB prefix probe never calls retrieveBytes on large blobs") {
