@@ -75,12 +75,12 @@ src/cli/commands/search_command.cpp:1098:portability/env-read # reviewed raw env
 src/cli/commands/update_command.cpp:591:portability/env-read # reviewed raw environment read
 src/daemon/components/DaemonMetrics.cpp:237:portability/env-read # reviewed raw environment read
 src/daemon/components/DaemonMetrics.cpp:2200:portability/env-read # reviewed raw environment read
-src/daemon/components/RequestDispatcher.cpp:614:portability/env-read # reviewed raw environment read
-src/daemon/components/RequestDispatcher.cpp:617:portability/env-read # reviewed raw environment read
+src/daemon/components/RequestDispatcher.cpp:708:portability/env-read # reviewed raw environment read
+src/daemon/components/RequestDispatcher.cpp:711:portability/env-read # reviewed raw environment read
 src/metadata/connection_pool.cpp:1037:portability/jthread # feature-test guarded std::jthread
 src/metadata/database.cpp:478:portability/path-cstr # std::string filename, not filesystem::path
 src/metadata/metadata_repository.cpp:311:portability/env-read # reviewed raw environment read
-src/metadata/metadata_repository.cpp:1715:portability/env-read # reviewed raw environment read
+src/metadata/metadata_repository.cpp:1731:portability/env-read # reviewed raw environment read
 src/metadata/migration.cpp:1605:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:123:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:140:portability/env-read # reviewed raw environment read

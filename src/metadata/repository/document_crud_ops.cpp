@@ -238,6 +238,7 @@ struct InsertDocumentWithMetadataResult {
     bool pathSeriesInitialized{false};
     MetadataTagDelta metadataTagDelta{};
     uint64_t metadataWriteCount{0};
+    bool expiryModified{false};
 };
 
 struct DeleteDocumentResult {
@@ -341,7 +342,7 @@ Result<std::pair<int64_t, bool>> insertOrLookupDocumentRow(Database& db, const D
     return std::pair<int64_t, bool>{docId, false};
 }
 
-Result<void> mergeExistingDocumentExpiresAt(Database& db, int64_t docId, const DocumentInfo& info) {
+Result<bool> mergeExistingDocumentExpiresAt(Database& db, int64_t docId, const DocumentInfo& info) {
     if (!info.expiresAt.has_value()) {
         // Incoming alias is permanent: clear any TTL on the shared row so a permanent document
         // cannot be expired by an earlier TTL alias.
@@ -350,7 +351,8 @@ Result<void> mergeExistingDocumentExpiresAt(Database& db, int64_t docId, const D
         YAMS_TRY(expStmt->reset());
         YAMS_TRY(expStmt->clearBindings());
         YAMS_TRY(expStmt->bind(1, docId));
-        return expStmt->execute();
+        YAMS_TRY(expStmt->execute());
+        return db.changes() > 0;
     }
 
     // Incoming alias has a TTL: only extend an existing non-NULL TTL; never overwrite a
@@ -362,7 +364,8 @@ Result<void> mergeExistingDocumentExpiresAt(Database& db, int64_t docId, const D
     YAMS_TRY(expStmt->clearBindings());
     YAMS_TRY(expStmt->bind(1, static_cast<int64_t>(info.expiresAt->time_since_epoch().count())));
     YAMS_TRY(expStmt->bind(2, docId));
-    return expStmt->execute();
+    YAMS_TRY(expStmt->execute());
+    return db.changes() > 0;
 }
 
 Result<bool> hasOtherDocumentAtPath(Database& db, std::string_view filePath, int64_t documentId) {
@@ -509,7 +512,7 @@ std::unordered_map<std::string, MetadataInsertPhaseTiming> getMetadataInsertPhas
 // Document operations
 Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
     YAMS_ZONE_SCOPED_N("MetadataRepo::insertDocument");
-    return executeQuery<int64_t>([&](Database& db) -> Result<int64_t> {
+    auto res = executeQuery<int64_t>([&](Database& db) -> Result<int64_t> {
         // Build INSERT OR IGNORE SQL based on whether path indexing columns exist
         std::string sql = "INSERT OR IGNORE INTO documents (file_path, file_name, file_extension, "
                           "file_size, sha256_hash, mime_type, created_time, modified_time, "
@@ -602,6 +605,7 @@ Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
                 cachedExtractedCount_.fetch_add(1, std::memory_order_relaxed);
             }
 
+            bumpChangeSequence(1);
             spdlog::debug("Inserted new document with hash {} (id={})", info.sha256Hash, docId);
         } else {
             // Document already exists (INSERT was ignored), retrieve existing ID
@@ -624,7 +628,10 @@ Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
             docId = stmt2.getInt64(0);
             YAMS_TRY(stmt2.reset());
             if (hasExpiresAt_) {
-                YAMS_TRY(mergeExistingDocumentExpiresAt(db, docId, info));
+                YAMS_TRY_UNWRAP(expiryChanged, mergeExistingDocumentExpiresAt(db, docId, info));
+                if (expiryChanged) {
+                    bumpChangeSequence(1);
+                }
             }
             spdlog::debug("Document with hash {} already exists (id={}), using existing",
                           info.sha256Hash, docId);
@@ -632,6 +639,10 @@ Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
 
         return docId;
     });
+    if (res && hasExpiresAt_) {
+        noteDocumentExpiry(info.expiresAt);
+    }
+    return res;
 }
 
 Result<int64_t> MetadataRepository::insertDocumentWithMetadata(
@@ -667,8 +678,12 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadata(
             recordMetadataInsertPhase("insert_lookup_document", insertLookupStart);
             const auto [docId, insertedNewDocument] = inserted;
 
+            bool expiryModified = false;
             if (!insertedNewDocument && hasExpiresAt_) {
-                YAMS_TRY(mergeExistingDocumentExpiresAt(db, docId, info));
+                YAMS_TRY_UNWRAP(expiryChanged, mergeExistingDocumentExpiresAt(db, docId, info));
+                if (expiryChanged) {
+                    expiryModified = true;
+                }
             }
 
             bool pathSeriesInitialized = false;
@@ -726,9 +741,12 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadata(
             recordMetadataInsertPhase("commit", commitStart);
             committed = true;
 
-            return InsertDocumentWithMetadataResult{docId, insertedNewDocument,
-                                                    pathSeriesInitialized, metadataTagDelta,
-                                                    metadataWriteCount};
+            return InsertDocumentWithMetadataResult{docId,
+                                                    insertedNewDocument,
+                                                    pathSeriesInitialized,
+                                                    metadataTagDelta,
+                                                    metadataWriteCount,
+                                                    expiryModified};
         });
 
     if (!result) {
@@ -773,7 +791,12 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadata(
                     "metadata tag counter invariant violated: docsWithTags <= docCount");
         YAMS_DCHECK(tagCount >= docsWithTags,
                     "metadata tag counter invariant violated: tagCount >= docsWithTags");
-        metadataChangeCounter_.fetch_add(update.metadataWriteCount, std::memory_order_release);
+        bumpChangeSequence(update.metadataWriteCount);
+    } else if (update.insertedNewDocument || update.expiryModified) {
+        bumpChangeSequence(1);
+    }
+    if (hasExpiresAt_) {
+        noteDocumentExpiry(info.expiresAt);
     }
     recordMetadataInsertPhase("cache_update", cacheUpdateStart);
     return update.docId;
@@ -952,8 +975,12 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
                             insertOrLookupDocumentRow(db, info, hasPathIndexing_, hasExpiresAt_));
             const auto [docId, insertedNewDocument] = inserted;
 
+            bool expiryModified = false;
             if (!insertedNewDocument && hasExpiresAt_) {
-                YAMS_TRY(mergeExistingDocumentExpiresAt(db, docId, info));
+                YAMS_TRY_UNWRAP(expiryChanged, mergeExistingDocumentExpiresAt(db, docId, info));
+                if (expiryChanged) {
+                    expiryModified = true;
+                }
             }
 
             bool docIsCanonical = insertedNewDocument;
@@ -1142,9 +1169,12 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
             YAMS_TRY(commitOrRollback(db));
             committed = true;
 
-            return InsertDocumentWithMetadataResult{docId, insertedNewDocument,
-                                                    pathSeriesInitialized, metadataTagDelta,
-                                                    metadataWriteCount};
+            return InsertDocumentWithMetadataResult{docId,
+                                                    insertedNewDocument,
+                                                    pathSeriesInitialized,
+                                                    metadataTagDelta,
+                                                    metadataWriteCount,
+                                                    expiryModified};
         });
 
     if (!result) {
@@ -1181,8 +1211,12 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
                 static_cast<uint64_t>(update.metadataTagDelta.docsWithTagsDelta),
                 std::memory_order_relaxed);
         }
-        metadataChangeCounter_.fetch_add(std::max<uint64_t>(update.metadataWriteCount, 1),
-                                         std::memory_order_release);
+        bumpChangeSequence(std::max<uint64_t>(update.metadataWriteCount, 1));
+    } else if (update.insertedNewDocument || update.expiryModified) {
+        bumpChangeSequence(1);
+    }
+    if (hasExpiresAt_) {
+        noteDocumentExpiry(info.expiresAt);
     }
     invalidatePathCache(derived.normalizedPath);
     return update.docId;
@@ -1226,8 +1260,13 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                                                                     hasExpiresAt_));
                 const auto [docId, insertedNewDocument] = inserted;
 
+                bool expiryModified = false;
                 if (!insertedNewDocument && hasExpiresAt_) {
-                    YAMS_TRY(mergeExistingDocumentExpiresAt(db, docId, item.info));
+                    YAMS_TRY_UNWRAP(expiryChanged,
+                                    mergeExistingDocumentExpiresAt(db, docId, item.info));
+                    if (expiryChanged) {
+                        expiryModified = true;
+                    }
                 }
 
                 const auto itemDerived = computePathDerivedValues(item.info.filePath);
@@ -1294,7 +1333,7 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
 
                 perDoc.push_back(InsertDocumentWithMetadataResult{
                     docId, insertedNewDocument, pathSeriesInitialized, metadataTagDelta,
-                    metadataWriteCount});
+                    metadataWriteCount, expiryModified});
             }
 
             const auto commitStart = std::chrono::steady_clock::now();
@@ -1348,7 +1387,12 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                     static_cast<uint64_t>(update.metadataTagDelta.docsWithTagsDelta),
                     std::memory_order_relaxed);
             }
-            metadataChangeCounter_.fetch_add(update.metadataWriteCount, std::memory_order_release);
+            bumpChangeSequence(update.metadataWriteCount);
+        } else if (update.insertedNewDocument || update.expiryModified) {
+            bumpChangeSequence(1);
+        }
+        if (hasExpiresAt_) {
+            noteDocumentExpiry(info.expiresAt);
         }
     }
     return outcomes;
@@ -2249,7 +2293,7 @@ Result<size_t> MetadataRepository::updateDocumentsMimeBatch(
         return size_t{0};
     }
 
-    return executeQuery<size_t>([&](Database& db) -> Result<size_t> {
+    auto result = executeQuery<size_t>([&](Database& db) -> Result<size_t> {
         // Begin transaction for batch operation
         auto beginResult = beginTransactionWithRetry(db);
         if (!beginResult) {
@@ -2298,5 +2342,9 @@ Result<size_t> MetadataRepository::updateDocumentsMimeBatch(
 
         return updatedCount;
     });
+    if (result && result.value() > 0) {
+        bumpChangeSequence(1);
+    }
+    return result;
 }
 } // namespace yams::metadata

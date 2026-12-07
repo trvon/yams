@@ -732,6 +732,9 @@ template <> struct ProtoBinding<ListRequest> {
         if (!r.collection.empty()) {
             o->set_collection(yams::common::sanitizeUtf8(r.collection));
         }
+        if (!r.ifNoneMatch.empty()) {
+            o->set_if_none_match(yams::common::sanitizeUtf8(r.ifNoneMatch));
+        }
         if (!r.sessionId.empty()) {
             o->set_session_id(yams::common::sanitizeUtf8(r.sessionId));
         }
@@ -782,6 +785,7 @@ template <> struct ProtoBinding<ListRequest> {
         r.matchAllMetadata = i.match_all_metadata();
         r.latestPerName = i.latest_per_name();
         r.collection = i.collection();
+        r.ifNoneMatch = i.if_none_match();
         r.sessionId = i.session_id();
         r.instanceId = i.instance_id();
         return r;
@@ -1466,6 +1470,15 @@ template <> struct ProtoBinding<ListResponse> {
             le->set_extraction_status(e.extractionStatus);
         }
         o->set_total_count(static_cast<uint64_t>(r.totalCount));
+        if (r.changeSeq > 0) {
+            o->set_change_seq(r.changeSeq);
+        }
+        if (!r.etag.empty()) {
+            o->set_etag(yams::common::sanitizeUtf8(r.etag));
+        }
+        if (r.unchanged) {
+            o->set_unchanged(true);
+        }
     }
     static ListResponse get(const Envelope& env) {
         const auto& i = env.list_response();
@@ -1473,6 +1486,9 @@ template <> struct ProtoBinding<ListResponse> {
         r.totalCount = i.total_count();
         r.queryInfo = i.query_info();
         r.listStats = from_kv_pairs(i.list_stats());
+        r.changeSeq = i.change_seq();
+        r.etag = i.etag();
+        r.unchanged = i.unchanged();
         reserve_from_proto_size(r.items, i.items_size());
         for (const auto& le : i.items()) {
             ListEntry e{};

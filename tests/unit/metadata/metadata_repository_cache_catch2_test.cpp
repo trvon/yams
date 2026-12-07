@@ -366,3 +366,71 @@ TEST_CASE("MetadataRepository: batch/session deletes purge FTS5 and invalidate s
     std::error_code ec;
     std::filesystem::remove(dbPath, ec);
 }
+
+TEST_CASE("MetadataRepository: getChangeSequence advances on mutations and TTL expiry",
+          "[metadata][cache][etag][catch2]") {
+    const auto dbPath = tempDbPath("change_seq_test");
+    ConnectionPoolConfig cfg;
+    cfg.minConnections = 1;
+    cfg.maxConnections = 2;
+    ConnectionPool pool(dbPath.string(), cfg);
+    REQUIRE(pool.initialize().has_value());
+
+    MetadataRepository repo(pool);
+    const uint64_t seq0 = repo.getChangeSequence();
+
+    auto doc = mk("/seq/item.txt", "seq_hash_1");
+    auto idRes = repo.insertDocument(doc);
+    REQUIRE(idRes.has_value());
+    doc.id = idRes.value();
+    const uint64_t seq1 = repo.getChangeSequence();
+    CHECK(seq1 > seq0);
+
+    // Unchanged reads do not advance sequence.
+    CHECK(repo.getChangeSequence() == seq1);
+
+    REQUIRE(repo.setMetadata(doc.id, "owner", MetadataValue("agent-1")).has_value());
+    const uint64_t seq2 = repo.getChangeSequence();
+    CHECK(seq2 > seq1);
+
+    doc.fileSize = 256;
+    REQUIRE(repo.updateDocument(doc).has_value());
+    const uint64_t seq3 = repo.getChangeSequence();
+    CHECK(seq3 > seq2);
+
+    // Insert a document expiring in 2 seconds; once wall clock crosses expires_at,
+    // getChangeSequence() must advance without any explicit write.
+    auto ttlDoc = mk("/seq/ephemeral.txt", "seq_hash_ttl");
+    const auto nowSec = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+    ttlDoc.expiresAt = nowSec + std::chrono::seconds(2);
+    REQUIRE(repo.insertDocument(ttlDoc).has_value());
+    REQUIRE(std::chrono::system_clock::now() < *ttlDoc.expiresAt);
+    const uint64_t seqBeforeExpiry = repo.getChangeSequence();
+    CHECK(seqBeforeExpiry > seq3);
+
+    std::this_thread::sleep_until(*ttlDoc.expiresAt + std::chrono::milliseconds(100));
+    const uint64_t seqAfterExpiry = repo.getChangeSequence();
+    CHECK(seqAfterExpiry > seqBeforeExpiry);
+    // Stable again after expiry is accounted for.
+    CHECK(repo.getChangeSequence() == seqAfterExpiry);
+
+    // Session bulk delete must also advance the change sequence.
+    auto sessDoc = mk("/seq/session_item.txt", "seq_hash_sess");
+    auto sessIdRes = repo.insertDocument(sessDoc);
+    REQUIRE(sessIdRes.has_value());
+    REQUIRE(
+        repo.setMetadata(sessIdRes.value(), "session_id", MetadataValue("sess-seq")).has_value());
+    const uint64_t seqBeforeSessDel = repo.getChangeSequence();
+    auto sessDeleted = repo.deleteDocumentsBySessionId("sess-seq");
+    REQUIRE(sessDeleted.has_value());
+    CHECK(sessDeleted.value() == 1);
+    const uint64_t seqAfterSessDel = repo.getChangeSequence();
+    CHECK(seqAfterSessDel > seqBeforeSessDel);
+
+    REQUIRE(repo.deleteDocument(doc.id).has_value());
+    CHECK(repo.getChangeSequence() > seqAfterSessDel);
+
+    pool.shutdown();
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
+}

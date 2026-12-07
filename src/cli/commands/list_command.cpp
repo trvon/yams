@@ -186,6 +186,9 @@ public:
         cmd->add_option("--change-window", changeWindow_,
                         "Time window for considering files as 'recently changed' (default: 24h)")
             ->default_val("24h");
+        cmd->add_option("--if-none-match", ifNoneMatch_,
+                        "Skip query and return unchanged if index ETag matches (from prior JSON "
+                        "output)");
 
         // Snapshot operations (Task 043-05b)
         cmd->add_flag("--snapshots", listSnapshots_, "List all available snapshots");
@@ -338,6 +341,9 @@ public:
             if (!collection_.empty()) {
                 dreq.collection = collection_;
             }
+            if (!ifNoneMatch_.empty()) {
+                dreq.ifNoneMatch = ifNoneMatch_;
+            }
 
             // Name pattern filtering (detect local file path and normalize)
             if (!namePattern_.empty()) {
@@ -359,6 +365,30 @@ public:
                     spinner->stop();
                 }
                 auto resp = rawResp;
+                if (resp.unchanged) {
+                    std::string effectiveFormat = format_;
+                    if (effectiveFormat == "table" && cli_->getJsonOutput()) {
+                        effectiveFormat = "json";
+                    }
+                    if (!pathsOnly_ && effectiveFormat == "json") {
+                        json output;
+                        output["documents"] = json::array();
+                        output["total"] = 0;
+                        output["count"] = 0;
+                        output["limit"] = limit_;
+                        output["offset"] = offset_;
+                        output["has_more"] = false;
+                        output["unchanged"] = true;
+                        output["change_seq"] = resp.changeSeq;
+                        if (!resp.etag.empty()) {
+                            output["etag"] = resp.etag;
+                        }
+                        std::cout << output.dump(2) << std::endl;
+                    } else if (verbose_ && !pathsOnly_ && effectiveFormat == "table") {
+                        std::cout << "Unchanged (etag=" << resp.etag << ")\n";
+                    }
+                    return Result<void>();
+                }
                 if (limit_ > 0 && resp.items.size() > static_cast<std::size_t>(limit_))
                     resp.items.resize(static_cast<std::size_t>(limit_));
                 if (recentCount_ > 0 && format_ == "table" && !cli_->getJsonOutput() &&
@@ -437,7 +467,7 @@ public:
                     std::max<std::size_t>(resp.totalCount, effectiveOffset + documents.size());
 
                 if (effectiveFormat == "json") {
-                    outputJson(documents, totalFound);
+                    outputJson(documents, totalFound, resp.changeSeq, resp.etag);
                 } else if (effectiveFormat == "csv") {
                     outputCsv(documents);
                 } else if (effectiveFormat == "minimal") {
@@ -2185,7 +2215,8 @@ private:
         std::cout << ui::colorize(total, ui::Ansi::DIM) << "\n";
     }
 
-    void outputJson(const std::vector<EnhancedDocumentInfo>& documents, std::size_t totalFound) {
+    void outputJson(const std::vector<EnhancedDocumentInfo>& documents, std::size_t totalFound,
+                    uint64_t changeSeq = 0, const std::string& etag = {}) {
         json output;
         json docs = json::array();
 
@@ -2250,6 +2281,11 @@ private:
         output["has_more"] = hasMore;
         if (hasMore) {
             output["next_offset"] = effectiveOffset + documents.size();
+        }
+        if (!etag.empty()) {
+            output["unchanged"] = false;
+            output["change_seq"] = changeSeq;
+            output["etag"] = etag;
         }
 
         std::cout << output.dump(2) << std::endl;
@@ -2514,6 +2550,7 @@ private:
     bool showDiffTags_ = false;
     bool showDeleted_ = false;
     std::string changeWindow_;
+    std::string ifNoneMatch_;
 
     // Tag filtering
     std::string filterTags_;

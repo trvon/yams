@@ -707,4 +707,48 @@ TEST_CASE("ProtoSerializer ErrorResponse round-trips structured conflict details
     }
 }
 
+TEST_CASE("ProtoSerializer ListRequest ifNoneMatch and ListResponse etag/unchanged roundtrip",
+          "[proto][serializer][list][etag]") {
+    SECTION("ListRequest ifNoneMatch roundtrip") {
+        ListRequest req{};
+        req.limit = 50;
+        req.ifNoneMatch = "1733580000000-42";
+
+        Message message{};
+        message.requestId = 9101;
+        message.payload = Request{req};
+
+        const auto encoded = ProtoSerializer::encode_payload(message);
+        REQUIRE(encoded.has_value());
+        const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+        REQUIRE(decoded.has_value());
+        const auto& rt = std::get<ListRequest>(std::get<Request>(decoded.value().payload));
+        CHECK(rt.limit == 50);
+        CHECK(rt.ifNoneMatch == "1733580000000-42");
+    }
+
+    SECTION("ListResponse changeSeq, etag, and unchanged roundtrip") {
+        ListResponse resp{};
+        resp.totalCount = 0;
+        resp.queryInfo = "unchanged";
+        resp.changeSeq = 42;
+        resp.etag = "1733580000000-42";
+        resp.unchanged = true;
+
+        Message message{};
+        message.requestId = 9102;
+        message.payload = Response{resp};
+
+        const auto encoded = ProtoSerializer::encode_payload(message);
+        REQUIRE(encoded.has_value());
+        const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+        REQUIRE(decoded.has_value());
+        const auto& rt = std::get<ListResponse>(std::get<Response>(decoded.value().payload));
+        CHECK(rt.changeSeq == 42);
+        CHECK(rt.etag == "1733580000000-42");
+        CHECK(rt.unchanged);
+        CHECK(rt.queryInfo == "unchanged");
+    }
+}
+
 } // namespace yams::daemon::test

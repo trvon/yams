@@ -64,6 +64,9 @@ struct ListResponse {
     uint64_t totalCount = 0;
     std::string queryInfo;
     std::map<std::string, std::string> listStats{};
+    uint64_t changeSeq = 0;
+    std::string etag{};
+    bool unchanged = false;
 };
 
 struct SearchResult {

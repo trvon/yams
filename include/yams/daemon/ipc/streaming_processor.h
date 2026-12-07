@@ -67,6 +67,11 @@ private:
         std::vector<ListEntry> items;
         std::size_t totalCount{0};
         std::size_t pos{0};
+        std::string queryInfo;
+        std::map<std::string, std::string> listStats;
+        uint64_t changeSeq{0};
+        std::string etag;
+        bool unchanged{false};
     };
 
     struct GrepState {

@@ -1192,6 +1192,44 @@ boost::asio::awaitable<Response> RequestDispatcher::handleListRequest(const List
         if (g_forceListUnknownExceptionOnce.exchange(false, std::memory_order_acq_rel)) {
             throw 42;
         }
+        // Capture change sequence & query-scoped ETag before running the query so any concurrent
+        // mutation during the scan cannot be skipped by a subsequent --if-none-match request.
+        // If a TTL document just crossed expiry, offload the MIN(expires_at) refresh to a worker
+        // so the ASIO reactor thread never blocks on SQLite.
+        uint64_t seqBefore = 0;
+        bool hasSeq = false;
+        std::string etagBefore;
+        const bool allowEtag = !listRequestHasRelativeTimeFilter(req);
+        if (serviceManager_) {
+            if (auto metaRepo = serviceManager_->getMetadataRepo()) {
+                if (metaRepo->hasElapsedExpiry()) {
+                    auto seqRes = co_await yams::daemon::dispatch::offload_to_worker(
+                        serviceManager_, "documents.list.seq",
+                        [metaRepo]() -> Result<uint64_t> { return metaRepo->getChangeSequence(); });
+                    if (seqRes) {
+                        seqBefore = seqRes.value();
+                        hasSeq = true;
+                    }
+                } else {
+                    seqBefore = metaRepo->getChangeSequence();
+                    hasSeq = true;
+                }
+                if (allowEtag && hasSeq) {
+                    etagBefore = formatListEtag(seqBefore, req);
+                }
+            }
+        }
+        if (allowEtag && !req.ifNoneMatch.empty() && !etagBefore.empty() &&
+            req.ifNoneMatch == etagBefore) {
+            ListResponse unchangedResp;
+            unchangedResp.totalCount = 0;
+            unchangedResp.queryInfo = "unchanged";
+            unchangedResp.changeSeq = seqBefore;
+            unchangedResp.etag = etagBefore;
+            unchangedResp.unchanged = true;
+            unchangedResp.listStats["etag_short_circuit"] = "1";
+            co_return unchangedResp;
+        }
         const uint32_t listInflightLimit = TuneAdvisor::listInflightLimit();
         const uint32_t listAdmissionWaitMs = TuneAdvisor::listAdmissionWaitMs();
         auto inflightGuard = co_await acquireBoundedAdmission(
@@ -1326,6 +1364,9 @@ boost::asio::awaitable<Response> RequestDispatcher::handleListRequest(const List
                                  .count();
 
         response.queryInfo = serviceResp.queryInfo;
+        response.changeSeq = seqBefore;
+        response.etag = etagBefore;
+        response.unchanged = false;
         response.listStats["service_execution_time_ms"] =
             std::to_string(serviceResp.executionTimeMs);
         response.listStats["phase_dispatch_service_ms"] = std::to_string(serviceMs);

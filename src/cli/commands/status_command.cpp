@@ -61,6 +61,8 @@ public:
         cmd->add_flag("-v,--verbose", verbose_, "Show detailed information");
         cmd->add_flag("--no-physical", noPhysical_,
                       "Skip physical size fallback scan; use daemon stats only");
+        cmd->add_flag("--probe", probeOnly_,
+                      "Fast non-blocking daemon readiness probe (skips local storage fallback)");
         cmd->add_flag(
             "--corpus", corpusStats_,
             "Show corpus statistics for search tuning (doc counts, content type ratios, coverage)");
@@ -101,8 +103,14 @@ public:
     }
 
     Result<void> execute() override {
-        return yams::cli::run_result<void>(this->executeAsync(), std::chrono::milliseconds{10000},
-                                           getExecutor());
+        probeJsonEmitted_ = false;
+        const auto timeout =
+            probeOnly_ ? std::chrono::milliseconds{3000} : std::chrono::milliseconds{10000};
+        auto res = yams::cli::run_result<void>(this->executeAsync(), timeout, getExecutor());
+        if (!res && probeOnly_ && jsonOutput_ && !probeJsonEmitted_) {
+            emitProbeErrorJson(res.error().message);
+        }
+        return res;
     }
 
     boost::asio::awaitable<Result<void>> executeAsync() override {
@@ -114,6 +122,7 @@ public:
                 const auto dataDir = cli_->getDataPath();
                 if (!std::filesystem::exists(dataDir / "yams.db", storeEc)) {
                     if (jsonOutput_) {
+                        probeJsonEmitted_ = true;
                         std::cout << nlohmann::json{{"status", "not_initialized"},
                                                     {"dataDir", dataDir.string()}}
                                          .dump()
@@ -131,18 +140,31 @@ public:
                                                  ? cli_->getDataPath()
                                                  : std::filesystem::path{};
                 yams::cli::CliDaemonRequestOptions daemonOpts;
-                daemonOpts.accessPolicy = yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback;
-                daemonOpts.requestTimeout = std::chrono::seconds(10);
+                daemonOpts.accessPolicy =
+                    probeOnly_ ? yams::cli::CliDaemonAccessPolicy::RequireSocket
+                               : yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback;
+                daemonOpts.requestTimeout =
+                    probeOnly_ ? std::chrono::seconds(2) : std::chrono::seconds(10);
+                daemonOpts.readyTimeout =
+                    probeOnly_ ? std::chrono::seconds(1) : daemonOpts.readyTimeout;
                 daemonOpts.singleUseConnections = cliOneShot;
                 auto cfg = yams::cli::build_cli_daemon_client_config(getExecutor(), explicitDataDir,
                                                                      daemonOpts);
+                if (probeOnly_) {
+                    cfg.autoStart = false;
+                    cfg.connectTimeout = std::chrono::seconds(1);
+                    cfg.headerTimeout = std::chrono::seconds(2);
+                    cfg.bodyTimeout = std::chrono::seconds(2);
+                    cfg.maxRetries = 1;
+                    cfg.initializingRetryBudgetMs = std::chrono::milliseconds(0);
+                }
                 auto planRes = yams::cli::prepare_cli_daemon_client_plan(
                     cfg, daemonOpts.accessPolicy, daemonOpts.readyTimeout);
                 if (planRes) {
                     auto plan = std::move(planRes.value());
                     yams::daemon::DaemonClient client(plan.config);
                     yams::daemon::StatusRequest sreq;
-                    sreq.detailed = verbose_ || jsonOutput_;
+                    sreq.detailed = !probeOnly_ && (verbose_ || jsonOutput_);
                     auto st = co_await client.call(sreq);
                     if (plan.config.singleUseConnections) {
                         client.disconnect();
@@ -155,10 +177,50 @@ public:
                             const auto wanted =
                                 std::filesystem::weakly_canonical(explicitDataDir, ec);
                             if (served != wanted) {
-                                co_return Error{ErrorCode::InvalidState,
-                                                "the daemon on this socket serves " + s.dataDir +
-                                                    ", not " + explicitDataDir.string()};
+                                const std::string mismatchMsg =
+                                    "the daemon on this socket serves " + s.dataDir + ", not " +
+                                    explicitDataDir.string();
+                                if (probeOnly_ && jsonOutput_) {
+                                    emitProbeErrorJson(mismatchMsg);
+                                }
+                                co_return Error{ErrorCode::InvalidState, mismatchMsg};
                             }
+                        }
+                        if (probeOnly_) {
+                            const std::string reportedDataDir =
+                                !s.dataDir.empty()
+                                    ? s.dataDir
+                                    : (cli_ ? cli_->getDataPath().string() : std::string{});
+                            const std::string lifecycle =
+                                s.overallStatus.empty()
+                                    ? (s.ready ? "ready" : (s.running ? "starting" : "stopped"))
+                                    : s.overallStatus;
+                            if (jsonOutput_) {
+                                nlohmann::json j = {
+                                    {"running", s.running},
+                                    {"ready", s.ready},
+                                    {"lifecycle_state", lifecycle},
+                                    {"version", s.version},
+                                    {"uptimeSeconds", s.uptimeSeconds},
+                                    {"activeConnections", s.activeConnections},
+                                    {"memoryUsageMb", s.memoryUsageMb},
+                                    {"cpuUsagePercent", s.cpuUsagePercent},
+                                };
+                                if (!reportedDataDir.empty()) {
+                                    j["dataDir"] = reportedDataDir;
+                                }
+                                probeJsonEmitted_ = true;
+                                std::cout << j.dump() << std::endl;
+                            } else {
+                                std::cout << "daemon=" << lifecycle
+                                          << " ready=" << (s.ready ? "true" : "false")
+                                          << " uptime=" << s.uptimeSeconds << "s"
+                                          << " conn=" << s.activeConnections << std::endl;
+                            }
+                            if (!s.running) {
+                                co_return Error{ErrorCode::InvalidState, "daemon is not running"};
+                            }
+                            co_return Result<void>();
                         }
                         const std::string reportedDataDir =
                             !s.dataDir.empty()
@@ -1266,6 +1328,12 @@ public:
                         }
                         co_return Result<void>();
                     }
+                    if (probeOnly_) {
+                        if (jsonOutput_) {
+                            emitProbeErrorJson(st.error().message);
+                        }
+                        co_return st.error();
+                    }
                     if (st.error().code == ErrorCode::ResourceBusy) {
                         if (jsonOutput_) {
                             nlohmann::json j;
@@ -1277,6 +1345,11 @@ public:
                         }
                         co_return Result<void>();
                     }
+                } else if (probeOnly_) {
+                    if (jsonOutput_) {
+                        emitProbeErrorJson(planRes.error().message);
+                    }
+                    co_return planRes.error();
                 }
             }
             auto ensured = cli_->ensureStorageInitialized();
@@ -1393,15 +1466,32 @@ public:
             }
             co_return Result<void>();
         } catch (const std::exception& e) {
+            if (probeOnly_ && jsonOutput_) {
+                emitProbeErrorJson(e.what());
+            }
             co_return Error{ErrorCode::Unknown, std::string(e.what())};
         }
     }
 
 private:
+    void emitProbeErrorJson(std::string_view message) {
+        if (probeJsonEmitted_) {
+            return;
+        }
+        probeJsonEmitted_ = true;
+        std::cout << nlohmann::json{{"running", false},
+                                    {"ready", false},
+                                    {"error", std::string(message)}}
+                         .dump()
+                  << std::endl;
+    }
+
     YamsCLI* cli_ = nullptr;
     bool jsonOutput_ = false;
     std::string format_ = "text";
     bool verbose_ = false;
+    bool probeOnly_ = false;
+    bool probeJsonEmitted_ = false;
     bool corpusStats_ = false;
     // Default to using daemon-reported physical sizes only; do not local-scan unless opted in
     bool noPhysical_ = true;

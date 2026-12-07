@@ -1405,6 +1405,76 @@ TEST_CASE("Daemon client prune request execution", "[daemon][socket][requests][p
     CHECK(smallDocAfterPrune.value().has_value());
 }
 
+TEST_CASE("Daemon client list ETag ifNoneMatch short-circuit and invalidation",
+          "[daemon][socket][requests][list][etag]") {
+    SKIP_DAEMON_TEST_ON_WINDOWS();
+
+    DaemonHarness::Options options;
+    options.isolateConfig = true;
+    options.isolateState = true;
+    DaemonHarness harness{std::move(options)};
+    requireStarted(harness);
+    std::this_thread::sleep_for(200ms);
+
+    auto client = createClient(harness.socketPath());
+    REQUIRE(yams::cli::run_sync(client.connect(), 5s).has_value());
+
+    // Initial list returns a non-empty ETag.
+    ListRequest firstReq;
+    firstReq.limit = 20;
+    auto firstRes = yams::cli::run_sync(client.list(firstReq), 5s);
+    REQUIRE(firstRes.has_value());
+    CHECK_FALSE(firstRes.value().unchanged);
+    REQUIRE_FALSE(firstRes.value().etag.empty());
+    const auto etag1 = firstRes.value().etag;
+    const auto seq1 = firstRes.value().changeSeq;
+
+    // Matching ifNoneMatch short-circuits without scanning SQLite.
+    ListRequest cachedReq;
+    cachedReq.limit = 20;
+    cachedReq.ifNoneMatch = etag1;
+    auto cachedRes = yams::cli::run_sync(client.list(cachedReq), 5s);
+    REQUIRE(cachedRes.has_value());
+    CHECK(cachedRes.value().unchanged);
+    CHECK(cachedRes.value().etag == etag1);
+    CHECK(cachedRes.value().changeSeq == seq1);
+    CHECK(cachedRes.value().items.empty());
+    CHECK(cachedRes.value().listStats["etag_short_circuit"] == "1");
+
+    // Mismatched query filters must NOT falsely short-circuit on another query's ETag.
+    ListRequest differentQueryReq;
+    differentQueryReq.limit = 20;
+    differentQueryReq.namePattern = "*.md";
+    differentQueryReq.ifNoneMatch = etag1;
+    auto diffRes = yams::cli::run_sync(client.list(differentQueryReq), 5s);
+    REQUIRE(diffRes.has_value());
+    CHECK_FALSE(diffRes.value().unchanged);
+    CHECK(diffRes.value().etag != etag1);
+
+    // Mutate corpus via AddDocumentRequest: ETag must advance and invalidate ifNoneMatch.
+    AddDocumentRequest addReq;
+    addReq.name = "etag_probe.txt";
+    addReq.content = "etag invalidation payload";
+    addReq.noEmbeddings = true;
+    addReq.waitForProcessing = true;
+    auto addRes = yams::cli::run_sync(client.call<AddDocumentRequest>(addReq), 10s);
+    REQUIRE(addRes.has_value());
+
+    auto afterAddRes = yams::cli::run_sync(client.list(cachedReq), 5s);
+    REQUIRE(afterAddRes.has_value());
+    CHECK_FALSE(afterAddRes.value().unchanged);
+    CHECK(afterAddRes.value().changeSeq > seq1);
+    CHECK(afterAddRes.value().etag != etag1);
+    CHECK(afterAddRes.value().totalCount >= 1);
+
+    // Fast non-detailed status probe succeeds cleanly against the live daemon.
+    StatusRequest probeReq;
+    probeReq.detailed = false;
+    auto probeRes = yams::cli::run_sync(client.call(probeReq), 2s);
+    REQUIRE(probeRes.has_value());
+    CHECK(probeRes.value().running);
+}
+
 TEST_CASE("Daemon client graph maintenance request execution",
           "[daemon][socket][requests][graph]") {
     SKIP_DAEMON_TEST_ON_WINDOWS();

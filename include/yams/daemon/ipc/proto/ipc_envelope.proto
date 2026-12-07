@@ -168,6 +168,7 @@ message ListRequest {
   bool match_all_metadata = 37;
   bool latest_per_name = 38;
   string collection = 39;
+  string if_none_match = 40;
   string session_id = 99;
   string instance_id = 100;
 }
@@ -475,6 +476,9 @@ message ListResponse {
   uint64 total_count = 2;
   string query_info = 3;
   repeated KvPair list_stats = 4;
+  uint64 change_seq = 5;
+  string etag = 6;
+  bool unchanged = 7;
 }
 
 message StatusResponse {

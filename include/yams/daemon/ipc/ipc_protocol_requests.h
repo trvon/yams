@@ -200,9 +200,10 @@ struct ListRequest {
     std::string namePattern; // glob pattern for file name/path matching
 
     // Session and collection filtering
-    std::string sessionId;  // filter by session ID
-    std::string collection; // filter by collection name (always ANDed)
-    std::string instanceId; // Instance-level isolation
+    std::string sessionId;   // filter by session ID
+    std::string collection;  // filter by collection name (always ANDed)
+    std::string instanceId;  // Instance-level isolation
+    std::string ifNoneMatch; // Optional ETag for 304-equivalent unchanged short-circuit
 
     // 32-bit integral fields
     int offset = 0;

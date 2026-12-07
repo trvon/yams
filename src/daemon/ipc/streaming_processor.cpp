@@ -204,6 +204,11 @@ StreamingRequestProcessor::process_streaming_impl(Request request) {
                 list_ = ListState{};
                 list_->items = std::move(l->items);
                 list_->totalCount = l->totalCount;
+                list_->queryInfo = std::move(l->queryInfo);
+                list_->listStats = std::move(l->listStats);
+                list_->changeSeq = l->changeSeq;
+                list_->etag = std::move(l->etag);
+                list_->unchanged = l->unchanged;
                 list_->pos = 0;
             }
             pending_request_.emplace(std::make_unique<Request>(std::move(request)));
@@ -465,6 +470,11 @@ boost::asio::awaitable<RequestProcessor::ResponseChunk> StreamingRequestProcesso
                     list_ = ListState{};
                     list_->items = std::move(l->items);
                     list_->totalCount = l->totalCount;
+                    list_->queryInfo = std::move(l->queryInfo);
+                    list_->listStats = std::move(l->listStats);
+                    list_->changeSeq = l->changeSeq;
+                    list_->etag = std::move(l->etag);
+                    list_->unchanged = l->unchanged;
                     list_->pos = 0;
                 } else {
                     spdlog::debug("[SRP] next_chunk: List got non-ListResponse, resetting");
@@ -547,6 +557,13 @@ boost::asio::awaitable<RequestProcessor::ResponseChunk> StreamingRequestProcesso
 
             ListResponse chunk;
             chunk.totalCount = st.totalCount;
+            if (start == 0) {
+                chunk.queryInfo = st.queryInfo;
+                chunk.listStats = st.listStats;
+                chunk.changeSeq = st.changeSeq;
+                chunk.etag = st.etag;
+                chunk.unchanged = st.unchanged;
+            }
             chunk.items.reserve(end - start);
             for (std::size_t i = start; i < end; ++i) {
                 chunk.items.push_back(std::move(st.items[i]));

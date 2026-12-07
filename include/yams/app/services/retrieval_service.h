@@ -118,8 +118,9 @@ struct ListOptions {
     std::string changeWindow = "24h";
     std::string filterTags;
     std::string namePattern;
-    std::string sessionId;  // filter by session ID
-    std::string collection; // filter by collection name (always ANDed)
+    std::string sessionId;   // filter by session ID
+    std::string collection;  // filter by collection name (always ANDed)
+    std::string ifNoneMatch; // Optional ETag for 304-equivalent unchanged short-circuit
     int offset = 0;
     int recentCount = 0;
     int snippetLength = 50;

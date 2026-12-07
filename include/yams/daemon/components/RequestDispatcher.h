@@ -267,6 +267,11 @@ private:
     ServiceManager* serviceManager_;
     StateComponent* state_;
     class DaemonMetrics* metrics_{nullptr};
+    uint64_t etagEpoch_{0};
+
+    std::string formatListEtag(uint64_t seq, const ListRequest& req) const;
+    static bool listRequestHasRelativeTimeFilter(const ListRequest& req);
+    static uint64_t hashListRequestFilters(const ListRequest& req);
 };
 
 } // namespace yams::daemon

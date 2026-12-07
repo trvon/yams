@@ -153,6 +153,7 @@ static yams::daemon::ListRequest makeListRequest(const ListOptions& req_opts) {
     req.latestPerName = req_opts.latestPerName;
     req.sessionId = req_opts.sessionId;
     req.collection = req_opts.collection;
+    req.ifNoneMatch = req_opts.ifNoneMatch;
     return req;
 }
 

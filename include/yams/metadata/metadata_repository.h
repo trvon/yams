@@ -614,6 +614,13 @@ public:
     /// is deferred to the next getCorpusStats() call.
     virtual void signalCorpusStatsStale() = 0;
 
+    /// Monotonic counter incremented on document/metadata mutations and TTL expiries.
+    /// Used for O(1) ETag / conditional list checks.
+    virtual uint64_t getChangeSequence() { return 0; }
+    /// Lock-free hint indicating whether a known TTL expiry has elapsed and getChangeSequence()
+    /// may perform a read query to refresh the next upcoming expiry.
+    virtual bool hasElapsedExpiry() const { return false; }
+
     // Repositories without attempt fencing fail closed rather than publishing legacy readiness.
     virtual Result<EmbeddingDerivationToken> beginDocumentEmbeddingDerivation(const std::string&,
                                                                               const std::string&) {
@@ -1058,6 +1065,8 @@ public:
     Result<int64_t> getDocumentCountByExtractionStatus(ExtractionStatus status) override;
     Result<storage::CorpusStats> getCorpusStats() override;
     void signalCorpusStatsStale() override;
+    uint64_t getChangeSequence() override;
+    bool hasElapsedExpiry() const override;
 
     // Component-owned metrics (lock-free, updated on insert/delete)
     uint64_t getCachedDocumentCount() const noexcept {
@@ -1424,6 +1433,11 @@ private:
     mutable std::unique_ptr<EnumerationCache> cachedEnumerations_;
     mutable std::shared_mutex enumerationCacheMutex_;
     mutable std::atomic<uint64_t> metadataChangeCounter_{0};
+    mutable std::atomic<int64_t> nextExpiryEpoch_{0};
+    mutable std::mutex nextExpiryRefreshMutex_;
+    void bumpChangeSequence(uint64_t delta = 1) const;
+    void noteDocumentExpiry(const std::optional<std::chrono::sys_seconds>& expiresAt) const;
+    void refreshNextExpiryEpochLocked(int64_t nowEpoch);
     static constexpr std::chrono::seconds kEnumerationCacheTtl{60};
 
     // Value counts cache (for getMetadataValueCounts)

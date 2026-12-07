@@ -1040,11 +1040,17 @@ void DaemonClient::StreamingListHandler::onHeaderReceived(const Response& header
         count_ = 0;
         queryInfo_.clear();
         listStats_.clear();
+        changeSeq_ = 0;
+        etag_.clear();
+        unchanged_ = false;
 
         // Store total count from header
         totalCount_ = listRes->totalCount;
         queryInfo_ = listRes->queryInfo;
         listStats_ = listRes->listStats;
+        changeSeq_ = listRes->changeSeq;
+        etag_ = listRes->etag;
+        unchanged_ = listRes->unchanged;
 
         // Pre-allocate results vector if we know the size
         if (totalCount_ > 0 && limit_ > 0) {
@@ -1133,6 +1139,15 @@ bool DaemonClient::StreamingListHandler::onChunkReceived(const Response& chunkRe
         if (!listRes->listStats.empty()) {
             listStats_.insert(listRes->listStats.begin(), listRes->listStats.end());
         }
+        if (listRes->changeSeq > 0) {
+            changeSeq_ = listRes->changeSeq;
+        }
+        if (!listRes->etag.empty()) {
+            etag_ = listRes->etag;
+        }
+        if (listRes->unchanged) {
+            unchanged_ = true;
+        }
 
         // Process items in this chunk
         for (const auto& item : listRes->items) {
@@ -1215,6 +1230,9 @@ Result<ListResponse> DaemonClient::StreamingListHandler::getResults() const {
     response.totalCount = totalCount_;
     response.queryInfo = queryInfo_;
     response.listStats = listStats_;
+    response.changeSeq = changeSeq_;
+    response.etag = etag_;
+    response.unchanged = unchanged_;
 
     return response;
 }

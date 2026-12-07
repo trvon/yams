@@ -5,10 +5,12 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <random>
 #include <regex>
 #include <sstream>
 #include <thread>
@@ -145,13 +147,105 @@ template <> struct RequestHandlerTraits<RepairRequest> {
 
 #undef DEFINE_REQUEST_HANDLER
 
+namespace {
+uint64_t makeDispatcherEtagEpoch() {
+    static std::atomic<uint64_t> instanceCounter{1};
+    std::random_device rd;
+    const uint64_t r0 = static_cast<uint64_t>(rd());
+    const uint64_t r1 = static_cast<uint64_t>(rd());
+    const uint64_t seq = instanceCounter.fetch_add(1, std::memory_order_relaxed);
+    // Mix random bits with monotonic instance id so back-to-back instances never collide.
+    const uint64_t mixed = (r0 << 32) ^ r1 ^ (seq * 0x9e3779b97f4a7c15ULL);
+    return mixed == 0 ? seq : mixed;
+}
+
+void fnv1aMixBytes(uint64_t& h, const void* data, std::size_t len) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    for (std::size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(bytes[i]);
+        h *= 1099511628211ULL;
+    }
+}
+
+void fnv1aMixString(uint64_t& h, std::string_view s) {
+    const uint64_t len = static_cast<uint64_t>(s.size());
+    fnv1aMixBytes(h, &len, sizeof(len));
+    if (!s.empty()) {
+        fnv1aMixBytes(h, s.data(), s.size());
+    }
+}
+
+template <typename T> void fnv1aMixPod(uint64_t& h, const T& v) {
+    fnv1aMixBytes(h, &v, sizeof(v));
+}
+} // namespace
+
 RequestDispatcher::RequestDispatcher(IDaemonLifecycle* lifecycle, ServiceManager* serviceManager,
                                      StateComponent* state)
-    : lifecycle_(lifecycle), serviceManager_(serviceManager), state_(state) {}
+    : lifecycle_(lifecycle), serviceManager_(serviceManager), state_(state),
+      etagEpoch_(makeDispatcherEtagEpoch()) {}
 
 RequestDispatcher::RequestDispatcher(IDaemonLifecycle* lifecycle, ServiceManager* serviceManager,
                                      StateComponent* state, DaemonMetrics* metrics)
-    : lifecycle_(lifecycle), serviceManager_(serviceManager), state_(state), metrics_(metrics) {}
+    : lifecycle_(lifecycle), serviceManager_(serviceManager), state_(state), metrics_(metrics),
+      etagEpoch_(makeDispatcherEtagEpoch()) {}
+
+bool RequestDispatcher::listRequestHasRelativeTimeFilter(const ListRequest& req) {
+    return req.showChanges || !req.sinceTime.empty() || !req.createdAfter.empty() ||
+           !req.createdBefore.empty() || !req.modifiedAfter.empty() ||
+           !req.modifiedBefore.empty() || !req.indexedAfter.empty() || !req.indexedBefore.empty();
+}
+
+uint64_t RequestDispatcher::hashListRequestFilters(const ListRequest& req) {
+    uint64_t h = 14695981039346656037ULL;
+    fnv1aMixPod(h, req.limit);
+    fnv1aMixPod(h, req.offset);
+    fnv1aMixPod(h, req.recentCount);
+    fnv1aMixPod(h, req.recent);
+    fnv1aMixPod(h, req.reverse);
+    fnv1aMixPod(h, req.verbose);
+    fnv1aMixPod(h, req.showSnippets);
+    fnv1aMixPod(h, req.noSnippets);
+    fnv1aMixPod(h, req.snippetLength);
+    fnv1aMixPod(h, req.showMetadata);
+    fnv1aMixPod(h, req.showTags);
+    fnv1aMixPod(h, req.groupBySession);
+    fnv1aMixPod(h, req.pathsOnly);
+    fnv1aMixPod(h, req.binaryOnly);
+    fnv1aMixPod(h, req.textOnly);
+    fnv1aMixPod(h, req.showDeleted);
+    fnv1aMixPod(h, req.matchAllTags);
+    fnv1aMixPod(h, req.matchAllMetadata);
+    fnv1aMixPod(h, req.latestPerName);
+    fnv1aMixString(h, req.sortBy);
+    fnv1aMixString(h, req.fileType);
+    fnv1aMixString(h, req.mimeType);
+    fnv1aMixString(h, req.extensions);
+    fnv1aMixString(h, req.filterTags);
+    fnv1aMixString(h, req.namePattern);
+    fnv1aMixString(h, req.sessionId);
+    fnv1aMixString(h, req.collection);
+    const uint64_t tagCount = static_cast<uint64_t>(req.tags.size());
+    fnv1aMixPod(h, tagCount);
+    for (const auto& t : req.tags) {
+        fnv1aMixString(h, t);
+    }
+    const uint64_t metaCount = static_cast<uint64_t>(req.metadataFilters.size());
+    fnv1aMixPod(h, metaCount);
+    for (const auto& [k, v] : req.metadataFilters) {
+        fnv1aMixString(h, k);
+        fnv1aMixString(h, v);
+    }
+    return h;
+}
+
+std::string RequestDispatcher::formatListEtag(uint64_t seq, const ListRequest& req) const {
+    char buf[64];
+    const uint64_t queryHash = hashListRequestFilters(req);
+    std::snprintf(buf, sizeof(buf), "%llx-%llx-%llu", static_cast<unsigned long long>(etagEpoch_),
+                  static_cast<unsigned long long>(queryHash), static_cast<unsigned long long>(seq));
+    return std::string(buf);
+}
 
 ServiceManager* RequestDispatcher::getServiceManager() const {
     return serviceManager_;
