@@ -294,6 +294,23 @@ TEST_CASE("MetadataRepository: searchCandidates matches search top-K and caches 
     CHECK(candCached.value().results[0].document.sha256Hash ==
           cand.value().results[0].document.sha256Hash);
 
+    // Strict-AND searchCandidates (:cand) and NL-OR searchCandidates (:cand_or) must NOT alias
+    // in the query cache for a sparse natural-language query.
+    auto strictMiss =
+        repo.searchCandidates("who should study cytokine pathways", 3, 0, std::nullopt, false);
+    REQUIRE(strictMiss.has_value());
+    CHECK(strictMiss.value().results.empty());
+
+    auto nlOrHit =
+        repo.searchCandidates("who should study cytokine pathways", 3, 0, std::nullopt, true);
+    REQUIRE(nlOrHit.has_value());
+    CHECK(nlOrHit.value().results.size() == 3);
+
+    auto strictStillMiss =
+        repo.searchCandidates("who should study cytokine pathways", 3, 0, std::nullopt, false);
+    REQUIRE(strictStillMiss.has_value());
+    CHECK(strictStillMiss.value().results.empty());
+
     pool.shutdown();
     std::error_code ec;
     std::filesystem::remove(dbPath, ec);

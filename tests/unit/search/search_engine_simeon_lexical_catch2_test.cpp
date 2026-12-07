@@ -368,3 +368,107 @@ TEST_CASE("SearchEngine fills underfilled lexical pools via Simeon and skips agg
     CHECK(ids.count("hash_b") == 1u);
     CHECK(ids.count("hash_c") == 1u);
 }
+
+TEST_CASE("SearchEngine prose query fuses FTS5 NL-OR text and full-corpus SimeonText independently",
+          "[search][simeon][integration][catch2]") {
+    // No single document contains all query terms ("who should be careful about curcumin"),
+    // so strict implicit-AND FTS5 returns 0 hits while FTS5 NL-OR matches hash_a and hash_b.
+    // With textMaxResults=2, FTS5 NL-OR fills its page completely (baseFtsHitCount == limit),
+    // yet corpus-wide direct SimeonText must STILL run using its own dedupe set and skip
+    // redundant SimeonText self-reranking in lexical_rerank.
+    constexpr std::array<std::pair<std::string_view, std::string_view>, 4> kProseCorpus{{
+        {"hash_a", "curcumin safety careful patients taking anticoagulants"},
+        {"hash_b", "curcumin turmeric spice recipe"},
+        {"hash_c", "unrelated cardiovascular exercise study"},
+        {"hash_d", "unrelated sleep metabolism trial"},
+    }};
+    auto corpus = makeCorpus(kProseCorpus);
+    auto cfg = makeLexicalOnlyConfig();
+    cfg.includeDebugInfo = true;
+    cfg.enableReranking = false;
+    cfg.textWeight = 0.60F;
+    cfg.simeonTextWeight = 0.40F;
+    cfg.textMaxResults = 2;
+
+    auto engine = makeEngine(corpus, cfg);
+    auto backend = std::make_unique<SimeonLexicalBackend>(SimeonLexicalBackend::Config{});
+    auto* backendRaw = backend.get();
+    engine->setSimeonLexicalBackend(std::move(backend));
+    REQUIRE(waitReady(*backendRaw, std::chrono::seconds(5)));
+
+    SearchParams params;
+    params.limit = 4;
+    auto response = engine->searchWithResponse("Who should be careful about curcumin", params);
+    REQUIRE(response.has_value());
+    REQUIRE_FALSE(response.value().results.empty());
+
+    // hash_a has both "curcumin" and "careful" -> must rank #1 via FTS5 NL-OR + SimeonText.
+    CHECK(response.value().results.front().document.sha256Hash == "hash_a");
+
+    // Both FTS5 text (keywordScore > 0) AND corpus-wide direct SimeonText (graphTextScore > 0
+    // and >=2 direct hits, proving FTS5 seenHashes did not suppress SimeonText) must contribute,
+    // even though FTS5 NL-OR filled its 2-doc page.
+    CHECK(response.value().results.front().keywordScore > 0.0);
+    CHECK(response.value().results.front().graphTextScore.value_or(0.0) > 0.0);
+    const auto& debug = response.value().debugStats;
+    REQUIRE(debug.contains("simeon_direct_raw_hit_count"));
+    CHECK(std::stoull(debug.at("simeon_direct_raw_hit_count")) >= 2u);
+    REQUIRE(debug.contains("simeon_direct_added_count"));
+    CHECK(std::stoull(debug.at("simeon_direct_added_count")) >= 2u);
+
+    // Redundant SimeonText self-rerank must be explicitly skipped when SimeonText contributed to
+    // fusion and neither staticEmbedding nor an explicit lexicalRerank setting is configured.
+    REQUIRE(debug.contains("lexical_rerank_applied"));
+    CHECK(debug.at("lexical_rerank_applied") == "0");
+    REQUIRE(debug.contains("lexical_rerank_skip_reason"));
+    CHECK(debug.at("lexical_rerank_skip_reason") == "redundant_simeon_lexical");
+
+    // Explicit lexicalRerankDepthOverride must still run lexical_rerank when requested.
+    auto overrideCfg = cfg;
+    overrideCfg.lexicalRerankDepth = 4;
+    overrideCfg.lexicalRerankDepthOverride = 4;
+    auto overrideEngine = makeEngine(corpus, overrideCfg);
+    auto overrideBackend = std::make_unique<SimeonLexicalBackend>(SimeonLexicalBackend::Config{});
+    auto* overrideBackendRaw = overrideBackend.get();
+    overrideEngine->setSimeonLexicalBackend(std::move(overrideBackend));
+    REQUIRE(waitReady(*overrideBackendRaw, std::chrono::seconds(5)));
+
+    auto overrideResponse =
+        overrideEngine->searchWithResponse("Who should be careful about curcumin", params);
+    REQUIRE(overrideResponse.has_value());
+    REQUIRE(overrideResponse.value().debugStats.contains("lexical_rerank_applied"));
+    CHECK(overrideResponse.value().debugStats.at("lexical_rerank_applied") == "1");
+}
+
+TEST_CASE("SearchEngine underfilled lexical fallback works cleanly when simeonTextWeight is 0",
+          "[search][simeon][integration][catch2]") {
+    constexpr std::array<std::pair<std::string_view, std::string_view>, 4> kZeroWeightCorpus{{
+        {"hash_a", "alpha protocol spec one"},
+        {"hash_b", "alpha protocol spec two"},
+        {"hash_c", "alphabetic protocol entry"},
+        {"hash_d", "gamma unrelated entry"},
+    }};
+    auto corpus = makeCorpus(kZeroWeightCorpus);
+    auto cfg = makeLexicalOnlyConfig();
+    cfg.includeDebugInfo = true;
+    cfg.enableReranking = false;
+    cfg.textWeight = 1.0F;
+    cfg.simeonTextWeight = 0.0F;
+    cfg.textMaxResults = 10;
+
+    auto engine = makeEngine(corpus, cfg);
+    auto backend = std::make_unique<SimeonLexicalBackend>(SimeonLexicalBackend::Config{});
+    auto* backendRaw = backend.get();
+    engine->setSimeonLexicalBackend(std::move(backend));
+    REQUIRE(waitReady(*backendRaw, std::chrono::seconds(5)));
+
+    SearchParams params;
+    params.limit = 10;
+    auto response = engine->searchWithResponse("alpha", params);
+    REQUIRE(response.has_value());
+    const auto ids = hashSet(response.value().results);
+    CHECK(ids.count("hash_a") == 1u);
+    CHECK(ids.count("hash_b") == 1u);
+    REQUIRE(response.value().debugStats.contains("simeon_direct_raw_hit_count"));
+    CHECK(std::stoull(response.value().debugStats.at("simeon_direct_raw_hit_count")) >= 2u);
+}

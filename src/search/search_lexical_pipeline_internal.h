@@ -56,14 +56,6 @@ void appendLexicalBatch(const std::string& query, QueryIntent queryIntent,
                         ComponentResult::Source source, std::vector<ComponentResult>& results,
                         QueryExpansionStats* expansionStats);
 
-Fts5CandidatePoolStats fetchFts5CandidatePool(
-    const std::shared_ptr<yams::metadata::MetadataRepository>& metadataRepo,
-    SimeonLexicalBackend* backend, std::string* lastSimeonRouteRecipe, const std::string& query,
-    QueryIntent queryIntent, const SearchEngineConfig& config, size_t limit,
-    QueryExpansionStats* expansionStats, std::vector<ComponentResult>& results,
-    std::unordered_set<std::string>& seenHashes,
-    const std::function<std::vector<std::string>(const std::string&, size_t)>& subPhraseGenerator);
-
 std::unordered_map<std::string, float>
 lookupQueryTermIdf(const std::shared_ptr<yams::metadata::MetadataRepository>& metadataRepo,
                    const std::string& query);

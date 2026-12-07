@@ -1181,7 +1181,7 @@ TEST_CASE("applyCommunityLayer: SCIENTIFIC → Code blend keeps sub-phrase off",
     CHECK((params.weights.simeonText.value == Approx(simeonBefore)));
 }
 
-TEST_CASE("resolveQueryPolicy: SCIENTIFIC CamelCase query preserves simeonText share",
+TEST_CASE("resolveQueryPolicy: SCIENTIFIC prose CamelCase query avoids Street/SMALL_CODE override",
           "[unit][search_tuner][community][simeon_text]") {
     CorpusStats stats;
     stats.docCount = 5000;
@@ -1191,16 +1191,29 @@ TEST_CASE("resolveQueryPolicy: SCIENTIFIC CamelCase query preserves simeonText s
     SearchTuner tuner(stats, TuningState::SCIENTIFIC);
     const auto snap = tuner.snapshot();
 
-    // Real SciFact-style claim with CamelCase protein token (triggers Code intent + SMALL_CODE).
+    // Real SciFact-style prose claim with a CamelCase protein token must stay on Neighborhood
+    // zoom without SMALL_CODE community override so KG stays off and rescue/fusion windows stay
+    // intact.
     const auto resolution =
         resolveQueryPolicy("The DdrB protein from Deinococcus radiodurans is an alternative SSB.",
                            snap.config, snap.params, snap.state, /*semanticOnly=*/false);
 
     REQUIRE(resolution.routeDecision.intent.label == QueryIntent::Code);
-    REQUIRE(resolution.communityOverride == TuningState::SMALL_CODE);
+    CHECK_FALSE(resolution.communityOverride.has_value());
+    CHECK(resolution.effectiveZoomLevel == SearchEngineConfig::NavigationZoomLevel::Neighborhood);
+    CHECK(resolution.config.kgWeight == Approx(0.0f));
+    CHECK(resolution.config.semanticRescueSlots >= 1u);
     CHECK(resolution.config.simeonTextWeight > 0.25f);
-    CHECK(resolution.config.simeonTextWeight == Approx(0.3281f).margin(0.01f));
-    CHECK(resolution.config.textWeight == Approx(0.5108f).margin(0.01f));
+
+    // Genuine short CamelCase code lookup on a SCIENTIFIC corpus still gets Street + SMALL_CODE
+    // while preserving SCIENTIFIC's simeonText share.
+    const auto shortLookup =
+        resolveQueryPolicy("resolveGraphCandidateNodeId", snap.config, snap.params, snap.state,
+                           /*semanticOnly=*/false);
+    REQUIRE(shortLookup.routeDecision.intent.label == QueryIntent::Code);
+    REQUIRE(shortLookup.communityOverride == TuningState::SMALL_CODE);
+    CHECK(shortLookup.effectiveZoomLevel == SearchEngineConfig::NavigationZoomLevel::Street);
+    CHECK(shortLookup.config.simeonTextWeight > 0.25f);
 }
 
 TEST_CASE("applyCommunityLayer: nullopt is no-op", "[unit][search_tuner][community]") {

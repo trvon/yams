@@ -937,8 +937,7 @@ public:
 
     /// Keyword search entry point. Same as search(), except that a natural-language query whose
     /// implicit-AND match returns less than a full page is rerun as a BM25-ranked OR over the
-    /// same terms. Candidate generators (hybrid text, grep prefilter) keep using search().
-    /// YAMS_FTS_NL_OR_FALLBACK=0/1 overrides the default of either entry point.
+    /// same terms. YAMS_FTS_NL_OR_FALLBACK=0/1 overrides the default of either entry point.
     Result<SearchResults>
     searchKeyword(const std::string& query, int limit = 50, int offset = 0,
                   const std::optional<std::vector<int64_t>>& docIds = std::nullopt);
@@ -949,6 +948,13 @@ public:
     Result<SearchResults>
     searchCandidates(const std::string& query, int limit = 50, int offset = 0,
                      const std::optional<std::vector<int64_t>>& docIds = std::nullopt);
+
+    /// Overload of searchCandidates() that explicitly controls whether sparse natural-language
+    /// implicit-AND matches fall back to a BM25-ranked OR query (ABI-compatible with the 4-arg
+    /// entry point above).
+    Result<SearchResults> searchCandidates(const std::string& query, int limit, int offset,
+                                           const std::optional<std::vector<int64_t>>& docIds,
+                                           bool nlOrFallback);
 
     // Fuzzy search operations
     Result<SearchResults>

@@ -63,6 +63,13 @@ MetadataRepository::searchCandidates(const std::string& query, int limit, int of
 }
 
 Result<SearchResults>
+MetadataRepository::searchCandidates(const std::string& query, int limit, int offset,
+                                     const std::optional<std::vector<int64_t>>& docIds,
+                                     bool nlOrFallback) {
+    return searchFullText(query, limit, offset, docIds, nlOrFallback, false);
+}
+
+Result<SearchResults>
 MetadataRepository::searchFullText(const std::string& query, int limit, int offset,
                                    const std::optional<std::vector<int64_t>>& docIds,
                                    bool nlOrFallbackByDefault, bool computeTotalCount) {
@@ -92,7 +99,8 @@ MetadataRepository::searchFullText(const std::string& query, int limit, int offs
             cacheKey.append(std::to_string(limit));
             cacheKey.push_back(':');
             cacheKey.append(std::to_string(offset));
-            cacheKey.append(nlOrFallbackByDefault ? ":kw" : (computeTotalCount ? ":fts" : ":cand"));
+            cacheKey.append(nlOrFallbackByDefault ? (computeTotalCount ? ":kw" : ":cand_or")
+                                                  : (computeTotalCount ? ":fts" : ":cand"));
 
             auto snapshot =
                 std::atomic_load_explicit(&queryCacheSnapshot_, std::memory_order_acquire);
@@ -122,10 +130,13 @@ MetadataRepository::searchFullText(const std::string& query, int limit, int offs
         const bool nlAutoPhrase = parseEnvFlag("YAMS_FTS_NL_AUTO_PHRASE", true);
         const bool nlAutoPrefix = parseEnvFlag("YAMS_FTS_NL_PREFIX", true);
         // Natural-language queries run as an implicit AND first. A sentence-length query rarely
-        // has every term in one document, so for keyword search a short AND page is rerun as a
-        // BM25-ranked OR over the same terms; strict AND returned nothing for most prose queries.
-        // Candidate generators keep AND, which the hybrid text pipeline expands on its own.
-        int nlMinResults = nlOrFallbackByDefault ? effectiveLimit : 3;
+        // has every term in one document, so keyword search and NL-enabled hybrid candidate
+        // generation rerun a sparse AND page as a BM25-ranked OR over the same terms. For
+        // candidate generation (computeTotalCount == false), cap the threshold at 15 so queries
+        // that already have abundant exact AND hits avoid a redundant broad OR scan.
+        int nlMinResults = nlOrFallbackByDefault
+                               ? (computeTotalCount ? effectiveLimit : std::min(effectiveLimit, 15))
+                               : 3;
         if (const char* s = std::getenv("YAMS_FTS_NL_MIN_RESULTS"); // NOLINT(concurrency-mt-unsafe)
             s && *s) {
             nlMinResults = std::max(0, std::atoi(s));
