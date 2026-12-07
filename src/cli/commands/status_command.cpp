@@ -121,16 +121,20 @@ public:
                 std::error_code storeEc;
                 const auto dataDir = cli_->getDataPath();
                 if (!std::filesystem::exists(dataDir / "yams.db", storeEc)) {
+                    const std::string errMsg = "no YAMS store at " + dataDir.string() +
+                                               "; run `yams --data-dir " + dataDir.string() +
+                                               " init`";
                     if (jsonOutput_) {
-                        probeJsonEmitted_ = true;
-                        std::cout << nlohmann::json{{"status", "not_initialized"},
-                                                    {"dataDir", dataDir.string()}}
-                                         .dump()
-                                  << std::endl;
+                        if (probeOnly_) {
+                            emitProbeErrorJson(errMsg, dataDir.string());
+                        } else {
+                            std::cout << nlohmann::json{{"status", "not_initialized"},
+                                                        {"dataDir", dataDir.string()}}
+                                             .dump()
+                                      << std::endl;
+                        }
                     }
-                    co_return Error{ErrorCode::NotInitialized,
-                                    "no YAMS store at " + dataDir.string() +
-                                        "; run `yams --data-dir " + dataDir.string() + " init`"};
+                    co_return Error{ErrorCode::NotInitialized, errMsg};
                 }
             }
 
@@ -219,6 +223,10 @@ public:
                             }
                             if (!s.running) {
                                 co_return Error{ErrorCode::InvalidState, "daemon is not running"};
+                            }
+                            if (!s.ready) {
+                                co_return Error{ErrorCode::NotInitialized,
+                                                "daemon is not ready (" + lifecycle + ")"};
                             }
                             co_return Result<void>();
                         }
@@ -1474,16 +1482,16 @@ public:
     }
 
 private:
-    void emitProbeErrorJson(std::string_view message) {
+    void emitProbeErrorJson(std::string_view message, std::string_view dataDir = {}) {
         if (probeJsonEmitted_) {
             return;
         }
         probeJsonEmitted_ = true;
-        std::cout << nlohmann::json{{"running", false},
-                                    {"ready", false},
-                                    {"error", std::string(message)}}
-                         .dump()
-                  << std::endl;
+        nlohmann::json j = {{"running", false}, {"ready", false}, {"error", std::string(message)}};
+        if (!dataDir.empty()) {
+            j["dataDir"] = std::string(dataDir);
+        }
+        std::cout << j.dump() << std::endl;
     }
 
     YamsCLI* cli_ = nullptr;

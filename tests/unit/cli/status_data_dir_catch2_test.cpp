@@ -87,9 +87,30 @@ TEST_CASE("status fails for a data directory with no store", "[cli][status][data
     EmbeddedCorpus corpus;
     const auto missing = (corpus.root / "never-initialized").string();
 
-    const auto [rc, out] = runCli({"yams", "--data-dir", missing, "status"});
-    INFO(out);
-    CHECK(rc != 0);
+    SECTION("human output") {
+        const auto [rc, out] = runCli({"yams", "--data-dir", missing, "status"});
+        INFO(out);
+        CHECK(rc != 0);
+    }
+    SECTION("json output preserves legacy not_initialized contract") {
+        const auto [rc, out] = runCli({"yams", "--data-dir", missing, "status", "--json"});
+        INFO(out);
+        CHECK(rc != 0);
+        const auto j = nlohmann::json::parse(out);
+        CHECK(j.at("status").get<std::string>() == "not_initialized");
+        CHECK(j.at("dataDir").get<std::string>() == missing);
+    }
+    SECTION("probe json output uses running/ready error contract") {
+        const auto [rc, out] =
+            runCli({"yams", "--data-dir", missing, "status", "--probe", "--json"});
+        INFO(out);
+        CHECK(rc != 0);
+        const auto j = nlohmann::json::parse(out);
+        CHECK(j.at("running").get<bool>() == false);
+        CHECK(j.at("ready").get<bool>() == false);
+        CHECK(j.contains("error"));
+        CHECK(j.at("dataDir").get<std::string>() == missing);
+    }
 }
 
 TEST_CASE("status --probe skips local fallback when daemon is unavailable",
