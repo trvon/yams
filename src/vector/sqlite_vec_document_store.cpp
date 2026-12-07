@@ -60,6 +60,10 @@ Result<void> SqliteVecBackend::Impl::insertVectorsBatch(const std::vector<Vector
         !stmt_delete_by_chunk_id_) {
         prepareStatements();
     }
+    if (!stmt_insert_ || !stmt_get_rowid_ || !stmt_select_by_chunk_id_ ||
+        !stmt_delete_by_chunk_id_) {
+        return Error{ErrorCode::DatabaseError, "Failed to prepare batch insert statements"};
+    }
 
     // Begin transaction with libsql-aware retry logic
     if (!detail::beginTransactionWithRetry(db_)) {
@@ -215,10 +219,12 @@ Result<void> SqliteVecBackend::Impl::updateVector(const std::string& chunk_id,
         return owner;
     }
 
-    if (!stmt_get_rowid_ || !stmt_select_by_chunk_id_ || !stmt_delete_by_chunk_id_) {
+    if (!stmt_get_rowid_ || !stmt_select_by_chunk_id_ || !stmt_delete_by_chunk_id_ ||
+        !stmt_insert_) {
         prepareStatements();
     }
-    if (!stmt_get_rowid_ || !stmt_delete_by_chunk_id_) {
+    if (!stmt_get_rowid_ || !stmt_select_by_chunk_id_ || !stmt_delete_by_chunk_id_ ||
+        !stmt_insert_) {
         return Error{ErrorCode::DatabaseError,
                      "Update vector statements not prepared: " + std::string(sqlite3_errmsg(db_))};
     }
@@ -317,9 +323,9 @@ Result<void> SqliteVecBackend::Impl::deleteVector(const std::string& chunk_id) {
     if (!stmt_get_rowid_ || !stmt_select_by_chunk_id_ || !stmt_delete_by_chunk_id_) {
         prepareStatements();
     }
-    if (!stmt_get_rowid_ || !stmt_delete_by_chunk_id_) {
+    if (!stmt_get_rowid_ || !stmt_select_by_chunk_id_ || !stmt_delete_by_chunk_id_) {
         return Error{ErrorCode::DatabaseError,
-                     "Delete vector statement not prepared: " + std::string(sqlite3_errmsg(db_))};
+                     "Delete vector statements not prepared: " + std::string(sqlite3_errmsg(db_))};
     }
 
     // Get rowid and dimension first
