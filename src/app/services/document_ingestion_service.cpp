@@ -72,6 +72,20 @@ TimeoutBudget saturatingAdd(TimeoutBudget lhs, TimeoutBudget rhs) {
 
 } // namespace
 
+bool detail::isTerminalDaemonAddError(const Error& error) {
+    switch (error.code) {
+        case ErrorCode::Conflict:
+        case ErrorCode::InvalidArgument:
+        case ErrorCode::PermissionDenied:
+            return true;
+        case ErrorCode::ResourceExhausted:
+            // --max-active refusals carry structured details; daemon overload does not.
+            return error.detailsJson.has_value() && !error.detailsJson->empty();
+        default:
+            return false;
+    }
+}
+
 std::chrono::milliseconds detail::calculateAddTimeout(const AddOptions& options) {
     const auto retries = static_cast<TimeoutBudget>(std::max(0, options.retries));
     const auto timeoutMs = static_cast<TimeoutBudget>(std::max(1, options.timeoutMs));
@@ -297,10 +311,7 @@ addViaDaemonWithClient(std::shared_ptr<yams::daemon::DaemonClient> client, AddOp
                 }
                 co_return res;
             }
-            if (res.error().code == ErrorCode::Conflict ||
-                res.error().code == ErrorCode::InvalidArgument ||
-                res.error().code == ErrorCode::PermissionDenied ||
-                res.error().code == ErrorCode::ResourceExhausted) {
+            if (detail::isTerminalDaemonAddError(res.error())) {
                 co_return res.error();
             }
             lastError = res.error().message;

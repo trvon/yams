@@ -67,6 +67,12 @@ namespace detail {
 
 std::chrono::milliseconds calculateAddTimeout(const AddOptions& options);
 
+// True when a daemon add failed for a reason retrying cannot fix: bad input,
+// a CAS conflict, a write guard, or a --max-active refusal (ResourceExhausted
+// with structured details). Daemon overload is also ResourceExhausted but
+// carries no details and is retried with backoff.
+bool isTerminalDaemonAddError(const Error& error);
+
 } // namespace detail
 
 struct DeleteOptions {
