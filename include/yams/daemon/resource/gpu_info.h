@@ -20,6 +20,10 @@
 #include <wrl/client.h>
 #endif
 
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
 namespace yams::daemon::resource {
 
 struct GpuInfo {
@@ -193,8 +197,6 @@ inline void detectLinuxGpu(GpuInfo& info) {
 #endif // __linux__
 
 #if defined(__APPLE__)
-#include <sys/sysctl.h>
-
 // Helper: read a sysctl string value by name. Returns empty on failure.
 inline std::string sysctlString(const char* name) {
     size_t len = 0;

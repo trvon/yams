@@ -32,6 +32,7 @@ nav:
   - Project:
       - Roadmap: roadmap.md
       - Design Language: design.md
+      - YAMS Cloud (coming soon): cloud.md
       - Privacy Policy: privacy.md
       - Newsletter: newsletter.md
       - Source mirroring: source-mirroring.md
