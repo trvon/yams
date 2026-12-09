@@ -1516,7 +1516,8 @@ if catch2_dep.found()
     'sources': files('unit/daemon/request_handler_mux_writer_catch2_test.cpp'),
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'daemon', 'ipc', 'mux'],
-    'posix_only': true,  # socket cases SKIP on Windows; caps case runs anywhere
+    # Not posix_only: the caps case runs on Windows while the socket cases
+    # SKIP() under #ifdef _WIN32, so Catch2 exits 0 (not 4) on every platform.
     'timeout': 60,
     'is_parallel': false,
   }]
