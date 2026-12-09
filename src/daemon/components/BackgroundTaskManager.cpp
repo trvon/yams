@@ -851,8 +851,8 @@ bool BackgroundTaskManager::periodicMaintenanceAdmitted(DeferrableWork kind) noe
 }
 
 boost::asio::awaitable<std::size_t> BackgroundTaskManager::runDocumentRetentionTick(
-    const yams::app::services::AppContext& appCtx, std::size_t keepLatest,
-    const boost::asio::any_io_executor& executor, const std::atomic<bool>& stopFlag,
+    yams::app::services::AppContext appCtx, std::size_t keepLatest,
+    boost::asio::any_io_executor executor, const std::atomic<bool>& stopFlag,
     std::function<bool()> admitBatch, std::size_t batchSize, std::size_t maxCandidatesPerTick) {
     if (!appCtx.store || !appCtx.metadataRepo || stopFlag.load(std::memory_order_acquire)) {
         co_return 0;
