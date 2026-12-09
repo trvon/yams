@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.25.1](https://github.com/trvon/yams/compare/v0.25.0...v0.25.1) (2026-12-09)
+
+
+### Fixed
+
+* **daemon:** include &lt;sys/sysctl.h&gt; at file scope in gpu_info.h ([c0f52eb](https://github.com/trvon/yams/commit/c0f52eb3b40db9c473bc19c46747d7f51ed10eea))
+
 ## [0.25.0](https://github.com/trvon/yams/compare/v0.24.0...v0.25.0) (2026-12-04)
 
 ### Added
