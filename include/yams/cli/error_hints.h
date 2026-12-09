@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -17,7 +18,53 @@ struct ErrorHint {
     std::string hint;    // Short actionable suggestion
     std::string command; // Suggested command to run (if any)
     std::string docLink; // Documentation link (if any)
+    // Stable machine-readable class for policy refusals (e.g. "immutable_path"); empty otherwise.
+    // Printed as its own "class:" line so scripts and agents can branch without parsing prose.
+    std::string errorClass;
 };
+
+/**
+ * Hints for metadata write-guard rejections. These come back as
+ * PermissionDenied, ResourceExhausted or Conflict, whose generic hints
+ * (file permissions, batch size, database lock) do not apply. Each carries a
+ * stable errorClass; the class names are a CLI contract, do not rename them.
+ */
+inline std::optional<ErrorHint> getWriteGuardHint(std::string_view message) {
+    auto has = [&](std::string_view needle) {
+        return message.find(needle) != std::string_view::npos;
+    };
+    ErrorHint hint;
+    if (has("is immutable and cannot be")) {
+        hint.hint = "Path was added with --immutable; it cannot be overwritten, updated or "
+                    "deleted until its TTL expires. Write to a new path instead";
+        hint.errorClass = "immutable_path";
+        return hint;
+    }
+    if (has("Locked metadata key '") || has("' is locked and cannot be modified")) {
+        hint.hint = "Key was locked with --lock-meta; resend it with its current value, or write "
+                    "to a new path";
+        hint.errorClass = "metadata_key_locked";
+        return hint;
+    }
+    if (has("active lease cap reached")) {
+        hint.hint = "--max-active limit reached for this lease scope; wait for a lease to expire, "
+                    "delete one, or raise --max-active";
+        hint.errorClass = "lease_cap_reached";
+        return hint;
+    }
+    if (has("uses reserved '")) {
+        hint.hint = "Metadata keys starting with 'yams:' are reserved for YAMS; rename the key";
+        hint.errorClass = "reserved_metadata_key";
+        return hint;
+    }
+    if (has("conflict: current_hash=")) {
+        hint.hint = "Path head changed (--expect-hash/--if-not-exists precondition failed); "
+                    "re-read the head, merge, and retry with the new hash";
+        hint.errorClass = "precondition_failed";
+        return hint;
+    }
+    return std::nullopt;
+}
 
 /**
  * Get an actionable hint for a given error.
@@ -69,6 +116,13 @@ inline ErrorHint getErrorHint(ErrorCode code, std::string_view message,
                 hint.command = "yams daemon start";
                 return hint;
         }
+    }
+
+    // Write guards (--immutable, --lock-meta, --max-active, reserved keys, CAS).
+    // Checked before the generic patterns: guard messages quote user paths and
+    // keys, which can contain words like "daemon", "vector" or "locked".
+    if (auto guard = getWriteGuardHint(message)) {
+        return *guard;
     }
 
     // Pattern-based hints (check message content first for specificity)
@@ -241,6 +295,8 @@ inline std::string formatErrorWithHint(ErrorCode code, std::string_view message,
     }
     if (!hint.docLink.empty())
         result += "\nsee: " + hint.docLink;
+    if (!hint.errorClass.empty())
+        result += "\nclass: " + hint.errorClass;
     return result;
 }
 

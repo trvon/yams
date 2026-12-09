@@ -343,3 +343,93 @@ TEST_CASE("ErrorHints - IPC timeout kind gives load hint", "[cli][error_hints][c
     auto hint = getErrorHint(ErrorCode::Timeout, "[ipc:timeout] connect timed out");
     CHECK(hint.hint == std::string(kDaemonLoadMessage));
 }
+
+// ============================================================================
+// Write-guard rejections (--immutable, --lock-meta, --max-active, reserved keys)
+// ============================================================================
+
+namespace {
+bool mentions(const ErrorHint& h, std::string_view needle) {
+    return h.hint.find(needle) != std::string::npos;
+}
+} // namespace
+
+TEST_CASE("ErrorHints - immutable path guard", "[cli][error_hints][catch2]") {
+    for (const char* msg :
+         {"Failed to add 'b.txt': Path 'g/imm' is immutable and cannot be overwritten while active",
+          "Document is immutable and cannot be modified while active",
+          "Path 'g/imm' is immutable and cannot be deleted while active",
+          "Path 'g/imm' is immutable and cannot be retired while active"}) {
+        INFO(msg);
+        auto hint = getErrorHint(ErrorCode::PermissionDenied, msg);
+        CHECK(mentions(hint, "--immutable"));
+        CHECK(hint.errorClass == "immutable_path");
+        CHECK(hint.command.empty());
+    }
+}
+
+TEST_CASE("ErrorHints - locked metadata key guard", "[cli][error_hints][catch2]") {
+    for (const char* msg :
+         {"Locked metadata key 'owner' cannot be modified or omitted when overwriting 'g/lk'",
+          "Locked metadata key 'owner' cannot be added when overwriting 'g/lk'",
+          "Metadata key 'owner' is locked and cannot be modified",
+          "Metadata key 'content_hash' is locked and cannot be modified"}) {
+        INFO(msg);
+        auto hint = getErrorHint(ErrorCode::PermissionDenied, msg);
+        CHECK(mentions(hint, "--lock-meta"));
+        CHECK(hint.errorClass == "metadata_key_locked");
+        CHECK(hint.command.empty());
+    }
+}
+
+TEST_CASE("ErrorHints - lease cap guard", "[cli][error_hints][catch2]") {
+    auto hint = getErrorHint(ErrorCode::ResourceExhausted,
+                             "Failed to add 'b.txt': active lease cap reached: active=1 "
+                             "max_active=1");
+    CHECK(mentions(hint, "--max-active"));
+    CHECK(hint.errorClass == "lease_cap_reached");
+    CHECK(hint.command.empty());
+}
+
+TEST_CASE("ErrorHints - reserved metadata namespace", "[cli][error_hints][catch2]") {
+    auto hint = getErrorHint(ErrorCode::PermissionDenied,
+                             "Metadata key 'yams:x' uses reserved 'yams:' namespace");
+    CHECK(mentions(hint, "reserved"));
+    CHECK(hint.errorClass == "reserved_metadata_key");
+    CHECK(hint.command.empty());
+}
+
+TEST_CASE("ErrorHints - CAS conflict", "[cli][error_hints][catch2]") {
+    auto hint = getErrorHint(ErrorCode::Conflict, "conflict: current_hash=abc123 owner=agent-2");
+    CHECK(mentions(hint, "--expect-hash"));
+    CHECK(hint.errorClass == "precondition_failed");
+}
+
+TEST_CASE("ErrorHints - guard hints win over words in user paths and keys",
+          "[cli][error_hints][catch2]") {
+    auto imm = getErrorHint(ErrorCode::PermissionDenied,
+                            "Path 'daemon/vector/model-not found' is immutable and cannot be "
+                            "overwritten while active");
+    CHECK(mentions(imm, "--immutable"));
+    auto key = getErrorHint(ErrorCode::PermissionDenied,
+                            "Metadata key 'embedding_socket' is locked and cannot be modified");
+    CHECK(mentions(key, "--lock-meta"));
+}
+
+TEST_CASE("ErrorHints - real SQLite lock still gets the database hint",
+          "[cli][error_hints][catch2]") {
+    auto hint = getErrorHint(ErrorCode::DatabaseError, "database is locked");
+    CHECK(hint.hint == "Database is locked by another process");
+    CHECK(hint.errorClass.empty());
+    auto perm = getErrorHint(ErrorCode::PermissionDenied, "open: Permission denied");
+    CHECK(perm.hint == "Check file/directory permissions");
+    CHECK(perm.errorClass.empty());
+}
+
+TEST_CASE("ErrorHints - policy refusals print a class line", "[cli][error_hints][catch2]") {
+    auto out = formatErrorWithHint(ErrorCode::ResourceExhausted,
+                                   "active lease cap reached: active=1 max_active=1");
+    CHECK(out.find("\nclass: lease_cap_reached") != std::string::npos);
+    auto plain = formatErrorWithHint(ErrorCode::DatabaseError, "database is locked");
+    CHECK(plain.find("class:") == std::string::npos);
+}
