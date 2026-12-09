@@ -571,6 +571,11 @@ public:
         return Result<void>();
     }
 
+    // The stub has no schema; nothing in it is --immutable. Delete and prune
+    // consult these before deleting, so they must not fall through to SQL.
+    Result<bool> isDocumentImmutable(int64_t) override { return false; }
+    Result<bool> isPathImmutable(const std::string&) override { return false; }
+
 private:
     mutable std::mutex mu_;
     std::vector<metadata::DocumentInfo> docs_;
