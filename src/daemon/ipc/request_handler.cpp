@@ -73,12 +73,23 @@ void log_request_handler_error(const char* message) noexcept {
     }
 }
 
-void closeSocketNoexcept(boost::asio::local::stream_protocol::socket& socket) noexcept {
-    boost::system::error_code error;
-    // Asio exposes the same error through the output parameter on supported versions.
-    error = socket.close(error);
-    if (error)
-        log_request_handler_error("IPC socket close failed during connection cleanup");
+// Multiplexed requests write to the connection socket from the request executor, so the
+// connection loop must not close() it: close() deregisters the descriptor from the reactor
+// while a write on another thread may be starting (epoll_reactor::start_op then reads a
+// cleared descriptor state). shutdown() only touches the fd: the peer sees EOF, pending and
+// later operations fail, and the last owner of the shared socket closes it on destruction.
+// Each direction is shut down on its own: the write-failure path may already have shut down
+// the receive side, and on macOS a later shutdown(both) then fails with ENOTCONN without
+// shutting down the send side.
+void shutdownSocketNoexcept(boost::asio::local::stream_protocol::socket& socket) noexcept {
+    for (const auto what :
+         {boost::asio::socket_base::shutdown_send, boost::asio::socket_base::shutdown_receive}) {
+        boost::system::error_code error;
+        // NOLINTNEXTLINE(bugprone-unused-return-value): result is in error
+        (void)socket.shutdown(what, error);
+        if (error && error != boost::asio::error::not_connected)
+            log_request_handler_error("IPC socket shutdown failed during connection cleanup");
+    }
 }
 
 bool is_client_disconnect(const std::string& msg) {
@@ -341,7 +352,7 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
         auto close_connection_socket = [&]() noexcept {
             connection_closing_.store(true, std::memory_order_release);
             if (sock && sock->is_open()) {
-                closeSocketNoexcept(*sock);
+                shutdownSocketNoexcept(*sock);
             }
         };
         // Initialize per-connection FSM (adapter kept internal to source file)
