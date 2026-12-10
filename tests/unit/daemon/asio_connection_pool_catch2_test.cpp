@@ -126,6 +126,54 @@ TEST_CASE("AsioConnection socket close waits for the socket strand",
     CHECK_FALSE(conn->socket);
 }
 
+TEST_CASE("AsioConnection cancel from an io_context thread does not wait for the strand",
+          "[daemon][connection-pool][strand][shutdown][unit]") {
+#ifdef _WIN32
+    SKIP("Unix domain socket tests skipped on Windows");
+#endif
+
+    // One io_context thread, running a handler that is not on the connection's strand: if
+    // cancel() waited for the strand there, the strand could only run on the thread that is
+    // waiting. With every client thread retiring a connection this hung shutdown.
+    boost::asio::io_context io;
+    auto work = boost::asio::make_work_guard(io);
+    TransportOptions opts;
+    opts.executor = io.get_executor();
+    auto conn = std::make_shared<AsioConnection>(opts);
+    conn->socket = std::make_unique<AsioConnection::socket_t>(conn->strand);
+    boost::system::error_code ec;
+    conn->socket->open(boost::asio::local::stream_protocol(), ec);
+    REQUIRE_FALSE(ec);
+
+    std::thread ioThread([&] { io.run(); });
+
+    std::promise<void> cancelReturned;
+    auto cancelFuture = cancelReturned.get_future();
+    boost::asio::post(io, [&] {
+        // Queue strand work first, as a pending read or write would: the strand is now locked
+        // and its runner sits on the io_context behind this handler, so a close dispatched to
+        // the strand cannot run inline.
+        boost::asio::post(conn->strand, [] {});
+        conn->cancel();
+        cancelReturned.set_value();
+    });
+    const bool returned = cancelFuture.wait_for(2s) == std::future_status::ready;
+    CHECK(returned);
+
+    std::promise<bool> closedOnStrand;
+    auto closedFuture = closedOnStrand.get_future();
+    boost::asio::post(conn->strand, [&] { closedOnStrand.set_value(!conn->socket->is_open()); });
+    const bool strandRan = closedFuture.wait_for(2s) == std::future_status::ready;
+    CHECK(strandRan);
+    if (strandRan) {
+        CHECK(closedFuture.get());
+    }
+
+    work.reset();
+    io.stop();
+    ioThread.join();
+}
+
 TEST_CASE("AsioConnection close does not hang when its executor is already stopped",
           "[daemon][connection-pool][strand][shutdown][unit]") {
 #ifdef _WIN32

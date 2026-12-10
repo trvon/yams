@@ -38,6 +38,12 @@ bool isExecutorStopped(const boost::asio::strand<boost::asio::any_io_executor>& 
     const auto* ioExecutor = inner.target<boost::asio::io_context::executor_type>();
     return ioExecutor != nullptr && ioExecutor->context().stopped();
 }
+
+bool isOnExecutorThread(const boost::asio::strand<boost::asio::any_io_executor>& executor) {
+    const auto& inner = executor.get_inner_executor();
+    const auto* ioExecutor = inner.target<boost::asio::io_context::executor_type>();
+    return ioExecutor != nullptr && ioExecutor->running_in_this_thread();
+}
 } // namespace
 
 void AsioConnection::declareCallerExecutorsJoined(bool joined) noexcept {
@@ -108,6 +114,16 @@ void AsioConnection::closeSocketOnStrand(bool cancelFirst, bool resetSocket) {
         isExecutorStopped(strand)) {
         closeOp();
         return;
+    }
+
+    // On a thread that runs the strand's io_context, waiting for the strand can deadlock: every
+    // such thread may be blocked here on a close that only another of them could run. Queue the
+    // close instead; the handler keeps the connection alive until it runs.
+    if (isOnExecutorThread(strand)) {
+        if (auto self = weak_from_this().lock()) {
+            boost::asio::post(strand, [self = std::move(self), closeOp] { closeOp(); });
+            return;
+        }
     }
 
     auto done = std::make_shared<std::promise<void>>();
