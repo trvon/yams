@@ -1455,6 +1455,12 @@ void releaseSocketServer(std::unique_ptr<SocketServer>& server,
     server.reset();
 }
 
+void abandonSocketServer(std::unique_ptr<SocketServer>& server,
+                         std::unique_ptr<IOCoordinator>& ioCoordinator) noexcept {
+    [[maybe_unused]] auto* leakedIo = ioCoordinator.release();
+    [[maybe_unused]] auto* leakedServer = server.release();
+}
+
 void teardownSocketServer(std::unique_ptr<SocketServer>& server,
                           std::unique_ptr<IOCoordinator>& ioCoordinator) noexcept {
     stopSocketServer(server.get(), ioCoordinator.get());

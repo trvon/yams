@@ -36,7 +36,8 @@ inline std::optional<ErrorHint> getWriteGuardHint(std::string_view message) {
     ErrorHint hint;
     if (has("is immutable and cannot be")) {
         hint.hint = "Path was added with --immutable; it cannot be overwritten, updated or "
-                    "deleted until its TTL expires. Write to a new path instead";
+                    "deleted while active: until its --ttl expires, or for good if it has "
+                    "none. Write to a new path instead";
         hint.errorClass = "immutable_path";
         return hint;
     }
@@ -57,9 +58,10 @@ inline std::optional<ErrorHint> getWriteGuardHint(std::string_view message) {
         hint.errorClass = "reserved_metadata_key";
         return hint;
     }
-    if (has("conflict: current_hash=")) {
-        hint.hint = "Path head changed (--expect-hash/--if-not-exists precondition failed); "
-                    "re-read the head, merge, and retry with the new hash";
+    if (has("conflict: current_hash=") || has("conflict: metadata key '")) {
+        hint.hint = "Path head changed (--expect-hash, --expect-meta or --if-not-exists "
+                    "precondition failed); re-read the head and its metadata, merge, and retry "
+                    "with the current values";
         hint.errorClass = "precondition_failed";
         return hint;
     }

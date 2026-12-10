@@ -1362,6 +1362,7 @@ void ServiceManager::stopWorkCoordinatorForShutdown(
             // reference requestExecutor_. Intentionally park/leak the stopped executor
             // until process exit so a late completion cannot use-after-free it.
             [[maybe_unused]] auto* leaked = requestExecutor_.release();
+            requestExecutorRetained_.store(true, std::memory_order_release);
             spdlog::warn("[ServiceManager] Phase 5.2: Keeping RequestExecutor alive until process "
                          "exit because WorkCoordinator workers did not quiesce");
         }

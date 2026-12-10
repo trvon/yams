@@ -43,7 +43,7 @@ struct SearchRerankPipelinePlan {
 
 [[nodiscard]] SearchRerankPipelinePlan
 buildSearchRerankPipelinePlan(const SearchEngineConfig& config, std::size_t resultCount,
-                              bool kgScorerAvailable);
+                              bool kgScorerAvailable, bool crossScorerAvailable);
 
 struct GraphGateDiagnosticContext {
     bool shortQueryBudgeted{false};

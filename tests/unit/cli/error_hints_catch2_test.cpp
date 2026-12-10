@@ -363,6 +363,8 @@ TEST_CASE("ErrorHints - immutable path guard", "[cli][error_hints][catch2]") {
         INFO(msg);
         auto hint = getErrorHint(ErrorCode::PermissionDenied, msg);
         CHECK(mentions(hint, "--immutable"));
+        // A head added without --ttl never expires, so the hint must not promise it will.
+        CHECK(mentions(hint, "if it has none"));
         CHECK(hint.errorClass == "immutable_path");
         CHECK(hint.command.empty());
     }
@@ -403,6 +405,18 @@ TEST_CASE("ErrorHints - CAS conflict", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::Conflict, "conflict: current_hash=abc123 owner=agent-2");
     CHECK(mentions(hint, "--expect-hash"));
     CHECK(hint.errorClass == "precondition_failed");
+}
+
+TEST_CASE("ErrorHints - --expect-meta conflict", "[cli][error_hints][catch2]") {
+    // The two forms metadata_kv_ops returns for a failed --expect-meta precondition.
+    for (const char* msg : {"conflict: metadata key 'owner' is missing (expected 'agent-1')",
+                            "conflict: metadata key 'owner' has value 'agent-2' (expected "
+                            "'agent-1')"}) {
+        INFO(msg);
+        auto hint = getErrorHint(ErrorCode::Conflict, msg);
+        CHECK(mentions(hint, "--expect-meta"));
+        CHECK(hint.errorClass == "precondition_failed");
+    }
 }
 
 TEST_CASE("ErrorHints - guard hints win over words in user paths and keys",

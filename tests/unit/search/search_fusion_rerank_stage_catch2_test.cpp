@@ -324,7 +324,7 @@ TEST_CASE("runSearchRerankStage is a no-op when KG, lexical, cross, and concepts
     const auto original = results;
     const auto cfg = baseFusionConfig();
     const std::string query = "test query";
-    const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), false);
+    const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), false, false);
 
     auto outcome = runSearchRerankStage(RerankStageRequest{
         .results = results,
@@ -364,7 +364,7 @@ TEST_CASE(
         std::vector<SearchResult> results = {
             makeSearchResult("hash_missing_store", "doc.txt", "snippet", 0.8),
         };
-        const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), true);
+        const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), true, false);
 
         REQUIRE_NOTHROW([&]() {
             auto outcome = runSearchRerankStage(RerankStageRequest{
@@ -393,7 +393,7 @@ TEST_CASE(
         std::vector<SearchResult> results = {
             makeSearchResult("hash_not_in_kg", "absent.txt", "snippet", 0.8),
         };
-        const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), true);
+        const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), true, false);
 
         REQUIRE_NOTHROW([&]() {
             auto outcome = runSearchRerankStage(RerankStageRequest{
@@ -424,7 +424,7 @@ TEST_CASE("runSearchRerankStage propagates cross-rerank, graph-rerank, and conce
         cfg.rerankReplaceScores = true;
         cfg.rerankScoreGapThreshold = 0.0f;
         const std::string query = "gamma";
-        const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), false);
+        const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), false, true);
 
         auto outcome = runSearchRerankStage(RerankStageRequest{
             .results = results,
@@ -461,7 +461,7 @@ TEST_CASE("runSearchRerankStage propagates cross-rerank, graph-rerank, and conce
         cfg.conceptBoostWeight = 0.15f;
         cfg.conceptMaxBoost = 0.30f;
         const std::string query = "ribosome";
-        const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), false);
+        const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), false, false);
 
         int materializeCalls = 0;
         bool sawCollectTextsTrue = false;
@@ -497,7 +497,7 @@ TEST_CASE("runSearchRerankStage propagates cross-rerank, graph-rerank, and conce
         cfg.conceptBoostWeight = 0.0f;
         cfg.conceptMaxBoost = 0.30f;
         const std::string query = "ribosome";
-        const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), false);
+        const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), false, false);
 
         int materializeCalls = 0;
         bool sawCollectTexts = true;
@@ -553,7 +553,7 @@ TEST_CASE("runSearchRerankStage propagates cross-rerank, graph-rerank, and conce
         cfg.graphEnablePathEnumeration = true;
 
         const std::string query = "test";
-        const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), true);
+        const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), true, false);
 
         auto outcome = runSearchRerankStage(RerankStageRequest{
             .results = results,
@@ -655,7 +655,7 @@ TEST_CASE("runSearchRerankStage propagates cross-rerank, graph-rerank, and conce
         cfg.lexicalRerankDepth = 3;
         cfg.lexicalRerankWeight = 0.80f;
         const std::string query = "quantum entanglement";
-        const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), false);
+        const auto plan = buildSearchRerankPipelinePlan(cfg, results.size(), false, false);
 
         auto outcome = runSearchRerankStage(RerankStageRequest{
             .results = results,
@@ -676,4 +676,20 @@ TEST_CASE("runSearchRerankStage propagates cross-rerank, graph-rerank, and conce
         repo.reset();
         pool->shutdown();
     }
+}
+
+TEST_CASE("Rerank plan has no cross-rerank stage without a scorer",
+          "[unit][search][rerank_stage]") {
+    SearchEngineConfig cfg;
+    cfg.enableReranking = true;
+    cfg.rerankTopK = 5;
+
+    const auto withScorer = buildSearchRerankPipelinePlan(cfg, 10, false, true);
+    CHECK(withScorer.crossEnabled);
+    CHECK(withScorer.crossWindow == 5);
+
+    // reranker_backend = none (or no provider) clears the scorer; enableReranking stays true.
+    const auto withoutScorer = buildSearchRerankPipelinePlan(cfg, 10, false, false);
+    CHECK_FALSE(withoutScorer.crossEnabled);
+    CHECK(withoutScorer.crossWindow == 0);
 }
