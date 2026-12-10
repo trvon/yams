@@ -83,6 +83,7 @@
 #include <yams/daemon/components/LegacyVectorCleanup.h>
 #include <yams/daemon/components/PluginManager.h>
 #include <yams/daemon/components/RepairService.h>
+#include <yams/daemon/components/reranker_selection.h>
 #include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/components/sqlite_vacuum.h>
 #include <yams/daemon/components/StateComponent.h>
@@ -1361,6 +1362,7 @@ void ServiceManager::stopWorkCoordinatorForShutdown(
             // reference requestExecutor_. Intentionally park/leak the stopped executor
             // until process exit so a late completion cannot use-after-free it.
             [[maybe_unused]] auto* leaked = requestExecutor_.release();
+            requestExecutorRetained_.store(true, std::memory_order_release);
             spdlog::warn("[ServiceManager] Phase 5.2: Keeping RequestExecutor alive until process "
                          "exit because WorkCoordinator workers did not quiesce");
         }
@@ -3795,64 +3797,55 @@ void ServiceManager::wireSearchEngineRuntimeAdapters(
         spdlog::debug("[{}] Entity/concept extractor unavailable", contextLabel);
     }
 
-    std::string rerankerBackend = "auto";
-    auto rerankerPolicy = ConfigResolver::resolveRerankerBackendPolicy(config_);
-    if (rerankerPolicy.backend) {
-        rerankerBackend = *rerankerPolicy.backend;
+    const auto rerankerPolicy = ConfigResolver::resolveRerankerBackendPolicy(config_);
+    std::string configuredBackend = rerankerPolicy.backend.value_or("auto");
+    if (std::string env = yams::config::getenv_copy("YAMS_SEARCH_RERANKER_BACKEND"); !env.empty()) {
+        configuredBackend = std::move(env);
     }
-    if (const std::string env = yams::config::getenv_copy("YAMS_SEARCH_RERANKER_BACKEND");
-        !env.empty()) {
-        rerankerBackend = env;
-        std::transform(rerankerBackend.begin(), rerankerBackend.end(), rerankerBackend.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    }
-
-    auto modelProvider = loadModelProvider();
-    const bool storedAvailable = modelProvider && modelProvider->isAvailable();
-
-    bool outerMaxSim = engine ? engine->getConfig().simeonRerankOuterMaxSim : false;
+    bool outerMaxSim = engine->getConfig().simeonRerankOuterMaxSim;
     if (rerankerPolicy.simeonOuterMaxSim) {
         outerMaxSim = *rerankerPolicy.simeonOuterMaxSim;
     }
+
+    // The reranker is chosen from what the embedding provider can actually score with, so a
+    // configured backend is never served by a different scorer under its name.
+    auto embeddingProvider = loadModelProvider();
+    const bool embeddingAvailable = embeddingProvider && embeddingProvider->isAvailable();
+    const auto capability = classifyEmbeddingReranker(
+        embeddingAvailable, embeddingAvailable && isSimeonModelProvider(*embeddingProvider),
+        embeddingAvailable ? resolvePreferredModel() : std::string{});
+    const auto choice = chooseReranker(configuredBackend, capability, outerMaxSim);
+    if (!choice.warning.empty()) {
+        spdlog::warn("[{}] {}", contextLabel, choice.warning);
+    }
+
     const auto simeonMode = outerMaxSim ? SimeonScoringMode::FragmentOuterMaxSim
                                         : SimeonScoringMode::SingleVectorCosine;
-
     std::shared_ptr<IModelProvider> reranker;
-    if (rerankerBackend == "none" || rerankerBackend == "off") {
-        reranker = nullptr;
-    } else if (rerankerBackend == "onnx") {
-        if (storedAvailable) {
-            reranker = modelProvider;
-        }
-    } else if (rerankerBackend == "simeon") {
-        if (!simeonRerankerProvider_) {
-            simeonRerankerProvider_ = makeSimeonModelProvider(1024, simeonMode);
-        } else {
-            setSimeonScoringMode(*simeonRerankerProvider_, simeonMode);
-        }
-        if (simeonRerankerProvider_ && simeonRerankerProvider_->isAvailable()) {
-            reranker = simeonRerankerProvider_;
-        }
-    } else {
-        if (storedAvailable) {
-            reranker = modelProvider;
-        } else {
+    switch (choice.source) {
+        case RerankerSource::None:
+            break;
+        case RerankerSource::EmbeddingProvider:
+            reranker = embeddingProvider;
+            break;
+        case RerankerSource::DedicatedSimeon:
             if (!simeonRerankerProvider_) {
                 simeonRerankerProvider_ = makeSimeonModelProvider(1024, simeonMode);
-            } else {
-                setSimeonScoringMode(*simeonRerankerProvider_, simeonMode);
             }
-            if (simeonRerankerProvider_ && simeonRerankerProvider_->isAvailable()) {
-                reranker = simeonRerankerProvider_;
-            }
-        }
+            reranker = simeonRerankerProvider_;
+            break;
+    }
+    if (reranker && isSimeonModelProvider(*reranker)) {
+        // Scoring mode only affects scoreDocuments, so setting it on the shared Simeon
+        // embedding provider leaves embeddings untouched.
+        setSimeonScoringMode(*reranker, simeonMode);
+    }
+    if (reranker && !reranker->isAvailable()) {
+        reranker.reset();
     }
 
     if (reranker) {
-        std::string scoringMode = "model";
-        if (reranker == simeonRerankerProvider_) {
-            scoringMode = outerMaxSim ? "simeon_outer_maxsim" : "simeon_cosine";
-        }
+        const std::string& scoringMode = choice.scoringMode;
         std::weak_ptr<IModelProvider> weakProvider = reranker;
         engine->setCrossReranker(
             [weakProvider](const std::string& query, const std::vector<std::string>& documents)
@@ -3865,10 +3858,10 @@ void ServiceManager::wireSearchEngineRuntimeAdapters(
             },
             scoringMode);
         spdlog::debug("[{}] reranker wired to search engine (backend={}, mode={})", contextLabel,
-                      rerankerBackend, scoringMode);
+                      configuredBackend, scoringMode);
     } else {
         engine->setCrossReranker({});
-        spdlog::debug("[{}] reranker unavailable (backend={})", contextLabel, rerankerBackend);
+        spdlog::debug("[{}] reranker off (backend={})", contextLabel, configuredBackend);
     }
 }
 

@@ -381,6 +381,8 @@ TEST_CASE("Client timeout recovery: Rapid request cycle",
             ListRequest req;
             req.limit = 5;
             auto result = yams::cli::run_sync(client.list(req), 2s);
+            INFO("cycle " << cycle
+                          << " error: " << (result ? std::string{} : result.error().message));
             REQUIRE(result.has_value());
             std::this_thread::sleep_for(200ms);
         }

@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/local/connect_pair.hpp>
 #include <boost/asio/local/stream_protocol.hpp>
 #include <boost/asio/use_future.hpp>
 
@@ -124,6 +125,144 @@ TEST_CASE("AsioConnection socket close waits for the socket strand",
 
     CHECK(closeReturned.load(std::memory_order_acquire));
     CHECK_FALSE(conn->socket);
+}
+
+TEST_CASE("AsioConnection cancel from an io_context thread does not wait for the strand",
+          "[daemon][connection-pool][strand][shutdown][unit]") {
+#ifdef _WIN32
+    SKIP("Unix domain socket tests skipped on Windows");
+#endif
+
+    // One io_context thread, running a handler that is not on the connection's strand: if
+    // cancel() waited for the strand there, the strand could only run on the thread that is
+    // waiting. With every client thread retiring a connection this hung shutdown.
+    boost::asio::io_context io;
+    auto work = boost::asio::make_work_guard(io);
+    TransportOptions opts;
+    opts.executor = io.get_executor();
+    auto conn = std::make_shared<AsioConnection>(opts);
+    conn->socket = std::make_unique<AsioConnection::socket_t>(conn->strand);
+    boost::system::error_code ec;
+    conn->socket->open(boost::asio::local::stream_protocol(), ec);
+    REQUIRE_FALSE(ec);
+
+    std::thread ioThread([&] { io.run(); });
+
+    std::promise<void> cancelReturned;
+    auto cancelFuture = cancelReturned.get_future();
+    boost::asio::post(io, [&] {
+        // Queue strand work first, as a pending read or write would: the strand is now locked
+        // and its runner sits on the io_context behind this handler, so a close dispatched to
+        // the strand cannot run inline.
+        boost::asio::post(conn->strand, [] {});
+        conn->cancel();
+        cancelReturned.set_value();
+    });
+    if (cancelFuture.wait_for(2s) != std::future_status::ready) {
+        // The regression: cancel() holds the only I/O thread waiting for the strand. Run the
+        // strand from a second thread so the test fails instead of hanging in join().
+        std::thread rescue([&] { io.run(); });
+        cancelFuture.wait();
+        work.reset();
+        io.stop();
+        rescue.join();
+        ioThread.join();
+        FAIL("AsioConnection::cancel waited for the strand on an io_context thread");
+    }
+
+    std::promise<bool> closedOnStrand;
+    auto closedFuture = closedOnStrand.get_future();
+    boost::asio::post(conn->strand, [&] { closedOnStrand.set_value(!conn->socket->is_open()); });
+    const bool strandRan = closedFuture.wait_for(2s) == std::future_status::ready;
+    CHECK(strandRan);
+    if (strandRan) {
+        CHECK(closedFuture.get());
+    }
+
+    work.reset();
+    io.stop();
+    ioThread.join();
+}
+
+TEST_CASE("AsioConnection destroyed on an io_context thread does not wait for the strand",
+          "[daemon][connection-pool][strand][shutdown][unit]") {
+#ifdef _WIN32
+    SKIP("Unix domain socket tests skipped on Windows");
+#endif
+
+    // A read loop that drops the last reference on an I/O thread runs the destructor there; it
+    // cannot queue a handler that keeps the dying connection alive, so it must hand over the
+    // socket instead of waiting for the strand.
+    boost::asio::io_context io;
+    auto work = boost::asio::make_work_guard(io);
+    TransportOptions opts;
+    opts.executor = io.get_executor();
+    auto conn = std::make_shared<AsioConnection>(opts);
+    conn->socket = std::make_unique<AsioConnection::socket_t>(conn->strand);
+    boost::asio::io_context peerContext;
+    AsioConnection::socket_t peer(peerContext);
+    boost::asio::local::connect_pair(*conn->socket, peer);
+    auto strand = conn->strand;
+
+    std::thread ioThread([&] { io.run(); });
+
+    std::promise<void> destroyed;
+    auto destroyedFuture = destroyed.get_future();
+    boost::asio::post(io, [&, last = std::move(conn)]() mutable {
+        boost::asio::post(strand, [] {});
+        last.reset();
+        destroyed.set_value();
+    });
+    if (destroyedFuture.wait_for(2s) != std::future_status::ready) {
+        std::thread rescue([&] { io.run(); });
+        destroyedFuture.wait();
+        work.reset();
+        io.stop();
+        rescue.join();
+        ioThread.join();
+        FAIL("~AsioConnection waited for the strand on an io_context thread");
+    }
+
+    // The queued close still runs on the strand: the peer sees end of file.
+    peer.non_blocking(true);
+    const bool peerSawEof = yams::test::wait_for_condition(2s, 10ms, [&] {
+        char byte = 0;
+        boost::system::error_code ec;
+        (void)peer.read_some(boost::asio::buffer(&byte, 1), ec);
+        return ec == boost::asio::error::eof;
+    });
+    CHECK(peerSawEof);
+
+    work.reset();
+    io.stop();
+    ioThread.join();
+}
+
+TEST_CASE("AsioConnection close in a handler of a stopped io_context closes the socket",
+          "[daemon][connection-pool][strand][shutdown][unit]") {
+#ifdef _WIN32
+    SKIP("Unix domain socket tests skipped on Windows");
+#endif
+
+    // stop() lets running handlers finish but runs nothing queued after it, so a close queued
+    // from such a handler would leave the socket open until the context restarts.
+    boost::asio::io_context io;
+    TransportOptions opts;
+    opts.executor = io.get_executor();
+    auto conn = std::make_shared<AsioConnection>(opts);
+    conn->socket = std::make_unique<AsioConnection::socket_t>(conn->strand);
+    boost::system::error_code ec;
+    conn->socket->open(boost::asio::local::stream_protocol(), ec);
+    REQUIRE_FALSE(ec);
+
+    bool closed = false;
+    boost::asio::post(io, [&] {
+        io.stop();
+        conn->close();
+        closed = !conn->socket;
+    });
+    io.run();
+    CHECK(closed);
 }
 
 TEST_CASE("AsioConnection close does not hang when its executor is already stopped",

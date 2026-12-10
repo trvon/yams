@@ -186,3 +186,25 @@ TEST_CASE("DocumentIngestionService add deadline saturates without overflow",
     options.backoffMs = -1;
     CHECK(yams::app::services::detail::calculateAddTimeout(options) == 1ms);
 }
+
+TEST_CASE("DocumentIngestionService retries daemon overload but not policy refusals",
+          "[app][service][retry]") {
+    using yams::Error;
+    using yams::ErrorCode;
+    using yams::app::services::detail::isTerminalDaemonAddError;
+
+    // Daemon busy or still initializing: ResourceExhausted with a retry hint, no details.
+    CHECK_FALSE(isTerminalDaemonAddError(
+        Error{ErrorCode::ResourceExhausted,
+              "Daemon is initializing; synchronous ingestion was not accepted; retry in 200ms"}));
+    CHECK_FALSE(isTerminalDaemonAddError(Error{ErrorCode::NetworkError, "connection refused"}));
+    CHECK_FALSE(isTerminalDaemonAddError(Error{ErrorCode::Timeout, "timed out"}));
+
+    // --max-active refusal: ResourceExhausted with structured details. Retrying cannot help.
+    CHECK(isTerminalDaemonAddError(Error{ErrorCode::ResourceExhausted,
+                                         "active lease cap reached: active=2 max_active=2",
+                                         R"({"active_count":2,"max_active":2})"}));
+    CHECK(isTerminalDaemonAddError(Error{ErrorCode::Conflict, "conflict: current_hash=abc"}));
+    CHECK(isTerminalDaemonAddError(Error{ErrorCode::InvalidArgument, "bad path"}));
+    CHECK(isTerminalDaemonAddError(Error{ErrorCode::PermissionDenied, "is immutable"}));
+}

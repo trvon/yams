@@ -235,10 +235,36 @@ private:
 };
 
 /**
- * Tear down a SocketServer together with the IOCoordinator whose io_context runs its connection
- * handlers: stop the server, stop and join the I/O threads, destroy the IOCoordinator (and the
- * handler frames still queued on it), then destroy the server those frames reference. Both
- * pointers are null on return; either may already be null.
+ * Stop a SocketServer and the IOCoordinator whose io_context runs its connection handlers,
+ * without freeing either: stop the server, stop and join the I/O threads, then destroy the
+ * handler frames still queued on the io_context while the server is still valid.
+ *
+ * Request coroutines detached onto other executors (the request executor, WorkCoordinator)
+ * still own sockets, strands and RequestHandlers bound to this io_context and server. They are
+ * destroyed when those executors are torn down, so free the pair with releaseSocketServer()
+ * only after that. Either pointer may be null.
+ */
+void stopSocketServer(SocketServer* server, IOCoordinator* ioCoordinator) noexcept;
+
+/**
+ * Free what stopSocketServer() stopped: the IOCoordinator, then the server. Both pointers are
+ * null on return; either may already be null.
+ */
+void releaseSocketServer(std::unique_ptr<SocketServer>& server,
+                         std::unique_ptr<IOCoordinator>& ioCoordinator) noexcept;
+
+/**
+ * Give up what stopSocketServer() stopped without freeing it, for a shutdown that kept request
+ * frames alive (ServiceManager::requestExecutorRetained()): those frames may still own sockets
+ * and strands bound to the io_context, so it stays allocated until process exit. Both pointers
+ * are null on return.
+ */
+void abandonSocketServer(std::unique_ptr<SocketServer>& server,
+                         std::unique_ptr<IOCoordinator>& ioCoordinator) noexcept;
+
+/**
+ * stopSocketServer() then releaseSocketServer(), for callers with no request coroutines on
+ * other executors.
  */
 void teardownSocketServer(std::unique_ptr<SocketServer>& server,
                           std::unique_ptr<IOCoordinator>& ioCoordinator) noexcept;

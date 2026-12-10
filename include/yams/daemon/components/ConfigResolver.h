@@ -680,9 +680,10 @@ public:
      * @brief Resolve reranker backend selection from config.
      *
      * Canonical key:
-     * - search.reranker_backend = "simeon" | "onnx" | "colbert" | "auto"
+     * - search.reranker_backend = "auto" | "simeon" | "colbert" | "none"
+     *   ("onnx" is accepted for old configs; see chooseReranker in reranker_selection.h)
      *
-     * When unset, callers should default to "simeon".
+     * When unset, callers default to "auto".
      */
     static RerankerBackendPolicy resolveRerankerBackendPolicy(const DaemonConfig& config);
 

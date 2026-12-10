@@ -131,33 +131,21 @@ public:
         pathTreeStatusCmd->callback(
             [this]() { exitOnError(executePathTreeStatus(), "Path-tree status"); });
 
-        // Reranker model config
-        auto* rerankerCmd = searchCmd->add_subcommand("reranker", "Configure reranker model");
+        // Reranker backend config
+        auto* rerankerCmd = searchCmd->add_subcommand("reranker", "Configure reranking");
         rerankerCmd->require_subcommand();
 
-        auto* rerankerSetCmd = rerankerCmd->add_subcommand("set", "Set reranker model name");
-        rerankerSetCmd
-            ->add_option("model_name", rerankerModel_, "Model name (e.g., bge-reranker-base)")
-            ->required();
-        rerankerSetCmd->callback(
-            [this]() { exitOnError(executeRerankerModelSet(), "Set reranker model"); });
-
         auto* rerankerBackendCmd = rerankerCmd->add_subcommand("backend", "Set reranker backend");
-        rerankerBackendCmd->add_option("backend", rerankerBackend_, "simeon|onnx|colbert|auto")
+        rerankerBackendCmd->add_option("backend", rerankerBackend_, "auto|simeon|colbert|none")
             ->required()
-            ->check(CLI::IsMember({"simeon", "onnx", "colbert", "auto"}));
+            ->check(CLI::IsMember({"auto", "simeon", "colbert", "none"}, CLI::ignore_case));
         rerankerBackendCmd->callback(
             [this]() { exitOnError(executeRerankerBackendSet(), "Set reranker backend"); });
-
-        auto* rerankerClearCmd =
-            rerankerCmd->add_subcommand("clear", "Clear reranker model override");
-        rerankerClearCmd->callback(
-            [this]() { exitOnError(executeRerankerModelClear(), "Clear reranker model"); });
 
         auto* rerankerStatusCmd =
             rerankerCmd->add_subcommand("status", "Show reranker configuration");
         rerankerStatusCmd->callback(
-            [this]() { exitOnError(executeRerankerModelStatus(), "Reranker status"); });
+            [this]() { exitOnError(executeRerankerStatus(), "Reranker status"); });
 
         // Migration subcommand
         auto* migrateCmd = cmd->add_subcommand("migrate", "Migrate configuration to v3");
@@ -264,7 +252,6 @@ private:
     std::string tuningProfile_;
     std::string pathTreeMode_;
     std::string rerankerBackend_;
-    std::string rerankerModel_;
     bool noBackup_ = false;
     bool dryRun_ = false;
 
@@ -1153,19 +1140,6 @@ private:
         }
     }
 
-    Result<void> executeRerankerModelSet() {
-        try {
-            auto result = writeConfigValue("search.reranker_model", rerankerModel_);
-            if (!result)
-                return result;
-            std::cout << ui::status_ok("Reranker model set to: " + rerankerModel_) << "\n";
-            std::cout << "  Reload the daemon or restart it to apply changes.\n";
-            return Result<void>();
-        } catch (const std::exception& e) {
-            return Error{ErrorCode::Unknown, std::string(e.what())};
-        }
-    }
-
     Result<void> executeRerankerBackendSet() {
         try {
             auto normalized = rerankerBackend_;
@@ -1175,10 +1149,14 @@ private:
             if (!result)
                 return result;
             std::cout << ui::status_ok("Reranker backend set to: " + normalized) << "\n";
-            if (normalized == "simeon") {
-                std::cout << "  Simeon is the default reranker backend.\n";
-            } else {
-                std::cout << "  If this backend is unavailable, YAMS falls back to Simeon.\n";
+            if (normalized == "colbert") {
+                std::cout
+                    << "  ColBERT reranks only with a ColBERT embedding model; with any other\n"
+                       "  embedding model reranking is off.\n";
+            } else if (normalized == "auto") {
+                std::cout
+                    << "  auto reranks with Simeon, or with ColBERT when the embedding model\n"
+                       "  is ColBERT.\n";
             }
             std::cout << "  Reload the daemon or restart it to apply changes.\n";
             return Result<void>();
@@ -1187,43 +1165,19 @@ private:
         }
     }
 
-    Result<void> executeRerankerModelClear() {
-        try {
-            auto result = writeConfigValue("search.reranker_model", "");
-            if (!result)
-                return result;
-            std::cout << ui::status_ok("Cleared reranker model override") << "\n";
-            std::cout << "  The daemon will fall back to auto-detected reranker models.\n";
-            return Result<void>();
-        } catch (const std::exception& e) {
-            return Error{ErrorCode::Unknown, std::string(e.what())};
-        }
-    }
-
-    Result<void> executeRerankerModelStatus() {
+    Result<void> executeRerankerStatus() {
         try {
             auto configPath = getConfigPath();
             auto config = yams::config::parse_simple_toml(configPath);
-            std::string rerankerBackend = "simeon";
+            std::string rerankerBackend = "auto";
             if (auto it = config.find("search.reranker_backend");
                 it != config.end() && !it->second.empty()) {
                 rerankerBackend = it->second;
             }
-            std::string rerankerModel;
-            if (auto it = config.find("search.reranker_model"); it != config.end()) {
-                rerankerModel = it->second;
-            }
             std::cout << ui::section_header("Reranker Configuration") << "\n";
             std::cout << "Backend: " << rerankerBackend << "\n";
-            if (!rerankerModel.empty()) {
-                std::cout << "Model: " << rerankerModel << "\n";
-            } else {
-                std::cout << "Model: (auto)\n";
-            }
             std::cout << "\nCommands:\n";
-            std::cout << "  yams config search reranker backend <simeon|onnx|colbert|auto>\n";
-            std::cout << "  yams config search reranker set <model>\n";
-            std::cout << "  yams config search reranker clear\n";
+            std::cout << "  yams config search reranker backend <auto|simeon|colbert|none>\n";
             return Result<void>();
         } catch (const std::exception& e) {
             return Error{ErrorCode::Unknown, std::string(e.what())};

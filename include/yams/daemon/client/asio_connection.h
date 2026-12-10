@@ -40,7 +40,7 @@ private:
     std::vector<std::weak_ptr<struct AsioConnection>> connections_;
 };
 
-struct AsioConnection {
+struct AsioConnection : std::enable_shared_from_this<AsioConnection> {
     using socket_t = boost::asio::local::stream_protocol::socket;
     // Use std::promise/std::future for thread-safe one-shot response delivery
     // Replaces experimental channels that had data race issues

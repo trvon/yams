@@ -173,15 +173,6 @@ TEST_CASE("InitCommand: offered model tables are well-formed", "[cli][init][mode
         CHECK_FALSE(model.repo.empty());
         CHECK_FALSE(model.model_file.empty());
     }
-
-    names.clear();
-    REQUIRE_FALSE(assets::rerankerModels().empty());
-    for (const auto& model : assets::rerankerModels()) {
-        checkCommon(model);
-        CHECK_FALSE(model.repo.empty());
-        CHECK_FALSE(model.model_file.empty());
-        CHECK(model.max_tokens > 0);
-    }
 }
 
 TEST_CASE("InitCommand - help shows non-interactive setup options", "[cli][init][catch2]") {

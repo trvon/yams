@@ -48,7 +48,6 @@ static constexpr size_t DEFAULT_API_KEY_BYTES = 32;
 
 using init_assets::EmbeddingModel;
 using init_assets::GlinerModel;
-using init_assets::RerankerModel;
 
 // Post-setup guidance formatters (pure string builders, testable without stdout).
 std::string formatLaterCommand(const std::string& command) {
@@ -123,7 +122,7 @@ public:
 
 private:
     // Handles the already-initialized path: update the tuning profile and offer the
-    // optional setup steps (GLiNER, reranker, skill, session) without re-running
+    // optional setup steps (GLiNER, ColBERT reranking, skill, session) without re-running
     // storage/key/vector initialization.
     Result<void> handleAlreadyInitialized(const fs::path& dataPath, const fs::path& configPath) {
         spdlog::info("YAMS is already initialized at {} (use --force to overwrite).",
@@ -143,14 +142,9 @@ private:
 
         maybeSetupGlinerModel(dataPath, configPath);
         if (colbertPreferred) {
-            auto selected = maybeSetupRerankerModel(dataPath, configPath);
-            if (selected.empty()) {
-                updateColbertRerankingConfig(configPath);
-                spdlog::info("ColBERT preferred model detected; enabling MaxSim reranking via "
-                             "ONNX plugin");
-            }
-        } else {
-            (void)maybeSetupRerankerModel(dataPath, configPath);
+            updateColbertRerankingConfig(configPath);
+            spdlog::info("ColBERT preferred model detected; enabling MaxSim reranking via "
+                         "ONNX plugin");
         }
         maybeSetupAgentSkill();
         maybeBootstrapProjectSession();
@@ -439,15 +433,10 @@ public:
                 maybeSetupGlinerModel(dataPath, configPath);
             }
 
-            // 7b) Reranker Model Setup (for two-stage hybrid search)
+            // 7b) Reranking: Simeon by default; ColBERT MaxSim when the embedding model is ColBERT
             if (enableVectorDB && colbertSelected) {
-                auto selected = maybeSetupRerankerModel(dataPath, configPath);
-                if (selected.empty()) {
-                    updateColbertRerankingConfig(configPath);
-                    spdlog::info("ColBERT selected; enabling MaxSim reranking via ONNX plugin");
-                }
-            } else {
-                (void)maybeSetupRerankerModel(dataPath, configPath);
+                updateColbertRerankingConfig(configPath);
+                spdlog::info("ColBERT selected; enabling MaxSim reranking via ONNX plugin");
             }
 
             // 7) AI Agent Skill Installation (Claude Code, OpenCode)
@@ -1439,290 +1428,13 @@ private:
     }
 
     // ==========================================================================
-    // Reranker Model Setup (for two-stage hybrid search)
+    // Reranker setup: ColBERT MaxSim (Simeon reranking needs no setup)
     // ==========================================================================
 
     /**
-     * @brief Download reranker model files using the unified downloader.
+     * @brief Selects ColBERT MaxSim reranking. The ONNX plugin can only rerank with a ColBERT
+     * embedding model; it has no separate cross-encoder.
      */
-    Result<void> downloadRerankerModelFiles(const RerankerModel& model, const fs::path& outputDir) {
-        yams::common::ensureDirectories(outputDir);
-        fs::path modelFile = outputDir / "model.onnx";
-
-        // Check if already downloaded
-        if (fs::exists(modelFile) && fs::exists(outputDir / "tokenizer.json")) {
-            std::cout << "  Reranker model already exists at: " << outputDir.string() << "\n";
-            return Result<void>{};
-        }
-
-        // Setup downloader
-        yams::downloader::StorageConfig storage{};
-        try {
-            fs::path dataDir = cli_ ? cli_->getDataPath() : fs::path{};
-            if (!dataDir.empty()) {
-                storage.objectsDir = dataDir / "storage" / "objects";
-                storage.stagingDir = dataDir / "staging" / "downloader";
-            } else {
-                auto tmp = fs::temp_directory_path();
-                storage.objectsDir = tmp / "yams" / "objects";
-                storage.stagingDir = tmp / "yams" / "downloader";
-            }
-        } catch (...) {
-            try {
-                auto tmp = fs::temp_directory_path();
-                storage.objectsDir = tmp / "yams" / "objects";
-                storage.stagingDir = tmp / "yams" / "downloader";
-            } catch (...) {
-                spdlog::warn(
-                    "Could not resolve temporary downloader storage; optional download may fail");
-            }
-        }
-
-        yams::downloader::DownloaderConfig dcfg{};
-        auto manager = yams::downloader::makeDownloadManager(storage, dcfg);
-
-        // Download helper with progress
-        auto downloadFile = [&](const std::string& url, const fs::path& outPath,
-                                const std::string& label) -> Result<void> {
-            yams::downloader::DownloadRequest req{};
-            req.url = url;
-            req.storeOnly = true;
-            req.exportPath = outPath;
-
-            size_t lastLen = 0;
-            auto onProgress = [&label, &lastLen](const yams::downloader::ProgressEvent& ev) {
-                auto stageName = [](yams::downloader::ProgressStage s) {
-                    switch (s) {
-                        case yams::downloader::ProgressStage::Resolving:
-                            return "resolving";
-                        case yams::downloader::ProgressStage::Connecting:
-                            return "connecting";
-                        case yams::downloader::ProgressStage::Downloading:
-                            return "downloading";
-                        case yams::downloader::ProgressStage::Verifying:
-                            return "verifying";
-                        case yams::downloader::ProgressStage::Finalizing:
-                            return "finalizing";
-                        default:
-                            return "";
-                    }
-                };
-                float pct = ev.percentage.value_or(0.0f);
-                double done_mb = static_cast<double>(ev.downloadedBytes) / (1024.0 * 1024.0);
-                std::string content;
-                if (ev.totalBytes) {
-                    double total_mb = static_cast<double>(*ev.totalBytes) / (1024.0 * 1024.0);
-                    content = fmt::format("  {} {:11s} {:3.0f}% [{:.1f}/{:.1f} MB]", label,
-                                          stageName(ev.stage), pct, done_mb, total_mb);
-                } else {
-                    content =
-                        fmt::format("  {} {:11s} [{:.1f} MB]", label, stageName(ev.stage), done_mb);
-                }
-                std::string out = "\r" + content;
-                if (lastLen > content.size())
-                    out += std::string(lastLen - content.size(), ' ');
-                fmt::print("{}", out);
-                std::fflush(stdout);
-                lastLen = content.size();
-                if (ev.stage == yams::downloader::ProgressStage::Finalizing) {
-                    fmt::print("\n");
-                    lastLen = 0;
-                }
-            };
-
-            auto res = manager->download(req, onProgress, [] { return false; }, {});
-            if (!res.ok() || !res.value().success) {
-                std::string msg =
-                    res.ok() ? (res.value().error ? res.value().error->message : "download failed")
-                             : res.error().message;
-                return Error{ErrorCode::InternalError, label + ": " + msg};
-            }
-            return Result<void>{};
-        };
-
-        std::cout << "\n" << cli::ui::section_header("Reranker Model") << "\n";
-        std::cout << cli::ui::key_value("Model", model.name) << "\n";
-        std::cout << cli::ui::key_value("Size", "~" + std::to_string(model.size_mb) + " MB")
-                  << "\n";
-        std::cout << cli::ui::key_value("Max tokens", std::to_string(model.max_tokens)) << "\n\n";
-
-        // Build base URL
-        std::string baseUrl = "https://huggingface.co/" + model.repo + "/resolve/main/";
-
-        // Download model.onnx
-        std::string modelUrl = baseUrl + model.model_file;
-        auto result = downloadFile(modelUrl, modelFile, "model.onnx");
-        if (!result) {
-            return Error{ErrorCode::NetworkError,
-                         "Failed to download model.onnx: " + result.error().message};
-        }
-
-        // Download tokenizer files (required for reranker)
-        for (const auto& filename : init_assets::rerankerTokenizerFiles()) {
-            std::string url = baseUrl + filename;
-            auto r = downloadFile(url, outputDir / filename, filename);
-            // tokenizer.json is required, others are optional
-            if (!r && filename == "tokenizer.json") {
-                return Error{ErrorCode::NetworkError,
-                             "Failed to download tokenizer.json: " + r.error().message};
-            }
-        }
-
-        std::cout << ui::status_ok("Reranker model ready") << "\n";
-        return Result<void>{};
-    }
-
-    /**
-     * @brief Prompt user to select a reranker model.
-     */
-    std::string promptForRerankerModel(const fs::path& dataPath) {
-        // Build choice items
-        std::vector<ChoiceItem> items;
-        const auto& rerankerModels = init_assets::rerankerModels();
-        items.reserve(rerankerModels.size());
-        for (const auto& m : rerankerModels) {
-            ChoiceItem ci;
-            ci.value = m.name;
-            ci.label = m.name + " (" + std::to_string(m.size_mb) + " MB)";
-            ci.description = m.description;
-            items.push_back(std::move(ci));
-        }
-
-        size_t defaultIndex = 0; // bge-reranker-base is first (recommended)
-
-        size_t chosenIdx = prompt_choice("\nChoose a reranker model:", items,
-                                         ChoiceOptions{.defaultIndex = defaultIndex,
-                                                       .allowEmpty = true,
-                                                       .retryOnInvalid = true});
-
-        const auto& selectedModel = rerankerModels[chosenIdx];
-
-        // Check if model already exists
-        fs::path modelDir = dataPath / "models" / "reranker" / selectedModel.name;
-        fs::path modelPath = modelDir / "model.onnx";
-
-        if (fs::exists(modelPath)) {
-            std::cout << "\nReranker model already present: " << modelPath.string() << "\n";
-        } else {
-            // Ask if user wants to download now
-            bool downloadNow = prompt_yes_no("\nDownload this reranker model now? [Y/n]: ",
-                                             YesNoOptions{.defaultYes = true});
-
-            if (downloadNow) {
-                auto result = downloadRerankerModelFiles(selectedModel, modelDir);
-                if (!result) {
-                    spdlog::warn("Reranker model download failed: {}", result.error().message);
-                    printLaterCommand("yams model download " + selectedModel.name);
-                }
-            } else {
-                printLaterCommand("yams model download " + selectedModel.name);
-            }
-        }
-        return selectedModel.name;
-    }
-
-    /**
-     * @brief Unified reranker model setup entry point for both init and already-initialized states.
-     *
-     * Handles the prompt logic based on nonInteractive_ and autoInit_ flags:
-     * - Interactive mode: prompts user for model selection
-     * - Auto mode: prints the download command; no ONNX model is fetched
-     * - Non-interactive (non-auto): skips reranker setup entirely
-     */
-    std::string maybeSetupRerankerModel(const fs::path& dataPath, const fs::path& configPath) {
-        std::string selectedRerankerModel;
-
-        if (autoInit_) {
-            // Headless setups rerank with the built-in lexical and static-embedding terms; the
-            // ONNX cross-encoder (about 1 GB) stays opt-in.
-            printLaterCommand("yams model download " + init_assets::rerankerModels().front().name);
-        } else if (!nonInteractive_) {
-            // Interactive mode: prompt user
-            bool setupReranker =
-                prompt_yes_no("\nDownload a reranker model for hybrid search? [Y/n]: ",
-                              YesNoOptions{.defaultYes = true});
-            if (setupReranker) {
-                selectedRerankerModel = promptForRerankerModel(dataPath);
-            }
-        }
-        // Non-interactive non-auto: skip reranker setup
-
-        // Update config with reranker model path if selected
-        if (!selectedRerankerModel.empty()) {
-            updateRerankerConfig(configPath, dataPath, selectedRerankerModel);
-        }
-
-        return selectedRerankerModel;
-    }
-
-    /**
-     * @brief Updates config.toml with reranker model path.
-     */
-    void updateRerankerConfig(const fs::path& configPath, const fs::path& /*dataPath*/,
-                              const std::string& selectedRerankerModel) {
-        try {
-            std::ifstream in(configPath);
-            std::stringstream buf;
-            buf << in.rdbuf();
-            in.close();
-            std::string content = buf.str();
-
-            // Ensure [search] section exists
-            if (content.find("[search]") == std::string::npos) {
-                content.append("\n[search]\n");
-            }
-
-            // Set reranker_backend and reranker_model in [search]. The daemon resolves the
-            // model by name (ConfigResolver::resolveRerankerModel); no path key is read.
-            auto secPos = content.find("[search]");
-            if (secPos != std::string::npos) {
-                auto nextSec = content.find("\n[", secPos + 1);
-                auto rangeEnd = (nextSec == std::string::npos) ? content.size() : nextSec;
-
-                auto backendPos = content.find("reranker_backend =", secPos);
-                std::string backendLine = "reranker_backend = \"onnx\"";
-                if (backendPos == std::string::npos || backendPos > rangeEnd) {
-                    content.insert(rangeEnd, backendLine + "\n");
-                } else {
-                    auto lineEnd = content.find('\n', backendPos);
-                    if (lineEnd == std::string::npos)
-                        lineEnd = content.size();
-                    content.replace(backendPos, lineEnd - backendPos, backendLine);
-                }
-
-                // Add reranker_model
-                auto namePos = content.find("reranker_model =", secPos);
-                std::string modelNameLine =
-                    "reranker_model = \"" + escapeTomlString(selectedRerankerModel) + "\"";
-                if (namePos == std::string::npos || namePos > rangeEnd) {
-                    content.insert(rangeEnd, modelNameLine + "\n");
-                } else {
-                    auto lineEnd = content.find('\n', namePos);
-                    if (lineEnd == std::string::npos)
-                        lineEnd = content.size();
-                    content.replace(namePos, lineEnd - namePos, modelNameLine);
-                }
-
-                // Also enable reranking by default
-                auto enablePos = content.find("enable_reranking", secPos);
-                if (enablePos == std::string::npos || enablePos > rangeEnd) {
-                    // Re-find the section since the string changed
-                    secPos = content.find("[search]");
-                    nextSec = content.find("\n[", secPos + 1);
-                    rangeEnd = (nextSec == std::string::npos) ? content.size() : nextSec;
-                    content.insert(rangeEnd, "enable_reranking = true\n");
-                }
-            }
-
-            std::ofstream outCfg(configPath, std::ios::trunc);
-            outCfg << content;
-            outCfg.close();
-            spdlog::info("Configured [search].reranker_model");
-        } catch (const std::exception& e) {
-            spdlog::debug("Skipping reranker config write: {}", e.what());
-        }
-    }
-
     void updateColbertRerankingConfig(const fs::path& configPath) {
         try {
             std::ifstream in(configPath);

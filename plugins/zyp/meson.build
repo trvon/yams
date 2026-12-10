@@ -32,9 +32,11 @@ endif
 
 #Platform - specific library name and rpath
 if host_machine.system() == 'darwin'
-  zpdf_lib_name = 'libzpdf.dylib'
-#@loader_path is used for shared libraries / modules to find libs in same directory
-  zyp_install_rpath = '@loader_path'
+#Link the static C API into the plugin. Zig's Mach-O linker exports ___dso_handle
+#from libzpdf.dylib; a plugin linked against that dylib binds its own __dso_handle
+#to it, so the plugin's exit-time destructors outlive a dlclose of the plugin.
+  zpdf_lib_name = 'libzpdf_capi.a'
+  zyp_install_rpath = ''
   zyp_link_args = ['-fno-sanitize=thread']
 elif host_machine.system() == 'windows'
   zpdf_lib_name = 'zpdf.dll'
@@ -185,9 +187,11 @@ zyp_plugin = shared_module('yams_zyp',
   name_prefix: '',
 )
 
-#Install zpdf library alongside the plugin
+#Install zpdf library alongside the plugin (macOS links it statically)
 #Use platform - specific install script
-if host_machine.system() == 'windows'
+if host_machine.system() == 'darwin'
+#Nothing to install: libzpdf_capi.a is linked into yams_zyp.
+elif host_machine.system() == 'windows'
   meson.add_install_script('powershell', '-NoProfile', '-Command',
     '$dest = if ($env:DESTDIR) { Join-Path $env:DESTDIR "@1@" } else { "@1@" }; New-Item -ItemType Directory -Force -Path $dest | Out-Null; Copy-Item -Path "@0@" -Destination $dest'.format(
       zpdf_build_dir / zpdf_lib_name,

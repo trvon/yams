@@ -1265,6 +1265,14 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
+    'name': 'reranker_selection',
+    'sources': files('unit/daemon/components/reranker_selection_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'reranker'],
+    'timeout': 30,
+  }]
+
+  catch2_test_table += [{
     'name': 'storage_preflight',
     'sources': files('unit/daemon/storage_preflight_test.cpp'),
     'deps': test_deps,

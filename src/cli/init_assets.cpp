@@ -33,15 +33,6 @@ const std::vector<GlinerModel> kGlinerModels = {
 const std::vector<std::string> kGlinerTokenizerFiles = {"tokenizer.json", "config.json",
                                                         "gliner_config.json"};
 
-const std::vector<RerankerModel> kRerankerModels = {
-    {"bge-reranker-base", "BAAI/bge-reranker-base", "onnx/model.onnx",
-     "Cross-encoder reranker for hybrid search (recommended)", 278, 512},
-    {"bge-reranker-large", "BAAI/bge-reranker-large", "onnx/model.onnx",
-     "High-quality cross-encoder reranker (larger, more accurate)", 560, 512}};
-
-const std::vector<std::string> kRerankerTokenizerFiles = {"tokenizer.json", "config.json",
-                                                          "tokenizer_config.json"};
-
 constexpr std::string_view kYamsSkillContent = R"skill(---
 name: yams
 description: Code indexing, semantic search, and knowledge graph for project memory
@@ -237,14 +228,6 @@ const std::vector<GlinerModel>& glinerModels() {
 
 const std::vector<std::string>& glinerTokenizerFiles() {
     return kGlinerTokenizerFiles;
-}
-
-const std::vector<RerankerModel>& rerankerModels() {
-    return kRerankerModels;
-}
-
-const std::vector<std::string>& rerankerTokenizerFiles() {
-    return kRerankerTokenizerFiles;
 }
 
 std::string_view yamsSkillContent() {

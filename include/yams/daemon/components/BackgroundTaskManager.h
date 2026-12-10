@@ -69,8 +69,8 @@ public:
     /// deletes them in yielded slices of `batchSize`, re-checking `admitBatch` only between
     /// subsequent batches and `stopFlag` before each deletion.
     static boost::asio::awaitable<std::size_t>
-    runDocumentRetentionTick(const yams::app::services::AppContext& appCtx, std::size_t keepLatest,
-                             const boost::asio::any_io_executor& executor,
+    runDocumentRetentionTick(yams::app::services::AppContext appCtx, std::size_t keepLatest,
+                             boost::asio::any_io_executor executor,
                              const std::atomic<bool>& stopFlag,
                              std::function<bool()> admitBatch = {}, std::size_t batchSize = 8,
                              std::size_t maxCandidatesPerTick = 256);
