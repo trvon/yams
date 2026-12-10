@@ -228,11 +228,14 @@ std::vector<float> computeReciprocalCommunitySupport(
 
 SearchRerankPipelinePlan buildSearchRerankPipelinePlan(const SearchEngineConfig& config,
                                                        std::size_t resultCount,
-                                                       bool kgScorerAvailable) {
+                                                       bool kgScorerAvailable,
+                                                       bool crossScorerAvailable) {
     SearchRerankPipelinePlan plan;
     plan.graphEnabled = config.enableGraphRerank && kgScorerAvailable && resultCount > 0;
     plan.graphWindow = plan.graphEnabled ? std::min(config.graphRerankTopN, resultCount) : 0;
-    plan.crossEnabled = config.enableReranking && config.rerankTopK > 0;
+    // No scorer (reranker backend none, or none available) means no cross-rerank stage, not a
+    // stage that runs and reports reranker_unavailable on every search.
+    plan.crossEnabled = config.enableReranking && config.rerankTopK > 0 && crossScorerAvailable;
     plan.crossWindow = plan.crossEnabled ? std::min(config.rerankTopK, resultCount) : 0;
     return plan;
 }
