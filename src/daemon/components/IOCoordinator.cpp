@@ -24,13 +24,21 @@ constexpr bool kTsanBuild = true;
 #else
 constexpr bool kTsanBuild = false;
 #endif
+
+// An io_context whose service shutdown can run before its destructor. ~io_context calls the
+// same shutdown(); Boost's service shutdown is idempotent.
+class DiscardableIoContext final : public boost::asio::io_context {
+public:
+    using boost::asio::io_context::io_context;
+    void discardPendingHandlers() { shutdown(); }
+};
 } // namespace
 
 IOCoordinator::IOCoordinator() : IOCoordinator(Config{}) {}
 
 IOCoordinator::IOCoordinator(Config config)
     : config_(std::move(config)),
-      io_context_(std::make_shared<boost::asio::io_context>(BOOST_ASIO_CONCURRENCY_HINT_SAFE)) {
+      io_context_(std::make_shared<DiscardableIoContext>(BOOST_ASIO_CONCURRENCY_HINT_SAFE)) {
     // Ensure at least 1 thread
     if (config_.num_threads == 0) {
         config_.num_threads = 2;
@@ -134,6 +142,15 @@ void IOCoordinator::join() {
     }
     threads_.clear();
     spdlog::info("[IOCoordinator] All I/O threads joined");
+}
+
+void IOCoordinator::discardPendingHandlers() {
+    if (running_.load(std::memory_order_acquire) || !threads_.empty()) {
+        spdlog::warn("[IOCoordinator] discardPendingHandlers() called with I/O threads running");
+        return;
+    }
+    static_cast<DiscardableIoContext&>(*io_context_).discardPendingHandlers();
+    spdlog::debug("[IOCoordinator] Pending handlers discarded");
 }
 
 std::shared_ptr<boost::asio::io_context> IOCoordinator::getIOContext() const noexcept {

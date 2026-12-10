@@ -377,8 +377,11 @@ public:
 
     void reapCompletedShutdownThread();
 
-    // Tear down the IPC layer (SocketServer + IOCoordinator); see teardownSocketServer().
+    // Stop the IPC layer (SocketServer + IOCoordinator) without freeing it; see
+    // stopSocketServer(). Free it with releaseIpcLayer() after ServiceManager::shutdown(): the
+    // request coroutines it destroys still own sockets and strands bound to the I/O context.
     void shutdownIpcLayer() noexcept;
+    void releaseIpcLayer() noexcept;
 };
 
 } // namespace yams::daemon

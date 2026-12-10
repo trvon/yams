@@ -132,6 +132,16 @@ public:
     void join();
 
     /**
+     * @brief Destroy the handlers still queued on the io_context, keeping it allocated.
+     *
+     * Call after stop() and join(). Coroutines parked on other executors (the request
+     * executor, WorkCoordinator) can own sockets and strands bound to this io_context; they
+     * may destroy those until the IOCoordinator itself is destroyed. Does nothing while I/O
+     * threads are running.
+     */
+    void discardPendingHandlers();
+
+    /**
      * @brief Get shared pointer to io_context.
      */
     [[nodiscard]] std::shared_ptr<boost::asio::io_context> getIOContext() const noexcept;

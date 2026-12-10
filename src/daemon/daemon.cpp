@@ -569,6 +569,7 @@ Result<void> YamsDaemon::start() {
             metrics_.reset();
         }
         serviceManager_->shutdown();
+        releaseIpcLayer();
         lifecycleManager_->shutdown();
         return Error{ErrorCode::IOError,
                      "Failed to start socket server: " + result.error().message};
@@ -599,6 +600,7 @@ Result<void> YamsDaemon::start() {
             metrics_.reset();
         }
         serviceManager_->shutdown();
+        releaseIpcLayer();
         lifecycleManager_->shutdown();
         return Error{ErrorCode::InternalError,
                      std::string("Failed to start IOCoordinator: ") + e.what()};
@@ -657,6 +659,7 @@ Result<void> YamsDaemon::start() {
         lifecycleManager_->shutdown();
         // Stop the IPC layer if we fail to initialize services; its I/O threads are running.
         shutdownIpcLayer();
+        releaseIpcLayer();
         return result;
     }
     spdlog::info("[Startup] Phase: ServiceManager Init OK (async)");
@@ -1137,9 +1140,13 @@ void YamsDaemon::shutdownIpcLayer() noexcept {
         }
     }
     spdlog::debug("Stopping socket server and IOCoordinator...");
-    teardownSocketServer(socketServer_, ioCoordinator_);
+    stopSocketServer(socketServer_.get(), ioCoordinator_.get());
     state_.readiness.ipcServerReady = false;
     spdlog::debug("Socket server and IOCoordinator stopped");
+}
+
+void YamsDaemon::releaseIpcLayer() noexcept {
+    releaseSocketServer(socketServer_, ioCoordinator_);
 }
 
 std::size_t YamsDaemon::activeListWaiterCount() const {
@@ -1256,6 +1263,10 @@ Result<void> YamsDaemon::stop() {
                 serviceManager_->shutdown();
                 spdlog::debug("Service manager shutdown complete");
             }
+
+            // ServiceManager has now destroyed the request executor and WorkCoordinator, and
+            // with them the request coroutines that owned I/O sockets and strands.
+            releaseIpcLayer();
 
             // Note: Main loop runs on caller's thread via runLoop(), no daemon thread to join
 

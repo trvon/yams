@@ -1411,17 +1411,16 @@ bool SocketServer::resizeConnectionSlots(size_t newSize) {
     return true;
 }
 
-void teardownSocketServer(std::unique_ptr<SocketServer>& server,
-                          std::unique_ptr<IOCoordinator>& ioCoordinator) noexcept {
+void stopSocketServer(SocketServer* server, IOCoordinator* ioCoordinator) noexcept {
     // Connection handlers are coroutines on the IOCoordinator io_context that hold raw pointers
     // into the SocketServer (cleanup guards, admission callbacks). stop() only waits a bounded
     // time for them to drain, so the server must outlive every handler frame:
     //   1. stop(): stop accepting, signal connections, drain; this also releases the acceptors
     //      and the accept strand while the io_context is still running.
     //   2. Stop and join the I/O threads, so no handler can resume.
-    //   3. Destroy the IOCoordinator; its io_context destroys the handler frames still queued on
-    //      it (and the sockets they own) while the server is still valid.
-    //   4. Destroy the server, which by now owns no io_context-bound object.
+    //   3. Destroy the handler frames still queued on the io_context (and the sockets they own)
+    //      while the server is still valid. The io_context stays allocated for objects bound to
+    //      it that frames on other executors still own.
     if (server) {
         try {
             auto stopResult = server->stop();
@@ -1439,15 +1438,27 @@ void teardownSocketServer(std::unique_ptr<SocketServer>& server,
         try {
             ioCoordinator->stop();
             ioCoordinator->join();
+            ioCoordinator->discardPendingHandlers();
         } catch (const std::exception& e) {
             spdlog::warn("IOCoordinator stop exception: {}", e.what());
         } catch (...) {
             spdlog::warn("IOCoordinator stop: unknown exception");
         }
-        ioCoordinator.reset();
     }
+}
 
+void releaseSocketServer(std::unique_ptr<SocketServer>& server,
+                         std::unique_ptr<IOCoordinator>& ioCoordinator) noexcept {
+    // Handlers queued after stopSocketServer() die with the io_context and may still point
+    // into the server, so the server goes last.
+    ioCoordinator.reset();
     server.reset();
+}
+
+void teardownSocketServer(std::unique_ptr<SocketServer>& server,
+                          std::unique_ptr<IOCoordinator>& ioCoordinator) noexcept {
+    stopSocketServer(server.get(), ioCoordinator.get());
+    releaseSocketServer(server, ioCoordinator);
 }
 
 double SocketServer::getSlotUtilization() const {
