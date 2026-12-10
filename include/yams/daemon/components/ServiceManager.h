@@ -146,6 +146,12 @@ public:
     }
 
     void shutdown() override;
+    /// True when shutdown() kept the request executor alive because WorkCoordinator workers
+    /// did not quiesce. Request frames it holds may still own sockets and strands bound to the
+    /// daemon's I/O context, so that context must outlive the process too.
+    bool requestExecutorRetained() const noexcept {
+        return requestExecutorRetained_.load(std::memory_order_acquire);
+    }
 
     void prepareForRestart() {
         serviceFsm_.reset();
@@ -1088,6 +1094,7 @@ private:
     std::atomic<uint32_t> ingestStoreBatchSize_{64};
 
     std::atomic<bool> shutdownInvoked_{false};
+    std::atomic<bool> requestExecutorRetained_{false};
     std::atomic<bool> databaseIntegrityStampEligible_{false};
     std::mutex maintenanceMutex_;
     std::atomic<bool> semanticTopologyMaintenanceScheduled_{false};

@@ -254,6 +254,15 @@ void releaseSocketServer(std::unique_ptr<SocketServer>& server,
                          std::unique_ptr<IOCoordinator>& ioCoordinator) noexcept;
 
 /**
+ * Give up what stopSocketServer() stopped without freeing it, for a shutdown that kept request
+ * frames alive (ServiceManager::requestExecutorRetained()): those frames may still own sockets
+ * and strands bound to the io_context, so it stays allocated until process exit. Both pointers
+ * are null on return.
+ */
+void abandonSocketServer(std::unique_ptr<SocketServer>& server,
+                         std::unique_ptr<IOCoordinator>& ioCoordinator) noexcept;
+
+/**
  * stopSocketServer() then releaseSocketServer(), for callers with no request coroutines on
  * other executors.
  */

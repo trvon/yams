@@ -172,7 +172,7 @@ struct SearchSourceGate {
 
 SearchSourceGate buildSearchSourceGate(const SearchEngineConfig& config, const SearchParams& params,
                                        bool kgAvailable, bool conceptExtractorAvailable,
-                                       bool kgScorerAvailable) {
+                                       bool kgScorerAvailable, bool crossScorerAvailable) {
     SearchSourceGate gate;
     gate.textConfigured = config.textWeight > 0.0f;
     gate.textCandidateBudgeted = config.textWeight > 0.0f || config.simeonTextWeight > 0.0f;
@@ -187,7 +187,8 @@ SearchSourceGate buildSearchSourceGate(const SearchEngineConfig& config, const S
     gate.conceptsConfigured = conceptExtractorAvailable;
     gate.multiVectorConfigured = config.enableMultiVectorQuery || config.enableGraphQueryExpansion;
     gate.graphRerankConfigured = config.enableGraphRerank && kgScorerAvailable;
-    gate.crossRerankConfigured = config.enableReranking && config.rerankTopK > 0;
+    gate.crossRerankConfigured =
+        config.enableReranking && config.rerankTopK > 0 && crossScorerAvailable;
     return gate;
 }
 
@@ -830,9 +831,9 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
                                             ? workingConfig.fusionCandidateLimit
                                             : autoFusionLimit;
 
-    const SearchSourceGate sourceGate =
-        buildSearchSourceGate(workingConfig, params, kgStore_ != nullptr,
-                              conceptExtractor_ != nullptr, kgScorer_ != nullptr);
+    const SearchSourceGate sourceGate = buildSearchSourceGate(
+        workingConfig, params, kgStore_ != nullptr, conceptExtractor_ != nullptr,
+        kgScorer_ != nullptr, static_cast<bool>(crossReranker_));
 
     traceCollector.markStageConfigured("embedding", needsEmbedding && embeddingGen_ != nullptr);
     traceCollector.markStageConfigured("concepts", sourceGate.conceptsConfigured);
@@ -1052,7 +1053,8 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
                         return comp.source == ComponentResult::Source::SimeonText;
                     });
     const detail::SearchRerankPipelinePlan rerankPlan = detail::buildSearchRerankPipelinePlan(
-        workingConfig, response.results.size(), kgScorer_ != nullptr);
+        workingConfig, response.results.size(), kgScorer_ != nullptr,
+        static_cast<bool>(crossReranker_));
     auto rerankOutcome = detail::runSearchRerankStage(detail::RerankStageRequest{
         .results = response.results,
         .query = query,

@@ -265,4 +265,31 @@ TEST_CASE("Stopped IPC layer outlives frames parked on another executor",
     releaseSocketServer(server, io);
     CHECK(io == nullptr);
 }
+
+TEST_CASE("Abandoned IPC layer outlives frames the shutdown could not destroy",
+          "[daemon][socket_server][shutdown][catch2]") {
+    IOCoordinator::Config ioConfig;
+    ioConfig.num_threads = 1;
+    auto io = std::make_unique<IOCoordinator>(ioConfig);
+    std::unique_ptr<SocketServer> server;
+    io->start();
+    stopSocketServer(server.get(), io.get());
+
+    // A request frame on an executor that ServiceManager kept alive because its workers did
+    // not quiesce: it is destroyed only after the daemon has given up the IPC layer.
+    std::optional<boost::asio::io_context> retainedContext;
+    retainedContext.emplace();
+    boost::asio::post(*retainedContext, [strand = io->makeStrand()] {});
+
+    IOCoordinator* const ioRaw = io.get();
+    abandonSocketServer(server, io);
+    CHECK(io == nullptr);
+    CHECK(server == nullptr);
+
+    // The strand's io_context must still be allocated (ASan reports a use-after-free if not).
+    retainedContext.reset();
+
+    // The process would exit here; free it so the test does not leak.
+    delete ioRaw;
+}
 #endif
