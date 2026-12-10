@@ -118,10 +118,28 @@ void AsioConnection::closeSocketOnStrand(bool cancelFirst, bool resetSocket) {
 
     // On a thread that runs the strand's io_context, waiting for the strand can deadlock: every
     // such thread may be blocked here on a close that only another of them could run. Queue the
-    // close instead; the handler keeps the connection alive until it runs.
-    if (isOnExecutorThread(strand)) {
+    // close instead. A stopped io_context will not run it, so that case takes the path below,
+    // which closes off-strand once the wait times out.
+    if (isOnExecutorThread(strand) && !isExecutorStopped(strand)) {
         if (auto self = weak_from_this().lock()) {
+            // The handler keeps the connection alive until it runs.
             boost::asio::post(strand, [self = std::move(self), closeOp] { closeOp(); });
+            return;
+        }
+        if (resetSocket) {
+            // The destructor: nothing else can reach this connection, so hand the socket itself
+            // to the strand rather than a handler that points back at a dying object.
+            boost::asio::post(strand, [sock = std::move(socket), cancelFirst]() mutable {
+                boost::system::error_code ec;
+                if (sock->is_open()) {
+                    if (cancelFirst) {
+                        // NOLINTNEXTLINE(bugprone-unused-return-value): reports via ec.
+                        (void)sock->cancel(ec);
+                    }
+                    // NOLINTNEXTLINE(bugprone-unused-return-value): reports via ec.
+                    (void)sock->close(ec);
+                }
+            });
             return;
         }
     }
