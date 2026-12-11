@@ -532,6 +532,16 @@ TEST_CASE("RequestHandlerIoEdge: handle_connection exits promptly after write ti
     REQUIRE(wait_status == std::future_status::ready);
     REQUIRE(client_sock.is_open());
 
+    // The handler shuts the connection down rather than closing it: requests on other
+    // executors may still hold the socket, and the last owner (here, this test) closes the
+    // fd. A shut-down socket refuses writes even though the peer is still open.
+    {
+        boost::system::error_code write_ec;
+        const std::array<std::uint8_t, 1> probe{0};
+        (void)server_sock_ptr->write_some(boost::asio::buffer(probe), write_ec);
+        CHECK(write_ec);
+    }
+
     [[maybe_unused]] const bool stop_requested = stop_source.request_stop();
     {
         boost::system::error_code close_ec;
@@ -540,6 +550,5 @@ TEST_CASE("RequestHandlerIoEdge: handle_connection exits promptly after write ti
     work.reset();
     io_thread.join();
 
-    CHECK_FALSE(server_sock_ptr->is_open());
     REQUIRE(MuxMetricsRegistry::instance().snapshot().queuedBytes == queued_bytes_baseline);
 }

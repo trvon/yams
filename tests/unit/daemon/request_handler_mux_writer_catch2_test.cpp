@@ -32,6 +32,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace yams::daemon;
@@ -981,5 +982,112 @@ TEST_CASE("RequestHandler: priority bypass queue beats caps, drains first, and c
         REQUIRE(saw_req2_error);
         REQUIRE(handler->testing_bytes_sent() == total_wire_bytes);
         REQUIRE(MuxMetricsRegistry::instance().snapshot().queuedBytes == queued_bytes_baseline);
+    }
+}
+
+TEST_CASE("RequestHandler: connection close does not race a request's write on another executor",
+          "[daemon][ipc][mux][close-race]") {
+#ifdef _WIN32
+    SKIP("Unix domain socket tests skipped on Windows");
+#endif
+
+    // A multiplexed request runs on the request executor and writes its frames to the
+    // connection socket from there, while the connection loop runs on its own executor.
+    // An invalid frame makes the loop close the connection while the request is still
+    // streaming. Closing the socket under an in-flight async_write raced epoll_reactor
+    // (start_op read the descriptor state that close() had just cleared) and crashed.
+    SigpipeIgnoreGuard sigpipe_guard;
+    WriterBudgetGuard budget_guard(0);
+
+    constexpr int kIterations = 200;
+    constexpr std::size_t kChunkBytes = 4ULL * 1024;
+
+    for (int iter = 0; iter < kIterations; ++iter) {
+        boost::asio::io_context conn_io;
+        boost::asio::io_context req_io;
+        auto conn_work = boost::asio::make_work_guard(conn_io);
+        auto req_work = boost::asio::make_work_guard(req_io);
+
+        RequestHandler::Config cfg;
+        cfg.enable_multiplexing = true;
+        cfg.enable_streaming = true;
+        cfg.write_timeout = (iter % 2 == 0) ? std::chrono::seconds(5) : std::chrono::seconds(0);
+        cfg.stream_chunk_timeout = std::chrono::milliseconds(5000);
+        cfg.cli_executor = req_io.get_executor();
+
+        auto processor =
+            std::make_shared<UnifiedWriteTestProcessor>(/*chunks=*/1000000, kChunkBytes);
+        auto handler = std::make_shared<RequestHandler>(processor, cfg);
+
+        boost::asio::local::stream_protocol::socket client_sock(conn_io);
+        boost::asio::local::stream_protocol::socket server_sock(conn_io);
+        boost::asio::local::connect_pair(client_sock, server_sock);
+        auto server_ptr =
+            std::make_shared<boost::asio::local::stream_protocol::socket>(std::move(server_sock));
+
+        std::atomic<bool> conn_done{false};
+        yams::compat::stop_source stop_source;
+        boost::asio::co_spawn(
+            boost::asio::make_strand(conn_io),
+            [handler, server_ptr, token = stop_source.get_token(),
+             &conn_done]() -> boost::asio::awaitable<void> {
+                co_await handler->handle_connection(server_ptr, token, 1);
+                conn_done.store(true, std::memory_order_release);
+            },
+            boost::asio::detached);
+        server_ptr.reset();
+
+        std::thread conn_thread([&conn_io] { conn_io.run(); });
+        std::thread req_thread_a([&req_io] { req_io.run(); });
+        std::thread req_thread_b([&req_io] { req_io.run(); });
+
+        Message request;
+        request.version = 1;
+        request.requestId = 1000 + static_cast<uint64_t>(iter);
+        request.expectsStreamingResponse = true;
+        request.payload =
+            Request{std::in_place_type<SearchRequest>, SearchRequest{.query = "close-race"}};
+        MessageFramer framer(1024 * 1024);
+        std::vector<uint8_t> frame;
+        REQUIRE(framer.frame_message_into(request, frame));
+        boost::asio::write(client_sock, boost::asio::buffer(frame));
+
+        // Let the stream get going, then send a frame with a bad magic so the
+        // connection loop closes the socket while the request is mid-stream.
+        std::array<uint8_t, 64 * 1024> sink{};
+        std::size_t received = 0;
+        const std::size_t close_after = kChunkBytes * static_cast<std::size_t>(1 + iter % 8);
+        boost::system::error_code ec;
+        while (received < close_after && !ec) {
+            received += client_sock.read_some(boost::asio::buffer(sink), ec);
+        }
+        REQUIRE_FALSE(ec);
+        std::array<uint8_t, MessageFramer::HEADER_SIZE> bad_header{};
+        bad_header.fill(0xEE);
+        boost::asio::write(client_sock, boost::asio::buffer(bad_header), ec);
+
+        // Drain until the server side goes away.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!ec && std::chrono::steady_clock::now() < deadline) {
+            (void)client_sock.read_some(boost::asio::buffer(sink), ec);
+        }
+        CHECK(ec);
+
+        const auto done_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!conn_done.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < done_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(conn_done.load(std::memory_order_acquire));
+
+        stop_source.request_stop();
+        client_sock.close(ec);
+        conn_work.reset();
+        req_work.reset();
+        conn_io.stop();
+        req_io.stop();
+        conn_thread.join();
+        req_thread_a.join();
+        req_thread_b.join();
     }
 }
