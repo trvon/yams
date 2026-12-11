@@ -5,6 +5,14 @@ on:
     branches: [main, master, experimental]
   pull_request:
     branches: [main, experimental]
+    # Docs-only PRs skip the matrix. Push stays unfiltered: Release requires a
+    # green Tests run on the exact experimental SHA. Order matters: later
+    # patterns override earlier ones, so test fixtures under tests/ still run.
+    paths:
+      - '**'
+      - '!docs/**'
+      - '!**/*.md'
+      - 'tests/**'
 
 permissions:
   contents: read
@@ -20,12 +28,6 @@ env:
   CONAN_VERSION: "2.34.0"
 
 jobs:
-  warm:
-    uses: ./.github/workflows/matrix-warm.yml
-    with:
-      build_type: Debug
-      enable_onnx: false
-
   quality:
     name: Static Analysis
     runs-on: ubuntu-24.04
@@ -138,8 +140,6 @@ jobs:
           retention-days: 7
 
   tests:
-    needs: warm
-    if: ${{ success() }}
     name: Tests (${{ matrix.suffix }})
     env:
       BUILD_DIR: build/debug
@@ -181,6 +181,7 @@ jobs:
             extra_meson_flags: "--buildtype=debug -Dbuild-tests=true -Denable-onnx=disabled -Dtest-timeout-scale=2 -Denable-bench-tests=false -Dbuild-benchmarks=false -Denable-dcheck=true"
           - suffix: linux-x86_64-asan
             runs_on: ubuntu-24.04
+            conan_cache_id: linux-x86_64
             conan_host_profile: ./conan/profiles/host-linux-clang
             conan_arch: x86_64
             needs_rosetta: false
@@ -188,6 +189,7 @@ jobs:
             extra_meson_flags: "--buildtype=debug -Dbuild-tests=true -Denable-onnx=disabled -Denable-asan=true -Db_sanitize=address -Db_lundef=false -Dtest-timeout-scale=2 -Denable-bench-tests=false -Dbuild-benchmarks=false -Denable-dcheck=true"
           - suffix: linux-x86_64-ubsan
             runs_on: ubuntu-24.04
+            conan_cache_id: linux-x86_64
             conan_host_profile: ./conan/profiles/host-linux-clang
             conan_arch: x86_64
             needs_rosetta: false
@@ -198,6 +200,7 @@ jobs:
           # Android .so or iOS XCFramework loads on a device.
           - suffix: linux-x86_64-mobile
             runs_on: ubuntu-24.04
+            conan_cache_id: linux-x86_64
             conan_host_profile: ./conan/profiles/host-linux-clang
             conan_arch: x86_64
             needs_rosetta: false
@@ -394,9 +397,11 @@ jobs:
           $env:PATH = "$zigDir;$env:PATH"
           "$zigDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           zig version
-      - name: Cache Conan packages
+      # Caches are saved only on push (experimental/main); PRs restore what their
+      # base branch saved. Per-PR saves filled the 10 GB quota and evicted each other.
+      - name: Restore Conan packages
         id: cache_conan
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.conan2/p
@@ -404,12 +409,14 @@ jobs:
             ~/.conan2/recipes
             ~/.conan2/metadata
             ~/.conan2/s
-          # Same Conan client and same os/arch suffix only: no cross-arch or
-          # cross-version fallback. Compiler upgrades need no key bump because
-          # host profiles carry the detected compiler.version (package_id).
-          key: conan2-${{ env.CONAN_VERSION }}-${{ runner.os }}-${{ matrix.suffix }}-${{ hashFiles('conanfile.py', 'conan/**') }}
+          # Same Conan client, same os/arch and the Debug+tests graph setup.sh
+          # installs here. The asan/ubsan/mobile lanes share linux-x86_64's entry
+          # (conan_cache_id): setup.sh passes them no lane-specific Conan options.
+          # Release builds (release.yml, matrix-warm.yml) use their own conan2-<ver>-
+          # keys, so a Release graph is never restored as an exact hit here.
+          key: conan2-v2-${{ env.CONAN_VERSION }}-${{ runner.os }}-${{ matrix.conan_cache_id || matrix.suffix }}-Debug-tests-${{ hashFiles('conanfile.py', 'conan/**') }}
           restore-keys: |
-            conan2-${{ env.CONAN_VERSION }}-${{ runner.os }}-${{ matrix.suffix }}-
+            conan2-v2-${{ env.CONAN_VERSION }}-${{ runner.os }}-${{ matrix.conan_cache_id || matrix.suffix }}-Debug-tests-
       - name: Conan cache diagnostics
         shell: bash
         run: |
@@ -417,18 +424,16 @@ jobs:
           du -sh ~/.conan2/p 2>/dev/null || true
           find ~/.conan2/r -maxdepth 1 -mindepth 1 -print 2>/dev/null | head || true
       - name: Restore ccache
-        if: matrix.suffix != 'linux-arm64'
+        if: matrix.suffix != 'linux-arm64' && runner.os != 'Windows'
         uses: actions/cache/restore@v4
         continue-on-error: true
         with:
-          path: |
-            ~/.cache/ccache
-            ~/.ccache
-          key: ccache-${{ runner.os }}-${{ matrix.suffix }}-${{ hashFiles('conanfile.py', 'meson.build', 'meson_options.txt') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ~/.cache/ccache
+          # The trailing '|' keeps linux-x86_64 from prefix-matching the
+          # -asan/-ubsan/-mobile lanes, whose objects are built with other flags.
+          key: ccache-v2|${{ matrix.suffix }}|debug|${{ github.sha }}
           restore-keys: |
-            ccache-${{ runner.os }}-${{ matrix.suffix }}-
-            ccache-${{ runner.os }}-linux-x86_64-
-            ccache-${{ runner.os }}-
+            ccache-v2|${{ matrix.suffix }}|debug|
       - name: Install Conan
         shell: bash
         run: |
@@ -472,16 +477,26 @@ jobs:
           echo "Optional packages installed (best-effort)."
 
       - name: Setup ccache env
-        if: matrix.suffix != 'linux-arm64'
+        if: matrix.suffix != 'linux-arm64' && runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
+          # Meson takes the compiler from Conan's conan_meson_native.ini (the Linux
+          # profile pins clang/clang++), so setup.sh's CC="ccache cc" never reached
+          # the project compile. A later native file overrides the binaries.
+          NATIVE_FILE="$RUNNER_TEMP/ccache-native.ini"
+          printf "[binaries]\nc = ['ccache', 'clang']\ncpp = ['ccache', 'clang++']\n" > "$NATIVE_FILE"
+          cat "$NATIVE_FILE"
           {
+            echo "YAMS_EXTRA_MESON_NATIVE_FILES=$NATIVE_FILE"
+            # Keep ccache out of Conan's dependency builds; they are cached by Conan.
+            echo "YAMS_SKIP_CCACHE=1"
             echo "CCACHE_DIR=$HOME/.cache/ccache"
             echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+            echo "CCACHE_NOHASHDIR=1"
             echo "CCACHE_COMPRESS=1"
-            echo "CCACHE_MAXSIZE=5G"
-            echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,file_macro"
+            echo "CCACHE_MAXSIZE=1500M"
+            echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,file_macro,pch_defines"
           } >> "$GITHUB_ENV"
           ccache -p 2>/dev/null || true
           ccache -z 2>/dev/null || true
@@ -585,6 +600,10 @@ jobs:
         id: build_unix
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          # The generated version header otherwise stamps the build time into a header
+          # that 50+ translation units include, so no two builds share those objects.
+          SOURCE_DATE_EPOCH: "315532800"
         run: |
           set -euo pipefail
           ARCH_PREFIX=""
@@ -686,14 +705,40 @@ jobs:
           du -sh "${CCACHE_DIR:-$HOME/.cache/ccache}" 2>/dev/null || true
 
       - name: Save ccache
-        if: always() && matrix.suffix != 'linux-arm64' && github.actor != 'nektos/act'
+        if: >-
+          always() && github.event_name == 'push' && github.actor != 'nektos/act' &&
+          matrix.suffix != 'linux-arm64' && matrix.suffix != 'linux-x86_64-mobile' &&
+          runner.os != 'Windows'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v2|${{ matrix.suffix }}|debug|${{ github.sha }}
+
+      - name: Trim Conan cache before saving
+        if: >-
+          github.event_name == 'push' && github.actor != 'nektos/act' &&
+          steps.cache_conan.outputs.cache-hit != 'true' &&
+          (steps.build_unix.outcome == 'success' || steps.build_windows.outcome == 'success')
+        shell: bash
+        run: conan cache clean "*" --source --build --temp --download || true
+
+      - name: Save Conan packages
+        if: >-
+          github.event_name == 'push' && github.actor != 'nektos/act' &&
+          steps.cache_conan.outputs.cache-hit != 'true' &&
+          (steps.build_unix.outcome == 'success' || steps.build_windows.outcome == 'success') &&
+          !matrix.conan_cache_id
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
           path: |
-            ~/.cache/ccache
-            ~/.ccache
-          key: ccache-${{ runner.os }}-${{ matrix.suffix }}-${{ hashFiles('conanfile.py', 'meson.build', 'meson_options.txt') }}-${{ github.run_id }}-${{ github.run_attempt }}
+            ~/.conan2/p
+            ~/.conan2/r
+            ~/.conan2/recipes
+            ~/.conan2/metadata
+            ~/.conan2/s
+          key: conan2-v2-${{ env.CONAN_VERSION }}-${{ runner.os }}-${{ matrix.conan_cache_id || matrix.suffix }}-Debug-tests-${{ hashFiles('conanfile.py', 'conan/**') }}
 
       - name: Check mobile ABI surface
         if: matrix.mobile_bindings
