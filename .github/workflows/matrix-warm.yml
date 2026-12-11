@@ -253,12 +253,14 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
-          CCACHE_DIR: ~/.cache/ccache
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_COMPRESS: "1"
           CCACHE_MAXSIZE: 5G
           CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime,file_macro
         run: |
+          # Set here, not under env:, which does not expand '~': the warm compile wrote
+          # to a relative ./~ directory and the saved cache was empty.
+          export CCACHE_DIR="$HOME/.cache/ccache"
           set -euo pipefail
           CACHE_BYTES=$(du -sb ~/.cache/ccache 2>/dev/null | cut -f1 || echo 0)
           CACHE_MB=$((CACHE_BYTES / 1048576))
