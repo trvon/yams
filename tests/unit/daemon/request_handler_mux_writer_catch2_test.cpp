@@ -999,7 +999,19 @@ TEST_CASE("RequestHandler: connection close does not race a request's write on a
     SigpipeIgnoreGuard sigpipe_guard;
     WriterBudgetGuard budget_guard(0);
 
+    // 200 iterations spawn 600 threads and take ~74s on macOS/TSan, risking per-iteration
+    // deadline timeouts under full-suite CPU contention; keep the full count on Linux non-TSan.
+#if defined(__SANITIZE_THREAD__) || defined(__APPLE__)
+    constexpr int kIterations = 40;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    constexpr int kIterations = 40;
+#else
     constexpr int kIterations = 200;
+#endif
+#else
+    constexpr int kIterations = 200;
+#endif
     constexpr std::size_t kChunkBytes = 4ULL * 1024;
 
     for (int iter = 0; iter < kIterations; ++iter) {
