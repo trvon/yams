@@ -12,6 +12,7 @@ on:
       - '**'
       - '!docs/**'
       - '!**/*.md'
+      - '!mkdocs.yml'
       - 'tests/**'
 
 permissions:
@@ -497,9 +498,20 @@ jobs:
             echo "CCACHE_COMPRESS=1"
             echo "CCACHE_MAXSIZE=1500M"
             echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,file_macro,pch_defines"
+            if [ "${{ matrix.suffix }}" = "linux-x86_64-asan" ] || \
+               [ "${{ matrix.suffix }}" = "linux-x86_64-ubsan" ]; then
+              # These lanes hit ~11% from their own cache while linux-x86_64 hits 95%.
+              # Keep ccache's hash inputs so two runs can be diffed.
+              echo "CCACHE_LOGFILE=$RUNNER_TEMP/ccache-debug/ccache.log"
+              echo "CCACHE_DEBUG=1"
+              echo "CCACHE_DEBUGDIR=$RUNNER_TEMP/ccache-debug"
+            fi
           } >> "$GITHUB_ENV"
-          ccache -p 2>/dev/null || true
-          ccache -z 2>/dev/null || true
+          mkdir -p "$RUNNER_TEMP/ccache-debug"
+          # GITHUB_ENV applies from the next step, so name the directory here. Without it,
+          # macOS zeroed ~/Library/Caches/ccache and reported stats summed over runs.
+          CCACHE_DIR="$HOME/.cache/ccache" ccache -p 2>/dev/null || true
+          CCACHE_DIR="$HOME/.cache/ccache" ccache -z 2>/dev/null || true
 
       - name: Reclaim disk for linux-arm64 builds
         if: matrix.suffix == 'linux-arm64'
@@ -701,8 +713,25 @@ jobs:
         shell: bash
         run: |
           set +e
-          ccache -s 2>/dev/null || true
+          ccache -sv 2>/dev/null || true
           du -sh "${CCACHE_DIR:-$HOME/.cache/ccache}" 2>/dev/null || true
+          if [ -n "${CCACHE_LOGFILE:-}" ] && [ -f "$CCACHE_LOGFILE" ]; then
+            echo "ccache results:"
+            grep -oE 'Result: [a-z_]+' "$CCACHE_LOGFILE" | sort | uniq -c | sort -rn
+            # Keep the common (-c) and direct-mode (-d) hash inputs; the preprocessor
+            # (-p) and text dumps hold whole preprocessed sources.
+            find "$RUNNER_TEMP/ccache-debug" -type f \( -name '*.ccache-input-p' -o -name '*.ccache-input-text' \) -delete
+            du -sh "$RUNNER_TEMP/ccache-debug"
+          fi
+
+      - name: Upload ccache debug data
+        if: always() && (matrix.suffix == 'linux-x86_64-asan' || matrix.suffix == 'linux-x86_64-ubsan')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ccache-debug-${{ matrix.suffix }}-${{ github.run_number }}
+          path: ${{ runner.temp }}/ccache-debug/
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Save ccache
         if: >-
