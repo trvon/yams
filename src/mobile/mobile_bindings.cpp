@@ -1,5 +1,7 @@
 #include <yams/api/mobile_bindings.h>
 
+#include "pdf_layout.h"
+
 #include <yams/api/content_store_builder.h>
 #include <yams/app/services/factory.hpp>
 #include <yams/app/services/graph_query_service.hpp>
@@ -8,6 +10,7 @@
 #include <yams/common/string_utils.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/diff/unified_diff.h>
+#include <yams/ingest/ingest_helpers.h>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
 #include <yams/metadata/knowledge_graph_store.h>
@@ -30,6 +33,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <iterator>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
@@ -1586,6 +1590,12 @@ YAMS_MOBILE_API void yams_mobile_search_result_destroy(yams_mobile_search_result
     delete result;
 }
 
+namespace {
+// Defined with the other mobile extensions below.
+Result<std::size_t> index_pdf_text(MobileState& state, const std::string& hash,
+                                   const std::string& path_hint, bool force);
+} // namespace
+
 YAMS_MOBILE_API yams_mobile_status yams_mobile_store_document(
     yams_mobile_context_t* ctx, const yams_mobile_document_store_request* request,
     yams_mobile_string_view* out_hash) {
@@ -1650,6 +1660,19 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_store_document(
     if (!result) {
         set_last_error(result.error().message);
         return map_error_code(result.error().code);
+    }
+
+    // Index a PDF's text so it is searchable and embeddable like a text file.
+    // Best effort: a PDF that cannot be read is still stored.
+    if (!result.value().hash.empty() && yams::mobile::pdf::available()) {
+        try {
+            auto indexed = index_pdf_text(ctx->state, result.value().hash, req.path, false);
+            if (!indexed && indexed.error().code != ErrorCode::InvalidArgument)
+                spdlog::warn("PDF text indexing failed for {}: {}", result.value().hash,
+                             indexed.error().message);
+        } catch (const std::exception& e) {
+            spdlog::warn("PDF text indexing failed: {}", e.what());
+        }
     }
 
     // Generate and persist on-device Simeon embedding for text documents.
@@ -3256,6 +3279,87 @@ Result<std::string> retrieve_document_bytes(yams::app::services::IDocumentServic
     return std::move(*response.document->content);
 }
 
+// PDF text indexed for search; persist_content_and_index caps what it stores.
+constexpr std::size_t kMaxPdfIndexTextBytes = 16U * 1024U * 1024U;
+
+bool is_pdf_document(const yams::metadata::DocumentInfo& doc) {
+    std::string ext = doc.fileExtension;
+    if (!ext.empty() && ext.front() == '.')
+        ext.erase(0, 1);
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return doc.mimeType == "application/pdf" || ext == "pdf";
+}
+
+yams_mobile_status pdf_status(const yams::Error& e) {
+    switch (e.code) {
+        case ErrorCode::NotSupported:
+            return YAMS_MOBILE_STATUS_UNAVAILABLE;
+        case ErrorCode::FileNotFound:
+        case ErrorCode::NotFound:
+            return YAMS_MOBILE_STATUS_NOT_FOUND;
+        case ErrorCode::InvalidArgument:
+        case ErrorCode::InvalidData:
+            return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+        default:
+            return map_error_code(e.code);
+    }
+}
+
+bool has_text(const std::string& s) {
+    return std::any_of(s.begin(), s.end(),
+                       [](unsigned char c) { return !std::isspace(c) && c != '\f'; });
+}
+
+// Extracts a stored PDF's text and indexes it. Reads `path_hint` when it
+// holds the same file (the store request's source), else the stored bytes.
+// Returns the indexed text length; 0 when the PDF has no text layer.
+Result<std::size_t> index_pdf_text(MobileState& state, const std::string& hash,
+                                   const std::string& path_hint, bool force) {
+    if (!yams::mobile::pdf::available())
+        return yams::Error{ErrorCode::NotSupported, "PDF text needs a build with zpdf"};
+    auto repo = state.metadata_repo;
+    if (!repo || !state.document_service)
+        return yams::Error{ErrorCode::NotInitialized, "metadata repository not initialized"};
+    auto docRes = repo->getDocumentByHash(hash);
+    if (!docRes)
+        return docRes.error();
+    if (!docRes.value().has_value())
+        return yams::Error{ErrorCode::NotFound, "document not found"};
+    const auto doc = *docRes.value();
+    if (!is_pdf_document(doc))
+        return yams::Error{ErrorCode::InvalidArgument, "document is not a PDF"};
+    if (!force) {
+        if (auto content = repo->getContent(doc.id);
+            content && content.value().has_value() && has_text(content.value()->contentText))
+            return content.value()->contentText.size();
+    }
+    std::string bytes;
+    std::error_code ec;
+    if (!path_hint.empty() && std::filesystem::file_size(path_hint, ec) ==
+                                  static_cast<std::uintmax_t>(doc.fileSize) &&
+        !ec) {
+        std::ifstream in(path_hint, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    if (bytes.empty()) {
+        auto stored = retrieve_document_bytes(*state.document_service, hash.c_str());
+        if (!stored)
+            return stored.error();
+        bytes = std::move(stored.value());
+    }
+    auto text = yams::mobile::pdf::extractText(bytes, kMaxPdfIndexTextBytes);
+    if (!text)
+        return text.error();
+    if (!has_text(text.value()))
+        return std::size_t{0};
+    auto persisted = yams::ingest::persist_content_and_index(
+        *repo, doc.id, doc.fileName, text.value(), "application/pdf", "zpdf_mobile");
+    if (!persisted)
+        return persisted.error();
+    return text.value().size();
+}
+
 } // namespace
 
 YAMS_MOBILE_API yams_mobile_status yams_mobile_repair(yams_mobile_context_t* ctx,
@@ -3394,6 +3498,73 @@ yams_mobile_list_versions(yams_mobile_context_t* ctx, const yams_mobile_versions
         auto res = std::make_unique<yams_mobile_metadata_result_t>();
         res->json = root.dump();
         *out_result = res.release();
+    } catch (const std::exception& e) {
+        set_last_error(e.what());
+        return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
+    }
+    set_last_error("");
+    return YAMS_MOBILE_STATUS_OK;
+}
+
+YAMS_MOBILE_API yams_mobile_status
+yams_mobile_pdf_layout(yams_mobile_context_t* ctx, const yams_mobile_pdf_layout_request* request,
+                       yams_mobile_metadata_result_t** out_result) {
+    YAMS_ZONE_SCOPED_N("mobile::pdf_layout");
+    if (out_result)
+        *out_result = nullptr;
+    // ctx is unused: layout reads only the file, so a reader can call this
+    // from its own thread without waiting on the store.
+    (void)ctx;
+    if (!request || !out_result || !request->path || !*request->path) {
+        set_last_error("request.path and out_result are required");
+        return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+    }
+    if (auto status = validate_request_header(&request->header, "pdf_layout");
+        status != YAMS_MOBILE_STATUS_OK)
+        return status;
+    try {
+        auto json = yams::mobile::pdf::layoutJson(request->path, request->page);
+        if (!json) {
+            set_last_error(json.error().message);
+            return pdf_status(json.error());
+        }
+        auto res = std::make_unique<yams_mobile_metadata_result_t>();
+        res->json = std::move(json.value());
+        *out_result = res.release();
+    } catch (const std::exception& e) {
+        set_last_error(e.what());
+        return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
+    }
+    set_last_error("");
+    return YAMS_MOBILE_STATUS_OK;
+}
+
+YAMS_MOBILE_API yams_mobile_status
+yams_mobile_pdf_index_text(yams_mobile_context_t* ctx, const yams_mobile_pdf_index_request* request,
+                           uint64_t* out_text_bytes) {
+    YAMS_ZONE_SCOPED_N("mobile::pdf_index_text");
+    if (out_text_bytes)
+        *out_text_bytes = 0;
+    if (!ctx || !request || !request->document_hash || !*request->document_hash) {
+        set_last_error("context and request.document_hash are required");
+        return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+    }
+    if (auto status = validate_request_header(&request->header, "pdf_index_text");
+        status != YAMS_MOBILE_STATUS_OK)
+        return status;
+    if (ctx->state.daemon_client) {
+        set_last_error("pdf_index_text is only available in embedded mode");
+        return YAMS_MOBILE_STATUS_UNAVAILABLE;
+    }
+    try {
+        auto indexed =
+            index_pdf_text(ctx->state, request->document_hash, std::string(), request->force != 0);
+        if (!indexed) {
+            set_last_error(indexed.error().message);
+            return pdf_status(indexed.error());
+        }
+        if (out_text_bytes)
+            *out_text_bytes = indexed.value();
     } catch (const std::exception& e) {
         set_last_error(e.what());
         return YAMS_MOBILE_STATUS_INTERNAL_ERROR;

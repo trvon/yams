@@ -1,5 +1,6 @@
 mobile_sources = [
   'mobile_bindings.cpp',
+  'pdf_layout.cpp',
 ]
 
 # TSAN handling for mobile shared library:

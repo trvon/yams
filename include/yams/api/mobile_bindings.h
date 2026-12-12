@@ -404,6 +404,20 @@ typedef struct yams_mobile_versions_request {
     uint32_t limit;            // 0 = default (200)
 } yams_mobile_versions_request;
 
+/* Word geometry for one page of a PDF on disk. */
+typedef struct yams_mobile_pdf_layout_request {
+    yams_mobile_request_header header;
+    const char* path; // PDF file on disk
+    int32_t page;     // 0-based page
+} yams_mobile_pdf_layout_request;
+
+/* Full-text indexing of a stored PDF's text. */
+typedef struct yams_mobile_pdf_index_request {
+    yams_mobile_request_header header;
+    const char* document_hash; // stored PDF
+    uint32_t force;            // 1 = re-extract even when text is already indexed
+} yams_mobile_pdf_index_request;
+
 typedef struct yams_mobile_cat_request {
     yams_mobile_request_header header;
     const char* hash; // document hash to retrieve raw content
@@ -454,6 +468,26 @@ YAMS_MOBILE_API void yams_mobile_string_view_destroy(yams_mobile_string_view* sv
 YAMS_MOBILE_API yams_mobile_status
 yams_mobile_list_versions(yams_mobile_context_t* ctx, const yams_mobile_versions_request* request,
                           yams_mobile_metadata_result_t** out_result);
+
+/* Page geometry and words of one PDF page, as JSON:
+ *   {"pageCount":N,"page":P,"mediaBox":[x0,y0,x1,y1],"cropBox":[...],
+ *    "rotation":0|90|180|270,"words":[[x0,y0,x1,y1,emSize,"text"],...]}
+ * Boxes are in PDF user space (y up); the visible page is the crop box turned
+ * clockwise by rotation. ctx may be NULL: the call reads only the file and is
+ * safe from any thread. UNAVAILABLE when the library was built without PDF
+ * support. Free with yams_mobile_metadata_result_destroy. */
+YAMS_MOBILE_API yams_mobile_status
+yams_mobile_pdf_layout(yams_mobile_context_t* ctx, const yams_mobile_pdf_layout_request* request,
+                       yams_mobile_metadata_result_t** out_result);
+
+/* Extracts a stored PDF's text and adds it to the full-text index (and the
+ * content used for embeddings). Embedded mode only. out_text_bytes, when not
+ * null, receives the indexed text length: 0 for a PDF with no text layer.
+ * Storing a PDF with yams_mobile_store_document already does this; call it to
+ * index PDFs stored before the library had PDF support. */
+YAMS_MOBILE_API yams_mobile_status
+yams_mobile_pdf_index_text(yams_mobile_context_t* ctx, const yams_mobile_pdf_index_request* request,
+                           uint64_t* out_text_bytes);
 
 YAMS_MOBILE_API yams_mobile_status yams_mobile_cat(yams_mobile_context_t* ctx,
                                                    const yams_mobile_cat_request* request,
