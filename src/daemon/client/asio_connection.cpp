@@ -131,7 +131,7 @@ void AsioConnection::closeSocketOnStrand(bool cancelFirst, bool resetSocket) {
             // to the strand rather than a handler that points back at a dying object.
             boost::asio::post(strand, [sock = std::move(socket), cancelFirst]() mutable {
                 boost::system::error_code ec;
-                if (sock->is_open()) {
+                if (sock && sock->is_open()) {
                     if (cancelFirst) {
                         // NOLINTNEXTLINE(bugprone-unused-return-value): reports via ec.
                         (void)sock->cancel(ec);
