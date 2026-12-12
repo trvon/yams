@@ -850,7 +850,8 @@ MetadataRepository::MetadataRepository(ConnectionPool& pool, ConnectionPool* rea
             if (auto expStmt =
                     db.prepare("SELECT MIN(expires_at) FROM documents WHERE expires_at > ?");
                 expStmt) {
-                if (expStmt.value().bind(1, nowSec)) {
+                // chrono's rep is long long on Android, where int64_t is long.
+                if (expStmt.value().bind(1, static_cast<int64_t>(nowSec))) {
                     if (auto stepped = expStmt.value().step();
                         stepped && stepped.value() && !expStmt.value().isNull(0)) {
                         nextExpiryEpoch_.store(expStmt.value().getInt64(0),
