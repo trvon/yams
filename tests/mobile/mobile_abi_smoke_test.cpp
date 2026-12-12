@@ -515,6 +515,92 @@ TEST_CASE("Embedded mobile cat and diff return stored document content", "[mobil
     yams_mobile_context_destroy(ctx);
 }
 
+TEST_CASE("Embedded mobile list_versions returns the path series oldest first",
+          "[mobile][abi]") {
+    const auto workingDir = make_unique_temp_dir();
+    TempDirGuard guard(workingDir);
+
+    yams_mobile_context_config config = yams_mobile_context_config_default();
+    config.working_directory = workingDir.c_str();
+    const auto cacheDir = workingDir + "/cache";
+    config.cache_directory = cacheDir.c_str();
+
+    yams_mobile_context_t* ctx = nullptr;
+    REQUIRE(yams_mobile_context_create(&config, &ctx) == YAMS_MOBILE_STATUS_OK);
+    REQUIRE(ctx != nullptr);
+
+    const auto docsDir = std::filesystem::path(workingDir) / "docs";
+    std::filesystem::create_directories(docsDir);
+    const auto notePath = (docsDir / "note.md").string();
+    const auto otherPath = (docsDir / "other.md").string();
+
+    auto storeContent = [&](const std::string& path, const std::string& content) {
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << content;
+        yams_mobile_document_store_request store{};
+        store.header = yams_mobile_request_header_default();
+        store.path = path.c_str();
+        store.sync_now = 1;
+        yams_mobile_string_view hash{};
+        REQUIRE(store_document_with_retry(ctx, store, &hash, std::chrono::seconds(5)));
+        INFO(yams_mobile_last_error_message());
+        REQUIRE(hash.length > 0U);
+        return std::string(hash.data, hash.length);
+    };
+    const auto v1 = storeContent(notePath, "first draft\n");
+    const auto v2 = storeContent(notePath, "second draft\n");
+    const auto v3 = storeContent(notePath, "third draft\n");
+    (void)storeContent(otherPath, "unrelated\n");
+
+    auto listVersions = [&](const char* path, const char* hash) {
+        yams_mobile_versions_request req{};
+        req.header = yams_mobile_request_header_default();
+        req.path = path;
+        req.document_hash = hash;
+        yams_mobile_metadata_result_t* result = nullptr;
+        REQUIRE(yams_mobile_list_versions(ctx, &req, &result) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(result != nullptr);
+        const auto view = yams_mobile_metadata_result_json(result);
+        auto parsed = nlohmann::json::parse(std::string(view.data, view.length));
+        yams_mobile_metadata_result_destroy(result);
+        return parsed;
+    };
+
+    SECTION("by path: every version, oldest first, newest marked latest") {
+        const auto versions = listVersions(notePath.c_str(), nullptr);
+        REQUIRE(versions.is_array());
+        REQUIRE(versions.size() == 3U);
+        CHECK(versions[0].at("hash") == v1);
+        CHECK(versions[1].at("hash") == v2);
+        CHECK(versions[2].at("hash") == v3);
+        CHECK(versions[2].at("isLatest") == true);
+        CHECK(versions[0].at("isLatest") == false);
+        CHECK(versions[0].at("version").get<std::int64_t>() <
+              versions[2].at("version").get<std::int64_t>());
+    }
+
+    SECTION("by any version's hash resolves the same series") {
+        const auto versions = listVersions(nullptr, v1.c_str());
+        REQUIRE(versions.size() == 3U);
+        CHECK(versions[2].at("hash") == v3);
+    }
+
+    SECTION("missing arguments and unknown hash are rejected") {
+        yams_mobile_versions_request req{};
+        req.header = yams_mobile_request_header_default();
+        yams_mobile_metadata_result_t* result = nullptr;
+        CHECK(yams_mobile_list_versions(ctx, &req, &result) ==
+              YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(result == nullptr);
+        const std::string unknown(64, 'a');
+        req.document_hash = unknown.c_str();
+        CHECK(yams_mobile_list_versions(ctx, &req, &result) == YAMS_MOBILE_STATUS_NOT_FOUND);
+        CHECK(yams_mobile_list_versions(nullptr, &req, &result) ==
+              YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    }
+
+    yams_mobile_context_destroy(ctx);
+}
+
 TEST_CASE("Mobile daemon mode context fails gracefully when socket is missing", "[mobile][abi]") {
     const auto workingDir = make_unique_temp_dir();
     TempDirGuard guard(workingDir);

@@ -395,6 +395,15 @@ typedef struct yams_mobile_diff_request {
     const char* hash_b; // second document hash (or nullptr for latest)
 } yams_mobile_diff_request;
 
+/* Version history of one logical document (path series). Give either the
+ * exact stored path or a document hash; the hash resolves its path. */
+typedef struct yams_mobile_versions_request {
+    yams_mobile_request_header header;
+    const char* path;          // exact stored path (preferred), or nullptr
+    const char* document_hash; // any version's hash, or nullptr
+    uint32_t limit;            // 0 = default (200)
+} yams_mobile_versions_request;
+
 typedef struct yams_mobile_cat_request {
     yams_mobile_request_header header;
     const char* hash; // document hash to retrieve raw content
@@ -437,6 +446,14 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_diff(yams_mobile_context_t* ctx,
                                                     const yams_mobile_diff_request* request,
                                                     yams_mobile_string_view* out_diff);
 YAMS_MOBILE_API void yams_mobile_string_view_destroy(yams_mobile_string_view* sv);
+
+/* Lists every stored version of a document, oldest first, as a JSON array of
+ * {id, path, name, hash, size, mime, version, indexedTime, isLatest}. Embedded
+ * mode only (UNAVAILABLE through a daemon). Free with
+ * yams_mobile_metadata_result_destroy; read with yams_mobile_metadata_result_json. */
+YAMS_MOBILE_API yams_mobile_status
+yams_mobile_list_versions(yams_mobile_context_t* ctx, const yams_mobile_versions_request* request,
+                          yams_mobile_metadata_result_t** out_result);
 
 YAMS_MOBILE_API yams_mobile_status yams_mobile_cat(yams_mobile_context_t* ctx,
                                                    const yams_mobile_cat_request* request,

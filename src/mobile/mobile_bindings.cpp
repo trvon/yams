@@ -14,6 +14,7 @@
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/migration.h>
 #include <yams/metadata/query_helpers.h>
+#include <yams/metadata/versioning_util.h>
 #include <yams/profiling.h>
 #include <yams/search/search_engine_builder.h>
 #include <yams/storage/corpus_stats.h>
@@ -3316,6 +3317,89 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_repair(yams_mobile_context_t* ctx
 
 void yams_mobile_repair_result_destroy(yams_mobile_repair_result* result) {
     delete result;
+}
+
+YAMS_MOBILE_API yams_mobile_status
+yams_mobile_list_versions(yams_mobile_context_t* ctx, const yams_mobile_versions_request* request,
+                          yams_mobile_metadata_result_t** out_result) {
+    YAMS_ZONE_SCOPED_N("mobile::list_versions");
+    if (out_result)
+        *out_result = nullptr;
+    if (!ctx || !request || !out_result) {
+        set_last_error("context, request and out_result are required");
+        return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+    }
+    if (auto status = validate_request_header(&request->header, "list_versions");
+        status != YAMS_MOBILE_STATUS_OK)
+        return status;
+    const bool hasPath = request->path && *request->path;
+    const bool hasHash = request->document_hash && *request->document_hash;
+    if (!hasPath && !hasHash) {
+        set_last_error("path or document_hash is required");
+        return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+    }
+    if (ctx->state.daemon_client) {
+        set_last_error("list_versions is only available in embedded mode");
+        return YAMS_MOBILE_STATUS_UNAVAILABLE;
+    }
+    auto repo = ctx->state.metadata_repo;
+    if (!repo) {
+        set_last_error("metadata repository not initialized");
+        return YAMS_MOBILE_STATUS_NOT_INITIALIZED;
+    }
+    try {
+        std::string path = hasPath ? std::string(request->path) : std::string();
+        if (path.empty()) {
+            auto doc = repo->getDocumentByHash(request->document_hash);
+            if (!doc) {
+                set_last_error(doc.error().message);
+                return map_error_code(doc.error().code);
+            }
+            if (!doc.value().has_value()) {
+                set_last_error("document not found");
+                return YAMS_MOBILE_STATUS_NOT_FOUND;
+            }
+            path = doc.value()->filePath;
+        }
+        auto history = yams::metadata::collectDocumentVersionHistory(*repo, path);
+        if (!history) {
+            set_last_error(history.error().message);
+            return map_error_code(history.error().code);
+        }
+        const std::size_t limit = request->limit > 0 ? request->limit : 200U;
+        const auto& entries = history.value();
+        const std::size_t start = entries.size() > limit ? entries.size() - limit : 0U;
+        nlohmann::json root = nlohmann::json::array();
+        for (std::size_t i = start; i < entries.size(); ++i) {
+            const auto& doc = entries[i].document;
+            nlohmann::json entry;
+            entry["id"] = doc.id;
+            entry["path"] = doc.filePath;
+            entry["name"] = doc.fileName;
+            entry["hash"] = doc.sha256Hash;
+            entry["size"] = doc.fileSize;
+            entry["mime"] = doc.mimeType;
+            entry["version"] = entries[i].version;
+            entry["indexedTime"] = doc.indexedTime.time_since_epoch().count();
+            bool isLatest = i + 1 == entries.size();
+            if (auto meta = repo->getAllMetadata(doc.id)) {
+                if (auto it = meta.value().find("is_latest"); it != meta.value().end()) {
+                    const auto v = it->second.asString();
+                    isLatest = v == "1" || v == "true";
+                }
+            }
+            entry["isLatest"] = isLatest;
+            root.push_back(std::move(entry));
+        }
+        auto res = std::make_unique<yams_mobile_metadata_result_t>();
+        res->json = root.dump();
+        *out_result = res.release();
+    } catch (const std::exception& e) {
+        set_last_error(e.what());
+        return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
+    }
+    set_last_error("");
+    return YAMS_MOBILE_STATUS_OK;
 }
 
 YAMS_MOBILE_API yams_mobile_status yams_mobile_diff(yams_mobile_context_t* ctx,
