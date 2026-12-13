@@ -92,10 +92,10 @@ printf 'yams-invite-v1:' > "${CORPUS_DIR}/p2p_invite_trust/01_empty_invite.txt"
 printf 'writer' > "${CORPUS_DIR}/p2p_invite_trust/02_role_writer.txt"
 printf 'reader' > "${CORPUS_DIR}/p2p_invite_trust/03_role_reader.txt"
 cat > "${CORPUS_DIR}/p2p_invite_trust/04_empty_trust_store.json" <<'EOF'
-{"schemaVersion":1,"peers":[]}
+{"schema_version":1,"peers":[]}
 EOF
 cat > "${CORPUS_DIR}/p2p_invite_trust/05_revoked_trust_store.json" <<'EOF'
-{"schemaVersion":1,"peers":[{"nodeId":"peer-a","publicKeyPem":"-----BEGIN PUBLIC KEY-----\nINVALID\n-----END PUBLIC KEY-----","role":"writer","revoked":true,"revokedAfterCounter":7}]}
+{"schema_version":1,"peers":[{"node_id":"peer-a","public_key_pem":"-----BEGIN PUBLIC KEY-----\nINVALID\n-----END PUBLIC KEY-----","role":"writer","revoked":true,"revoked_after_counter":7}]}
 EOF
 
 # Ingestion pipeline baseline seeds: 4-byte control header + path\0payload.

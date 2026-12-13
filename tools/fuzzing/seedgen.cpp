@@ -326,7 +326,7 @@ void emitP2pInviteTrustSeeds(const fs::path& outDir) {
     (void)writeString(outDir / "seed_adv_role_writer.txt", "writer");
     (void)writeString(
         outDir / "seed_adv_trust_bad_role.json",
-        R"({"schemaVersion":1,"peers":[{"nodeId":"p1","publicKeyPem":"bad","role":"admin","revoked":true,"revokedAfterCounter":0}]})");
+        R"({"schema_version":1,"peers":[{"node_id":"p1","public_key_pem":"bad","role":"admin","revoked":true,"revoked_after_counter":0}]})");
 }
 
 void emitIngestionPipelineSeeds(const fs::path& outDir) {
