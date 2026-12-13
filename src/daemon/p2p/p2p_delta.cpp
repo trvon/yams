@@ -835,7 +835,7 @@ Result<DeltaExchangeStats> receiveAll(FrameSource& frames, const std::string& lo
                     continue;
                 }
                 if (auto checked = validateWriterWindow(writerId, writerDeltas,
-                                                        /*requireCommitment=*/false);
+                                                        /*requireCommitment=*/true);
                     !checked) {
                     return checked.error();
                 }

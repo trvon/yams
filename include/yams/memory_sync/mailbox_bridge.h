@@ -23,10 +23,13 @@ enum class IngressSource : std::uint8_t { Local, DirectPeer, Mailbox };
 
 struct MailboxBridgeConfig {
     std::size_t maxDeltasPerPush{128};
+    std::size_t maxDeltasPerPull{512};
+    std::size_t maxPullBytes{std::size_t{32} * 1024 * 1024};
     std::size_t maxIndexKeysPerPage{512};
     std::size_t maxEnvelopeBytes{std::size_t{64} * 1024};
     std::size_t maxValueBytes{std::size_t{16} * 1024 * 1024};
     std::size_t maxHeadBytes{128};
+    std::size_t headFastPathMaxConsecutive{16};
     std::string headKey{"head"};
 };
 
@@ -108,6 +111,8 @@ private:
 
     // 128-byte head fast-path state:
     std::optional<std::vector<std::byte>> lastSeenHead_;
+    std::size_t consecutiveFastPathHits_{0};
+    bool headDirty_{false};
 };
 
 } // namespace yams::memory_sync

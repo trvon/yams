@@ -72,19 +72,26 @@ Result<MailboxPullStats> MailboxBridge::pullFromMailbox() {
     if (!mailbox_) {
         return Error{ErrorCode::InvalidState, "mailbox backend is null"};
     }
-    if (config_.maxIndexKeysPerPage == 0 || config_.maxHeadBytes == 0) {
+    if (config_.maxIndexKeysPerPage == 0 || config_.maxHeadBytes == 0 ||
+        config_.maxDeltasPerPull == 0 || config_.maxPullBytes == 0) {
         return Error{ErrorCode::InvalidArgument, "mailbox bridge limits must be positive"};
     }
 
     MailboxPullStats stats;
 
     // 128-byte head fast-path: if `head` exists and matches `lastSeenHead_`, return
-    // immediately with 0 `listPage("index/")` calls.
+    // immediately with 0 `listPage("index/")` calls, periodically forcing a full scan
+    // so concurrent bridge head overwrites can never permanently hide records.
     std::optional<std::vector<std::byte>> fetchedHead;
     auto headResult = mailbox_->retrieve(config_.headKey);
     if (headResult) {
         if (headResult.value().size() <= config_.maxHeadBytes) {
-            if (lastSeenHead_.has_value() && headResult.value() == *lastSeenHead_) {
+            const bool allowFastPath =
+                config_.headFastPathMaxConsecutive == 0 ||
+                consecutiveFastPathHits_ < config_.headFastPathMaxConsecutive;
+            if (allowFastPath && lastSeenHead_.has_value() &&
+                headResult.value() == *lastSeenHead_) {
+                ++consecutiveFastPathHits_;
                 stats.headFastPathHit = true;
                 return stats;
             }
@@ -93,15 +100,18 @@ Result<MailboxPullStats> MailboxBridge::pullFromMailbox() {
     } else if (headResult.error().code != ErrorCode::NotFound) {
         return headResult.error();
     }
+    consecutiveFastPathHits_ = 0;
 
     struct PulledEntry {
         std::string recordHash;
         MemoryDelta delta;
     };
     std::vector<PulledEntry> pulled;
+    std::size_t pulledBytes = 0;
+    bool pullTruncated = false;
 
     std::optional<std::string> cursor;
-    for (;;) {
+    for (; !pullTruncated;) {
         auto page = mailbox_->listPage(
             kIndexPrefix, cursor ? std::optional<std::string_view>{*cursor} : std::nullopt,
             config_.maxIndexKeysPerPage);
@@ -111,6 +121,10 @@ Result<MailboxPullStats> MailboxBridge::pullFromMailbox() {
         stats.indexKeysScanned += page.value().keys.size();
 
         for (const auto& key : page.value().keys) {
+            if (pulled.size() >= config_.maxDeltasPerPull || pulledBytes >= config_.maxPullBytes) {
+                pullTruncated = true;
+                break;
+            }
             const std::string logicalKey = MemorySyncLoop::logicalKeyFromIndexKey(key);
             const std::string recordHash = MemorySyncLoop::recordHashFromIndexKey(key);
             if (logicalKey.empty() || !isSha256Digest(recordHash)) {
@@ -151,6 +165,12 @@ Result<MailboxPullStats> MailboxBridge::pullFromMailbox() {
                 }
                 payload = std::move(blob.value());
             }
+            const std::size_t entryBytes = recordBytes.value().size() + payload.size();
+            if (!pulled.empty() && pulledBytes + entryBytes > config_.maxPullBytes) {
+                pullTruncated = true;
+                break;
+            }
+            pulledBytes += entryBytes;
             ++stats.deltasFetched;
             pulled.push_back(PulledEntry{
                 .recordHash = recordHash,
@@ -160,7 +180,7 @@ Result<MailboxPullStats> MailboxBridge::pullFromMailbox() {
             });
         }
 
-        if (!page.value().nextCursor || page.value().nextCursor->empty()) {
+        if (pullTruncated || !page.value().nextCursor || page.value().nextCursor->empty()) {
             break;
         }
         cursor = std::move(*page.value().nextCursor);
@@ -192,9 +212,9 @@ Result<MailboxPullStats> MailboxBridge::pullFromMailbox() {
         }
     }
 
-    // Only latch `lastSeenHead_` when the scan completed with zero quarantined entries,
-    // so partially uploaded or dependency-waiting objects are retried on the next pull.
-    if (stats.deltasQuarantined == 0 && fetchedHead.has_value()) {
+    // Only latch `lastSeenHead_` when the scan completed cleanly with zero quarantined
+    // entries and without hitting the pull budget, so remaining items are retried next pull.
+    if (!pullTruncated && stats.deltasQuarantined == 0 && fetchedHead.has_value()) {
         lastSeenHead_ = std::move(*fetchedHead);
     }
 
@@ -269,19 +289,37 @@ Result<MailboxPushStats> MailboxBridge::pushToMailbox() {
         mailboxKnownHashes_.insert(recordHash);
         mailboxKnownVv_.observe(rec.origin, counter);
         ingressSource_.try_emplace(recordHash, IngressSource::Local);
+        headDirty_ = true;
     }
 
-    if (stats.deltasUploaded > 0) {
-        auto headBytes = computeHeadPayload();
-        if (headBytes.size() > config_.maxHeadBytes) {
-            return Error{ErrorCode::InvalidState,
-                         "computed mailbox head payload exceeds configured maxHeadBytes"};
+    if (stats.deltasUploaded > 0 || headDirty_) {
+        // Avoid clobbering a newer remote head written by a concurrent bridge whose view
+        // already covers more records; keep headDirty_ set so the next pull+push merges it.
+        bool remoteAhead = false;
+        auto existingHead = mailbox_->retrieve(config_.headKey);
+        if (existingHead && existingHead.value().size() <= config_.maxHeadBytes) {
+            const std::string_view raw(reinterpret_cast<const char*>(existingHead.value().data()),
+                                       existingHead.value().size());
+            const auto parsed = nlohmann::json::parse(raw, nullptr, false);
+            if (!parsed.is_discarded() && parsed.is_object() &&
+                parsed.value("n", std::size_t{0}) > mailboxKnownHashes_.size()) {
+                remoteAhead = true;
+            }
         }
-        if (auto stored = mailbox_->store(config_.headKey, headBytes); !stored) {
-            return stored.error();
+        if (!remoteAhead) {
+            auto headBytes = computeHeadPayload();
+            if (headBytes.size() > config_.maxHeadBytes) {
+                return Error{ErrorCode::InvalidState,
+                             "computed mailbox head payload exceeds configured maxHeadBytes"};
+            }
+            if (auto stored = mailbox_->store(config_.headKey, headBytes); !stored) {
+                return stored.error();
+            }
+            lastSeenHead_ = std::move(headBytes);
+            consecutiveFastPathHits_ = 0;
+            headDirty_ = false;
+            stats.headUpdated = true;
         }
-        lastSeenHead_ = std::move(headBytes);
-        stats.headUpdated = true;
     }
 
     return stats;
