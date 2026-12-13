@@ -16,7 +16,9 @@ mkdir -p \
 	"${CORPUS_DIR}/ipc_roundtrip" \
 	"${CORPUS_DIR}/p2p_protocol" \
 	"${CORPUS_DIR}/p2p_delta" \
+	"${CORPUS_DIR}/p2p_invite_trust" \
 	"${CORPUS_DIR}/add_document" \
+	"${CORPUS_DIR}/ingestion_pipeline" \
 	"${CORPUS_DIR}/proto_serializer" \
 	"${CORPUS_DIR}/request_handler" \
 	"${CORPUS_DIR}/streaming_processor" \
@@ -84,6 +86,27 @@ EOF
 cat > "${CORPUS_DIR}/p2p_delta/03_invalid_snapshot.json" <<'EOF'
 {"type":"snapshot_begin","witness":"node-a","frontier":{"counters_":{}},"commitments":[],"record_count":18446744073709551615,"payload_bytes":0,"root_digest":"0000000000000000000000000000000000000000000000000000000000000000","witness_key_id":"node-a-v1","witness_algorithm":"Ed25519","witness_signature":"AA=="}
 EOF
+
+# P2P invite / runtime trust baseline seeds (seedgen adds live Ed25519-signed tokens and stores).
+printf 'yams-invite-v1:' > "${CORPUS_DIR}/p2p_invite_trust/01_empty_invite.txt"
+printf 'writer' > "${CORPUS_DIR}/p2p_invite_trust/02_role_writer.txt"
+printf 'reader' > "${CORPUS_DIR}/p2p_invite_trust/03_role_reader.txt"
+cat > "${CORPUS_DIR}/p2p_invite_trust/04_empty_trust_store.json" <<'EOF'
+{"schemaVersion":1,"peers":[]}
+EOF
+cat > "${CORPUS_DIR}/p2p_invite_trust/05_revoked_trust_store.json" <<'EOF'
+{"schemaVersion":1,"peers":[{"nodeId":"peer-a","publicKeyPem":"-----BEGIN PUBLIC KEY-----\nINVALID\n-----END PUBLIC KEY-----","role":"writer","revoked":true,"revokedAfterCounter":7}]}
+EOF
+
+# Ingestion pipeline baseline seeds: 4-byte control header + path\0payload.
+printf '\x01\x12\x01\x08docs/page.html\x00<html><head><title>Doc</title></head><body><p>Hello &amp; world</p></body></html>' \
+	> "${CORPUS_DIR}/ingestion_pipeline/01_html.bin"
+printf '\x03\x0a\x04\x04../../etc/passwd\x00# Title\n\nBody paragraph.\n' \
+	> "${CORPUS_DIR}/ingestion_pipeline/02_markdown_traversal.bin"
+printf '\x06\x00\x00\x10report.pdf\x00%%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%%%EOF\n' \
+	> "${CORPUS_DIR}/ingestion_pipeline/03_pdf.bin"
+printf '\x07\x18\x02\x0cbook.epub\x00PK\x03\x04\x14\x00\x00\x00mimetypeapplication/epub+zipMETA-INF/container.xml' \
+	> "${CORPUS_DIR}/ingestion_pipeline/04_epub.bin"
 
 # Some non-empty byte seeds for payload-focused fuzzers
 printf '\x00' > "${CORPUS_DIR}/add_document/00_zero.bin"
