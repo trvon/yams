@@ -100,9 +100,14 @@ public:
           std::string_view inviterPublicKeyPem, SyncRole role,
           std::optional<std::chrono::seconds> ttlOverride = std::nullopt);
 
-    /// Verify signature, expiry, corpus/epoch binding, and single-use consumption.
-    /// Rejects replays, expired, revoked, mismatched, or tampered tokens with
-    /// `ErrorCode::Unauthorized`.
+    /// Restrict issuance and verification to an explicit set of trusted inviter public keys.
+    /// When non-empty, `issue()` and `verifyAndConsume()` reject any inviter not in this map.
+    [[nodiscard]] Result<void> addTrustedInviter(NodeId inviterNodeId,
+                                                 std::string inviterPublicKeyPem);
+
+    /// Verify signature, expiry, corpus/epoch binding, trusted inviter binding, and single-use
+    /// consumption of a nonce issued by this registry. Rejects unknown, replayed, expired,
+    /// revoked, mismatched, or tampered tokens with `ErrorCode::Unauthorized`.
     [[nodiscard]] Result<SyncInviteToken> verifyAndConsume(const SyncInviteToken& token);
 
     /// Parse wire token string and call `verifyAndConsume`.
@@ -133,6 +138,8 @@ private:
     struct TrackedNonce {
         NonceState state{NonceState::Active};
         std::int64_t expiresAtUnixSec{0};
+        NodeId inviterNodeId;
+        std::string inviterPubKey;
     };
 
     [[nodiscard]] std::int64_t nowUnixSec() const;
@@ -142,6 +149,7 @@ private:
     std::chrono::seconds defaultTtl_{kDefaultTtl};
     ClockFn clockFn_;
     mutable std::shared_mutex mutex_;
+    std::map<NodeId, std::string> trustedInviters_;
     std::map<std::array<std::uint8_t, 16>, TrackedNonce> nonces_;
 };
 
@@ -177,7 +185,8 @@ public:
     [[nodiscard]] Result<void> enrollPeer(NodeId nodeId, std::string publicKeyPem, SyncRole role);
 
     /// Mark an enrolled peer revoked for all counters strictly greater than `revokedAfterCounter`.
-    /// Historical records with `counter <= revokedAfterCounter` remain valid.
+    /// Historical records with `counter <= revokedAfterCounter` remain valid. Revocation cutoffs
+    /// are monotonic: a subsequent call cannot raise an already-set cutoff.
     [[nodiscard]] Result<void> revokePeer(const NodeId& nodeId, std::uint64_t revokedAfterCounter);
 
     /// Authorize an incoming record from `nodeId` at monotonic writer `counter`.

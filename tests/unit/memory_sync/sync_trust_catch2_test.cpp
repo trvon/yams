@@ -166,6 +166,42 @@ TEST_CASE("SyncInviteToken rejects expired, revoked, and tampered tokens",
         auto ok = registry.verifyAndConsume(issued.value());
         REQUIRE(ok.has_value());
     }
+
+    SECTION("Unknown nonce and self-signed forged tokens are rejected") {
+        const auto attacker = makeKeyPair();
+        InviteRegistry attackerRegistry("team-corpus", 7, std::chrono::seconds{60},
+                                        [&] { return fakeNow.load(); });
+        auto forged =
+            attackerRegistry.issue("99999999-9999-4999-8999-999999999999", attacker.privateKeyPem,
+                                   attacker.publicKeyPem, SyncRole::Writer);
+        REQUIRE(forged.has_value());
+        CHECK(forged.value().verifySignature());
+
+        auto res = registry.verifyAndConsume(forged.value());
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::Unauthorized);
+    }
+
+    SECTION("Trusted inviter allowlist binds issuance and verification") {
+        const auto trusted = makeKeyPair();
+        const auto untrusted = makeKeyPair();
+        InviteRegistry gated("team-corpus", 7, std::chrono::seconds{60},
+                             [&] { return fakeNow.load(); });
+        REQUIRE(
+            gated.addTrustedInviter("11111111-1111-4111-8111-111111111111", trusted.publicKeyPem)
+                .has_value());
+
+        auto rejectedIssue =
+            gated.issue("22222222-2222-4222-8222-222222222222", untrusted.privateKeyPem,
+                        untrusted.publicKeyPem, SyncRole::Writer);
+        REQUIRE_FALSE(rejectedIssue.has_value());
+        CHECK(rejectedIssue.error().code == ErrorCode::Unauthorized);
+
+        auto okIssue = gated.issue("11111111-1111-4111-8111-111111111111", trusted.privateKeyPem,
+                                   trusted.publicKeyPem, SyncRole::Writer);
+        REQUIRE(okIssue.has_value());
+        CHECK(gated.verifyAndConsume(okIssue.value()).has_value());
+    }
 }
 
 TEST_CASE("deriveConfirmationCode produces deterministic 6-digit SAS code",
@@ -218,6 +254,12 @@ TEST_CASE("RuntimeTrustStore enrollment, JSON round-trip, and revocation by coun
     CHECK(store.authorizeRecord(writerId, 43) == TrustDecision::Revoked);
     CHECK(store.authorizeRecord(writerId, 100) == TrustDecision::Revoked);
 
+    // Revocation is monotonic: raising cutoff to 100 cannot re-allow 43..100.
+    REQUIRE(store.revokePeer(writerId, 100).has_value());
+    CHECK(store.authorizeRecord(writerId, 42) == TrustDecision::Allowed);
+    CHECK(store.authorizeRecord(writerId, 43) == TrustDecision::Revoked);
+    CHECK(store.authorizeRecord(writerId, 100) == TrustDecision::Revoked);
+
     // Persist to JSON and reload into a fresh RuntimeTrustStore.
     const std::string serialized = store.toJsonString();
     auto reloaded = RuntimeTrustStore::fromJsonString(serialized);
@@ -257,12 +299,30 @@ TEST_CASE("Reader role blocks local publish and rejects remote writes without qu
     readerCfg.localPath = readerDir.path();
     REQUIRE(readerBackend.initialize(readerCfg).has_value());
 
-    // Reader cannot publish locally.
+    // Reader cannot publish or erase locally.
     MemorySyncLoop readerLoop(readerBackend, readerId, "reader-corpus", 1);
     readerLoop.setRuntimeTrust(trust, SyncRole::Reader);
     auto blockedPublish = readerLoop.publish("note/from-reader", toBytes("should not publish"));
     REQUIRE_FALSE(blockedPublish.has_value());
     CHECK(blockedPublish.error().code == ErrorCode::Unauthorized);
+
+    auto blockedErase = readerLoop.erase("note/from-reader");
+    REQUIRE_FALSE(blockedErase.has_value());
+    CHECK(blockedErase.error().code == ErrorCode::Unauthorized);
+
+    auto blockedStage = readerLoop.stageErase("note/from-reader", "");
+    REQUIRE_FALSE(blockedStage.has_value());
+    CHECK(blockedStage.error().code == ErrorCode::Unauthorized);
+
+    std::vector<EraseStageRequest> stageBatch{
+        EraseStageRequest{.logicalKey = "note/from-reader", .tombstonePayload = ""}};
+    auto blockedBatch = readerLoop.stageErases(stageBatch);
+    REQUIRE_FALSE(blockedBatch.has_value());
+    CHECK(blockedBatch.error().code == ErrorCode::Unauthorized);
+
+    auto blockedPubErase = readerLoop.publishStagedErase("note/from-reader");
+    REQUIRE_FALSE(blockedPubErase.has_value());
+    CHECK(blockedPubErase.error().code == ErrorCode::Unauthorized);
 
     // Construct a remote delta claiming origin = readerId and feed it into a Writer loop.
     TempDir writerDir;
@@ -296,4 +356,60 @@ TEST_CASE("Reader role blocks local publish and rejects remote writes without qu
     CHECK(writerLoop.quarantinedRecordCount() == 0);
     CHECK_FALSE(writerLoop.writerQuarantined(readerId));
     CHECK(writerLoop.replicationState().quarantinedWriters.empty());
+
+    // Unsigned/forged delta claiming an enrolled writer's origin must be rejected when
+    // RuntimeTrustStore is configured even without a separate WriterAuthenticator.
+    MemoryDelta forgedWriterDelta;
+    forgedWriterDelta.logicalKey = "note/forged-writer";
+    forgedWriterDelta.payload = toBytes("unsigned forged write");
+    forgedWriterDelta.record.corpusId = "reader-corpus";
+    forgedWriterDelta.record.corpusEpoch = 1;
+    forgedWriterDelta.record.logicalKey = forgedWriterDelta.logicalKey;
+    forgedWriterDelta.record.origin = writerId;
+    forgedWriterDelta.record.vv.increment(writerId);
+    forgedWriterDelta.record.operationId = writerId + ":1";
+    forgedWriterDelta.record.recordKind = std::string(kMemoryValueRecordKind);
+
+    std::vector<MemoryDelta> forgedBatch{forgedWriterDelta};
+    auto forgedRes = writerLoop.applyDeltas(forgedBatch);
+    REQUIRE(forgedRes.has_value());
+    CHECK(forgedRes.value().merged == 0);
+    CHECK(forgedRes.value().quarantined.size() == 1);
+
+    // Shared-store sync() also enforces runtime trust (skips rogue reader record without
+    // quarantining and accepts a properly signed enrolled writer record).
+    TempDir sharedDir;
+    storage::FilesystemBackend sharedBackend;
+    storage::BackendConfig sharedCfg;
+    sharedCfg.type = "filesystem";
+    sharedCfg.localPath = sharedDir.path();
+    REQUIRE(sharedBackend.initialize(sharedCfg).has_value());
+
+    MemorySyncLoop roguePublisher(sharedBackend, readerId, "reader-corpus", 1);
+    REQUIRE(roguePublisher.publish("note/rogue-shared", toBytes("rogue shared")).has_value());
+
+    WriterAuthConfig writerAuthCfg;
+    writerAuthCfg.required = false;
+    writerAuthCfg.localWriterId = writerId;
+    writerAuthCfg.localKeyId = "k1";
+    writerAuthCfg.localPrivateKeyPem = writerKey.privateKeyPem;
+    writerAuthCfg.trustedKeys.push_back(TrustedWriterKey{
+        .writerId = writerId,
+        .keyId = "k1",
+        .publicKeyPem = writerKey.publicKeyPem,
+    });
+    auto writerAuth = WriterAuthenticator::create(writerAuthCfg, "reader-corpus", 1);
+    REQUIRE(writerAuth.has_value());
+
+    MemorySyncLoop legitimatePublisher(sharedBackend, writerId, "reader-corpus", 1, false, {}, {},
+                                       {}, writerAuth.value());
+    REQUIRE(legitimatePublisher.publish("note/legit-shared", toBytes("signed shared")).has_value());
+
+    MemorySyncLoop sharedObserver(sharedBackend, readerId, "reader-corpus", 1);
+    sharedObserver.setRuntimeTrust(trust, SyncRole::Reader);
+    auto synced = sharedObserver.sync();
+    REQUIRE(synced.has_value());
+    CHECK_FALSE(synced.value().contains("note/rogue-shared"));
+    CHECK(synced.value().contains("note/legit-shared"));
+    CHECK(sharedObserver.quarantinedRecordCount() == 0);
 }

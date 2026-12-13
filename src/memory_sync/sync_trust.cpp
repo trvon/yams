@@ -411,6 +411,20 @@ std::int64_t InviteRegistry::nowUnixSec() const {
         .count();
 }
 
+Result<void> InviteRegistry::addTrustedInviter(NodeId inviterNodeId,
+                                               std::string inviterPublicKeyPem) {
+    if (inviterNodeId.empty()) {
+        return Error{ErrorCode::InvalidArgument, "trusted inviter node ID must not be empty"};
+    }
+    if (!readPublicKey(inviterPublicKeyPem)) {
+        return Error{ErrorCode::InvalidArgument,
+                     "trusted inviter public key is not a valid Ed25519 key"};
+    }
+    std::unique_lock lock(mutex_);
+    trustedInviters_[std::move(inviterNodeId)] = std::move(inviterPublicKeyPem);
+    return {};
+}
+
 Result<SyncInviteToken> InviteRegistry::issue(const NodeId& inviterNodeId,
                                               std::string_view inviterPrivateKeyPem,
                                               std::string_view inviterPublicKeyPem, SyncRole role,
@@ -456,8 +470,25 @@ Result<SyncInviteToken> InviteRegistry::issue(const NodeId& inviterNodeId,
 
     {
         std::unique_lock lock(mutex_);
-        nonces_[token.nonce] =
-            TrackedNonce{.state = NonceState::Active, .expiresAtUnixSec = token.expiresAtUnixSec};
+        if (!trustedInviters_.empty()) {
+            const auto trustedIt = trustedInviters_.find(inviterNodeId);
+            if (trustedIt == trustedInviters_.end()) {
+                return Error{ErrorCode::Unauthorized, "inviter is not in trusted inviter set"};
+            }
+            const auto trustedKey = readPublicKey(trustedIt->second);
+            const auto trustedRaw =
+                trustedKey ? extractRawPublicKey(trustedKey.get()) : std::nullopt;
+            if (!trustedRaw || *trustedRaw != *pubRaw) {
+                return Error{ErrorCode::Unauthorized,
+                             "inviter key does not match trusted inviter key"};
+            }
+        }
+        nonces_[token.nonce] = TrackedNonce{
+            .state = NonceState::Active,
+            .expiresAtUnixSec = token.expiresAtUnixSec,
+            .inviterNodeId = token.inviterNodeId,
+            .inviterPubKey = token.inviterPubKey,
+        };
     }
     return token;
 }
@@ -467,9 +498,6 @@ Result<SyncInviteToken> InviteRegistry::verifyAndConsume(const SyncInviteToken& 
         token.epoch != epoch_) {
         return Error{ErrorCode::Unauthorized, "invite token corpus or epoch mismatch"};
     }
-    if (!token.verifySignature()) {
-        return Error{ErrorCode::Unauthorized, "invite token signature verification failed"};
-    }
     const std::int64_t now = nowUnixSec();
     if (token.isExpired(now)) {
         return Error{ErrorCode::Unauthorized, "invite token has expired"};
@@ -477,18 +505,39 @@ Result<SyncInviteToken> InviteRegistry::verifyAndConsume(const SyncInviteToken& 
 
     std::unique_lock lock(mutex_);
     const auto it = nonces_.find(token.nonce);
-    if (it != nonces_.end()) {
-        if (it->second.state == NonceState::Consumed) {
-            return Error{ErrorCode::Unauthorized, "invite token has already been used"};
-        }
-        if (it->second.state == NonceState::Revoked) {
-            return Error{ErrorCode::Unauthorized, "invite token has been revoked"};
-        }
-        it->second.state = NonceState::Consumed;
-    } else {
-        nonces_.emplace(token.nonce, TrackedNonce{.state = NonceState::Consumed,
-                                                  .expiresAtUnixSec = token.expiresAtUnixSec});
+    if (it == nonces_.end()) {
+        return Error{ErrorCode::Unauthorized,
+                     "invite token nonce is unknown or was not issued by this registry"};
     }
+    if (it->second.state == NonceState::Consumed) {
+        return Error{ErrorCode::Unauthorized, "invite token has already been used"};
+    }
+    if (it->second.state == NonceState::Revoked) {
+        return Error{ErrorCode::Unauthorized, "invite token has been revoked"};
+    }
+    if (it->second.inviterNodeId != token.inviterNodeId ||
+        it->second.inviterPubKey != token.inviterPubKey) {
+        return Error{ErrorCode::Unauthorized,
+                     "invite token inviter does not match issued nonce binding"};
+    }
+    if (!trustedInviters_.empty()) {
+        const auto trustedIt = trustedInviters_.find(token.inviterNodeId);
+        if (trustedIt == trustedInviters_.end()) {
+            return Error{ErrorCode::Unauthorized, "invite token inviter is not trusted"};
+        }
+        const auto trustedKey = readPublicKey(trustedIt->second);
+        const auto tokenKey = readPublicKey(token.inviterPubKey);
+        const auto trustedRaw = trustedKey ? extractRawPublicKey(trustedKey.get()) : std::nullopt;
+        const auto tokenRaw = tokenKey ? extractRawPublicKey(tokenKey.get()) : std::nullopt;
+        if (!trustedRaw || !tokenRaw || *trustedRaw != *tokenRaw) {
+            return Error{ErrorCode::Unauthorized,
+                         "invite token key does not match trusted inviter key"};
+        }
+    }
+    if (!token.verifySignature()) {
+        return Error{ErrorCode::Unauthorized, "invite token signature verification failed"};
+    }
+    it->second.state = NonceState::Consumed;
     return token;
 }
 
@@ -600,8 +649,13 @@ Result<void> RuntimeTrustStore::revokePeer(const NodeId& nodeId,
     if (it == peers_.end()) {
         return Error{ErrorCode::NotFound, "peer is not enrolled in runtime trust store"};
     }
-    it->second.revoked = true;
-    it->second.revokedAfterCounter = revokedAfterCounter;
+    if (it->second.revoked) {
+        it->second.revokedAfterCounter =
+            std::min(it->second.revokedAfterCounter, revokedAfterCounter);
+    } else {
+        it->second.revoked = true;
+        it->second.revokedAfterCounter = revokedAfterCounter;
+    }
     return {};
 }
 
