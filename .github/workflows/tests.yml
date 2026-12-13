@@ -377,6 +377,9 @@ jobs:
           export PATH="$PYTOOLS_DIR/Scripts:$PATH"
           echo "meson version: $(meson --version || echo 'missing')"
           echo "ninja version: $(ninja --version || echo 'missing')"
+          if ! command -v ccache >/dev/null 2>&1; then
+            choco install ccache --no-progress -y || true
+          fi
           # Clean stale build dir to avoid Meson version incompatibility
           if [ -d "${{ env.BUILD_DIR }}" ]; then
             echo "Removing stale builddir to ensure clean Meson configuration"
@@ -425,7 +428,6 @@ jobs:
           du -sh ~/.conan2/p 2>/dev/null || true
           find ~/.conan2/r -maxdepth 1 -mindepth 1 -print 2>/dev/null | head || true
       - name: Restore ccache
-        if: matrix.suffix != 'linux-arm64' && runner.os != 'Windows'
         uses: actions/cache/restore@v4
         continue-on-error: true
         with:
@@ -470,15 +472,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          extra_packages=(liburing-dev libarchive-dev libtag1-dev)
-          if [ "${{ matrix.suffix }}" != "linux-arm64" ]; then
-            extra_packages+=(ccache)
-          fi
+          extra_packages=(liburing-dev libarchive-dev libtag1-dev ccache)
           sudo apt-get install -y --no-install-recommends "${extra_packages[@]}" || true
           echo "Optional packages installed (best-effort)."
 
-      - name: Setup ccache env
-        if: matrix.suffix != 'linux-arm64' && runner.os != 'Windows'
+      - name: Setup ccache env (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -488,6 +487,11 @@ jobs:
           NATIVE_FILE="$RUNNER_TEMP/ccache-native.ini"
           printf "[binaries]\nc = ['ccache', 'clang']\ncpp = ['ccache', 'clang++']\n" > "$NATIVE_FILE"
           cat "$NATIVE_FILE"
+          CCACHE_MAXSIZE_VALUE="1500M"
+          if [ "${{ matrix.suffix }}" = "linux-arm64" ]; then
+            # Keep arm64 cache compact for runner disk and shared 10 GB cache quota.
+            CCACHE_MAXSIZE_VALUE="1000M"
+          fi
           {
             echo "YAMS_EXTRA_MESON_NATIVE_FILES=$NATIVE_FILE"
             # Keep ccache out of Conan's dependency builds; they are cached by Conan.
@@ -496,30 +500,53 @@ jobs:
             echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
             echo "CCACHE_NOHASHDIR=1"
             echo "CCACHE_COMPRESS=1"
-            echo "CCACHE_MAXSIZE=1500M"
+            echo "CCACHE_MAXSIZE=$CCACHE_MAXSIZE_VALUE"
             echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,file_macro,pch_defines"
-            if [ "${{ matrix.suffix }}" = "linux-x86_64-asan" ] || \
-               [ "${{ matrix.suffix }}" = "linux-x86_64-ubsan" ]; then
-              # These lanes hit ~11% from their own cache while linux-x86_64 hits 95%.
-              # Keep ccache's hash inputs so two runs can be diffed.
-              echo "CCACHE_LOGFILE=$RUNNER_TEMP/ccache-debug/ccache.log"
-              echo "CCACHE_DEBUG=1"
-              echo "CCACHE_DEBUGDIR=$RUNNER_TEMP/ccache-debug"
-            fi
           } >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/ccache-debug"
           # GITHUB_ENV applies from the next step, so name the directory here. Without it,
           # macOS zeroed ~/Library/Caches/ccache and reported stats summed over runs.
           CCACHE_DIR="$HOME/.cache/ccache" ccache -p 2>/dev/null || true
           CCACHE_DIR="$HOME/.cache/ccache" ccache -z 2>/dev/null || true
+
+      - name: Setup ccache env (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ccacheCmd = Get-Command ccache -ErrorAction SilentlyContinue
+          if (-not $ccacheCmd) {
+            Write-Host "ccache not found on PATH; skipping Windows compiler cache"
+            exit 0
+          }
+          # Route Meson's MSVC compile calls through ccache; meson.build emits /Z7 on
+          # MSVC debug builds so debug info stays in .obj files (cacheable without vc140.pdb).
+          $nativeFile = Join-Path $env:RUNNER_TEMP 'ccache-native.ini'
+          @(
+            "[binaries]"
+            "c = ['ccache', 'cl']"
+            "cpp = ['ccache', 'cl']"
+          ) | Set-Content -Path $nativeFile -Encoding ascii
+          Get-Content $nativeFile
+          $ccacheDir = Join-Path $env:USERPROFILE '.cache\ccache'
+          New-Item -ItemType Directory -Force -Path $ccacheDir | Out-Null
+          @(
+            "YAMS_EXTRA_MESON_NATIVE_FILES=$nativeFile"
+            "CCACHE_DIR=$ccacheDir"
+            "CCACHE_BASEDIR=$env:GITHUB_WORKSPACE"
+            "CCACHE_NOHASHDIR=1"
+            "CCACHE_COMPRESS=1"
+            "CCACHE_MAXSIZE=1500M"
+            "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,file_macro,pch_defines"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $env:CCACHE_DIR = $ccacheDir
+          & ccache -p 2>$null
+          & ccache -z 2>$null
 
       - name: Reclaim disk for linux-arm64 builds
         if: matrix.suffix == 'linux-arm64'
         shell: bash
         run: |
           set -euo pipefail
-          echo "YAMS_SKIP_CCACHE=1" >> "$GITHUB_ENV"
-          rm -rf ~/.cache/ccache ~/.ccache || true
           python3 -m pip cache purge || true
           sudo apt-get clean || true
           df -h
@@ -682,6 +709,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
+          # Match Unix: keep generated version header timestamps deterministic for ccache.
+          SOURCE_DATE_EPOCH: "315532800"
           YAMS_CONAN_HOST_PROFILE: ${{ matrix.conan_host_profile }}
           YAMS_CONAN_ARCH: ${{ matrix.conan_arch }}
           YAMS_EXTRA_MESON_FLAGS: ${{ matrix.extra_meson_flags }}
@@ -709,35 +738,17 @@ jobs:
           }
 
       - name: ccache stats (post-build)
-        if: always() && runner.os != 'Windows'
+        if: always()
         shell: bash
         run: |
           set +e
           ccache -sv 2>/dev/null || true
           du -sh "${CCACHE_DIR:-$HOME/.cache/ccache}" 2>/dev/null || true
-          if [ -n "${CCACHE_LOGFILE:-}" ] && [ -f "$CCACHE_LOGFILE" ]; then
-            echo "ccache results:"
-            grep -oE 'Result: [a-z_]+' "$CCACHE_LOGFILE" | sort | uniq -c | sort -rn
-            # Keep the common (-c) and direct-mode (-d) hash inputs; the preprocessor
-            # (-p) and text dumps hold whole preprocessed sources.
-            find "$RUNNER_TEMP/ccache-debug" -type f \( -name '*.ccache-input-p' -o -name '*.ccache-input-text' \) -delete
-            du -sh "$RUNNER_TEMP/ccache-debug"
-          fi
-
-      - name: Upload ccache debug data
-        if: always() && (matrix.suffix == 'linux-x86_64-asan' || matrix.suffix == 'linux-x86_64-ubsan')
-        uses: actions/upload-artifact@v4
-        with:
-          name: ccache-debug-${{ matrix.suffix }}-${{ github.run_number }}
-          path: ${{ runner.temp }}/ccache-debug/
-          retention-days: 7
-          if-no-files-found: ignore
 
       - name: Save ccache
         if: >-
           always() && github.event_name == 'push' && github.actor != 'nektos/act' &&
-          matrix.suffix != 'linux-arm64' && matrix.suffix != 'linux-x86_64-mobile' &&
-          runner.os != 'Windows'
+          matrix.suffix != 'linux-x86_64-mobile'
         uses: actions/cache/save@v4
         continue-on-error: true
         with:

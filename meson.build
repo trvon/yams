@@ -58,6 +58,11 @@ if host_machine.system() == 'windows'
   add_project_arguments('-DWIN32_LEAN_AND_MEAN', language: 'cpp')
   # Large source files like mcp_server.cpp exceed MSVC's default section limit
   add_project_arguments('/bigobj', language: 'cpp')
+  if get_option('debug') and cpp.get_id() == 'msvc'
+    # Embed debug info in .obj files rather than shared vc140.pdb so MSVC compiles
+    # avoid mspdbsrv.exe serialization and are cacheable by ccache/sccache.
+    add_project_arguments('/Z7', language: ['c', 'cpp'])
+  endif
 endif
 
 # --- libc++ hardening mode ---
