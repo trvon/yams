@@ -9,6 +9,7 @@ Add a `[memory_sync]` section to each daemon's active `config.toml`:
 ```toml
 [memory_sync]
 enabled = true
+corpus_scope = "shared"
 transport = "direct"
 listen = "0.0.0.0:9721"
 node_id = "123e4567-e89b-42d3-a456-426614174000"
@@ -187,6 +188,7 @@ Test recovery by stopping one daemon, adding a file on the running node, restart
 ```toml
 [memory_sync]
 enabled = true
+corpus_scope = "shared"
 transport = "shared-store"
 backend = "s3"
 path = "s3://my-memory-bucket/yams-memory"

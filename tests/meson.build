@@ -1866,6 +1866,24 @@ if catch2_dep.found()
     install: false,
   )
 
+  catch2_sync_trust_exe = executable('catch2_sync_trust',
+    files('unit/memory_sync/sync_trust_catch2_test.cpp'),
+    include_directories: incs,
+    dependencies: [
+      catch2_dep,
+      catch2_main_dep,
+      dependency('nlohmann_json'),
+      dependency('OpenSSL'),
+      dependency('yams_storage_engine'),
+      dependency('yams_crypto'),
+      dependency('yams_memory_sync'),
+      dependency('yams_core'),
+    ],
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
 #Storage submodule tests(StorageEngine, CompressedStorageEngine, ReferenceCounter, etc.)
 #Migrated from GTest as part of yams - 3s4 / yams - 8b9
   catch2_storage_submodule_exe = executable('catch2_storage_submodule',
@@ -3800,6 +3818,12 @@ if catch2_dep.found()
   )
 
   test('memory_sync_config', catch2_memory_sync_config_exe,
+    suite: ['catch2', 'unit', 'memory-sync'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 60
+  )
+
+  test('sync_trust', catch2_sync_trust_exe,
     suite: ['catch2', 'unit', 'memory-sync'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 60

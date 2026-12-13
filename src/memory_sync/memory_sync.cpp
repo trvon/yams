@@ -507,9 +507,43 @@ Result<storage::ObjectListPage> MemorySyncLoop::WriteCountingBackend::listPage(
     return page;
 }
 
+namespace {
+
+bool verifyRecordWithRuntimeTrust(const RuntimeTrustStore& trust,
+                                  const std::shared_ptr<const WriterAuthenticator>& writerAuth,
+                                  const std::string& corpusId, std::uint64_t corpusEpoch,
+                                  const MemoryIndexRecord& record) noexcept {
+    if (writerAuth && writerAuth->verify(record)) {
+        return true;
+    }
+    if (record.schemaVersion != kAuthenticatedMemoryIndexSchemaVersion ||
+        record.signingKeyId.empty() || record.signature.empty()) {
+        return false;
+    }
+    const auto peer = trust.getPeer(record.origin);
+    if (!peer) {
+        return false;
+    }
+    WriterAuthConfig cfg;
+    cfg.required = false;
+    cfg.trustedKeys.push_back(TrustedWriterKey{
+        .writerId = peer->nodeId,
+        .keyId = record.signingKeyId,
+        .publicKeyPem = peer->publicKeyPem,
+        .revoked = false,
+    });
+    auto verifier = WriterAuthenticator::create(std::move(cfg), corpusId, corpusEpoch);
+    return verifier.has_value() && verifier.value()->verify(record);
+}
+
+} // namespace
+
 Result<void> MemorySyncLoop::publish(std::string_view logicalKey,
                                      std::span<const std::byte> content) {
     YAMS_ZONE_SCOPED_N("memory_sync.publish");
+    if (!RuntimeTrustStore::canLocalPublish(localRole_)) {
+        return Error{ErrorCode::Unauthorized, "reader role cannot publish local memory records"};
+    }
     if (auto valid = validateLogicalKey(logicalKey); !valid) {
         return valid.error();
     }
@@ -593,6 +627,9 @@ Result<void> MemorySyncLoop::publish(std::string_view logicalKey,
 }
 
 Result<void> MemorySyncLoop::erase(std::string_view logicalKey, std::string tombstonePayload) {
+    if (!RuntimeTrustStore::canLocalPublish(localRole_)) {
+        return Error{ErrorCode::Unauthorized, "reader role cannot mutate local memory records"};
+    }
     if (auto staged = stageErase(logicalKey, tombstonePayload, true); !staged) {
         return staged.error();
     }
@@ -602,6 +639,9 @@ Result<void> MemorySyncLoop::erase(std::string_view logicalKey, std::string tomb
 Result<bool> MemorySyncLoop::eraseIfCurrent(std::string_view logicalKey,
                                             const MemoryIndexRecord& expected,
                                             std::string tombstonePayload) {
+    if (!RuntimeTrustStore::canLocalPublish(localRole_)) {
+        return Error{ErrorCode::Unauthorized, "reader role cannot mutate local memory records"};
+    }
     if (auto valid = validateLogicalKey(logicalKey); !valid) {
         return valid.error();
     }
@@ -675,6 +715,9 @@ Result<bool> MemorySyncLoop::eraseIfCurrent(std::string_view logicalKey,
 
 Result<void> MemorySyncLoop::stageErase(std::string_view logicalKey, std::string tombstonePayload,
                                         bool ready, EraseReadinessProbe readinessProbe) {
+    if (!RuntimeTrustStore::canLocalPublish(localRole_)) {
+        return Error{ErrorCode::Unauthorized, "reader role cannot mutate local memory records"};
+    }
     if (auto valid = validateLogicalKey(logicalKey); !valid) {
         return valid.error();
     }
@@ -737,6 +780,9 @@ Result<void> MemorySyncLoop::stageErase(std::string_view logicalKey, std::string
 }
 
 Result<void> MemorySyncLoop::prepareEraseIntent(EraseIntentState& intent) {
+    if (!RuntimeTrustStore::canLocalPublish(localRole_)) {
+        return Error{ErrorCode::Unauthorized, "reader role cannot mutate local memory records"};
+    }
     if (writerAuth_ && !intent.authorization) {
         auto authorization =
             prepareEraseRecord(intent.logicalKey, eraseAuthorizationPayload(intent.tombstonePayload,
@@ -762,6 +808,9 @@ Result<void> MemorySyncLoop::prepareEraseIntent(EraseIntentState& intent) {
 }
 
 Result<void> MemorySyncLoop::stageErases(std::span<const EraseStageRequest> requests) {
+    if (!RuntimeTrustStore::canLocalPublish(localRole_)) {
+        return Error{ErrorCode::Unauthorized, "reader role cannot mutate local memory records"};
+    }
     if (requests.empty()) {
         return {};
     }
@@ -854,6 +903,9 @@ Result<std::vector<PendingEraseIntent>> MemorySyncLoop::pendingErases() {
 Result<void> MemorySyncLoop::publishStagedErase(std::string_view logicalKey,
                                                 EraseReadyValidator validator) {
     YAMS_ZONE_SCOPED_N("memory_sync.publish_erase");
+    if (!RuntimeTrustStore::canLocalPublish(localRole_)) {
+        return Error{ErrorCode::Unauthorized, "reader role cannot mutate local memory records"};
+    }
     auto loaded = loadEraseIntent(logicalKey);
     if (!loaded) {
         return loaded.error();
@@ -994,7 +1046,11 @@ bool MemorySyncLoop::verifiedEnvelope(const std::string& envelopeHash,
         return true;
     }
     ++fixedLayoutVerifyAttempts_; // counts real verifications, not lookups
-    if (!writerAuth_ || !writerAuth_->verify(record)) {
+    const bool verified =
+        (writerAuth_ && writerAuth_->verify(record)) ||
+        (runtimeTrust_ && verifyRecordWithRuntimeTrust(*runtimeTrust_, writerAuth_, corpusId_,
+                                                       corpusEpoch_, record));
+    if (!verified) {
         return false;
     }
     try {
@@ -1300,16 +1356,31 @@ Result<std::map<std::string, MemoryIndexRecord>> MemorySyncLoop::syncImpl() {
                 }
             }
         }
+        if (!record.value().hasValidCausalIdentity(corpusId_, corpusEpoch_)) {
+            quarantine(key, "record identity does not match configured corpus or causal origin");
+            continue;
+        }
+        if (runtimeTrust_) {
+            const auto trustDecision = runtimeTrust_->authorizeRecord(
+                record.value().origin, record.value().vv.get(record.value().origin));
+            if (trustDecision == TrustDecision::ReaderWriteRejected) {
+                continue;
+            }
+            if (trustDecision == TrustDecision::Revoked) {
+                quarantine(key, "writer is revoked after counter");
+                continue;
+            }
+            if (trustDecision == TrustDecision::Unauthorized) {
+                quarantine(key, "writer is not authorized");
+                continue;
+            }
+        }
         const bool authenticatedSchema =
             record.value().schemaVersion == kAuthenticatedMemoryIndexSchemaVersion;
-        if ((authenticatedSchema || authenticationRequired) &&
+        if ((authenticatedSchema || authenticationRequired || runtimeTrust_ != nullptr) &&
             !verifiedEnvelope(envelopeHash, record.value())) {
             recordAuthFailure();
             quarantine(key, "writer authentication failed");
-            continue;
-        }
-        if (!record.value().hasValidCausalIdentity(corpusId_, corpusEpoch_)) {
-            quarantine(key, "record identity does not match configured corpus or causal origin");
             continue;
         }
 
@@ -2056,6 +2127,28 @@ Result<DeltaApplyResult> MemorySyncLoop::applyDeltas(std::span<const MemoryDelta
     });
 
     for (const auto* delta : ordered) {
+        if (runtimeTrust_) {
+            const auto decision = runtimeTrust_->authorizeRecord(
+                delta->record.origin, delta->record.vv.get(delta->record.origin));
+            if (decision == TrustDecision::ReaderWriteRejected) {
+                ++result.readerWritesRejected;
+                continue;
+            }
+            if (decision == TrustDecision::Revoked) {
+                result.quarantined[delta->record.operationId] = "writer is revoked after counter";
+                continue;
+            }
+            if (decision == TrustDecision::Unauthorized) {
+                result.quarantined[delta->record.operationId] = "writer is not authorized";
+                continue;
+            }
+            if (!verifyRecordWithRuntimeTrust(*runtimeTrust_, writerAuth_, corpusId_, corpusEpoch_,
+                                              delta->record)) {
+                recordAuthFailure();
+                quarantineDirectDelta(*delta, "writer authentication failed", result);
+                continue;
+            }
+        }
         if (writerQuarantined(delta->record.origin)) {
             result.quarantined[delta->record.operationId] = "writer is durably quarantined";
             continue;
@@ -3105,10 +3198,15 @@ MemorySyncLoop::validateDirectDelta(const MemoryDelta& delta) {
         return Error{ErrorCode::NotSupported, "direct delta schema is unsupported"};
     }
     const bool authenticated = record.schemaVersion == kAuthenticatedMemoryIndexSchemaVersion;
-    if ((authenticated || (writerAuth_ && writerAuth_->required())) &&
-        (!writerAuth_ || !writerAuth_->verify(record))) {
-        recordAuthFailure();
-        return Error{ErrorCode::Unauthorized, "direct delta writer authentication failed"};
+    if (authenticated || (writerAuth_ && writerAuth_->required()) || runtimeTrust_) {
+        const bool verified =
+            (writerAuth_ && writerAuth_->verify(record)) ||
+            (runtimeTrust_ && verifyRecordWithRuntimeTrust(*runtimeTrust_, writerAuth_, corpusId_,
+                                                           corpusEpoch_, record));
+        if (!verified) {
+            recordAuthFailure();
+            return Error{ErrorCode::Unauthorized, "direct delta writer authentication failed"};
+        }
     }
     const bool invalidPayload = record.isTombstone()
                                     ? !delta.payload.empty()

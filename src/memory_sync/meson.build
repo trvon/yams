@@ -11,10 +11,12 @@ endif
 yams_memory_sync = static_library('yams_memory_sync',
   [
     'memory_sync.cpp',
+    'sync_trust.cpp',
   ],
   include_directories: include_directories('../../include'),
   dependencies: [
     dependency('nlohmann_json'),
+    dependency('openssl', modules: ['crypto'], required: true),
     dependency('spdlog'),
     dependency('yams_core'),
     dependency('yams_crypto'),
@@ -30,6 +32,7 @@ yams_memory_sync_dep = declare_dependency(
   include_directories: include_directories('../../include'),
   dependencies: [
     dependency('nlohmann_json'),
+    dependency('openssl', modules: ['crypto'], required: true),
     dependency('spdlog'),
     dependency('yams_core'),
     dependency('yams_crypto'),
