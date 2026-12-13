@@ -128,7 +128,7 @@ class YamsConan(ConanFile):
         self.requires("zstd/1.5.5")
         if self.settings.os not in ["iOS", "Android"]:  # type: ignore
             self.requires("libarchive/3.7.6")
-        self.requires("openssl/3.2.0")
+        self.requires("openssl/3.5.10")
         self.requires("libcurl/8.10.1")
         self.requires("protobuf/3.21.12")
         if self.settings.os not in ["iOS", "Android"]:  # type: ignore

@@ -33,6 +33,7 @@
 #include <boost/asio/use_future.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstddef>
@@ -54,7 +55,9 @@
 #include <unordered_map>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -3691,6 +3694,113 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_cat(yams_mobile_context_t* ctx,
         return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
     }
     return YAMS_MOBILE_STATUS_OK;
+}
+
+YAMS_MOBILE_API yams_mobile_status yams_mobile_export_document_to_file(yams_mobile_context_t* ctx,
+                                                                       const char* hash,
+                                                                       const char* dest_path) {
+    YAMS_ZONE_SCOPED_N("mobile::export_document_to_file");
+    if (!ctx || !hash || hash[0] == '\0' || !dest_path || dest_path[0] == '\0') {
+        set_last_error("context, hash, and dest_path must be non-null and non-empty");
+        return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+    }
+    if (ctx->state.daemon_client) {
+        set_last_error("export_document_to_file is only available in embedded mode");
+        return YAMS_MOBILE_STATUS_UNAVAILABLE;
+    }
+    if (!ctx->state.content_store) {
+        set_last_error("content store not initialized");
+        return YAMS_MOBILE_STATUS_NOT_INITIALIZED;
+    }
+
+    try {
+        const std::filesystem::path destPath(dest_path);
+        if (!destPath.has_filename() || destPath.filename() == "." || destPath.filename() == "..") {
+            set_last_error("dest_path must name a file");
+            return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+        }
+
+        std::error_code fsEc;
+        if (std::filesystem::is_directory(destPath, fsEc)) {
+            set_last_error("dest_path refers to an existing directory");
+            return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+        }
+
+        const std::filesystem::path parentDir = destPath.parent_path();
+        if (!parentDir.empty()) {
+            std::error_code parentEc;
+            if (!std::filesystem::is_directory(parentDir, parentEc)) {
+                set_last_error("destination parent directory does not exist: " +
+                               parentDir.string());
+                return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
+            }
+        }
+
+        static std::atomic<std::uint64_t> exportTempCounter{0};
+        const std::uint64_t counter = exportTempCounter.fetch_add(1, std::memory_order_relaxed);
+#ifdef _WIN32
+        const auto pid = static_cast<unsigned long>(_getpid());
+#else
+        const auto pid = static_cast<unsigned long>(::getpid());
+#endif
+        const std::filesystem::path tempPath =
+            parentDir / (destPath.filename().string() + ".tmp." + std::to_string(pid) + "." +
+                         std::to_string(counter));
+
+        struct TempFileGuard {
+            std::filesystem::path path;
+            bool active = true;
+            ~TempFileGuard() {
+                if (active && !path.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove(path, ec);
+                }
+            }
+            void dismiss() noexcept { active = false; }
+        } tempGuard{tempPath};
+
+        // Verify the destination directory is writable before streaming so I/O failures
+        // are reported accurately instead of being conflated with missing content.
+        {
+            std::ofstream probe(tempPath, std::ios::binary | std::ios::trunc);
+            if (!probe) {
+                set_last_error("failed to create temporary export file: " + tempPath.string());
+                return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
+            }
+        }
+
+        // Stream directly from the content store into the sibling temp file without
+        // buffering the full document in memory.
+        auto retrieveRes = ctx->state.content_store->retrieve(std::string(hash), tempPath);
+        if (!retrieveRes) {
+            const auto code = retrieveRes.error().code;
+            set_last_error(retrieveRes.error().message);
+            if (code == ErrorCode::FileNotFound || code == ErrorCode::ChunkNotFound ||
+                code == ErrorCode::NotFound) {
+                return YAMS_MOBILE_STATUS_NOT_FOUND;
+            }
+            return map_error_code(code);
+        }
+        if (!retrieveRes.value().found) {
+            set_last_error("document not found");
+            return YAMS_MOBILE_STATUS_NOT_FOUND;
+        }
+
+        std::error_code renameEc;
+        std::filesystem::rename(tempPath, destPath, renameEc);
+        if (renameEc) {
+            set_last_error("failed to rename exported file into destination: " +
+                           renameEc.message());
+            return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
+        }
+
+        tempGuard.dismiss();
+        set_last_error("");
+        return YAMS_MOBILE_STATUS_OK;
+    } catch (const std::exception& e) {
+        set_last_error(e.what());
+        return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
+    }
 }
 
 YAMS_MOBILE_API yams_mobile_status yams_mobile_restore(yams_mobile_context_t* ctx,

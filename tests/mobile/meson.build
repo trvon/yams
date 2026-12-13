@@ -20,6 +20,19 @@ if mobile_dep.found() and catch2_dep.found() and catch2_main_dep.found()
     suite: ['mobile', 'abi'],
     timeout: 1200,
   )
+
+  mobile_export_test = executable('catch2_mobile_export_document',
+    files('../unit/api/mobile_export_document_catch2_test.cpp'),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep, mobile_dep],
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    install: false,
+  )
+
+  test('mobile_export_document', mobile_export_test,
+    suite: ['mobile', 'abi', 'unit', 'api'],
+    timeout: 180,
+  )
 else
   message('Catch2 or yams_mobile dependency not found; skipping mobile ABI smoke tests.')
 endif
