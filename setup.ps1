@@ -1160,6 +1160,16 @@ if (-not (Test-Path (Join-Path $buildDir 'meson-private'))) {
     $reconfigureArgs = @('setup', '--reconfigure', $buildDir, "-Dprefix=$InstallPrefix", "-Ddatabase-backend=$dbBackend")
     if ($mesonToolchainArg) { $reconfigureArgs += $mesonToolchainArg }
     if ($mesonToolchainFile) { $reconfigureArgs += $mesonToolchainFile }
+    if ($env:YAMS_EXTRA_MESON_NATIVE_FILES) {
+        foreach ($extraNativeFile in ($env:YAMS_EXTRA_MESON_NATIVE_FILES -split ';')) {
+            $trimmedNativeFile = $extraNativeFile.Trim()
+            if (-not $trimmedNativeFile) { continue }
+            if (-not (Test-Path $trimmedNativeFile)) {
+                Write-Error "Extra Meson native file not found: $trimmedNativeFile"
+            }
+            $reconfigureArgs += @('--native-file', $trimmedNativeFile)
+        }
+    }
     if ($enableMobileBindingsArg) { $reconfigureArgs += $enableMobileBindingsArg }
     if ($wrapMode -ne 'default') { $reconfigureArgs += @('--wrap-mode', $wrapMode) }
     if ($env:YAMS_PKG_CONFIG_PATH) { $reconfigureArgs += @('--pkg-config-path', $env:YAMS_PKG_CONFIG_PATH) }

@@ -377,8 +377,8 @@ jobs:
           export PATH="$PYTOOLS_DIR/Scripts:$PATH"
           echo "meson version: $(meson --version || echo 'missing')"
           echo "ninja version: $(ninja --version || echo 'missing')"
-          if ! command -v ccache >/dev/null 2>&1; then
-            choco install ccache --no-progress -y || true
+          if ! command -v sccache >/dev/null 2>&1; then
+            choco install sccache --no-progress -y || true
           fi
           # Clean stale build dir to avoid Meson version incompatibility
           if [ -d "${{ env.BUILD_DIR }}" ]; then
@@ -428,6 +428,7 @@ jobs:
           du -sh ~/.conan2/p 2>/dev/null || true
           find ~/.conan2/r -maxdepth 1 -mindepth 1 -print 2>/dev/null | head || true
       - name: Restore ccache
+        if: runner.os != 'Windows'
         uses: actions/cache/restore@v4
         continue-on-error: true
         with:
@@ -437,6 +438,16 @@ jobs:
           key: ccache-v2|${{ matrix.suffix }}|debug|${{ github.sha }}
           restore-keys: |
             ccache-v2|${{ matrix.suffix }}|debug|
+
+      - name: Restore sccache (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ~/.cache/sccache
+          key: sccache-v1|${{ matrix.suffix }}|debug|${{ github.sha }}
+          restore-keys: |
+            sccache-v1|${{ matrix.suffix }}|debug|
       - name: Install Conan
         shell: bash
         run: |
@@ -508,39 +519,37 @@ jobs:
           CCACHE_DIR="$HOME/.cache/ccache" ccache -p 2>/dev/null || true
           CCACHE_DIR="$HOME/.cache/ccache" ccache -z 2>/dev/null || true
 
-      - name: Setup ccache env (Windows)
+      - name: Setup sccache env (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $ccacheCmd = Get-Command ccache -ErrorAction SilentlyContinue
-          if (-not $ccacheCmd) {
-            Write-Host "ccache not found on PATH; skipping Windows compiler cache"
+          $sccacheCmd = Get-Command sccache -ErrorAction SilentlyContinue
+          if (-not $sccacheCmd) {
+            Write-Host "sccache not found on PATH; skipping Windows compiler cache"
             exit 0
           }
-          # Route Meson's MSVC compile calls through ccache; meson.build emits /Z7 on
-          # MSVC debug builds so debug info stays in .obj files (cacheable without vc140.pdb).
-          $nativeFile = Join-Path $env:RUNNER_TEMP 'ccache-native.ini'
+          # Meson 1.4 strips ccache from MSVC cl.exe, whereas sccache is supported as an
+          # MSVC launcher. meson.build emits /Z7 on MSVC debug builds so debug info stays
+          # in .obj files (cacheable without vc140.pdb).
+          $nativeFile = Join-Path $env:RUNNER_TEMP 'sccache-native.ini'
           @(
             "[binaries]"
-            "c = ['ccache', 'cl']"
-            "cpp = ['ccache', 'cl']"
+            "c = ['sccache', 'cl']"
+            "cpp = ['sccache', 'cl']"
           ) | Set-Content -Path $nativeFile -Encoding ascii
           Get-Content $nativeFile
-          $ccacheDir = Join-Path $env:USERPROFILE '.cache\ccache'
-          New-Item -ItemType Directory -Force -Path $ccacheDir | Out-Null
+          $sccacheDir = Join-Path $env:USERPROFILE '.cache\sccache'
+          New-Item -ItemType Directory -Force -Path $sccacheDir | Out-Null
           @(
             "YAMS_EXTRA_MESON_NATIVE_FILES=$nativeFile"
-            "CCACHE_DIR=$ccacheDir"
-            "CCACHE_BASEDIR=$env:GITHUB_WORKSPACE"
-            "CCACHE_NOHASHDIR=1"
-            "CCACHE_COMPRESS=1"
-            "CCACHE_MAXSIZE=1500M"
-            "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,file_macro,pch_defines"
+            "SCCACHE_DIR=$sccacheDir"
+            "SCCACHE_CACHE_SIZE=1500M"
+            "SCCACHE_IDLE_TIMEOUT=0"
           ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          $env:CCACHE_DIR = $ccacheDir
-          & ccache -p 2>$null
-          & ccache -z 2>$null
+          $env:SCCACHE_DIR = $sccacheDir
+          & sccache --zero-stats 2>$null
+          & sccache --version
 
       - name: Reclaim disk for linux-arm64 builds
         if: matrix.suffix == 'linux-arm64'
@@ -737,23 +746,38 @@ jobs:
               Get-ChildItem $env:BOOST_LIBRARYDIR -Filter 'libboost_*' -ErrorAction SilentlyContinue | Select Name | Format-Table -AutoSize | Out-String
           }
 
-      - name: ccache stats (post-build)
+      - name: Compiler cache stats (post-build)
         if: always()
         shell: bash
         run: |
           set +e
-          ccache -sv 2>/dev/null || true
-          du -sh "${CCACHE_DIR:-$HOME/.cache/ccache}" 2>/dev/null || true
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            sccache --show-stats 2>/dev/null || true
+            du -sh "${SCCACHE_DIR:-$HOME/.cache/sccache}" 2>/dev/null || true
+          else
+            ccache -sv 2>/dev/null || true
+            du -sh "${CCACHE_DIR:-$HOME/.cache/ccache}" 2>/dev/null || true
+          fi
 
       - name: Save ccache
         if: >-
           always() && github.event_name == 'push' && github.actor != 'nektos/act' &&
-          matrix.suffix != 'linux-x86_64-mobile'
+          runner.os != 'Windows' && matrix.suffix != 'linux-x86_64-mobile'
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
           path: ~/.cache/ccache
           key: ccache-v2|${{ matrix.suffix }}|debug|${{ github.sha }}
+
+      - name: Save sccache (Windows)
+        if: >-
+          always() && github.event_name == 'push' && github.actor != 'nektos/act' &&
+          runner.os == 'Windows'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ~/.cache/sccache
+          key: sccache-v1|${{ matrix.suffix }}|debug|${{ github.sha }}
 
       - name: Trim Conan cache before saving
         if: >-
