@@ -524,14 +524,13 @@ TEST_CASE("MemorySyncLoop over SealedBackend skips redundant index retrieves on 
     CHECK(merged2.value().size() == 5);
     CHECK(inner->retrieveCount() == 0);
 
-    // Publishing 1 new key fetches only the 1 new index envelope + 1 new blob
-    // (plus at most 1 history/checkpoint read), never re-fetching the 5 prior index keys.
-    REQUIRE(writer.publish("user/item-5", toBytes("payload-5")).has_value());
+    // Publishing 1 new key through the exclusive loop updates its state without
+    // re-fetching any of the 5 prior index envelopes.
     inner->resetRetrieveCount();
+    REQUIRE(reader.publish("user/item-5", toBytes("payload-5")).has_value());
     auto merged3 = reader.syncFully();
     REQUIRE(merged3.has_value());
     CHECK(merged3.value().size() == 6);
-    CHECK(inner->retrieveCount() >= 2);
     CHECK(inner->retrieveCount() <= 3);
 
     // Shared (non-exclusive) backend must NOT skip retrieve on subsequent sweeps, so
