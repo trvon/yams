@@ -957,6 +957,13 @@ public:
         return loop_.exportLocalDeltasAfter(peerVersion, maxDeltas, maxWriterCounter);
     }
 
+    Result<MemoryDeltaBatch>
+    exportAllDeltasAfter(const VersionVector& peerVersion, std::size_t maxDeltas = 128,
+                         const std::map<NodeId, std::uint64_t>& maxWriterCounters = {}) {
+        std::lock_guard<std::mutex> lock(loopMutex_);
+        return loop_.exportAllDeltasAfter(peerVersion, maxDeltas, maxWriterCounters);
+    }
+
     Result<ColdBootstrapSnapshot> exportColdBootstrap(const ReplicationState& frozen,
                                                       std::size_t maxRecords,
                                                       std::size_t maxPayloadBytes) {

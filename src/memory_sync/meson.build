@@ -10,6 +10,7 @@ endif
 
 yams_memory_sync = static_library('yams_memory_sync',
   [
+    'mailbox_bridge.cpp',
     'memory_sync.cpp',
     'pairing_uri.cpp',
     'sync_trust.cpp',

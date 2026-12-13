@@ -7,6 +7,8 @@
 #include <yams/memory_sync/sync_failure_reporter.h>
 
 #include <mutex>
+#include <queue>
+#include <tuple>
 #include <typeinfo>
 #include <unordered_map>
 
@@ -26,6 +28,122 @@ namespace {
 /// One attempt per window once a sweep proves it cannot satisfy its own bounds.
 constexpr std::chrono::seconds kSweepBackoffBase{5};
 constexpr std::chrono::seconds kSweepBackoffCap{600};
+
+/// Order a multi-writer delta batch causally via Kahn's topological sort over
+/// version-vector dependencies, tie-breaking deterministically by
+/// `(origin, vv[origin], originalIndex)`. Any cycle members (impossible in valid
+/// causal histories) are appended at the end so `classifyDirectDelta` rejects them.
+std::vector<const MemoryDelta*> causalTopologicalOrder(std::span<const MemoryDelta> deltas) {
+    const std::size_t n = deltas.size();
+    std::vector<const MemoryDelta*> ordered;
+    ordered.reserve(n);
+    if (n == 0) {
+        return ordered;
+    }
+
+    // Group indices by origin -> counter -> list of delta indices.
+    std::map<NodeId, std::map<std::uint64_t, std::vector<std::size_t>>> byWriter;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& rec = deltas[i].record;
+        byWriter[rec.origin][rec.vv.get(rec.origin)].push_back(i);
+    }
+
+    std::vector<std::vector<std::size_t>> adj(n);
+    std::vector<std::size_t> inDegree(n, 0);
+
+    // 1. Same-writer sequential edges: (w, c_k) -> (w, c_{k+1}).
+    for (const auto& [writer, counters] : byWriter) {
+        (void)writer;
+        auto prevIt = counters.begin();
+        if (prevIt == counters.end()) {
+            continue;
+        }
+        for (auto it = std::next(prevIt); it != counters.end(); ++it) {
+            for (const std::size_t u : prevIt->second) {
+                for (const std::size_t v : it->second) {
+                    adj[u].push_back(v);
+                    ++inDegree[v];
+                }
+            }
+            prevIt = it;
+        }
+    }
+
+    // 2. Cross-writer causal edges: if delta j observes depOrigin at depCounter > 0,
+    // link the largest present counter <= depCounter for depOrigin to j.
+    // Same-writer chain edges transitively enforce all smaller counters.
+    for (std::size_t j = 0; j < n; ++j) {
+        const auto& rec = deltas[j].record;
+        for (const auto& [depOrigin, depCounter] : rec.vv.counters()) {
+            if (depOrigin == rec.origin || depCounter == 0) {
+                continue;
+            }
+            const auto writerIt = byWriter.find(depOrigin);
+            if (writerIt == byWriter.end() || writerIt->second.empty()) {
+                continue;
+            }
+            auto upper = writerIt->second.upper_bound(depCounter);
+            if (upper == writerIt->second.begin()) {
+                continue;
+            }
+            --upper;
+            for (const std::size_t u : upper->second) {
+                if (u != j) {
+                    adj[u].push_back(j);
+                    ++inDegree[j];
+                }
+            }
+        }
+    }
+
+    const auto keyOf = [&](std::size_t idx) {
+        const auto& rec = deltas[idx].record;
+        return std::tuple<std::string_view, std::uint64_t, std::size_t>{
+            rec.origin, rec.vv.get(rec.origin), idx};
+    };
+    const auto greaterIdx = [&](std::size_t lhs, std::size_t rhs) {
+        return keyOf(lhs) > keyOf(rhs);
+    };
+
+    std::priority_queue<std::size_t, std::vector<std::size_t>, decltype(greaterIdx)> ready(
+        greaterIdx);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (inDegree[i] == 0) {
+            ready.push(i);
+        }
+    }
+
+    std::vector<bool> emitted(n, false);
+    while (!ready.empty()) {
+        const std::size_t u = ready.top();
+        ready.pop();
+        emitted[u] = true;
+        ordered.push_back(&deltas[u]);
+        for (const std::size_t v : adj[u]) {
+            if (--inDegree[v] == 0) {
+                ready.push(v);
+            }
+        }
+    }
+
+    // Append any unemitted (cyclic) entries deterministically so downstream validation rejects
+    // them.
+    if (ordered.size() < n) {
+        std::vector<std::size_t> remaining;
+        remaining.reserve(n - ordered.size());
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!emitted[i]) {
+                remaining.push_back(i);
+            }
+        }
+        std::ranges::sort(
+            remaining, [&](std::size_t lhs, std::size_t rhs) { return keyOf(lhs) < keyOf(rhs); });
+        for (const std::size_t idx : remaining) {
+            ordered.push_back(&deltas[idx]);
+        }
+    }
+    return ordered;
+}
 
 /// Bounded content-addressed memo of already-verified index envelopes.
 /// Because an index key's trailing digest is SHA-256(serialized_envelope), the
@@ -2029,6 +2147,154 @@ Result<MemoryDeltaBatch> MemorySyncLoop::exportLocalDeltasAfter(const VersionVec
                             .hasMore = peerCounter + count < durableCounter};
 }
 
+Result<MemoryDeltaBatch>
+MemorySyncLoop::exportAllDeltasAfter(const VersionVector& peerVersion, std::size_t maxDeltas,
+                                     const std::map<NodeId, std::uint64_t>& maxWriterCounters) {
+    YAMS_ZONE_SCOPED_N("memory_sync.export_all_deltas");
+    if (auto loaded = ensureDurableQuarantineLoaded(); !loaded) {
+        return loaded.error();
+    }
+    if (maxDeltas == 0) {
+        return Error{ErrorCode::InvalidArgument, "direct delta batch size must be positive"};
+    }
+
+    struct PendingWriter {
+        NodeId writerId;
+        std::uint64_t nextCounter{0};
+        std::uint64_t targetCounter{0};
+        std::string nextLogicalKey;
+        std::optional<MemoryIndexRecord> nextRecord;
+    };
+
+    std::vector<PendingWriter> writers;
+    for (const auto& [writerId, durableRaw] : version_.counters()) {
+        if (writerQuarantined(writerId)) {
+            continue;
+        }
+        std::uint64_t durableCounter = durableRaw;
+        if (!maxWriterCounters.empty()) {
+            const auto capIt = maxWriterCounters.find(writerId);
+            if (capIt == maxWriterCounters.end()) {
+                continue;
+            }
+            durableCounter = std::min(durableCounter, capIt->second);
+        }
+        const auto peerCounter = peerVersion.get(writerId);
+        if (peerCounter >= durableCounter) {
+            continue;
+        }
+        if (auto indexed = ensureHistoryEntries(writerId, durableCounter); !indexed) {
+            return indexed.error();
+        }
+        writers.push_back(PendingWriter{
+            .writerId = writerId,
+            .nextCounter = peerCounter + 1,
+            .targetCounter = durableCounter,
+        });
+    }
+
+    if (writers.empty()) {
+        return MemoryDeltaBatch{};
+    }
+
+    const auto loadNextHeader = [&](PendingWriter& writer) -> Result<void> {
+        if (writer.nextCounter > writer.targetCounter) {
+            writer.nextRecord.reset();
+            writer.nextLogicalKey.clear();
+            return {};
+        }
+        auto entry = loadHistoryEntry(writer.writerId, writer.nextCounter);
+        if (!entry && entry.error().code == ErrorCode::NotFound) {
+            if (auto rebuilt = ensureHistoryEntries(writer.writerId, writer.targetCounter, true);
+                !rebuilt) {
+                return rebuilt.error();
+            }
+            entry = loadHistoryEntry(writer.writerId, writer.nextCounter);
+        }
+        if (!entry) {
+            return entry.error();
+        }
+        auto record = loadWriterRecord(indexKey(entry.value().logicalKey, entry.value().recordHash),
+                                       writer.writerId, peerVersion);
+        if (!record) {
+            return record.error();
+        }
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked below
+        if (!record.value() || record.value()->vv.get(writer.writerId) != writer.nextCounter) {
+            return Error{ErrorCode::InvalidState,
+                         "writer counter index does not resolve a contiguous delta"};
+        }
+        writer.nextLogicalKey = entry.value().logicalKey;
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+        writer.nextRecord = std::move(*record.value());
+        return {};
+    };
+
+    for (auto& writer : writers) {
+        if (auto loaded = loadNextHeader(writer); !loaded) {
+            return loaded.error();
+        }
+    }
+
+    VersionVector frontier = peerVersion;
+    std::vector<MemoryDelta> deltas;
+    deltas.reserve(maxDeltas);
+
+    while (deltas.size() < maxDeltas) {
+        std::optional<std::size_t> chosen;
+        for (std::size_t i = 0; i < writers.size(); ++i) {
+            const auto& writer = writers[i];
+            if (!writer.nextRecord) {
+                continue;
+            }
+            const bool causallyReady =
+                std::ranges::all_of(writer.nextRecord->vv.counters(), [&](const auto& entry) {
+                    return entry.first == writer.writerId ||
+                           entry.second <= frontier.get(entry.first);
+                });
+            if (!causallyReady) {
+                continue;
+            }
+            if (!chosen ||
+                std::tuple{writer.writerId, writer.nextCounter} <
+                    std::tuple{writers[*chosen].writerId, writers[*chosen].nextCounter}) {
+                chosen = i;
+            }
+        }
+        if (!chosen) {
+            break;
+        }
+        auto& selected = writers[*chosen];
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): selected has nextRecord
+        auto record = std::move(*selected.nextRecord);
+        std::vector<std::byte> payload;
+        if (!record.isTombstone()) {
+            auto blob = backend_->retrieve(blobKey(record.entryHash));
+            if (!blob) {
+                return blob.error();
+            }
+            if (blob.value().size() > limits_.maxValueBytes ||
+                hashContent(blob.value()) != record.entryHash) {
+                return Error{ErrorCode::HashMismatch,
+                             "local direct-delta payload failed integrity validation"};
+            }
+            payload = std::move(blob.value());
+        }
+        frontier.observe(selected.writerId, selected.nextCounter);
+        deltas.push_back(MemoryDelta{.logicalKey = std::move(selected.nextLogicalKey),
+                                     .record = std::move(record),
+                                     .payload = std::move(payload)});
+        ++selected.nextCounter;
+        if (auto loaded = loadNextHeader(selected); !loaded) {
+            return loaded.error();
+        }
+    }
+
+    const bool hasMore = std::ranges::any_of(
+        writers, [](const PendingWriter& writer) { return writer.nextRecord.has_value(); });
+    return MemoryDeltaBatch{.deltas = std::move(deltas), .hasMore = hasMore};
+}
+
 Result<ColdBootstrapSnapshot> MemorySyncLoop::exportColdBootstrap(const ReplicationState& frozen,
                                                                   std::size_t maxRecords,
                                                                   std::size_t maxPayloadBytes) {
@@ -2245,15 +2511,7 @@ Result<DeltaApplyResult> MemorySyncLoop::applyDeltas(std::span<const MemoryDelta
     DeltaApplyResult result;
     result.received = deltas.size();
     quarantined_.clear();
-    std::vector<const MemoryDelta*> ordered;
-    ordered.reserve(deltas.size());
-    for (const auto& delta : deltas) {
-        ordered.push_back(&delta);
-    }
-    std::ranges::sort(ordered, [](const MemoryDelta* lhs, const MemoryDelta* rhs) {
-        return std::tuple{lhs->record.origin, lhs->record.vv.get(lhs->record.origin)} <
-               std::tuple{rhs->record.origin, rhs->record.vv.get(rhs->record.origin)};
-    });
+    const auto ordered = causalTopologicalOrder(deltas);
 
     for (const auto* delta : ordered) {
         if (runtimeTrust_) {
@@ -3263,6 +3521,12 @@ Result<void> MemorySyncLoop::recoverColdBootstrap() {
 
 Result<std::optional<MemoryDelta>>
 MemorySyncLoop::loadLocalDelta(const std::string& key, const VersionVector& peerVersion) {
+    return loadWriterDelta(key, nodeId_, peerVersion);
+}
+
+Result<std::optional<MemoryIndexRecord>>
+MemorySyncLoop::loadWriterRecord(const std::string& key, std::string_view expectedOrigin,
+                                 const VersionVector& peerVersion) {
     const std::string logicalKey = logicalKeyFromIndexKey(key);
     const std::string expectedRecordHash = recordHashFromIndexKey(key);
     if (logicalKey.empty() || !isSha256Digest(expectedRecordHash)) {
@@ -3281,9 +3545,10 @@ MemorySyncLoop::loadLocalDelta(const std::string& key, const VersionVector& peer
     if (!record) {
         return record.error();
     }
-    if (record.value().origin != nodeId_ ||
-        record.value().vv.get(nodeId_) <= peerVersion.get(nodeId_)) {
-        return std::optional<MemoryDelta>{};
+    const NodeId originId(expectedOrigin);
+    if (record.value().origin != originId ||
+        record.value().vv.get(originId) <= peerVersion.get(originId)) {
+        return std::optional<MemoryIndexRecord>{};
     }
     if (!record.value().hasValidIdentity(corpusId_, corpusEpoch_, logicalKey)) {
         return Error{ErrorCode::InvalidData,
@@ -3296,21 +3561,39 @@ MemorySyncLoop::loadLocalDelta(const std::string& key, const VersionVector& peer
         return Error{ErrorCode::Unauthorized,
                      "local direct-delta envelope failed writer authentication"};
     }
+    return std::optional<MemoryIndexRecord>{std::move(record.value())};
+}
+
+Result<std::optional<MemoryDelta>>
+MemorySyncLoop::loadWriterDelta(const std::string& key, std::string_view expectedOrigin,
+                                const VersionVector& peerVersion) {
+    auto record = loadWriterRecord(key, expectedOrigin, peerVersion);
+    if (!record) {
+        return record.error();
+    }
+    if (!record.value()) {
+        return std::optional<MemoryDelta>{};
+    }
+    const std::string logicalKey = logicalKeyFromIndexKey(key);
     std::vector<std::byte> payload;
-    if (!record.value().isTombstone()) {
-        auto blob = backend_->retrieve(blobKey(record.value().entryHash));
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+    if (!record.value()->isTombstone()) {
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+        auto blob = backend_->retrieve(blobKey(record.value()->entryHash));
         if (!blob) {
             return blob.error();
         }
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
         if (blob.value().size() > limits_.maxValueBytes ||
-            hashContent(blob.value()) != record.value().entryHash) {
+            hashContent(blob.value()) != record.value()->entryHash) {
             return Error{ErrorCode::HashMismatch,
                          "local direct-delta payload failed integrity validation"};
         }
         payload = std::move(blob.value());
     }
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
     return std::optional<MemoryDelta>{MemoryDelta{.logicalKey = logicalKey,
-                                                  .record = std::move(record.value()),
+                                                  .record = std::move(*record.value()),
                                                   .payload = std::move(payload)}};
 }
 

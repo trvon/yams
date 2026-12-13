@@ -638,14 +638,18 @@ Result<BootstrapPhaseResult> receiveBootstrapPhase(FrameSource& frames,
 Result<DeltaExchangeStats> sendAll(FrameSource& frames, const std::string& localNodeId,
                                    memory_sync::MemorySyncService& service,
                                    memory_sync::VersionVector peerVersion,
-                                   std::uint64_t maxWriterCounter,
+                                   const memory_sync::VersionVector& localFrontier,
                                    const DeltaExchangeOptions& options) {
     YAMS_ZONE_SCOPED_N("p2p.delta.send");
     DeltaExchangeStats stats;
     std::size_t sessionBytes = 0;
+    const auto maxWriterCounter = localFrontier.get(localNodeId);
     for (std::size_t batchIndex = 0; batchIndex < options.maxBatches; ++batchIndex) {
-        auto batch = service.exportLocalDeltasAfter(peerVersion, options.maxDeltasPerBatch,
-                                                    maxWriterCounter);
+        auto batch = options.allowThirdPartyForwarding
+                         ? service.exportAllDeltasAfter(peerVersion, options.maxDeltasPerBatch,
+                                                        localFrontier.counters())
+                         : service.exportLocalDeltasAfter(peerVersion, options.maxDeltasPerBatch,
+                                                          maxWriterCounter);
         if (!batch) {
             return batch.error();
         }
@@ -666,9 +670,19 @@ Result<DeltaExchangeStats> sendAll(FrameSource& frames, const std::string& local
             return acknowledgement.error();
         }
         stats.peerQuarantined += acknowledgement.value().quarantined;
-        const auto before = peerVersion.get(localNodeId);
-        const auto after = acknowledgement.value().version.get(localNodeId);
-        if (!batch.value().deltas.empty() && after <= before) {
+        bool madeProgress = false;
+        if (options.allowThirdPartyForwarding) {
+            for (const auto& [writerId, counter] : acknowledgement.value().version.counters()) {
+                if (counter > peerVersion.get(writerId)) {
+                    madeProgress = true;
+                    break;
+                }
+            }
+        } else {
+            madeProgress =
+                acknowledgement.value().version.get(localNodeId) > peerVersion.get(localNodeId);
+        }
+        if (!batch.value().deltas.empty() && !madeProgress) {
             return Error{ErrorCode::ValidationError,
                          "p2p peer made no causal progress applying direct deltas"};
         }
@@ -697,13 +711,15 @@ Result<DeltaExchangeStats> receiveAll(FrameSource& frames, const std::string& lo
         if (!batch) {
             return batch.error();
         }
-        const bool forgedOrigin = std::ranges::any_of(
-            batch.value().batch.deltas, [&](const memory_sync::MemoryDelta& delta) {
-                return delta.record.origin != handshake.peerNodeId;
-            });
-        if (forgedOrigin) {
-            return Error{ErrorCode::Unauthorized,
-                         "p2p delta origin does not match authenticated peer"};
+        if (!options.allowThirdPartyForwarding) {
+            const bool forgedOrigin = std::ranges::any_of(
+                batch.value().batch.deltas, [&](const memory_sync::MemoryDelta& delta) {
+                    return delta.record.origin != handshake.peerNodeId;
+                });
+            if (forgedOrigin) {
+                return Error{ErrorCode::Unauthorized,
+                             "p2p delta origin does not match authenticated peer"};
+            }
         }
         ++stats.batchesReceived;
         stats.deltasReceived += batch.value().batch.deltas.size();
@@ -723,38 +739,107 @@ Result<DeltaExchangeStats> receiveAll(FrameSource& frames, const std::string& lo
             }
             continue;
         }
-        const auto expected = handshake.peerCommitments.find(handshake.peerNodeId);
-        const auto expectedCounter = handshake.peerVersion.get(handshake.peerNodeId);
-        memory_sync::WriterHistoryCommitment frontier;
-        if (expectedCounter != 0) {
-            if (expected == handshake.peerCommitments.end() ||
-                expected->second.counter != expectedCounter) {
+        if (!options.allowThirdPartyForwarding) {
+            const auto expected = handshake.peerCommitments.find(handshake.peerNodeId);
+            const auto expectedCounter = handshake.peerVersion.get(handshake.peerNodeId);
+            memory_sync::WriterHistoryCommitment frontier;
+            if (expectedCounter != 0) {
+                if (expected == handshake.peerCommitments.end() ||
+                    expected->second.counter != expectedCounter) {
+                    return Error{ErrorCode::ValidationError,
+                                 "authenticated peer frontier commitment is unavailable"};
+                }
+                frontier = expected->second;
+            } else if (!staged.empty()) {
                 return Error{ErrorCode::ValidationError,
                              "authenticated peer frontier commitment is unavailable"};
             }
-            frontier = expected->second;
-        } else if (!staged.empty()) {
-            return Error{ErrorCode::ValidationError,
-                         "authenticated peer frontier commitment is unavailable"};
-        }
-        // Validate against durable history, not a snapshot: a concurrent session with this
-        // peer may have advanced its writer since the handshake froze this window.
-        auto verdict = service.validateHistoryExtension(handshake.peerNodeId, staged, frontier);
-        if (!verdict) {
-            return verdict.error(); // Local or racy: abort this session and retry next cycle.
-        }
-        if (verdict.value()) {
-            // quarantineWriter logs the quarantine with the local counters; add the session's.
-            // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-            const auto reason = verdict.value()->reason +
-                                " (p2p session frontier=" + std::to_string(expectedCounter) +
-                                " staged=" + std::to_string(staged.size()) + ")";
-            auto quarantined = service.quarantineWriter(handshake.peerNodeId, localNodeId, reason);
-            if (!quarantined) {
-                return quarantined.error();
+            // Validate against durable history, not a snapshot: a concurrent session with this
+            // peer may have advanced its writer since the handshake froze this window.
+            auto verdict = service.validateHistoryExtension(handshake.peerNodeId, staged, frontier);
+            if (!verdict) {
+                return verdict.error(); // Local or racy: abort this session and retry next cycle.
             }
-            // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-            return Error{verdict.value()->code, verdict.value()->reason};
+            if (verdict.value()) {
+                // quarantineWriter logs the quarantine with the local counters; add the session's.
+                // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+                const auto reason = verdict.value()->reason +
+                                    " (p2p session frontier=" + std::to_string(expectedCounter) +
+                                    " staged=" + std::to_string(staged.size()) + ")";
+                auto quarantined =
+                    service.quarantineWriter(handshake.peerNodeId, localNodeId, reason);
+                if (!quarantined) {
+                    return quarantined.error();
+                }
+                // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+                return Error{verdict.value()->code, verdict.value()->reason};
+            }
+        } else {
+            std::map<memory_sync::NodeId, std::vector<memory_sync::MemoryDelta>> byOrigin;
+            for (const auto& delta : staged) {
+                byOrigin[delta.record.origin].push_back(delta);
+            }
+            const auto validateWriterWindow =
+                [&](const memory_sync::NodeId& writerId,
+                    const std::vector<memory_sync::MemoryDelta>& writerDeltas,
+                    bool requireCommitment) -> Result<void> {
+                const auto expected = handshake.peerCommitments.find(writerId);
+                const auto expectedCounter = handshake.peerVersion.get(writerId);
+                memory_sync::WriterHistoryCommitment frontier;
+                if (expectedCounter != 0) {
+                    if (expected == handshake.peerCommitments.end() ||
+                        expected->second.counter != expectedCounter) {
+                        if (requireCommitment) {
+                            return Error{ErrorCode::ValidationError,
+                                         "authenticated peer frontier commitment is unavailable"};
+                        }
+                        return {};
+                    }
+                    frontier = expected->second;
+                } else if (!writerDeltas.empty()) {
+                    if (requireCommitment) {
+                        return Error{ErrorCode::ValidationError,
+                                     "authenticated peer frontier commitment is unavailable"};
+                    }
+                    return {};
+                }
+                auto verdict = service.validateHistoryExtension(writerId, writerDeltas, frontier);
+                if (!verdict) {
+                    return verdict.error();
+                }
+                if (verdict.value()) {
+                    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+                    const auto reason = verdict.value()->reason + " (p2p session frontier=" +
+                                        std::to_string(expectedCounter) +
+                                        " staged=" + std::to_string(writerDeltas.size()) + ")";
+                    auto quarantined = service.quarantineWriter(writerId, localNodeId, reason);
+                    if (!quarantined) {
+                        return quarantined.error();
+                    }
+                    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+                    return Error{verdict.value()->code, verdict.value()->reason};
+                }
+                return {};
+            };
+
+            const auto peerIt = byOrigin.find(handshake.peerNodeId);
+            const std::vector<memory_sync::MemoryDelta> emptyDeltas;
+            if (auto checked = validateWriterWindow(
+                    handshake.peerNodeId, peerIt == byOrigin.end() ? emptyDeltas : peerIt->second,
+                    /*requireCommitment=*/true);
+                !checked) {
+                return checked.error();
+            }
+            for (const auto& [writerId, writerDeltas] : byOrigin) {
+                if (writerId == handshake.peerNodeId) {
+                    continue;
+                }
+                if (auto checked = validateWriterWindow(writerId, writerDeltas,
+                                                        /*requireCommitment=*/false);
+                    !checked) {
+                    return checked.error();
+                }
+            }
         }
         if (staged.empty()) {
             memory_sync::DeltaApplyResult emptyAck;
@@ -829,7 +914,6 @@ Result<DeltaExchangeStats> runDeltaExchange(FrameSource& frames, const std::stri
         return fail(
             Error{ErrorCode::InvalidData, "p2p delta exchange rejected forked peer history"});
     }
-    const auto localWriterCounter = handshake.localVersion.get(localNodeId);
     DeltaExchangeStats total;
     if (role == ExchangeRole::Initiator) {
         auto bootstrapSent = sendBootstrapPhase(frames, localNodeId, service, handshake, options);
@@ -838,7 +922,7 @@ Result<DeltaExchangeStats> runDeltaExchange(FrameSource& frames, const std::stri
         }
         total = combine(total, bootstrapSent.value().stats);
         auto sent = sendAll(frames, localNodeId, service, bootstrapSent.value().peerVersion,
-                            localWriterCounter, options);
+                            handshake.localVersion, options);
         if (!sent) {
             return fail(sent.error());
         }
@@ -871,7 +955,7 @@ Result<DeltaExchangeStats> runDeltaExchange(FrameSource& frames, const std::stri
     }
     total = combine(total, bootstrapSent.value().stats);
     auto sent = sendAll(frames, localNodeId, service, bootstrapSent.value().peerVersion,
-                        localWriterCounter, options);
+                        handshake.localVersion, options);
     if (!sent) {
         return fail(sent.error());
     }
