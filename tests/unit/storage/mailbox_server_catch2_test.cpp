@@ -555,3 +555,134 @@ TEST_CASE("MailboxHttpServer loopback HTTP/1.1 PUT/HEAD/GET/304 round-trip",
 
     std::filesystem::remove_all(tmpDir, ec);
 }
+
+TEST_CASE("MailboxService rejects duplicate capability token hashes on registration and rotation",
+          "[storage][mailbox]") {
+    auto backend = std::make_shared<InMemoryBackend>();
+    MailboxService service(backend);
+
+    // Registration rejects owner == writer, owner == reader, writer == reader.
+    auto dupOW = service.registerMailbox(makeDefaultConfig("dup-ow", "r-tok", "same", "same"));
+    REQUIRE_FALSE(dupOW.has_value());
+    CHECK(dupOW.error().code == ErrorCode::InvalidArgument);
+
+    auto dupOR = service.registerMailbox(makeDefaultConfig("dup-or", "same", "w-tok", "same"));
+    REQUIRE_FALSE(dupOR.has_value());
+    CHECK(dupOR.error().code == ErrorCode::InvalidArgument);
+
+    auto dupWR = service.registerMailbox(makeDefaultConfig("dup-wr", "same", "same", "o-tok"));
+    REQUIRE_FALSE(dupWR.has_value());
+    CHECK(dupWR.error().code == ErrorCode::InvalidArgument);
+
+    // Register with distinct tokens, then verify rotation also rejects collisions.
+    REQUIRE(service.registerMailbox(makeDefaultConfig("mbox-dup", "r-tok", "w-tok", "o-tok"))
+                .has_value());
+
+    const nlohmann::json collideOwner = {
+        {"readTokenSha256", MailboxService::hashToken("o-tok")},
+    };
+    auto r1 = service.handleRequest(
+        makeReq("POST", "/mbox-dup/_rotate", "o-tok", bytesOf(collideOwner.dump())));
+    CHECK(r1.statusCode == 400);
+
+    const nlohmann::json collideWriter = {
+        {"readTokenSha256", MailboxService::hashToken("w-tok")},
+    };
+    auto r2 = service.handleRequest(
+        makeReq("POST", "/mbox-dup/_rotate", "o-tok", bytesOf(collideWriter.dump())));
+    CHECK(r2.statusCode == 400);
+
+    const nlohmann::json collideBatch = {
+        {"readTokenSha256", MailboxService::hashToken("new-same")},
+        {"writeTokenSha256", MailboxService::hashToken("new-same")},
+    };
+    auto r3 = service.handleRequest(
+        makeReq("POST", "/mbox-dup/_rotate", "o-tok", bytesOf(collideBatch.dump())));
+    CHECK(r3.statusCode == 400);
+
+    // Original tokens remain valid and role-separated after failed rotations.
+    CHECK(
+        service.handleRequest(makeReq("PUT", "/mbox-dup/head", "r-tok", bytesOf("x"))).statusCode ==
+        403);
+    CHECK(service.handleRequest(makeReq("PUT", "/mbox-dup/head", "w-tok", bytesOf("ok")))
+              .statusCode == 200);
+}
+
+TEST_CASE("MailboxHttpServer rejects Transfer-Encoding chunked, oversized headers, and restarts",
+          "[storage][mailbox][network]") {
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto service = std::make_shared<MailboxService>(backend);
+    REQUIRE(service->registerMailbox(makeDefaultConfig("mbox-http", "r-tok", "w-tok", "o-tok"))
+                .has_value());
+
+    MailboxHttpServerConfig serverCfg;
+    serverCfg.bindAddress = "127.0.0.1";
+    serverCfg.port = 0;
+    serverCfg.maxHeaderBytes = 256;
+    MailboxHttpServer server(service, serverCfg);
+    REQUIRE(server.start().has_value());
+    REQUIRE(server.isRunning());
+
+    auto sendRaw = [](std::uint16_t port, const std::string& rawRequest) {
+        using tcp = boost::asio::ip::tcp;
+        boost::asio::io_context ioc;
+        tcp::socket socket(ioc);
+        socket.connect(tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), port));
+        boost::system::error_code writeEc;
+        boost::asio::write(socket, boost::asio::buffer(rawRequest), writeEc);
+
+        std::string rawResp;
+        boost::system::error_code readEc;
+        std::array<char, 4096> buf{};
+        for (;;) {
+            const std::size_t n = socket.read_some(boost::asio::buffer(buf), readEc);
+            if (n > 0) {
+                rawResp.append(buf.data(), n);
+            }
+            if (readEc == boost::asio::error::eof || readEc) {
+                break;
+            }
+        }
+        return rawResp;
+    };
+
+    const std::uint16_t port1 = server.port();
+    REQUIRE(port1 != 0);
+
+    // 1. Transfer-Encoding: chunked is rejected with 501 Not Implemented and stores nothing.
+    const std::string chunkedReq = "PUT /mbox-http/head HTTP/1.1\r\n"
+                                   "Host: 127.0.0.1\r\n"
+                                   "Authorization: Bearer w-tok\r\n"
+                                   "Transfer-Encoding: chunked\r\n"
+                                   "\r\n"
+                                   "4\r\ndata\r\n0\r\n\r\n";
+    const std::string chunkedResp = sendRaw(port1, chunkedReq);
+    CHECK(chunkedResp.starts_with("HTTP/1.1 501 "));
+    CHECK_FALSE(backend->exists("mbox-http/head").value());
+
+    // 2. Oversized header without CRLFCRLF is bounded and rejected with 431.
+    const std::string oversizedHdr =
+        "GET /mbox-http/head HTTP/1.1\r\nX-Pad: " + std::string(512, 'A');
+    const std::string hdrResp = sendRaw(port1, oversizedHdr);
+    CHECK(hdrResp.starts_with("HTTP/1.1 431 "));
+
+    // 3. Deterministic stop() -> start() restart succeeds and serves requests.
+    server.stop();
+    CHECK_FALSE(server.isRunning());
+
+    REQUIRE(server.start().has_value());
+    REQUIRE(server.isRunning());
+    const std::uint16_t port2 = server.port();
+    REQUIRE(port2 != 0);
+
+    auto putReply = sendLoopbackHttpRequest(port2, "PUT", "/mbox-http/head",
+                                            {{"Authorization", "Bearer w-tok"}}, "after-restart");
+    CHECK(putReply.statusCode == 200);
+    auto getReply = sendLoopbackHttpRequest(port2, "GET", "/mbox-http/head",
+                                            {{"Authorization", "Bearer r-tok"}});
+    CHECK(getReply.statusCode == 200);
+    CHECK(getReply.body == "after-restart");
+
+    server.stop();
+    CHECK_FALSE(server.isRunning());
+}
