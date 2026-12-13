@@ -257,6 +257,68 @@ bool verifyEd25519(EVP_PKEY* publicKey, std::string_view payload, std::string_vi
                             payload.size()) == 1;
 }
 
+bool isValidUtf8(std::string_view input) noexcept {
+    std::size_t i = 0;
+    const std::size_t n = input.size();
+    while (i < n) {
+        const auto c0 = static_cast<unsigned char>(input[i]);
+        if (c0 < 0x80) {
+            ++i;
+            continue;
+        }
+        if ((c0 & 0xE0) == 0xC0) {
+            if (i + 1 >= n || c0 < 0xC2) {
+                return false;
+            }
+            const auto c1 = static_cast<unsigned char>(input[i + 1]);
+            if ((c1 & 0xC0) != 0x80) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if ((c0 & 0xF0) == 0xE0) {
+            if (i + 2 >= n) {
+                return false;
+            }
+            const auto c1 = static_cast<unsigned char>(input[i + 1]);
+            const auto c2 = static_cast<unsigned char>(input[i + 2]);
+            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) {
+                return false;
+            }
+            if (c0 == 0xE0 && c1 < 0xA0) {
+                return false;
+            }
+            if (c0 == 0xED && c1 >= 0xA0) {
+                return false; // UTF-16 surrogate halves are invalid UTF-8
+            }
+            i += 3;
+            continue;
+        }
+        if ((c0 & 0xF8) == 0xF0) {
+            if (i + 3 >= n || c0 > 0xF4) {
+                return false;
+            }
+            const auto c1 = static_cast<unsigned char>(input[i + 1]);
+            const auto c2 = static_cast<unsigned char>(input[i + 2]);
+            const auto c3 = static_cast<unsigned char>(input[i + 3]);
+            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) {
+                return false;
+            }
+            if (c0 == 0xF0 && c1 < 0x90) {
+                return false;
+            }
+            if (c0 == 0xF4 && c1 > 0x8F) {
+                return false;
+            }
+            i += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 std::string SyncInviteToken::canonicalPayload() const {
@@ -265,13 +327,17 @@ std::string SyncInviteToken::canonicalPayload() const {
     return nlohmann::json::array({"yams-sync-invite-v1", version, corpusId, epoch,
                                   std::string(syncRoleToString(role)), inviterNodeId, inviterPubKey,
                                   expiresAtUnixSec, nonceHex})
-        .dump();
+        .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 Result<std::string> SyncInviteToken::toTokenString() const {
     if (version != kCurrentVersion || corpusId.empty() || epoch == 0 || inviterNodeId.empty() ||
         inviterPubKey.empty() || expiresAtUnixSec <= 0 || signatureHex.size() != 128) {
         return Error{ErrorCode::InvalidArgument, "invite token is incomplete"};
+    }
+    if (!isValidUtf8(corpusId) || !isValidUtf8(inviterNodeId) || !isValidUtf8(inviterPubKey) ||
+        !isValidUtf8(signatureHex)) {
+        return Error{ErrorCode::InvalidArgument, "invite token contains invalid UTF-8"};
     }
     const std::string nonceHex =
         hexEncode(std::span<const unsigned char>(nonce.data(), nonce.size()));
@@ -286,7 +352,7 @@ Result<std::string> SyncInviteToken::toTokenString() const {
         {"nonce", nonceHex},
         {"sig", signatureHex},
     };
-    const std::string dumped = wire.dump();
+    const std::string dumped = wire.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     if (dumped.size() > kMaxTokenBytes) {
         return Error{ErrorCode::InvalidArgument, "invite token exceeds size limit"};
     }
@@ -344,6 +410,10 @@ bool SyncInviteToken::verifySignature() const noexcept {
             inviterPubKey.empty() || expiresAtUnixSec <= 0) {
             return false;
         }
+        if (!isValidUtf8(corpusId) || !isValidUtf8(inviterNodeId) || !isValidUtf8(inviterPubKey) ||
+            !isValidUtf8(signatureHex)) {
+            return false;
+        }
         const auto pubKey = readPublicKey(inviterPubKey);
         if (!pubKey) {
             return false;
@@ -358,6 +428,10 @@ Result<std::string> deriveConfirmationCode(const SyncInviteToken& token,
                                            std::string_view joinerPubKeyPem) {
     if (token.corpusId.empty() || token.epoch == 0 || token.inviterNodeId.empty()) {
         return Error{ErrorCode::InvalidArgument, "invite token is incomplete for SAS derivation"};
+    }
+    if (!isValidUtf8(token.corpusId) || !isValidUtf8(token.inviterNodeId) ||
+        !isValidUtf8(token.inviterPubKey) || !isValidUtf8(joinerPubKeyPem)) {
+        return Error{ErrorCode::InvalidArgument, "invite token contains invalid UTF-8"};
     }
     const auto inviterKey = readPublicKey(token.inviterPubKey);
     const auto joinerKey = readPublicKey(joinerPubKeyPem);
@@ -377,7 +451,7 @@ Result<std::string> deriveConfirmationCode(const SyncInviteToken& token,
              std::string(syncRoleToString(token.role)), token.inviterNodeId, hexEncode(*inviterRaw),
              hexEncode(std::span<const unsigned char>(token.nonce.data(), token.nonce.size())),
              hexEncode(*joinerRaw)})
-            .dump();
+            .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 
     std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
     unsigned int digestLen = 0;
@@ -448,6 +522,11 @@ Result<SyncInviteToken> InviteRegistry::issue(const NodeId& inviterNodeId,
     if (!privRawPub || !pubRaw || *privRawPub != *pubRaw) {
         return Error{ErrorCode::InvalidArgument,
                      "inviter private key does not match inviter public key"};
+    }
+
+    if (!isValidUtf8(corpusId_) || !isValidUtf8(inviterNodeId)) {
+        return Error{ErrorCode::InvalidArgument,
+                     "invite corpus or inviter ID contains invalid UTF-8"};
     }
 
     SyncInviteToken token;
