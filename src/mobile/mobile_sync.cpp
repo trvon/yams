@@ -7,6 +7,10 @@
 #include <yams/crypto/hasher.h>
 
 #include <nlohmann/json.hpp>
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/rand.h>
 
 #include <algorithm>
 #include <array>
@@ -16,8 +20,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <optional>
-#include <random>
 #include <set>
 #include <span>
 #include <string>
@@ -67,17 +71,143 @@ std::string toLowerHex(std::string_view text) {
     return out;
 }
 
-std::array<std::uint8_t, 16> generateRandomBytes16() {
+Result<std::array<std::uint8_t, 16>> generateRandomBytes16() {
     std::array<std::uint8_t, 16> bytes{};
-    std::random_device rd;
-    for (std::size_t i = 0; i < bytes.size(); i += 4U) {
-        const std::uint32_t v = rd();
-        bytes[i] = static_cast<std::uint8_t>((v >> 24U) & 0xFFU);
-        bytes[i + 1U] = static_cast<std::uint8_t>((v >> 16U) & 0xFFU);
-        bytes[i + 2U] = static_cast<std::uint8_t>((v >> 8U) & 0xFFU);
-        bytes[i + 3U] = static_cast<std::uint8_t>(v & 0xFFU);
+    if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) {
+        return Error{ErrorCode::InternalError, "cryptographic RNG failed to generate entropy"};
     }
     return bytes;
+}
+
+using EvpPkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+using EvpPkeyCtxPtr = std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)>;
+using EvpMdCtxPtr = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
+
+Result<std::pair<std::string, std::string>> generateEd25519KeyPair() {
+    EvpPkeyCtxPtr ctx(EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr), &EVP_PKEY_CTX_free);
+    if (!ctx || EVP_PKEY_keygen_init(ctx.get()) <= 0) {
+        return Error{ErrorCode::InternalError, "failed to initialize Ed25519 keygen"};
+    }
+    EVP_PKEY* rawKey = nullptr;
+    if (EVP_PKEY_keygen(ctx.get(), &rawKey) <= 0 || !rawKey) {
+        return Error{ErrorCode::InternalError, "failed to generate Ed25519 key pair"};
+    }
+    EvpPkeyPtr key(rawKey, &EVP_PKEY_free);
+
+    BioPtr privBio(BIO_new(BIO_s_mem()), &BIO_free);
+    BioPtr pubBio(BIO_new(BIO_s_mem()), &BIO_free);
+    if (!privBio || !pubBio ||
+        PEM_write_bio_PrivateKey(privBio.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr) !=
+            1 ||
+        PEM_write_bio_PUBKEY(pubBio.get(), key.get()) != 1) {
+        return Error{ErrorCode::InternalError, "failed to serialize Ed25519 key pair"};
+    }
+
+    char* privData = nullptr;
+    const long privLen = BIO_get_mem_data(privBio.get(), &privData);
+    char* pubData = nullptr;
+    const long pubLen = BIO_get_mem_data(pubBio.get(), &pubData);
+    if (privLen <= 0 || pubLen <= 0 || !privData || !pubData) {
+        return Error{ErrorCode::InternalError, "failed to read serialized Ed25519 PEM"};
+    }
+    return std::pair<std::string, std::string>{
+        std::string(privData, static_cast<std::size_t>(privLen)),
+        std::string(pubData, static_cast<std::size_t>(pubLen)),
+    };
+}
+
+EvpPkeyPtr loadPrivateKeyPem(std::string_view pem) {
+    BioPtr bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())), &BIO_free);
+    if (!bio) {
+        return {nullptr, &EVP_PKEY_free};
+    }
+    EVP_PKEY* raw = PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr);
+    if (!raw || EVP_PKEY_base_id(raw) != EVP_PKEY_ED25519) {
+        if (raw) {
+            EVP_PKEY_free(raw);
+        }
+        return {nullptr, &EVP_PKEY_free};
+    }
+    return {raw, &EVP_PKEY_free};
+}
+
+EvpPkeyPtr loadPublicKeyPem(std::string_view pem) {
+    BioPtr bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())), &BIO_free);
+    if (!bio) {
+        return {nullptr, &EVP_PKEY_free};
+    }
+    EVP_PKEY* raw = PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr);
+    if (!raw || EVP_PKEY_base_id(raw) != EVP_PKEY_ED25519) {
+        if (raw) {
+            EVP_PKEY_free(raw);
+        }
+        return {nullptr, &EVP_PKEY_free};
+    }
+    return {raw, &EVP_PKEY_free};
+}
+
+Result<std::string> signEd25519Hex(std::string_view privateKeyPem, std::string_view payload) {
+    auto key = loadPrivateKeyPem(privateKeyPem);
+    if (!key) {
+        return Error{ErrorCode::InvalidState, "local Ed25519 private key is invalid"};
+    }
+    EvpMdCtxPtr mdCtx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    if (!mdCtx || EVP_DigestSignInit(mdCtx.get(), nullptr, nullptr, nullptr, key.get()) != 1) {
+        return Error{ErrorCode::InternalError, "failed to initialize Ed25519 signing"};
+    }
+    std::array<std::uint8_t, 64> sig{};
+    std::size_t sigLen = sig.size();
+    if (EVP_DigestSign(mdCtx.get(), sig.data(), &sigLen,
+                       reinterpret_cast<const unsigned char*>(payload.data()),
+                       payload.size()) != 1 ||
+        sigLen != sig.size()) {
+        return Error{ErrorCode::InternalError, "Ed25519 signing failed"};
+    }
+    return hexEncode(sig);
+}
+
+bool verifyEd25519Hex(std::string_view publicKeyPem, std::string_view payload,
+                      std::string_view sigHex) {
+    if (!isValidHex(sigHex, 128U)) {
+        return false;
+    }
+    auto key = loadPublicKeyPem(publicKeyPem);
+    if (!key) {
+        return false;
+    }
+    auto nibble = [](char c) -> std::uint8_t {
+        if (c >= '0' && c <= '9') {
+            return static_cast<std::uint8_t>(c - '0');
+        }
+        if (c >= 'a' && c <= 'f') {
+            return static_cast<std::uint8_t>(10 + (c - 'a'));
+        }
+        return static_cast<std::uint8_t>(10 + (c - 'A'));
+    };
+    std::array<std::uint8_t, 64> sig{};
+    for (std::size_t i = 0; i < sig.size(); ++i) {
+        sig[i] =
+            static_cast<std::uint8_t>((nibble(sigHex[i * 2U]) << 4U) | nibble(sigHex[i * 2U + 1U]));
+    }
+    EvpMdCtxPtr mdCtx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    if (!mdCtx || EVP_DigestVerifyInit(mdCtx.get(), nullptr, nullptr, nullptr, key.get()) != 1) {
+        return false;
+    }
+    return EVP_DigestVerify(mdCtx.get(), sig.data(), sig.size(),
+                            reinterpret_cast<const unsigned char*>(payload.data()),
+                            payload.size()) == 1;
+}
+
+std::string canonicalInviteSignPayload(std::string_view corpusId, std::uint64_t epoch,
+                                       std::string_view role, std::string_view inviterNodeId,
+                                       std::string_view inviterPubKey, std::string_view nonceHex,
+                                       std::int64_t expiresAtUnixSec, std::string_view host,
+                                       std::uint16_t port, std::string_view mailboxUrl) {
+    return nlohmann::json::array({"yams-sync-invite-v1", corpusId, epoch, role, inviterNodeId,
+                                  inviterPubKey, nonceHex, expiresAtUnixSec, host, port,
+                                  mailboxUrl})
+        .dump();
 }
 
 std::string sha256Hex(std::string_view input) {
@@ -260,6 +390,7 @@ std::string deriveSasCode(const std::string& corpusId, std::uint64_t epoch, cons
 
 struct PeerRecord {
     std::string nodeId;
+    std::string publicKeyPem;
     std::string role = "writer";
     std::string host;
     std::uint16_t port = kDefaultPort;
@@ -286,7 +417,8 @@ struct PersistedSyncState {
     std::uint64_t epoch = 1;
     std::string localNodeId;
     std::string localRole = "writer";
-    std::string localSecretHex;
+    std::string localPrivateKeyPem;
+    std::string localPublicKeyPem;
     bool onDeviceOnly = false;
     std::uint64_t pendingDeltas = 0;
     std::int64_t lastSyncUnixSec = 0;
@@ -298,6 +430,7 @@ struct PersistedSyncState {
 nlohmann::json peerToJson(const PeerRecord& peer) {
     return nlohmann::json{
         {"nodeId", peer.nodeId},
+        {"publicKeyPem", peer.publicKeyPem},
         {"role", peer.role},
         {"host", peer.host},
         {"port", peer.port},
@@ -345,7 +478,8 @@ nlohmann::json stateToJson(const PersistedSyncState& state) {
         {"epoch", state.epoch},
         {"localNodeId", state.localNodeId},
         {"localRole", state.localRole},
-        {"localSecretHex", state.localSecretHex},
+        {"localPrivateKeyPem", state.localPrivateKeyPem},
+        {"localPublicKeyPem", state.localPublicKeyPem},
         {"onDeviceOnly", state.onDeviceOnly},
         {"pendingDeltas", state.pendingDeltas},
         {"lastSyncUnixSec", state.lastSyncUnixSec},
@@ -373,6 +507,12 @@ Result<void> saveState(const std::filesystem::path& path, const PersistedSyncSta
         }
     }
 
+#ifdef _WIN32
+    if (std::filesystem::exists(path, ec) && !ec) {
+        std::filesystem::remove(path, ec);
+    }
+    ec.clear();
+#endif
     std::filesystem::rename(tmpPath, path, ec);
     if (ec) {
         std::filesystem::remove(tmpPath, ec);
@@ -401,7 +541,8 @@ Result<PersistedSyncState> loadOrInitState(const std::filesystem::path& path) {
         state.epoch = parsed.value("epoch", std::uint64_t{1});
         state.localNodeId = parsed.value("localNodeId", std::string{});
         state.localRole = parsed.value("localRole", std::string("writer"));
-        state.localSecretHex = parsed.value("localSecretHex", std::string{});
+        state.localPrivateKeyPem = parsed.value("localPrivateKeyPem", std::string{});
+        state.localPublicKeyPem = parsed.value("localPublicKeyPem", std::string{});
         state.onDeviceOnly = parsed.value("onDeviceOnly", false);
         state.pendingDeltas = parsed.value("pendingDeltas", std::uint64_t{0});
         state.lastSyncUnixSec = parsed.value("lastSyncUnixSec", std::int64_t{0});
@@ -417,6 +558,7 @@ Result<PersistedSyncState> loadOrInitState(const std::filesystem::path& path) {
                 }
                 PeerRecord peer;
                 peer.nodeId = entry.value("nodeId", std::string{});
+                peer.publicKeyPem = entry.value("publicKeyPem", std::string{});
                 if (peer.nodeId.empty()) {
                     continue;
                 }
@@ -465,13 +607,23 @@ Result<PersistedSyncState> loadOrInitState(const std::filesystem::path& path) {
     }
 
     if (state.localNodeId.empty()) {
-        const auto rnd = generateRandomBytes16();
-        state.localNodeId = "node-" + hexEncode(std::span<const std::uint8_t>(rnd.data(), 8U));
+        auto rnd = generateRandomBytes16();
+        if (!rnd) {
+            return rnd.error();
+        }
+        state.localNodeId =
+            "node-" + hexEncode(std::span<const std::uint8_t>(rnd.value().data(), 8U));
         needsSave = true;
     }
-    if (state.localSecretHex.empty()) {
-        const auto secret = generateRandomBytes16();
-        state.localSecretHex = hexEncode(secret);
+    if (state.localPrivateKeyPem.empty() || state.localPublicKeyPem.empty() ||
+        !loadPrivateKeyPem(state.localPrivateKeyPem) ||
+        !loadPublicKeyPem(state.localPublicKeyPem)) {
+        auto kp = generateEd25519KeyPair();
+        if (!kp) {
+            return kp.error();
+        }
+        state.localPrivateKeyPem = std::move(kp.value().first);
+        state.localPublicKeyPem = std::move(kp.value().second);
         needsSave = true;
     }
 
@@ -491,6 +643,7 @@ struct ParsedInviteUri {
     std::uint64_t epoch = 0;
     std::string role;
     std::string peerNodeId;
+    std::string inviterPubKey;
     std::string nonceHex;
     std::int64_t expiresAtUnixSec = 0;
     std::string token;
@@ -665,6 +818,8 @@ Result<ParsedInviteUri> parseInviteUri(std::string_view uri) {
     if (tokenJson.is_discarded() || !tokenJson.is_object()) {
         return Error{ErrorCode::InvalidArgument, "invite token payload is not valid JSON"};
     }
+    const std::string inviterPubKey = tokenJson.value("inviterPubKey", std::string{});
+    const std::string sigHex = tokenJson.value("sig", std::string{});
     if (tokenJson.value("v", 0) != kProtocolVersion ||
         tokenJson.value("corpusId", std::string{}) != parsed.corpusId ||
         tokenJson.value("epoch", std::uint64_t{0}) != parsed.epoch ||
@@ -672,10 +827,18 @@ Result<ParsedInviteUri> parseInviteUri(std::string_view uri) {
         tokenJson.value("inviterNodeId", std::string{}) != parsed.peerNodeId ||
         toLowerHex(tokenJson.value("nonceHex", std::string{})) != parsed.nonceHex ||
         tokenJson.value("expiresAtUnixSec", std::int64_t{0}) != parsed.expiresAtUnixSec ||
-        !isValidHex(tokenJson.value("sig", std::string{}), 64U)) {
+        inviterPubKey.empty()) {
         return Error{ErrorCode::InvalidArgument,
                      "invite token payload does not match URI parameters"};
     }
+    const std::string signInput = canonicalInviteSignPayload(
+        parsed.corpusId, parsed.epoch, parsed.role, parsed.peerNodeId, inviterPubKey,
+        parsed.nonceHex, parsed.expiresAtUnixSec, parsed.host, parsed.port, parsed.mailboxUrl);
+    if (!verifyEd25519Hex(inviterPubKey, signInput, sigHex)) {
+        return Error{ErrorCode::InvalidArgument,
+                     "invite token Ed25519 signature verification failed"};
+    }
+    parsed.inviterPubKey = inviterPubKey;
 
     return parsed;
 }
@@ -799,16 +962,21 @@ Result<std::string> MobileSyncStore::generateInviteJson(std::string_view request
         epoch = static_cast<std::uint64_t>(epochVal);
     }
 
-    const auto nonceBytes = generateRandomBytes16();
-    const std::string nonceHex = hexEncode(nonceBytes);
+    auto nonceBytesRes = generateRandomBytes16();
+    if (!nonceBytesRes) {
+        return nonceBytesRes.error();
+    }
+    const std::string nonceHex = hexEncode(nonceBytesRes.value());
     const std::int64_t expiresAtUnixSec = nowUnixSec() + ttlSec;
 
-    const std::string signInput =
-        nlohmann::json::array({"yams-sync-invite-v1", state.localSecretHex, corpusId, epoch, role,
-                               state.localNodeId, nonceHex, expiresAtUnixSec, host, port,
-                               mailboxUrl})
-            .dump();
-    const std::string sigHex = sha256Hex(signInput);
+    const std::string signInput = canonicalInviteSignPayload(
+        corpusId, epoch, role, state.localNodeId, state.localPublicKeyPem, nonceHex,
+        expiresAtUnixSec, host, port, mailboxUrl);
+    auto sigHexRes = signEd25519Hex(state.localPrivateKeyPem, signInput);
+    if (!sigHexRes) {
+        return sigHexRes.error();
+    }
+    const std::string& sigHex = sigHexRes.value();
 
     const nlohmann::json tokenObj{
         {"v", kProtocolVersion},
@@ -816,6 +984,7 @@ Result<std::string> MobileSyncStore::generateInviteJson(std::string_view request
         {"epoch", epoch},
         {"role", role},
         {"inviterNodeId", state.localNodeId},
+        {"inviterPubKey", state.localPublicKeyPem},
         {"nonceHex", nonceHex},
         {"expiresAtUnixSec", expiresAtUnixSec},
         {"sig", sigHex},
@@ -906,21 +1075,30 @@ Result<std::string> MobileSyncStore::acceptInviteJson(std::string_view requestJs
 
     const std::string sasCode =
         deriveSasCode(parsed.corpusId, parsed.epoch, parsed.role, parsed.peerNodeId,
-                      parsed.nonceHex, state.localNodeId);
+                      parsed.nonceHex + "|" + parsed.inviterPubKey,
+                      state.localNodeId + "|" + state.localPublicKeyPem);
 
     const bool shouldConfirm = confirmOpt.has_value() ? *confirmOpt : confirmedSasOpt.has_value();
 
     bool enrolled = false;
     if (shouldConfirm) {
-        if (confirmedSasOpt.has_value() && *confirmedSasOpt != sasCode) {
-            return Error{ErrorCode::InvalidArgument, "SAS confirmation code mismatch"};
+        if (!confirmedSasOpt.has_value() || *confirmedSasOpt != sasCode) {
+            return Error{ErrorCode::InvalidArgument,
+                         "matching confirmedSas is required to enroll peer"};
         }
+        // Per-device single-use replay check; cross-device single-use enforcement requires
+        // validating the nonce against the inviter's InviteRegistry during handshake.
         if (state.usedNonces.contains(parsed.nonceHex)) {
             return Error{ErrorCode::InvalidArgument, "invite nonce has already been used"};
+        }
+        if (auto it = state.issuedInvites.find(parsed.nonceHex);
+            it != state.issuedInvites.end() && it->second.used) {
+            return Error{ErrorCode::InvalidArgument, "invite nonce has already been consumed"};
         }
 
         PeerRecord peer;
         peer.nodeId = parsed.peerNodeId;
+        peer.publicKeyPem = parsed.inviterPubKey;
         peer.role = parsed.role;
         peer.host = parsed.host;
         peer.port = parsed.port;
@@ -993,8 +1171,13 @@ Result<std::string> MobileSyncStore::revokePeerJson(std::string_view requestJson
         return Error{ErrorCode::NotFound, "peer not found: " + nodeId};
     }
 
-    it->second.revoked = true;
-    it->second.revokedAfterCounter = revokedAfterCounter;
+    if (it->second.revoked) {
+        it->second.revokedAfterCounter =
+            std::min(it->second.revokedAfterCounter, revokedAfterCounter);
+    } else {
+        it->second.revoked = true;
+        it->second.revokedAfterCounter = revokedAfterCounter;
+    }
 
     if (auto saved = saveState(statePath_, state); !saved) {
         return saved.error();
@@ -1003,7 +1186,7 @@ Result<std::string> MobileSyncStore::revokePeerJson(std::string_view requestJson
     nlohmann::json out{
         {"revoked", true},
         {"nodeId", nodeId},
-        {"revokedAfterCounter", revokedAfterCounter},
+        {"revokedAfterCounter", it->second.revokedAfterCounter},
     };
     return out.dump();
 }
@@ -1065,14 +1248,13 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
 
     const std::int64_t syncedAtUnixSec = nowUnixSec();
     if (!dryRun) {
-        state.lastSyncUnixSec = syncedAtUnixSec;
-        if (auto saved = saveState(statePath_, state); !saved) {
-            return saved.error();
-        }
+        return Error{ErrorCode::NotSupported,
+                     "live mobile sync transport is not wired in embedded mode; use dryRun:true"};
     }
 
     nlohmann::json out{
-        {"triggered", true},
+        {"triggered", false},
+        {"dryRun", true},
         {"mode", mode},
         {"peerCount", peerCount},
         {"syncedAtUnixSec", syncedAtUnixSec},

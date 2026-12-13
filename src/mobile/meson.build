@@ -19,6 +19,7 @@ mobile_deps = [
   dependency('yams_chunking'),
   dependency('yams_crypto'),
   dependency('yams_daemon'),
+  dependency('openssl', modules: ['crypto']),
   boost_dep,
   dependency('nlohmann_json'),
   dependency('sqlite3'),

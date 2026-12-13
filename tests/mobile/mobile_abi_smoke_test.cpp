@@ -1981,12 +1981,25 @@ TEST_CASE("Mobile sync ABI invite, SAS enroll, trigger, revoke, and persistence"
     const auto preview2 = parseAndDestroy(previewView2);
     CHECK(preview2.at("sasCode").get<std::string>() == sasCode);
 
-    // 4. Reject mismatched SAS code.
+    // 4. Reject mismatched SAS code, confirm:true without confirmedSas, and tampered URI.
     const std::string wrongSas = (sasCode == "000000") ? "000001" : "000000";
     const std::string badConfirmReq =
         nlohmann::json{{"uri", uri}, {"confirmedSas", wrongSas}}.dump();
     yams_mobile_string_view badConfirmView{};
     CHECK(yams_mobile_sync_accept_invite(joiner, badConfirmReq.c_str(), &badConfirmView) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+
+    const std::string missingSasConfirmReq = nlohmann::json{{"uri", uri}, {"confirm", true}}.dump();
+    CHECK(yams_mobile_sync_accept_invite(joiner, missingSasConfirmReq.c_str(), &badConfirmView) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+
+    // Tampering with an endpoint/port in the URI invalidates the Ed25519 signature.
+    std::string tamperedUri = uri;
+    const auto portPos = tamperedUri.find(":8443");
+    REQUIRE(portPos != std::string::npos);
+    tamperedUri.replace(portPos, 5, ":9443");
+    const std::string tamperedReq = nlohmann::json{{"uri", tamperedUri}, {"confirm", false}}.dump();
+    CHECK(yams_mobile_sync_accept_invite(joiner, tamperedReq.c_str(), &badConfirmView) ==
           YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
 
     // 5. Confirm invite with matching SAS code -> enrolls peer.
@@ -2012,23 +2025,20 @@ TEST_CASE("Mobile sync ABI invite, SAS enroll, trigger, revoke, and persistence"
     CHECK(enrolledStatus.at("peers")[0].at("role").get<std::string>() == "reader");
     CHECK(enrolledStatus.at("peers")[0].at("revoked").get<bool>() == false);
 
-    // 7. Trigger sync (dryRun then live).
+    // 7. Trigger sync (dryRun reports eligible peer count; live trigger reports UNAVAILABLE
+    // until mobile sync transport is wired).
     yams_mobile_string_view triggerView{};
     REQUIRE(yams_mobile_sync_trigger(joiner, R"({"mode":"auto","dryRun":true})", &triggerView) ==
             YAMS_MOBILE_STATUS_OK);
     const auto dryTrig = parseAndDestroy(triggerView);
-    CHECK(dryTrig.at("triggered").get<bool>() == true);
+    CHECK(dryTrig.at("triggered").get<bool>() == false);
+    CHECK(dryTrig.at("dryRun").get<bool>() == true);
     CHECK(dryTrig.at("mode").get<std::string>() == "auto");
     CHECK(dryTrig.at("peerCount").get<std::uint64_t>() == 1U);
     CHECK(dryTrig.at("syncedAtUnixSec").get<std::int64_t>() > 0);
 
-    REQUIRE(yams_mobile_sync_trigger(joiner, R"({"mode":"mailbox","dryRun":false})",
-                                     &triggerView) == YAMS_MOBILE_STATUS_OK);
-    const auto liveTrig = parseAndDestroy(triggerView);
-    CHECK(liveTrig.at("triggered").get<bool>() == true);
-    CHECK(liveTrig.at("mode").get<std::string>() == "mailbox");
-    CHECK(liveTrig.at("peerCount").get<std::uint64_t>() == 1U);
-    const std::int64_t lastSynced = liveTrig.at("syncedAtUnixSec").get<std::int64_t>();
+    CHECK(yams_mobile_sync_trigger(joiner, R"({"mode":"mailbox","dryRun":false})", &triggerView) ==
+          YAMS_MOBILE_STATUS_UNAVAILABLE);
 
     // 8. Revoke peer with revokedAfterCounter=42.
     const std::string revokeReq =
@@ -2049,7 +2059,7 @@ TEST_CASE("Mobile sync ABI invite, SAS enroll, trigger, revoke, and persistence"
     const auto persistedStatus = parseAndDestroy(statusView);
     CHECK(persistedStatus.at("localNodeId").get<std::string>() == joinerNodeId);
     CHECK(persistedStatus.at("corpusId").get<std::string>() == "corpus-alpha");
-    CHECK(persistedStatus.at("lastSyncUnixSec").get<std::int64_t>() == lastSynced);
+    CHECK(persistedStatus.at("lastSyncUnixSec").get<std::int64_t>() == 0);
     REQUIRE(persistedStatus.at("peers").size() == 1U);
     CHECK(persistedStatus.at("peers")[0].at("nodeId").get<std::string>() == peerNodeId);
     CHECK(persistedStatus.at("peers")[0].at("revoked").get<bool>() == true);
