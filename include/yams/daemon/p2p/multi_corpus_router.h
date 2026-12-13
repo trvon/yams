@@ -23,12 +23,18 @@ enum class SyncFrameKind : std::uint8_t {
     ReadSync = 2,
 };
 
+/// Authenticated role of a peer within a specific corpus, derived from local membership
+/// or trust state rather than from fields in the inbound network envelope.
+enum class PeerCorpusRole : std::uint8_t {
+    Owner = 0,
+    Writer = 1,
+    Reader = 2,
+};
+
 struct InboundSyncEnvelope {
     std::string corpusId;
     std::string senderNodeId;
     SyncFrameKind kind{SyncFrameKind::Write};
-    bool senderIsOwner{false};
-    bool senderIsReader{false};
     std::string payload;
 };
 
@@ -51,6 +57,11 @@ enum class OutboundTombstoneDecision : std::uint8_t {
 class MultiCorpusRouter {
 public:
     using CorpusHandler = std::function<Result<void>(const InboundSyncEnvelope&)>;
+    /// Optional external resolver returning the authenticated role for `(corpusId, senderNodeId)`
+    /// (e.g. backed by RuntimeTrustStore or session-authenticated peer membership).
+    /// Invoked outside the router lock when no per-corpus explicit role is registered.
+    using RoleResolver = std::function<std::optional<PeerCorpusRole>(
+        std::string_view corpusId, std::string_view senderNodeId)>;
 
     MultiCorpusRouter() = default;
     ~MultiCorpusRouter() = default;
@@ -66,8 +77,20 @@ public:
     /// Remove a previously registered corpus route.
     Result<void> unregisterCorpus(std::string_view corpusId);
 
-    /// Route an inbound sync envelope by `corpusId`, enforcing role write gating and
-    /// per-ring tombstone propagation policy before dispatching to the registered handler.
+    /// Authorize `nodeId` with `role` for `corpusId`. Explicit per-corpus roles take precedence
+    /// over any configured fallback `RoleResolver`.
+    Result<void> setPeerRole(std::string_view corpusId, std::string nodeId, PeerCorpusRole role);
+
+    /// Revoke an explicit peer role for `corpusId`.
+    Result<void> removePeerRole(std::string_view corpusId, std::string_view nodeId);
+
+    /// Install or clear an optional fallback role resolver consulted when `senderNodeId` is not
+    /// present in a corpus's explicit peer-role table.
+    void setRoleResolver(RoleResolver resolver);
+
+    /// Route an inbound sync envelope by `corpusId`, enforcing authenticated peer-role gating
+    /// (`allowReaderPeers`, `ownerOnlyWriters`) and per-ring tombstone propagation policy before
+    /// dispatching to the registered handler.
     /// Unknown corpora are rejected with a generic error that never leaks other corpora.
     Result<RouteOutcome> routeInbound(const InboundSyncEnvelope& envelope) const;
 
@@ -88,10 +111,12 @@ private:
     struct CorpusEntry {
         RingPolicy policy;
         CorpusHandler handler;
+        std::map<std::string, PeerCorpusRole, std::less<>> peerRoles;
     };
 
     mutable std::shared_mutex mutex_;
     std::map<std::string, CorpusEntry, std::less<>> entries_;
+    RoleResolver roleResolver_;
 };
 
 } // namespace yams::daemon::p2p

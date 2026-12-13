@@ -80,8 +80,6 @@ TEST_CASE(
         .corpusId = "nonexistent-corpus",
         .senderNodeId = "peer-1",
         .kind = SyncFrameKind::Write,
-        .senderIsOwner = true,
-        .senderIsReader = false,
         .payload = "hello",
     });
     REQUIRE_FALSE(emptyUnknown.has_value());
@@ -125,14 +123,16 @@ TEST_CASE(
     REQUIRE_FALSE(dup.has_value());
     CHECK(dup.error().code == ErrorCode::Conflict);
 
+    REQUIRE(router.setPeerRole("corpus-personal", "node-a", PeerCorpusRole::Writer).has_value());
+    REQUIRE(router.setPeerRole("corpus-shared", "owner-1", PeerCorpusRole::Owner).has_value());
+    REQUIRE(router.setPeerRole("corpus-collab", "node-b", PeerCorpusRole::Writer).has_value());
+
     // Route one write to each corpus and verify strict isolation.
     REQUIRE(router
                 .routeInbound(InboundSyncEnvelope{
                     .corpusId = "corpus-personal",
                     .senderNodeId = "node-a",
                     .kind = SyncFrameKind::Write,
-                    .senderIsOwner = false,
-                    .senderIsReader = false,
                     .payload = "p-msg",
                 })
                 .has_value());
@@ -141,8 +141,6 @@ TEST_CASE(
                     .corpusId = "corpus-shared",
                     .senderNodeId = "owner-1",
                     .kind = SyncFrameKind::Write,
-                    .senderIsOwner = true,
-                    .senderIsReader = false,
                     .payload = "s-msg",
                 })
                 .has_value());
@@ -151,8 +149,6 @@ TEST_CASE(
                     .corpusId = "corpus-collab",
                     .senderNodeId = "node-b",
                     .kind = SyncFrameKind::Write,
-                    .senderIsOwner = false,
-                    .senderIsReader = false,
                     .payload = "c-msg",
                 })
                 .has_value());
@@ -166,8 +162,6 @@ TEST_CASE(
         .corpusId = "nonexistent-corpus",
         .senderNodeId = "peer-1",
         .kind = SyncFrameKind::Write,
-        .senderIsOwner = true,
-        .senderIsReader = false,
         .payload = "probe",
     });
     REQUIRE_FALSE(populatedUnknown.has_value());
@@ -185,8 +179,6 @@ TEST_CASE(
         .corpusId = "corpus-shared",
         .senderNodeId = "owner-1",
         .kind = SyncFrameKind::Write,
-        .senderIsOwner = true,
-        .senderIsReader = false,
         .payload = "late",
     });
     REQUIRE_FALSE(afterUnregister.has_value());
@@ -242,13 +234,19 @@ TEST_CASE("MultiCorpusRouter enforces per-ring tombstone propagation and role ga
     CHECK(router.allowsLocalDelete("collab"));
     CHECK_FALSE(router.allowsLocalDelete("missing"));
 
+    REQUIRE(router.setPeerRole("personal", "device-2", PeerCorpusRole::Writer).has_value());
+    REQUIRE(router.setPeerRole("personal", "reader-1", PeerCorpusRole::Reader).has_value());
+    REQUIRE(router.setPeerRole("shared", "owner", PeerCorpusRole::Owner).has_value());
+    REQUIRE(router.setPeerRole("shared", "peer-2", PeerCorpusRole::Writer).has_value());
+    REQUIRE(router.setPeerRole("shared", "reader-1", PeerCorpusRole::Reader).has_value());
+    REQUIRE(router.setPeerRole("collab", "member-2", PeerCorpusRole::Writer).has_value());
+    REQUIRE(router.setPeerRole("collab", "reader-1", PeerCorpusRole::Reader).has_value());
+
     // Inbound tombstones: propagate in Personal, dropped in Shared and Collaborative.
     const auto personalTomb = router.routeInbound(InboundSyncEnvelope{
         .corpusId = "personal",
         .senderNodeId = "device-2",
         .kind = SyncFrameKind::Tombstone,
-        .senderIsOwner = false,
-        .senderIsReader = false,
         .payload = "tomb-1",
     });
     REQUIRE(personalTomb.has_value());
@@ -259,8 +257,6 @@ TEST_CASE("MultiCorpusRouter enforces per-ring tombstone propagation and role ga
         .corpusId = "shared",
         .senderNodeId = "owner",
         .kind = SyncFrameKind::Tombstone,
-        .senderIsOwner = true,
-        .senderIsReader = false,
         .payload = "tomb-2",
     });
     REQUIRE(sharedTomb.has_value());
@@ -271,21 +267,27 @@ TEST_CASE("MultiCorpusRouter enforces per-ring tombstone propagation and role ga
         .corpusId = "collab",
         .senderNodeId = "member-2",
         .kind = SyncFrameKind::Tombstone,
-        .senderIsOwner = false,
-        .senderIsReader = false,
         .payload = "tomb-3",
     });
     REQUIRE(collabTomb.has_value());
     CHECK(collabTomb.value().disposition == RouteDisposition::DroppedLocalTombstone);
     CHECK(collabCalls == 0);
 
+    // Unregistered peers fail closed on all frame kinds.
+    const auto unknownPeerWrite = router.routeInbound(InboundSyncEnvelope{
+        .corpusId = "shared",
+        .senderNodeId = "imposter",
+        .kind = SyncFrameKind::Write,
+        .payload = "forged",
+    });
+    REQUIRE_FALSE(unknownPeerWrite.has_value());
+    CHECK(unknownPeerWrite.error().code == ErrorCode::PermissionDenied);
+
     // Role gating: readers and non-owners blocked from writes in Shared; readers allowed ReadSync.
     const auto readerWriteShared = router.routeInbound(InboundSyncEnvelope{
         .corpusId = "shared",
         .senderNodeId = "reader-1",
         .kind = SyncFrameKind::Write,
-        .senderIsOwner = false,
-        .senderIsReader = true,
         .payload = "blocked",
     });
     REQUIRE_FALSE(readerWriteShared.has_value());
@@ -295,8 +297,6 @@ TEST_CASE("MultiCorpusRouter enforces per-ring tombstone propagation and role ga
         .corpusId = "shared",
         .senderNodeId = "peer-2",
         .kind = SyncFrameKind::Write,
-        .senderIsOwner = false,
-        .senderIsReader = false,
         .payload = "blocked",
     });
     REQUIRE_FALSE(nonOwnerWriteShared.has_value());
@@ -306,21 +306,27 @@ TEST_CASE("MultiCorpusRouter enforces per-ring tombstone propagation and role ga
         .corpusId = "shared",
         .senderNodeId = "reader-1",
         .kind = SyncFrameKind::ReadSync,
-        .senderIsOwner = false,
-        .senderIsReader = true,
         .payload = "pull",
     });
     REQUIRE(readerReadSyncShared.has_value());
     CHECK(readerReadSyncShared.value().disposition == RouteDisposition::Dispatched);
     CHECK(sharedCalls == 1);
 
+    // Personal ring sets allowReaderPeers = false, so reader ReadSync is also denied.
+    const auto readerReadSyncPersonal = router.routeInbound(InboundSyncEnvelope{
+        .corpusId = "personal",
+        .senderNodeId = "reader-1",
+        .kind = SyncFrameKind::ReadSync,
+        .payload = "pull",
+    });
+    REQUIRE_FALSE(readerReadSyncPersonal.has_value());
+    CHECK(readerReadSyncPersonal.error().code == ErrorCode::PermissionDenied);
+
     // Readers are also blocked from writes in Personal and Collaborative.
     const auto readerWritePersonal = router.routeInbound(InboundSyncEnvelope{
         .corpusId = "personal",
         .senderNodeId = "reader-1",
         .kind = SyncFrameKind::Write,
-        .senderIsOwner = false,
-        .senderIsReader = true,
         .payload = "blocked",
     });
     REQUIRE_FALSE(readerWritePersonal.has_value());
@@ -330,12 +336,27 @@ TEST_CASE("MultiCorpusRouter enforces per-ring tombstone propagation and role ga
         .corpusId = "collab",
         .senderNodeId = "reader-1",
         .kind = SyncFrameKind::Write,
-        .senderIsOwner = false,
-        .senderIsReader = true,
         .payload = "blocked",
     });
     REQUIRE_FALSE(readerWriteCollab.has_value());
     CHECK(readerWriteCollab.error().code == ErrorCode::PermissionDenied);
+
+    // Fallback RoleResolver authorizes peers not in the explicit table (e.g. trust store).
+    router.setRoleResolver([](std::string_view corpusId,
+                              std::string_view senderNodeId) -> std::optional<PeerCorpusRole> {
+        if (corpusId == "collab" && senderNodeId == "resolver-reader") {
+            return PeerCorpusRole::Reader;
+        }
+        return std::nullopt;
+    });
+    const auto resolverReadCollab = router.routeInbound(InboundSyncEnvelope{
+        .corpusId = "collab",
+        .senderNodeId = "resolver-reader",
+        .kind = SyncFrameKind::ReadSync,
+        .payload = "pull",
+    });
+    REQUIRE(resolverReadCollab.has_value());
+    CHECK(collabCalls == 1);
 }
 
 TEST_CASE("MultiCorpusRouter supports concurrent routing and reentrant handler queries",
@@ -356,6 +377,10 @@ TEST_CASE("MultiCorpusRouter supports concurrent routing and reentrant handler q
 
     constexpr int kThreads = 4;
     constexpr int kIters = 50;
+    for (int t = 0; t < kThreads; ++t) {
+        REQUIRE(router.setPeerRole("collab-mt", "peer-" + std::to_string(t), PeerCorpusRole::Writer)
+                    .has_value());
+    }
     std::vector<std::thread> workers;
     workers.reserve(kThreads);
     for (int t = 0; t < kThreads; ++t) {
@@ -365,8 +390,6 @@ TEST_CASE("MultiCorpusRouter supports concurrent routing and reentrant handler q
                     .corpusId = "collab-mt",
                     .senderNodeId = "peer-" + std::to_string(t),
                     .kind = SyncFrameKind::Write,
-                    .senderIsOwner = false,
-                    .senderIsReader = false,
                     .payload = "msg-" + std::to_string(i),
                 });
                 CHECK(res.has_value());

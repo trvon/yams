@@ -24,7 +24,7 @@ Result<void> MultiCorpusRouter::registerCorpus(std::string corpusId, RingPolicy 
 
     std::unique_lock lock(mutex_);
     auto [it, inserted] =
-        entries_.emplace(std::move(corpusId), CorpusEntry{policy, std::move(handler)});
+        entries_.emplace(std::move(corpusId), CorpusEntry{policy, std::move(handler), {}});
     if (!inserted) {
         return Error{ErrorCode::Conflict, "corpus already registered"};
     }
@@ -45,6 +45,43 @@ Result<void> MultiCorpusRouter::unregisterCorpus(std::string_view corpusId) {
     return Result<void>{};
 }
 
+Result<void> MultiCorpusRouter::setPeerRole(std::string_view corpusId, std::string nodeId,
+                                            PeerCorpusRole role) {
+    if (corpusId.empty() || nodeId.empty()) {
+        return Error{ErrorCode::InvalidArgument, "corpus id and node id must not be empty"};
+    }
+
+    std::unique_lock lock(mutex_);
+    auto it = entries_.find(corpusId);
+    if (it == entries_.end()) {
+        return Error{ErrorCode::NotFound, kOpaqueCorpusError};
+    }
+    it->second.peerRoles.insert_or_assign(std::move(nodeId), role);
+    return Result<void>{};
+}
+
+Result<void> MultiCorpusRouter::removePeerRole(std::string_view corpusId, std::string_view nodeId) {
+    if (corpusId.empty() || nodeId.empty()) {
+        return Error{ErrorCode::InvalidArgument, "corpus id and node id must not be empty"};
+    }
+
+    std::unique_lock lock(mutex_);
+    auto it = entries_.find(corpusId);
+    if (it == entries_.end()) {
+        return Error{ErrorCode::NotFound, kOpaqueCorpusError};
+    }
+    auto roleIt = it->second.peerRoles.find(nodeId);
+    if (roleIt != it->second.peerRoles.end()) {
+        it->second.peerRoles.erase(roleIt);
+    }
+    return Result<void>{};
+}
+
+void MultiCorpusRouter::setRoleResolver(RoleResolver resolver) {
+    std::unique_lock lock(mutex_);
+    roleResolver_ = std::move(resolver);
+}
+
 Result<RouteOutcome> MultiCorpusRouter::routeInbound(const InboundSyncEnvelope& envelope) const {
     if (envelope.corpusId.empty()) {
         return Error{ErrorCode::NotFound, kOpaqueCorpusError};
@@ -52,6 +89,8 @@ Result<RouteOutcome> MultiCorpusRouter::routeInbound(const InboundSyncEnvelope& 
 
     RingPolicy policy{};
     CorpusHandler handler;
+    std::optional<PeerCorpusRole> resolvedRole;
+    RoleResolver fallbackResolver;
     {
         std::shared_lock lock(mutex_);
         auto it = entries_.find(envelope.corpusId);
@@ -60,10 +99,36 @@ Result<RouteOutcome> MultiCorpusRouter::routeInbound(const InboundSyncEnvelope& 
         }
         policy = it->second.policy;
         handler = it->second.handler;
+        if (!envelope.senderNodeId.empty()) {
+            auto roleIt = it->second.peerRoles.find(envelope.senderNodeId);
+            if (roleIt != it->second.peerRoles.end()) {
+                resolvedRole = roleIt->second;
+            } else {
+                fallbackResolver = roleResolver_;
+            }
+        }
+    }
+
+    if (envelope.senderNodeId.empty()) {
+        return Error{ErrorCode::PermissionDenied, "sender node id is required"};
+    }
+
+    if (!resolvedRole.has_value() && fallbackResolver) {
+        resolvedRole = fallbackResolver(envelope.corpusId, envelope.senderNodeId);
+    }
+    if (!resolvedRole.has_value()) {
+        return Error{ErrorCode::PermissionDenied, "sender not authorized for corpus"};
+    }
+
+    const bool isOwner = (*resolvedRole == PeerCorpusRole::Owner);
+    const bool isReader = (*resolvedRole == PeerCorpusRole::Reader);
+
+    if (isReader && !policy.allowReaderPeers) {
+        return Error{ErrorCode::PermissionDenied, "reader peers not permitted for corpus"};
     }
 
     if (envelope.kind == SyncFrameKind::Write || envelope.kind == SyncFrameKind::Tombstone) {
-        if (!canWriterPublish(policy, envelope.senderIsOwner, envelope.senderIsReader)) {
+        if (!canWriterPublish(policy, isOwner, isReader)) {
             return Error{ErrorCode::PermissionDenied, "sender role not permitted to write"};
         }
     }
