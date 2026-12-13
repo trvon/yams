@@ -20,8 +20,16 @@
 
 #include <openssl/sha.h>
 
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#endif
+
 #include <yams/common/fs_utils.h>
 #include <yams/config/config_helpers.h>
+#include <yams/memory_sync/memory_sync_config.h>
 
 namespace yams::cli {
 
@@ -758,7 +766,7 @@ Result<std::string> renderTerminalQrUtf8(std::string_view payload) {
         return matrixRes.error();
     }
     const auto& m = matrixRes.value();
-    constexpr int kQuietZone = 2;
+    constexpr int kQuietZone = 4;
     const int totalSize = m.size + 2 * kQuietZone;
 
     auto moduleDark = [&](int x, int y) -> bool {
@@ -807,6 +815,10 @@ Result<std::string> buildPairingUri(const PairingUri& uri) {
     }
     if (uri.ring.empty()) {
         return Error{ErrorCode::InvalidArgument, "pairing URI ring (corpus) is required"};
+    }
+    if (!memory_sync::isCanonicalCorpusId(uri.ring)) {
+        return Error{ErrorCode::InvalidArgument,
+                     "pairing URI ring (corpus) must be a canonical corpus ID"};
     }
     if (uri.epoch == 0) {
         return Error{ErrorCode::InvalidArgument, "pairing URI epoch must be positive"};
@@ -961,6 +973,10 @@ Result<PairingUri> parsePairingUri(std::string_view uri) {
     if (parsed.ring.empty()) {
         return Error{ErrorCode::InvalidArgument, "pairing URI missing required parameter: ring"};
     }
+    if (!memory_sync::isCanonicalCorpusId(parsed.ring)) {
+        return Error{ErrorCode::InvalidArgument,
+                     "pairing URI ring (corpus) must be a canonical corpus ID"};
+    }
     if (parsed.epoch == 0) {
         return Error{ErrorCode::InvalidArgument, "pairing URI missing required parameter: epoch"};
     }
@@ -978,8 +994,8 @@ Result<PairingUri> parsePairingUri(std::string_view uri) {
 }
 
 Result<std::string> toDaemonConnectUri(const PairingUri& uri) {
-    if (!isValidHostChars(uri.host) || uri.port == 0 || uri.ring.empty() || uri.epoch == 0 ||
-        uri.spkiPin.empty()) {
+    if (!isValidHostChars(uri.host) || uri.port == 0 ||
+        !memory_sync::isCanonicalCorpusId(uri.ring) || uri.epoch == 0 || uri.spkiPin.empty()) {
         return Error{ErrorCode::InvalidArgument, "incomplete pairing URI for daemon connect"};
     }
     std::ostringstream out;
@@ -1087,6 +1103,39 @@ Result<MemorySyncToggleResult> setMemorySyncEnabledInConfig(const std::filesyste
         return Error{ErrorCode::InvalidArgument, "config path must not be empty"};
     }
 
+    if (enabled) {
+        const auto current = readMemorySyncConfigSummary(configPath);
+        if (!current.sectionPresent) {
+            return Error{ErrorCode::InvalidState,
+                         "cannot resume memory sync: [memory_sync] section is absent in " +
+                             configPath.string() +
+                             " (initialize node_id, corpus_id, and positive corpus_epoch first)"};
+        }
+        std::vector<std::string> missing;
+        if (current.nodeId.empty()) {
+            missing.emplace_back("node_id");
+        }
+        if (!memory_sync::isCanonicalCorpusId(current.corpusId)) {
+            missing.emplace_back("corpus_id");
+        }
+        if (current.corpusEpoch == 0) {
+            missing.emplace_back("corpus_epoch");
+        }
+        if (!missing.empty()) {
+            std::ostringstream msg;
+            msg << "cannot resume memory sync: [memory_sync] in " << configPath.string()
+                << " is missing required keys: ";
+            for (std::size_t i = 0; i < missing.size(); ++i) {
+                if (i > 0) {
+                    msg << ", ";
+                }
+                msg << missing[i];
+            }
+            msg << " (configure them before resuming)";
+            return Error{ErrorCode::InvalidState, msg.str()};
+        }
+    }
+
     std::vector<std::string> lines;
     bool fileExisted = false;
     std::error_code ec;
@@ -1156,36 +1205,97 @@ Result<MemorySyncToggleResult> setMemorySyncEnabledInConfig(const std::filesyste
         }
     }
 
-    const auto tmpPath = configPath.string() + ".tmp";
-    {
-        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            return Error{ErrorCode::IOError, "failed to open temp config file: " + tmpPath};
-        }
-        for (const auto& line : lines) {
-            out << line << '\n';
-        }
-        out.flush();
-        if (!out.good()) {
-            return Error{ErrorCode::IOError, "failed to write temp config file: " + tmpPath};
+    std::string serialized;
+    for (const auto& line : lines) {
+        serialized.append(line);
+        serialized.push_back('\n');
+    }
+
+    const std::string configPathStr = configPath.string();
+#ifndef _WIN32
+    mode_t targetMode = 0600;
+    if (fileExisted) {
+        struct stat origStat{};
+        if (::stat(configPathStr.c_str(), &origStat) == 0) {
+            targetMode = origStat.st_mode & 07777;
         }
     }
 
-    std::filesystem::rename(tmpPath, configPath, ec);
-    if (ec) {
-        // Fallback: direct overwrite if cross-device or rename failed
-        std::filesystem::remove(tmpPath, ec);
-        std::ofstream out(configPath, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            return Error{ErrorCode::IOError, "failed to write config file: " + configPath.string()};
+    int fd = -1;
+    std::string tmpPathStr;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        tmpPathStr = configPathStr + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." +
+                     std::to_string(attempt);
+        fd = ::open(tmpPathStr.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            break;
         }
-        for (const auto& line : lines) {
-            out << line << '\n';
-        }
-        if (!out.good()) {
-            return Error{ErrorCode::IOError, "failed to flush config file: " + configPath.string()};
+        if (errno != EEXIST) {
+            return Error{ErrorCode::IOError, "failed to create temp config file: " + tmpPathStr};
         }
     }
+    if (fd < 0) {
+        return Error{ErrorCode::IOError, "failed to create unique temp config file"};
+    }
+
+    std::size_t written = 0;
+    while (written < serialized.size()) {
+        const ssize_t n = ::write(fd, serialized.data() + written, serialized.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ::close(fd);
+            ::unlink(tmpPathStr.c_str());
+            return Error{ErrorCode::IOError, "failed to write temp config file: " + tmpPathStr};
+        }
+        written += static_cast<std::size_t>(n);
+    }
+    if (::fsync(fd) != 0) {
+        ::close(fd);
+        ::unlink(tmpPathStr.c_str());
+        return Error{ErrorCode::IOError, "failed to fsync temp config file: " + tmpPathStr};
+    }
+    if (fileExisted && ::fchmod(fd, targetMode) != 0) {
+        ::close(fd);
+        ::unlink(tmpPathStr.c_str());
+        return Error{ErrorCode::IOError, "failed to preserve config permissions: " + tmpPathStr};
+    }
+    if (::close(fd) != 0) {
+        ::unlink(tmpPathStr.c_str());
+        return Error{ErrorCode::IOError, "failed to close temp config file: " + tmpPathStr};
+    }
+
+    std::filesystem::rename(std::filesystem::path(tmpPathStr), configPath, ec);
+    if (ec) {
+        ::unlink(tmpPathStr.c_str());
+        return Error{ErrorCode::IOError, "failed to replace config file: " + configPathStr};
+    }
+#else
+    const auto tmpPath = std::filesystem::path(configPathStr + ".tmp");
+    {
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            return Error{ErrorCode::IOError,
+                         "failed to open temp config file: " + tmpPath.string()};
+        }
+        out.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
+        out.flush();
+        if (!out.good()) {
+            return Error{ErrorCode::IOError,
+                         "failed to write temp config file: " + tmpPath.string()};
+        }
+    }
+    if (std::filesystem::exists(configPath, ec) && !ec) {
+        std::filesystem::remove(configPath, ec);
+    }
+    ec.clear();
+    std::filesystem::rename(tmpPath, configPath, ec);
+    if (ec) {
+        std::filesystem::remove(tmpPath, ec);
+        return Error{ErrorCode::IOError, "failed to replace config file: " + configPathStr};
+    }
+#endif
 
     return result;
 }

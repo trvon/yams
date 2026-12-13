@@ -174,7 +174,7 @@ public:
                     const auto syncConfig =
                         readMemorySyncConfigSummary(yams::config::get_config_path());
                     std::optional<yams::daemon::MemorySyncResponse> syncResp;
-                    if (st && !probeOnly_ && syncConfig.enabled) {
+                    if (st && !probeOnly_) {
                         auto ms = co_await client.call(yams::daemon::MemorySyncRequest{
                             yams::daemon::MemorySyncOperation::Status, {}, {}});
                         if (ms) {

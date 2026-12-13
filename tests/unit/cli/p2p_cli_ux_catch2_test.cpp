@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 YAMS Contributors
 
-#include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
 #include <filesystem>
@@ -10,6 +10,10 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #include <yams/cli/p2p_pair_ux.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
@@ -65,15 +69,16 @@ TEST_CASE("renderTerminalQrUtf8 produces deterministic half-block QR with quiet 
            rendered.find("\xE2\x96\x80") != std::string::npos ||
            rendered.find("\xE2\x96\x84") != std::string::npos));
 
-    // Top row is pure quiet zone (2 light modules stacked -> all spaces)
+    // Top 2 rows are pure quiet zone (4 light modules stacked -> all spaces)
     const auto lines = splitLines(rendered);
-    REQUIRE(lines.size() > 10);
-    CHECK(lines.front().find_first_not_of(' ') == std::string::npos);
-    // Left and right 2-module quiet zone on every row
+    REQUIRE(lines.size() > 12);
+    CHECK(lines[0].find_first_not_of(' ') == std::string::npos);
+    CHECK(lines[1].find_first_not_of(' ') == std::string::npos);
+    // Left and right 4-module quiet zone on every row (ISO/IEC 18004)
     for (const auto& line : lines) {
-        REQUIRE(line.size() >= 4);
-        CHECK(line.substr(0, 2) == "  ");
-        CHECK(line.substr(line.size() - 2) == "  ");
+        REQUIRE(line.size() >= 8);
+        CHECK(line.substr(0, 4) == "    ");
+        CHECK(line.substr(line.size() - 4) == "    ");
     }
 
     // Rejects empty and oversized payloads
@@ -148,6 +153,21 @@ TEST_CASE("parsePairingUri rejects malformed URIs and invalid roles", "[cli][p2p
         !yams::cli::parsePairingUri("yams://host:9721?ring=r&epoch=1&node=%ZZ&pin=p").has_value());
     CHECK(!yams::cli::parsePairingUri("yams://host:9721?ring=r&epoch=1&node=n&pin=p#frag")
                .has_value());
+    // Non-canonical corpus/ring IDs (spaces, slashes) must be rejected on parse and build
+    CHECK(!yams::cli::parsePairingUri("yams://host:9721?ring=bad%20ring&epoch=1&node=n&pin=p")
+               .has_value());
+    CHECK(!yams::cli::parsePairingUri("yams://host:9721?ring=team%2Fmem&epoch=1&node=n&pin=p")
+               .has_value());
+
+    yams::cli::PairingUri badRing;
+    badRing.host = "sync.example.local";
+    badRing.port = 9721;
+    badRing.ring = "bad ring/id";
+    badRing.epoch = 1;
+    badRing.nodeId = "node-1";
+    badRing.spkiPin = "0123456789abcdef";
+    CHECK(!yams::cli::buildPairingUri(badRing).has_value());
+    CHECK(!yams::cli::toDaemonConnectUri(badRing).has_value());
 }
 
 TEST_CASE("setMemorySyncEnabledInConfig toggles enabled while preserving unrelated TOML",
@@ -160,11 +180,16 @@ TEST_CASE("setMemorySyncEnabledInConfig toggles enabled while preserving unrelat
             << "data_dir = \"/tmp/yams-data\"\n\n"
             << "[memory_sync]\n"
             << "enabled = true\n"
+            << "node_id = \"123e4567-e89b-42d3-a456-426614174000\"\n"
             << "corpus_id = \"team-memory\"\n"
             << "corpus_epoch = 2\n\n"
             << "[embeddings]\n"
             << "preferred_model = \"all-MiniLM-L6-v2\"\n";
     }
+
+#ifndef _WIN32
+    REQUIRE(::chmod(cfgPath.string().c_str(), 0600) == 0);
+#endif
 
     // true -> false
     const auto paused = yams::cli::setMemorySyncEnabledInConfig(cfgPath, false);
@@ -172,6 +197,14 @@ TEST_CASE("setMemorySyncEnabledInConfig toggles enabled while preserving unrelat
     CHECK(paused.value().previousEnabled == true);
     CHECK(paused.value().newEnabled == false);
     CHECK(paused.value().sectionCreated == false);
+
+#ifndef _WIN32
+    {
+        struct stat st{};
+        REQUIRE(::stat(cfgPath.string().c_str(), &st) == 0);
+        CHECK((st.st_mode & 0777) == 0600);
+    }
+#endif
 
     auto summary = yams::cli::readMemorySyncConfigSummary(cfgPath);
     CHECK(summary.configExists);
@@ -200,7 +233,7 @@ TEST_CASE("setMemorySyncEnabledInConfig toggles enabled while preserving unrelat
     std::filesystem::remove_all(cfgPath.parent_path());
 }
 
-TEST_CASE("setMemorySyncEnabledInConfig creates [memory_sync] section when absent",
+TEST_CASE("setMemorySyncEnabledInConfig rejects incomplete resume and allows pause creation",
           "[cli][p2p][config]") {
     const auto cfgPath = makeTempConfigPath("create");
     {
@@ -209,14 +242,28 @@ TEST_CASE("setMemorySyncEnabledInConfig creates [memory_sync] section when absen
             << "data_dir = \"/tmp/yams-data\"\n";
     }
 
-    const auto enabledRes = yams::cli::setMemorySyncEnabledInConfig(cfgPath, true);
-    REQUIRE(enabledRes.has_value());
-    CHECK(enabledRes.value().sectionCreated == true);
-    CHECK(enabledRes.value().newEnabled == true);
+    // Resuming without [memory_sync] must fail with InvalidState instead of falsely succeeding
+    const auto resumeAbsent = yams::cli::setMemorySyncEnabledInConfig(cfgPath, true);
+    REQUIRE_FALSE(resumeAbsent.has_value());
+    CHECK(resumeAbsent.error().code == yams::ErrorCode::InvalidState);
+
+    // Pausing when absent creates [memory_sync] with enabled = false
+    const auto pausedRes = yams::cli::setMemorySyncEnabledInConfig(cfgPath, false);
+    REQUIRE(pausedRes.has_value());
+    CHECK(pausedRes.value().sectionCreated == true);
+    CHECK(pausedRes.value().newEnabled == false);
+
+    // Resuming with missing node_id/corpus_id/corpus_epoch must still fail
+    const auto resumeIncomplete = yams::cli::setMemorySyncEnabledInConfig(cfgPath, true);
+    REQUIRE_FALSE(resumeIncomplete.has_value());
+    CHECK(resumeIncomplete.error().code == yams::ErrorCode::InvalidState);
+    CHECK(resumeIncomplete.error().message.find("node_id") != std::string::npos);
+    CHECK(resumeIncomplete.error().message.find("corpus_id") != std::string::npos);
+    CHECK(resumeIncomplete.error().message.find("corpus_epoch") != std::string::npos);
 
     const auto summary = yams::cli::readMemorySyncConfigSummary(cfgPath);
     CHECK(summary.sectionPresent);
-    CHECK(summary.enabled == true);
+    CHECK(summary.enabled == false);
     const std::string content = readWholeFile(cfgPath);
     CHECK(content.find("data_dir = \"/tmp/yams-data\"") != std::string::npos);
     CHECK(content.find("[memory_sync]") != std::string::npos);
@@ -322,4 +369,11 @@ TEST_CASE("buildSyncStatusSummary formats paused and enabled states cleanly",
     CHECK(active.json.at("state") == "enabled");
     CHECK(active.json.at("peers") == 3);
     CHECK(active.json.at("records") == 128);
+
+    // Config paused before daemon restart still reflects live running daemon status
+    cfg.enabled = false;
+    const auto liveWhilePaused = yams::cli::buildSyncStatusSummary(cfg, st);
+    CHECK(liveWhilePaused.enabled == true);
+    CHECK(liveWhilePaused.started == true);
+    CHECK(liveWhilePaused.json.at("state") == "enabled");
 }

@@ -365,11 +365,13 @@ public:
         pair->add_option("--host", pairHost_, "Advertised host/IP for the pairing URI");
         pair->add_option("--port", pairPort_, "Advertised TCP port for the pairing URI");
         pair->add_option("--ring", pairRing_, "Corpus/ring name override for the pairing URI");
-        pair->add_option("--role", pairRole_, "Role granted to the joining peer (writer|reader)")
+        pair->add_option("--role", pairRole_, "Role granted to the joining peer (writer)")
             ->default_val("writer")
             ->check(CLI::IsMember({"writer", "reader"}));
-        pair->add_option("--ttl", pairTtlSeconds_, "Pairing invite TTL in seconds")
-            ->default_val(600);
+        pairTtlOption_ =
+            pair->add_option("--ttl", pairTtlSeconds_,
+                             "Pairing invite TTL in seconds (unsupported until daemon invite "
+                             "expiry is wired over IPC)");
         pair->add_option("--mailbox", pairMailbox_, "Optional mailbox relay URL");
         pair->callback([this]() { failOn(runPair()); });
 
@@ -582,13 +584,14 @@ private:
             hostPart = listen.substr(0, colon);
             portPart = listen.substr(colon + 1);
         }
-        if (hostPart == "0.0.0.0" || hostPart == "::" || hostPart.empty()) {
-            hostPart = "127.0.0.1";
-        }
+        const bool isWildcardHost =
+            hostPart.empty() || hostPart == "0.0.0.0" || hostPart == "::" || hostPart == "*";
         try {
             const unsigned long parsedPort = std::stoul(std::string(portPart));
             if (parsedPort > 0 && parsedPort <= 65535UL) {
-                hostOut = std::string(hostPart);
+                if (!isWildcardHost) {
+                    hostOut = std::string(hostPart);
+                }
                 portOut = static_cast<std::uint16_t>(parsedPort);
             }
         } catch (...) {
@@ -603,6 +606,22 @@ private:
     }
 
     Result<void> runPairOffer() {
+        if (pairTtlOption_ != nullptr && pairTtlOption_->count() > 0) {
+            return Error{ErrorCode::NotSupported,
+                         "--ttl is not yet supported until expiring daemon invite tokens are "
+                         "wired over IPC"};
+        }
+        auto role = memory_sync::parseSyncRole(pairRole_);
+        if (!role) {
+            return Error{ErrorCode::InvalidArgument,
+                         "invalid --role value (expected writer or reader)"};
+        }
+        if (role.value() == memory_sync::SyncRole::Reader) {
+            return Error{ErrorCode::NotSupported,
+                         "--role reader is not yet supported until daemon-enforced reader "
+                         "enrollment is wired over IPC; use --role writer"};
+        }
+
         auto idResp = call({daemon::MemorySyncOperation::Identity, {}, {}});
         if (!idResp) {
             if (idResp.error().code == ErrorCode::NotFound) {
@@ -621,29 +640,34 @@ private:
         const auto cfg = readMemorySyncConfigSummary(cfgPath);
 
         PairingUri uri;
-        uri.host = "127.0.0.1";
         uri.port = 9721;
         splitListenAddress(cfg.listen, uri.host, uri.port);
         if (!pairHost_.empty()) {
             uri.host = pairHost_;
         }
+        if (uri.host.empty()) {
+            return Error{ErrorCode::InvalidArgument,
+                         "cannot determine advertised host: daemon listen address is a wildcard "
+                         "or unset; pass --host <reachable-ip-or-hostname>"};
+        }
         if (pairPort_ > 0) {
             uri.port = pairPort_;
         }
-        uri.ring = !pairRing_.empty() ? pairRing_
-                                      : (!idResp.value().corpusId.empty() ? idResp.value().corpusId
-                                                                          : cfg.corpusId);
+        const std::string activeCorpus =
+            !idResp.value().corpusId.empty() ? idResp.value().corpusId : cfg.corpusId;
+        if (!pairRing_.empty() && !activeCorpus.empty() && pairRing_ != activeCorpus) {
+            return Error{ErrorCode::InvalidArgument,
+                         "--ring '" + pairRing_ +
+                             "' does not match the running daemon's active corpus '" +
+                             activeCorpus + "'"};
+        }
+        uri.ring = !pairRing_.empty() ? pairRing_ : activeCorpus;
         uri.epoch = idResp.value().corpusEpoch > 0 ? idResp.value().corpusEpoch : cfg.corpusEpoch;
         if (uri.epoch == 0) {
             uri.epoch = 1;
         }
         uri.nodeId = idPayload.value().value("node_id", idResp.value().nodeId);
         uri.spkiPin = idPayload.value().value("spki_pin", std::string{});
-        auto role = memory_sync::parseSyncRole(pairRole_);
-        if (!role) {
-            return Error{ErrorCode::InvalidArgument,
-                         "invalid --role value (expected writer or reader)"};
-        }
         uri.role = role.value();
         uri.mailboxUrl = pairMailbox_;
 
@@ -665,7 +689,6 @@ private:
                 {"node", uri.nodeId},
                 {"pin", uri.spkiPin},
                 {"role", std::string(memory_sync::syncRoleToString(uri.role))},
-                {"ttl_sec", pairTtlSeconds_},
             };
             if (!uri.mailboxUrl.empty()) {
                 out["mailbox"] = uri.mailboxUrl;
@@ -677,8 +700,7 @@ private:
         std::cout << "Pairing URI: " << built.value() << "\n";
         std::cout << "SAS Code:    " << sas << "\n";
         std::cout << "Ring:        " << uri.ring << " (epoch " << uri.epoch
-                  << ", role=" << memory_sync::syncRoleToString(uri.role)
-                  << ", ttl=" << pairTtlSeconds_ << "s)\n";
+                  << ", role=" << memory_sync::syncRoleToString(uri.role) << ")\n";
         if (!uri.mailboxUrl.empty()) {
             std::cout << "Mailbox:     " << uri.mailboxUrl << "\n";
         }
@@ -700,6 +722,16 @@ private:
             return parsed.error();
         }
         const auto& uri = parsed.value();
+        if (uri.role == memory_sync::SyncRole::Reader) {
+            return Error{ErrorCode::NotSupported,
+                         "reader-scoped pairing URIs are not yet supported until daemon-enforced "
+                         "reader enrollment is wired over IPC"};
+        }
+        if (jsonOutput_ && !pairAssumeYes_) {
+            return Error{ErrorCode::InvalidArgument,
+                         "--json requires --yes when joining a pairing URI (cannot prompt for "
+                         "interactive SAS confirmation in JSON mode)"};
+        }
         const std::string sas = derivePairingSas(uri);
 
         if (!jsonOutput_) {
@@ -730,6 +762,19 @@ private:
             }
         }
 
+        std::string localNodeId;
+        std::string localSpkiPin;
+        if (auto localIdResp = call({daemon::MemorySyncOperation::Identity, {}, {}}); localIdResp) {
+            if (auto localIdPayload = parseControlPayload(localIdResp.value()); localIdPayload) {
+                localNodeId = localIdPayload.value().value("node_id", localIdResp.value().nodeId);
+                localSpkiPin = localIdPayload.value().value("spki_pin", std::string{});
+            }
+        }
+        const std::string reciprocalEnrollCmd =
+            (!localNodeId.empty() && !localSpkiPin.empty())
+                ? ("yams p2p enroll " + localNodeId + " " + localSpkiPin)
+                : std::string{};
+
         auto enrollResp = call({daemon::MemorySyncOperation::Enroll, uri.nodeId, uri.spkiPin});
         if (!enrollResp) {
             if (enrollResp.error().code == ErrorCode::NotFound) {
@@ -746,6 +791,13 @@ private:
         }
         auto connectResp = call({daemon::MemorySyncOperation::Connect, connectUri.value(), {}});
         if (!connectResp) {
+            if (!reciprocalEnrollCmd.empty()) {
+                return Error{connectResp.error().code,
+                             connectResp.error().message +
+                                 ". If the inviter enforces allow_first_contact = false, run on "
+                                 "the inviter first: " +
+                                 reciprocalEnrollCmd};
+            }
             return connectResp.error();
         }
 
@@ -762,12 +814,22 @@ private:
                 {"sas", sas},
                 {"connect", connectPayload ? connectPayload.value() : nlohmann::json::object()},
             };
+            if (!reciprocalEnrollCmd.empty()) {
+                out["local_node"] = localNodeId;
+                out["local_pin"] = localSpkiPin;
+                out["reciprocal_enroll_command"] = reciprocalEnrollCmd;
+            }
             std::cout << out.dump(2) << '\n';
             return {};
         }
 
         auto connectText = formatConnect(connectResp.value(), false);
         std::cout << "Paired and " << (connectText ? connectText.value() : "connected") << "\n";
+        if (!reciprocalEnrollCmd.empty()) {
+            std::cout << "\nTo complete mutual trust on the inviter (required with default "
+                         "allow_first_contact = false), run:\n  "
+                      << reciprocalEnrollCmd << "\n";
+        }
         return {};
     }
 
@@ -816,6 +878,7 @@ private:
     std::string pairRing_;
     std::string pairRole_{"writer"};
     std::uint32_t pairTtlSeconds_{600};
+    CLI::Option* pairTtlOption_{nullptr};
     std::string pairMailbox_;
     std::string syncConfigPath_;
     bool pairAssumeYes_{false};
