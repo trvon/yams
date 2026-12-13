@@ -1764,6 +1764,16 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
+    'name': 'sealed_backend',
+    'sources': files(
+      'unit/storage/sealed_backend_catch2_test.cpp',
+    ),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'storage', 'sealed', 'mailbox'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
     'name': 'version_vector',
     'sources': files('unit/memory_sync/version_vector_catch2_test.cpp'),
     'deps': [dependency('nlohmann_json')],
@@ -3288,6 +3298,15 @@ if catch2_dep.found()
     'name': 'crypto',
     'target': 'crypto',
     'sources': files('unit/crypto/crypto_test.cpp'),
+    'deps': crypto_test_deps,
+    'suite': ['catch2', 'unit', 'crypto'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
+    'name': 'pq_noise',
+    'target': 'pq_noise_catch2_test',
+    'sources': files('unit/crypto/pq_noise_catch2_test.cpp'),
     'deps': crypto_test_deps,
     'suite': ['catch2', 'unit', 'crypto'],
     'timeout': 60,

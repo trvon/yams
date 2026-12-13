@@ -6,6 +6,7 @@ yams_core = dependency('yams_core', required: false)
 crypto_src = files(
   'encoding.cpp',
   'kdf.cpp',
+  'pq_noise.cpp',
   'primitives.cpp',
   'sha256_hasher.cpp',
   'writer_auth.cpp',
