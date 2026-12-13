@@ -1774,6 +1774,22 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
+    'name': 'mailbox_server',
+    'sources': files(
+      'unit/storage/mailbox_server_catch2_test.cpp',
+    ),
+    'deps': [
+      dependency('yams_storage_engine'),
+      dependency('yams_crypto'),
+      dependency('yams_core'),
+      dependency('nlohmann_json'),
+      dependency('boost'),
+    ],
+    'suite': ['catch2', 'unit', 'storage'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
     'name': 'version_vector',
     'sources': files('unit/memory_sync/version_vector_catch2_test.cpp'),
     'deps': [dependency('nlohmann_json')],
