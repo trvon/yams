@@ -1884,6 +1884,22 @@ if catch2_dep.found()
     install: false,
   )
 
+  catch2_shared_primitives_exe = executable('catch2_shared_primitives',
+    files('unit/crypto/shared_primitives_catch2_test.cpp'),
+    include_directories: incs,
+    dependencies: [
+      catch2_dep,
+      catch2_main_dep,
+      dependency('OpenSSL'),
+      dependency('yams_crypto'),
+      dependency('yams_memory_sync'),
+      dependency('yams_core'),
+    ],
+    cpp_args: test_cpp_noerror_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
 #Storage submodule tests(StorageEngine, CompressedStorageEngine, ReferenceCounter, etc.)
 #Migrated from GTest as part of yams - 3s4 / yams - 8b9
   catch2_storage_submodule_exe = executable('catch2_storage_submodule',
@@ -3825,6 +3841,12 @@ if catch2_dep.found()
 
   test('sync_trust', catch2_sync_trust_exe,
     suite: ['catch2', 'unit', 'memory-sync'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 60
+  )
+
+  test('shared_primitives', catch2_shared_primitives_exe,
+    suite: ['catch2', 'unit', 'crypto', 'memory-sync'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 60
   )

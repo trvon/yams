@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -97,6 +98,70 @@ inline constexpr std::string_view kRegexMetaChars = "\\^$.|?*+()[]{}";
         escaped += c;
     }
     return escaped;
+}
+
+/**
+ * @brief Percent-encode a string per RFC 3986 §2.1 (unreserved chars pass through).
+ */
+[[nodiscard]] inline std::string percentEncode(std::string_view input, bool encodeSlash = true) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(input.size());
+    for (const unsigned char c : input) {
+        const bool isUnreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                                  (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' ||
+                                  c == '~' || (!encodeSlash && c == '/');
+        if (isUnreserved) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[c >> 4]);
+            out.push_back(kHex[c & 0x0Fu]);
+        }
+    }
+    return out;
+}
+
+/**
+ * @brief Percent-decode a string per RFC 3986. Returns std::nullopt on malformed %XX escapes.
+ */
+[[nodiscard]] inline std::optional<std::string> percentDecode(std::string_view input,
+                                                              bool plusAsSpace = false) {
+    auto hexVal = [](unsigned char ch) noexcept -> int {
+        if (ch >= '0' && ch <= '9') {
+            return ch - '0';
+        }
+        if (ch >= 'a' && ch <= 'f') {
+            return ch - 'a' + 10;
+        }
+        if (ch >= 'A' && ch <= 'F') {
+            return ch - 'A' + 10;
+        }
+        return -1;
+    };
+
+    std::string out;
+    out.reserve(input.size());
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        const char ch = input[i];
+        if (ch == '+' && plusAsSpace) {
+            out.push_back(' ');
+        } else if (ch == '%') {
+            if (i + 2 >= input.size()) {
+                return std::nullopt;
+            }
+            const int hi = hexVal(static_cast<unsigned char>(input[i + 1]));
+            const int lo = hexVal(static_cast<unsigned char>(input[i + 2]));
+            if (hi < 0 || lo < 0) {
+                return std::nullopt;
+            }
+            out.push_back(static_cast<char>((hi << 4) | lo));
+            i += 2;
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
 }
 
 } // namespace yams::common

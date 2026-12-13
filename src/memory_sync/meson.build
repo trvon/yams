@@ -11,6 +11,7 @@ endif
 yams_memory_sync = static_library('yams_memory_sync',
   [
     'memory_sync.cpp',
+    'pairing_uri.cpp',
     'sync_trust.cpp',
   ],
   include_directories: include_directories('../../include'),

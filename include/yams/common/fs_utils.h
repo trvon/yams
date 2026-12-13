@@ -1,15 +1,35 @@
 // yams/common/fs_utils.h - Consolidated filesystem utilities
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <limits>
+#include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
+
+#include <yams/core/types.h>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#endif
 
 namespace yams::common {
 
@@ -286,6 +306,272 @@ createTempDirectory(std::string_view prefix = "yams_", const std::filesystem::pa
         current = parent;
     }
     return {};
+}
+
+struct AtomicWriteOptions {
+    bool restrictiveMode = true;
+    bool preservePermissions = false;
+    bool fsyncFile = true;
+};
+
+namespace detail {
+
+[[nodiscard]] inline std::string randomTempSuffixHex() {
+    static constexpr char kHex[] = "0123456789abcdef";
+    static std::atomic<std::uint64_t> counter{0};
+
+    std::array<std::uint8_t, 8> buf{};
+    std::uint64_t mixed =
+        static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+        (counter.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL);
+    try {
+        std::random_device rd;
+        const std::uint64_t r0 = static_cast<std::uint64_t>(rd());
+        const std::uint64_t r1 = static_cast<std::uint64_t>(rd());
+        mixed ^= (r0 << 32) ^ r1;
+    } catch (...) {
+        // Fallback to clock + atomic counter entropy if std::random_device is unavailable.
+    }
+    for (std::size_t i = 0; i < buf.size(); ++i) {
+        buf[i] = static_cast<std::uint8_t>((mixed >> (i * 8)) & 0xFFu);
+    }
+
+    std::string hex;
+    hex.reserve(buf.size() * 2);
+    for (const std::uint8_t b : buf) {
+        hex.push_back(kHex[b >> 4]);
+        hex.push_back(kHex[b & 0x0Fu]);
+    }
+    return hex;
+}
+
+} // namespace detail
+
+/**
+ * Atomically write `bytes` to `destPath` using a sibling temporary file and atomic rename.
+ *
+ * POSIX: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, full write loop handling EINTR,
+ * optional fchmod/fsync, and atomic rename(2) (symlink-safe).
+ * Windows: CreateFileW(CREATE_NEW), WriteFile, FlushFileBuffers, and
+ * MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH).
+ */
+[[nodiscard]] inline Result<void> atomicWriteFile(const std::filesystem::path& destPath,
+                                                  std::span<const std::uint8_t> bytes,
+                                                  AtomicWriteOptions opts = {}) {
+    if (destPath.empty() || destPath.filename().empty()) {
+        return Error{ErrorCode::InvalidPath, "Destination path is empty"};
+    }
+
+    const std::filesystem::path parent = destPath.parent_path();
+    if (!parent.empty()) {
+        std::error_code dirEc;
+        std::filesystem::create_directories(parent, dirEc);
+        if (dirEc) {
+            return Error{ErrorCode::IOError,
+                         "Failed to create parent directory: " + dirEc.message()};
+        }
+    }
+
+    const std::string baseName = destPath.filename().string();
+    constexpr int kMaxAttempts = 16;
+
+#ifdef _WIN32
+    struct HandleGuard {
+        HANDLE h{INVALID_HANDLE_VALUE};
+        ~HandleGuard() noexcept { close(); }
+        bool close() noexcept {
+            if (h != INVALID_HANDLE_VALUE) {
+                const BOOL ok = CloseHandle(h);
+                h = INVALID_HANDLE_VALUE;
+                return ok != 0;
+            }
+            return true;
+        }
+    };
+
+    struct TempPathGuard {
+        std::filesystem::path path;
+        bool active{false};
+        ~TempPathGuard() noexcept {
+            if (active && !path.empty()) {
+                DeleteFileW(path.c_str());
+            }
+        }
+        void release() noexcept { active = false; }
+    };
+
+    HandleGuard handleGuard;
+    TempPathGuard tempGuard;
+    DWORD lastErr = 0;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        const auto candidate = (parent.empty() ? std::filesystem::path{} : parent) /
+                               ("." + baseName + ".tmp." + detail::randomTempSuffixHex());
+        HANDLE h = CreateFileW(candidate.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            handleGuard.h = h;
+            tempGuard.path = candidate;
+            tempGuard.active = true;
+            break;
+        }
+        lastErr = GetLastError();
+        if (lastErr != ERROR_FILE_EXISTS && lastErr != ERROR_ALREADY_EXISTS) {
+            return Error{ErrorCode::IOError,
+                         "CreateFileW failed for temp file (err=" + std::to_string(lastErr) + ")"};
+        }
+    }
+    if (!tempGuard.active) {
+        return Error{ErrorCode::IOError, "Failed to allocate unique temp file after retries"};
+    }
+
+    std::size_t offset = 0;
+    while (offset < bytes.size()) {
+        const std::size_t remaining = bytes.size() - offset;
+        const DWORD chunk =
+            static_cast<DWORD>(std::min<std::size_t>(remaining, std::numeric_limits<DWORD>::max()));
+        DWORD written = 0;
+        if (!WriteFile(handleGuard.h, bytes.data() + offset, chunk, &written, nullptr) ||
+            written == 0) {
+            return Error{ErrorCode::WriteError,
+                         "WriteFile failed (err=" + std::to_string(GetLastError()) + ")"};
+        }
+        offset += static_cast<std::size_t>(written);
+    }
+
+    if (opts.fsyncFile && !FlushFileBuffers(handleGuard.h)) {
+        return Error{ErrorCode::IOError,
+                     "FlushFileBuffers failed (err=" + std::to_string(GetLastError()) + ")"};
+    }
+    if (!handleGuard.close()) {
+        return Error{ErrorCode::IOError,
+                     "CloseHandle failed (err=" + std::to_string(GetLastError()) + ")"};
+    }
+
+    if (!MoveFileExW(tempGuard.path.c_str(), destPath.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return Error{ErrorCode::IOError,
+                     "MoveFileExW failed (err=" + std::to_string(GetLastError()) + ")"};
+    }
+    tempGuard.release();
+    return {};
+#else
+    struct FdGuard {
+        int fd{-1};
+        ~FdGuard() noexcept {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+        int close() noexcept {
+            if (fd < 0) {
+                return 0;
+            }
+            const int rc = ::close(fd);
+            fd = -1;
+            return rc;
+        }
+    };
+
+    struct TempPathGuard {
+        std::filesystem::path path;
+        bool active{false};
+        ~TempPathGuard() noexcept {
+            if (active && !path.empty()) {
+                ::unlink(path.c_str());
+            }
+        }
+        void release() noexcept { active = false; }
+    };
+
+    bool hasExistingMode = false;
+    mode_t existingMode = 0600;
+    if (opts.preservePermissions) {
+        struct stat st{};
+        if (::lstat(destPath.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            hasExistingMode = true;
+            existingMode = st.st_mode & 07777;
+        }
+    }
+
+    const mode_t createMode =
+        opts.restrictiveMode ? static_cast<mode_t>(0600) : static_cast<mode_t>(0644);
+    FdGuard fdGuard;
+    TempPathGuard tempGuard;
+    int lastErrno = 0;
+
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        const auto candidate = (parent.empty() ? std::filesystem::path{} : parent) /
+                               ("." + baseName + ".tmp." + detail::randomTempSuffixHex());
+        const int fd = ::open(candidate.c_str(),
+                              O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, createMode);
+        if (fd >= 0) {
+            fdGuard.fd = fd;
+            tempGuard.path = candidate;
+            tempGuard.active = true;
+            break;
+        }
+        lastErrno = errno;
+        if (lastErrno != EEXIST) {
+            return Error{ErrorCode::IOError,
+                         std::string("open() failed for temp file: ") + std::strerror(lastErrno)};
+        }
+    }
+    if (!tempGuard.active) {
+        return Error{ErrorCode::IOError, "Failed to allocate unique temp file after retries"};
+    }
+
+    std::size_t offset = 0;
+    while (offset < bytes.size()) {
+        const ssize_t written = ::write(fdGuard.fd, bytes.data() + offset, bytes.size() - offset);
+        if (written < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return Error{ErrorCode::WriteError,
+                         std::string("write() failed: ") + std::strerror(errno)};
+        }
+        if (written == 0) {
+            return Error{ErrorCode::WriteError, "write() returned 0 bytes"};
+        }
+        offset += static_cast<std::size_t>(written);
+    }
+
+    if (opts.preservePermissions && hasExistingMode) {
+        if (::fchmod(fdGuard.fd, existingMode) != 0) {
+            return Error{ErrorCode::IOError,
+                         std::string("fchmod() failed: ") + std::strerror(errno)};
+        }
+    }
+
+    if (opts.fsyncFile) {
+        while (::fsync(fdGuard.fd) != 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return Error{ErrorCode::IOError,
+                         std::string("fsync() failed: ") + std::strerror(errno)};
+        }
+    }
+
+    if (fdGuard.close() != 0) {
+        return Error{ErrorCode::IOError, std::string("close() failed: ") + std::strerror(errno)};
+    }
+
+    if (::rename(tempGuard.path.c_str(), destPath.c_str()) != 0) {
+        return Error{ErrorCode::IOError, std::string("rename() failed: ") + std::strerror(errno)};
+    }
+    tempGuard.release();
+    return {};
+#endif
+}
+
+[[nodiscard]] inline Result<void> atomicWriteFile(const std::filesystem::path& destPath,
+                                                  std::string_view text,
+                                                  AtomicWriteOptions opts = {}) {
+    return atomicWriteFile(destPath,
+                           std::span<const std::uint8_t>(
+                               reinterpret_cast<const std::uint8_t*>(text.data()), text.size()),
+                           opts);
 }
 
 } // namespace yams::common
