@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 YAMS Contributors
 
+#include <yams/crypto/encoding.h>
+#include <yams/crypto/kdf.h>
 #include <yams/daemon/p2p/portable_series.h>
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
-
-#include <openssl/evp.h>
 
 namespace yams::daemon::p2p {
 namespace {
@@ -45,29 +44,6 @@ bool isWindowsDrivePrefix(std::string_view text) noexcept {
            text[1] == ':' && (text[2] == '\\' || text[2] == '/');
 }
 
-std::string normalizeMetadataKey(std::string_view key) {
-    std::string out;
-    out.reserve(key.size());
-    for (char ch : key) {
-        if (ch == '_' || ch == '-') {
-            continue;
-        }
-        out.push_back(asciiLower(ch));
-    }
-    return out;
-}
-
-std::string hexEncode(const std::array<unsigned char, 32>& digest) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(digest.size() * 2);
-    for (unsigned char byte : digest) {
-        out.push_back(kHex[(byte >> 4) & 0x0Fu]);
-        out.push_back(kHex[byte & 0x0Fu]);
-    }
-    return out;
-}
-
 bool headBeatsLww(const SeriesHead& lhs, const SeriesHead& rhs) noexcept {
     return std::tie(lhs.lamport, lhs.writerId, lhs.contentHash, lhs.headId) >
            std::tie(rhs.lamport, rhs.writerId, rhs.contentHash, rhs.headId);
@@ -96,18 +72,15 @@ Result<std::string> makePortableSeriesId(std::string_view originNodeId,
     canonical.push_back(':');
     canonical.append(logicalDocId);
 
-    std::array<unsigned char, 32> digest{};
-    unsigned int digestLen = 0;
-    if (EVP_Digest(canonical.data(), canonical.size(), digest.data(), &digestLen, EVP_sha256(),
-                   nullptr) != 1 ||
-        digestLen != digest.size()) {
+    auto digestRes = yams::crypto::sha256Raw(canonical);
+    if (!digestRes) {
         return Error{ErrorCode::InternalError, "failed to compute portable series digest"};
     }
 
     std::string seriesId;
-    seriesId.reserve(kSeriesIdPrefix.size() + digest.size() * 2);
+    seriesId.reserve(kSeriesIdPrefix.size() + digestRes.value().size() * 2);
     seriesId.append(kSeriesIdPrefix);
-    seriesId.append(hexEncode(digest));
+    seriesId.append(yams::crypto::hexEncode(digestRes.value()));
     return seriesId;
 }
 
@@ -115,7 +88,18 @@ bool isDeviceLocalPathKey(std::string_view key) noexcept {
     if (key.empty()) {
         return false;
     }
-    const std::string normalized = normalizeMetadataKey(key);
+    char buf[16];
+    std::size_t len = 0;
+    for (char ch : key) {
+        if (ch == '_' || ch == '-') {
+            continue;
+        }
+        if (len >= sizeof(buf)) {
+            return false;
+        }
+        buf[len++] = asciiLower(ch);
+    }
+    const std::string_view normalized(buf, len);
     return normalized == "filepath" || normalized == "abspath" || normalized == "localpath" ||
            normalized == "devicepath" || normalized == "sourcepath" || normalized == "workingdir" ||
            normalized == "hostname";

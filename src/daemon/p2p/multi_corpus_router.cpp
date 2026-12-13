@@ -83,6 +83,9 @@ void MultiCorpusRouter::setRoleResolver(RoleResolver resolver) {
 }
 
 Result<RouteOutcome> MultiCorpusRouter::routeInbound(const InboundSyncEnvelope& envelope) const {
+    if (envelope.senderNodeId.empty()) {
+        return Error{ErrorCode::PermissionDenied, "sender node id is required"};
+    }
     if (envelope.corpusId.empty()) {
         return Error{ErrorCode::NotFound, kOpaqueCorpusError};
     }
@@ -99,18 +102,12 @@ Result<RouteOutcome> MultiCorpusRouter::routeInbound(const InboundSyncEnvelope& 
         }
         policy = it->second.policy;
         handler = it->second.handler;
-        if (!envelope.senderNodeId.empty()) {
-            auto roleIt = it->second.peerRoles.find(envelope.senderNodeId);
-            if (roleIt != it->second.peerRoles.end()) {
-                resolvedRole = roleIt->second;
-            } else {
-                fallbackResolver = roleResolver_;
-            }
+        auto roleIt = it->second.peerRoles.find(envelope.senderNodeId);
+        if (roleIt != it->second.peerRoles.end()) {
+            resolvedRole = roleIt->second;
+        } else {
+            fallbackResolver = roleResolver_;
         }
-    }
-
-    if (envelope.senderNodeId.empty()) {
-        return Error{ErrorCode::PermissionDenied, "sender node id is required"};
     }
 
     if (!resolvedRole.has_value() && fallbackResolver) {
@@ -127,14 +124,24 @@ Result<RouteOutcome> MultiCorpusRouter::routeInbound(const InboundSyncEnvelope& 
         return Error{ErrorCode::PermissionDenied, "reader peers not permitted for corpus"};
     }
 
-    if (envelope.kind == SyncFrameKind::Write || envelope.kind == SyncFrameKind::Tombstone) {
-        if (!canWriterPublish(policy, isOwner, isReader)) {
-            return Error{ErrorCode::PermissionDenied, "sender role not permitted to write"};
-        }
-    }
-
-    if (envelope.kind == SyncFrameKind::Tombstone && !shouldPropagateTombstone(policy)) {
-        return RouteOutcome{RouteDisposition::DroppedLocalTombstone};
+    switch (envelope.kind) {
+        case SyncFrameKind::Write:
+            if (!canWriterPublish(policy, isOwner, isReader)) {
+                return Error{ErrorCode::PermissionDenied, "sender role not permitted to write"};
+            }
+            break;
+        case SyncFrameKind::Tombstone:
+            if (!canWriterPublish(policy, isOwner, isReader)) {
+                return Error{ErrorCode::PermissionDenied, "sender role not permitted to write"};
+            }
+            if (!shouldPropagateTombstone(policy)) {
+                return RouteOutcome{RouteDisposition::DroppedLocalTombstone};
+            }
+            break;
+        case SyncFrameKind::ReadSync:
+            break;
+        default:
+            return Error{ErrorCode::InvalidArgument, "unknown sync frame kind"};
     }
 
     auto dispatchResult = handler(envelope);

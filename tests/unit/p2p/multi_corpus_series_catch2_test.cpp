@@ -357,6 +357,35 @@ TEST_CASE("MultiCorpusRouter enforces per-ring tombstone propagation and role ga
     });
     REQUIRE(resolverReadCollab.has_value());
     CHECK(collabCalls == 1);
+
+    // Unknown SyncFrameKind fails closed with InvalidArgument.
+    const auto unknownKind = router.routeInbound(InboundSyncEnvelope{
+        .corpusId = "collab",
+        .senderNodeId = "resolver-reader",
+        .kind = static_cast<SyncFrameKind>(0xFF),
+        .payload = "bad-kind",
+    });
+    REQUIRE_FALSE(unknownKind.has_value());
+    CHECK(unknownKind.error().code == ErrorCode::InvalidArgument);
+
+    // Empty senderNodeId fails identically for registered and unregistered corpora.
+    const auto emptySenderRegistered = router.routeInbound(InboundSyncEnvelope{
+        .corpusId = "collab",
+        .senderNodeId = "",
+        .kind = SyncFrameKind::ReadSync,
+        .payload = "probe",
+    });
+    const auto emptySenderUnregistered = router.routeInbound(InboundSyncEnvelope{
+        .corpusId = "does-not-exist",
+        .senderNodeId = "",
+        .kind = SyncFrameKind::ReadSync,
+        .payload = "probe",
+    });
+    REQUIRE_FALSE(emptySenderRegistered.has_value());
+    REQUIRE_FALSE(emptySenderUnregistered.has_value());
+    CHECK(emptySenderRegistered.error().code == ErrorCode::PermissionDenied);
+    CHECK(emptySenderUnregistered.error().code == emptySenderRegistered.error().code);
+    CHECK(emptySenderUnregistered.error().message == emptySenderRegistered.error().message);
 }
 
 TEST_CASE("MultiCorpusRouter supports concurrent routing and reentrant handler queries",
