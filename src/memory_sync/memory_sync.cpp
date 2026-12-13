@@ -510,6 +510,9 @@ Result<storage::ObjectListPage> MemorySyncLoop::WriteCountingBackend::listPage(
 Result<void> MemorySyncLoop::publish(std::string_view logicalKey,
                                      std::span<const std::byte> content) {
     YAMS_ZONE_SCOPED_N("memory_sync.publish");
+    if (!RuntimeTrustStore::canLocalPublish(localRole_)) {
+        return Error{ErrorCode::Unauthorized, "reader role cannot publish local memory records"};
+    }
     if (auto valid = validateLogicalKey(logicalKey); !valid) {
         return valid.error();
     }
@@ -2056,6 +2059,22 @@ Result<DeltaApplyResult> MemorySyncLoop::applyDeltas(std::span<const MemoryDelta
     });
 
     for (const auto* delta : ordered) {
+        if (runtimeTrust_) {
+            const auto decision = runtimeTrust_->authorizeRecord(
+                delta->record.origin, delta->record.vv.get(delta->record.origin));
+            if (decision == TrustDecision::ReaderWriteRejected) {
+                ++result.readerWritesRejected;
+                continue;
+            }
+            if (decision == TrustDecision::Revoked) {
+                result.quarantined[delta->record.operationId] = "writer is revoked after counter";
+                continue;
+            }
+            if (decision == TrustDecision::Unauthorized) {
+                result.quarantined[delta->record.operationId] = "writer is not authorized";
+                continue;
+            }
+        }
         if (writerQuarantined(delta->record.origin)) {
             result.quarantined[delta->record.operationId] = "writer is durably quarantined";
             continue;

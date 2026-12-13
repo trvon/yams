@@ -27,6 +27,7 @@
 #include <yams/crypto/hasher.h>
 #include <yams/memory_sync/key_policy.h>
 #include <yams/memory_sync/records.h>
+#include <yams/memory_sync/sync_trust.h>
 #include <yams/memory_sync/version_vector.h>
 #include <yams/memory_sync/writer_auth.h>
 #include <yams/storage/storage_backend.h>
@@ -97,6 +98,7 @@ struct DeltaApplyResult {
     std::size_t received{0};
     std::size_t merged{0};
     std::size_t replayed{0};
+    std::size_t readerWritesRejected{0};
     std::map<std::string, std::string> quarantined{};
     VersionVector version;
 };
@@ -194,6 +196,15 @@ public:
                            std::function<void(std::string_view)> beforeCacheAllocation = {},
                            bool lexicalTestBackend = false);
 #endif
+
+    /// Configure optional runtime-mutable peer trust and local role enforcement.
+    void setRuntimeTrust(std::shared_ptr<RuntimeTrustStore> trustStore,
+                         SyncRole localRole = SyncRole::Writer) noexcept {
+        runtimeTrust_ = std::move(trustStore);
+        localRole_ = localRole;
+    }
+
+    [[nodiscard]] SyncRole localRole() const noexcept { return localRole_; }
 
     /// Publish `content` under `logicalKey`. Stores the content-addressed blob and
     /// an index record stamped with this node's version vector and hybrid timestamp.
@@ -927,6 +938,8 @@ private:
     /// Verification attempts, cache hits included. Unconditional so the object layout
     /// stays identical in library and test translation units.
     std::size_t fixedLayoutVerifyAttempts_{0};
+    std::shared_ptr<RuntimeTrustStore> runtimeTrust_{};
+    SyncRole localRole_{SyncRole::Writer};
 };
 
 #ifdef YAMS_TESTING
