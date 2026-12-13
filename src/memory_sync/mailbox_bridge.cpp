@@ -17,6 +17,10 @@ namespace {
 
 constexpr std::string_view kIndexPrefix = "index/";
 
+bool isMissingError(ErrorCode code) noexcept {
+    return code == ErrorCode::NotFound || code == ErrorCode::FileNotFound;
+}
+
 std::vector<std::byte> toBytes(std::string_view text) {
     std::vector<std::byte> out(text.size());
     if (!text.empty()) {
@@ -97,7 +101,7 @@ Result<MailboxPullStats> MailboxBridge::pullFromMailbox() {
             }
             fetchedHead = std::move(headResult.value());
         }
-    } else if (headResult.error().code != ErrorCode::NotFound) {
+    } else if (!isMissingError(headResult.error().code)) {
         return headResult.error();
     }
     consecutiveFastPathHits_ = 0;
@@ -135,6 +139,10 @@ Result<MailboxPullStats> MailboxBridge::pullFromMailbox() {
             }
             auto recordBytes = mailbox_->retrieve(key);
             if (!recordBytes) {
+                if (isMissingError(recordBytes.error().code)) {
+                    // Index key vanished concurrently (e.g. GC/compaction); skip cleanly.
+                    continue;
+                }
                 return recordBytes.error();
             }
             if (recordBytes.value().size() > config_.maxEnvelopeBytes ||
@@ -151,7 +159,7 @@ Result<MailboxPullStats> MailboxBridge::pullFromMailbox() {
             if (!record.value().isTombstone()) {
                 auto blob = mailbox_->retrieve(MemorySyncLoop::blobKey(record.value().entryHash));
                 if (!blob) {
-                    if (blob.error().code == ErrorCode::NotFound) {
+                    if (isMissingError(blob.error().code)) {
                         // Peer may still be uploading blob/index; retry on next pull.
                         ++stats.deltasQuarantined;
                         continue;

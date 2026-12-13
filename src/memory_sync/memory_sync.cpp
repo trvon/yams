@@ -2290,8 +2290,9 @@ MemorySyncLoop::exportAllDeltasAfter(const VersionVector& peerVersion, std::size
         }
     }
 
-    const bool hasMore = std::ranges::any_of(
+    const bool remaining = std::ranges::any_of(
         writers, [](const PendingWriter& writer) { return writer.nextRecord.has_value(); });
+    const bool hasMore = !deltas.empty() && remaining;
     return MemoryDeltaBatch{.deltas = std::move(deltas), .hasMore = hasMore};
 }
 
