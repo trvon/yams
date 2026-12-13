@@ -36,6 +36,8 @@ public:
         std::string accessKey; // S3 access key (unused in BearerHttp mode)
         std::string secretKey; // S3 secret key or Bearer token
         long timeoutMs{15000};
+        std::size_t maxResponseBodyBytes{64 * 1024 * 1024};
+        std::size_t maxResponseHeaderBytes{64 * 1024};
     };
 
     struct ObjectHead {

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -587,4 +588,56 @@ TEST_CASE("MailboxHttpBackend rejects zero listPage limit", "[storage][mailbox]"
     auto res = backend.listPage("", std::nullopt, 0);
     REQUIRE_FALSE(res.has_value());
     CHECK(res.error().code == ErrorCode::InvalidArgument);
+}
+
+TEST_CASE("SealedBackend forged high-ratchetStep ciphertext does not advance read ratchet",
+          "[storage][sealed][security]") {
+    auto inner = std::make_shared<InMemoryBackend>();
+    const auto cfg = makeTestConfig();
+    SealedBackend sealed(inner, cfg);
+
+    REQUIRE(sealed.store("blob/legit-0", toBytes("authentic-step-0")).has_value());
+    CHECK(sealed.readRatchetStep() == 0);
+
+    auto makeForgedPayload = [&](std::uint32_t forgedStep) {
+        std::vector<std::byte> forged(SealedBackend::kHeaderSize + 32, std::byte{0xAB});
+        forged[0] = std::byte{SealedBackend::kFormatVersion};
+        forged[1] = static_cast<std::byte>((cfg.keyEpoch >> 24) & 0xffu);
+        forged[2] = static_cast<std::byte>((cfg.keyEpoch >> 16) & 0xffu);
+        forged[3] = static_cast<std::byte>((cfg.keyEpoch >> 8) & 0xffu);
+        forged[4] = static_cast<std::byte>(cfg.keyEpoch & 0xffu);
+        forged[5] = static_cast<std::byte>((forgedStep >> 24) & 0xffu);
+        forged[6] = static_cast<std::byte>((forgedStep >> 16) & 0xffu);
+        forged[7] = static_cast<std::byte>((forgedStep >> 8) & 0xffu);
+        forged[8] = static_cast<std::byte>(forgedStep & 0xffu);
+        forged[21] = std::byte{0};
+        forged[22] = std::byte{0};
+        forged[23] = std::byte{0};
+        forged[24] = std::byte{16};
+        return forged;
+    };
+
+    const auto forgedKey = sealed.sealKey("blob/forged-high-step");
+    REQUIRE(forgedKey.has_value());
+    REQUIRE(inner->store(forgedKey.value(), makeForgedPayload(2500)).has_value());
+
+    auto bad = sealed.retrieve("blob/forged-high-step");
+    REQUIRE_FALSE(bad.has_value());
+    CHECK(bad.error().code == ErrorCode::InvalidData);
+    CHECK(sealed.readRatchetStep() == 0);
+
+    REQUIRE(
+        inner
+            ->store(forgedKey.value(), makeForgedPayload(std::numeric_limits<std::uint32_t>::max()))
+            .has_value());
+    auto maxStepBad = sealed.retrieve("blob/forged-high-step");
+    REQUIRE_FALSE(maxStepBad.has_value());
+    CHECK(maxStepBad.error().code == ErrorCode::InvalidData);
+    CHECK(sealed.readRatchetStep() == 0);
+
+    // Authentic step-0 object must still decrypt cleanly and advance readRatchetStep to 1.
+    auto legit = sealed.retrieve("blob/legit-0");
+    REQUIRE(legit.has_value());
+    CHECK(fromBytes(legit.value()) == "authentic-step-0");
+    CHECK(sealed.readRatchetStep() == 1);
 }

@@ -2,13 +2,12 @@
 // Copyright 2026 YAMS Contributors
 #include <yams/storage/sealed_backend.h>
 
+#include <yams/crypto/encoding.h>
+#include <yams/crypto/kdf.h>
+#include <yams/crypto/openssl_raii.h>
+
 #include <openssl/crypto.h>
-#include <openssl/err.h>
 #include <openssl/evp.h>
-#include <openssl/hmac.h>
-#include <openssl/kdf.h>
-#include <openssl/params.h>
-#include <openssl/rand.h>
 
 #include <algorithm>
 #include <array>
@@ -23,6 +22,10 @@
 namespace yams::storage {
 namespace {
 
+constexpr std::size_t kMaxAeadPayloadBytes =
+    static_cast<std::size_t>(std::numeric_limits<int>::max() - 16);
+constexpr std::size_t kMaxAeadAadBytes = static_cast<std::size_t>(std::numeric_limits<int>::max());
+
 inline void writeBE32(std::uint8_t* dst, std::uint32_t v) noexcept {
     dst[0] = static_cast<std::uint8_t>((v >> 24) & 0xffu);
     dst[1] = static_cast<std::uint8_t>((v >> 16) & 0xffu);
@@ -35,170 +38,15 @@ inline std::uint32_t readBE32(const std::uint8_t* src) noexcept {
            (static_cast<std::uint32_t>(src[2]) << 8) | static_cast<std::uint32_t>(src[3]);
 }
 
-std::string opensslError() {
-    const unsigned long err = ERR_get_error();
-    if (err == 0) {
-        return "unknown OpenSSL error";
-    }
-    char buf[256]{};
-    ERR_error_string_n(err, buf, sizeof(buf));
-    return std::string(buf);
-}
-
-// URL-safe Base64 (RFC 4648 Section 5) without padding.
-std::string base64UrlEncode(std::span<const std::uint8_t> in) {
-    static constexpr char kTable[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    std::string out;
-    out.reserve((in.size() * 4 + 2) / 3);
-
-    std::size_t i = 0;
-    while (i + 3 <= in.size()) {
-        const std::uint32_t v = (static_cast<std::uint32_t>(in[i]) << 16) |
-                                (static_cast<std::uint32_t>(in[i + 1]) << 8) |
-                                static_cast<std::uint32_t>(in[i + 2]);
-        out.push_back(kTable[(v >> 18) & 0x3fu]);
-        out.push_back(kTable[(v >> 12) & 0x3fu]);
-        out.push_back(kTable[(v >> 6) & 0x3fu]);
-        out.push_back(kTable[v & 0x3fu]);
-        i += 3;
-    }
-
-    const std::size_t rem = in.size() - i;
-    if (rem == 1) {
-        const std::uint32_t v = static_cast<std::uint32_t>(in[i]) << 16;
-        out.push_back(kTable[(v >> 18) & 0x3fu]);
-        out.push_back(kTable[(v >> 12) & 0x3fu]);
-    } else if (rem == 2) {
-        const std::uint32_t v = (static_cast<std::uint32_t>(in[i]) << 16) |
-                                (static_cast<std::uint32_t>(in[i + 1]) << 8);
-        out.push_back(kTable[(v >> 18) & 0x3fu]);
-        out.push_back(kTable[(v >> 12) & 0x3fu]);
-        out.push_back(kTable[(v >> 6) & 0x3fu]);
-    }
-    return out;
-}
-
-Result<std::vector<std::uint8_t>> base64UrlDecode(std::string_view in) {
-    auto decodeChar = [](char c) -> int {
-        if (c >= 'A' && c <= 'Z') {
-            return c - 'A';
-        }
-        if (c >= 'a' && c <= 'z') {
-            return 26 + (c - 'a');
-        }
-        if (c >= '0' && c <= '9') {
-            return 52 + (c - '0');
-        }
-        if (c == '-') {
-            return 62;
-        }
-        if (c == '_') {
-            return 63;
-        }
-        return -1;
-    };
-
-    if (in.size() % 4 == 1) {
-        return Error{ErrorCode::InvalidData, "invalid base64url length"};
-    }
-
-    std::vector<std::uint8_t> out;
-    out.reserve((in.size() * 3) / 4);
-
-    std::size_t i = 0;
-    while (i + 4 <= in.size()) {
-        const int a = decodeChar(in[i]);
-        const int b = decodeChar(in[i + 1]);
-        const int c = decodeChar(in[i + 2]);
-        const int d = decodeChar(in[i + 3]);
-        if (a < 0 || b < 0 || c < 0 || d < 0) {
-            return Error{ErrorCode::InvalidData, "invalid base64url character"};
-        }
-        const std::uint32_t v =
-            (static_cast<std::uint32_t>(a) << 18) | (static_cast<std::uint32_t>(b) << 12) |
-            (static_cast<std::uint32_t>(c) << 6) | static_cast<std::uint32_t>(d);
-        out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xffu));
-        out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xffu));
-        out.push_back(static_cast<std::uint8_t>(v & 0xffu));
-        i += 4;
-    }
-
-    const std::size_t rem = in.size() - i;
-    if (rem == 2) {
-        const int a = decodeChar(in[i]);
-        const int b = decodeChar(in[i + 1]);
-        if (a < 0 || b < 0) {
-            return Error{ErrorCode::InvalidData, "invalid base64url character"};
-        }
-        if ((b & 0x0f) != 0) {
-            return Error{ErrorCode::InvalidData, "non-zero base64url trailing bits"};
-        }
-        const std::uint32_t v =
-            (static_cast<std::uint32_t>(a) << 18) | (static_cast<std::uint32_t>(b) << 12);
-        out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xffu));
-    } else if (rem == 3) {
-        const int a = decodeChar(in[i]);
-        const int b = decodeChar(in[i + 1]);
-        const int c = decodeChar(in[i + 2]);
-        if (a < 0 || b < 0 || c < 0) {
-            return Error{ErrorCode::InvalidData, "invalid base64url character"};
-        }
-        if ((c & 0x03) != 0) {
-            return Error{ErrorCode::InvalidData, "non-zero base64url trailing bits"};
-        }
-        const std::uint32_t v = (static_cast<std::uint32_t>(a) << 18) |
-                                (static_cast<std::uint32_t>(b) << 12) |
-                                (static_cast<std::uint32_t>(c) << 6);
-        out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xffu));
-        out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xffu));
-    }
-    return out;
-}
-
-Result<std::array<std::uint8_t, 32>> hkdfExpand32(const std::array<std::uint8_t, 32>& prk,
+Result<std::array<std::uint8_t, 32>> deriveHkdf32(const std::array<std::uint8_t, 32>& ikm,
                                                   std::span<const std::uint8_t> info) {
+    auto derived = yams::crypto::hkdfSha256(ikm, {}, info, 32);
+    if (!derived) {
+        return derived.error();
+    }
     std::array<std::uint8_t, 32> out{};
-    EVP_KDF* kdf = EVP_KDF_fetch(nullptr, "HKDF", nullptr);
-    if (!kdf) {
-        return Error{ErrorCode::InternalError, "EVP_KDF_fetch(HKDF) failed: " + opensslError()};
-    }
-    EVP_KDF_CTX* kctx = EVP_KDF_CTX_new(kdf);
-    EVP_KDF_free(kdf);
-    if (!kctx) {
-        return Error{ErrorCode::InternalError, "EVP_KDF_CTX_new failed"};
-    }
-
-    int mode = EVP_KDF_HKDF_MODE_EXPAND_ONLY;
-    char digest[] = "SHA256";
-    OSSL_PARAM params[] = {
-        OSSL_PARAM_construct_int("mode", &mode),
-        OSSL_PARAM_construct_utf8_string("digest", digest, 0),
-        OSSL_PARAM_construct_octet_string("key", const_cast<std::uint8_t*>(prk.data()), prk.size()),
-        OSSL_PARAM_construct_octet_string("info", const_cast<std::uint8_t*>(info.data()),
-                                          info.size()),
-        OSSL_PARAM_construct_end(),
-    };
-
-    const int ok = EVP_KDF_derive(kctx, out.data(), out.size(), params);
-    EVP_KDF_CTX_free(kctx);
-    if (ok != 1) {
-        OPENSSL_cleanse(out.data(), out.size());
-        return Error{ErrorCode::InternalError, "HKDF-Expand failed: " + opensslError()};
-    }
-    return out;
-}
-
-Result<std::array<std::uint8_t, 32>> hmacSha256(std::span<const std::uint8_t> key,
-                                                std::span<const std::uint8_t> data) {
-    std::array<std::uint8_t, 32> out{};
-    unsigned int outLen = 0;
-    if (!HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()), data.data(), data.size(),
-              out.data(), &outLen) ||
-        outLen != out.size()) {
-        OPENSSL_cleanse(out.data(), out.size());
-        return Error{ErrorCode::InternalError, "HMAC-SHA256 failed: " + opensslError()};
-    }
+    std::memcpy(out.data(), derived.value().data(), out.size());
+    OPENSSL_cleanse(derived.value().data(), derived.value().size());
     return out;
 }
 
@@ -225,44 +73,42 @@ public:
         if (!cipher_) {
             return Error{ErrorCode::InternalError, "AES-256-SIV cipher unavailable"};
         }
-        EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+        if (pt.size() > kMaxAeadPayloadBytes || aad.size() > kMaxAeadAadBytes) {
+            return Error{ErrorCode::InvalidArgument, "AES-256-SIV input exceeds OpenSSL limit"};
+        }
+        yams::crypto::CipherCtxPtr ctx(EVP_CIPHER_CTX_new());
         if (!ctx) {
             return Error{ErrorCode::InternalError, "EVP_CIPHER_CTX_new failed"};
         }
-        auto cleanup = [&]() { EVP_CIPHER_CTX_free(ctx); };
 
-        if (EVP_EncryptInit_ex2(ctx, cipher_, key_.data(), nullptr, nullptr) != 1) {
-            cleanup();
+        if (EVP_EncryptInit_ex2(ctx.get(), cipher_, key_.data(), nullptr, nullptr) != 1) {
             return Error{ErrorCode::InternalError,
-                         "AES-256-SIV EncryptInit failed: " + opensslError()};
+                         "AES-256-SIV EncryptInit failed: " + yams::crypto::opensslErrorString()};
         }
         int outLen = 0;
         if (!aad.empty()) {
-            if (EVP_EncryptUpdate(ctx, nullptr, &outLen, aad.data(),
+            if (EVP_EncryptUpdate(ctx.get(), nullptr, &outLen, aad.data(),
                                   static_cast<int>(aad.size())) != 1) {
-                cleanup();
-                return Error{ErrorCode::InternalError, "AES-256-SIV AAD failed: " + opensslError()};
+                return Error{ErrorCode::InternalError,
+                             "AES-256-SIV AAD failed: " + yams::crypto::opensslErrorString()};
             }
         }
         std::vector<std::uint8_t> out(16 + pt.size());
         int ctLen = 0;
-        if (EVP_EncryptUpdate(ctx, out.data() + 16, &ctLen, pt.data(),
+        if (EVP_EncryptUpdate(ctx.get(), out.data() + 16, &ctLen, pt.data(),
                               static_cast<int>(pt.size())) != 1) {
-            cleanup();
             return Error{ErrorCode::InternalError,
-                         "AES-256-SIV EncryptUpdate failed: " + opensslError()};
+                         "AES-256-SIV EncryptUpdate failed: " + yams::crypto::opensslErrorString()};
         }
         int finLen = 0;
-        if (EVP_EncryptFinal_ex(ctx, out.data() + 16 + ctLen, &finLen) != 1) {
-            cleanup();
+        if (EVP_EncryptFinal_ex(ctx.get(), out.data() + 16 + ctLen, &finLen) != 1) {
             return Error{ErrorCode::InternalError,
-                         "AES-256-SIV EncryptFinal failed: " + opensslError()};
+                         "AES-256-SIV EncryptFinal failed: " + yams::crypto::opensslErrorString()};
         }
-        if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 16, out.data()) != 1) {
-            cleanup();
-            return Error{ErrorCode::InternalError, "AES-256-SIV GET_TAG failed: " + opensslError()};
+        if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_GET_TAG, 16, out.data()) != 1) {
+            return Error{ErrorCode::InternalError,
+                         "AES-256-SIV GET_TAG failed: " + yams::crypto::opensslErrorString()};
         }
-        cleanup();
         out.resize(16 + static_cast<std::size_t>(ctLen + finLen));
         return out;
     }
@@ -275,44 +121,43 @@ public:
         if (sealed.size() < 16) {
             return Error{ErrorCode::InvalidData, "AES-256-SIV ciphertext too short"};
         }
-        EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+        const std::size_t ctSize = sealed.size() - 16;
+        if (ctSize > kMaxAeadPayloadBytes || aad.size() > kMaxAeadAadBytes) {
+            return Error{ErrorCode::InvalidArgument, "AES-256-SIV input exceeds OpenSSL limit"};
+        }
+        yams::crypto::CipherCtxPtr ctx(EVP_CIPHER_CTX_new());
         if (!ctx) {
             return Error{ErrorCode::InternalError, "EVP_CIPHER_CTX_new failed"};
         }
-        auto cleanup = [&]() { EVP_CIPHER_CTX_free(ctx); };
 
-        if (EVP_DecryptInit_ex2(ctx, cipher_, key_.data(), nullptr, nullptr) != 1) {
-            cleanup();
+        if (EVP_DecryptInit_ex2(ctx.get(), cipher_, key_.data(), nullptr, nullptr) != 1) {
             return Error{ErrorCode::InternalError,
-                         "AES-256-SIV DecryptInit failed: " + opensslError()};
+                         "AES-256-SIV DecryptInit failed: " + yams::crypto::opensslErrorString()};
         }
-        if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 16,
+        if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_TAG, 16,
                                 const_cast<std::uint8_t*>(sealed.data())) != 1) {
-            cleanup();
-            return Error{ErrorCode::InternalError, "AES-256-SIV SET_TAG failed: " + opensslError()};
+            return Error{ErrorCode::InternalError,
+                         "AES-256-SIV SET_TAG failed: " + yams::crypto::opensslErrorString()};
         }
         int outLen = 0;
         if (!aad.empty()) {
-            if (EVP_DecryptUpdate(ctx, nullptr, &outLen, aad.data(),
+            if (EVP_DecryptUpdate(ctx.get(), nullptr, &outLen, aad.data(),
                                   static_cast<int>(aad.size())) != 1) {
-                cleanup();
                 return Error{ErrorCode::InvalidData, "AES-256-SIV Decrypt AAD failed"};
             }
         }
-        const std::size_t ctSize = sealed.size() - 16;
         std::vector<std::uint8_t> pt(ctSize);
         int ptLen = 0;
-        if (EVP_DecryptUpdate(ctx, pt.data(), &ptLen, sealed.data() + 16,
+        if (EVP_DecryptUpdate(ctx.get(), pt.data(), &ptLen, sealed.data() + 16,
                               static_cast<int>(ctSize)) != 1) {
-            cleanup();
+            OPENSSL_cleanse(pt.data(), pt.size());
             return Error{ErrorCode::InvalidData, "AES-256-SIV authentication failed"};
         }
         int finLen = 0;
-        if (EVP_DecryptFinal_ex(ctx, pt.data() + ptLen, &finLen) != 1) {
-            cleanup();
+        if (EVP_DecryptFinal_ex(ctx.get(), pt.data() + ptLen, &finLen) != 1) {
+            OPENSSL_cleanse(pt.data(), pt.size());
             return Error{ErrorCode::InvalidData, "AES-256-SIV authentication failed"};
         }
-        cleanup();
         pt.resize(static_cast<std::size_t>(ptLen + finLen));
         return pt;
     }
@@ -326,45 +171,43 @@ Result<std::vector<std::uint8_t>> chachaSeal(const std::array<std::uint8_t, 32>&
                                              const std::array<std::uint8_t, 12>& nonce,
                                              std::span<const std::uint8_t> aad,
                                              std::span<const std::uint8_t> pt) {
-    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    if (pt.size() > kMaxAeadPayloadBytes || aad.size() > kMaxAeadAadBytes) {
+        return Error{ErrorCode::InvalidArgument, "ChaCha20-Poly1305 input exceeds OpenSSL limit"};
+    }
+    yams::crypto::CipherCtxPtr ctx(EVP_CIPHER_CTX_new());
     if (!ctx) {
         return Error{ErrorCode::InternalError, "EVP_CIPHER_CTX_new failed"};
     }
-    auto cleanup = [&]() { EVP_CIPHER_CTX_free(ctx); };
 
-    if (EVP_EncryptInit_ex(ctx, EVP_chacha20_poly1305(), nullptr, nullptr, nullptr) != 1 ||
-        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, 12, nullptr) != 1 ||
-        EVP_EncryptInit_ex(ctx, nullptr, nullptr, key.data(), nonce.data()) != 1) {
-        cleanup();
-        return Error{ErrorCode::InternalError, "ChaCha20-Poly1305 init failed: " + opensslError()};
+    if (EVP_EncryptInit_ex(ctx.get(), EVP_chacha20_poly1305(), nullptr, nullptr, nullptr) != 1 ||
+        EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_IVLEN, 12, nullptr) != 1 ||
+        EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, key.data(), nonce.data()) != 1) {
+        return Error{ErrorCode::InternalError,
+                     "ChaCha20-Poly1305 init failed: " + yams::crypto::opensslErrorString()};
     }
     int outLen = 0;
     if (!aad.empty()) {
-        if (EVP_EncryptUpdate(ctx, nullptr, &outLen, aad.data(), static_cast<int>(aad.size())) !=
-            1) {
-            cleanup();
+        if (EVP_EncryptUpdate(ctx.get(), nullptr, &outLen, aad.data(),
+                              static_cast<int>(aad.size())) != 1) {
             return Error{ErrorCode::InternalError, "ChaCha20-Poly1305 AAD failed"};
         }
     }
     std::vector<std::uint8_t> out(pt.size() + 16);
     int ctLen = 0;
     if (!pt.empty()) {
-        if (EVP_EncryptUpdate(ctx, out.data(), &ctLen, pt.data(), static_cast<int>(pt.size())) !=
-            1) {
-            cleanup();
+        if (EVP_EncryptUpdate(ctx.get(), out.data(), &ctLen, pt.data(),
+                              static_cast<int>(pt.size())) != 1) {
             return Error{ErrorCode::InternalError, "ChaCha20-Poly1305 EncryptUpdate failed"};
         }
     }
     int finLen = 0;
-    if (EVP_EncryptFinal_ex(ctx, out.data() + ctLen, &finLen) != 1) {
-        cleanup();
+    if (EVP_EncryptFinal_ex(ctx.get(), out.data() + ctLen, &finLen) != 1) {
         return Error{ErrorCode::InternalError, "ChaCha20-Poly1305 EncryptFinal failed"};
     }
-    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 16, out.data() + ctLen + finLen) != 1) {
-        cleanup();
+    if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_GET_TAG, 16, out.data() + ctLen + finLen) !=
+        1) {
         return Error{ErrorCode::InternalError, "ChaCha20-Poly1305 GET_TAG failed"};
     }
-    cleanup();
     out.resize(static_cast<std::size_t>(ctLen + finLen + 16));
     return out;
 }
@@ -377,53 +220,60 @@ Result<std::vector<std::uint8_t>> chachaUnseal(const std::array<std::uint8_t, 32
         return Error{ErrorCode::InvalidData, "ChaCha20-Poly1305 ciphertext too short"};
     }
     const std::size_t ctSize = ctWithTag.size() - 16;
+    if (ctSize > kMaxAeadPayloadBytes || aad.size() > kMaxAeadAadBytes) {
+        return Error{ErrorCode::InvalidArgument, "ChaCha20-Poly1305 input exceeds OpenSSL limit"};
+    }
 
-    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    yams::crypto::CipherCtxPtr ctx(EVP_CIPHER_CTX_new());
     if (!ctx) {
         return Error{ErrorCode::InternalError, "EVP_CIPHER_CTX_new failed"};
     }
-    auto cleanup = [&]() { EVP_CIPHER_CTX_free(ctx); };
 
-    if (EVP_DecryptInit_ex(ctx, EVP_chacha20_poly1305(), nullptr, nullptr, nullptr) != 1 ||
-        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, 12, nullptr) != 1 ||
-        EVP_DecryptInit_ex(ctx, nullptr, nullptr, key.data(), nonce.data()) != 1) {
-        cleanup();
+    if (EVP_DecryptInit_ex(ctx.get(), EVP_chacha20_poly1305(), nullptr, nullptr, nullptr) != 1 ||
+        EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_IVLEN, 12, nullptr) != 1 ||
+        EVP_DecryptInit_ex(ctx.get(), nullptr, nullptr, key.data(), nonce.data()) != 1) {
         return Error{ErrorCode::InternalError, "ChaCha20-Poly1305 decrypt init failed"};
     }
     int outLen = 0;
     if (!aad.empty()) {
-        if (EVP_DecryptUpdate(ctx, nullptr, &outLen, aad.data(), static_cast<int>(aad.size())) !=
-            1) {
-            cleanup();
+        if (EVP_DecryptUpdate(ctx.get(), nullptr, &outLen, aad.data(),
+                              static_cast<int>(aad.size())) != 1) {
             return Error{ErrorCode::InvalidData, "ChaCha20-Poly1305 decrypt AAD failed"};
         }
     }
     std::vector<std::uint8_t> pt(ctSize);
     int ptLen = 0;
     if (ctSize > 0) {
-        if (EVP_DecryptUpdate(ctx, pt.data(), &ptLen, ctWithTag.data(), static_cast<int>(ctSize)) !=
-            1) {
-            cleanup();
+        if (EVP_DecryptUpdate(ctx.get(), pt.data(), &ptLen, ctWithTag.data(),
+                              static_cast<int>(ctSize)) != 1) {
+            OPENSSL_cleanse(pt.data(), pt.size());
             return Error{ErrorCode::InvalidData, "ChaCha20-Poly1305 DecryptUpdate failed"};
         }
     }
-    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 16,
+    if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_TAG, 16,
                             const_cast<std::uint8_t*>(ctWithTag.data() + ctSize)) != 1) {
-        cleanup();
+        OPENSSL_cleanse(pt.data(), pt.size());
         return Error{ErrorCode::InvalidData, "ChaCha20-Poly1305 SET_TAG failed"};
     }
     int finLen = 0;
-    if (EVP_DecryptFinal_ex(ctx, pt.data() + ptLen, &finLen) != 1) {
-        cleanup();
+    if (EVP_DecryptFinal_ex(ctx.get(), pt.data() + ptLen, &finLen) != 1) {
+        OPENSSL_cleanse(pt.data(), pt.size());
         return Error{ErrorCode::InvalidData, "ChaCha20-Poly1305 authentication failed"};
     }
-    cleanup();
     pt.resize(static_cast<std::size_t>(ptLen + finLen));
     return pt;
 }
 
 class ForwardSecureRatchet {
 public:
+    static constexpr std::uint32_t kMaxSkip = 4096;
+    static constexpr std::size_t kMaxSkippedKeys = 4096;
+
+    struct CandidateReadKey {
+        std::array<std::uint8_t, 32> key{};
+        bool alreadyCached{false};
+    };
+
     ForwardSecureRatchet(std::uint32_t epoch, const std::array<std::uint8_t, 32>& initialChainKey)
         : epoch_(epoch), chainKey_(initialChainKey) {}
 
@@ -453,32 +303,73 @@ public:
         return std::make_pair(usedStep, derived.value());
     }
 
-    Result<std::array<std::uint8_t, 32>> readKeyForStep(std::uint32_t targetStep) {
+    /// Derive the candidate message key for `targetStep` without mutating ratchet state.
+    /// Callers MUST verify the AEAD tag before invoking `commitReadStep(targetStep)`.
+    Result<CandidateReadKey> deriveCandidateReadKey(std::uint32_t targetStep) const {
+        if (targetStep == std::numeric_limits<std::uint32_t>::max()) {
+            return Error{ErrorCode::InvalidData, "ratchet step space exhausted"};
+        }
         if (auto it = skippedKeys_.find(targetStep); it != skippedKeys_.end()) {
-            return it->second;
+            return CandidateReadKey{it->second, true};
         }
         if (targetStep < step_) {
             return Error{ErrorCode::InvalidData, "ratchet step already retired (forward-secure)"};
         }
-        constexpr std::uint32_t kMaxSkip = 4096;
         if (targetStep - step_ > kMaxSkip) {
             return Error{ErrorCode::InvalidData, "ratchet jump exceeds max skip window"};
         }
-        while (step_ < targetStep) {
+        const std::size_t newEntries = static_cast<std::size_t>(targetStep - step_) + 1;
+        if (skippedKeys_.size() + newEntries > kMaxSkippedKeys) {
+            return Error{ErrorCode::ResourceExhausted, "ratchet skipped-key cache limit reached"};
+        }
+
+        std::array<std::uint8_t, 32> tmpCk = chainKey_;
+        yams::crypto::ScopedCleanse ckGuard(tmpCk);
+
+        std::array<std::uint8_t, 32> candidateMk{};
+        for (std::uint32_t s = step_; s <= targetStep; ++s) {
+            auto stepRes = deriveStep(epoch_, s, tmpCk);
+            if (!stepRes) {
+                OPENSSL_cleanse(candidateMk.data(), candidateMk.size());
+                return stepRes.error();
+            }
+            OPENSSL_cleanse(tmpCk.data(), tmpCk.size());
+            tmpCk = stepRes.value().second;
+            OPENSSL_cleanse(stepRes.value().second.data(), stepRes.value().second.size());
+            if (s == targetStep) {
+                candidateMk = stepRes.value().first;
+            }
+            OPENSSL_cleanse(stepRes.value().first.data(), stepRes.value().first.size());
+        }
+        return CandidateReadKey{candidateMk, false};
+    }
+
+    /// Commit the ratchet advance and populate `skippedKeys_` up to `targetStep` AFTER AEAD
+    /// authentication has succeeded.
+    Result<void> commitReadStep(std::uint32_t targetStep) {
+        if (targetStep == std::numeric_limits<std::uint32_t>::max()) {
+            return Error{ErrorCode::InvalidData, "ratchet step space exhausted"};
+        }
+        if (skippedKeys_.contains(targetStep) || targetStep < step_) {
+            return {};
+        }
+        if (targetStep - step_ > kMaxSkip) {
+            return Error{ErrorCode::InvalidData, "ratchet jump exceeds max skip window"};
+        }
+        const std::size_t newEntries = static_cast<std::size_t>(targetStep - step_) + 1;
+        if (skippedKeys_.size() + newEntries > kMaxSkippedKeys) {
+            return Error{ErrorCode::ResourceExhausted, "ratchet skipped-key cache limit reached"};
+        }
+        while (step_ <= targetStep) {
             const std::uint32_t s = step_;
             auto mk = deriveAndAdvance(s);
             if (!mk) {
                 return mk.error();
             }
             skippedKeys_[s] = mk.value();
+            OPENSSL_cleanse(mk.value().data(), mk.value().size());
         }
-        const std::uint32_t s = step_;
-        auto mk = deriveAndAdvance(s);
-        if (!mk) {
-            return mk.error();
-        }
-        skippedKeys_[s] = mk.value();
-        return mk.value();
+        return {};
     }
 
     void retireBelow(std::uint32_t minStep) {
@@ -493,32 +384,40 @@ public:
     }
 
 private:
-    Result<std::array<std::uint8_t, 32>> deriveAndAdvance(std::uint32_t s) {
+    static Result<std::pair<std::array<std::uint8_t, 32>, std::array<std::uint8_t, 32>>>
+    deriveStep(std::uint32_t epoch, std::uint32_t s, const std::array<std::uint8_t, 32>& ck) {
         std::array<std::uint8_t, 25> mkInfo{};
         std::memcpy(mkInfo.data(), "yams-sealed-mk-v1", 17);
-        writeBE32(mkInfo.data() + 17, epoch_);
+        writeBE32(mkInfo.data() + 17, epoch);
         writeBE32(mkInfo.data() + 21, s);
 
         std::array<std::uint8_t, 25> ckInfo{};
         std::memcpy(ckInfo.data(), "yams-sealed-ck-v1", 17);
-        writeBE32(ckInfo.data() + 17, epoch_);
+        writeBE32(ckInfo.data() + 17, epoch);
         writeBE32(ckInfo.data() + 21, s);
 
-        auto mk = hkdfExpand32(chainKey_, mkInfo);
+        auto mk = deriveHkdf32(ck, mkInfo);
         if (!mk) {
             return mk.error();
         }
-        auto nextCk = hkdfExpand32(chainKey_, ckInfo);
+        auto nextCk = deriveHkdf32(ck, ckInfo);
         if (!nextCk) {
             OPENSSL_cleanse(mk.value().data(), mk.value().size());
             return nextCk.error();
         }
+        return std::make_pair(mk.value(), nextCk.value());
+    }
 
+    Result<std::array<std::uint8_t, 32>> deriveAndAdvance(std::uint32_t s) {
+        auto stepRes = deriveStep(epoch_, s, chainKey_);
+        if (!stepRes) {
+            return stepRes.error();
+        }
         OPENSSL_cleanse(chainKey_.data(), chainKey_.size());
-        chainKey_ = nextCk.value();
-        OPENSSL_cleanse(nextCk.value().data(), nextCk.value().size());
+        chainKey_ = stepRes.value().second;
+        OPENSSL_cleanse(stepRes.value().second.data(), stepRes.value().second.size());
         ++step_;
-        return mk.value();
+        return stepRes.value().first;
     }
 
     std::uint32_t epoch_{1};
@@ -555,22 +454,27 @@ struct SealedBackend::Impl {
 
     Impl(std::shared_ptr<IStorageBackend> innerBackend, const SealedBackendConfig& config)
         : inner(std::move(innerBackend)), siv(config.nameKey),
-          mailboxPrefix(base64UrlEncode(config.mailboxId) + "/"),
+          mailboxPrefix(yams::crypto::base64UrlEncode(config.mailboxId) + "/"),
           writeRatchet(config.keyEpoch, config.initialChainKey),
           readRatchet(config.keyEpoch, config.initialChainKey) {}
 
     Result<std::vector<std::byte>> sealValue(std::string_view plaintextKey,
                                              std::string_view sealedKey,
                                              std::span<const std::byte> data) {
-        if (data.size() > std::numeric_limits<std::uint32_t>::max()) {
-            return Error{ErrorCode::InvalidArgument, "payload exceeds 4 GiB sealed header limit"};
+        if (data.size() > kMaxAeadPayloadBytes) {
+            return Error{ErrorCode::InvalidArgument, "payload exceeds sealed AEAD size limit"};
         }
         const std::size_t floorBytes = isIndexKey(plaintextKey) ? kIndexFloorBytes : 0;
         const std::size_t paddedLen = SealedBackend::padmeLength(data.size(), floorBytes);
+        if (paddedLen > kMaxAeadPayloadBytes) {
+            return Error{ErrorCode::InvalidArgument,
+                         "padded payload exceeds sealed AEAD size limit"};
+        }
 
         std::uint32_t epoch = 0;
         std::uint32_t ratchetStep = 0;
         std::array<std::uint8_t, 32> mk{};
+        yams::crypto::ScopedCleanse mkGuard(mk);
         {
             std::lock_guard lock(writeMutex);
             auto stepAndKey = writeRatchet.nextWriteKey();
@@ -580,12 +484,12 @@ struct SealedBackend::Impl {
             epoch = writeRatchet.epoch();
             ratchetStep = stepAndKey.value().first;
             mk = stepAndKey.value().second;
+            OPENSSL_cleanse(stepAndKey.value().second.data(), stepAndKey.value().second.size());
         }
 
         std::array<std::uint8_t, 12> nonce{};
-        if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1) {
-            OPENSSL_cleanse(mk.data(), mk.size());
-            return Error{ErrorCode::InternalError, "RAND_bytes failed"};
+        if (auto rng = yams::crypto::randomBytes(nonce); !rng) {
+            return rng.error();
         }
 
         std::array<std::uint8_t, kHeaderSize> header{};
@@ -596,6 +500,7 @@ struct SealedBackend::Impl {
         writeBE32(header.data() + 21, static_cast<std::uint32_t>(data.size()));
 
         std::vector<std::uint8_t> padded(paddedLen, 0);
+        yams::crypto::ScopedCleanse paddedGuard(padded);
         if (!data.empty()) {
             std::memcpy(padded.data(), data.data(), data.size());
         }
@@ -606,8 +511,6 @@ struct SealedBackend::Impl {
         aad.insert(aad.end(), header.begin(), header.end());
 
         auto ct = chachaSeal(mk, nonce, aad, padded);
-        OPENSSL_cleanse(mk.data(), mk.size());
-        OPENSSL_cleanse(padded.data(), padded.size());
         if (!ct) {
             return ct.error();
         }
@@ -634,16 +537,20 @@ struct SealedBackend::Impl {
         const std::uint32_t plaintextLen = readBE32(raw + 21);
 
         std::array<std::uint8_t, 32> mk{};
+        yams::crypto::ScopedCleanse mkGuard(mk);
+        bool alreadyCached = false;
         {
             std::lock_guard lock(readMutex);
             if (epoch != readRatchet.epoch()) {
                 return Error{ErrorCode::InvalidData, "sealed key epoch mismatch"};
             }
-            auto mkRes = readRatchet.readKeyForStep(ratchetStep);
-            if (!mkRes) {
-                return mkRes.error();
+            auto candidate = readRatchet.deriveCandidateReadKey(ratchetStep);
+            if (!candidate) {
+                return candidate.error();
             }
-            mk = mkRes.value();
+            mk = candidate.value().key;
+            OPENSSL_cleanse(candidate.value().key.data(), candidate.value().key.size());
+            alreadyCached = candidate.value().alreadyCached;
         }
 
         std::vector<std::uint8_t> aad;
@@ -653,21 +560,26 @@ struct SealedBackend::Impl {
 
         auto ptRes =
             chachaUnseal(mk, nonce, aad, {raw + kHeaderSize, sealedData.size() - kHeaderSize});
-        OPENSSL_cleanse(mk.data(), mk.size());
         if (!ptRes) {
             return ptRes.error();
         }
+        yams::crypto::ScopedCleanse ptGuard(ptRes.value());
 
         if (plaintextLen > ptRes.value().size()) {
-            OPENSSL_cleanse(ptRes.value().data(), ptRes.value().size());
             return Error{ErrorCode::InvalidData, "plaintext_len exceeds decrypted padded buffer"};
+        }
+
+        if (!alreadyCached) {
+            std::lock_guard lock(readMutex);
+            if (auto committed = readRatchet.commitReadStep(ratchetStep); !committed) {
+                return committed.error();
+            }
         }
 
         std::vector<std::byte> out(plaintextLen);
         if (plaintextLen > 0) {
             std::memcpy(out.data(), ptRes.value().data(), plaintextLen);
         }
-        OPENSSL_cleanse(ptRes.value().data(), ptRes.value().size());
         return out;
     }
 };
@@ -729,11 +641,11 @@ Result<std::string> SealedBackend::sealKey(std::string_view key, bool preserveTr
             macInput.insert(macInput.end(), depthBe.begin(), depthBe.end());
             macInput.insert(macInput.end(), seg.begin(), seg.end());
 
-            auto mac = hmacSha256(impl_->siv.rawKey(), macInput);
+            auto mac = yams::crypto::hmacSha256(impl_->siv.rawKey(), macInput);
             if (!mac) {
                 return mac.error();
             }
-            std::string compacted = "~" + base64UrlEncode(mac.value());
+            std::string compacted = "~" + yams::crypto::base64UrlEncode(mac.value());
             {
                 std::lock_guard lock(impl_->compactedMutex);
                 impl_->compactedSegments.emplace(compactedMapKey(depth, compacted),
@@ -746,7 +658,7 @@ Result<std::string> SealedBackend::sealKey(std::string_view key, bool preserveTr
             if (!sealedSeg) {
                 return sealedSeg.error();
             }
-            out += base64UrlEncode(sealedSeg.value());
+            out += yams::crypto::base64UrlEncode(sealedSeg.value());
         }
 
         if (out.size() > kMaxSealedKeyBytes) {
@@ -822,8 +734,14 @@ Result<std::string> SealedBackend::unsealKey(std::string_view sealedKey) const {
                     macInput.reserve(depthBe.size() + pt.value().size());
                     macInput.insert(macInput.end(), depthBe.begin(), depthBe.end());
                     macInput.insert(macInput.end(), pt.value().begin(), pt.value().end());
-                    auto mac = hmacSha256(impl_->siv.rawKey(), macInput);
-                    if (!mac || ("~" + base64UrlEncode(mac.value())) != seg) {
+                    auto mac = yams::crypto::hmacSha256(impl_->siv.rawKey(), macInput);
+                    if (!mac) {
+                        return Error{ErrorCode::InvalidData,
+                                     "compacted segment mapping digest mismatch"};
+                    }
+                    const std::string expectedToken =
+                        "~" + yams::crypto::base64UrlEncode(mac.value());
+                    if (!yams::crypto::constantTimeEqual(expectedToken, seg)) {
                         return Error{ErrorCode::InvalidData,
                                      "compacted segment mapping digest mismatch"};
                     }
@@ -842,9 +760,9 @@ Result<std::string> SealedBackend::unsealKey(std::string_view sealedKey) const {
             }
             out += *resolved;
         } else {
-            auto decoded = base64UrlDecode(seg);
+            auto decoded = yams::crypto::base64UrlDecode(seg);
             if (!decoded) {
-                return decoded.error();
+                return Error{ErrorCode::InvalidData, "invalid base64url sealed key segment"};
             }
             std::array<std::uint8_t, 4> depthBe{};
             writeBE32(depthBe.data(), depth);
@@ -895,11 +813,11 @@ Result<void> SealedBackend::store(std::string_view key, std::span<const std::byt
                 macInput.reserve(depthBe.size() + seg.size());
                 macInput.insert(macInput.end(), depthBe.begin(), depthBe.end());
                 macInput.insert(macInput.end(), seg.begin(), seg.end());
-                auto mac = hmacSha256(impl_->siv.rawKey(), macInput);
+                auto mac = yams::crypto::hmacSha256(impl_->siv.rawKey(), macInput);
                 if (!mac) {
                     return mac.error();
                 }
-                const std::string compacted = "~" + base64UrlEncode(mac.value());
+                const std::string compacted = "~" + yams::crypto::base64UrlEncode(mac.value());
                 const std::string mapKey = compactedMapKey(depth, compacted);
                 const std::string segmapObjKey =
                     ".yams-sealed-segmap/" + impl_->mailboxPrefix + mapKey;
