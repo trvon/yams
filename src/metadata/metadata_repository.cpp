@@ -22,6 +22,7 @@
 #include <vector>
 #include <yams/common/time_utils.h>
 #include <yams/common/utf8_utils.h>
+#include <yams/config/config_helpers.h>
 #include <yams/core/assert.hpp>
 #include <yams/core/atomic_utils.h>
 #include <yams/metadata/document_metadata.h>
@@ -304,12 +305,10 @@ bool metadata_trace_enabled() {
     if (v >= 0) {
         return v == 1;
     }
-    static std::mutex envMutex;
     bool enabled = false;
-    {
-        std::lock_guard<std::mutex> lock(envMutex);
-        const char* env = std::getenv("YAMS_METADATA_TRACE"); // NOLINT(concurrency-mt-unsafe)
-        enabled = env && *env && std::string_view(env) != "0";
+    if (const auto env = yams::config::getenv_optional("YAMS_METADATA_TRACE");
+        env.has_value() && !env->empty()) {
+        enabled = *env != "0";
     }
     cached.store(enabled ? 1 : 0, std::memory_order_relaxed);
     return enabled;
@@ -1725,15 +1724,10 @@ Result<std::vector<int64_t>> MetadataRepository::getAllFts5IndexedDocumentIds() 
     }
 
     bool allowBackfill = true;
-    {
-        static std::mutex envMutex;
-        std::lock_guard<std::mutex> lock(envMutex);
-        const char* env =
-            std::getenv("YAMS_FTS5_BACKFILL_INDEX_CACHE"); // NOLINT(concurrency-mt-unsafe)
-        if (env && *env) {
-            std::string_view value(env);
-            allowBackfill = (value != "0" && value != "false" && value != "off" && value != "no");
-        }
+    if (const auto env = yams::config::getenv_optional("YAMS_FTS5_BACKFILL_INDEX_CACHE");
+        env.has_value() && !env->empty()) {
+        std::string_view value(*env);
+        allowBackfill = (value != "0" && value != "false" && value != "off" && value != "no");
     }
     if (!allowBackfill) {
         setCachedFtsIndexedIds({});

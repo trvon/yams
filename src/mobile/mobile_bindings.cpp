@@ -33,7 +33,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <iterator>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
@@ -1304,6 +1303,7 @@ YAMS_MOBILE_API void yams_mobile_context_destroy(yams_mobile_context_t* ctx) {
         ctx->state.worker_pool->join();
     }
     owned_string_views().releaseAllForOwner(&ctx->state);
+    yams::mobile::pdf::closeCached();
     delete ctx;
 }
 
@@ -3336,11 +3336,17 @@ Result<std::size_t> index_pdf_text(MobileState& state, const std::string& hash,
     }
     std::string bytes;
     std::error_code ec;
-    if (!path_hint.empty() && std::filesystem::file_size(path_hint, ec) ==
-                                  static_cast<std::uintmax_t>(doc.fileSize) &&
+    if (!path_hint.empty() && doc.fileSize > 0 &&
+        std::filesystem::file_size(path_hint, ec) == static_cast<std::uintmax_t>(doc.fileSize) &&
         !ec) {
         std::ifstream in(path_hint, std::ios::binary);
-        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        if (in) {
+            bytes.resize(static_cast<std::size_t>(doc.fileSize));
+            if (!in.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) ||
+                static_cast<std::size_t>(in.gcount()) != bytes.size()) {
+                bytes.clear();
+            }
+        }
     }
     if (bytes.empty()) {
         auto stored = retrieve_document_bytes(*state.document_service, hash.c_str());
@@ -3473,6 +3479,13 @@ yams_mobile_list_versions(yams_mobile_context_t* ctx, const yams_mobile_versions
         const std::size_t limit = request->limit > 0 ? request->limit : 200U;
         const auto& entries = history.value();
         const std::size_t start = entries.size() > limit ? entries.size() - limit : 0U;
+        std::vector<int64_t> docIds;
+        docIds.reserve(entries.size() - start);
+        for (std::size_t i = start; i < entries.size(); ++i) {
+            docIds.push_back(entries[i].document.id);
+        }
+        auto batchMeta = repo->getMetadataForDocuments(docIds);
+
         nlohmann::json root = nlohmann::json::array();
         for (std::size_t i = start; i < entries.size(); ++i) {
             const auto& doc = entries[i].document;
@@ -3486,10 +3499,12 @@ yams_mobile_list_versions(yams_mobile_context_t* ctx, const yams_mobile_versions
             entry["version"] = entries[i].version;
             entry["indexedTime"] = doc.indexedTime.time_since_epoch().count();
             bool isLatest = i + 1 == entries.size();
-            if (auto meta = repo->getAllMetadata(doc.id)) {
-                if (auto it = meta.value().find("is_latest"); it != meta.value().end()) {
-                    const auto v = it->second.asString();
-                    isLatest = v == "1" || v == "true";
+            if (batchMeta) {
+                if (auto docIt = batchMeta.value().find(doc.id); docIt != batchMeta.value().end()) {
+                    if (auto it = docIt->second.find("is_latest"); it != docIt->second.end()) {
+                        const auto v = it->second.asString();
+                        isLatest = v == "1" || v == "true";
+                    }
                 }
             }
             entry["isLatest"] = isLatest;

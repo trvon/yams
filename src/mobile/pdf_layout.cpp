@@ -82,6 +82,40 @@ Result<ZpdfDocument*> openCached(Cache& c, const std::string& path) {
     return c.doc.handle;
 }
 
+struct WordsGuard {
+    CWord* ptr = nullptr;
+    std::size_t count = 0;
+    WordsGuard(CWord* p, std::size_t c) noexcept : ptr(p), count(c) {}
+    ~WordsGuard() {
+        if (ptr)
+            zpdf_free_words(ptr, count);
+    }
+    WordsGuard(const WordsGuard&) = delete;
+    WordsGuard& operator=(const WordsGuard&) = delete;
+};
+
+struct BufferGuard {
+    std::uint8_t* ptr = nullptr;
+    std::size_t len = 0;
+    BufferGuard(std::uint8_t* p, std::size_t l) noexcept : ptr(p), len(l) {}
+    ~BufferGuard() {
+        if (ptr)
+            zpdf_free_buffer(ptr, len);
+    }
+    BufferGuard(const BufferGuard&) = delete;
+    BufferGuard& operator=(const BufferGuard&) = delete;
+};
+
+// Truncate `s` to at most `maxBytes` without splitting a multi-byte UTF-8 sequence.
+void truncateUtf8(std::string& s, std::size_t maxBytes) noexcept {
+    if (s.size() <= maxBytes)
+        return;
+    std::size_t end = maxBytes;
+    while (end > 0 && (static_cast<unsigned char>(s[end]) & 0xC0U) == 0x80U)
+        --end;
+    s.resize(end);
+}
+
 nlohmann::json box(const double b[4]) {
     return nlohmann::json::array({b[0], b[1], b[2], b[3]});
 }
@@ -115,14 +149,16 @@ Result<std::string> layoutJson(const std::string& path, int page) {
 
     nlohmann::json words = nlohmann::json::array();
     std::size_t n = 0;
-    CWord* w = zpdf_extract_words(h, page, &n);
-    for (std::size_t i = 0; i < n; ++i) {
-        std::string text(reinterpret_cast<const char*>(w[i].text), w[i].text_len);
-        words.push_back(nlohmann::json::array(
-            {w[i].x0, w[i].y0, w[i].x1, w[i].y1, w[i].font_size, std::move(text)}));
+    WordsGuard wg{zpdf_extract_words(h, page, &n), 0};
+    wg.count = n;
+    if (wg.ptr) {
+        for (std::size_t i = 0; i < wg.count; ++i) {
+            std::string text(reinterpret_cast<const char*>(wg.ptr[i].text), wg.ptr[i].text_len);
+            words.push_back(
+                nlohmann::json::array({wg.ptr[i].x0, wg.ptr[i].y0, wg.ptr[i].x1, wg.ptr[i].y1,
+                                       wg.ptr[i].font_size, std::move(text)}));
+        }
     }
-    if (w)
-        zpdf_free_words(w, n);
 
     nlohmann::json root;
     root["pageCount"] = count;
@@ -150,16 +186,15 @@ Result<std::string> extractText(const std::string& bytes, std::size_t maxBytes) 
     const int count = zpdf_page_count(d.handle);
     for (int p = 0; p < count && out.size() < maxBytes; ++p) {
         std::size_t len = 0;
-        std::uint8_t* data = zpdf_extract_page(d.handle, p, &len);
-        if (data) {
+        BufferGuard bg{zpdf_extract_page(d.handle, p, &len), 0};
+        bg.len = len;
+        if (bg.ptr) {
             if (!out.empty())
                 out.push_back('\f');
-            out.append(reinterpret_cast<const char*>(data), len);
-            zpdf_free_buffer(data, len);
+            out.append(reinterpret_cast<const char*>(bg.ptr), bg.len);
         }
     }
-    if (out.size() > maxBytes)
-        out.resize(maxBytes);
+    truncateUtf8(out, maxBytes);
     return out;
 }
 
