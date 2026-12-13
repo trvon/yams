@@ -69,6 +69,7 @@ yams_cli_sources = [
   'commands/diff_command.cpp',
   'commands/tune_command.cpp',
   'commands/p2p_command.cpp',
+  'p2p_pair_ux.cpp',
 ]
 
 if get_option('build-mcp-server')
@@ -94,6 +95,7 @@ cli_deps = [
   dependency('yams_metadata'),
   dependency('yams_detection'),
   dependency('yams_config'),
+  dependency('yams_memory_sync'),
   dependency('yams_daemon_client'),
   dependency('yams_daemon_client_embedded'),
   dependency('yams_tune_advisor'),

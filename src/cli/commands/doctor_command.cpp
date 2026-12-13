@@ -5,6 +5,7 @@
 #include <yams/cli/command.h>
 #include <yams/cli/daemon_helpers.h>
 #include <yams/cli/doctor_checks.h>
+#include <yams/cli/p2p_pair_ux.h>
 #include <yams/cli/plugin_util.h>
 #include <yams/cli/recommendation_util.h>
 #include <yams/cli/result_helpers.h>
@@ -169,11 +170,21 @@ public:
             }
             co_return Result<void>();
         }
+        // Handle --sync flag (memory sync health diagnostics)
+        if (syncCheck_) {
+            try {
+                runSyncDoctor();
+            } catch (const std::exception& e) {
+                std::cout << "Doctor --sync error: " << e.what() << "\n";
+                co_return Error{ErrorCode::Unknown, e.what()};
+            }
+            co_return Result<void>();
+        }
         // Only run default doctor if no subcommand was invoked
         // Subcommands set their own flags and handle execution themselves
         if (!subcommandInvoked_ && !fixEmbeddings_ && !fixFts5_ && !fixGraph_ && !validateGraph_ &&
             !fixAll_ && !fixAllTop_ && !dedupeApply_ && !pruneInvoked_ && !benchmarkInvoked_ &&
-            pluginArg_.empty() && !fixConfigDims_ && !recreateVectors_) {
+            pluginArg_.empty() && !fixConfigDims_ && !recreateVectors_ && !syncCheck_) {
             // No subcommand flags set, run default doctor summary
             try {
                 runAll();
@@ -582,6 +593,11 @@ private:
         // For JSON mode, collect all data and output at end
         if (useJson) {
             auto jsonResult = buildDoctorJsonResult(cachedState, recs);
+            const auto syncCfg = readMemorySyncConfigSummary(yams::config::get_config_path());
+            if (syncCfg.sectionPresent) {
+                const auto syncReport = evaluateSyncDoctorHealth(collectSyncDoctorInput());
+                jsonResult["sync"] = formatSyncDoctorReportJson(syncReport);
+            }
             std::cout << jsonResult.dump(2) << "\n";
             return;
         }
@@ -596,6 +612,7 @@ private:
             checkOrphanSummary(cachedStatus);
             checkStorageBlob(cachedStatus);
             checkRefCount();
+            renderDoctorSyncIfConfigured();
             return;
         }
         checkInstalledModels(cli_, cachedStatus);
@@ -606,6 +623,7 @@ private:
         checkEmbeddingHealth(cachedStatus);
         checkStorageBlob(cachedStatus);
         checkRefCount();
+        renderDoctorSyncIfConfigured();
         renderDoctorR2Credentials(recs);
         renderDoctorEmbeddingRuntime(cachedStatus);
 
@@ -701,6 +719,7 @@ private:
     bool stopDaemon_{false};
     bool vectorsFix_{false}; // --vectors flag: detect and fix dimension mismatch
     bool deep_{false};       // --deep flag: verify CAS blob CRCs and SHA-256 hashes
+    bool syncCheck_{false};  // --sync flag: diagnose memory sync health
     bool subcommandInvoked_{false};
     bool immediateSubcommandHandled_{false};
     // Dedupe state
@@ -717,6 +736,9 @@ private:
     Result<void> validateGraph();
     void runDedupe();
     void runVectorsFix(); // Implementation of yams doctor --vectors
+    SyncDoctorInput collectSyncDoctorInput() const;
+    void runSyncDoctor();
+    void renderDoctorSyncIfConfigured() const;
     // yams doctor --recreate-vectors [--dim N]: drop vector tables and recreate them at the target
     // dimension (from --dim, or from the static-embedding table when encoder_profile = "static").
     Result<void> runRecreateVectors();
@@ -904,6 +926,9 @@ void DoctorCommand::registerCommand(CLI::App& app, YamsCLI* cli) {
                      "Detect and fix embedding dimension mismatch (updates config to match DB)");
     doctor->add_flag("--deep", deep_,
                      "Verify on-disk CAS blob checksums and SHA-256 hashes (slower)");
+    doctor->add_flag(
+        "--sync", syncCheck_,
+        "Diagnose P2P memory sync configuration, daemon reachability, and peer health");
 
     doctor->callback([this]() {
         if (!immediateSubcommandHandled_) {
@@ -1194,5 +1219,62 @@ void DoctorCommand::runVectorsFix() {
     doctor::VectorFixRepair repair(cli_);
     const auto result = repair.execute(ctx);
     doctor::VectorFixRepair::render(std::cout, result, useJson);
+}
+
+SyncDoctorInput DoctorCommand::collectSyncDoctorInput() const {
+    SyncDoctorInput input;
+    input.config = readMemorySyncConfigSummary(yams::config::get_config_path());
+
+    const auto configuredSocket = YamsCLI::resolveConfiguredDaemonSocketPath();
+    const auto liveSocket = daemon::client::discoverLiveDaemonSocket(
+        configuredSocket, YamsCLI::resolveConfiguredDaemonPidFilePath(), true);
+    const auto socketPath = liveSocket && !liveSocket->empty() ? *liveSocket : configuredSocket;
+    input.socketPath = socketPath.string();
+    input.daemonReachable =
+        !socketPath.empty() && daemon::DaemonClient::isDaemonRunning(socketPath);
+
+    if (input.daemonReachable && input.config.enabled) {
+        daemon::ClientConfig cfg;
+        cfg.socketPath = socketPath;
+        cfg.autoStart = false;
+        cfg.requestTimeout = std::chrono::seconds(5);
+        auto leaseRes = acquire_cli_daemon_client_shared_with_policy(
+            cfg, CliDaemonAccessPolicy::RequireSocket, 1, 1, cfg.requestTimeout);
+        if (leaseRes) {
+            auto lease = std::move(leaseRes.value().lease);
+            auto resp = run_result((*lease)->call<daemon::MemorySyncRequest>(
+                                       {daemon::MemorySyncOperation::Status, {}, {}}),
+                                   cfg.requestTimeout);
+            if (resp) {
+                input.syncStatus = std::move(resp.value());
+            } else {
+                input.rpcError = resp.error().message;
+            }
+        } else {
+            input.rpcError = leaseRes.error().message;
+        }
+    }
+    return input;
+}
+
+void DoctorCommand::runSyncDoctor() {
+    const bool useJson = jsonOutput_ || (cli_ && cli_->getJsonOutput());
+    const auto report = evaluateSyncDoctorHealth(collectSyncDoctorInput());
+    if (useJson) {
+        std::cout << formatSyncDoctorReportJson(report).dump(2) << "\n";
+        return;
+    }
+    std::cout << "\n" << yams::cli::ui::section_header("Memory Sync Health") << "\n\n";
+    std::cout << formatSyncDoctorReportText(report);
+}
+
+void DoctorCommand::renderDoctorSyncIfConfigured() const {
+    const auto cfg = readMemorySyncConfigSummary(yams::config::get_config_path());
+    if (!cfg.sectionPresent) {
+        return;
+    }
+    const auto report = evaluateSyncDoctorHealth(collectSyncDoctorInput());
+    std::cout << "\n" << yams::cli::ui::section_header("Memory Sync") << "\n\n";
+    std::cout << formatSyncDoctorReportText(report);
 }
 } // namespace yams::cli

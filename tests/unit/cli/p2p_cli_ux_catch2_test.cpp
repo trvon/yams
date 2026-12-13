@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 YAMS Contributors
+
+#include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <yams/cli/p2p_pair_ux.h>
+#include <yams/daemon/ipc/ipc_protocol.h>
+
+namespace {
+
+std::filesystem::path makeTempConfigPath(std::string_view tag) {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("yams_p2p_cli_ux_test_" + std::string(tag) + "_" + std::to_string(now));
+    std::filesystem::create_directories(dir);
+    return dir / "config.toml";
+}
+
+std::string readWholeFile(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+std::vector<std::string> splitLines(const std::string& text) {
+    std::vector<std::string> lines;
+    std::istringstream ss(text);
+    std::string line;
+    while (std::getline(ss, line)) {
+        lines.push_back(line);
+    }
+    return lines;
+}
+
+} // namespace
+
+TEST_CASE("renderTerminalQrUtf8 produces deterministic half-block QR with quiet zone",
+          "[cli][p2p][qr]") {
+    const std::string payload =
+        "yams://192.168.1.42:9721?ring=team-memory&epoch=3"
+        "&node=123e4567-e89b-42d3-a456-426614174000"
+        "&pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        "&wk=MCowBQYDK2VwAyEAbcdef0123456789ABCDEF&tok=yams-invite-v1:abc123&role=writer";
+    REQUIRE(payload.size() >= 210);
+
+    const auto qr1 = yams::cli::renderTerminalQrUtf8(payload);
+    const auto qr2 = yams::cli::renderTerminalQrUtf8(payload);
+    REQUIRE(qr1.has_value());
+    REQUIRE(qr2.has_value());
+    CHECK(qr1.value() == qr2.value());
+    CHECK(!qr1.value().empty());
+
+    // Must contain UTF-8 half-block characters
+    const auto& rendered = qr1.value();
+    CHECK((rendered.find("\xE2\x96\x88") != std::string::npos ||
+           rendered.find("\xE2\x96\x80") != std::string::npos ||
+           rendered.find("\xE2\x96\x84") != std::string::npos));
+
+    // Top row is pure quiet zone (2 light modules stacked -> all spaces)
+    const auto lines = splitLines(rendered);
+    REQUIRE(lines.size() > 10);
+    CHECK(lines.front().find_first_not_of(' ') == std::string::npos);
+    // Left and right 2-module quiet zone on every row
+    for (const auto& line : lines) {
+        REQUIRE(line.size() >= 4);
+        CHECK(line.substr(0, 2) == "  ");
+        CHECK(line.substr(line.size() - 2) == "  ");
+    }
+
+    // Rejects empty and oversized payloads
+    CHECK(!yams::cli::renderTerminalQrUtf8("").has_value());
+    CHECK(!yams::cli::renderTerminalQrUtf8(std::string(600, 'a')).has_value());
+}
+
+TEST_CASE("buildPairingUri and parsePairingUri round-trip with mailbox and roles",
+          "[cli][p2p][uri]") {
+    yams::cli::PairingUri input;
+    input.host = "sync.example.local";
+    input.port = 9721;
+    input.ring = "team-memory";
+    input.epoch = 7;
+    input.nodeId = "123e4567-e89b-42d3-a456-426614174000";
+    input.spkiPin = "sha256:ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    input.writerPubKey = "ed25519-pub+key/test==";
+    input.inviteToken = "yams-invite-v1:eyJ2IjoxfQ";
+    input.role = yams::memory_sync::SyncRole::Reader;
+    input.mailboxUrl = "https://relay.example.com:8443/v1/mailbox?tenant=alpha";
+
+    const auto built = yams::cli::buildPairingUri(input);
+    REQUIRE(built.has_value());
+    CHECK(built.value().starts_with("yams://sync.example.local:9721?"));
+    CHECK(built.value().find("ring=team-memory") != std::string::npos);
+    CHECK(built.value().find("role=reader") != std::string::npos);
+    CHECK(built.value().find("mbox=https%3A%2F%2Frelay.example.com") != std::string::npos);
+
+    const auto parsed = yams::cli::parsePairingUri(built.value());
+    REQUIRE(parsed.has_value());
+    CHECK(parsed.value().host == input.host);
+    CHECK(parsed.value().port == input.port);
+    CHECK(parsed.value().ring == input.ring);
+    CHECK(parsed.value().epoch == input.epoch);
+    CHECK(parsed.value().nodeId == input.nodeId);
+    CHECK(parsed.value().spkiPin ==
+          "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789");
+    CHECK(parsed.value().writerPubKey == input.writerPubKey);
+    CHECK(parsed.value().inviteToken == input.inviteToken);
+    CHECK(parsed.value().role == yams::memory_sync::SyncRole::Reader);
+    CHECK(parsed.value().mailboxUrl == input.mailboxUrl);
+
+    const auto connectUri = yams::cli::toDaemonConnectUri(parsed.value());
+    REQUIRE(connectUri.has_value());
+    CHECK(connectUri.value() ==
+          "yams://sync.example.local:9721?corpus=team-memory&epoch=7"
+          "&pin=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+          "&remember=true");
+
+    const std::string sas1 = yams::cli::derivePairingSas(parsed.value());
+    const std::string sas2 = yams::cli::derivePairingSas(parsed.value());
+    CHECK(sas1 == sas2);
+    CHECK(sas1.size() == 6);
+    for (char c : sas1) {
+        CHECK((c >= '0' && c <= '9'));
+    }
+}
+
+TEST_CASE("parsePairingUri rejects malformed URIs and invalid roles", "[cli][p2p][uri]") {
+    CHECK(!yams::cli::parsePairingUri("http://host:9721?ring=r&epoch=1&node=n&pin=p").has_value());
+    CHECK(!yams::cli::parsePairingUri("yams://host:0?ring=r&epoch=1&node=n&pin=p").has_value());
+    CHECK(!yams::cli::parsePairingUri("yams://host:70000?ring=r&epoch=1&node=n&pin=p").has_value());
+    CHECK(!yams::cli::parsePairingUri("yams://host:9721?epoch=1&node=n&pin=p").has_value());
+    CHECK(!yams::cli::parsePairingUri("yams://host:9721?ring=r&epoch=0&node=n&pin=p").has_value());
+    CHECK(!yams::cli::parsePairingUri("yams://host:9721?ring=r&epoch=1&node=n&pin=p&role=admin")
+               .has_value());
+    CHECK(!yams::cli::parsePairingUri("yams://host:9721?ring=r&epoch=1&node=n&pin=p&unknown=1")
+               .has_value());
+    CHECK(!yams::cli::parsePairingUri("yams://host:9721?ring=r&ring=r2&epoch=1&node=n&pin=p")
+               .has_value());
+    CHECK(
+        !yams::cli::parsePairingUri("yams://host:9721?ring=r&epoch=1&node=%ZZ&pin=p").has_value());
+    CHECK(!yams::cli::parsePairingUri("yams://host:9721?ring=r&epoch=1&node=n&pin=p#frag")
+               .has_value());
+}
+
+TEST_CASE("setMemorySyncEnabledInConfig toggles enabled while preserving unrelated TOML",
+          "[cli][p2p][config]") {
+    const auto cfgPath = makeTempConfigPath("toggle");
+    {
+        std::ofstream out(cfgPath);
+        out << "# Top comment\n"
+            << "[core]\n"
+            << "data_dir = \"/tmp/yams-data\"\n\n"
+            << "[memory_sync]\n"
+            << "enabled = true\n"
+            << "corpus_id = \"team-memory\"\n"
+            << "corpus_epoch = 2\n\n"
+            << "[embeddings]\n"
+            << "preferred_model = \"all-MiniLM-L6-v2\"\n";
+    }
+
+    // true -> false
+    const auto paused = yams::cli::setMemorySyncEnabledInConfig(cfgPath, false);
+    REQUIRE(paused.has_value());
+    CHECK(paused.value().previousEnabled == true);
+    CHECK(paused.value().newEnabled == false);
+    CHECK(paused.value().sectionCreated == false);
+
+    auto summary = yams::cli::readMemorySyncConfigSummary(cfgPath);
+    CHECK(summary.configExists);
+    CHECK(summary.sectionPresent);
+    CHECK(summary.enabled == false);
+    CHECK(summary.corpusId == "team-memory");
+    CHECK(summary.corpusEpoch == 2);
+
+    const std::string afterPause = readWholeFile(cfgPath);
+    CHECK(afterPause.find("# Top comment") != std::string::npos);
+    CHECK(afterPause.find("data_dir = \"/tmp/yams-data\"") != std::string::npos);
+    CHECK(afterPause.find("preferred_model = \"all-MiniLM-L6-v2\"") != std::string::npos);
+    CHECK(afterPause.find("enabled = false") != std::string::npos);
+
+    // false -> true
+    const auto resumed = yams::cli::setMemorySyncEnabledInConfig(cfgPath, true);
+    REQUIRE(resumed.has_value());
+    CHECK(resumed.value().previousEnabled == false);
+    CHECK(resumed.value().newEnabled == true);
+    CHECK(resumed.value().sectionCreated == false);
+
+    summary = yams::cli::readMemorySyncConfigSummary(cfgPath);
+    CHECK(summary.enabled == true);
+    CHECK(summary.corpusId == "team-memory");
+
+    std::filesystem::remove_all(cfgPath.parent_path());
+}
+
+TEST_CASE("setMemorySyncEnabledInConfig creates [memory_sync] section when absent",
+          "[cli][p2p][config]") {
+    const auto cfgPath = makeTempConfigPath("create");
+    {
+        std::ofstream out(cfgPath);
+        out << "[core]\n"
+            << "data_dir = \"/tmp/yams-data\"\n";
+    }
+
+    const auto enabledRes = yams::cli::setMemorySyncEnabledInConfig(cfgPath, true);
+    REQUIRE(enabledRes.has_value());
+    CHECK(enabledRes.value().sectionCreated == true);
+    CHECK(enabledRes.value().newEnabled == true);
+
+    const auto summary = yams::cli::readMemorySyncConfigSummary(cfgPath);
+    CHECK(summary.sectionPresent);
+    CHECK(summary.enabled == true);
+    const std::string content = readWholeFile(cfgPath);
+    CHECK(content.find("data_dir = \"/tmp/yams-data\"") != std::string::npos);
+    CHECK(content.find("[memory_sync]") != std::string::npos);
+
+    std::filesystem::remove_all(cfgPath.parent_path());
+}
+
+TEST_CASE("evaluateSyncDoctorHealth reports disabled, daemon-stopped, healthy, and quarantined",
+          "[cli][p2p][doctor]") {
+    // 1. Disabled / not configured
+    {
+        yams::cli::SyncDoctorInput input;
+        const auto report = yams::cli::evaluateSyncDoctorHealth(input);
+        CHECK(report.level == yams::cli::SyncHealthLevel::Disabled);
+        const auto text = yams::cli::formatSyncDoctorReportText(report);
+        CHECK(text.find("yams p2p pair") != std::string::npos);
+    }
+
+    // 2. Enabled in config, daemon stopped
+    {
+        yams::cli::SyncDoctorInput input;
+        input.config.configExists = true;
+        input.config.sectionPresent = true;
+        input.config.enabled = true;
+        input.daemonReachable = false;
+        input.socketPath = "/tmp/yams-daemon.sock";
+        const auto report = yams::cli::evaluateSyncDoctorHealth(input);
+        CHECK(report.level == yams::cli::SyncHealthLevel::Error);
+        const auto text = yams::cli::formatSyncDoctorReportText(report);
+        CHECK(text.find("yams daemon start") != std::string::npos);
+        CHECK(text.find("yams daemon log -n 50 --level warn") != std::string::npos);
+    }
+
+    // 3. Healthy
+    {
+        yams::cli::SyncDoctorInput input;
+        input.config.configExists = true;
+        input.config.sectionPresent = true;
+        input.config.enabled = true;
+        input.daemonReachable = true;
+        yams::daemon::MemorySyncResponse st;
+        st.started = true;
+        st.corpusId = "team-memory";
+        st.corpusEpoch = 3;
+        st.peerCount = 2;
+        st.records = 42;
+        input.syncStatus = st;
+        const auto report = yams::cli::evaluateSyncDoctorHealth(input);
+        CHECK(report.level == yams::cli::SyncHealthLevel::Healthy);
+        const auto json = yams::cli::formatSyncDoctorReportJson(report);
+        CHECK(json.at("level") == "healthy");
+    }
+
+    // 4. Quarantined / apply failures
+    {
+        yams::cli::SyncDoctorInput input;
+        input.config.configExists = true;
+        input.config.sectionPresent = true;
+        input.config.enabled = true;
+        input.daemonReachable = true;
+        yams::daemon::MemorySyncResponse st;
+        st.started = true;
+        st.corpusId = "team-memory";
+        st.corpusEpoch = 3;
+        st.peerCount = 1;
+        st.quarantinedWriters = 1;
+        st.applyFailuresMetadata = 4;
+        st.lastApplyFailureStage = "metadata";
+        st.lastApplyFailure = "checksum mismatch";
+        input.syncStatus = st;
+        const auto report = yams::cli::evaluateSyncDoctorHealth(input);
+        CHECK(report.level == yams::cli::SyncHealthLevel::Error);
+        const auto text = yams::cli::formatSyncDoctorReportText(report);
+        CHECK(text.find("Durably quarantined writers: 1") != std::string::npos);
+        CHECK(text.find("Apply failures: 4") != std::string::npos);
+        CHECK(text.find("yams daemon log -n 50 --level warn") != std::string::npos);
+    }
+}
+
+TEST_CASE("buildSyncStatusSummary formats paused and enabled states cleanly",
+          "[cli][p2p][status]") {
+    yams::cli::MemorySyncConfigSummary cfg;
+    const auto paused = yams::cli::buildSyncStatusSummary(cfg, std::nullopt);
+    CHECK(paused.enabled == false);
+    CHECK(paused.oneLine == "paused (on-device only)");
+    CHECK(paused.json.at("enabled") == false);
+    CHECK(paused.json.at("state") == "paused");
+
+    cfg.sectionPresent = true;
+    cfg.enabled = true;
+    cfg.corpusId = "team-memory";
+    cfg.corpusEpoch = 2;
+    yams::daemon::MemorySyncResponse st;
+    st.started = true;
+    st.corpusId = "team-memory";
+    st.corpusEpoch = 2;
+    st.peerCount = 3;
+    st.records = 128;
+    const auto active = yams::cli::buildSyncStatusSummary(cfg, st);
+    CHECK(active.enabled == true);
+    CHECK(active.started == true);
+    CHECK(active.oneLine == "enabled (ring=team-memory, peers=3, records=128)");
+    CHECK(active.json.at("state") == "enabled");
+    CHECK(active.json.at("peers") == 3);
+    CHECK(active.json.at("records") == 128);
+}

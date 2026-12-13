@@ -19,6 +19,7 @@
 #include <yams/cli/command.h>
 #include <yams/cli/daemon_helpers.h>
 #include <yams/cli/daemon_status_render.h>
+#include <yams/cli/p2p_pair_ux.h>
 #include <yams/cli/recommendation_util.h>
 #include <yams/cli/result_helpers.h>
 #include <yams/cli/status_metrics.h>
@@ -170,6 +171,16 @@ public:
                     yams::daemon::StatusRequest sreq;
                     sreq.detailed = !probeOnly_ && (verbose_ || jsonOutput_);
                     auto st = co_await client.call(sreq);
+                    const auto syncConfig =
+                        readMemorySyncConfigSummary(yams::config::get_config_path());
+                    std::optional<yams::daemon::MemorySyncResponse> syncResp;
+                    if (st && !probeOnly_ && syncConfig.enabled) {
+                        auto ms = co_await client.call(yams::daemon::MemorySyncRequest{
+                            yams::daemon::MemorySyncOperation::Status, {}, {}});
+                        if (ms) {
+                            syncResp = std::move(ms.value());
+                        }
+                    }
                     if (plan.config.singleUseConnections) {
                         client.disconnect();
                     }
@@ -244,6 +255,7 @@ public:
                         const auto detailStale = getCount("status_detail_stale") != 0;
                         const auto detailAvailable = getCount("status_detail_available") != 0;
                         const auto searchMetrics = effectiveSearchMetrics(s);
+                        const auto syncSummary = buildSyncStatusSummary(syncConfig, syncResp);
                         std::string waitingSummary;
                         if (jsonOutput_) {
                             nlohmann::json j;
@@ -591,6 +603,7 @@ public:
                                 pj["deferred_queue_depth"] = getCount("deferred_queue_depth");
                                 j["post_ingest"] = std::move(pj);
                             }
+                            j["sync"] = syncSummary.json;
                             std::cout << j.dump(2) << std::endl;
                         } else {
                             using namespace yams::cli::ui;
@@ -632,6 +645,7 @@ public:
                             // Paths are useful only in full, so this line is never truncated.
                             if (!reportedDataDir.empty())
                                 std::cout << "  Data dir     " << reportedDataDir << "\n";
+                            std::cout << "  Sync: " << syncSummary.oneLine << "\n";
 
                             // Resources with progress bars
                             std::cout << "\n" << section_header("Resources") << "\n\n";
@@ -1848,6 +1862,13 @@ private:
             std::cout << "    \"intervalMs\": " << info.watchIntervalMs << "\n";
             std::cout << "  },\n";
         }
+        {
+            const auto syncCfg = readMemorySyncConfigSummary(
+                info.configPath.empty() ? yams::config::get_config_path()
+                                        : std::filesystem::path(info.configPath));
+            const auto syncSummary = buildSyncStatusSummary(syncCfg, std::nullopt);
+            std::cout << "  \"sync\": " << syncSummary.json.dump() << ",\n";
+        }
         std::cout << "  \"advice\": " << yams::cli::recommendationsToJson(info.advice) << "\n";
         std::cout << "}\n";
     }
@@ -1967,6 +1988,13 @@ private:
         // Same untruncated line as the daemon view.
         if (cli_)
             std::cout << "  Data dir     " << cli_->getDataPath().string() << "\n";
+        {
+            const auto syncCfg = readMemorySyncConfigSummary(
+                info.configPath.empty() ? yams::config::get_config_path()
+                                        : std::filesystem::path(info.configPath));
+            const auto syncSummary = buildSyncStatusSummary(syncCfg, std::nullopt);
+            std::cout << "  Sync: " << syncSummary.oneLine << "\n";
+        }
 
         std::vector<Row> worker;
         if (info.workerThreads > 0) {
