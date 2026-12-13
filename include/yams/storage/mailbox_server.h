@@ -92,6 +92,12 @@ public:
     /// Inspect current byte quota usage for a registered mailbox.
     Result<MailboxQuotaStats> getQuotaStats(std::string_view mailboxId) const;
 
+    /// Lightweight pre-body authentication check over target and headers.
+    /// Returns an HTTP error response (400/404) if target/auth is invalid, or std::nullopt
+    /// when the request is authenticated and body reading may proceed.
+    [[nodiscard]] std::optional<MailboxHttpResponse>
+    authenticateRequestHeaders(const MailboxHttpRequest& request) const;
+
     /// Dispatch a single HTTP request against registered mailboxes.
     MailboxHttpResponse handleRequest(const MailboxHttpRequest& request);
 
@@ -119,6 +125,8 @@ struct MailboxHttpServerConfig {
     std::uint16_t port{0}; // 0 binds an ephemeral port
     std::size_t maxRequestBodyBytes{16ULL * 1024ULL * 1024ULL};
     std::size_t maxHeaderBytes{16ULL * 1024ULL};
+    std::size_t maxConcurrentConnections{128};
+    std::uint32_t connectionTimeoutSeconds{30};
 };
 
 /// Thin Boost.Asio HTTP/1.1 TCP listener forwarding requests to a MailboxService.

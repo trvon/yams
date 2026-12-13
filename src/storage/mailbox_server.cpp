@@ -3,6 +3,11 @@
 
 #include <yams/storage/mailbox_server.h>
 
+#include <yams/common/string_utils.h>
+#include <yams/crypto/encoding.h>
+#include <yams/crypto/kdf.h>
+#include <yams/crypto/openssl_raii.h>
+
 #include <nlohmann/json.hpp>
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/io_context.hpp>
@@ -11,10 +16,9 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/read.hpp>
 #include <boost/asio/read_until.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/streambuf.hpp>
 #include <boost/asio/write.hpp>
-#include <openssl/crypto.h>
-#include <openssl/evp.h>
 
 #include <algorithm>
 #include <array>
@@ -35,60 +39,28 @@ namespace {
 
 using Sha256Digest = std::array<std::uint8_t, 32>;
 
-constexpr char kHexLower[] = "0123456789abcdef";
-
-Sha256Digest sha256Raw(std::span<const std::byte> data) {
-    Sha256Digest digest{};
-    unsigned int outLen = 0;
-    EVP_Digest(data.data(), data.size(), digest.data(), &outLen, EVP_sha256(), nullptr);
-    return digest;
+Sha256Digest sha256Digest(std::span<const std::byte> data) {
+    auto res = yams::crypto::sha256Raw(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(data.data()), data.size()));
+    return res ? res.value() : Sha256Digest{};
 }
 
-Sha256Digest sha256Raw(std::string_view text) {
-    return sha256Raw(std::as_bytes(std::span<const char>(text.data(), text.size())));
-}
-
-std::string hexEncode(const Sha256Digest& digest) {
-    std::string out;
-    out.resize(digest.size() * 2);
-    for (std::size_t i = 0; i < digest.size(); ++i) {
-        out[2 * i] = kHexLower[(digest[i] >> 4) & 0x0F];
-        out[2 * i + 1] = kHexLower[digest[i] & 0x0F];
-    }
-    return out;
-}
-
-int hexNibble(char ch) noexcept {
-    if (ch >= '0' && ch <= '9') {
-        return ch - '0';
-    }
-    if (ch >= 'a' && ch <= 'f') {
-        return 10 + (ch - 'a');
-    }
-    if (ch >= 'A' && ch <= 'F') {
-        return 10 + (ch - 'A');
-    }
-    return -1;
+Sha256Digest sha256Digest(std::string_view text) {
+    auto res = yams::crypto::sha256Raw(text);
+    return res ? res.value() : Sha256Digest{};
 }
 
 std::optional<Sha256Digest> parseSha256Hex(std::string_view hex) {
     if (hex.size() != 64) {
         return std::nullopt;
     }
-    Sha256Digest digest{};
-    for (std::size_t i = 0; i < 32; ++i) {
-        const int hi = hexNibble(hex[2 * i]);
-        const int lo = hexNibble(hex[2 * i + 1]);
-        if (hi < 0 || lo < 0) {
-            return std::nullopt;
-        }
-        digest[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+    auto decoded = yams::crypto::hexDecode(hex, true);
+    if (!decoded || decoded->size() != 32) {
+        return std::nullopt;
     }
+    Sha256Digest digest{};
+    std::memcpy(digest.data(), decoded->data(), digest.size());
     return digest;
-}
-
-bool constantTimeEqual(const Sha256Digest& a, const Sha256Digest& b) noexcept {
-    return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
 }
 
 std::string toLowerAscii(std::string_view input) {
@@ -182,31 +154,6 @@ extractCapabilityToken(const std::unordered_map<std::string, std::string>& heade
     return std::nullopt;
 }
 
-std::optional<std::string> percentDecode(std::string_view input, bool plusAsSpace = false) {
-    std::string out;
-    out.reserve(input.size());
-    for (std::size_t i = 0; i < input.size(); ++i) {
-        const char ch = input[i];
-        if (ch == '%') {
-            if (i + 2 >= input.size()) {
-                return std::nullopt;
-            }
-            const int hi = hexNibble(input[i + 1]);
-            const int lo = hexNibble(input[i + 2]);
-            if (hi < 0 || lo < 0) {
-                return std::nullopt;
-            }
-            out.push_back(static_cast<char>((hi << 4) | lo));
-            i += 2;
-        } else if (plusAsSpace && ch == '+') {
-            out.push_back(' ');
-        } else {
-            out.push_back(ch);
-        }
-    }
-    return out;
-}
-
 bool validateMailboxId(std::string_view id) noexcept {
     if (id.empty() || id.size() > 128 || id == "." || id == "..") {
         return false;
@@ -290,7 +237,7 @@ std::string formatQuotedEtag(const Sha256Digest& digest) {
     std::string etag;
     etag.reserve(66);
     etag.push_back('"');
-    etag.append(hexEncode(digest));
+    etag.append(yams::crypto::hexEncode(digest));
     etag.push_back('"');
     return etag;
 }
@@ -342,8 +289,8 @@ bool parseQueryParams(std::string_view query,
             const auto rawKey = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
             const auto rawVal =
                 (eq == std::string_view::npos) ? std::string_view{} : pair.substr(eq + 1);
-            auto decodedKey = percentDecode(rawKey, true);
-            auto decodedVal = percentDecode(rawVal, true);
+            auto decodedKey = yams::common::percentDecode(rawKey, true);
+            auto decodedVal = yams::common::percentDecode(rawVal, true);
             if (!decodedKey || !decodedVal) {
                 return false;
             }
@@ -376,9 +323,9 @@ struct MailboxService::MailboxEntry {
 
     [[nodiscard]] MailboxRole authenticate(const Sha256Digest& presentedHash) const noexcept {
         // Evaluate all three in constant time to avoid timing side channels between roles.
-        const bool isOwner = constantTimeEqual(presentedHash, ownerTokenHash);
-        const bool isWriter = constantTimeEqual(presentedHash, writeTokenHash);
-        const bool isReader = constantTimeEqual(presentedHash, readTokenHash);
+        const bool isOwner = yams::crypto::constantTimeEqual(presentedHash, ownerTokenHash);
+        const bool isWriter = yams::crypto::constantTimeEqual(presentedHash, writeTokenHash);
+        const bool isReader = yams::crypto::constantTimeEqual(presentedHash, readTokenHash);
         if (isOwner) {
             return MailboxRole::Owner;
         }
@@ -398,7 +345,7 @@ MailboxService::MailboxService(std::shared_ptr<IStorageBackend> backend)
 MailboxService::~MailboxService() = default;
 
 std::string MailboxService::hashToken(std::string_view plaintextToken) {
-    return hexEncode(sha256Raw(plaintextToken));
+    return yams::crypto::hexEncode(sha256Digest(plaintextToken));
 }
 
 Result<void> MailboxService::registerMailbox(MailboxConfig config) {
@@ -449,7 +396,7 @@ Result<void> MailboxService::registerMailbox(MailboxConfig config) {
         entry->usedBytes += sz;
         entry->objects[logicalKey] = MailboxEntry::ObjectMeta{
             sz,
-            formatQuotedEtag(sha256Raw(data.value())),
+            formatQuotedEtag(sha256Digest(data.value())),
         };
     }
 
@@ -490,6 +437,54 @@ Result<MailboxQuotaStats> MailboxService::getQuotaStats(std::string_view mailbox
     };
 }
 
+std::optional<MailboxHttpResponse>
+MailboxService::authenticateRequestHeaders(const MailboxHttpRequest& request) const {
+    const std::string method = toUpperAscii(request.method);
+    const bool headOnly = (method == "HEAD");
+
+    if (request.target.empty() || request.target.front() != '/' ||
+        request.target.find('\0') != std::string::npos) {
+        return makeErrorResponse(400, "Bad Request", "invalid_target", headOnly);
+    }
+
+    const auto qPos = request.target.find('?');
+    const std::string_view rawPath = (qPos == std::string::npos)
+                                         ? std::string_view(request.target)
+                                         : std::string_view(request.target).substr(0, qPos);
+    const std::string_view afterLeadingSlash = rawPath.substr(1);
+    const auto slashPos = afterLeadingSlash.find('/');
+    const std::string_view rawMailboxId = (slashPos == std::string_view::npos)
+                                              ? afterLeadingSlash
+                                              : afterLeadingSlash.substr(0, slashPos);
+
+    auto decodedMailboxId = yams::common::percentDecode(rawMailboxId);
+    if (!decodedMailboxId || !validateMailboxId(*decodedMailboxId)) {
+        return makeErrorResponse(400, "Bad Request", "invalid_mailbox_id", headOnly);
+    }
+
+    auto presentedToken = extractCapabilityToken(request.headers);
+    if (!presentedToken) {
+        return makeErrorResponse(404, "Not Found", "not_found", headOnly);
+    }
+    const Sha256Digest presentedHash = sha256Digest(*presentedToken);
+
+    std::shared_ptr<MailboxEntry> entryPtr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = mailboxes_.find(*decodedMailboxId);
+        if (it == mailboxes_.end()) {
+            return makeErrorResponse(404, "Not Found", "not_found", headOnly);
+        }
+        entryPtr = it->second;
+    }
+
+    std::lock_guard<std::mutex> entryLock(entryPtr->mutex);
+    if (entryPtr->authenticate(presentedHash) == MailboxRole::None) {
+        return makeErrorResponse(404, "Not Found", "not_found", headOnly);
+    }
+    return std::nullopt;
+}
+
 MailboxHttpResponse MailboxService::handleRequest(const MailboxHttpRequest& request) {
     const std::string method = toUpperAscii(request.method);
     const bool headOnly = (method == "HEAD");
@@ -517,7 +512,7 @@ MailboxHttpResponse MailboxService::handleRequest(const MailboxHttpRequest& requ
     const std::string_view rawObjectKey =
         hasKeyPart ? afterLeadingSlash.substr(slashPos + 1) : std::string_view{};
 
-    auto decodedMailboxId = percentDecode(rawMailboxId);
+    auto decodedMailboxId = yams::common::percentDecode(rawMailboxId);
     if (!decodedMailboxId || !validateMailboxId(*decodedMailboxId)) {
         return makeErrorResponse(400, "Bad Request", "invalid_mailbox_id", headOnly);
     }
@@ -528,7 +523,7 @@ MailboxHttpResponse MailboxService::handleRequest(const MailboxHttpRequest& requ
     if (!presentedToken) {
         return makeErrorResponse(404, "Not Found", "not_found", headOnly);
     }
-    const Sha256Digest presentedHash = sha256Raw(*presentedToken);
+    const Sha256Digest presentedHash = sha256Digest(*presentedToken);
 
     std::shared_ptr<MailboxEntry> entryPtr;
     {
@@ -566,7 +561,7 @@ MailboxHttpResponse MailboxService::handleRequest(const MailboxHttpRequest& requ
     if (rawObjectKey.front() == '/') {
         return makeErrorResponse(400, "Bad Request", "invalid_object_key", headOnly);
     }
-    auto decodedKey = percentDecode(rawObjectKey);
+    auto decodedKey = yams::common::percentDecode(rawObjectKey);
     if (!decodedKey || !validateObjectKey(*decodedKey)) {
         return makeErrorResponse(400, "Bad Request", "invalid_object_key", headOnly);
     }
@@ -718,7 +713,7 @@ MailboxHttpResponse MailboxService::handleGetOrHead(MailboxEntry& entry, std::st
     }
 
     const auto& data = retrieved.value();
-    const std::string etag = formatQuotedEtag(sha256Raw(data));
+    const std::string etag = formatQuotedEtag(sha256Digest(data));
     const auto sz = static_cast<std::uint64_t>(data.size());
 
     if (cacheIt == entry.objects.end()) {
@@ -790,7 +785,7 @@ MailboxHttpResponse MailboxService::handlePut(MailboxEntry& entry, std::string_v
         return makeErrorResponse(500, "Internal Server Error", "storage_write_failed");
     }
 
-    const std::string etag = formatQuotedEtag(sha256Raw(body));
+    const std::string etag = formatQuotedEtag(sha256Digest(body));
     entry.usedBytes = baseUsed + newSize;
     entry.objects[keyStr] = MailboxEntry::ObjectMeta{newSize, etag};
 
@@ -910,14 +905,38 @@ struct MailboxHttpServer::Impl {
     class Connection : public std::enable_shared_from_this<Connection> {
     public:
         Connection(tcp::socket socket, std::shared_ptr<MailboxService> service,
-                   std::size_t maxHeaderBytes, std::size_t maxBodyBytes)
-            : socket_(std::move(socket)), service_(std::move(service)),
-              maxHeaderBytes_(maxHeaderBytes), maxBodyBytes_(maxBodyBytes),
-              buffer_(maxHeaderBytes) {}
+                   std::size_t maxHeaderBytes, std::size_t maxBodyBytes,
+                   std::uint32_t timeoutSeconds, std::atomic<std::size_t>* activeConnections)
+            : socket_(std::move(socket)), timer_(socket_.get_executor()),
+              service_(std::move(service)), maxHeaderBytes_(maxHeaderBytes),
+              maxBodyBytes_(maxBodyBytes), timeoutSeconds_(timeoutSeconds),
+              activeConnections_(activeConnections), buffer_(maxHeaderBytes) {}
 
-        void start() { readHeaders(); }
+        ~Connection() {
+            if (activeConnections_ != nullptr) {
+                activeConnections_->fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
+
+        void start() {
+            armTimeout();
+            readHeaders();
+        }
 
     private:
+        void armTimeout() {
+            if (timeoutSeconds_ == 0) {
+                return;
+            }
+            timer_.expires_after(std::chrono::seconds(timeoutSeconds_));
+            auto self = shared_from_this();
+            timer_.async_wait([self](const boost::system::error_code& ec) {
+                if (!ec) {
+                    self->closeQuietly();
+                }
+            });
+        }
+
         void readHeaders() {
             auto self = shared_from_this();
             boost::asio::async_read_until(
@@ -979,6 +998,7 @@ struct MailboxHttpServer::Impl {
             }
 
             std::size_t contentLength = 0;
+            bool sawContentLength = false;
             std::size_t pos = firstCrlf + 2;
             while (pos < headerBlock.size()) {
                 const auto nextCrlf = headerBlock.find("\r\n", pos);
@@ -1001,6 +1021,13 @@ struct MailboxHttpServer::Impl {
                     return;
                 }
                 if (lowerName == "content-length") {
+                    if (sawContentLength) {
+                        writeResponse(
+                            makeErrorResponse(400, "Bad Request", "duplicate_content_length"),
+                            false);
+                        return;
+                    }
+                    sawContentLength = true;
                     std::size_t parsedLen = 0;
                     const auto [ptr, ec] =
                         std::from_chars(value.data(), value.data() + value.size(), parsedLen);
@@ -1011,7 +1038,7 @@ struct MailboxHttpServer::Impl {
                     }
                     contentLength = parsedLen;
                 }
-                request_.headers[name] = value;
+                request_.headers[lowerName] = value;
                 pos = nextCrlf + 2;
             }
 
@@ -1024,6 +1051,14 @@ struct MailboxHttpServer::Impl {
             expectedBodyBytes_ = contentLength;
             if (expectedBodyBytes_ == 0) {
                 dispatch();
+                return;
+            }
+
+            // Authenticate headers BEFORE allocating the request body buffer so unauthenticated
+            // clients cannot trigger large pre-auth memory allocations.
+            if (auto authErr = service_->authenticateRequestHeaders(request_)) {
+                const bool isHead = (toUpperAscii(request_.method) == "HEAD");
+                writeResponse(std::move(*authErr), isHead);
                 return;
             }
 
@@ -1097,15 +1132,19 @@ struct MailboxHttpServer::Impl {
         }
 
         void closeQuietly() {
+            timer_.cancel();
             boost::system::error_code ignored;
             socket_.shutdown(tcp::socket::shutdown_both, ignored);
             socket_.close(ignored);
         }
 
         tcp::socket socket_;
+        boost::asio::steady_timer timer_;
         std::shared_ptr<MailboxService> service_;
         std::size_t maxHeaderBytes_;
         std::size_t maxBodyBytes_;
+        std::uint32_t timeoutSeconds_;
+        std::atomic<std::size_t>* activeConnections_;
         boost::asio::streambuf buffer_;
         MailboxHttpRequest request_;
         std::size_t expectedBodyBytes_{0};
@@ -1116,6 +1155,7 @@ struct MailboxHttpServer::Impl {
         : service_(std::move(service)), config_(std::move(config)), acceptor_(ioContext_) {}
 
     Result<void> start() {
+        std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
         if (!service_) {
             return Error{ErrorCode::InvalidState, "mailbox service is null"};
         }
@@ -1168,10 +1208,21 @@ struct MailboxHttpServer::Impl {
     void doAccept() {
         acceptor_.async_accept([this](const boost::system::error_code& ec, tcp::socket socket) {
             if (!ec && running_.load(std::memory_order_acquire)) {
-                auto conn = std::make_shared<Connection>(std::move(socket), service_,
-                                                         config_.maxHeaderBytes,
-                                                         config_.maxRequestBodyBytes);
-                conn->start();
+                const std::size_t limit =
+                    std::max<std::size_t>(config_.maxConcurrentConnections, 1);
+                const std::size_t prev = activeConnections_.fetch_add(1, std::memory_order_acq_rel);
+                if (prev >= limit) {
+                    activeConnections_.fetch_sub(1, std::memory_order_acq_rel);
+                    boost::system::error_code ignored;
+                    socket.shutdown(tcp::socket::shutdown_both, ignored);
+                    socket.close(ignored);
+                } else {
+                    auto conn = std::make_shared<Connection>(
+                        std::move(socket), service_, config_.maxHeaderBytes,
+                        config_.maxRequestBodyBytes, config_.connectionTimeoutSeconds,
+                        &activeConnections_);
+                    conn->start();
+                }
             }
             if (running_.load(std::memory_order_acquire) && acceptor_.is_open()) {
                 doAccept();
@@ -1180,6 +1231,7 @@ struct MailboxHttpServer::Impl {
     }
 
     void stop() {
+        std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
         if (!running_.exchange(false, std::memory_order_acq_rel)) {
             return;
         }
@@ -1208,9 +1260,11 @@ struct MailboxHttpServer::Impl {
     MailboxHttpServerConfig config_;
     boost::asio::io_context ioContext_;
     tcp::acceptor acceptor_;
+    std::mutex lifecycleMutex_;
     std::thread ioThread_;
     std::atomic<bool> running_{false};
     std::atomic<std::uint16_t> boundPort_{0};
+    std::atomic<std::size_t> activeConnections_{0};
 };
 
 MailboxHttpServer::MailboxHttpServer(std::shared_ptr<MailboxService> service,

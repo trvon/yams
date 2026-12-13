@@ -686,3 +686,71 @@ TEST_CASE("MailboxHttpServer rejects Transfer-Encoding chunked, oversized header
     server.stop();
     CHECK_FALSE(server.isRunning());
 }
+
+TEST_CASE("MailboxHttpServer rejects unauthenticated large Content-Length pre-body and duplicate "
+          "Content-Length headers",
+          "[storage][mailbox][network][security]") {
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto service = std::make_shared<MailboxService>(backend);
+    REQUIRE(service->registerMailbox(makeDefaultConfig("mbox-sec", "r-tok", "w-tok", "o-tok"))
+                .has_value());
+
+    MailboxHttpServerConfig serverCfg;
+    serverCfg.bindAddress = "127.0.0.1";
+    serverCfg.port = 0;
+    MailboxHttpServer server(service, serverCfg);
+    REQUIRE(server.start().has_value());
+
+    auto sendHeadersOnlyAndRead = [](std::uint16_t port, const std::string& rawHeaders) {
+        using tcp = boost::asio::ip::tcp;
+        boost::asio::io_context ioc;
+        tcp::socket socket(ioc);
+        socket.connect(tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), port));
+        boost::system::error_code writeEc;
+        boost::asio::write(socket, boost::asio::buffer(rawHeaders), writeEc);
+
+        std::string rawResp;
+        boost::system::error_code readEc;
+        std::array<char, 4096> buf{};
+        for (;;) {
+            const std::size_t n = socket.read_some(boost::asio::buffer(buf), readEc);
+            if (n > 0) {
+                rawResp.append(buf.data(), n);
+            }
+            if (readEc == boost::asio::error::eof || readEc) {
+                break;
+            }
+        }
+        return rawResp;
+    };
+
+    const std::uint16_t port = server.port();
+    REQUIRE(port != 0);
+
+    // 1. Unauthenticated client declaring a 10 MiB body without sending any body bytes
+    //    must be rejected immediately with 404 before body allocation/read.
+    const std::string unauthLargeReq = "PUT /mbox-sec/head HTTP/1.1\r\n"
+                                       "Host: 127.0.0.1\r\n"
+                                       "Authorization: Bearer wrong-token\r\n"
+                                       "Content-Length: 10485760\r\n"
+                                       "\r\n";
+    const std::string unauthResp = sendHeadersOnlyAndRead(port, unauthLargeReq);
+    CHECK(unauthResp.starts_with("HTTP/1.1 404 "));
+    CHECK_FALSE(backend->exists("mbox-sec/head").value());
+
+    // 2. Duplicate Content-Length headers must be rejected with 400 Bad Request.
+    const std::string dupClReq = "PUT /mbox-sec/head HTTP/1.1\r\n"
+                                 "Host: 127.0.0.1\r\n"
+                                 "Authorization: Bearer w-tok\r\n"
+                                 "Content-Length: 4\r\n"
+                                 "Content-Length: 4\r\n"
+                                 "\r\n"
+                                 "test";
+    const std::string dupClResp = sendHeadersOnlyAndRead(port, dupClReq);
+    CHECK(dupClResp.starts_with("HTTP/1.1 400 "));
+    CHECK(dupClResp.find("duplicate_content_length") != std::string::npos);
+    CHECK_FALSE(backend->exists("mbox-sec/head").value());
+
+    server.stop();
+    CHECK_FALSE(server.isRunning());
+}
