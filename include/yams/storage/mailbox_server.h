@@ -100,7 +100,7 @@ private:
 
     std::shared_ptr<IStorageBackend> backend_;
     mutable std::mutex mutex_;
-    std::unordered_map<std::string, std::unique_ptr<MailboxEntry>> mailboxes_;
+    std::unordered_map<std::string, std::shared_ptr<MailboxEntry>> mailboxes_;
 
     MailboxHttpResponse handleList(MailboxEntry& entry, std::string_view query);
     MailboxHttpResponse handleGetOrHead(MailboxEntry& entry, std::string_view key, bool headOnly,

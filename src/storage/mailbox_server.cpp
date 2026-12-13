@@ -21,7 +21,9 @@
 #include <atomic>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <sstream>
 #include <thread>
@@ -363,6 +365,7 @@ struct MailboxService::MailboxEntry {
         std::string etag;
     };
 
+    mutable std::mutex mutex;
     std::string mailboxId;
     Sha256Digest readTokenHash{};
     Sha256Digest writeTokenHash{};
@@ -412,8 +415,12 @@ Result<void> MailboxService::registerMailbox(MailboxConfig config) {
         return Error{ErrorCode::InvalidArgument,
                      "mailbox capability token hashes must be 64-character hex SHA-256 digests"};
     }
+    if (*readHash == *writeHash || *readHash == *ownerHash || *writeHash == *ownerHash) {
+        return Error{ErrorCode::InvalidArgument,
+                     "mailbox read, write, and owner capability tokens must be distinct"};
+    }
 
-    auto entry = std::make_unique<MailboxEntry>();
+    auto entry = std::make_shared<MailboxEntry>();
     entry->mailboxId = config.mailboxId;
     entry->readTokenHash = *readHash;
     entry->writeTokenHash = *writeHash;
@@ -466,15 +473,20 @@ Result<void> MailboxService::unregisterMailbox(std::string_view mailboxId) {
 }
 
 Result<MailboxQuotaStats> MailboxService::getQuotaStats(std::string_view mailboxId) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = mailboxes_.find(std::string(mailboxId));
-    if (it == mailboxes_.end()) {
-        return Error{ErrorCode::NotFound, "mailbox not registered"};
+    std::shared_ptr<MailboxEntry> entry;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = mailboxes_.find(std::string(mailboxId));
+        if (it == mailboxes_.end()) {
+            return Error{ErrorCode::NotFound, "mailbox not registered"};
+        }
+        entry = it->second;
     }
+    std::lock_guard<std::mutex> entryLock(entry->mutex);
     return MailboxQuotaStats{
-        it->second->usedBytes,
-        it->second->maxQuotaBytes,
-        it->second->objects.size(),
+        entry->usedBytes,
+        entry->maxQuotaBytes,
+        entry->objects.size(),
     };
 }
 
@@ -518,13 +530,18 @@ MailboxHttpResponse MailboxService::handleRequest(const MailboxHttpRequest& requ
     }
     const Sha256Digest presentedHash = sha256Raw(*presentedToken);
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = mailboxes_.find(*decodedMailboxId);
-    if (it == mailboxes_.end()) {
-        return makeErrorResponse(404, "Not Found", "not_found", headOnly);
+    std::shared_ptr<MailboxEntry> entryPtr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = mailboxes_.find(*decodedMailboxId);
+        if (it == mailboxes_.end()) {
+            return makeErrorResponse(404, "Not Found", "not_found", headOnly);
+        }
+        entryPtr = it->second;
     }
 
-    MailboxEntry& entry = *it->second;
+    std::lock_guard<std::mutex> entryLock(entryPtr->mutex);
+    MailboxEntry& entry = *entryPtr;
     const MailboxRole role = entry.authenticate(presentedHash);
     if (role == MailboxRole::None) {
         return makeErrorResponse(404, "Not Found", "not_found", headOnly);
@@ -869,15 +886,16 @@ MailboxHttpResponse MailboxService::handleRotate(MailboxEntry& entry,
         return makeErrorResponse(400, "Bad Request", "no_tokens_to_rotate");
     }
 
-    if (newRead) {
-        entry.readTokenHash = *newRead;
+    const Sha256Digest finalRead = newRead ? *newRead : entry.readTokenHash;
+    const Sha256Digest finalWrite = newWrite ? *newWrite : entry.writeTokenHash;
+    const Sha256Digest finalOwner = newOwner ? *newOwner : entry.ownerTokenHash;
+    if (finalRead == finalWrite || finalRead == finalOwner || finalWrite == finalOwner) {
+        return makeErrorResponse(400, "Bad Request", "duplicate_capability_token");
     }
-    if (newWrite) {
-        entry.writeTokenHash = *newWrite;
-    }
-    if (newOwner) {
-        entry.ownerTokenHash = *newOwner;
-    }
+
+    entry.readTokenHash = finalRead;
+    entry.writeTokenHash = finalWrite;
+    entry.ownerTokenHash = finalOwner;
 
     return makeJsonResponse(200, "OK", nlohmann::json{{"rotated", true}});
 }
@@ -894,7 +912,8 @@ struct MailboxHttpServer::Impl {
         Connection(tcp::socket socket, std::shared_ptr<MailboxService> service,
                    std::size_t maxHeaderBytes, std::size_t maxBodyBytes)
             : socket_(std::move(socket)), service_(std::move(service)),
-              maxHeaderBytes_(maxHeaderBytes), maxBodyBytes_(maxBodyBytes) {}
+              maxHeaderBytes_(maxHeaderBytes), maxBodyBytes_(maxBodyBytes),
+              buffer_(maxHeaderBytes) {}
 
         void start() { readHeaders(); }
 
@@ -904,6 +923,13 @@ struct MailboxHttpServer::Impl {
             boost::asio::async_read_until(
                 socket_, buffer_, "\r\n\r\n",
                 [self](const boost::system::error_code& ec, std::size_t bytesTransferred) {
+                    if (ec == boost::asio::error::not_found) {
+                        self->writeResponse(makeErrorResponse(431,
+                                                              "Request Header Fields Too Large",
+                                                              "headers_too_large"),
+                                            false);
+                        return;
+                    }
                     if (ec) {
                         self->closeQuietly();
                         return;
@@ -967,7 +993,14 @@ struct MailboxHttpServer::Impl {
                 }
                 const std::string name = std::string(trimAscii(line.substr(0, colon)));
                 const std::string value = std::string(trimAscii(line.substr(colon + 1)));
-                if (toLowerAscii(name) == "content-length") {
+                const std::string lowerName = toLowerAscii(name);
+                if (lowerName == "transfer-encoding") {
+                    writeResponse(
+                        makeErrorResponse(501, "Not Implemented", "unsupported_transfer_encoding"),
+                        false);
+                    return;
+                }
+                if (lowerName == "content-length") {
                     std::size_t parsedLen = 0;
                     const auto [ptr, ec] =
                         std::from_chars(value.data(), value.data() + value.size(), parsedLen);
@@ -994,33 +1027,30 @@ struct MailboxHttpServer::Impl {
                 return;
             }
 
-            if (buffer_.size() >= expectedBodyBytes_) {
-                extractBodyAndDispatch();
+            request_.body.resize(expectedBodyBytes_);
+            const std::size_t buffered = std::min(buffer_.size(), expectedBodyBytes_);
+            if (buffered > 0) {
+                const auto copied = boost::asio::buffer_copy(
+                    boost::asio::buffer(request_.body.data(), buffered), buffer_.data(), buffered);
+                buffer_.consume(copied);
+            }
+            if (buffered >= expectedBodyBytes_) {
+                dispatch();
                 return;
             }
 
-            const std::size_t remaining = expectedBodyBytes_ - buffer_.size();
+            const std::size_t remaining = expectedBodyBytes_ - buffered;
             auto self = shared_from_this();
             boost::asio::async_read(
-                socket_, buffer_, boost::asio::transfer_exactly(remaining),
+                socket_, boost::asio::buffer(request_.body.data() + buffered, remaining),
+                boost::asio::transfer_exactly(remaining),
                 [self](const boost::system::error_code& ec, std::size_t /*bytesTransferred*/) {
                     if (ec) {
                         self->closeQuietly();
                         return;
                     }
-                    self->extractBodyAndDispatch();
+                    self->dispatch();
                 });
-        }
-
-        void extractBodyAndDispatch() {
-            request_.body.resize(expectedBodyBytes_);
-            if (expectedBodyBytes_ > 0) {
-                const auto copied = boost::asio::buffer_copy(
-                    boost::asio::buffer(request_.body.data(), request_.body.size()), buffer_.data(),
-                    expectedBodyBytes_);
-                buffer_.consume(copied);
-            }
-            dispatch();
         }
 
         void dispatch() {
@@ -1153,14 +1183,24 @@ struct MailboxHttpServer::Impl {
         if (!running_.exchange(false, std::memory_order_acq_rel)) {
             return;
         }
-        boost::asio::post(ioContext_, [this]() {
-            boost::system::error_code ignored;
-            acceptor_.cancel(ignored);
-            acceptor_.close(ignored);
-        });
+        if (ioThread_.joinable() && !ioContext_.stopped()) {
+            auto closed = std::make_shared<std::promise<void>>();
+            auto fut = closed->get_future();
+            boost::asio::post(ioContext_, [this, closed]() {
+                boost::system::error_code ignored;
+                acceptor_.cancel(ignored);
+                acceptor_.close(ignored);
+                closed->set_value();
+            });
+            (void)fut.wait_for(std::chrono::seconds(2));
+        }
         ioContext_.stop();
         if (ioThread_.joinable()) {
             ioThread_.join();
+        }
+        boost::system::error_code ignored;
+        if (acceptor_.is_open()) {
+            acceptor_.close(ignored);
         }
     }
 
