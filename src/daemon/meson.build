@@ -60,6 +60,7 @@ yams_p2p_dep = declare_dependency(
     dependency('yams_memory_sync'),
     dependency('yams_metadata'),
     boost_dep,
+    dependency('threads'),
     dependency('OpenSSL'),
     nlohmann_json_dep,
   ],

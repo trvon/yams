@@ -390,6 +390,14 @@ TEST_CASE("EmbeddedSyncClient runs daemon-free and enforces onDeviceOnly hard-bl
     REQUIRE(hubGotSecond.has_value());
     CHECK(asString(hubGotSecond.value()) == "second-mobile-write");
 
+    // Denying admission via canAdmitWork blocks outbound sync before opening any socket.
+    allowWork.store(false, std::memory_order_release);
+    const auto inboundBeforeAdmission = hub.manager->inboundStats().sessions;
+    auto admissionDenied = client.syncWithPeerOnce(hub.endpoint);
+    REQUIRE_FALSE(admissionDenied.has_value());
+    CHECK(hub.manager->inboundStats().sessions == inboundBeforeAdmission);
+    allowWork.store(true, std::memory_order_release);
+
     // Re-enabling onDeviceOnly immediately hard-blocks subsequent syncAllPeersOnce() calls.
     client.setOnDeviceOnly(true);
     const auto inboundBefore = hub.manager->inboundStats().sessions;
