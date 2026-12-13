@@ -1101,3 +1101,58 @@ TEST_CASE("direct P2P concurrent windows still quarantine a forked or forged wri
         CHECK(receiver.replicationState().quarantinedWriters.contains("client-node"));
     }
 }
+
+TEST_CASE("direct P2P third-party forwarding fails closed on missing relayed commitment",
+          "[daemon][p2p][delta][commitment][forwarding][security]") {
+    MemorySyncService thirdParty{
+        std::make_unique<InMemoryBackend>(),
+        MemorySyncConfig{"third-party-node", 60'000, "wire-delta-corpus", 1}};
+    MemorySyncService receiver{std::make_unique<InMemoryBackend>(),
+                               MemorySyncConfig{"server-node", 60'000, "wire-delta-corpus", 1}};
+
+    REQUIRE(thirdParty.publish("user/relayed-1", bytes("relayed-payload")).has_value());
+    auto batch = thirdParty.exportLocalDeltasAfter(yams::memory_sync::VersionVector{}, 16);
+    REQUIRE(batch.has_value());
+    REQUIRE(batch.value().deltas.size() == 1);
+
+    const auto frames = windowFrames(batch.value().deltas);
+    const DeltaExchangeOptions forwardingOptions{
+        .maxDeltasPerBatch = 16, .maxBatches = 4, .timeout = 3s, .allowThirdPartyForwarding = true};
+
+    SECTION("missing commitment for relayed writer is rejected") {
+        yams::daemon::p2p::PeerHandshakeResult handshake;
+        handshake.peerNodeId = "relay-node";
+        handshake.peerVersion.observe("third-party-node", 1);
+        handshake.peerSeen = handshake.peerVersion.counters();
+        handshake.peerPrefixCounter = 0;
+        handshake.peerPrefixVerified = true;
+        handshake.peerPrefixMatches = true;
+
+        yams::daemon::p2p::detail::BufferFrameSource source(frames);
+        auto result = yams::daemon::p2p::detail::receiveAllDeltas(source, "server-node", receiver,
+                                                                  handshake, forwardingOptions);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == yams::ErrorCode::ValidationError);
+        CHECK_FALSE(receiver.readCached("user/relayed-1").has_value());
+    }
+
+    SECTION("valid commitment for relayed writer is accepted") {
+        yams::daemon::p2p::PeerHandshakeResult handshake;
+        handshake.peerNodeId = "relay-node";
+        handshake.peerVersion.observe("third-party-node", 1);
+        handshake.peerSeen = handshake.peerVersion.counters();
+        handshake.peerCommitments["third-party-node"] = commitmentAt(thirdParty, 1);
+        handshake.peerPrefixCounter = 0;
+        handshake.peerPrefixVerified = true;
+        handshake.peerPrefixMatches = true;
+
+        yams::daemon::p2p::detail::BufferFrameSource source(frames);
+        auto result = yams::daemon::p2p::detail::receiveAllDeltas(source, "server-node", receiver,
+                                                                  handshake, forwardingOptions);
+        REQUIRE(result.has_value());
+        CHECK(receiver.currentVersion().get("third-party-node") == 1);
+        auto cached = receiver.readCached("user/relayed-1");
+        REQUIRE(cached.has_value());
+        CHECK(text(cached.value()) == "relayed-payload");
+    }
+}

@@ -74,6 +74,9 @@ public:
 
     yams::Result<void> store(std::string_view key, std::span<const std::byte> data) override {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (key == "head" && failHeadStores_) {
+            return yams::Error{yams::ErrorCode::NetworkError, "injected head store failure"};
+        }
         objects_[std::string(key)] = std::vector<std::byte>(data.begin(), data.end());
         ++totalStores_;
         if (key.starts_with("index/")) {
@@ -183,9 +186,14 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return listPageIndexCalls_;
     }
+    void setFailHeadStores(bool fail) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        failHeadStores_ = fail;
+    }
 
 private:
     bool remote_{true};
+    bool failHeadStores_{false};
     mutable std::mutex mutex_;
     std::map<std::string, std::vector<std::byte>> objects_;
     std::size_t totalStores_{0};
@@ -441,4 +449,196 @@ TEST_CASE("Multi-writer applyDeltas and exportAllDeltasAfter preserve causal top
     REQUIRE(page3.value().deltas.size() == 1);
     CHECK_FALSE(page3.value().hasMore);
     CHECK(page3.value().deltas[0].record.origin == "peer-A");
+}
+
+TEST_CASE("MailboxBridge bounds pull batches by record count and byte budget",
+          "[memory_sync][mailbox_bridge]") {
+    const auto keyA = generateKey();
+    const auto keyB = generateKey();
+    const auto keyC = generateKey();
+    const std::vector<TrustedWriterKey> trusted = {
+        TrustedWriterKey{.writerId = "peer-A", .keyId = "kA", .publicKeyPem = keyA.publicPem},
+        TrustedWriterKey{.writerId = "peer-B", .keyId = "kB", .publicKeyPem = keyB.publicPem},
+        TrustedWriterKey{.writerId = "peer-C", .keyId = "kC", .publicKeyPem = keyC.publicPem},
+    };
+
+    CountingMemoryBackend storeA(false), storeB(false), storeC(false);
+    auto mailboxM = std::make_shared<CountingMemoryBackend>(true);
+    MemorySyncControl ctrl;
+    ctrl.exclusiveBackend = true;
+
+    MemorySyncLoop loopA(storeA, "peer-A", "bridge-corpus", 1, false, {}, ctrl, {},
+                         makeAuth("peer-A", "kA", keyA, trusted));
+    MemorySyncLoop loopB(storeB, "peer-B", "bridge-corpus", 1, false, {}, ctrl, {},
+                         makeAuth("peer-B", "kB", keyB, trusted));
+    MemorySyncLoop loopC(storeC, "peer-C", "bridge-corpus", 1, false, {}, ctrl, {},
+                         makeAuth("peer-C", "kC", keyC, trusted));
+
+    MailboxBridge bridgeA(loopA, mailboxM);
+    for (int i = 0; i < 4; ++i) {
+        REQUIRE(loopA
+                    .publish("document/item-" + std::to_string(i),
+                             toBytes(std::string(128, static_cast<char>('a' + i))))
+                    .has_value());
+    }
+    auto pushA = bridgeA.pushToMailbox();
+    REQUIRE(pushA.has_value());
+    CHECK(pushA.value().deltasUploaded == 4);
+
+    // Count-bounded pull: maxDeltasPerPull=2 must pull 2 per cycle without latching head early.
+    MailboxBridgeConfig countBoundedCfg;
+    countBoundedCfg.maxDeltasPerPull = 2;
+    MailboxBridge bridgeB(loopB, mailboxM, countBoundedCfg);
+
+    auto pullB1 = bridgeB.pullFromMailbox();
+    REQUIRE(pullB1.has_value());
+    CHECK_FALSE(pullB1.value().headFastPathHit);
+    CHECK(pullB1.value().deltasFetched == 2);
+    CHECK(pullB1.value().deltasApplied == 2);
+
+    auto pullB2 = bridgeB.pullFromMailbox();
+    REQUIRE(pullB2.has_value());
+    CHECK_FALSE(pullB2.value().headFastPathHit);
+    CHECK(pullB2.value().deltasFetched == 2);
+    CHECK(pullB2.value().deltasApplied == 2);
+
+    // Now that all 4 records are pulled cleanly, the next poll takes the head fast-path.
+    auto pullB3 = bridgeB.pullFromMailbox();
+    REQUIRE(pullB3.has_value());
+    CHECK(pullB3.value().headFastPathHit);
+    CHECK(loopB.currentVersion().get("peer-A") == 4);
+
+    // Byte-bounded pull: small maxPullBytes forces incremental multi-cycle catch-up.
+    MailboxBridgeConfig byteBoundedCfg;
+    byteBoundedCfg.maxDeltasPerPull = 16;
+    byteBoundedCfg.maxPullBytes = 256;
+    MailboxBridge bridgeC(loopC, mailboxM, byteBoundedCfg);
+
+    std::size_t cycles = 0;
+    std::size_t totalApplied = 0;
+    while (totalApplied < 4 && cycles < 10) {
+        auto pull = bridgeC.pullFromMailbox();
+        REQUIRE(pull.has_value());
+        CHECK_FALSE(pull.value().headFastPathHit);
+        CHECK(pull.value().deltasFetched <= 1);
+        totalApplied += pull.value().deltasApplied;
+        ++cycles;
+    }
+    CHECK(totalApplied == 4);
+    CHECK(cycles >= 4);
+    CHECK(loopC.currentVersion().get("peer-A") == 4);
+}
+
+TEST_CASE("MailboxBridge retries deferred head update after transient head write failure",
+          "[memory_sync][mailbox_bridge]") {
+    const auto keyA = generateKey();
+    const std::vector<TrustedWriterKey> trusted = {
+        TrustedWriterKey{.writerId = "peer-A", .keyId = "kA", .publicKeyPem = keyA.publicPem},
+    };
+
+    CountingMemoryBackend storeA(false);
+    auto mailboxM = std::make_shared<CountingMemoryBackend>(true);
+    MemorySyncControl ctrl;
+    ctrl.exclusiveBackend = true;
+
+    MemorySyncLoop loopA(storeA, "peer-A", "bridge-corpus", 1, false, {}, ctrl, {},
+                         makeAuth("peer-A", "kA", keyA, trusted));
+    MailboxBridge bridgeA(loopA, mailboxM);
+
+    REQUIRE(loopA.publish("document/retry-head", toBytes("payload")).has_value());
+
+    // Fail the head write after index/blob upload succeeds.
+    mailboxM->setFailHeadStores(true);
+    auto failedPush = bridgeA.pushToMailbox();
+    REQUIRE_FALSE(failedPush.has_value());
+    CHECK(mailboxM->indexStores() == 1);
+    CHECK(mailboxM->headStores() == 0);
+    auto headExistsBefore = mailboxM->exists("head");
+    REQUIRE(headExistsBefore.has_value());
+    CHECK_FALSE(headExistsBefore.value());
+
+    // Next push with no new local writes must retry and succeed in writing head without
+    // re-uploading the index object.
+    mailboxM->setFailHeadStores(false);
+    auto retryPush = bridgeA.pushToMailbox();
+    REQUIRE(retryPush.has_value());
+    CHECK(retryPush.value().deltasUploaded == 0);
+    CHECK(retryPush.value().headUpdated);
+    CHECK(mailboxM->indexStores() == 1);
+    CHECK(mailboxM->headStores() == 1);
+    auto headExistsAfter = mailboxM->exists("head");
+    REQUIRE(headExistsAfter.has_value());
+    CHECK(headExistsAfter.value());
+}
+
+TEST_CASE("MailboxBridge periodic full-scan fallback and remote-ahead head protection",
+          "[memory_sync][mailbox_bridge]") {
+    const auto keyA = generateKey();
+    const auto keyB = generateKey();
+    const std::vector<TrustedWriterKey> trusted = {
+        TrustedWriterKey{.writerId = "peer-A", .keyId = "kA", .publicKeyPem = keyA.publicPem},
+        TrustedWriterKey{.writerId = "peer-B", .keyId = "kB", .publicKeyPem = keyB.publicPem},
+    };
+
+    CountingMemoryBackend storeA(false), storeB(false);
+    auto mailboxM = std::make_shared<CountingMemoryBackend>(true);
+    MemorySyncControl ctrl;
+    ctrl.exclusiveBackend = true;
+
+    MemorySyncLoop loopA(storeA, "peer-A", "bridge-corpus", 1, false, {}, ctrl, {},
+                         makeAuth("peer-A", "kA", keyA, trusted));
+    MemorySyncLoop loopB(storeB, "peer-B", "bridge-corpus", 1, false, {}, ctrl, {},
+                         makeAuth("peer-B", "kB", keyB, trusted));
+
+    MailboxBridge bridgeA(loopA, mailboxM);
+    MailboxBridgeConfig periodicCfg;
+    periodicCfg.headFastPathMaxConsecutive = 3;
+    MailboxBridge bridgeB(loopB, mailboxM, periodicCfg);
+
+    // Initial record pushed by A and pulled by B.
+    REQUIRE(loopA.publish("document/first", toBytes("one")).has_value());
+    REQUIRE(bridgeA.pushToMailbox().has_value());
+    auto pull1 = bridgeB.pullFromMailbox();
+    REQUIRE(pull1.has_value());
+    CHECK(pull1.value().deltasApplied == 1);
+
+    // Save the stale head, publish a second record via A, then overwrite head back to the stale
+    // value to simulate a concurrent bridge clobbering head.
+    auto staleHead = mailboxM->retrieve("head");
+    REQUIRE(staleHead.has_value());
+
+    REQUIRE(loopA.publish("document/second", toBytes("two")).has_value());
+    REQUIRE(bridgeA.pushToMailbox().has_value());
+    REQUIRE(mailboxM->store("head", staleHead.value()).has_value());
+
+    // First 3 polls hit the head fast-path.
+    for (int i = 0; i < 3; ++i) {
+        auto fastPull = bridgeB.pullFromMailbox();
+        REQUIRE(fastPull.has_value());
+        CHECK(fastPull.value().headFastPathHit);
+        CHECK(fastPull.value().deltasApplied == 0);
+    }
+
+    // 4th poll triggers the periodic full-scan fallback and discovers the hidden record.
+    auto fallbackPull = bridgeB.pullFromMailbox();
+    REQUIRE(fallbackPull.has_value());
+    CHECK_FALSE(fallbackPull.value().headFastPathHit);
+    CHECK(fallbackPull.value().deltasFetched == 1);
+    CHECK(fallbackPull.value().deltasApplied == 1);
+    auto recovered = loopB.readCached("document/second");
+    REQUIRE(recovered.has_value());
+    CHECK(fromBytes(recovered.value()) == "two");
+
+    // Remote-ahead protection: if mailbox head advertises a larger record count, push must not
+    // clobber it with a smaller local view.
+    const std::string aheadHead = R"({"v":1,"d":")" + std::string(64, 'a') + R"(","n":99})";
+    REQUIRE(mailboxM->store("head", toBytes(aheadHead)).has_value());
+    REQUIRE(loopA.publish("document/third", toBytes("three")).has_value());
+    auto pushWithAheadHead = bridgeA.pushToMailbox();
+    REQUIRE(pushWithAheadHead.has_value());
+    CHECK(pushWithAheadHead.value().deltasUploaded == 1);
+    CHECK_FALSE(pushWithAheadHead.value().headUpdated);
+    auto currentHead = mailboxM->retrieve("head");
+    REQUIRE(currentHead.has_value());
+    CHECK(fromBytes(currentHead.value()) == aheadHead);
 }
