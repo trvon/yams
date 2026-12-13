@@ -26,6 +26,7 @@
 
 #include <yams/common/fs_utils.h>
 #include <yams/daemon/components/ResourceGovernor.h>
+#include <yams/daemon/p2p/p2p_daemon_admission.h>
 #include <yams/memory_sync/memory_sync_config.h>
 #include <yams/memory_sync/memory_sync_service.h>
 #include <yams/storage/storage_runtime_resolver.h>
@@ -641,7 +642,9 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
                                .maxPeers = policy.maxPeers,
                                .reconnectInterval =
                                    std::chrono::milliseconds(policy.syncIntervalMs),
-                               .timeout = std::chrono::seconds(10)},
+                               .timeout = std::chrono::seconds(10),
+                               .canAdmitWork = p2p::makeDaemonOutboundAdmission(),
+                               .canAdmitInbound = p2p::makeDaemonInboundAdmission()},
         *memorySync_);
     if (!manager) {
         return manager.error();
