@@ -1,4 +1,4 @@
-Param(
+﻿Param(
     [ValidateSet('Debug','Release','Profiling','Fuzzing')]
     [string]$BuildType = 'Release',
 
@@ -1049,6 +1049,16 @@ if (-not (Test-Path (Join-Path $buildDir 'meson-private'))) {
     if ($enableMobileBindingsArg) { $mesonArgs += $enableMobileBindingsArg }
     if ($mesonToolchainArg) { $mesonArgs += $mesonToolchainArg }
     if ($mesonToolchainFile) { $mesonArgs += $mesonToolchainFile }
+    if ($env:YAMS_EXTRA_MESON_NATIVE_FILES) {
+        foreach ($extraNativeFile in ($env:YAMS_EXTRA_MESON_NATIVE_FILES -split ';')) {
+            $trimmedNativeFile = $extraNativeFile.Trim()
+            if (-not $trimmedNativeFile) { continue }
+            if (-not (Test-Path $trimmedNativeFile)) {
+                Write-Error "Extra Meson native file not found: $trimmedNativeFile"
+            }
+            $mesonArgs += @('--native-file', $trimmedNativeFile)
+        }
+    }
     if ($wrapMode -ne 'default') { $mesonArgs += @('--wrap-mode', $wrapMode) }
     if ($env:YAMS_PKG_CONFIG_PATH) { $mesonArgs += @('--pkg-config-path', $env:YAMS_PKG_CONFIG_PATH) }
     if ($env:YAMS_BUILD_PKG_CONFIG_PATH) { $mesonArgs += @('--build.pkg-config-path', $env:YAMS_BUILD_PKG_CONFIG_PATH) }
@@ -1150,6 +1160,16 @@ if (-not (Test-Path (Join-Path $buildDir 'meson-private'))) {
     $reconfigureArgs = @('setup', '--reconfigure', $buildDir, "-Dprefix=$InstallPrefix", "-Ddatabase-backend=$dbBackend")
     if ($mesonToolchainArg) { $reconfigureArgs += $mesonToolchainArg }
     if ($mesonToolchainFile) { $reconfigureArgs += $mesonToolchainFile }
+    if ($env:YAMS_EXTRA_MESON_NATIVE_FILES) {
+        foreach ($extraNativeFile in ($env:YAMS_EXTRA_MESON_NATIVE_FILES -split ';')) {
+            $trimmedNativeFile = $extraNativeFile.Trim()
+            if (-not $trimmedNativeFile) { continue }
+            if (-not (Test-Path $trimmedNativeFile)) {
+                Write-Error "Extra Meson native file not found: $trimmedNativeFile"
+            }
+            $reconfigureArgs += @('--native-file', $trimmedNativeFile)
+        }
+    }
     if ($enableMobileBindingsArg) { $reconfigureArgs += $enableMobileBindingsArg }
     if ($wrapMode -ne 'default') { $reconfigureArgs += @('--wrap-mode', $wrapMode) }
     if ($env:YAMS_PKG_CONFIG_PATH) { $reconfigureArgs += @('--pkg-config-path', $env:YAMS_PKG_CONFIG_PATH) }
