@@ -236,7 +236,8 @@ struct MailboxHttpBackend::Impl {
     mutable std::mutex mutex;
     CURL* curl{nullptr};
     std::atomic<bool> cancelled{false};
-    mutable std::atomic<std::uint64_t> totalOperations{0};
+    mutable std::atomic<std::uint64_t> readOperations{0};
+    mutable std::atomic<std::uint64_t> writeOperations{0};
     mutable std::atomic<std::uint64_t> failedOperations{0};
 
     explicit Impl(Config c) : cfg(std::move(c)) {
@@ -280,7 +281,11 @@ struct MailboxHttpBackend::Impl {
         }
 
         std::lock_guard lock(mutex);
-        totalOperations.fetch_add(1, std::memory_order_relaxed);
+        if (method == "PUT" || method == "DELETE" || method == "POST") {
+            writeOperations.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            readOperations.fetch_add(1, std::memory_order_relaxed);
+        }
         if (!curl) {
             res.curlError = "curl_easy_init failed";
             failedOperations.fetch_add(1, std::memory_order_relaxed);
@@ -566,6 +571,9 @@ Result<void> MailboxHttpBackend::remove(std::string_view key) {
 Result<ObjectListPage> MailboxHttpBackend::listPage(std::string_view prefix,
                                                     std::optional<std::string_view> cursor,
                                                     std::size_t limit) const {
+    if (limit == 0) {
+        return Error{ErrorCode::InvalidArgument, "listPage limit must be greater than zero"};
+    }
     const std::size_t boundedLimit = std::clamp<std::size_t>(limit, 1, 1000);
     std::vector<std::pair<std::string, std::string>> query = {
         {"list-type", "2"},
@@ -604,8 +612,14 @@ Result<std::vector<std::string>> MailboxHttpBackend::list(std::string_view prefi
 }
 
 Result<::yams::StorageStats> MailboxHttpBackend::getStats() const {
+    auto keys = list("");
+    if (!keys) {
+        return keys.error();
+    }
     ::yams::StorageStats stats{};
-    stats.totalObjects = impl_->totalOperations.load(std::memory_order_relaxed);
+    stats.totalObjects = keys.value().size();
+    stats.readOperations = impl_->readOperations.load(std::memory_order_relaxed);
+    stats.writeOperations = impl_->writeOperations.load(std::memory_order_relaxed);
     return stats;
 }
 

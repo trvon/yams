@@ -36,25 +36,32 @@ constexpr std::chrono::seconds kSweepBackoffCap{600};
 struct CachedEnvelope {
     MemoryIndexRecord record;
     std::size_t envelopeBytes{0};
+    std::size_t accountedBytes{0};
 };
 
 constexpr std::size_t kMaxCachedEnvelopes = 65536;
+constexpr std::size_t kMaxCachedEnvelopeBytes = 16ULL * 1024ULL * 1024ULL;
+
+struct EnvelopeCacheState {
+    std::unordered_map<std::string, CachedEnvelope> entries;
+    std::size_t totalBytes{0};
+};
 
 std::mutex& envelopeCacheMutex() {
     static std::mutex mu;
     return mu;
 }
 
-std::unordered_map<std::string, CachedEnvelope>& envelopeCache() {
-    static std::unordered_map<std::string, CachedEnvelope> cache;
-    return cache;
+EnvelopeCacheState& envelopeCache() {
+    static EnvelopeCacheState state;
+    return state;
 }
 
 std::optional<CachedEnvelope> lookupCachedEnvelope(const std::string& recordHash) {
     std::lock_guard lock(envelopeCacheMutex());
-    auto& cache = envelopeCache();
-    auto it = cache.find(recordHash);
-    if (it == cache.end()) {
+    auto& state = envelopeCache();
+    auto it = state.entries.find(recordHash);
+    if (it == state.entries.end()) {
         return std::nullopt;
     }
     return it->second;
@@ -62,13 +69,26 @@ std::optional<CachedEnvelope> lookupCachedEnvelope(const std::string& recordHash
 
 void storeCachedEnvelope(const std::string& recordHash, const MemoryIndexRecord& record,
                          std::size_t envelopeBytes) {
+    const std::size_t entryBytes = envelopeBytes + recordHash.size() + sizeof(CachedEnvelope);
+    if (entryBytes > kMaxCachedEnvelopeBytes) {
+        return;
+    }
     try {
         std::lock_guard lock(envelopeCacheMutex());
-        auto& cache = envelopeCache();
-        if (cache.size() >= kMaxCachedEnvelopes) {
-            cache.clear();
+        auto& state = envelopeCache();
+        if (state.entries.contains(recordHash)) {
+            return;
         }
-        cache.emplace(recordHash, CachedEnvelope{record, envelopeBytes});
+        if (state.entries.size() >= kMaxCachedEnvelopes ||
+            state.totalBytes + entryBytes > kMaxCachedEnvelopeBytes) {
+            state.entries.clear();
+            state.totalBytes = 0;
+        }
+        auto [_, inserted] =
+            state.entries.emplace(recordHash, CachedEnvelope{record, envelopeBytes, entryBytes});
+        if (inserted) {
+            state.totalBytes += entryBytes;
+        }
     } catch (...) {
         // Cache is purely an optimization; ignore allocation failures.
     }
@@ -1347,10 +1367,12 @@ Result<std::map<std::string, MemoryIndexRecord>> MemorySyncLoop::syncImpl() {
         std::size_t envelopeBytes = 0;
         Result<MemoryIndexRecord> record = Error{ErrorCode::NotFound, "unloaded"};
 
-        // Skip backend_->retrieve(key) when this loop already completed a sweep that
-        // verified expectedRecordHash and its immutable content-addressed record is cached.
+        // Skip backend_->retrieve(key) only on an exclusive backend where no external
+        // writer can overwrite or corrupt key between sweeps, and this loop already
+        // completed a sweep that verified expectedRecordHash.
         bool cacheHit = false;
-        if (completeScan_.has_value() && verifiedEnvelopes_.contains(expectedRecordHash)) {
+        if (control_.exclusiveBackend && completeScan_.has_value() &&
+            verifiedEnvelopes_.contains(expectedRecordHash)) {
             if (auto cached = lookupCachedEnvelope(expectedRecordHash);
                 cached && cached->envelopeBytes <= limits_.maxEnvelopeBytes &&
                 cached->record.schemaVersion >= kMemoryIndexSchemaVersion) {

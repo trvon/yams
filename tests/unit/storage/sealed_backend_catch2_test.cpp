@@ -498,6 +498,8 @@ TEST_CASE("MemorySyncLoop over SealedBackend skips redundant index retrieves on 
                 .has_value());
     }
 
+    // Exclusive backend: no external writer can overwrite keys between sweeps, so
+    // already-verified content-addressed envelopes can be served from the bounded cache.
     yams::memory_sync::MemorySyncLoop reader{
         readerBackend,
         "reader-node",
@@ -505,7 +507,7 @@ TEST_CASE("MemorySyncLoop over SealedBackend skips redundant index retrieves on 
         1,
         false,
         {},
-        yams::memory_sync::MemorySyncControl{.exclusiveBackend = false}};
+        yams::memory_sync::MemorySyncControl{.exclusiveBackend = true}};
 
     // Initial sync fetches all 5 index envelopes + 5 blobs.
     inner->resetRetrieveCount();
@@ -515,14 +517,14 @@ TEST_CASE("MemorySyncLoop over SealedBackend skips redundant index retrieves on 
     const std::size_t initialRetrieves = inner->retrieveCount();
     CHECK(initialRetrieves >= 10);
 
-    // Second sync with no remote changes must skip all 5 already-verified index retrieves.
+    // Second sync with no remote changes skips all 5 already-verified index retrieves.
     inner->resetRetrieveCount();
     auto merged2 = reader.syncFully();
     REQUIRE(merged2.has_value());
     CHECK(merged2.value().size() == 5);
     CHECK(inner->retrieveCount() == 0);
 
-    // Publishing 1 new key must fetch only the 1 new index envelope + 1 new blob
+    // Publishing 1 new key fetches only the 1 new index envelope + 1 new blob
     // (plus at most 1 history/checkpoint read), never re-fetching the 5 prior index keys.
     REQUIRE(writer.publish("user/item-5", toBytes("payload-5")).has_value());
     inner->resetRetrieveCount();
@@ -531,4 +533,59 @@ TEST_CASE("MemorySyncLoop over SealedBackend skips redundant index retrieves on 
     CHECK(merged3.value().size() == 6);
     CHECK(inner->retrieveCount() >= 2);
     CHECK(inner->retrieveCount() <= 3);
+
+    // Shared (non-exclusive) backend must NOT skip retrieve on subsequent sweeps, so
+    // overwrites or corruption at an existing key cannot bypass digest/auth checks.
+    yams::memory_sync::MemorySyncLoop sharedReader{
+        readerBackend,
+        "shared-reader-node",
+        "local-test-corpus",
+        1,
+        false,
+        {},
+        yams::memory_sync::MemorySyncControl{.exclusiveBackend = false}};
+    REQUIRE(sharedReader.syncFully().has_value());
+    inner->resetRetrieveCount();
+    REQUIRE(sharedReader.syncFully().has_value());
+    CHECK(inner->retrieveCount() >= 6);
+}
+
+TEST_CASE("SealedBackend compacted segments (>256 bytes) remain discoverable across restarts",
+          "[storage][sealed]") {
+    auto inner = std::make_shared<InMemoryBackend>();
+    const std::string longSegment(300, 'x');
+    const std::string logicalKey = "index/" + longSegment + "/entry-1";
+
+    {
+        SealedBackend writer(inner, makeTestConfig());
+        REQUIRE(writer.store(logicalKey, toBytes("long-key-payload")).has_value());
+    }
+
+    // Fresh SealedBackend instance (simulating process restart) has an empty in-memory
+    // compactedSegments map and must recover the long segment from the persisted segmap.
+    SealedBackend reader(inner, makeTestConfig());
+    auto listed = reader.list("index/");
+    REQUIRE(listed.has_value());
+    REQUIRE(listed.value().size() == 1);
+    CHECK(listed.value()[0] == logicalKey);
+
+    auto paged = reader.listPage("index/", std::nullopt, 10);
+    REQUIRE(paged.has_value());
+    REQUIRE(paged.value().keys.size() == 1);
+    CHECK(paged.value().keys[0] == logicalKey);
+
+    auto loaded = reader.retrieve(logicalKey);
+    REQUIRE(loaded.has_value());
+    CHECK(fromBytes(loaded.value()) == "long-key-payload");
+}
+
+TEST_CASE("MailboxHttpBackend rejects zero listPage limit", "[storage][mailbox]") {
+    MailboxHttpBackend::Config cfg;
+    cfg.endpoint = "http://127.0.0.1:1";
+    cfg.bucket = "test-bucket";
+    MailboxHttpBackend backend(cfg);
+
+    auto res = backend.listPage("", std::nullopt, 0);
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == ErrorCode::InvalidArgument);
 }

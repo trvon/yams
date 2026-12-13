@@ -795,13 +795,52 @@ Result<std::string> SealedBackend::unsealKey(std::string_view sealedKey) const {
             out.push_back('/');
         }
         if (seg.starts_with("~")) {
-            std::lock_guard lock(impl_->compactedMutex);
-            auto it = impl_->compactedSegments.find(compactedMapKey(depth, seg));
-            if (it == impl_->compactedSegments.end()) {
+            const std::string mapKey = compactedMapKey(depth, seg);
+            std::optional<std::string> resolved;
+            {
+                std::lock_guard lock(impl_->compactedMutex);
+                auto it = impl_->compactedSegments.find(mapKey);
+                if (it != impl_->compactedSegments.end()) {
+                    resolved = it->second;
+                }
+            }
+            if (!resolved && impl_->inner) {
+                const std::string segmapObjKey =
+                    ".yams-sealed-segmap/" + impl_->mailboxPrefix + mapKey;
+                auto fetched = impl_->inner->retrieve(segmapObjKey);
+                if (fetched) {
+                    std::array<std::uint8_t, 4> depthBe{};
+                    writeBE32(depthBe.data(), depth);
+                    std::span<const std::uint8_t> ct{
+                        reinterpret_cast<const std::uint8_t*>(fetched.value().data()),
+                        fetched.value().size()};
+                    auto pt = impl_->siv.unseal(ct, depthBe);
+                    if (!pt) {
+                        return pt.error();
+                    }
+                    std::vector<std::uint8_t> macInput;
+                    macInput.reserve(depthBe.size() + pt.value().size());
+                    macInput.insert(macInput.end(), depthBe.begin(), depthBe.end());
+                    macInput.insert(macInput.end(), pt.value().begin(), pt.value().end());
+                    auto mac = hmacSha256(impl_->siv.rawKey(), macInput);
+                    if (!mac || ("~" + base64UrlEncode(mac.value())) != seg) {
+                        return Error{ErrorCode::InvalidData,
+                                     "compacted segment mapping digest mismatch"};
+                    }
+                    std::string segStr(reinterpret_cast<const char*>(pt.value().data()),
+                                       pt.value().size());
+                    {
+                        std::lock_guard lock(impl_->compactedMutex);
+                        impl_->compactedSegments.emplace(mapKey, segStr);
+                    }
+                    resolved = std::move(segStr);
+                }
+            }
+            if (!resolved) {
                 return Error{ErrorCode::InvalidData,
                              "cannot unseal unknown or cross-depth compacted segment"};
             }
-            out += it->second;
+            out += *resolved;
         } else {
             auto decoded = base64UrlDecode(seg);
             if (!decoded) {
@@ -838,6 +877,55 @@ Result<void> SealedBackend::store(std::string_view key, std::span<const std::byt
     auto sk = sealKey(key, false);
     if (!sk) {
         return sk.error();
+    }
+    // Persist encrypted mappings for any compacted (>256-byte) segments so a fresh
+    // SealedBackend instance after restart can unseal them during list()/listPage().
+    {
+        std::size_t start = 0;
+        std::uint32_t depth = 0;
+        while (start <= key.size()) {
+            const std::size_t slash = key.find('/', start);
+            const std::string_view seg = (slash == std::string_view::npos)
+                                             ? key.substr(start)
+                                             : key.substr(start, slash - start);
+            if (seg.size() > kMaxInlineSegmentBytes) {
+                std::array<std::uint8_t, 4> depthBe{};
+                writeBE32(depthBe.data(), depth);
+                std::vector<std::uint8_t> macInput;
+                macInput.reserve(depthBe.size() + seg.size());
+                macInput.insert(macInput.end(), depthBe.begin(), depthBe.end());
+                macInput.insert(macInput.end(), seg.begin(), seg.end());
+                auto mac = hmacSha256(impl_->siv.rawKey(), macInput);
+                if (!mac) {
+                    return mac.error();
+                }
+                const std::string compacted = "~" + base64UrlEncode(mac.value());
+                const std::string mapKey = compactedMapKey(depth, compacted);
+                const std::string segmapObjKey =
+                    ".yams-sealed-segmap/" + impl_->mailboxPrefix + mapKey;
+                auto exists = impl_->inner->exists(segmapObjKey);
+                if (!exists) {
+                    return exists.error();
+                }
+                if (!exists.value()) {
+                    auto sealedSeg = impl_->siv.seal(
+                        {reinterpret_cast<const std::uint8_t*>(seg.data()), seg.size()}, depthBe);
+                    if (!sealedSeg) {
+                        return sealedSeg.error();
+                    }
+                    std::vector<std::byte> bytes(sealedSeg.value().size());
+                    std::memcpy(bytes.data(), sealedSeg.value().data(), sealedSeg.value().size());
+                    if (auto stored = impl_->inner->store(segmapObjKey, bytes); !stored) {
+                        return stored.error();
+                    }
+                }
+            }
+            ++depth;
+            if (slash == std::string_view::npos) {
+                break;
+            }
+            start = slash + 1;
+        }
     }
     auto sealed = impl_->sealValue(key, sk.value(), data);
     if (!sealed) {
