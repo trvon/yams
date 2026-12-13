@@ -1951,8 +1951,12 @@ TEST_CASE("Mobile sync ABI invite, SAS enroll, trigger, revoke, and persistence"
             YAMS_MOBILE_STATUS_OK);
     const auto inviteJson = parseAndDestroy(inviteView);
     const std::string uri = inviteJson.at("uri").get<std::string>();
+    const std::string token = inviteJson.at("token").get<std::string>();
     CHECK(uri.starts_with("yams://192.168.1.42:8443?"));
-    CHECK_FALSE(inviteJson.at("token").get<std::string>().empty());
+    CHECK(uri.find("ring=corpus-alpha") != std::string::npos);
+    CHECK(uri.find("tok=yams-invite-v1") != std::string::npos);
+    CHECK(uri.find("mbox=") != std::string::npos);
+    CHECK(token.starts_with("yams-invite-v1:"));
     CHECK(inviteJson.at("nonceHex").get<std::string>().size() == 32U);
     CHECK(inviteJson.at("expiresAtUnixSec").get<std::int64_t>() > 0);
     CHECK(inviteJson.at("role").get<std::string>() == "reader");
@@ -1993,11 +1997,11 @@ TEST_CASE("Mobile sync ABI invite, SAS enroll, trigger, revoke, and persistence"
     CHECK(yams_mobile_sync_accept_invite(joiner, missingSasConfirmReq.c_str(), &badConfirmView) ==
           YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
 
-    // Tampering with an endpoint/port in the URI invalidates the Ed25519 signature.
+    // Tampering with a signed field in the URI fails token/URI cross-check.
     std::string tamperedUri = uri;
-    const auto portPos = tamperedUri.find(":8443");
-    REQUIRE(portPos != std::string::npos);
-    tamperedUri.replace(portPos, 5, ":9443");
+    const auto rolePos = tamperedUri.find("role=reader");
+    REQUIRE(rolePos != std::string::npos);
+    tamperedUri.replace(rolePos, 11, "role=writer");
     const std::string tamperedReq = nlohmann::json{{"uri", tamperedUri}, {"confirm", false}}.dump();
     CHECK(yams_mobile_sync_accept_invite(joiner, tamperedReq.c_str(), &badConfirmView) ==
           YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
