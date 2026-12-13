@@ -1,5 +1,6 @@
 #include <yams/api/mobile_bindings.h>
 
+#include "mobile_sync.h"
 #include "pdf_layout.h"
 
 #include <yams/api/content_store_builder.h>
@@ -42,6 +43,7 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -714,6 +716,7 @@ yams_mobile_status map_error_code(ErrorCode code) {
         case ErrorCode::ResourceBusy:
         case ErrorCode::OperationInProgress:
         case ErrorCode::OperationCancelled:
+        case ErrorCode::NotSupported:
             return YAMS_MOBILE_STATUS_UNAVAILABLE;
         default:
             return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
@@ -748,6 +751,7 @@ struct MobileState {
     std::shared_ptr<yams::app::services::IGrepService> grep_service;
     std::shared_ptr<yams::app::services::IDownloadService> download_service;
     std::shared_ptr<yams::daemon::DaemonClient> daemon_client;
+    std::unique_ptr<yams::mobile::sync::MobileSyncStore> sync_store;
     TelemetrySinkType telemetry_sink = TelemetrySinkType::None;
     std::ofstream telemetry_stream;
     std::mutex telemetry_mutex;
@@ -1062,6 +1066,8 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_context_create(
         if (ctx->state.config.backend_mode == YAMS_MOBILE_BACKEND_EMBEDDED) {
             yams::common::ensureDirectories(ctx->state.config.storage_directory);
         }
+        ctx->state.sync_store = std::make_unique<yams::mobile::sync::MobileSyncStore>(
+            ctx->state.config.working_directory);
 
         // Thread pool / executor — cap mobile default to 2 workers to avoid
         // spawning 8+ idle stacks on high-core phones/foldables.
@@ -3852,4 +3858,136 @@ YAMS_MOBILE_API void yams_mobile_restore_result_destroy(yams_mobile_string_view*
 
 YAMS_MOBILE_API void yams_mobile_doctor_result_destroy(yams_mobile_string_view* report) {
     yams_mobile_string_view_destroy(report);
+}
+
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_status(yams_mobile_context_t* ctx,
+                                                           yams_mobile_string_view* out_json) {
+    YAMS_ZONE_SCOPED_N("mobile::sync_status");
+    if (!ctx || !out_json) {
+        set_last_error("ctx and out_json must be non-null");
+        return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+    }
+    *out_json = yams_mobile_string_view{nullptr, 0};
+    if (!ctx->state.sync_store) {
+        set_last_error("sync store not initialized");
+        return YAMS_MOBILE_STATUS_NOT_INITIALIZED;
+    }
+    try {
+        auto result = ctx->state.sync_store->statusJson();
+        if (!result) {
+            set_last_error(result.error().message);
+            return map_error_code(result.error().code);
+        }
+        *out_json = owned_string_views().allocate(&ctx->state, result.value());
+        return YAMS_MOBILE_STATUS_OK;
+    } catch (const std::exception& e) {
+        set_last_error(e.what());
+        return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
+    }
+}
+
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_generate_invite(
+    yams_mobile_context_t* ctx, const char* request_json, yams_mobile_string_view* out_json) {
+    YAMS_ZONE_SCOPED_N("mobile::sync_generate_invite");
+    if (!ctx || !request_json || !out_json) {
+        set_last_error("ctx, request_json, and out_json must be non-null");
+        return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+    }
+    *out_json = yams_mobile_string_view{nullptr, 0};
+    if (!ctx->state.sync_store) {
+        set_last_error("sync store not initialized");
+        return YAMS_MOBILE_STATUS_NOT_INITIALIZED;
+    }
+    try {
+        auto result = ctx->state.sync_store->generateInviteJson(request_json);
+        if (!result) {
+            set_last_error(result.error().message);
+            return map_error_code(result.error().code);
+        }
+        *out_json = owned_string_views().allocate(&ctx->state, result.value());
+        return YAMS_MOBILE_STATUS_OK;
+    } catch (const std::exception& e) {
+        set_last_error(e.what());
+        return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
+    }
+}
+
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_accept_invite(
+    yams_mobile_context_t* ctx, const char* request_json, yams_mobile_string_view* out_json) {
+    YAMS_ZONE_SCOPED_N("mobile::sync_accept_invite");
+    if (!ctx || !request_json || !out_json) {
+        set_last_error("ctx, request_json, and out_json must be non-null");
+        return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+    }
+    *out_json = yams_mobile_string_view{nullptr, 0};
+    if (!ctx->state.sync_store) {
+        set_last_error("sync store not initialized");
+        return YAMS_MOBILE_STATUS_NOT_INITIALIZED;
+    }
+    try {
+        auto result = ctx->state.sync_store->acceptInviteJson(request_json);
+        if (!result) {
+            set_last_error(result.error().message);
+            return map_error_code(result.error().code);
+        }
+        *out_json = owned_string_views().allocate(&ctx->state, result.value());
+        return YAMS_MOBILE_STATUS_OK;
+    } catch (const std::exception& e) {
+        set_last_error(e.what());
+        return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
+    }
+}
+
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_revoke_peer(yams_mobile_context_t* ctx,
+                                                                const char* request_json,
+                                                                yams_mobile_string_view* out_json) {
+    YAMS_ZONE_SCOPED_N("mobile::sync_revoke_peer");
+    if (!ctx || !request_json || !out_json) {
+        set_last_error("ctx, request_json, and out_json must be non-null");
+        return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+    }
+    *out_json = yams_mobile_string_view{nullptr, 0};
+    if (!ctx->state.sync_store) {
+        set_last_error("sync store not initialized");
+        return YAMS_MOBILE_STATUS_NOT_INITIALIZED;
+    }
+    try {
+        auto result = ctx->state.sync_store->revokePeerJson(request_json);
+        if (!result) {
+            set_last_error(result.error().message);
+            return map_error_code(result.error().code);
+        }
+        *out_json = owned_string_views().allocate(&ctx->state, result.value());
+        return YAMS_MOBILE_STATUS_OK;
+    } catch (const std::exception& e) {
+        set_last_error(e.what());
+        return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
+    }
+}
+
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_trigger(yams_mobile_context_t* ctx,
+                                                            const char* request_json,
+                                                            yams_mobile_string_view* out_json) {
+    YAMS_ZONE_SCOPED_N("mobile::sync_trigger");
+    if (!ctx || !request_json || !out_json) {
+        set_last_error("ctx, request_json, and out_json must be non-null");
+        return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+    }
+    *out_json = yams_mobile_string_view{nullptr, 0};
+    if (!ctx->state.sync_store) {
+        set_last_error("sync store not initialized");
+        return YAMS_MOBILE_STATUS_NOT_INITIALIZED;
+    }
+    try {
+        auto result = ctx->state.sync_store->triggerJson(request_json);
+        if (!result) {
+            set_last_error(result.error().message);
+            return map_error_code(result.error().code);
+        }
+        *out_json = owned_string_views().allocate(&ctx->state, result.value());
+        return YAMS_MOBILE_STATUS_OK;
+    } catch (const std::exception& e) {
+        set_last_error(e.what());
+        return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
+    }
 }

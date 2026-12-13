@@ -512,6 +512,50 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_doctor(yams_mobile_context_t* ctx
                                                       yams_mobile_string_view* out_report);
 YAMS_MOBILE_API void yams_mobile_doctor_result_destroy(yams_mobile_string_view* report);
 
+/* --- Sync (pairing invites, peer trust, status, trigger) --- */
+
+/* Current sync state for this context, as JSON:
+ *   {"protocolVersion":1,"corpusId":"...","localNodeId":"...","localRole":"writer|reader",
+ *    "onDeviceOnly":false,"peers":[...],"pendingDeltas":0,"lastSyncUnixSec":0}
+ * Free out_json with yams_mobile_string_view_destroy. */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_status(yams_mobile_context_t* ctx,
+                                                           yams_mobile_string_view* out_json);
+
+/* Generate a single-use pairing invite and yams:// URI.
+ * request_json: {"host":"...","port":8443,"corpusId":"...","epoch":1,
+ *                "role":"writer|reader","ttlSec":600,"mailboxUrl":""}
+ * out_json: {"uri":"yams://...","token":"...","nonceHex":"...",
+ *            "expiresAtUnixSec":...,"role":"...","corpusId":"...","epoch":...}
+ * Free out_json with yams_mobile_string_view_destroy. */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_generate_invite(
+    yams_mobile_context_t* ctx, const char* request_json, yams_mobile_string_view* out_json);
+
+/* Preview or accept a pairing invite URI, computing the 6-digit SAS code.
+ * request_json: {"uri":"yams://...","confirmedSas":"..."} or
+ *               {"uri":"yams://...","confirm":false}
+ * out_json: {"enrolled":true|false,"peerNodeId":"...","role":"...",
+ *            "sasCode":"123456","corpusId":"...","epoch":...}
+ * Free out_json with yams_mobile_string_view_destroy. */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_accept_invite(
+    yams_mobile_context_t* ctx, const char* request_json, yams_mobile_string_view* out_json);
+
+/* Revoke an enrolled peer after a monotonic counter threshold.
+ * request_json: {"nodeId":"...","revokedAfterCounter":N}
+ * out_json: {"revoked":true,"nodeId":"...","revokedAfterCounter":N}
+ * Free out_json with yams_mobile_string_view_destroy. */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_revoke_peer(yams_mobile_context_t* ctx,
+                                                                const char* request_json,
+                                                                yams_mobile_string_view* out_json);
+
+/* Trigger a sync cycle (auto, lan, or mailbox). Returns UNAVAILABLE when
+ * onDeviceOnly is active.
+ * request_json: {"mode":"auto|lan|mailbox","dryRun":true|false}
+ * out_json: {"triggered":true,"mode":"...","peerCount":N,"syncedAtUnixSec":...}
+ * Free out_json with yams_mobile_string_view_destroy. */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_trigger(yams_mobile_context_t* ctx,
+                                                            const char* request_json,
+                                                            yams_mobile_string_view* out_json);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

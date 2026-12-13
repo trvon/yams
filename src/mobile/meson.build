@@ -1,5 +1,6 @@
 mobile_sources = [
   'mobile_bindings.cpp',
+  'mobile_sync.cpp',
   'pdf_layout.cpp',
 ]
 
