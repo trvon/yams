@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
@@ -56,8 +57,16 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <process.h>
+#include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -3737,36 +3746,74 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_export_document_to_file(yams_mobi
         }
 
         static std::atomic<std::uint64_t> exportTempCounter{0};
-        const std::uint64_t counter = exportTempCounter.fetch_add(1, std::memory_order_relaxed);
 #ifdef _WIN32
         const auto pid = static_cast<unsigned long>(_getpid());
 #else
         const auto pid = static_cast<unsigned long>(::getpid());
 #endif
-        const std::filesystem::path tempPath =
-            parentDir / (destPath.filename().string() + ".tmp." + std::to_string(pid) + "." +
-                         std::to_string(counter));
+        std::random_device rd;
+        std::mt19937_64 rng((static_cast<std::uint64_t>(rd()) << 32) ^
+                            static_cast<std::uint64_t>(rd()));
 
         struct TempFileGuard {
             std::filesystem::path path;
-            bool active = true;
+            bool active = false;
             ~TempFileGuard() {
                 if (active && !path.empty()) {
                     std::error_code ec;
                     std::filesystem::remove(path, ec);
                 }
             }
-            void dismiss() noexcept { active = false; }
-        } tempGuard{tempPath};
-
-        // Verify the destination directory is writable before streaming so I/O failures
-        // are reported accurately instead of being conflated with missing content.
-        {
-            std::ofstream probe(tempPath, std::ios::binary | std::ios::trunc);
-            if (!probe) {
-                set_last_error("failed to create temporary export file: " + tempPath.string());
-                return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
+            void arm(std::filesystem::path p) {
+                path = std::move(p);
+                active = true;
             }
+            void dismiss() noexcept { active = false; }
+        } tempGuard;
+
+        // Exclusively create a sibling temp file with an unpredictable name and no symlink
+        // traversal. This prevents symlink-following attacks and verifies directory writability
+        // before streaming so I/O failures are not conflated with missing content.
+        std::filesystem::path tempPath;
+        bool createdTemp = false;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            const std::uint64_t counter = exportTempCounter.fetch_add(1, std::memory_order_relaxed);
+            std::ostringstream suffix;
+            suffix << ".tmp." << pid << "." << counter << "." << std::hex << rng();
+            tempPath = parentDir / (destPath.filename().string() + suffix.str());
+
+#ifdef _WIN32
+            HANDLE h = ::CreateFileW(tempPath.wstring().c_str(), GENERIC_WRITE, 0, nullptr,
+                                     CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                ::CloseHandle(h);
+                tempGuard.arm(tempPath);
+                createdTemp = true;
+                break;
+            }
+            if (::GetLastError() == ERROR_FILE_EXISTS) {
+                continue;
+            }
+            break;
+#else
+            const std::string tempPathStr = tempPath.string();
+            const int fd =
+                ::open(tempPathStr.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+            if (fd >= 0) {
+                ::close(fd);
+                tempGuard.arm(tempPath);
+                createdTemp = true;
+                break;
+            }
+            if (errno == EEXIST) {
+                continue;
+            }
+            break;
+#endif
+        }
+        if (!createdTemp) {
+            set_last_error("failed to create temporary export file: " + tempPath.string());
+            return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
         }
 
         // Stream directly from the content store into the sibling temp file without
@@ -3786,6 +3833,14 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_export_document_to_file(yams_mobi
             return YAMS_MOBILE_STATUS_NOT_FOUND;
         }
 
+#ifdef _WIN32
+        if (!::MoveFileExW(tempPath.wstring().c_str(), destPath.wstring().c_str(),
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            set_last_error("failed to replace exported file into destination (win32 error " +
+                           std::to_string(::GetLastError()) + ")");
+            return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
+        }
+#else
         std::error_code renameEc;
         std::filesystem::rename(tempPath, destPath, renameEc);
         if (renameEc) {
@@ -3793,6 +3848,7 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_export_document_to_file(yams_mobi
                            renameEc.message());
             return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
         }
+#endif
 
         tempGuard.dismiss();
         set_last_error("");
