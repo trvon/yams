@@ -7,8 +7,10 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace yams;
@@ -344,5 +346,52 @@ TEST_CASE("PQNoise negative security tests", "[crypto][pq_noise]") {
         auto decOverflow = exhausted.decryptFrame(frame.value(), aad);
         REQUIRE_FALSE(decOverflow.has_value());
         REQUIRE(decOverflow.error().code == ErrorCode::ResourceExhausted);
+    }
+
+    SECTION("Concurrent encryptFrame produces unique nonces without data races") {
+        constexpr std::size_t kThreads = 8;
+        constexpr std::size_t kFramesPerThread = 64;
+        constexpr std::size_t kTotalFrames = kThreads * kFramesPerThread;
+
+        std::array<std::uint8_t, kAeadKeySize> txKey{};
+        std::array<std::uint8_t, kAeadKeySize> rxKey{};
+        std::array<std::uint8_t, kHandshakeHashSize> h{};
+        txKey.fill(0x42);
+        rxKey.fill(0x24);
+        h.fill(0x11);
+
+        auto sender = TransportState::fromKeys(txKey, rxKey, h);
+        const std::vector<std::uint8_t> samePlaintext = {'s', 'a', 'm', 'e'};
+
+        std::vector<std::vector<std::vector<std::uint8_t>>> perThreadFrames(kThreads);
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        for (std::size_t t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&, t]() {
+                perThreadFrames[t].reserve(kFramesPerThread);
+                for (std::size_t i = 0; i < kFramesPerThread; ++i) {
+                    auto enc = sender.encryptFrame(samePlaintext);
+                    if (enc.has_value()) {
+                        perThreadFrames[t].push_back(std::move(enc.value()));
+                    }
+                }
+            });
+        }
+        for (auto& w : workers) {
+            w.join();
+        }
+
+        CHECK(sender.txNonce() == kTotalFrames);
+
+        std::set<std::vector<std::uint8_t>> uniqueFrames;
+        for (const auto& bucket : perThreadFrames) {
+            REQUIRE(bucket.size() == kFramesPerThread);
+            for (const auto& f : bucket) {
+                uniqueFrames.insert(f);
+            }
+        }
+        // Identical plaintext encrypted under distinct nonces must yield kTotalFrames distinct
+        // ciphertexts+tags (no nonce reuse).
+        CHECK(uniqueFrames.size() == kTotalFrames);
     }
 }
