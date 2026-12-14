@@ -23,6 +23,7 @@ public:
     Result<std::string> triggerJson(std::string_view requestJson);
 
 private:
+    std::filesystem::path dataDir_;
     std::filesystem::path statePath_;
     std::mutex mutex_;
 };

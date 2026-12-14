@@ -2,14 +2,22 @@
 // Copyright 2026 YAMS Contributors
 
 #include <yams/daemon/p2p/multi_corpus_router.h>
+#include <yams/daemon/p2p/p2p_manager.h>
 #include <yams/daemon/p2p/portable_series.h>
 #include <yams/daemon/p2p/ring_policy.h>
+#include <yams/memory_sync/memory_sync_service.h>
+#include <yams/memory_sync/writer_auth.h>
+#include <yams/storage/storage_backend.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <filesystem>
 #include <map>
+#include <memory>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
@@ -750,6 +758,220 @@ TEST_CASE("resolveSeriesHeads applies deterministic LWW tie-breaking in Personal
     REQUIRE(byHash1.activeHeads.size() == 1);
     CHECK(byHash1.selectedHead->headId == "h-hh");
     CHECK(byHash1.activeHeads == byHash2.activeHeads);
+}
+
+TEST_CASE("P2pManager delegates multi-corpus routing and tombstone policy to MultiCorpusRouter",
+          "[p2p][multi_corpus_router][p2p_manager]") {
+    struct ScopedTempDir {
+        std::filesystem::path path;
+        ScopedTempDir() {
+            std::random_device rd;
+            const auto suffix =
+                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
+                std::to_string(rd());
+            path = std::filesystem::temp_directory_path() / ("yams-p2p-mc-" + suffix);
+            std::filesystem::create_directories(path);
+        }
+        ~ScopedTempDir() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    };
+
+    ScopedTempDir tmp;
+    auto keyRes = memory_sync::generateWriterKeyPair();
+    REQUIRE(keyRes.has_value());
+    const auto& kp = keyRes.value();
+
+    const std::string nodeId = "hub-mc-node";
+    const std::string corpusId = "corpus-personal";
+    constexpr std::uint64_t epoch = 1;
+
+    memory_sync::WriterAuthConfig authCfg;
+    authCfg.required = true;
+    authCfg.localWriterId = nodeId;
+    authCfg.localKeyId = nodeId + "-v1";
+    authCfg.localPrivateKeyPem = kp.privateKeyPem;
+    authCfg.trustedKeys.push_back(
+        memory_sync::TrustedWriterKey{nodeId, nodeId + "-v1", kp.publicKeyPem, false});
+    auto authRes = memory_sync::WriterAuthenticator::create(std::move(authCfg), corpusId, epoch);
+    REQUIRE(authRes.has_value());
+
+    storage::BackendConfig backendCfg;
+    backendCfg.type = "filesystem";
+    backendCfg.localPath = tmp.path / "op_store";
+    auto fsBackend = std::make_unique<storage::FilesystemBackend>();
+    REQUIRE(fsBackend->initialize(backendCfg).has_value());
+
+    memory_sync::MemorySyncConfig syncCfg(nodeId, 5000, corpusId, epoch, {}, false, authRes.value(),
+                                          corpusId + ":1");
+    syncCfg.exclusiveBackend = true;
+    memory_sync::MemorySyncService syncService(std::move(fsBackend), std::move(syncCfg), {}, false);
+    REQUIRE(syncService.syncFully().has_value());
+
+    // 1. Legacy single-corpus mode (null router): dispatches all and propagates tombstones.
+    {
+        P2pManagerOptions legacyOpts;
+        legacyOpts.nodeId = nodeId;
+        legacyOpts.corpusId = corpusId;
+        legacyOpts.corpusEpoch = epoch;
+        legacyOpts.privateKeyPem = kp.privateKeyPem;
+        legacyOpts.databasePath = tmp.path / "legacy_peers.db";
+        legacyOpts.roleMode = P2pRoleMode::ClientOnly;
+
+        auto mgrRes = P2pManager::create(std::move(legacyOpts), syncService);
+        REQUIRE(mgrRes.has_value());
+        auto& mgr = *mgrRes.value();
+
+        auto disp = mgr.routeInboundEnvelope(InboundSyncEnvelope{
+            .corpusId = "any-corpus",
+            .senderNodeId = "any-peer",
+            .kind = SyncFrameKind::Write,
+            .payload = "legacy-payload",
+        });
+        REQUIRE(disp.has_value());
+        CHECK(disp.value() == RouteDisposition::Dispatched);
+        CHECK(mgr.shouldPropagateTombstone("any-corpus"));
+    }
+
+    // 2. Multi-corpus mode with attached MultiCorpusRouter.
+    auto router = std::make_shared<MultiCorpusRouter>();
+    std::vector<std::string> personalDispatched;
+    std::vector<std::string> sharedDispatched;
+    std::vector<std::string> collabDispatched;
+
+    REQUIRE(router
+                ->registerCorpus("corpus-personal", RingPolicy::forKind(RingKind::Personal),
+                                 [&](const InboundSyncEnvelope& env) -> Result<void> {
+                                     personalDispatched.push_back(env.payload);
+                                     return {};
+                                 })
+                .has_value());
+    REQUIRE(router
+                ->registerCorpus("corpus-shared", RingPolicy::forKind(RingKind::Shared),
+                                 [&](const InboundSyncEnvelope& env) -> Result<void> {
+                                     sharedDispatched.push_back(env.payload);
+                                     return {};
+                                 })
+                .has_value());
+    REQUIRE(router
+                ->registerCorpus("corpus-collab", RingPolicy::forKind(RingKind::Collaborative),
+                                 [&](const InboundSyncEnvelope& env) -> Result<void> {
+                                     collabDispatched.push_back(env.payload);
+                                     return {};
+                                 })
+                .has_value());
+
+    REQUIRE(router->setPeerRole("corpus-personal", "writer-1", PeerCorpusRole::Writer).has_value());
+    REQUIRE(router->setPeerRole("corpus-personal", "reader-1", PeerCorpusRole::Reader).has_value());
+    REQUIRE(router->setPeerRole("corpus-shared", "owner-1", PeerCorpusRole::Owner).has_value());
+    REQUIRE(router->setPeerRole("corpus-shared", "writer-1", PeerCorpusRole::Writer).has_value());
+    REQUIRE(router->setPeerRole("corpus-shared", "reader-1", PeerCorpusRole::Reader).has_value());
+    REQUIRE(router->setPeerRole("corpus-collab", "writer-1", PeerCorpusRole::Writer).has_value());
+    REQUIRE(router->setPeerRole("corpus-collab", "reader-1", PeerCorpusRole::Reader).has_value());
+
+    P2pManagerOptions mcOpts;
+    mcOpts.nodeId = nodeId;
+    mcOpts.corpusId = corpusId;
+    mcOpts.corpusEpoch = epoch;
+    mcOpts.privateKeyPem = kp.privateKeyPem;
+    mcOpts.databasePath = tmp.path / "mc_peers.db";
+    mcOpts.roleMode = P2pRoleMode::ClientOnly;
+    mcOpts.multiCorpusRouter = router;
+
+    auto mcMgrRes = P2pManager::create(std::move(mcOpts), syncService);
+    REQUIRE(mcMgrRes.has_value());
+    auto& mcMgr = *mcMgrRes.value();
+
+    // Authorized writes dispatch to each respective corpus handler.
+    auto pWrite = mcMgr.routeInboundEnvelope(InboundSyncEnvelope{
+        .corpusId = "corpus-personal",
+        .senderNodeId = "writer-1",
+        .kind = SyncFrameKind::Write,
+        .payload = "p-1",
+    });
+    REQUIRE(pWrite.has_value());
+    CHECK(pWrite.value() == RouteDisposition::Dispatched);
+
+    auto sWrite = mcMgr.routeInboundEnvelope(InboundSyncEnvelope{
+        .corpusId = "corpus-shared",
+        .senderNodeId = "owner-1",
+        .kind = SyncFrameKind::Write,
+        .payload = "s-1",
+    });
+    REQUIRE(sWrite.has_value());
+    CHECK(sWrite.value() == RouteDisposition::Dispatched);
+
+    auto cWrite = mcMgr.routeInboundEnvelope(InboundSyncEnvelope{
+        .corpusId = "corpus-collab",
+        .senderNodeId = "writer-1",
+        .kind = SyncFrameKind::Write,
+        .payload = "c-1",
+    });
+    REQUIRE(cWrite.has_value());
+    CHECK(cWrite.value() == RouteDisposition::Dispatched);
+
+    CHECK(personalDispatched == std::vector<std::string>{"p-1"});
+    CHECK(sharedDispatched == std::vector<std::string>{"s-1"});
+    CHECK(collabDispatched == std::vector<std::string>{"c-1"});
+
+    // Reader writes are rejected across all three rings; non-owner writes rejected on Shared.
+    for (const char* cid : {"corpus-personal", "corpus-shared", "corpus-collab"}) {
+        auto rejected = mcMgr.routeInboundEnvelope(InboundSyncEnvelope{
+            .corpusId = cid,
+            .senderNodeId = "reader-1",
+            .kind = SyncFrameKind::Write,
+            .payload = "blocked",
+        });
+        REQUIRE_FALSE(rejected.has_value());
+        CHECK(rejected.error().code == ErrorCode::PermissionDenied);
+    }
+    auto nonOwnerShared = mcMgr.routeInboundEnvelope(InboundSyncEnvelope{
+        .corpusId = "corpus-shared",
+        .senderNodeId = "writer-1",
+        .kind = SyncFrameKind::Write,
+        .payload = "blocked-non-owner",
+    });
+    REQUIRE_FALSE(nonOwnerShared.has_value());
+    CHECK(nonOwnerShared.error().code == ErrorCode::PermissionDenied);
+
+    // Remote tombstones propagate on Personal, but are dropped on Shared and Collaborative.
+    auto pTomb = mcMgr.routeInboundEnvelope(InboundSyncEnvelope{
+        .corpusId = "corpus-personal",
+        .senderNodeId = "writer-1",
+        .kind = SyncFrameKind::Tombstone,
+        .payload = "p-tomb",
+    });
+    REQUIRE(pTomb.has_value());
+    CHECK(pTomb.value() == RouteDisposition::Dispatched);
+    CHECK(personalDispatched.size() == 2U);
+
+    auto sTomb = mcMgr.routeInboundEnvelope(InboundSyncEnvelope{
+        .corpusId = "corpus-shared",
+        .senderNodeId = "owner-1",
+        .kind = SyncFrameKind::Tombstone,
+        .payload = "s-tomb",
+    });
+    REQUIRE(sTomb.has_value());
+    CHECK(sTomb.value() == RouteDisposition::DroppedLocalTombstone);
+    CHECK(sharedDispatched.size() == 1U);
+
+    auto cTomb = mcMgr.routeInboundEnvelope(InboundSyncEnvelope{
+        .corpusId = "corpus-collab",
+        .senderNodeId = "writer-1",
+        .kind = SyncFrameKind::Tombstone,
+        .payload = "c-tomb",
+    });
+    REQUIRE(cTomb.has_value());
+    CHECK(cTomb.value() == RouteDisposition::DroppedLocalTombstone);
+    CHECK(collabDispatched.size() == 1U);
+
+    // Outbound tombstone propagation policy matches per-ring semantics (and fails closed on
+    // unknown).
+    CHECK(mcMgr.shouldPropagateTombstone("corpus-personal"));
+    CHECK_FALSE(mcMgr.shouldPropagateTombstone("corpus-shared"));
+    CHECK_FALSE(mcMgr.shouldPropagateTombstone("corpus-collab"));
+    CHECK_FALSE(mcMgr.shouldPropagateTombstone("corpus-unknown"));
 }
 
 } // namespace yams::daemon::p2p
