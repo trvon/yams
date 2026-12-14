@@ -26,6 +26,7 @@
 #include <yams/common/fs_utils.h>
 #include <yams/common/string_utils.h>
 #include <yams/config/config_helpers.h>
+#include <yams/crypto/ed25519.h>
 #include <yams/crypto/encoding.h>
 #include <yams/crypto/kdf.h>
 #include <yams/crypto/openssl_raii.h>
@@ -713,14 +714,6 @@ std::string_view healthLevelToString(SyncHealthLevel level) noexcept {
 constexpr std::size_t kMaxSigningKeyBytes = std::size_t{64} * 1024;
 constexpr std::size_t kMaxManifestBytes = std::size_t{1024} * 1024;
 
-int rejectEncryptedPem(char* buffer, int size, int readWrite, void* userData) {
-    (void)buffer;
-    (void)size;
-    (void)readWrite;
-    (void)userData;
-    return 0;
-}
-
 Result<std::filesystem::path>
 resolvePrivateKeyPathFromManifest(const std::filesystem::path& manifestPath,
                                   const SignedInviteRequest& request) {
@@ -755,61 +748,6 @@ resolvePrivateKeyPathFromManifest(const std::filesystem::path& manifestPath,
         return Error{ErrorCode::InvalidArgument,
                      std::string("malformed writer_auth_manifest: ") + ex.what()};
     }
-}
-
-Result<yams::crypto::PkeyPtr> loadEd25519PrivateKey(std::string_view pem) {
-    if (pem.empty() || pem.size() > kMaxSigningKeyBytes) {
-        return Error{ErrorCode::InvalidArgument, "Ed25519 private key PEM is empty or oversized"};
-    }
-    yams::crypto::BioPtr bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
-    if (!bio) {
-        return Error{ErrorCode::InternalError, "failed to allocate OpenSSL BIO for private key"};
-    }
-    yams::crypto::PkeyPtr key(
-        PEM_read_bio_PrivateKey(bio.get(), nullptr, rejectEncryptedPem, nullptr));
-    if (!key) {
-        return Error{ErrorCode::InvalidArgument,
-                     "failed to parse unencrypted Ed25519 private key PEM"};
-    }
-    if (EVP_PKEY_base_id(key.get()) != EVP_PKEY_ED25519) {
-        return Error{ErrorCode::InvalidArgument, "local signing key is not an Ed25519 key"};
-    }
-    return key;
-}
-
-Result<std::string> exportPublicKeyPem(EVP_PKEY* key) {
-    yams::crypto::BioPtr bio(BIO_new(BIO_s_mem()));
-    if (!bio || PEM_write_bio_PUBKEY(bio.get(), key) != 1) {
-        return Error{ErrorCode::InternalError, "failed to export Ed25519 public key PEM"};
-    }
-    char* rawData = nullptr;
-    const long len = BIO_get_mem_data(bio.get(), &rawData);
-    if (rawData == nullptr || len <= 0) {
-        return Error{ErrorCode::InternalError, "exported Ed25519 public key PEM is empty"};
-    }
-    return std::string(rawData, static_cast<std::size_t>(len));
-}
-
-Result<std::string> signEd25519PayloadHex(EVP_PKEY* privateKey, std::string_view payload) {
-    yams::crypto::MdCtxPtr ctx(EVP_MD_CTX_new());
-    if (!ctx || EVP_DigestSignInit(ctx.get(), nullptr, nullptr, nullptr, privateKey) != 1) {
-        return Error{ErrorCode::InternalError, "failed to initialize Ed25519 signing"};
-    }
-    std::size_t sigLen = 0;
-    if (EVP_DigestSign(ctx.get(), nullptr, &sigLen,
-                       reinterpret_cast<const unsigned char*>(payload.data()),
-                       payload.size()) != 1 ||
-        sigLen != 64) {
-        return Error{ErrorCode::InternalError, "failed to size Ed25519 signature"};
-    }
-    std::array<std::uint8_t, 64> sig{};
-    if (EVP_DigestSign(ctx.get(), sig.data(), &sigLen,
-                       reinterpret_cast<const unsigned char*>(payload.data()),
-                       payload.size()) != 1 ||
-        sigLen != 64) {
-        return Error{ErrorCode::InternalError, "failed to sign Ed25519 invite payload"};
-    }
-    return yams::crypto::hexEncode(sig);
 }
 
 } // namespace
@@ -903,11 +841,11 @@ Result<SignedInviteResult> mintSignedInviteToken(const SignedInviteRequest& requ
     std::string privateKeyPem = std::move(pemRes.value());
     yams::crypto::ScopedCleanse cleansePrivateKey(privateKeyPem);
 
-    auto pkeyRes = loadEd25519PrivateKey(privateKeyPem);
+    auto pkeyRes = yams::crypto::loadEd25519PrivateKey(privateKeyPem, kMaxSigningKeyBytes);
     if (!pkeyRes) {
         return pkeyRes.error();
     }
-    auto pubPemRes = exportPublicKeyPem(pkeyRes.value().get());
+    auto pubPemRes = yams::crypto::exportEd25519PublicKeyPem(pkeyRes.value().get());
     if (!pubPemRes) {
         return pubPemRes.error();
     }
@@ -929,7 +867,7 @@ Result<SignedInviteResult> mintSignedInviteToken(const SignedInviteRequest& requ
         return rngRes.error();
     }
 
-    auto sigHexRes = signEd25519PayloadHex(pkeyRes.value().get(), token.canonicalPayload());
+    auto sigHexRes = yams::crypto::signEd25519Hex(pkeyRes.value().get(), token.canonicalPayload());
     if (!sigHexRes) {
         return sigHexRes.error();
     }

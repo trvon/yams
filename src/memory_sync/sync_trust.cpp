@@ -2,6 +2,7 @@
 // Copyright 2026 YAMS Contributors
 
 #include <yams/common/utf8_utils.h>
+#include <yams/crypto/ed25519.h>
 #include <yams/crypto/encoding.h>
 #include <yams/crypto/kdf.h>
 #include <yams/memory_sync/sync_trust.h>
@@ -26,100 +27,29 @@
 namespace yams::memory_sync {
 namespace {
 
-struct PkeyDeleter {
-    void operator()(EVP_PKEY* key) const noexcept { EVP_PKEY_free(key); }
-};
-using Pkey = std::shared_ptr<EVP_PKEY>;
-
-constexpr std::size_t kMaxPemBytes = std::size_t{64} * 1024;
 constexpr std::size_t kMaxTokenBytes = std::size_t{16} * 1024;
 constexpr std::size_t kMaxTrustedPeers = 8192;
 
-int rejectEncryptedPem(char* buffer, int size, int readWrite, void* userData) {
-    (void)buffer;
-    (void)size;
-    (void)readWrite;
-    (void)userData;
-    return 0;
+yams::crypto::PkeyPtr readPublicKey(std::string_view pem) {
+    auto res = yams::crypto::loadEd25519PublicKey(pem);
+    return res ? std::move(res.value()) : nullptr;
 }
 
-Pkey readPublicKey(std::string_view pem) {
-    if (pem.empty() || pem.size() > kMaxPemBytes) {
-        return {};
-    }
-    BIO* rawBio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
-    if (rawBio == nullptr) {
-        return {};
-    }
-    std::unique_ptr<BIO, decltype(&BIO_free)> bio(rawBio, BIO_free);
-    Pkey key(PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr), PkeyDeleter{});
-    if (!key || EVP_PKEY_base_id(key.get()) != EVP_PKEY_ED25519) {
-        return {};
-    }
-    return key;
+yams::crypto::PkeyPtr readPrivateKey(std::string_view pem) {
+    auto res = yams::crypto::loadEd25519PrivateKey(pem);
+    return res ? std::move(res.value()) : nullptr;
 }
 
-Pkey readPrivateKey(std::string_view pem) {
-    if (pem.empty() || pem.size() > kMaxPemBytes) {
-        return {};
-    }
-    BIO* rawBio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
-    if (rawBio == nullptr) {
-        return {};
-    }
-    std::unique_ptr<BIO, decltype(&BIO_free)> bio(rawBio, BIO_free);
-    Pkey key(PEM_read_bio_PrivateKey(bio.get(), nullptr, rejectEncryptedPem, nullptr),
-             PkeyDeleter{});
-    if (!key || EVP_PKEY_base_id(key.get()) != EVP_PKEY_ED25519) {
-        return {};
-    }
-    return key;
-}
-
-std::optional<std::array<unsigned char, 32>> extractRawPublicKey(EVP_PKEY* key) {
-    if (key == nullptr) {
-        return std::nullopt;
-    }
-    std::array<unsigned char, 32> raw{};
-    std::size_t rawLen = raw.size();
-    if (EVP_PKEY_get_raw_public_key(key, raw.data(), &rawLen) != 1 || rawLen != raw.size()) {
-        return std::nullopt;
-    }
-    return raw;
+auto extractRawPublicKey(EVP_PKEY* key) {
+    return yams::crypto::extractEd25519RawPublicKey(key);
 }
 
 Result<std::string> signEd25519(EVP_PKEY* privateKey, std::string_view payload) {
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-    if (!ctx || EVP_DigestSignInit(ctx.get(), nullptr, nullptr, nullptr, privateKey) != 1) {
-        return Error{ErrorCode::InternalError, "failed to initialize Ed25519 signing"};
-    }
-    std::size_t sigLen = 0;
-    if (EVP_DigestSign(ctx.get(), nullptr, &sigLen,
-                       reinterpret_cast<const unsigned char*>(payload.data()),
-                       payload.size()) != 1 ||
-        sigLen != 64) {
-        return Error{ErrorCode::InternalError, "failed to size Ed25519 signature"};
-    }
-    std::array<std::uint8_t, 64> sig{};
-    if (EVP_DigestSign(ctx.get(), sig.data(), &sigLen,
-                       reinterpret_cast<const unsigned char*>(payload.data()),
-                       payload.size()) != 1 ||
-        sigLen != 64) {
-        return Error{ErrorCode::InternalError, "failed to sign Ed25519 payload"};
-    }
-    return yams::crypto::hexEncode(sig);
+    return yams::crypto::signEd25519Hex(privateKey, payload);
 }
 
 bool verifyEd25519(EVP_PKEY* publicKey, std::string_view payload, std::string_view sigHex) {
-    const auto sig = yams::crypto::hexDecode(sigHex, /*allowUppercase=*/false);
-    if (!sig || sig->size() != 64) {
-        return false;
-    }
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-    return ctx && EVP_DigestVerifyInit(ctx.get(), nullptr, nullptr, nullptr, publicKey) == 1 &&
-           EVP_DigestVerify(ctx.get(), sig->data(), sig->size(),
-                            reinterpret_cast<const unsigned char*>(payload.data()),
-                            payload.size()) == 1;
+    return yams::crypto::verifyEd25519Hex(publicKey, payload, sigHex);
 }
 
 } // namespace

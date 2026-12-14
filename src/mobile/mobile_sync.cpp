@@ -4,6 +4,7 @@
 #include "mobile_sync.h"
 
 #include <yams/common/fs_utils.h>
+#include <yams/crypto/ed25519.h>
 #include <yams/crypto/encoding.h>
 #include <yams/crypto/openssl_raii.h>
 #include <yams/daemon/p2p/embedded_sync_client.h>
@@ -63,83 +64,6 @@ Result<std::array<std::uint8_t, 16>> generateRandomBytes16() {
         return res.error();
     }
     return bytes;
-}
-
-Result<std::pair<std::string, std::string>> generateEd25519KeyPair() {
-    yams::crypto::PkeyCtxPtr ctx(EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr));
-    if (!ctx || EVP_PKEY_keygen_init(ctx.get()) <= 0) {
-        return Error{ErrorCode::InternalError, "failed to initialize Ed25519 keygen"};
-    }
-    EVP_PKEY* rawKey = nullptr;
-    if (EVP_PKEY_keygen(ctx.get(), &rawKey) <= 0 || !rawKey) {
-        return Error{ErrorCode::InternalError, "failed to generate Ed25519 key pair"};
-    }
-    yams::crypto::PkeyPtr key(rawKey);
-
-    yams::crypto::BioPtr privBio(BIO_new(BIO_s_mem()));
-    yams::crypto::BioPtr pubBio(BIO_new(BIO_s_mem()));
-    if (!privBio || !pubBio ||
-        PEM_write_bio_PrivateKey(privBio.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr) !=
-            1 ||
-        PEM_write_bio_PUBKEY(pubBio.get(), key.get()) != 1) {
-        return Error{ErrorCode::InternalError, "failed to serialize Ed25519 key pair"};
-    }
-
-    char* privData = nullptr;
-    const long privLen = BIO_get_mem_data(privBio.get(), &privData);
-    char* pubData = nullptr;
-    const long pubLen = BIO_get_mem_data(pubBio.get(), &pubData);
-    if (privLen <= 0 || pubLen <= 0 || !privData || !pubData) {
-        return Error{ErrorCode::InternalError, "failed to read serialized Ed25519 PEM"};
-    }
-    return std::pair<std::string, std::string>{
-        std::string(privData, static_cast<std::size_t>(privLen)),
-        std::string(pubData, static_cast<std::size_t>(pubLen)),
-    };
-}
-
-yams::crypto::PkeyPtr loadPrivateKeyPem(std::string_view pem) {
-    yams::crypto::BioPtr bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
-    if (!bio) {
-        return nullptr;
-    }
-    yams::crypto::PkeyPtr key(PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr));
-    if (!key || EVP_PKEY_base_id(key.get()) != EVP_PKEY_ED25519) {
-        return nullptr;
-    }
-    return key;
-}
-
-yams::crypto::PkeyPtr loadPublicKeyPem(std::string_view pem) {
-    yams::crypto::BioPtr bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
-    if (!bio) {
-        return nullptr;
-    }
-    yams::crypto::PkeyPtr key(PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr));
-    if (!key || EVP_PKEY_base_id(key.get()) != EVP_PKEY_ED25519) {
-        return nullptr;
-    }
-    return key;
-}
-
-Result<std::string> signEd25519Hex(std::string_view privateKeyPem, std::string_view payload) {
-    auto key = loadPrivateKeyPem(privateKeyPem);
-    if (!key) {
-        return Error{ErrorCode::InvalidState, "local Ed25519 private key is invalid"};
-    }
-    yams::crypto::MdCtxPtr mdCtx(EVP_MD_CTX_new());
-    if (!mdCtx || EVP_DigestSignInit(mdCtx.get(), nullptr, nullptr, nullptr, key.get()) != 1) {
-        return Error{ErrorCode::InternalError, "failed to initialize Ed25519 signing"};
-    }
-    std::array<std::uint8_t, 64> sig{};
-    std::size_t sigLen = sig.size();
-    if (EVP_DigestSign(mdCtx.get(), sig.data(), &sigLen,
-                       reinterpret_cast<const unsigned char*>(payload.data()),
-                       payload.size()) != 1 ||
-        sigLen != sig.size()) {
-        return Error{ErrorCode::InternalError, "Ed25519 signing failed"};
-    }
-    return yams::crypto::hexEncode(sig);
 }
 
 bool isValidIdentifier(std::string_view id) {
@@ -397,14 +321,14 @@ Result<PersistedSyncState> loadOrInitState(const std::filesystem::path& path) {
         needsSave = true;
     }
     if (state.localPrivateKeyPem.empty() || state.localPublicKeyPem.empty() ||
-        !loadPrivateKeyPem(state.localPrivateKeyPem) ||
-        !loadPublicKeyPem(state.localPublicKeyPem)) {
-        auto kp = generateEd25519KeyPair();
+        !yams::crypto::loadEd25519PrivateKey(state.localPrivateKeyPem) ||
+        !yams::crypto::loadEd25519PublicKey(state.localPublicKeyPem)) {
+        auto kp = yams::crypto::generateEd25519KeyPairPem();
         if (!kp) {
             return kp.error();
         }
-        state.localPrivateKeyPem = std::move(kp.value().first);
-        state.localPublicKeyPem = std::move(kp.value().second);
+        state.localPrivateKeyPem = std::move(kp.value().privateKeyPem);
+        state.localPublicKeyPem = std::move(kp.value().publicKeyPem);
         needsSave = true;
     }
 
@@ -418,10 +342,11 @@ Result<PersistedSyncState> loadOrInitState(const std::filesystem::path& path) {
 }
 
 Result<std::string> computeSpkiPinFromPublicKeyPem(std::string_view publicKeyPem) {
-    auto key = loadPublicKeyPem(publicKeyPem);
-    if (!key) {
+    auto keyRes = yams::crypto::loadEd25519PublicKey(publicKeyPem);
+    if (!keyRes) {
         return Error{ErrorCode::InvalidData, "peer Ed25519 public key PEM is invalid"};
     }
+    auto& key = keyRes.value();
     unsigned char* der = nullptr;
     const int derLen = i2d_PUBKEY(key.get(), &der);
     if (derLen <= 0 || der == nullptr) {
@@ -658,7 +583,8 @@ Result<std::string> MobileSyncStore::generateInviteJson(std::string_view request
     inviteToken.expiresAtUnixSec = expiresAtUnixSec;
     inviteToken.nonce = nonceBytes;
 
-    auto sigHexRes = signEd25519Hex(state.localPrivateKeyPem, inviteToken.canonicalPayload());
+    auto sigHexRes =
+        yams::crypto::signEd25519Hex(state.localPrivateKeyPem, inviteToken.canonicalPayload());
     if (!sigHexRes) {
         return sigHexRes.error();
     }

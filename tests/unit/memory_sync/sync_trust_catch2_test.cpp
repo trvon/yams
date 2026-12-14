@@ -3,6 +3,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "../../common/test_helpers_catch2.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -36,25 +38,7 @@ std::vector<std::byte> toBytes(std::string_view text) {
     return out;
 }
 
-class TempDir {
-public:
-    TempDir() {
-        const auto suffix =
-            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-        path_ = std::filesystem::temp_directory_path() / ("yams-sync-trust-test-" + suffix);
-        std::filesystem::create_directories(path_);
-    }
-
-    ~TempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-    }
-
-    const std::filesystem::path& path() const noexcept { return path_; }
-
-private:
-    std::filesystem::path path_;
-};
+using TempDir = yams::test::TempDirGuard;
 
 } // namespace
 
