@@ -30,6 +30,7 @@ fuzz_deps = [
   dependency('OpenSSL'),
   dependency('protobuf'),
   dependency('nlohmann_json'),
+  dependency('sqlite3'),
 ]
 if host_machine.system() == 'windows'
   fuzz_deps += cpp.find_library('advapi32', required: true)

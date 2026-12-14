@@ -489,3 +489,56 @@ TEST_CASE("FTS5 sanitize - unmatched tag openers stay linear", "[unit][metadata]
     CHECK(sanitizeFTS5Query("keep <think>drop me</think> this <b>tail") == "keep this tail");
     CHECK(sanitizeFTS5Query("<a>one</a><a>two</b> three") == "two three");
 }
+
+TEST_CASE("FTS5 sanitize - fuzz reproducers for NEAR with initial-token and column operators",
+          "[unit][metadata][fts5][fuzz-repro]") {
+    using namespace yams::metadata;
+
+    Database db;
+    REQUIRE(db.open(":memory:", ConnectionMode::Memory).has_value());
+    REQUIRE(db.execute("CREATE VIRTUAL TABLE documents_fts USING fts5(content, title, "
+                       "content_type, tokenize='unicode61 tokenchars ''_-''');"
+                       "INSERT INTO documents_fts VALUES('hello world IL-6 cells', "
+                       "'report', 'text/plain');")
+                .has_value());
+
+    const auto executesAsMatch = [&](const std::string& query) -> bool {
+        auto stmt = db.prepare("SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?");
+        if (!stmt) {
+            return false;
+        }
+        if (!stmt.value().bind(1, query)) {
+            return false;
+        }
+        return stmt.value().step().has_value();
+    };
+
+    const std::vector<std::string> repros = {
+        // crash-27c86967b90bb167d4d453737d9e1ce9ffe8d7ce
+        std::string("NEAR(h-l4333333\x03\x94\xde ^O)\"^OT\""),
+        // crash-e5ca8c237104e84a69a0e3283de97071f8978567
+        std::string("NEAR(h\xff\xff\xff@\xff ^qq el) ^qqqqqqqqqqqquAND"),
+        // Column filter and initial-token inside NEAR are invalid FTS5 syntax.
+        std::string("NEAR(title:hello world)"),
+        std::string("NEAR(^hello world, 3)"),
+        // Quoted ')' inside NEAR and huge distance overflow.
+        std::string("NEAR(\"a)b\" c)"),
+        std::string("NEAR(hello world, 99999999999999999999999)"),
+    };
+
+    for (const auto& input : repros) {
+        const std::string sanitized = sanitizeFTS5Query(input);
+        INFO("Sanitized: " << sanitized);
+        CHECK_FALSE(sanitized.empty());
+        CHECK(executesAsMatch(sanitized));
+
+        const std::string again = sanitizeFTS5Query(sanitized);
+        INFO("Re-sanitized: " << again);
+        CHECK_FALSE(again.empty());
+        CHECK(executesAsMatch(again));
+    }
+
+    // Valid NEAR with bare phrases and optional distance still passes through.
+    CHECK(sanitizeFTS5Query("NEAR(hello world, 5)") == "NEAR(hello world, 5)");
+    CHECK(executesAsMatch(sanitizeFTS5Query("NEAR(hello world, 5)")));
+}
