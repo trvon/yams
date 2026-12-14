@@ -4,6 +4,7 @@ json_dep = dependency('nlohmann_json', required: true)
 yams_core = dependency('yams_core', required: false)
 
 crypto_src = files(
+  'ed25519.cpp',
   'encoding.cpp',
   'kdf.cpp',
   'pq_noise.cpp',

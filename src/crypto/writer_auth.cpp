@@ -3,6 +3,7 @@
 
 #include <yams/memory_sync/writer_auth.h>
 
+#include <yams/crypto/ed25519.h>
 #include <yams/crypto/encoding.h>
 #include <yams/crypto/openssl_raii.h>
 
@@ -36,45 +37,19 @@ std::string opensslDetail(const char* prefix) {
 }
 
 Pkey readPublicKey(const std::string& pem) {
-    if (pem.empty() || pem.size() > kMaxPemBytes) {
+    auto res = yams::crypto::loadEd25519PublicKey(pem);
+    if (!res) {
         return {};
     }
-    yams::crypto::BioPtr bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
-    if (!bio) {
-        ERR_clear_error();
-        return {};
-    }
-    Pkey key(PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr),
-             yams::crypto::PkeyDeleter{});
-    if (!key) {
-        ERR_clear_error();
-    }
-    return key;
-}
-
-int rejectEncryptedPem(char* buffer, int size, int readWrite, void* userData) {
-    (void)buffer;
-    (void)size;
-    (void)readWrite;
-    (void)userData;
-    return 0;
+    return Pkey(res.value().release(), yams::crypto::PkeyDeleter{});
 }
 
 Pkey readPrivateKey(const std::string& pem) {
-    if (pem.empty() || pem.size() > kMaxPemBytes) {
+    auto res = yams::crypto::loadEd25519PrivateKey(pem);
+    if (!res) {
         return {};
     }
-    yams::crypto::BioPtr bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
-    if (!bio) {
-        ERR_clear_error();
-        return {};
-    }
-    Pkey key(PEM_read_bio_PrivateKey(bio.get(), nullptr, rejectEncryptedPem, nullptr),
-             yams::crypto::PkeyDeleter{});
-    if (!key) {
-        ERR_clear_error();
-    }
-    return key;
+    return Pkey(res.value().release(), yams::crypto::PkeyDeleter{});
 }
 
 bool validKeyId(std::string_view value) {
@@ -86,16 +61,13 @@ bool validKeyId(std::string_view value) {
 }
 
 bool samePublicKey(EVP_PKEY* lhs, EVP_PKEY* rhs) {
-    std::array<unsigned char, 32> left{};
-    std::array<unsigned char, 32> right{};
-    std::size_t leftSize = left.size();
-    std::size_t rightSize = right.size();
-    if (EVP_PKEY_get_raw_public_key(lhs, left.data(), &leftSize) != 1 ||
-        EVP_PKEY_get_raw_public_key(rhs, right.data(), &rightSize) != 1) {
+    const auto left = yams::crypto::extractEd25519RawPublicKey(lhs);
+    const auto right = yams::crypto::extractEd25519RawPublicKey(rhs);
+    if (!left || !right) {
         ERR_clear_error();
         return false;
     }
-    return leftSize == rightSize && std::equal(left.begin(), left.end(), right.begin());
+    return *left == *right;
 }
 
 struct PrivateBioCleaner {
