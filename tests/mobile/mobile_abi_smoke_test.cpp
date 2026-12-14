@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <string>
 #include <thread>
@@ -2303,4 +2304,308 @@ TEST_CASE("Mobile sync ABI live E2E mailbox sync pulls hub delta over loopback H
     server.stop();
     yams_mobile_context_destroy(joiner);
     yams_mobile_context_destroy(inviter);
+}
+
+TEST_CASE("Mobile C ABI hardening: out-params zeroed on error paths and stub status codes",
+          "[mobile][abi][hardening]") {
+    const auto workingDir = make_unique_temp_dir();
+    TempDirGuard guard(workingDir);
+
+    yams_mobile_context_config config = yams_mobile_context_config_default();
+    config.working_directory = workingDir.c_str();
+    const auto cacheDir = workingDir + "/cache";
+    config.cache_directory = cacheDir.c_str();
+
+    yams_mobile_context_t* ctx = nullptr;
+    REQUIRE(yams_mobile_context_create(&config, &ctx) == YAMS_MOBILE_STATUS_OK);
+    REQUIRE(ctx != nullptr);
+
+    const char* kSentinel = "sentinel";
+    auto makeSentinelView = [&]() { return yams_mobile_string_view{kSentinel, 8U}; };
+
+    SECTION("error paths zero out_* before validation returns") {
+        auto* repairRes = reinterpret_cast<yams_mobile_repair_result*>(0x1);
+        yams_mobile_repair_request repairReq{};
+        repairReq.header = yams_mobile_request_header_default();
+        CHECK(yams_mobile_repair(nullptr, &repairReq, &repairRes) ==
+              YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(repairRes == nullptr);
+
+        auto diffView = makeSentinelView();
+        yams_mobile_diff_request diffReq{};
+        diffReq.header = yams_mobile_request_header_default();
+        diffReq.hash_a = "";
+        CHECK(yams_mobile_diff(ctx, &diffReq, &diffView) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(diffView.data == nullptr);
+        CHECK(diffView.length == 0U);
+
+        auto catView = makeSentinelView();
+        yams_mobile_cat_request catReq{};
+        catReq.header = yams_mobile_request_header_default();
+        catReq.hash = "";
+        CHECK(yams_mobile_cat(ctx, &catReq, &catView) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(catView.data == nullptr);
+        CHECK(catView.length == 0U);
+
+        auto restoreView = makeSentinelView();
+        yams_mobile_restore_request restoreReq{};
+        restoreReq.header = yams_mobile_request_header_default();
+        restoreReq.output_directory = workingDir.c_str();
+        CHECK(yams_mobile_restore(nullptr, &restoreReq, &restoreView) ==
+              YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(restoreView.data == nullptr);
+        CHECK(restoreView.length == 0U);
+
+        auto* modelList = reinterpret_cast<yams_mobile_model_list_result*>(0x1);
+        CHECK(yams_mobile_list_models(nullptr, &modelList) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(modelList == nullptr);
+
+        auto doctorView = makeSentinelView();
+        CHECK(yams_mobile_doctor(nullptr, &doctorView) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(doctorView.data == nullptr);
+        CHECK(doctorView.length == 0U);
+
+        yams_mobile_embedding_info embInfo{};
+        std::memset(&embInfo, 0xFF, sizeof(embInfo));
+        CHECK(yams_mobile_get_embedding_info(nullptr, &embInfo) ==
+              YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        yams_mobile_embedding_info zeroInfo;
+        std::memset(&zeroInfo, 0, sizeof(zeroInfo));
+        CHECK(std::memcmp(&embInfo, &zeroInfo, sizeof(embInfo)) == 0);
+
+        auto syncView = makeSentinelView();
+        CHECK(yams_mobile_sync_status(nullptr, &syncView) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(syncView.data == nullptr);
+        CHECK(syncView.length == 0U);
+
+        syncView = makeSentinelView();
+        CHECK(yams_mobile_sync_generate_invite(nullptr, "{}", &syncView) ==
+              YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(syncView.data == nullptr);
+        CHECK(syncView.length == 0U);
+
+        syncView = makeSentinelView();
+        CHECK(yams_mobile_sync_accept_invite(nullptr, "{}", &syncView) ==
+              YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(syncView.data == nullptr);
+        CHECK(syncView.length == 0U);
+
+        syncView = makeSentinelView();
+        CHECK(yams_mobile_sync_revoke_peer(nullptr, "{}", &syncView) ==
+              YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(syncView.data == nullptr);
+        CHECK(syncView.length == 0U);
+
+        syncView = makeSentinelView();
+        CHECK(yams_mobile_sync_trigger(nullptr, "{}", &syncView) ==
+              YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(syncView.data == nullptr);
+        CHECK(syncView.length == 0U);
+    }
+
+    SECTION("unsupported stubs return UNAVAILABLE and excessive array counts return INVALID") {
+        auto restoreView = makeSentinelView();
+        yams_mobile_restore_request restoreReq{};
+        restoreReq.header = yams_mobile_request_header_default();
+        restoreReq.output_directory = workingDir.c_str();
+        CHECK(yams_mobile_restore(ctx, &restoreReq, &restoreView) ==
+              YAMS_MOBILE_STATUS_UNAVAILABLE);
+        CHECK(restoreView.data == nullptr);
+        CHECK(restoreView.length == 0U);
+
+        CHECK(yams_mobile_set_model(ctx, "some-model") == YAMS_MOBILE_STATUS_UNAVAILABLE);
+        CHECK(yams_mobile_set_model(ctx, "") == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+
+        const char* dummyTag = "t";
+        yams_mobile_list_request listReq{};
+        listReq.header = yams_mobile_request_header_default();
+        listReq.tags = &dummyTag;
+        listReq.tag_count = std::numeric_limits<std::size_t>::max();
+        yams_mobile_list_result_t* listRes = nullptr;
+        CHECK(yams_mobile_list_documents(ctx, &listReq, &listRes) ==
+              YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(listRes == nullptr);
+    }
+
+    yams_mobile_context_destroy(ctx);
+}
+
+TEST_CASE("Mobile C ABI hardening: dual views, non-UTF-8 JSON, UINT32_MAX paging, epoch seconds",
+          "[mobile][abi][hardening]") {
+    const auto workingDir = make_unique_temp_dir();
+    TempDirGuard guard(workingDir);
+
+    yams_mobile_context_config config = yams_mobile_context_config_default();
+    config.working_directory = workingDir.c_str();
+    const auto cacheDir = workingDir + "/cache";
+    config.cache_directory = cacheDir.c_str();
+
+    yams_mobile_context_t* ctx = nullptr;
+    REQUIRE(yams_mobile_context_create(&config, &ctx) == YAMS_MOBILE_STATUS_OK);
+    REQUIRE(ctx != nullptr);
+
+    const auto docsDir = std::filesystem::path(workingDir) / "docs";
+    std::filesystem::create_directories(docsDir);
+
+    // Store a document containing invalid UTF-8 bytes alongside searchable ASCII tokens.
+    const auto notePath = (docsDir / "hardening_note.txt").string();
+    {
+        std::ofstream out(notePath, std::ios::binary | std::ios::trunc);
+        const std::string body = "alpha_sentinel_token \xFF\xFE\x80 trailing_v1\n";
+        out.write(body.data(), static_cast<std::streamsize>(body.size()));
+    }
+    auto storeNote = [&]() {
+        yams_mobile_document_store_request store{};
+        store.header = yams_mobile_request_header_default();
+        store.path = notePath.c_str();
+        store.sync_now = 1;
+        yams_mobile_string_view hash{};
+        REQUIRE(store_document_with_retry(ctx, store, &hash, std::chrono::seconds(5)));
+        REQUIRE(hash.length > 0U);
+        return std::string(hash.data, hash.length);
+    };
+    const std::string hashV1 = storeNote();
+
+    // Verify invalid UTF-8 in metadata update never terminates across extern "C".
+    {
+        const char* keys[] = {"raw_meta"};
+        const char* vals[] = {"bad_utf8_\xFF\xFE_val"};
+        yams_mobile_update_request upd{};
+        upd.header = yams_mobile_request_header_default();
+        upd.hash = hashV1.c_str();
+        upd.metadata_keys = keys;
+        upd.metadata_values = vals;
+        upd.metadata_count = 1U;
+        yams_mobile_update_result_t* updRes = nullptr;
+        const auto updStatus = yams_mobile_update_document(ctx, &upd, &updRes);
+        CHECK(
+            (updStatus == YAMS_MOBILE_STATUS_OK || updStatus == YAMS_MOBILE_STATUS_INTERNAL_ERROR));
+        if (updRes != nullptr) {
+            const auto updView = yams_mobile_update_result_json(updRes);
+            REQUIRE(updView.data != nullptr);
+            CHECK_NOTHROW(nlohmann::json::parse(std::string(updView.data, updView.length)));
+            yams_mobile_update_result_destroy(updRes);
+        }
+    }
+
+    SECTION("non-UTF-8 document content serializes safely without throwing across extern C") {
+        yams_mobile_document_get_request getReq{};
+        getReq.header = yams_mobile_request_header_default();
+        getReq.document_hash = hashV1.c_str();
+        getReq.include_content = 1;
+        getReq.include_extracted_text = 1;
+        yams_mobile_document_get_result_t* getRes = nullptr;
+        REQUIRE(yams_mobile_get_document(ctx, &getReq, &getRes) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(getRes != nullptr);
+        const auto getView = yams_mobile_document_get_result_json(getRes);
+        REQUIRE(getView.data != nullptr);
+        auto parsed = nlohmann::json::parse(std::string(getView.data, getView.length));
+        CHECK(parsed.contains("document"));
+        yams_mobile_document_get_result_destroy(getRes);
+    }
+
+    SECTION(
+        "search and grep json + stats_json views remain simultaneously valid in embedded mode") {
+        yams_mobile_search_request sreq{};
+        sreq.header = yams_mobile_request_header_default();
+        sreq.query = "alpha_sentinel_token";
+        sreq.limit = 10U;
+        yams_mobile_search_result_t* sres = nullptr;
+        REQUIRE(yams_mobile_search_execute(ctx, &sreq, &sres) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(sres != nullptr);
+
+        // Hold both views simultaneously before reading/parsing either.
+        const auto sJsonView = yams_mobile_search_result_json(sres);
+        const auto sStatsView = yams_mobile_search_result_stats_json(sres);
+        REQUIRE(sJsonView.data != nullptr);
+        REQUIRE(sStatsView.data != nullptr);
+        CHECK(sJsonView.data != sStatsView.data);
+        auto sJson = nlohmann::json::parse(std::string(sJsonView.data, sJsonView.length));
+        auto sStats = nlohmann::json::parse(std::string(sStatsView.data, sStatsView.length));
+        CHECK(sJson.contains("results"));
+        CHECK(sStats.contains("executionTimeMs"));
+        yams_mobile_search_result_destroy(sres);
+
+        yams_mobile_grep_request greq{};
+        greq.header = yams_mobile_request_header_default();
+        greq.pattern = "alpha_sentinel_token";
+        greq.literal = 1;
+        yams_mobile_grep_result_t* gres = nullptr;
+        REQUIRE(yams_mobile_grep_execute(ctx, &greq, &gres) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(gres != nullptr);
+
+        const auto gJsonView = yams_mobile_grep_result_json(gres);
+        const auto gStatsView = yams_mobile_grep_result_stats_json(gres);
+        REQUIRE(gJsonView.data != nullptr);
+        REQUIRE(gStatsView.data != nullptr);
+        CHECK(gJsonView.data != gStatsView.data);
+        auto gJson = nlohmann::json::parse(std::string(gJsonView.data, gJsonView.length));
+        auto gStats = nlohmann::json::parse(std::string(gStatsView.data, gStatsView.length));
+        CHECK(gJson.contains("files"));
+        CHECK(gStats.contains("totalMatches"));
+        yams_mobile_grep_result_destroy(gres);
+    }
+
+    SECTION("list_documents clamps UINT32_MAX limit and offset instead of wrapping negative") {
+        yams_mobile_list_request req{};
+        req.header = yams_mobile_request_header_default();
+        req.limit = std::numeric_limits<uint32_t>::max();
+        req.offset = 0U;
+        yams_mobile_list_result_t* res = nullptr;
+        REQUIRE(yams_mobile_list_documents(ctx, &req, &res) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(res != nullptr);
+        auto view = yams_mobile_list_result_json(res);
+        auto parsed = nlohmann::json::parse(std::string(view.data, view.length));
+        CHECK(parsed.at("count").get<std::uint64_t>() >= 1U);
+        yams_mobile_list_result_destroy(res);
+
+        req.limit = 10U;
+        req.offset = std::numeric_limits<uint32_t>::max();
+        res = nullptr;
+        REQUIRE(yams_mobile_list_documents(ctx, &req, &res) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(res != nullptr);
+        view = yams_mobile_list_result_json(res);
+        parsed = nlohmann::json::parse(std::string(view.data, view.length));
+        CHECK(parsed.at("count").get<std::uint64_t>() == 0U);
+        yams_mobile_list_result_destroy(res);
+    }
+
+    SECTION("list_versions emits epoch seconds and diff with null hash_b resolves latest version") {
+        {
+            std::ofstream out(notePath, std::ios::binary | std::ios::trunc);
+            out << "alpha_sentinel_token trailing_v2\n";
+        }
+        const std::string hashV2 = storeNote();
+        REQUIRE(hashV2 != hashV1);
+
+        yams_mobile_versions_request vreq{};
+        vreq.header = yams_mobile_request_header_default();
+        vreq.path = notePath.c_str();
+        yams_mobile_metadata_result_t* vres = nullptr;
+        REQUIRE(yams_mobile_list_versions(ctx, &vreq, &vres) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(vres != nullptr);
+        const auto vview = yams_mobile_metadata_result_json(vres);
+        const auto versions = nlohmann::json::parse(std::string(vview.data, vview.length));
+        REQUIRE(versions.size() == 2U);
+        for (const auto& entry : versions) {
+            const auto ts = entry.at("indexedTime").get<std::int64_t>();
+            // Unix epoch seconds (not milliseconds/microseconds/nanoseconds).
+            CHECK(ts >= 1500000000LL);
+            CHECK(ts < 4000000000LL);
+        }
+        yams_mobile_metadata_result_destroy(vres);
+
+        yams_mobile_diff_request diffReq{};
+        diffReq.header = yams_mobile_request_header_default();
+        diffReq.hash_a = hashV1.c_str();
+        diffReq.hash_b = nullptr;
+        yams_mobile_string_view diffView{};
+        REQUIRE(yams_mobile_diff(ctx, &diffReq, &diffView) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(diffView.data != nullptr);
+        const std::string diffText(diffView.data, diffView.length);
+        CHECK(diffText.find("+alpha_sentinel_token trailing_v2") != std::string::npos);
+        yams_mobile_string_view_destroy(&diffView);
+    }
+
+    yams_mobile_context_destroy(ctx);
 }
