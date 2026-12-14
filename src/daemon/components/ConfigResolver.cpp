@@ -1120,6 +1120,36 @@ ConfigResolver::TopologyRoutingPolicy ConfigResolver::resolveTopologyRoutingPoli
             if (auto it = kv.find("search.lexical_rerank_weight"); it != kv.end()) {
                 policy.lexicalRerankWeight = parseFloat(it->second);
             }
+            if (auto it = kv.find("search.v2.prose_lexical_weight"); it != kv.end()) {
+                policy.v2ProseLexicalWeight = parseFloat(it->second);
+            }
+            if (auto it = kv.find("search.v2.code_lexical_weight"); it != kv.end()) {
+                policy.v2CodeLexicalWeight = parseFloat(it->second);
+            }
+            if (auto it = kv.find("search.v2.simeon_lexical_blend"); it != kv.end()) {
+                policy.v2SimeonLexicalBlend = parseFloat(it->second);
+            }
+            if (auto it = kv.find("search.v2.candidate_limit"); it != kv.end()) {
+                policy.v2CandidateLimit = parseSize(it->second);
+            }
+            if (auto it = kv.find("search.v2.enable_simeon_lexical"); it != kv.end()) {
+                policy.v2EnableSimeonLexical = parseBoolValue(it->second);
+            }
+            if (auto it = kv.find("search.v2.enable_vector"); it != kv.end()) {
+                policy.v2EnableVector = parseBoolValue(it->second);
+            }
+            if (auto it = kv.find("search.v2.auto_tune_from_corpus"); it != kv.end()) {
+                policy.v2AutoTuneFromCorpus = parseBoolValue(it->second);
+            }
+            if (auto it = kv.find("search.v2.enable_qpp_alpha"); it != kv.end()) {
+                policy.v2EnableQppAlpha = parseBoolValue(it->second);
+            }
+            if (auto it = kv.find("search.v2.rerank_top_k"); it != kv.end()) {
+                policy.v2RerankTopK = parseSize(it->second);
+            }
+            if (auto it = kv.find("search.v2.rerank_blend"); it != kv.end()) {
+                policy.v2RerankBlend = parseFloat(it->second);
+            }
         }
     } catch (const std::exception& e) {
         spdlog::debug("Error reading config for topology routing policy: {}", e.what());

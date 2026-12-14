@@ -631,6 +631,36 @@ SearchEngineManager::buildEngine(std::shared_ptr<yams::metadata::MetadataReposit
                          yams::search::SearchEngineConfig::fusionStrategyToString(
                              opts.config.fusionStrategy));
         }
+        if (tp.v2ProseLexicalWeight) {
+            opts.config.v2.proseLexicalWeight = std::clamp(*tp.v2ProseLexicalWeight, 0.0f, 1.0f);
+        }
+        if (tp.v2CodeLexicalWeight) {
+            opts.config.v2.codeLexicalWeight = std::clamp(*tp.v2CodeLexicalWeight, 0.0f, 1.0f);
+        }
+        if (tp.v2SimeonLexicalBlend) {
+            opts.config.v2.simeonLexicalBlend = std::clamp(*tp.v2SimeonLexicalBlend, 0.0f, 1.0f);
+        }
+        if (tp.v2CandidateLimit) {
+            opts.config.v2.candidateLimit = std::clamp<std::size_t>(*tp.v2CandidateLimit, 10, 2000);
+        }
+        if (tp.v2EnableSimeonLexical) {
+            opts.config.v2.enableSimeonLexical = *tp.v2EnableSimeonLexical;
+        }
+        if (tp.v2EnableVector) {
+            opts.config.v2.enableVector = *tp.v2EnableVector;
+        }
+        if (tp.v2AutoTuneFromCorpus) {
+            opts.config.v2.autoTuneFromCorpus = *tp.v2AutoTuneFromCorpus;
+        }
+        if (tp.v2EnableQppAlpha) {
+            opts.config.v2.enableQppAlpha = *tp.v2EnableQppAlpha;
+        }
+        if (tp.v2RerankTopK) {
+            opts.config.v2.rerankTopK = std::clamp<std::size_t>(*tp.v2RerankTopK, 0, 500);
+        }
+        if (tp.v2RerankBlend) {
+            opts.config.v2.rerankBlend = std::clamp(*tp.v2RerankBlend, 0.0f, 1.0f);
+        }
         if (tp.rerankTopK) {
             opts.config.rerankTopK = *tp.rerankTopK;
             spdlog::info("SearchEngine rerankTopK applied via config: {}", opts.config.rerankTopK);
