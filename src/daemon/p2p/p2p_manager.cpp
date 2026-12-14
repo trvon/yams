@@ -543,6 +543,27 @@ public:
         onDeviceOnly_.store(enabled, std::memory_order_release);
     }
 
+    Result<RouteDisposition> routeInboundEnvelope(const InboundSyncEnvelope& envelope) const {
+        const auto router = options_.multiCorpusRouter;
+        if (!router) {
+            return RouteDisposition::Dispatched;
+        }
+        auto outcome = router->routeInbound(envelope);
+        if (!outcome) {
+            return outcome.error();
+        }
+        return outcome.value().disposition;
+    }
+
+    bool shouldPropagateTombstone(std::string_view corpusId) const {
+        const auto router = options_.multiCorpusRouter;
+        if (!router) {
+            return true;
+        }
+        auto decision = router->evaluateOutboundTombstone(corpusId);
+        return decision.has_value() && decision.value() == OutboundTombstoneDecision::Propagate;
+    }
+
 private:
     bool isClientOnly() const noexcept {
         return options_.clientOnly || options_.roleMode == P2pRoleMode::ClientOnly;
@@ -867,6 +888,13 @@ P2pInboundStats P2pManager::inboundStats() const {
 }
 P2pOutboundStats P2pManager::outboundStats() const {
     return impl_->outboundStats();
+}
+Result<RouteDisposition>
+P2pManager::routeInboundEnvelope(const InboundSyncEnvelope& envelope) const {
+    return impl_->routeInboundEnvelope(envelope);
+}
+bool P2pManager::shouldPropagateTombstone(std::string_view corpusId) const {
+    return impl_->shouldPropagateTombstone(corpusId);
 }
 Result<std::vector<PeerRegistryRecord>> P2pManager::peers() const {
     return impl_->peers();

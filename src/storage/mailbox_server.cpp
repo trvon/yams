@@ -700,7 +700,8 @@ MailboxHttpResponse MailboxService::handleGetOrHead(MailboxEntry& entry, std::st
     auto retrieved = backend_->retrieve(storageKey);
     if (!retrieved) {
         if (retrieved.error().code == ErrorCode::NotFound ||
-            retrieved.error().code == ErrorCode::FileNotFound) {
+            retrieved.error().code == ErrorCode::FileNotFound ||
+            retrieved.error().code == ErrorCode::ChunkNotFound) {
             if (cacheIt != entry.objects.end()) {
                 entry.usedBytes = (entry.usedBytes >= cacheIt->second.sizeBytes)
                                       ? (entry.usedBytes - cacheIt->second.sizeBytes)

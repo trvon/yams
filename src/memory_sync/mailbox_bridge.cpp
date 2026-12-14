@@ -18,7 +18,8 @@ namespace {
 constexpr std::string_view kIndexPrefix = "index/";
 
 bool isMissingError(ErrorCode code) noexcept {
-    return code == ErrorCode::NotFound || code == ErrorCode::FileNotFound;
+    return code == ErrorCode::NotFound || code == ErrorCode::FileNotFound ||
+           code == ErrorCode::ChunkNotFound;
 }
 
 std::vector<std::byte> toBytes(std::string_view text) {

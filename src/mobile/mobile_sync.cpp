@@ -6,14 +6,22 @@
 #include <yams/common/fs_utils.h>
 #include <yams/crypto/encoding.h>
 #include <yams/crypto/openssl_raii.h>
+#include <yams/daemon/p2p/embedded_sync_client.h>
+#include <yams/memory_sync/mailbox_bridge.h>
+#include <yams/memory_sync/memory_sync.h>
 #include <yams/memory_sync/pairing_uri.h>
 #include <yams/memory_sync/sync_trust.h>
+#include <yams/memory_sync/writer_auth.h>
+#include <yams/storage/mailbox_http_backend.h>
+#include <yams/storage/storage_backend.h>
 
 #include <nlohmann/json.hpp>
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/sha.h>
+#include <openssl/x509.h>
 
 #include <algorithm>
 #include <array>
@@ -39,6 +47,9 @@ constexpr std::int64_t kDefaultInviteTtlSec = 600;
 constexpr std::int64_t kMaxInviteTtlSec = 86400 * 30;
 constexpr std::uint16_t kDefaultPort = 8443;
 constexpr std::size_t kMaxRequestJsonBytes = 64U * 1024U;
+constexpr std::int64_t kDefaultSyncTimeoutMs = 5000;
+constexpr std::int64_t kMinSyncTimeoutMs = 100;
+constexpr std::int64_t kMaxSyncTimeoutMs = 60000;
 
 std::int64_t nowUnixSec() {
     return std::chrono::duration_cast<std::chrono::seconds>(
@@ -406,10 +417,110 @@ Result<PersistedSyncState> loadOrInitState(const std::filesystem::path& path) {
     return state;
 }
 
+Result<std::string> computeSpkiPinFromPublicKeyPem(std::string_view publicKeyPem) {
+    auto key = loadPublicKeyPem(publicKeyPem);
+    if (!key) {
+        return Error{ErrorCode::InvalidData, "peer Ed25519 public key PEM is invalid"};
+    }
+    unsigned char* der = nullptr;
+    const int derLen = i2d_PUBKEY(key.get(), &der);
+    if (derLen <= 0 || der == nullptr) {
+        return Error{ErrorCode::InternalError, "failed to DER-encode peer public key"};
+    }
+    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
+    SHA256(der, static_cast<std::size_t>(derLen), digest.data());
+    OPENSSL_free(der);
+    return yams::crypto::hexEncode(std::span<const std::uint8_t>(digest.data(), digest.size()));
+}
+
+Result<std::shared_ptr<const yams::memory_sync::WriterAuthenticator>>
+buildWriterAuthenticator(const PersistedSyncState& state, const std::string& corpusId,
+                         std::uint64_t epoch) {
+    yams::memory_sync::WriterAuthConfig cfg;
+    cfg.required = true;
+    cfg.localWriterId = state.localNodeId;
+    cfg.localKeyId = state.localNodeId + "-v1";
+    cfg.localPrivateKeyPem = state.localPrivateKeyPem;
+    cfg.trustedKeys.push_back(yams::memory_sync::TrustedWriterKey{
+        .writerId = state.localNodeId,
+        .keyId = state.localNodeId + "-v1",
+        .publicKeyPem = state.localPublicKeyPem,
+        .revoked = false,
+    });
+    for (const auto& [_, peer] : state.peers) {
+        if (peer.publicKeyPem.empty()) {
+            continue;
+        }
+        cfg.trustedKeys.push_back(yams::memory_sync::TrustedWriterKey{
+            .writerId = peer.nodeId,
+            .keyId = peer.nodeId + "-v1",
+            .publicKeyPem = peer.publicKeyPem,
+            .revoked = peer.revoked,
+        });
+    }
+    return yams::memory_sync::WriterAuthenticator::create(std::move(cfg), corpusId, epoch);
+}
+
+Result<std::shared_ptr<yams::memory_sync::RuntimeTrustStore>>
+buildRuntimeTrustStore(const PersistedSyncState& state) {
+    auto store = std::make_shared<yams::memory_sync::RuntimeTrustStore>();
+    if (auto enrolled = store->enrollPeer(state.localNodeId, state.localPublicKeyPem,
+                                          yams::memory_sync::SyncRole::Writer);
+        !enrolled) {
+        return enrolled.error();
+    }
+    for (const auto& [_, peer] : state.peers) {
+        if (peer.publicKeyPem.empty()) {
+            continue;
+        }
+        // Enrolled inviter/hub peers are authorized corpus writers; counter-bounded revocations
+        // are enforced via revokePeer below.
+        if (auto enrolled = store->enrollPeer(peer.nodeId, peer.publicKeyPem,
+                                              yams::memory_sync::SyncRole::Writer);
+            !enrolled) {
+            return enrolled.error();
+        }
+        if (peer.revoked) {
+            if (auto revoked = store->revokePeer(peer.nodeId, peer.revokedAfterCounter); !revoked) {
+                return revoked.error();
+            }
+        }
+    }
+    return store;
+}
+
+bool isHttpUrl(std::string_view url) {
+    return url.starts_with("http://") || url.starts_with("https://");
+}
+
+std::optional<std::filesystem::path> parseFileMailboxPath(std::string_view url) {
+    constexpr std::string_view kFilePrefix = "file://";
+    if (url.starts_with(kFilePrefix)) {
+        const auto rest = url.substr(kFilePrefix.size());
+        if (!rest.empty()) {
+            return std::filesystem::path(rest);
+        }
+    }
+    return std::nullopt;
+}
+
+std::string formatLanConnectionString(const PeerRecord& peer, const std::string& corpusId,
+                                      std::uint64_t epoch, std::string_view spkiPin) {
+    const bool bracket = peer.host.find(':') != std::string::npos;
+    std::string uri = "yams://" + (bracket ? ("[" + peer.host + "]") : peer.host) + ":" +
+                      std::to_string(peer.port) + "?corpus=" + corpusId +
+                      "&epoch=" + std::to_string(epoch);
+    if (!spkiPin.empty()) {
+        uri += "&pin=" + std::string(spkiPin);
+    }
+    uri += "&remember=false";
+    return uri;
+}
+
 } // namespace
 
 MobileSyncStore::MobileSyncStore(std::filesystem::path dataDir)
-    : statePath_(std::move(dataDir) / "sync_state.json") {}
+    : dataDir_(std::move(dataDir)), statePath_(dataDir_ / "sync_state.json") {}
 
 Result<std::string> MobileSyncStore::statusJson() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -813,23 +924,96 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
         dryRun = req["dryRun"].get<bool>();
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto stateRes = loadOrInitState(statePath_);
-    if (!stateRes) {
-        return stateRes.error();
+    bool onDeviceOnlyReq = false;
+    for (const char* key : {"on_device_only", "onDeviceOnly"}) {
+        if (req.contains(key)) {
+            if (!req[key].is_boolean()) {
+                return Error{ErrorCode::InvalidArgument, std::string(key) + " must be a boolean"};
+            }
+            onDeviceOnlyReq = onDeviceOnlyReq || req[key].get<bool>();
+        }
     }
-    auto state = std::move(stateRes).value();
 
-    if (state.onDeviceOnly) {
-        return Error{ErrorCode::OperationCancelled,
-                     "sync is disabled while on-device-only mode is active"};
+    std::string reqMailboxUrl;
+    for (const char* key : {"mailbox_url", "mailboxUrl"}) {
+        if (req.contains(key)) {
+            if (!req[key].is_string()) {
+                return Error{ErrorCode::InvalidArgument, std::string(key) + " must be a string"};
+            }
+            if (reqMailboxUrl.empty()) {
+                reqMailboxUrl = req[key].get<std::string>();
+            }
+        }
+    }
+
+    std::string reqMailboxDir;
+    for (const char* key : {"mailbox_dir", "mailboxDir"}) {
+        if (req.contains(key)) {
+            if (!req[key].is_string()) {
+                return Error{ErrorCode::InvalidArgument, std::string(key) + " must be a string"};
+            }
+            if (reqMailboxDir.empty()) {
+                reqMailboxDir = req[key].get<std::string>();
+            }
+        }
+    }
+
+    std::string reqBearerToken;
+    for (const char* key : {"bearer_token", "bearerToken"}) {
+        if (req.contains(key)) {
+            if (!req[key].is_string()) {
+                return Error{ErrorCode::InvalidArgument, std::string(key) + " must be a string"};
+            }
+            if (reqBearerToken.empty()) {
+                reqBearerToken = req[key].get<std::string>();
+            }
+        }
+    }
+    yams::crypto::ScopedCleanse cleanseBearerToken(reqBearerToken);
+
+    std::int64_t timeoutMs = kDefaultSyncTimeoutMs;
+    for (const char* key : {"timeout_ms", "timeoutMs"}) {
+        if (req.contains(key)) {
+            if (!req[key].is_number_integer()) {
+                return Error{ErrorCode::InvalidArgument, std::string(key) + " must be an integer"};
+            }
+            timeoutMs =
+                std::clamp(req[key].get<std::int64_t>(), kMinSyncTimeoutMs, kMaxSyncTimeoutMs);
+        }
+    }
+
+    // Load state under mutex_ and release before performing any network or storage sync I/O.
+    PersistedSyncState state;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto stateRes = loadOrInitState(statePath_);
+        if (!stateRes) {
+            return stateRes.error();
+        }
+        state = std::move(stateRes).value();
+    }
+
+    const std::int64_t startedAtUnixSec = nowUnixSec();
+    if (state.onDeviceOnly || onDeviceOnlyReq) {
+        nlohmann::json out{
+            {"triggered", false},
+            {"dryRun", dryRun},
+            {"mode", mode},
+            {"reason", "on_device_only"},
+            {"syncedAtUnixSec", startedAtUnixSec},
+            {"last_sync_unix_sec", state.lastSyncUnixSec},
+        };
+        return out.dump();
     }
 
     std::uint64_t peerCount = 0;
+    std::vector<PeerRecord> activePeers;
+    activePeers.reserve(state.peers.size());
     for (const auto& [_, peer] : state.peers) {
         if (peer.revoked) {
             continue;
         }
+        activePeers.push_back(peer);
         if (mode == "mailbox") {
             if (!peer.mailboxUrl.empty()) {
                 ++peerCount;
@@ -842,19 +1026,281 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
             ++peerCount;
         }
     }
+    std::sort(activePeers.begin(), activePeers.end(),
+              [](const PeerRecord& a, const PeerRecord& b) { return a.nodeId < b.nodeId; });
 
-    const std::int64_t syncedAtUnixSec = nowUnixSec();
-    if (!dryRun) {
-        return Error{ErrorCode::NotSupported,
-                     "live mobile sync transport is not wired in embedded mode; use dryRun:true"};
+    if (dryRun) {
+        nlohmann::json out{
+            {"triggered", false},
+            {"dryRun", true},
+            {"mode", mode},
+            {"peerCount", peerCount},
+            {"syncedAtUnixSec", startedAtUnixSec},
+            {"last_sync_unix_sec", state.lastSyncUnixSec},
+        };
+        return out.dump();
+    }
+
+    const std::string effectiveCorpusId = state.corpusId.empty() ? "default" : state.corpusId;
+    const std::uint64_t effectiveEpoch = state.epoch > 0 ? state.epoch : 1U;
+
+    // Resolve mailbox target (explicit request overrides peer metadata).
+    std::optional<std::filesystem::path> mailboxDirTarget;
+    std::string mailboxHttpTarget;
+    if (mode == "mailbox" || mode == "auto") {
+        if (!reqMailboxDir.empty()) {
+            mailboxDirTarget = std::filesystem::path(reqMailboxDir);
+        } else if (!reqMailboxUrl.empty()) {
+            if (auto localPath = parseFileMailboxPath(reqMailboxUrl)) {
+                mailboxDirTarget = std::move(*localPath);
+            } else if (isHttpUrl(reqMailboxUrl)) {
+                mailboxHttpTarget = reqMailboxUrl;
+            } else {
+                return Error{ErrorCode::InvalidArgument,
+                             "mailbox_url must use http://, https://, or file:// scheme"};
+            }
+        } else {
+            for (const auto& peer : activePeers) {
+                if (peer.mailboxUrl.empty()) {
+                    continue;
+                }
+                if (auto localPath = parseFileMailboxPath(peer.mailboxUrl)) {
+                    mailboxDirTarget = std::move(*localPath);
+                    break;
+                }
+                if (isHttpUrl(peer.mailboxUrl)) {
+                    mailboxHttpTarget = peer.mailboxUrl;
+                    break;
+                }
+            }
+        }
+    }
+
+    std::vector<PeerRecord> lanPeers;
+    if (mode == "lan" || mode == "auto") {
+        for (const auto& peer : activePeers) {
+            if (!peer.host.empty() && peer.port > 0) {
+                lanPeers.push_back(peer);
+            }
+        }
+    }
+
+    const bool hasMailboxTarget = mailboxDirTarget.has_value() || !mailboxHttpTarget.empty();
+    if (!hasMailboxTarget && lanPeers.empty()) {
+        nlohmann::json out{
+            {"triggered", false},
+            {"dryRun", false},
+            {"mode", mode},
+            {"reason", "no_paired_peers"},
+            {"peerCount", 0U},
+            {"syncedAtUnixSec", startedAtUnixSec},
+            {"last_sync_unix_sec", state.lastSyncUnixSec},
+        };
+        return out.dump();
+    }
+
+    auto persistLastSync = [&](std::int64_t syncedAt) -> Result<void> {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto freshRes = loadOrInitState(statePath_);
+        if (!freshRes) {
+            return freshRes.error();
+        }
+        auto fresh = std::move(freshRes).value();
+        fresh.lastSyncUnixSec = syncedAt;
+        return saveState(statePath_, fresh);
+    };
+
+    auto writerAuthRes = buildWriterAuthenticator(state, effectiveCorpusId, effectiveEpoch);
+    if (!writerAuthRes) {
+        return writerAuthRes.error();
+    }
+    const auto writerAuth = std::move(writerAuthRes).value();
+
+    const std::filesystem::path localSyncStorePath = dataDir_ / "sync_store";
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(localSyncStorePath, ec);
+        if (ec) {
+            return Error{ErrorCode::IOError,
+                         "failed to create mobile sync store directory: " + ec.message()};
+        }
+    }
+
+    // 1. Live Mailbox transport (HTTP Bearer or local directory/file://).
+    if (hasMailboxTarget) {
+        auto trustStoreRes = buildRuntimeTrustStore(state);
+        if (!trustStoreRes) {
+            return trustStoreRes.error();
+        }
+
+        yams::storage::FilesystemBackend localStore;
+        yams::storage::BackendConfig localCfg;
+        localCfg.type = "filesystem";
+        localCfg.localPath = localSyncStorePath;
+        if (auto init = localStore.initialize(localCfg); !init) {
+            return init.error();
+        }
+
+        yams::memory_sync::MemorySyncControl ctrl;
+        ctrl.exclusiveBackend = true;
+        yams::memory_sync::MemorySyncLoop localLoop(
+            localStore, state.localNodeId, effectiveCorpusId, effectiveEpoch,
+            /*allowLegacyUnbound=*/false, {}, std::move(ctrl), {}, writerAuth,
+            effectiveCorpusId + ":" + std::to_string(effectiveEpoch));
+        const auto localRole = yams::memory_sync::parseSyncRole(state.localRole)
+                                   .value_or(yams::memory_sync::SyncRole::Writer);
+        localLoop.setRuntimeTrust(trustStoreRes.value(), localRole);
+
+        if (auto recovered = localLoop.sync(); !recovered) {
+            return recovered.error();
+        }
+
+        std::shared_ptr<yams::storage::IStorageBackend> mailboxBackend;
+        if (mailboxDirTarget.has_value()) {
+            std::error_code ec;
+            std::filesystem::create_directories(*mailboxDirTarget, ec);
+            if (ec) {
+                return Error{ErrorCode::IOError,
+                             "failed to access mailbox directory: " + ec.message()};
+            }
+            auto fsMailbox = std::make_shared<yams::storage::FilesystemBackend>();
+            yams::storage::BackendConfig mbCfg;
+            mbCfg.type = "filesystem";
+            mbCfg.localPath = *mailboxDirTarget;
+            if (auto init = fsMailbox->initialize(mbCfg); !init) {
+                return init.error();
+            }
+            mailboxBackend = std::move(fsMailbox);
+        } else {
+            yams::storage::MailboxHttpBackend::Config httpCfg;
+            httpCfg.mode = yams::storage::MailboxHttpBackend::Mode::BearerHttp;
+            httpCfg.endpoint = mailboxHttpTarget;
+            httpCfg.secretKey = reqBearerToken;
+            httpCfg.timeoutMs = static_cast<long>(timeoutMs);
+            mailboxBackend =
+                std::make_shared<yams::storage::MailboxHttpBackend>(std::move(httpCfg));
+        }
+
+        yams::memory_sync::MailboxBridge bridge(localLoop, std::move(mailboxBackend));
+        auto syncRes = bridge.syncOnce();
+        if (syncRes) {
+            const auto& stats = syncRes.value();
+            const std::int64_t syncedAt = nowUnixSec();
+            if (auto saved = persistLastSync(syncedAt); !saved) {
+                return saved.error();
+            }
+            nlohmann::json out{
+                {"triggered", true},
+                {"dryRun", false},
+                {"mode", mode},
+                {"transport", "mailbox"},
+                {"reachable", true},
+                {"pushed_deltas", stats.push.deltasUploaded},
+                {"pulled_deltas", stats.pull.deltasFetched},
+                {"applied_deltas", stats.pull.deltasApplied},
+                {"replayed_deltas", stats.pull.deltasReplayed},
+                {"quarantined_deltas", stats.pull.deltasQuarantined},
+                {"syncedAtUnixSec", syncedAt},
+                {"last_sync_unix_sec", syncedAt},
+            };
+            return out.dump();
+        }
+
+        if (mode == "mailbox" || lanPeers.empty()) {
+            nlohmann::json out{
+                {"triggered", false},
+                {"dryRun", false},
+                {"mode", mode},
+                {"transport", "mailbox"},
+                {"reachable", false},
+                {"reason", "mailbox_unreachable"},
+                {"error", syncRes.error().message},
+                {"syncedAtUnixSec", nowUnixSec()},
+                {"last_sync_unix_sec", state.lastSyncUnixSec},
+            };
+            return out.dump();
+        }
+    }
+
+    // 2. Live LAN client-only transport (short-lived EmbeddedSyncClient, never listens).
+    yams::daemon::p2p::EmbeddedSyncClientOptions clientOpts;
+    clientOpts.nodeId = state.localNodeId;
+    clientOpts.corpusId = effectiveCorpusId;
+    clientOpts.corpusEpoch = effectiveEpoch;
+    clientOpts.privateKeyPem = state.localPrivateKeyPem;
+    clientOpts.databasePath = dataDir_ / "p2p_peers.db";
+    clientOpts.storagePath = localSyncStorePath;
+    clientOpts.writerAuth = writerAuth;
+    clientOpts.allowFirstContact = false;
+    clientOpts.onDeviceOnly = false;
+    clientOpts.timeout = std::chrono::milliseconds(timeoutMs);
+    clientOpts.sessionTimeout = std::chrono::milliseconds(std::max<std::int64_t>(timeoutMs, 10000));
+
+    auto clientRes = yams::daemon::p2p::EmbeddedSyncClient::create(std::move(clientOpts));
+    if (!clientRes) {
+        return clientRes.error();
+    }
+    auto& client = *clientRes.value();
+
+    std::size_t connectedPeers = 0;
+    std::size_t pushedDeltas = 0;
+    std::size_t pulledDeltas = 0;
+    std::size_t appliedDeltas = 0;
+    std::string lastError;
+
+    for (const auto& peer : lanPeers) {
+        std::string spkiPin;
+        if (!peer.publicKeyPem.empty()) {
+            if (auto pinRes = computeSpkiPinFromPublicKeyPem(peer.publicKeyPem)) {
+                spkiPin = std::move(pinRes).value();
+                (void)client.enrollPeer(peer.nodeId, spkiPin);
+            }
+        }
+        const std::string connStr =
+            formatLanConnectionString(peer, effectiveCorpusId, effectiveEpoch, spkiPin);
+        auto res = client.syncWithPeerOnce(connStr);
+        if (res) {
+            ++connectedPeers;
+            pushedDeltas += res.value().deltasSent;
+            pulledDeltas += res.value().deltasReceived;
+            appliedDeltas += res.value().merged;
+        } else {
+            lastError = res.error().message;
+        }
+    }
+
+    if (connectedPeers > 0) {
+        const std::int64_t syncedAt = nowUnixSec();
+        if (auto saved = persistLastSync(syncedAt); !saved) {
+            return saved.error();
+        }
+        nlohmann::json out{
+            {"triggered", true},
+            {"dryRun", false},
+            {"mode", mode},
+            {"transport", "lan"},
+            {"reachable", true},
+            {"connected_peers", connectedPeers},
+            {"pushed_deltas", pushedDeltas},
+            {"pulled_deltas", pulledDeltas},
+            {"applied_deltas", appliedDeltas},
+            {"syncedAtUnixSec", syncedAt},
+            {"last_sync_unix_sec", syncedAt},
+        };
+        return out.dump();
     }
 
     nlohmann::json out{
         {"triggered", false},
-        {"dryRun", true},
+        {"dryRun", false},
         {"mode", mode},
-        {"peerCount", peerCount},
-        {"syncedAtUnixSec", syncedAtUnixSec},
+        {"transport", "lan"},
+        {"reachable", false},
+        {"connected_peers", 0U},
+        {"reason", "peer_unreachable"},
+        {"error", lastError},
+        {"syncedAtUnixSec", nowUnixSec()},
+        {"last_sync_unix_sec", state.lastSyncUnixSec},
     };
     return out.dump();
 }

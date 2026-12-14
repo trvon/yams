@@ -2,6 +2,12 @@
 
 #include <yams/api/mobile_bindings.h>
 #include <yams/daemon/components/SocketServer.h>
+#include <yams/memory_sync/mailbox_bridge.h>
+#include <yams/memory_sync/memory_sync.h>
+#include <yams/memory_sync/writer_auth.h>
+#include <yams/storage/mailbox_http_backend.h>
+#include <yams/storage/mailbox_server.h>
+#include <yams/storage/storage_backend.h>
 
 #include "tests/common/fixture_manager.h"
 #include "tests/common/search_corpus_presets.h"
@@ -1943,6 +1949,16 @@ TEST_CASE("Mobile sync ABI invite, SAS enroll, trigger, revoke, and persistence"
     CHECK(initialStatus.at("pendingDeltas").get<std::uint64_t>() == 0U);
     CHECK(initialStatus.at("lastSyncUnixSec").get<std::int64_t>() == 0);
 
+    // 1b. Live trigger with no paired peers returns OK with reason="no_paired_peers".
+    {
+        yams_mobile_string_view noPeerView{};
+        REQUIRE(yams_mobile_sync_trigger(joiner, R"({"mode":"auto","dryRun":false})",
+                                         &noPeerView) == YAMS_MOBILE_STATUS_OK);
+        const auto noPeerJson = parseAndDestroy(noPeerView);
+        CHECK(noPeerJson.at("triggered").get<bool>() == false);
+        CHECK(noPeerJson.at("reason").get<std::string>() == "no_paired_peers");
+    }
+
     // 2. Generate invite from inviter.
     const std::string genReq =
         R"({"host":"192.168.1.42","port":8443,"corpusId":"corpus-alpha","epoch":3,"role":"reader","ttlSec":600,"mailboxUrl":"https://relay.example/mb"})";
@@ -2029,8 +2045,8 @@ TEST_CASE("Mobile sync ABI invite, SAS enroll, trigger, revoke, and persistence"
     CHECK(enrolledStatus.at("peers")[0].at("role").get<std::string>() == "reader");
     CHECK(enrolledStatus.at("peers")[0].at("revoked").get<bool>() == false);
 
-    // 7. Trigger sync (dryRun reports eligible peer count; live trigger reports UNAVAILABLE
-    // until mobile sync transport is wired).
+    // 7. Trigger sync (dryRun reports eligible peer count; on_device_only in request blocks
+    // cleanly).
     yams_mobile_string_view triggerView{};
     REQUIRE(yams_mobile_sync_trigger(joiner, R"({"mode":"auto","dryRun":true})", &triggerView) ==
             YAMS_MOBILE_STATUS_OK);
@@ -2041,8 +2057,13 @@ TEST_CASE("Mobile sync ABI invite, SAS enroll, trigger, revoke, and persistence"
     CHECK(dryTrig.at("peerCount").get<std::uint64_t>() == 1U);
     CHECK(dryTrig.at("syncedAtUnixSec").get<std::int64_t>() > 0);
 
-    CHECK(yams_mobile_sync_trigger(joiner, R"({"mode":"mailbox","dryRun":false})", &triggerView) ==
-          YAMS_MOBILE_STATUS_UNAVAILABLE);
+    yams_mobile_string_view onDeviceReqView{};
+    REQUIRE(yams_mobile_sync_trigger(joiner,
+                                     R"({"mode":"mailbox","dryRun":false,"on_device_only":true})",
+                                     &onDeviceReqView) == YAMS_MOBILE_STATUS_OK);
+    const auto onDeviceReqJson = parseAndDestroy(onDeviceReqView);
+    CHECK(onDeviceReqJson.at("triggered").get<bool>() == false);
+    CHECK(onDeviceReqJson.at("reason").get<std::string>() == "on_device_only");
 
     // 8. Revoke peer with revokedAfterCounter=42.
     const std::string revokeReq =
@@ -2075,7 +2096,7 @@ TEST_CASE("Mobile sync ABI invite, SAS enroll, trigger, revoke, and persistence"
     const auto afterRevokeTrig = parseAndDestroy(triggerView);
     CHECK(afterRevokeTrig.at("peerCount").get<std::uint64_t>() == 0U);
 
-    // 10. onDeviceOnly=true blocks trigger cleanly with UNAVAILABLE.
+    // 10. onDeviceOnly=true in persisted state blocks trigger cleanly with reason="on_device_only".
     {
         const auto stateFile = std::filesystem::path(joinerDir) / "sync_state.json";
         std::ifstream in(stateFile, std::ios::binary);
@@ -2092,9 +2113,194 @@ TEST_CASE("Mobile sync ABI invite, SAS enroll, trigger, revoke, and persistence"
     CHECK(onDeviceStatus.at("onDeviceOnly").get<bool>() == true);
 
     yams_mobile_string_view blockedView{};
-    CHECK(yams_mobile_sync_trigger(joiner, R"({"mode":"auto","dryRun":false})", &blockedView) ==
-          YAMS_MOBILE_STATUS_UNAVAILABLE);
+    REQUIRE(yams_mobile_sync_trigger(joiner, R"({"mode":"auto","dryRun":false})", &blockedView) ==
+            YAMS_MOBILE_STATUS_OK);
+    const auto blockedJson = parseAndDestroy(blockedView);
+    CHECK(blockedJson.at("triggered").get<bool>() == false);
+    CHECK(blockedJson.at("reason").get<std::string>() == "on_device_only");
 
+    yams_mobile_context_destroy(joiner);
+    yams_mobile_context_destroy(inviter);
+}
+
+TEST_CASE("Mobile sync ABI live E2E mailbox sync pulls hub delta over loopback HTTP",
+          "[mobile][abi][sync]") {
+    const auto rootDir = make_unique_temp_dir();
+    TempDirGuard rootGuard(rootDir);
+    const auto inviterDir = rootDir + "/inviter";
+    const auto joinerDir = rootDir + "/joiner";
+    const auto hubStoreDir = rootDir + "/hub_store";
+    const auto serverStoreDir = rootDir + "/mailbox_server_store";
+    std::filesystem::create_directories(inviterDir);
+    std::filesystem::create_directories(joinerDir);
+    std::filesystem::create_directories(hubStoreDir);
+    std::filesystem::create_directories(serverStoreDir);
+
+    auto makeCtx = [](const std::string& dir) {
+        yams_mobile_context_config config = yams_mobile_context_config_default();
+        config.working_directory = dir.c_str();
+        const std::string cacheDir = dir + "/cache";
+        config.cache_directory = cacheDir.c_str();
+        yams_mobile_context_t* ctx = nullptr;
+        REQUIRE(yams_mobile_context_create(&config, &ctx) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(ctx != nullptr);
+        return ctx;
+    };
+
+    auto parseAndDestroy = [](yams_mobile_string_view& view) {
+        REQUIRE(view.data != nullptr);
+        REQUIRE(view.length > 0U);
+        auto parsed = nlohmann::json::parse(std::string(view.data, view.length));
+        yams_mobile_string_view_destroy(&view);
+        return parsed;
+    };
+
+    // 1. Start a real loopback MailboxHttpServer with capability tokens.
+    auto serverBackend = std::make_shared<yams::storage::FilesystemBackend>();
+    yams::storage::BackendConfig serverFsCfg;
+    serverFsCfg.type = "filesystem";
+    serverFsCfg.localPath = serverStoreDir;
+    REQUIRE(serverBackend->initialize(serverFsCfg).has_value());
+
+    const std::string mailboxId = "mobile-e2e-mbox";
+    const std::string readToken = "e2e-read-token";
+    const std::string writeToken = "e2e-write-token";
+    const std::string ownerToken = "e2e-owner-token";
+
+    auto mailboxService = std::make_shared<yams::storage::MailboxService>(serverBackend);
+    yams::storage::MailboxConfig mbCfg;
+    mbCfg.mailboxId = mailboxId;
+    mbCfg.readTokenSha256Hex = yams::storage::MailboxService::hashToken(readToken);
+    mbCfg.writeTokenSha256Hex = yams::storage::MailboxService::hashToken(writeToken);
+    mbCfg.ownerTokenSha256Hex = yams::storage::MailboxService::hashToken(ownerToken);
+    REQUIRE(mailboxService->registerMailbox(std::move(mbCfg)).has_value());
+
+    yams::storage::MailboxHttpServerConfig httpServerCfg;
+    httpServerCfg.bindAddress = "127.0.0.1";
+    httpServerCfg.port = 0;
+    yams::storage::MailboxHttpServer server(mailboxService, httpServerCfg);
+    REQUIRE(server.start().has_value());
+    REQUIRE(server.isRunning());
+    REQUIRE(server.port() != 0);
+
+    const std::string mailboxUrl = server.baseUrl() + "/" + mailboxId;
+
+    // 2. Create inviter & joiner mobile contexts and pair via invite + SAS.
+    yams_mobile_context_t* inviter = makeCtx(inviterDir);
+    yams_mobile_context_t* joiner = makeCtx(joinerDir);
+
+    const std::string corpusId = "corpus-e2e";
+    constexpr std::uint64_t corpusEpoch = 2;
+
+    const std::string genReq =
+        nlohmann::json{
+            {"host", "127.0.0.1"},      {"port", 19443},    {"corpusId", corpusId},
+            {"epoch", corpusEpoch},     {"role", "writer"}, {"ttlSec", 600},
+            {"mailboxUrl", mailboxUrl},
+        }
+            .dump();
+    yams_mobile_string_view inviteView{};
+    REQUIRE(yams_mobile_sync_generate_invite(inviter, genReq.c_str(), &inviteView) ==
+            YAMS_MOBILE_STATUS_OK);
+    const auto inviteJson = parseAndDestroy(inviteView);
+    const std::string uri = inviteJson.at("uri").get<std::string>();
+
+    const std::string previewReq = nlohmann::json{{"uri", uri}, {"confirm", false}}.dump();
+    yams_mobile_string_view previewView{};
+    REQUIRE(yams_mobile_sync_accept_invite(joiner, previewReq.c_str(), &previewView) ==
+            YAMS_MOBILE_STATUS_OK);
+    const auto previewJson = parseAndDestroy(previewView);
+    const std::string sasCode = previewJson.at("sasCode").get<std::string>();
+
+    const std::string confirmReq = nlohmann::json{{"uri", uri}, {"confirmedSas", sasCode}}.dump();
+    yams_mobile_string_view confirmView{};
+    REQUIRE(yams_mobile_sync_accept_invite(joiner, confirmReq.c_str(), &confirmView) ==
+            YAMS_MOBILE_STATUS_OK);
+    const auto confirmJson = parseAndDestroy(confirmView);
+    REQUIRE(confirmJson.at("enrolled").get<bool>() == true);
+
+    // 3. Publish a signed delta from the hub MemorySyncLoop and push it to the HTTP mailbox.
+    nlohmann::json inviterState;
+    {
+        std::ifstream in(std::filesystem::path(inviterDir) / "sync_state.json", std::ios::binary);
+        REQUIRE(in.good());
+        inviterState = nlohmann::json::parse(in);
+    }
+    const std::string hubNodeId = inviterState.at("localNodeId").get<std::string>();
+    const std::string hubPrivPem = inviterState.at("localPrivateKeyPem").get<std::string>();
+    const std::string hubPubPem = inviterState.at("localPublicKeyPem").get<std::string>();
+
+    yams::memory_sync::WriterAuthConfig hubAuthCfg;
+    hubAuthCfg.required = true;
+    hubAuthCfg.localWriterId = hubNodeId;
+    hubAuthCfg.localKeyId = hubNodeId + "-v1";
+    hubAuthCfg.localPrivateKeyPem = hubPrivPem;
+    hubAuthCfg.trustedKeys.push_back(yams::memory_sync::TrustedWriterKey{
+        .writerId = hubNodeId,
+        .keyId = hubNodeId + "-v1",
+        .publicKeyPem = hubPubPem,
+        .revoked = false,
+    });
+    auto hubAuthRes = yams::memory_sync::WriterAuthenticator::create(std::move(hubAuthCfg),
+                                                                     corpusId, corpusEpoch);
+    REQUIRE(hubAuthRes.has_value());
+
+    yams::storage::FilesystemBackend hubLocalStore;
+    yams::storage::BackendConfig hubFsCfg;
+    hubFsCfg.type = "filesystem";
+    hubFsCfg.localPath = hubStoreDir;
+    REQUIRE(hubLocalStore.initialize(hubFsCfg).has_value());
+
+    yams::memory_sync::MemorySyncControl hubCtrl;
+    hubCtrl.exclusiveBackend = true;
+    yams::memory_sync::MemorySyncLoop hubLoop(hubLocalStore, hubNodeId, corpusId, corpusEpoch,
+                                              false, {}, std::move(hubCtrl), {}, hubAuthRes.value(),
+                                              corpusId + ":" + std::to_string(corpusEpoch));
+    REQUIRE(hubLoop.sync().has_value());
+
+    const std::string payloadStr = "hello from hub over live mailbox";
+    std::vector<std::byte> payloadBytes(payloadStr.size());
+    std::memcpy(payloadBytes.data(), payloadStr.data(), payloadStr.size());
+    REQUIRE(hubLoop.publish("notes/live-e2e.md", payloadBytes).has_value());
+
+    yams::storage::MailboxHttpBackend::Config hubHttpCfg;
+    hubHttpCfg.mode = yams::storage::MailboxHttpBackend::Mode::BearerHttp;
+    hubHttpCfg.endpoint = mailboxUrl;
+    hubHttpCfg.secretKey = writeToken;
+    hubHttpCfg.timeoutMs = 5000;
+    auto hubMailboxBackend = std::make_shared<yams::storage::MailboxHttpBackend>(hubHttpCfg);
+
+    yams::memory_sync::MailboxBridge hubBridge(hubLoop, hubMailboxBackend);
+    auto hubPushRes = hubBridge.syncOnce();
+    INFO("hubBridge.syncOnce error: " << (hubPushRes ? std::string{} : hubPushRes.error().message));
+    REQUIRE(hubPushRes.has_value());
+    REQUIRE(hubPushRes.value().push.deltasUploaded >= 1U);
+
+    // 4. Trigger live mobile sync on joiner in mailbox mode and verify pulled delta + timestamp.
+    const std::string triggerReq =
+        nlohmann::json{
+            {"mode", "mailbox"},
+            {"dryRun", false},
+            {"bearer_token", writeToken},
+        }
+            .dump();
+    yams_mobile_string_view triggerView{};
+    REQUIRE(yams_mobile_sync_trigger(joiner, triggerReq.c_str(), &triggerView) ==
+            YAMS_MOBILE_STATUS_OK);
+    const auto trigJson = parseAndDestroy(triggerView);
+    CHECK(trigJson.at("triggered").get<bool>() == true);
+    CHECK(trigJson.at("transport").get<std::string>() == "mailbox");
+    CHECK(trigJson.at("pulled_deltas").get<std::uint64_t>() >= 1U);
+    CHECK(trigJson.at("applied_deltas").get<std::uint64_t>() >= 1U);
+    CHECK(trigJson.at("last_sync_unix_sec").get<std::int64_t>() > 0);
+
+    // Status reflects persisted lastSyncUnixSec > 0.
+    yams_mobile_string_view statusView{};
+    REQUIRE(yams_mobile_sync_status(joiner, &statusView) == YAMS_MOBILE_STATUS_OK);
+    const auto postSyncStatus = parseAndDestroy(statusView);
+    CHECK(postSyncStatus.at("lastSyncUnixSec").get<std::int64_t>() > 0);
+
+    server.stop();
     yams_mobile_context_destroy(joiner);
     yams_mobile_context_destroy(inviter);
 }
