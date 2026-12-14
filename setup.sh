@@ -944,6 +944,7 @@ fi
 # Handle optional feature flags for Meson (must match Conan options)
 if [[ "${ENABLE_ONNX}" == "true" ]]; then
 	MESON_OPTIONS+=("-Denable-onnx=enabled")
+	MESON_OPTIONS+=("-Dplugin-onnx=true")
 else
 	MESON_OPTIONS+=("-Denable-onnx=disabled")
 	MESON_OPTIONS+=("-Dplugin-onnx=false")
