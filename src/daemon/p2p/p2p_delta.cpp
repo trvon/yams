@@ -13,7 +13,9 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <limits>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -775,13 +777,31 @@ Result<DeltaExchangeStats> receiveAll(FrameSource& frames, const std::string& lo
                 return Error{verdict.value()->code, verdict.value()->reason};
             }
         } else {
-            std::map<memory_sync::NodeId, std::vector<memory_sync::MemoryDelta>> byOrigin;
-            for (const auto& delta : staged) {
-                byOrigin[delta.record.origin].push_back(delta);
+            // Group staged deltas by writer in-place (moving MemoryDeltas instead of deep-copying
+            // payloads) so each writer can be validated via a contiguous span. applyDeltas()
+            // recomputes causalTopologicalOrder() internally.
+            std::stable_sort(
+                staged.begin(), staged.end(),
+                [](const memory_sync::MemoryDelta& a, const memory_sync::MemoryDelta& b) {
+                    return a.record.origin < b.record.origin;
+                });
+
+            std::vector<std::pair<std::string_view, std::span<const memory_sync::MemoryDelta>>>
+                writerSlices;
+            for (std::size_t i = 0; i < staged.size();) {
+                const std::string_view origin = staged[i].record.origin;
+                std::size_t j = i + 1;
+                while (j < staged.size() && staged[j].record.origin == origin) {
+                    ++j;
+                }
+                writerSlices.emplace_back(
+                    origin, std::span<const memory_sync::MemoryDelta>(staged.data() + i, j - i));
+                i = j;
             }
+
             const auto validateWriterWindow =
                 [&](const memory_sync::NodeId& writerId,
-                    const std::vector<memory_sync::MemoryDelta>& writerDeltas,
+                    std::span<const memory_sync::MemoryDelta> writerDeltas,
                     bool requireCommitment) -> Result<void> {
                 const auto expected = handshake.peerCommitments.find(writerId);
                 const auto expectedCounter = handshake.peerVersion.get(writerId);
@@ -822,19 +842,23 @@ Result<DeltaExchangeStats> receiveAll(FrameSource& frames, const std::string& lo
                 return {};
             };
 
-            const auto peerIt = byOrigin.find(handshake.peerNodeId);
-            const std::vector<memory_sync::MemoryDelta> emptyDeltas;
-            if (auto checked = validateWriterWindow(
-                    handshake.peerNodeId, peerIt == byOrigin.end() ? emptyDeltas : peerIt->second,
-                    /*requireCommitment=*/true);
+            std::span<const memory_sync::MemoryDelta> peerSlice;
+            for (const auto& [origin, slice] : writerSlices) {
+                if (origin == handshake.peerNodeId) {
+                    peerSlice = slice;
+                    break;
+                }
+            }
+            if (auto checked = validateWriterWindow(handshake.peerNodeId, peerSlice,
+                                                    /*requireCommitment=*/true);
                 !checked) {
                 return checked.error();
             }
-            for (const auto& [writerId, writerDeltas] : byOrigin) {
-                if (writerId == handshake.peerNodeId) {
+            for (const auto& [origin, slice] : writerSlices) {
+                if (origin == handshake.peerNodeId) {
                     continue;
                 }
-                if (auto checked = validateWriterWindow(writerId, writerDeltas,
+                if (auto checked = validateWriterWindow(memory_sync::NodeId(origin), slice,
                                                         /*requireCommitment=*/true);
                     !checked) {
                     return checked.error();
