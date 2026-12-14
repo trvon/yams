@@ -1,9 +1,11 @@
 #include <yams/common/string_utils.h>
+#include <yams/common/utf8_utils.h>
 #include <yams/config/config_helpers.h>
 #include <yams/core/magic_numbers.hpp> // C++23 constexpr patterns
 #include <yams/detection/file_type_detector.h>
 
 #include <nlohmann/json.hpp>
+#include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -95,6 +97,7 @@ bool isConvincingTextData(std::span<const std::byte> data) {
     if (data.empty())
         return false;
 
+    const auto* rawBytes = reinterpret_cast<const unsigned char*>(data.data());
     const size_t checkLength = std::min(data.size(), size_t(512));
     size_t asciiPrintable = 0;
     size_t whitespace = 0;
@@ -104,7 +107,7 @@ bool isConvincingTextData(std::span<const std::byte> data) {
     size_t invalidUtf8Bytes = 0;
 
     for (size_t i = 0; i < checkLength; ++i) {
-        const unsigned char c = static_cast<unsigned char>(data[i]);
+        const unsigned char c = rawBytes[i];
 
         if (c == '\t' || c == '\n' || c == '\r' || c == ' ') {
             whitespace++;
@@ -125,33 +128,8 @@ bool isConvincingTextData(std::span<const std::byte> data) {
             continue;
         }
 
-        size_t sequenceLength = 0;
-        if (c >= 0xC2 && c <= 0xDF)
-            sequenceLength = 2;
-        else if (c >= 0xE0 && c <= 0xEF)
-            sequenceLength = 3;
-        else if (c >= 0xF0 && c <= 0xF4)
-            sequenceLength = 4;
-        else {
-            invalidUtf8Bytes++;
-            continue;
-        }
-
-        if (i + sequenceLength > checkLength) {
-            invalidUtf8Bytes += sequenceLength;
-            break;
-        }
-
-        bool valid = true;
-        for (size_t j = 1; j < sequenceLength; ++j) {
-            const unsigned char continuation = static_cast<unsigned char>(data[i + j]);
-            if ((continuation & 0xC0U) != 0x80U) {
-                valid = false;
-                break;
-            }
-        }
-
-        if (!valid) {
+        const size_t sequenceLength = yams::common::wellFormedUtf8Length(rawBytes, i, checkLength);
+        if (sequenceLength == 0) {
             invalidUtf8Bytes++;
             continue;
         }
@@ -242,6 +220,19 @@ void applyExtensionHint(FileSignature& signature, const std::string& extension) 
         signature.description = "Binary file";
         signature.confidence = 0.55f;
     }
+}
+
+std::string makeBufferCacheKey(std::span<const std::byte> data) {
+    const size_t sampleLen = std::min(data.size(), size_t(512));
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+    for (size_t i = 0; i < sampleLen; ++i) {
+        const uint8_t b = static_cast<uint8_t>(data[i]);
+        h1 ^= b;
+        h1 *= 1099511628211ULL;
+        h2 ^= static_cast<uint64_t>(b) + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2);
+    }
+    return fmt::format("{:x}:{:016x}{:016x}", data.size(), h1, h2);
 }
 
 // Extension to MIME type mapping - wrapped in function to avoid static initialization order fiasco
@@ -338,6 +329,7 @@ const std::unordered_map<std::string, std::string>& getExtensionMimeMap() {
 class FileTypeDetector::Impl {
 public:
     FileTypeDetectorConfig config;
+    mutable std::mutex configMutex;
     std::vector<FilePattern> patterns;
     mutable std::mutex patternsMutex;
 
@@ -350,7 +342,7 @@ public:
     mutable std::mutex cacheMutex;
     mutable CacheStats cacheStats;
 
-    // Classification maps built from patterns
+    // Classification maps built from patterns (protected by patternsMutex)
     std::unordered_map<std::string, std::string> mimeToFileType;
     std::unordered_map<std::string, bool> mimeToIsBinary;
 
@@ -363,16 +355,52 @@ public:
 
     ~Impl() {
 #ifdef YAMS_HAS_LIBMAGIC
+        std::lock_guard<std::mutex> lock(magicMutex);
         if (magicCookie) {
-            std::lock_guard<std::mutex> lock(magicMutex);
             magic_close(magicCookie);
+            magicCookie = nullptr;
         }
 #endif
+    }
+
+    bool isTextMimeTypeLocked(const std::string& mimeType) const {
+        const std::string normalizedMime = normalizeMimeType(mimeType);
+
+        auto it = mimeToIsBinary.find(normalizedMime);
+        if (it != mimeToIsBinary.end()) {
+            return !it->second;
+        }
+
+        if (normalizedMime.find("text/") == 0)
+            return true;
+
+        return isStructuredTextMime(normalizedMime) || normalizedMime == "application/javascript" ||
+               normalizedMime == "application/x-sh";
+    }
+
+    bool isBinaryMimeTypeLocked(const std::string& mimeType) const {
+        return !isTextMimeTypeLocked(mimeType);
+    }
+
+    std::string getFileTypeCategoryLocked(const std::string& mimeType) const {
+        const std::string normalizedMime = normalizeMimeType(mimeType);
+
+        auto it = mimeToFileType.find(normalizedMime);
+        if (it != mimeToFileType.end()) {
+            return it->second;
+        }
+
+        return classifyMimeCategory(normalizedMime);
     }
 
     Result<void> initializeLibMagic() {
 #ifdef YAMS_HAS_LIBMAGIC
         std::lock_guard<std::mutex> lock(magicMutex); // Protect initialization
+
+        if (magicCookie) {
+            magic_close(magicCookie);
+            magicCookie = nullptr;
+        }
 
         magicCookie = magic_open(MAGIC_MIME_TYPE | MAGIC_ERROR);
         if (!magicCookie) {
@@ -380,7 +408,8 @@ public:
         }
 
         if (magic_load(magicCookie, nullptr) != 0) {
-            std::string error = magic_error(magicCookie);
+            const char* rawError = magic_error(magicCookie);
+            std::string error = rawError ? rawError : "unknown libmagic error";
             magic_close(magicCookie);
             magicCookie = nullptr;
             return Error{ErrorCode::InternalError, "Failed to load magic database: " + error};
@@ -393,24 +422,32 @@ public:
 
     Result<FileSignature> detectWithLibMagic(std::span<const std::byte> data [[maybe_unused]]) {
 #ifdef YAMS_HAS_LIBMAGIC
-        std::lock_guard<std::mutex> lock(magicMutex); // Protect libmagic calls
+        std::string detectedMime;
+        {
+            std::lock_guard<std::mutex> lock(magicMutex); // Protect libmagic calls
 
-        if (!magicCookie) {
-            return Error{ErrorCode::NotInitialized, "libmagic not initialized"};
-        }
+            if (!magicCookie) {
+                return Error{ErrorCode::NotInitialized, "libmagic not initialized"};
+            }
 
-        const char* mimeType = magic_buffer(magicCookie, data.data(), data.size());
-        if (!mimeType) {
-            return Error{ErrorCode::InternalError,
-                         "libmagic detection failed: " + std::string(magic_error(magicCookie))};
+            const char* mimeType = magic_buffer(magicCookie, data.data(), data.size());
+            if (!mimeType) {
+                const char* rawError = magic_error(magicCookie);
+                return Error{ErrorCode::InternalError,
+                             std::string("libmagic detection failed: ") +
+                                 (rawError ? rawError : "unknown libmagic error")};
+            }
+            detectedMime = mimeType;
         }
 
         FileSignature sig;
-        sig.mimeType = normalizeMimeType(mimeType);
+        sig.mimeType = normalizeMimeType(std::move(detectedMime));
         sig.magicNumber = FileTypeDetector::bytesToHex(data, 16);
-        // Use the instance methods to ensure consistency
-        sig.isBinary = FileTypeDetector::instance().isBinaryMimeType(sig.mimeType);
-        sig.fileType = FileTypeDetector::instance().getFileTypeCategory(sig.mimeType);
+        {
+            std::lock_guard<std::mutex> lock(patternsMutex);
+            sig.isBinary = isBinaryMimeTypeLocked(sig.mimeType);
+            sig.fileType = getFileTypeCategoryLocked(sig.mimeType);
+        }
         sig.confidence = 0.95f; // High confidence from libmagic
 
         // Set description based on file type
@@ -456,8 +493,9 @@ public:
                     }
                 }
 
-                // Check if we have enough data for this pattern
-                if (data.size() < pattern.offset + pattern.pattern.size()) {
+                // Check if we have enough data for this pattern without size_t overflow
+                if (pattern.offset > data.size() ||
+                    pattern.pattern.size() > data.size() - pattern.offset) {
                     continue;
                 }
 
@@ -476,8 +514,7 @@ public:
                     bestMatch.description = pattern.description;
                     bestMatch.magicNumber = pattern.patternHex;
                     bestMatch.confidence = pattern.confidence;
-                    bestMatch.isBinary =
-                        FileTypeDetector::instance().isBinaryMimeType(pattern.mimeType);
+                    bestMatch.isBinary = isBinaryMimeTypeLocked(pattern.mimeType);
                     bestConfidence = pattern.confidence;
                 }
             }
@@ -512,7 +549,10 @@ FileTypeDetector& FileTypeDetector::instance() {
 
 Result<void> FileTypeDetector::initialize(const FileTypeDetectorConfig& config) {
     // Reset internal state to ensure clean initialization between runs/tests
-    pImpl->config = config;
+    {
+        std::lock_guard<std::mutex> lock_config(pImpl->configMutex);
+        pImpl->config = config;
+    }
     {
         // Clear pattern database and classification maps
         std::lock_guard<std::mutex> lock_patterns(pImpl->patternsMutex);
@@ -525,8 +565,8 @@ Result<void> FileTypeDetector::initialize(const FileTypeDetectorConfig& config) 
         std::lock_guard<std::mutex> lock_cache(pImpl->cacheMutex);
         pImpl->cache.clear();
         pImpl->cacheStats = {};
+        pImpl->cacheStats.maxSize = config.cacheSize;
     }
-    pImpl->cacheStats.maxSize = config.cacheSize;
 
     // Initialize libmagic if requested
     if (config.useLibMagic) {
@@ -538,9 +578,9 @@ Result<void> FileTypeDetector::initialize(const FileTypeDetectorConfig& config) 
 
     // Load built-in patterns
     if (config.useBuiltinPatterns) {
-        // Load built-in patterns into a fresh vector
-        pImpl->patterns = getDefaultPatterns();
-        // Debug: Loaded built-in file patterns
+        auto builtinPatterns = getDefaultPatterns();
+        std::lock_guard<std::mutex> lock_patterns(pImpl->patternsMutex);
+        pImpl->patterns = std::move(builtinPatterns);
 
         // Build classification maps from built-in patterns
         for (const auto& pattern : pImpl->patterns) {
@@ -563,12 +603,15 @@ Result<void> FileTypeDetector::initialize(const FileTypeDetectorConfig& config) 
     }
 
     // Always populate extension-based MIME mappings
-    for (const auto& [ext, mime] : getExtensionMimeMap()) {
-        const std::string normalizedMime = normalizeMimeType(mime);
-        if (pImpl->mimeToFileType.find(normalizedMime) == pImpl->mimeToFileType.end()) {
-            const std::string fileType = classifyMimeCategory(normalizedMime);
-            pImpl->mimeToFileType[normalizedMime] = fileType;
-            pImpl->mimeToIsBinary[normalizedMime] = (fileType != "text" && fileType != "code");
+    {
+        std::lock_guard<std::mutex> lock_patterns(pImpl->patternsMutex);
+        for (const auto& [ext, mime] : getExtensionMimeMap()) {
+            const std::string normalizedMime = normalizeMimeType(mime);
+            if (pImpl->mimeToFileType.find(normalizedMime) == pImpl->mimeToFileType.end()) {
+                const std::string fileType = classifyMimeCategory(normalizedMime);
+                pImpl->mimeToFileType[normalizedMime] = fileType;
+                pImpl->mimeToIsBinary[normalizedMime] = (fileType != "text" && fileType != "code");
+            }
         }
     }
 
@@ -671,7 +714,8 @@ std::filesystem::path FileTypeDetector::findMagicNumbersFile() {
 
     // Find the first existing file
     for (const auto& path : searchPaths) {
-        if (fs::exists(path) && fs::is_regular_file(path)) {
+        std::error_code ec;
+        if (fs::exists(path, ec) && !ec && fs::is_regular_file(path, ec) && !ec) {
             // Found magic_numbers.json at this path
             return path;
         }
@@ -686,9 +730,18 @@ Result<FileSignature> FileTypeDetector::detectFromBuffer(std::span<const std::by
         return Error{ErrorCode::InvalidArgument, "Empty buffer"};
     }
 
+    FileTypeDetectorConfig cfg;
+    {
+        std::lock_guard<std::mutex> lock(pImpl->configMutex);
+        cfg = pImpl->config;
+    }
+
+    std::string cacheKey;
+    const bool useCache = cfg.cacheResults && cfg.cacheSize > 0;
+
     // Check cache if enabled
-    if (pImpl->config.cacheResults) {
-        std::string cacheKey = bytesToHex(data, std::min(data.size(), size_t(32)));
+    if (useCache) {
+        cacheKey = makeBufferCacheKey(data);
 
         std::lock_guard<std::mutex> lock(pImpl->cacheMutex);
         auto it = pImpl->cache.find(cacheKey);
@@ -704,7 +757,7 @@ Result<FileSignature> FileTypeDetector::detectFromBuffer(std::span<const std::by
 
     // Try libmagic first if available
 #ifdef YAMS_HAS_LIBMAGIC
-    if (pImpl->config.useLibMagic && pImpl->magicCookie) {
+    if (cfg.useLibMagic) {
         auto magicResult = pImpl->detectWithLibMagic(data);
         if (magicResult) {
             // Generic ASCII text still needs our conservative content check: libmagic also
@@ -722,7 +775,7 @@ Result<FileSignature> FileTypeDetector::detectFromBuffer(std::span<const std::by
             if (!isGeneric) {
                 // Generic text is not stronger evidence than a known binary signature.
                 // In particular, libmagic can call an eight-byte PNG signature text/plain.
-                if (m == "text/plain" && pImpl->config.useBuiltinPatterns) {
+                if (m == "text/plain" && cfg.useBuiltinPatterns) {
                     auto patternResult = pImpl->detectWithPatterns(data);
                     if (patternResult && isBinaryMimeType(patternResult.value().mimeType)) {
                         result = patternResult.value();
@@ -739,7 +792,7 @@ Result<FileSignature> FileTypeDetector::detectFromBuffer(std::span<const std::by
 #endif
 
     // Try pattern matching if libmagic failed or not available
-    if (!detected && pImpl->config.useBuiltinPatterns) {
+    if (!detected && cfg.useBuiltinPatterns) {
         auto patternResult = pImpl->detectWithPatterns(data);
         if (patternResult) {
             result = patternResult.value();
@@ -758,12 +811,10 @@ Result<FileSignature> FileTypeDetector::detectFromBuffer(std::span<const std::by
     }
 
     // Cache result if enabled
-    if (pImpl->config.cacheResults && detected) {
-        std::string cacheKey = bytesToHex(data, std::min(data.size(), size_t(32)));
-
+    if (useCache && detected) {
         std::lock_guard<std::mutex> lock(pImpl->cacheMutex);
-        if (pImpl->cache.size() >= pImpl->config.cacheSize) {
-            // Simple LRU: remove first element
+        while (pImpl->cache.size() >= cfg.cacheSize && !pImpl->cache.empty()) {
+            // Simple eviction: remove first element
             pImpl->cache.erase(pImpl->cache.begin());
         }
         pImpl->cache[cacheKey] = result;
@@ -774,7 +825,8 @@ Result<FileSignature> FileTypeDetector::detectFromBuffer(std::span<const std::by
 }
 
 Result<FileSignature> FileTypeDetector::detectFromFile(const std::filesystem::path& path) {
-    if (!std::filesystem::exists(path)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) {
         return Error{ErrorCode::FileNotFound, "File not found: " + path.string()};
     }
 
@@ -784,9 +836,14 @@ Result<FileSignature> FileTypeDetector::detectFromFile(const std::filesystem::pa
         return Error{ErrorCode::PermissionDenied, "Cannot open file: " + path.string()};
     }
 
+    size_t maxBytesToRead = 0;
+    {
+        std::lock_guard<std::mutex> lock(pImpl->configMutex);
+        maxBytesToRead = pImpl->config.maxBytesToRead;
+    }
+
     const auto readLimit =
-        std::min(pImpl->config.maxBytesToRead,
-                 static_cast<size_t>(std::numeric_limits<std::streamsize>::max()));
+        std::min(maxBytesToRead, static_cast<size_t>(std::numeric_limits<std::streamsize>::max()));
     std::vector<std::byte> buffer(readLimit);
     file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
     size_t bytesRead = file.gcount();
@@ -835,7 +892,8 @@ Result<FileSignature> FileTypeDetector::detectFromFile(const std::filesystem::pa
 }
 
 Result<void> FileTypeDetector::loadPatternsFromFile(const std::filesystem::path& patternsFile) {
-    if (!std::filesystem::exists(patternsFile)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(patternsFile, ec) || ec) {
         return Error{ErrorCode::FileNotFound, "Patterns file not found: " + patternsFile.string()};
     }
 
@@ -844,12 +902,18 @@ Result<void> FileTypeDetector::loadPatternsFromFile(const std::filesystem::path&
         nlohmann::json j;
         file >> j;
 
-        std::lock_guard<std::mutex> lock(pImpl->patternsMutex);
-
+        std::vector<FilePattern> parsedPatterns;
+        std::vector<std::string> parsedMimes;
         for (const auto& item : j["patterns"]) {
+            const int64_t rawOffset = item.value("offset", int64_t{0});
+            if (rawOffset < 0) {
+                return Error{ErrorCode::InvalidArgument,
+                             "Invalid negative pattern offset in patterns file"};
+            }
+
             FilePattern pattern;
             pattern.patternHex = item["hex"];
-            pattern.offset = item.value("offset", 0);
+            pattern.offset = static_cast<size_t>(rawOffset);
             pattern.fileType = item["type"];
             pattern.mimeType = item.value("mime", "application/octet-stream");
             pattern.description = item.value("description", "");
@@ -859,17 +923,23 @@ Result<void> FileTypeDetector::loadPatternsFromFile(const std::filesystem::path&
             auto bytesResult = hexToBytes(pattern.patternHex);
             if (bytesResult) {
                 pattern.pattern = bytesResult.value();
-                pImpl->patterns.push_back(pattern);
+                parsedPatterns.push_back(std::move(pattern));
             }
+            if (!item.value("mime", "application/octet-stream").empty()) {
+                parsedMimes.push_back(item.value("mime", "application/octet-stream"));
+            }
+        }
 
-            // Build classification maps
-            if (!pattern.mimeType.empty()) {
-                const std::string normalizedMime = normalizeMimeType(pattern.mimeType);
-                pImpl->mimeToFileType[normalizedMime] = classifyMimeCategory(normalizedMime);
-                pImpl->mimeToIsBinary[normalizedMime] = !isStructuredTextMime(normalizedMime) &&
-                                                        normalizedMime.find("text/") != 0 &&
-                                                        !isCodeMime(normalizedMime);
-            }
+        std::lock_guard<std::mutex> lock(pImpl->patternsMutex);
+        for (auto& pattern : parsedPatterns) {
+            pImpl->patterns.push_back(std::move(pattern));
+        }
+        for (const auto& mime : parsedMimes) {
+            const std::string normalizedMime = normalizeMimeType(mime);
+            pImpl->mimeToFileType[normalizedMime] = classifyMimeCategory(normalizedMime);
+            pImpl->mimeToIsBinary[normalizedMime] = !isStructuredTextMime(normalizedMime) &&
+                                                    normalizedMime.find("text/") != 0 &&
+                                                    !isCodeMime(normalizedMime);
         }
 
         // Also add extension-based MIME types to maps
@@ -921,13 +991,7 @@ FileTypeDetector::CacheStats FileTypeDetector::getCacheStats() const {
 }
 
 std::string FileTypeDetector::getMimeTypeFromExtension(const std::string& extension) {
-    std::string ext = extension;
-    if (!ext.empty() && ext[0] != '.') {
-        ext = "." + ext;
-    }
-
-    // Convert to lowercase
-    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    const std::string ext = normalizeExtensionCopy(extension);
 
     const auto& mimeMap = getExtensionMimeMap();
     auto it = mimeMap.find(ext);
@@ -935,24 +999,13 @@ std::string FileTypeDetector::getMimeTypeFromExtension(const std::string& extens
 }
 
 bool FileTypeDetector::isTextMimeType(const std::string& mimeType) const {
-    const std::string normalizedMime = normalizeMimeType(mimeType);
-
-    // First check our loaded patterns
-    auto it = pImpl->mimeToIsBinary.find(normalizedMime);
-    if (it != pImpl->mimeToIsBinary.end()) {
-        return !it->second; // Return true if NOT binary
-    }
-
-    // Fall back to common text MIME types
-    if (normalizedMime.find("text/") == 0)
-        return true;
-
-    return isStructuredTextMime(normalizedMime) || normalizedMime == "application/javascript" ||
-           normalizedMime == "application/x-sh";
+    std::lock_guard<std::mutex> lock(pImpl->patternsMutex);
+    return pImpl->isTextMimeTypeLocked(mimeType);
 }
 
 bool FileTypeDetector::isBinaryMimeType(const std::string& mimeType) const {
-    return !isTextMimeType(mimeType);
+    std::lock_guard<std::mutex> lock(pImpl->patternsMutex);
+    return pImpl->isBinaryMimeTypeLocked(mimeType);
 }
 
 std::vector<std::string> FileTypeDetector::getTextExtensions() const {
@@ -1019,15 +1072,8 @@ std::vector<std::string> FileTypeDetector::getTextExtensions() const {
 }
 
 std::string FileTypeDetector::getFileTypeCategory(const std::string& mimeType) const {
-    const std::string normalizedMime = normalizeMimeType(mimeType);
-
-    // First check our loaded patterns
-    auto it = pImpl->mimeToFileType.find(normalizedMime);
-    if (it != pImpl->mimeToFileType.end()) {
-        return it->second;
-    }
-
-    return classifyMimeCategory(normalizedMime);
+    std::lock_guard<std::mutex> lock(pImpl->patternsMutex);
+    return pImpl->getFileTypeCategoryLocked(mimeType);
 }
 
 std::string FileTypeDetector::bytesToHex(std::span<const std::byte> data, size_t maxLength) {
@@ -1046,16 +1092,26 @@ Result<std::vector<std::byte>> FileTypeDetector::hexToBytes(const std::string& h
         return Error{ErrorCode::InvalidArgument, "Hex string must have even length"};
     }
 
+    auto decodeNibble = [](unsigned char c) noexcept -> int {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'a' && c <= 'f')
+            return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F')
+            return 10 + (c - 'A');
+        return -1;
+    };
+
     std::vector<std::byte> bytes;
     bytes.reserve(hex.length() / 2);
 
     for (size_t i = 0; i < hex.length(); i += 2) {
-        try {
-            int value = std::stoi(hex.substr(i, 2), nullptr, 16);
-            bytes.push_back(static_cast<std::byte>(value));
-        } catch (...) {
+        const int hi = decodeNibble(static_cast<unsigned char>(hex[i]));
+        const int lo = decodeNibble(static_cast<unsigned char>(hex[i + 1]));
+        if (hi < 0 || lo < 0) {
             return Error{ErrorCode::InvalidArgument, "Invalid hex string"};
         }
+        bytes.push_back(static_cast<std::byte>((hi << 4) | lo));
     }
 
     return bytes;
@@ -1183,13 +1239,14 @@ bool isBinaryData(std::span<const std::byte> data) {
     if (data.empty())
         return false;
 
+    const auto* rawBytes = reinterpret_cast<const unsigned char*>(data.data());
     size_t checkLength = std::min(data.size(), size_t(512));
     size_t nullBytes = 0;
     size_t controlChars = 0;
     size_t printableChars = 0;
 
     for (size_t i = 0; i < checkLength; ++i) {
-        unsigned char c = static_cast<unsigned char>(data[i]);
+        unsigned char c = rawBytes[i];
 
         if (c == 0) {
             nullBytes++;
@@ -1197,14 +1254,10 @@ bool isBinaryData(std::span<const std::byte> data) {
             controlChars++;
         } else if (c >= 32 && c < 127) {
             printableChars++;
-        } else if (c >= 0xC2 && c <= 0xF4) {
+        } else if (c >= 0x80) {
             // Count a well-formed UTF-8 sequence as printable text.
-            const size_t len = c <= 0xDF ? 2 : (c <= 0xEF ? 3 : 4);
-            size_t j = 1;
-            while (j < len && i + j < checkLength &&
-                   (static_cast<unsigned char>(data[i + j]) & 0xC0U) == 0x80U)
-                ++j;
-            if (j == len) {
+            const size_t len = yams::common::wellFormedUtf8Length(rawBytes, i, checkLength);
+            if (len > 0) {
                 printableChars += len;
                 i += len - 1;
             }

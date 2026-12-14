@@ -246,3 +246,45 @@ TEST_CASE_METHOD(ZstandardCompressorFixture,
     auto tooSmall = compressor_->decompress(frame, data.size() - 1);
     CHECK_FALSE(tooSmall.has_value());
 }
+
+TEST_CASE_METHOD(
+    ZstandardCompressorFixture,
+    "ZstandardCompressor - Streaming frame with >4x ratio succeeds when expectedSize=0",
+    "[compression][zstd][catch2]") {
+    // Highly compressible payload (>4x ratio) encoded via streaming API (unknown content size)
+    std::vector<std::byte> data(64 * 1024, std::byte{'q'});
+    std::vector<std::byte> frame(ZSTD_compressBound(data.size()));
+    ZSTD_CCtx* cctx = ZSTD_createCCtx();
+    REQUIRE(cctx != nullptr);
+    ZSTD_inBuffer in{data.data(), data.size(), 0};
+    ZSTD_outBuffer out{frame.data(), frame.size(), 0};
+    REQUIRE_FALSE(ZSTD_isError(ZSTD_compressStream2(cctx, &out, &in, ZSTD_e_continue)));
+    ZSTD_inBuffer none{nullptr, 0, 0};
+    const size_t left = ZSTD_compressStream2(cctx, &out, &none, ZSTD_e_end);
+    ZSTD_freeCCtx(cctx);
+    REQUIRE(left == 0);
+    frame.resize(out.pos);
+    REQUIRE(frame.size() * 4 < data.size());
+    REQUIRE(ZSTD_getFrameContentSize(frame.data(), frame.size()) == ZSTD_CONTENTSIZE_UNKNOWN);
+
+    auto decoded = compressor_->decompress(frame, 0);
+    REQUIRE(decoded.has_value());
+    CHECK(decoded.value() == data);
+}
+
+TEST_CASE_METHOD(ZstandardCompressorFixture,
+                 "ZstandardCompressor - Forged 16 GiB frame header is rejected without OOM",
+                 "[compression][zstd][catch2]") {
+    constexpr uint64_t kSixteenGiB = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    std::vector<std::byte> forgedZstd = {
+        std::byte{0x28}, std::byte{0xB5}, std::byte{0x2F}, std::byte{0xFD},
+        std::byte{0xE0}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
+        std::byte{0x00}, std::byte{0x04}, std::byte{0x00}, std::byte{0x00},
+        std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
+    };
+    REQUIRE(ZSTD_getFrameContentSize(forgedZstd.data(), forgedZstd.size()) == kSixteenGiB);
+
+    // Both with expectedSize == 0 and with matching forged expectedSize == 16 GiB
+    CHECK_FALSE(compressor_->decompress(forgedZstd, 0).has_value());
+    CHECK_FALSE(compressor_->decompress(forgedZstd, static_cast<size_t>(kSixteenGiB)).has_value());
+}

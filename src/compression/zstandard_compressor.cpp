@@ -1,11 +1,15 @@
 #include "zstandard_compressor.h"
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <span>
 #include <vector>
 #include <yams/profiling.h>
@@ -48,6 +52,7 @@ public:
 
     [[nodiscard]] Result<CompressionResult> compress(std::span<const std::byte> data,
                                                      uint8_t level) {
+        std::lock_guard<std::mutex> lock(cctxMutex_);
         if (!cctx) {
             return Error{ErrorCode::InvalidState, "Compression context not initialized"};
         }
@@ -65,7 +70,14 @@ public:
 
         // Get maximum compressed size
         const size_t maxSize = ZSTD_compressBound(data.size());
-        std::vector<std::byte> compressed(maxSize);
+        std::vector<std::byte> compressed;
+        try {
+            compressed.resize(maxSize);
+        } catch (const std::bad_alloc&) {
+            return Error{
+                ErrorCode::ResourceExhausted,
+                fmt::format("Failed to allocate {} bytes for Zstandard compression", maxSize)};
+        }
 
         auto start = std::chrono::steady_clock::now();
 
@@ -111,39 +123,46 @@ public:
         return compResult;
     }
 
-    [[nodiscard]] Result<std::vector<std::byte>> decompressBounded(std::span<const std::byte> data,
-                                                                   size_t maxSize) {
-        if (const size_t reset = ZSTD_DCtx_reset(dctx.get(), ZSTD_reset_session_only);
-            ZSTD_isError(reset)) {
-            return makeZstdError("ZSTD_DCtx_reset", reset);
-        }
-        std::vector<std::byte> out;
-        std::vector<std::byte> chunk(ZSTD_DStreamOutSize());
-        ZSTD_inBuffer in{data.data(), data.size(), 0};
-        while (true) {
-            ZSTD_outBuffer ob{chunk.data(), chunk.size(), 0};
-            const size_t remaining = ZSTD_decompressStream(dctx.get(), &ob, &in);
-            if (ZSTD_isError(remaining)) {
-                return makeZstdError("ZSTD_decompressStream", remaining);
+    [[nodiscard]] Result<std::vector<std::byte>>
+    decompressBoundedLocked(std::span<const std::byte> data, size_t maxSize) {
+        try {
+            if (const size_t reset = ZSTD_DCtx_reset(dctx.get(), ZSTD_reset_session_only);
+                ZSTD_isError(reset)) {
+                return makeZstdError("ZSTD_DCtx_reset", reset);
             }
-            if (ob.pos > maxSize - out.size()) {
-                return Error{ErrorCode::InvalidData,
-                             fmt::format("Zstandard data decompresses beyond the expected {} bytes",
-                                         maxSize)};
+            std::vector<std::byte> out;
+            std::vector<std::byte> chunk(ZSTD_DStreamOutSize());
+            ZSTD_inBuffer in{data.data(), data.size(), 0};
+            while (true) {
+                ZSTD_outBuffer ob{chunk.data(), chunk.size(), 0};
+                const size_t remaining = ZSTD_decompressStream(dctx.get(), &ob, &in);
+                if (ZSTD_isError(remaining)) {
+                    return makeZstdError("ZSTD_decompressStream", remaining);
+                }
+                if (ob.pos > maxSize - out.size()) {
+                    return Error{
+                        ErrorCode::InvalidData,
+                        fmt::format("Zstandard data decompresses beyond the allowed {} bytes",
+                                    maxSize)};
+                }
+                out.insert(out.end(), chunk.begin(),
+                           chunk.begin() + static_cast<std::ptrdiff_t>(ob.pos));
+                if (remaining == 0) {
+                    return out;
+                }
+                if (in.pos == in.size && ob.pos == 0) {
+                    return Error{ErrorCode::InvalidData, "Truncated Zstandard frame"};
+                }
             }
-            out.insert(out.end(), chunk.begin(),
-                       chunk.begin() + static_cast<std::ptrdiff_t>(ob.pos));
-            if (remaining == 0) {
-                return out;
-            }
-            if (in.pos == in.size && ob.pos == 0) {
-                return Error{ErrorCode::InvalidData, "Truncated Zstandard frame"};
-            }
+        } catch (const std::bad_alloc&) {
+            return Error{ErrorCode::ResourceExhausted,
+                         "Out of memory during bounded Zstandard decompression"};
         }
     }
 
     [[nodiscard]] Result<std::vector<std::byte>> decompress(std::span<const std::byte> data,
                                                             size_t expectedSize) {
+        std::lock_guard<std::mutex> lock(dctxMutex_);
         if (!dctx) {
             return Error{ErrorCode::InvalidState, "Decompression context not initialized"};
         }
@@ -162,32 +181,40 @@ public:
                                      "frame content size {}",
                                      expectedSize, frameSize)};
         }
-        size_t decompressedSize = expectedSize;
-        if (decompressedSize == 0) {
-            // Start with a reasonable guess when the frame does not record its size.
-            decompressedSize = frameSizeKnown ? static_cast<size_t>(frameSize) : data.size() * 4;
-        }
 
-        // Sanity checks: prevent absurd allocations from corrupted frame headers
-        // Only apply ratio check when size comes from frame header (expectedSize was 0)
-        // because valid highly-compressible data can have extreme ratios (e.g., zeros)
-        constexpr size_t kMaxAbsoluteSize = 16ULL * 1024 * 1024 * 1024; // 16GB max
-        if (decompressedSize > kMaxAbsoluteSize) {
+        constexpr size_t kMaxAbsoluteSize = 16ULL * 1024 * 1024 * 1024; // 16 GiB explicit cap
+        constexpr size_t kMaxDefaultSize = 256ULL * 1024 * 1024;        // 256 MiB untrusted cap
+        constexpr size_t kMaxUpfrontAlloc = 16ULL * 1024 * 1024;        // 16 MiB upfront cap
+        constexpr size_t kMaxUpfrontRatio = 8;
+        constexpr size_t kMaxCompressionRatio = 1000;
+
+        if (expectedSize > kMaxAbsoluteSize) {
             return Error{ErrorCode::InvalidData,
                          fmt::format("Reported decompressed size {} exceeds maximum allowed ({})",
-                                     decompressedSize, kMaxAbsoluteSize)};
+                                     expectedSize, kMaxAbsoluteSize)};
         }
 
-        // The frame does not record its size (streaming compressor): decode incrementally so the
-        // buffer grows with real output, and fail once it passes the caller's expected size.
-        if (expectedSize != 0 && !frameSizeKnown) {
-            return decompressBounded(data, expectedSize);
+        // Unknown-size (streaming) frames: always decode incrementally so output grows only with
+        // real decompressed bytes, capped by expectedSize or the safe default ceiling.
+        if (!frameSizeKnown) {
+            const size_t maxAllowed = expectedSize != 0 ? expectedSize : kMaxDefaultSize;
+            return decompressBoundedLocked(data, maxAllowed);
         }
 
-        // Ratio check only when parsing size from frame header (not caller-provided)
+        const size_t maxAllowed = expectedSize != 0 ? expectedSize : kMaxDefaultSize;
+        if (frameSize > maxAllowed) {
+            return Error{ErrorCode::InvalidData,
+                         fmt::format("Reported decompressed size {} exceeds maximum allowed ({})",
+                                     frameSize, maxAllowed)};
+        }
+
+        const size_t decompressedSize = static_cast<size_t>(frameSize);
+
+        // Ratio check when size comes only from the frame header (not caller-provided)
         if (expectedSize == 0) {
-            constexpr size_t kMaxCompressionRatio = 1000;
-            const size_t maxByRatio = data.size() * kMaxCompressionRatio;
+            const size_t maxByRatio = (data.size() <= maxAllowed / kMaxCompressionRatio)
+                                          ? data.size() * kMaxCompressionRatio
+                                          : maxAllowed;
             if (decompressedSize > maxByRatio) {
                 return Error{ErrorCode::InvalidData,
                              fmt::format("Frame header claims {} bytes but compressed data is only "
@@ -197,7 +224,24 @@ public:
             }
         }
 
-        std::vector<std::byte> decompressed(decompressedSize);
+        // Never pre-allocate untrusted frameSize/expectedSize above a bounded upfront cap before
+        // verifying decompression; route larger or high-ratio claims through streaming decode.
+        const size_t byUpfrontRatio = (data.size() <= kMaxUpfrontAlloc / kMaxUpfrontRatio)
+                                          ? data.size() * kMaxUpfrontRatio
+                                          : kMaxUpfrontAlloc;
+        const size_t upfrontCap = std::min(maxAllowed, std::max<size_t>(byUpfrontRatio, 4096));
+        if (decompressedSize > upfrontCap) {
+            return decompressBoundedLocked(data, decompressedSize);
+        }
+
+        std::vector<std::byte> decompressed;
+        try {
+            decompressed.resize(decompressedSize);
+        } catch (const std::bad_alloc&) {
+            return Error{ErrorCode::ResourceExhausted,
+                         fmt::format("Failed to allocate {} bytes for Zstandard decompression",
+                                     decompressedSize)};
+        }
 
         const bool debugLog = spdlog::should_log(spdlog::level::debug);
         const auto start =
@@ -225,6 +269,8 @@ public:
     }
 
     // Thread-safe context management
+    std::mutex cctxMutex_;
+    std::mutex dctxMutex_;
     std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> cctx{nullptr, &ZSTD_freeCCtx};
     std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx{nullptr, &ZSTD_freeDCtx};
 
@@ -297,9 +343,18 @@ public:
         size_t remaining = 0;
 
         do {
+            const size_t prevInPos = inBuf.pos;
+            const size_t prevOutPos = outBuf.pos;
             remaining = ZSTD_compressStream2(cstream.get(), &outBuf, &inBuf, mode);
             if (ZSTD_isError(remaining)) {
                 return makeZstdError("ZSTD_compressStream2", remaining);
+            }
+            const bool moreWork = (mode == ZSTD_e_end && remaining > 0) ||
+                                  (mode == ZSTD_e_continue && inBuf.pos < inBuf.size);
+            if (moreWork && (outBuf.pos == outBuf.size ||
+                             (inBuf.pos == prevInPos && outBuf.pos == prevOutPos))) {
+                return Error{ErrorCode::CompressionError,
+                             "Output buffer too small for Zstandard streaming compression"};
             }
         } while ((mode == ZSTD_e_end && remaining > 0) ||
                  (mode == ZSTD_e_continue && inBuf.pos < inBuf.size));
