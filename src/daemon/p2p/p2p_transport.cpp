@@ -3,7 +3,6 @@
 
 #define YAMS_DAEMON_TEST_HOOKS_IMPL 1
 #include <yams/core/thread_name.h>
-#include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/p2p/p2p_transport.h>
 #include <yams/profiling.h>
 #undef YAMS_DAEMON_TEST_HOOKS_IMPL
@@ -931,9 +930,7 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 continue;
             }
-            if (ResourceGovernor::instance().getPressureLevel() >=
-                    ResourcePressureLevel::Emergency ||
-                !ResourceGovernor::instance().canAdmitWork()) {
+            if (!admitP2pWork(options.canAdmitWork)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 continue;
             }

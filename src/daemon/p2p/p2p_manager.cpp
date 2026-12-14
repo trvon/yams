@@ -3,7 +3,6 @@
 
 #define YAMS_DAEMON_TEST_HOOKS_IMPL 1
 // pi-lens-ignore: fatal error
-#include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/p2p/p2p_manager.h>
 #include <yams/profiling.h>
 #undef YAMS_DAEMON_TEST_HOOKS_IMPL
@@ -321,7 +320,8 @@ class P2pManager::Impl {
 public:
     Impl(P2pManagerOptions options, memory_sync::MemorySyncService& service,
          std::unique_ptr<PeerRegistry> registry)
-        : options_(std::move(options)), service_(service), registry_(std::move(registry)) {}
+        : options_(std::move(options)), service_(service), registry_(std::move(registry)),
+          onDeviceOnly_(options_.onDeviceOnly) {}
 
     ~Impl() { stop(); }
 
@@ -343,40 +343,44 @@ public:
         if (started_) {
             return Result<void>();
         }
-        auto identity = TlsIdentity::fromPrivateKeyPem(options_.nodeId, options_.privateKeyPem);
-        if (!identity) {
-            return identity.error();
-        }
-        auto known = registry_->listPeers();
-        if (!known) {
-            return known.error();
-        }
-        std::vector<std::string> allowedPins;
-        allowedPins.reserve(known.value().size());
-        for (const auto& peer : known.value()) {
-            allowedPins.push_back(peer.spkiPin);
-        }
-        listener_ = std::make_unique<P2pListener>(
-            P2pListener::Options{.host = options_.listenHost,
-                                 .port = options_.listenPort,
-                                 .identity = std::move(identity.value()),
-                                 .allowedPeerPins = std::move(allowedPins),
-                                 // Unknown certificates reach the application handshake only under
-                                 // the explicit legacy first-contact compatibility policy.
-                                 .allowUnpinnedPeers = options_.allowFirstContact,
-                                 .handshakeTimeout = options_.timeout,
-                                 .sessionTimeout = options_.sessionTimeout,
-                                 .maxConcurrentHandshakes = 32,
-                                 .maxConcurrentSessions = 16,
-                                 .onRejected = [this](const Error& error) {
-                                     recordInboundFailure("transport", error.message);
-                                 }});
-        listener_->setHandler(
-            [this](P2pConnection connection) { handleInbound(std::move(connection)); });
-        auto listening = listener_->start();
-        if (!listening) {
-            listener_.reset();
-            return listening.error();
+        if (!isClientOnly()) {
+            auto identity = TlsIdentity::fromPrivateKeyPem(options_.nodeId, options_.privateKeyPem);
+            if (!identity) {
+                return identity.error();
+            }
+            auto known = registry_->listPeers();
+            if (!known) {
+                return known.error();
+            }
+            std::vector<std::string> allowedPins;
+            allowedPins.reserve(known.value().size());
+            for (const auto& peer : known.value()) {
+                allowedPins.push_back(peer.spkiPin);
+            }
+            listener_ = std::make_unique<P2pListener>(P2pListener::Options{
+                .host = options_.listenHost,
+                .port = options_.listenPort,
+                .identity = std::move(identity.value()),
+                .allowedPeerPins = std::move(allowedPins),
+                // Unknown certificates reach the application handshake only under
+                // the explicit legacy first-contact compatibility policy.
+                .allowUnpinnedPeers = options_.allowFirstContact,
+                .handshakeTimeout = options_.timeout,
+                .sessionTimeout = options_.sessionTimeout,
+                .maxConcurrentHandshakes = 32,
+                .maxConcurrentSessions = 16,
+                .onRejected =
+                    [this](const Error& error) {
+                        recordInboundFailure("transport", error.message);
+                    },
+                .canAdmitWork = options_.canAdmitInbound});
+            listener_->setHandler(
+                [this](P2pConnection connection) { handleInbound(std::move(connection)); });
+            auto listening = listener_->start();
+            if (!listening) {
+                listener_.reset();
+                return listening.error();
+            }
         }
         stopRequested_ = false;
         started_ = true;
@@ -411,11 +415,57 @@ public:
     }
 
     Result<P2pSyncResult> connect(std::string_view connectionString) {
+        if (auto allowed = checkOutboundAllowed(); !allowed) {
+            return allowed.error();
+        }
         auto spec = parseP2pConnectionString(connectionString);
         if (!spec) {
             return spec.error();
         }
         return connectAndRecord(spec.value(), std::nullopt, std::nullopt);
+    }
+
+    Result<P2pSyncResult> syncWithPeerOnce(std::string_view connectionString) {
+        return connect(connectionString);
+    }
+
+    Result<std::vector<P2pSyncResult>> syncAllPeersOnce() {
+        if (auto allowed = checkOutboundAllowed(); !allowed) {
+            return allowed.error();
+        }
+        auto records = registry_->listPeers();
+        if (!records) {
+            return records.error();
+        }
+        std::vector<P2pSyncResult> results;
+        std::optional<Error> lastError;
+        for (const auto& peer : records.value()) {
+            if (!peer.remembered || peer.endpoint.empty()) {
+                continue;
+            }
+            if (auto allowed = checkOutboundAllowed(); !allowed) {
+                if (!results.empty()) {
+                    return results;
+                }
+                return allowed.error();
+            }
+            auto spec = parseP2pConnectionString(peer.endpoint);
+            if (!spec) {
+                lastError = spec.error();
+                continue;
+            }
+            spec.value().remember = true;
+            auto synced = connectAndRecord(spec.value(), peer.nodeId, peer.spkiPin);
+            if (synced) {
+                results.push_back(std::move(synced.value()));
+            } else {
+                lastError = synced.error();
+            }
+        }
+        if (results.empty() && lastError.has_value()) {
+            return *lastError;
+        }
+        return results;
     }
 
     Result<void> disconnect(std::string_view nodeId) {
@@ -475,12 +525,46 @@ public:
 
     bool started() const noexcept { return started_.load(); }
 
+    bool isListening() const noexcept {
+        std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
+        return listener_ != nullptr && listener_->started();
+    }
+
     std::uint16_t boundPort() const noexcept {
         std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
         return listener_ ? listener_->boundPort() : 0;
     }
 
+    P2pRoleMode roleMode() const noexcept { return options_.roleMode; }
+
+    bool onDeviceOnly() const noexcept { return onDeviceOnly_.load(std::memory_order_acquire); }
+
+    void setOnDeviceOnly(bool enabled) noexcept {
+        onDeviceOnly_.store(enabled, std::memory_order_release);
+    }
+
 private:
+    bool isClientOnly() const noexcept {
+        return options_.clientOnly || options_.roleMode == P2pRoleMode::ClientOnly;
+    }
+
+    Result<void> checkOutboundAllowed() const {
+        if (onDeviceOnly_.load(std::memory_order_acquire)) {
+            return Error{ErrorCode::PermissionDenied,
+                         "P2P outbound sync is disabled in on-device-only mode"};
+        }
+        if (stopRequested_.load(std::memory_order_acquire)) {
+            return Error{ErrorCode::OperationCancelled, "P2P manager is stopping"};
+        }
+        if (options_.isCancelled && options_.isCancelled()) {
+            return Error{ErrorCode::OperationCancelled, "P2P outbound sync cancelled"};
+        }
+        if (!admitP2pWork(options_.canAdmitWork)) {
+            return Error{ErrorCode::ResourceExhausted,
+                         "P2P outbound sync deferred by admission policy"};
+        }
+        return {};
+    }
     PeerHandshakeConfig handshakeConfig() const {
         return makeHandshakeConfig(service_, options_.nodeId, options_.corpusId,
                                    options_.corpusEpoch, options_.allowFirstContact,
@@ -494,6 +578,9 @@ private:
     Result<P2pSyncResult> connectSpec(const P2pConnectionSpec& spec,
                                       const std::optional<std::string>& expectedNode,
                                       const std::optional<std::string>& expectedPin) {
+        if (auto allowed = checkOutboundAllowed(); !allowed) {
+            return allowed.error();
+        }
         if (spec.corpusId && *spec.corpusId != options_.corpusId) {
             return Error{ErrorCode::InvalidArgument, "P2P connection corpus differs from daemon"};
         }
@@ -624,11 +711,11 @@ private:
                 invokeReconnectLoopHook();
 #endif
                 YAMS_ZONE_SCOPED_N("p2p.reconnect.cycle");
-                const auto& governor = ResourceGovernor::instance();
-                if (governor.getPressureLevel() >= ResourcePressureLevel::Critical ||
-                    !governor.canAdmitWork()) {
-                    spdlog::debug("[p2p] deferring reconnect cycle under {} pressure",
-                                  pressureLevelName(governor.getPressureLevel()));
+                if (onDeviceOnly_.load(std::memory_order_acquire) ||
+                    (options_.isCancelled && options_.isCancelled()) ||
+                    !admitP2pWork(options_.canAdmitWork)) {
+                    spdlog::debug("[p2p] deferring reconnect cycle (on_device_only={})",
+                                  onDeviceOnly_.load(std::memory_order_acquire));
                     waitLock.lock();
                     continue;
                 }
@@ -691,10 +778,16 @@ private:
     std::thread reconnectThread_;
     std::atomic<bool> started_{false};
     std::atomic<bool> stopRequested_{false};
+    std::atomic<bool> onDeviceOnly_{false};
 };
 
 Result<std::unique_ptr<P2pManager>> P2pManager::create(P2pManagerOptions options,
                                                        memory_sync::MemorySyncService& service) {
+    if (options.clientOnly) {
+        options.roleMode = P2pRoleMode::ClientOnly;
+    } else if (options.roleMode == P2pRoleMode::ClientOnly) {
+        options.clientOnly = true;
+    }
     if (options.nodeId.empty() || !memory_sync::isCanonicalCorpusId(options.corpusId) ||
         options.corpusEpoch == 0 || options.privateKeyPem.empty() || options.databasePath.empty() ||
         options.reconnectInterval <= std::chrono::milliseconds::zero() ||
@@ -733,11 +826,29 @@ void P2pManager::stop() noexcept {
 bool P2pManager::started() const noexcept {
     return impl_->started();
 }
+bool P2pManager::isListening() const noexcept {
+    return impl_->isListening();
+}
 std::uint16_t P2pManager::boundPort() const noexcept {
     return impl_->boundPort();
 }
+P2pRoleMode P2pManager::roleMode() const noexcept {
+    return impl_->roleMode();
+}
+bool P2pManager::onDeviceOnly() const noexcept {
+    return impl_->onDeviceOnly();
+}
+void P2pManager::setOnDeviceOnly(bool enabled) noexcept {
+    impl_->setOnDeviceOnly(enabled);
+}
 Result<P2pSyncResult> P2pManager::connect(std::string_view connectionString) {
     return impl_->connect(connectionString);
+}
+Result<P2pSyncResult> P2pManager::syncWithPeerOnce(std::string_view connectionString) {
+    return impl_->syncWithPeerOnce(connectionString);
+}
+Result<std::vector<P2pSyncResult>> P2pManager::syncAllPeersOnce() {
+    return impl_->syncAllPeersOnce();
 }
 Result<void> P2pManager::disconnect(std::string_view nodeId) {
     return impl_->disconnect(nodeId);

@@ -4,6 +4,7 @@
 
 #include <yams/core/types.h>
 #include <yams/daemon/components/test_hooks.h>
+#include <yams/daemon/p2p/p2p_admission.h>
 
 #include <chrono>
 #include <cstdint>
@@ -148,6 +149,9 @@ public:
         /// Called on the session thread when a connection is refused before the handler runs
         /// (TLS failure, pin not allowed, capacity). Must not block; exceptions are contained.
         std::function<void(const Error&)> onRejected{};
+        /// Optional admission callback checked before accepting new inbound connections.
+        /// Unset defaults to allow-all.
+        P2pAdmissionCallback canAdmitWork{};
     };
 
     using SessionHandler = std::function<void(P2pConnection channel)>;

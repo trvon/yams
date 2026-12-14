@@ -6,6 +6,7 @@
 #include <yams/core/types.h>
 // pi-lens-ignore: fatal error
 #include <yams/daemon/components/test_hooks.h>
+#include <yams/daemon/p2p/p2p_admission.h>
 #include <yams/daemon/p2p/peer_registry.h>
 
 #include <chrono>
@@ -25,6 +26,11 @@ class MemorySyncService;
 namespace yams::daemon::p2p {
 
 constexpr auto kP2pMaxReconnectInterval = std::chrono::minutes(5);
+
+enum class P2pRoleMode : std::uint8_t {
+    Hub = 0,        ///< Binds a listener for inbound peers and initiates outbound reconnects.
+    ClientOnly = 1, ///< Never binds a listening socket; outbound sync only.
+};
 
 struct P2pConnectionSpec {
     std::string host;
@@ -54,6 +60,17 @@ struct P2pManagerOptions {
     std::chrono::milliseconds reconnectInterval{std::chrono::seconds(5)};
     std::chrono::milliseconds timeout{std::chrono::seconds(10)};
     std::chrono::milliseconds sessionTimeout{std::chrono::seconds(30)};
+    P2pRoleMode roleMode{P2pRoleMode::Hub};
+    bool clientOnly{false};   ///< Convenience alias; true forces P2pRoleMode::ClientOnly.
+    bool onDeviceOnly{false}; ///< Hard-blocks all outbound connections when true.
+    /// Optional admission gate checked before outbound reconnect/sync work.
+    /// Unset defaults to allow-all.
+    P2pAdmissionCallback canAdmitWork{};
+    /// Optional admission gate forwarded to the inbound P2pListener (Hub mode only).
+    /// Unset defaults to allow-all.
+    P2pAdmissionCallback canAdmitInbound{};
+    /// Optional cancellation check invoked before opening any outbound socket.
+    std::function<bool()> isCancelled{};
 };
 
 struct P2pLocalIdentity {
@@ -100,9 +117,15 @@ public:
     Result<void> start();
     void stop() noexcept;
     [[nodiscard]] bool started() const noexcept;
+    [[nodiscard]] bool isListening() const noexcept;
     [[nodiscard]] std::uint16_t boundPort() const noexcept;
+    [[nodiscard]] P2pRoleMode roleMode() const noexcept;
+    [[nodiscard]] bool onDeviceOnly() const noexcept;
+    void setOnDeviceOnly(bool enabled) noexcept;
 
     Result<P2pSyncResult> connect(std::string_view connectionString);
+    Result<P2pSyncResult> syncWithPeerOnce(std::string_view connectionString);
+    Result<std::vector<P2pSyncResult>> syncAllPeersOnce();
     Result<void> disconnect(std::string_view nodeId);
     Result<void> enrollPeer(std::string_view nodeId, std::string_view spkiPin);
     Result<void> forget(std::string_view nodeId);

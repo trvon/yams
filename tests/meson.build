@@ -758,6 +758,23 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
+    'name': 'p2p_client_only',
+    'sources': files('unit/p2p/p2p_client_only_catch2_test.cpp'),
+    'deps': [
+      dependency('yams_p2p'),
+      dependency('yams_memory_sync'),
+      dependency('yams_storage_engine'),
+      dependency('yams_core'),
+      dependency('yams_crypto'),
+      dependency('spdlog'),
+      dependency('threads'),
+    ],
+    'suite': ['catch2', 'unit', 'p2p', 'network', 'sqlite'],
+    'timeout': 60,
+    'is_parallel': false,
+  }]
+
+  catch2_test_table += [{
     'name': 'admission_policy',
     'sources': files('unit/daemon/admission_policy_catch2_test.cpp'),
     'deps': test_deps,
