@@ -141,6 +141,11 @@ TEST_CASE("mintSignedInviteToken signs verifiable yams-invite-v1 tokens and roun
         std::ofstream out(keyPath, std::ios::binary);
         out << generateTestEd25519PrivateKeyPem();
     }
+#ifndef _WIN32
+    std::filesystem::permissions(
+        keyPath, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+        std::filesystem::perm_options::replace);
+#endif
     {
         nlohmann::json manifest = {
             {"schema_version", 1},

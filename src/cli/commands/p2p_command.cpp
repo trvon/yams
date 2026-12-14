@@ -774,6 +774,30 @@ private:
             return parsed.error();
         }
         const auto& uri = parsed.value();
+        if (!uri.inviteToken.empty()) {
+            auto parsedToken = memory_sync::SyncInviteToken::fromTokenString(uri.inviteToken);
+            if (!parsedToken) {
+                return Error{ErrorCode::InvalidArgument,
+                             "invalid signed invite token in pairing URI: " +
+                                 parsedToken.error().message};
+            }
+            const auto& token = parsedToken.value();
+            if (!token.verifySignature()) {
+                return Error{ErrorCode::Unauthorized,
+                             "signed invite token failed Ed25519 signature verification"};
+            }
+            const auto nowUnixSec = std::chrono::duration_cast<std::chrono::seconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count();
+            if (token.isExpired(nowUnixSec)) {
+                return Error{ErrorCode::Timeout, "signed invite token has expired"};
+            }
+            if (token.corpusId != uri.ring || token.epoch != uri.epoch ||
+                token.inviterNodeId != uri.nodeId || token.role != uri.role) {
+                return Error{ErrorCode::InvalidArgument,
+                             "signed invite token claims do not match pairing URI"};
+            }
+        }
         if (uri.role == memory_sync::SyncRole::Reader) {
             return Error{ErrorCode::NotSupported,
                          "reader-scoped pairing URIs are not yet supported until daemon-enforced "
