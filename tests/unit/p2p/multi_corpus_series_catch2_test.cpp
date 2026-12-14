@@ -11,6 +11,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "../../common/test_helpers_catch2.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -762,23 +764,7 @@ TEST_CASE("resolveSeriesHeads applies deterministic LWW tie-breaking in Personal
 
 TEST_CASE("P2pManager delegates multi-corpus routing and tombstone policy to MultiCorpusRouter",
           "[p2p][multi_corpus_router][p2p_manager]") {
-    struct ScopedTempDir {
-        std::filesystem::path path;
-        ScopedTempDir() {
-            std::random_device rd;
-            const auto suffix =
-                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
-                std::to_string(rd());
-            path = std::filesystem::temp_directory_path() / ("yams-p2p-mc-" + suffix);
-            std::filesystem::create_directories(path);
-        }
-        ~ScopedTempDir() {
-            std::error_code ec;
-            std::filesystem::remove_all(path, ec);
-        }
-    };
-
-    ScopedTempDir tmp;
+    yams::test::TempDirGuard tmp("yams-p2p-mc-");
     auto keyRes = memory_sync::generateWriterKeyPair();
     REQUIRE(keyRes.has_value());
     const auto& kp = keyRes.value();
@@ -799,7 +785,7 @@ TEST_CASE("P2pManager delegates multi-corpus routing and tombstone policy to Mul
 
     storage::BackendConfig backendCfg;
     backendCfg.type = "filesystem";
-    backendCfg.localPath = tmp.path / "op_store";
+    backendCfg.localPath = tmp.path() / "op_store";
     auto fsBackend = std::make_unique<storage::FilesystemBackend>();
     REQUIRE(fsBackend->initialize(backendCfg).has_value());
 
@@ -816,7 +802,7 @@ TEST_CASE("P2pManager delegates multi-corpus routing and tombstone policy to Mul
         legacyOpts.corpusId = corpusId;
         legacyOpts.corpusEpoch = epoch;
         legacyOpts.privateKeyPem = kp.privateKeyPem;
-        legacyOpts.databasePath = tmp.path / "legacy_peers.db";
+        legacyOpts.databasePath = tmp.path() / "legacy_peers.db";
         legacyOpts.roleMode = P2pRoleMode::ClientOnly;
 
         auto mgrRes = P2pManager::create(std::move(legacyOpts), syncService);
@@ -875,7 +861,7 @@ TEST_CASE("P2pManager delegates multi-corpus routing and tombstone policy to Mul
     mcOpts.corpusId = corpusId;
     mcOpts.corpusEpoch = epoch;
     mcOpts.privateKeyPem = kp.privateKeyPem;
-    mcOpts.databasePath = tmp.path / "mc_peers.db";
+    mcOpts.databasePath = tmp.path() / "mc_peers.db";
     mcOpts.roleMode = P2pRoleMode::ClientOnly;
     mcOpts.multiCorpusRouter = router;
 

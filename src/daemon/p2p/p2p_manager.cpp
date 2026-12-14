@@ -402,7 +402,10 @@ public:
         if (!started_ && !listener_ && !reconnectThread_.joinable()) {
             return;
         }
-        stopRequested_ = true;
+        {
+            std::lock_guard<std::mutex> waitLock(reconnectMutex_);
+            stopRequested_ = true;
+        }
         reconnectCv_.notify_all();
         if (listener_) {
             listener_->stop();

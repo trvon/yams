@@ -851,18 +851,27 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
-    'name': 'daemon_protocol',
+    'name': 'daemon_protocol_framing',
     'sources': files(
       'unit/daemon/daemon_protocol_test.cpp',
       'unit/daemon/frame_reader_catch2_test.cpp',
       'unit/daemon/dispatch_response_mapper_catch2_test.cpp',
-      'unit/daemon/request_handler_admission_reuse_catch2_test.cpp',
-      'unit/daemon/request_handler_repair_cancel_catch2_test.cpp',
-      'unit/daemon/request_handler_status_unary_catch2_test.cpp',
       'unit/daemon/proto_serializer_catch2_test.cpp',
     ),
     # proto_serializer_catch2_test builds a descriptor pool directly.
     'deps': test_deps + [protobuf_dep],
+    'suite': ['catch2', 'unit', 'daemon', 'protocol'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
+    'name': 'daemon_protocol_handlers',
+    'sources': files(
+      'unit/daemon/request_handler_admission_reuse_catch2_test.cpp',
+      'unit/daemon/request_handler_repair_cancel_catch2_test.cpp',
+      'unit/daemon/request_handler_status_unary_catch2_test.cpp',
+    ),
+    'deps': test_deps,
     'suite': ['catch2', 'unit', 'daemon', 'protocol', 'concurrency'],
     'timeout': 60,
     'is_parallel': false,
@@ -909,12 +918,21 @@ if catch2_dep.found()
 #Daemon component submodule tests(CheckpointManager, ConfigResolver, etc.)
 #Migrated from GTest as part of yams - 3s4 / yams - zns
   catch2_test_table += [{
-    'name': 'daemon_component_submodule',
+    'name': 'daemon_component_core',
     'sources': files(
       'unit/daemon/components/checkpoint_manager_test.cpp',
       'unit/daemon/components/config_resolver_test.cpp',
       'unit/daemon/components/database_manager_test.cpp',
       'unit/daemon/components/plugin_manager_test.cpp',
+    ),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'components'],
+    'timeout': 120,
+  }]
+
+  catch2_test_table += [{
+    'name': 'daemon_component_vector_topology',
+    'sources': files(
       'unit/daemon/plugin_manager_config_test.cpp',
       'unit/daemon/components/topology_tuner_catch2_test.cpp',
       'unit/daemon/components/vector_system_manager_test.cpp',
@@ -3772,7 +3790,7 @@ if catch2_dep.found()
     _daemon_plugin_harness_depends += [yams_onnx_plugin]
   endif
   test('daemon_plugin_harness', catch2_daemon_plugin_exe,
-    suite: ['catch2', 'unit', 'daemon', 'plugins'],
+    suite: ['catch2', 'diagnostic', 'daemon', 'plugins'],
     env: _daemon_plugin_harness_env,
     depends: _daemon_plugin_harness_depends,
     timeout: 60,

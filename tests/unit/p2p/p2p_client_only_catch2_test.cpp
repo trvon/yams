@@ -3,6 +3,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "../../common/test_helpers_catch2.h"
+
 #include <yams/daemon/p2p/embedded_sync_client.h>
 #include <yams/daemon/p2p/p2p_admission.h>
 #include <yams/daemon/p2p/p2p_manager.h>
@@ -33,26 +35,7 @@ using yams::memory_sync::MemorySyncService;
 
 namespace {
 
-struct ScopedTempDir {
-    std::filesystem::path path;
-
-    explicit ScopedTempDir(std::string_view prefix) {
-        std::random_device rd;
-        const auto suffix =
-            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
-            std::to_string(rd());
-        path = std::filesystem::temp_directory_path() / (std::string(prefix) + "-" + suffix);
-        std::filesystem::create_directories(path);
-    }
-
-    ~ScopedTempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-    }
-
-    ScopedTempDir(const ScopedTempDir&) = delete;
-    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
-};
+using ScopedTempDir = yams::test::TempDirGuard;
 
 std::vector<std::byte> asBytes(std::string_view text) {
     std::vector<std::byte> out;
@@ -196,7 +179,7 @@ TEST_CASE("P2pManager ClientOnly mode never binds a listening socket", "[p2p][cl
                              makeAuthenticator("client-node", corpusId, corpusEpoch),
                              "p2p-client-only-test-scope");
     syncCfg.exclusiveBackend = true;
-    MemorySyncService service(makeBackend(tmp.path / "client-store"), std::move(syncCfg));
+    MemorySyncService service(makeBackend(tmp.path() / "client-store"), std::move(syncCfg));
     REQUIRE(service.syncFully().has_value());
 
     // Even with a non-zero listenPort configured, ClientOnly must ignore it and never bind.
@@ -205,7 +188,7 @@ TEST_CASE("P2pManager ClientOnly mode never binds a listening socket", "[p2p][cl
                                              .corpusId = corpusId,
                                              .corpusEpoch = corpusEpoch,
                                              .privateKeyPem = testKeys().client.privateKeyPem,
-                                             .databasePath = tmp.path / "client.db",
+                                             .databasePath = tmp.path() / "client.db",
                                              .listenHost = "127.0.0.1",
                                              .listenPort = 19876,
                                              .allowFirstContact = false,
@@ -237,7 +220,7 @@ TEST_CASE("P2pAdmissionCallback and cancellation gate outbound sync without Reso
     const std::string corpusId = "admission-corpus";
     constexpr std::uint64_t corpusEpoch = 1;
 
-    auto hub = TestHub::create(tmp.path, corpusId, corpusEpoch);
+    auto hub = TestHub::create(tmp.path(), corpusId, corpusEpoch);
     REQUIRE(hub.service->publish("doc/from-hub", asBytes("hub-payload")).has_value());
 
     std::atomic<bool> admit{false};
@@ -248,7 +231,7 @@ TEST_CASE("P2pAdmissionCallback and cancellation gate outbound sync without Reso
                              makeAuthenticator("client-node", corpusId, corpusEpoch),
                              "p2p-client-only-test-scope");
     syncCfg.exclusiveBackend = true;
-    MemorySyncService service(makeBackend(tmp.path / "client-store"), std::move(syncCfg));
+    MemorySyncService service(makeBackend(tmp.path() / "client-store"), std::move(syncCfg));
     REQUIRE(service.syncFully().has_value());
 
     auto client = P2pManager::create(
@@ -257,7 +240,7 @@ TEST_CASE("P2pAdmissionCallback and cancellation gate outbound sync without Reso
             .corpusId = corpusId,
             .corpusEpoch = corpusEpoch,
             .privateKeyPem = testKeys().client.privateKeyPem,
-            .databasePath = tmp.path / "client.db",
+            .databasePath = tmp.path() / "client.db",
             .allowFirstContact = true,
             .maxPeers = 8,
             .reconnectInterval = std::chrono::seconds(60),
@@ -314,7 +297,7 @@ TEST_CASE("EmbeddedSyncClient runs daemon-free and enforces onDeviceOnly hard-bl
     const std::string corpusId = "embedded-corpus";
     constexpr std::uint64_t corpusEpoch = 1;
 
-    auto hub = TestHub::create(tmp.path, corpusId, corpusEpoch);
+    auto hub = TestHub::create(tmp.path(), corpusId, corpusEpoch);
     REQUIRE(hub.service->publish("note/hub-initial", asBytes("from-hub")).has_value());
 
     std::atomic<bool> allowWork{true};
@@ -324,8 +307,8 @@ TEST_CASE("EmbeddedSyncClient runs daemon-free and enforces onDeviceOnly hard-bl
         .corpusId = corpusId,
         .corpusEpoch = corpusEpoch,
         .privateKeyPem = testKeys().client.privateKeyPem,
-        .databasePath = tmp.path / "embedded.db",
-        .storagePath = tmp.path / "embedded-store",
+        .databasePath = tmp.path() / "embedded.db",
+        .storagePath = tmp.path() / "embedded-store",
         .writerAuth = makeAuthenticator("client-node", corpusId, corpusEpoch),
         .controlScope = "p2p-client-only-test-scope",
         .allowFirstContact = true,
