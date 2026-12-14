@@ -55,6 +55,10 @@ public:
     Result<std::vector<std::string>> list(std::string_view prefix) const override {
         return inner_->list(prefix);
     }
+    Result<ObjectListPage> listPage(std::string_view prefix, std::optional<std::string_view> cursor,
+                                    std::size_t limit) const override {
+        return inner_->listPage(prefix, cursor, limit);
+    }
     Result<::yams::StorageStats> getStats() const override { return inner_->getStats(); }
     std::future<Result<void>> storeAsync(std::string_view key,
                                          std::span<const std::byte> data) override {
@@ -66,6 +70,9 @@ public:
     std::string getType() const override { return inner_->getType(); }
     bool isRemote() const override { return inner_->isRemote(); }
     Result<void> flush() override { return inner_->flush(); }
+    Result<void> clear() override { return inner_->clear(); }
+    void requestCancel() noexcept override { inner_->requestCancel(); }
+    void resetCancel() noexcept override { inner_->resetCancel(); }
 
 private:
     void* handle_{};
@@ -138,56 +145,28 @@ static std::vector<fs::path> defaultPluginDirs() { // unchanged
     return dirs;
 }
 
+static bool isSafePluginName(std::string_view name) noexcept {
+    if (name.empty()) {
+        return false;
+    }
+    if (name.find('/') != std::string_view::npos || name.find('\\') != std::string_view::npos ||
+        name.find("..") != std::string_view::npos || name.find('\0') != std::string_view::npos) {
+        return false;
+    }
+    return true;
+}
+
 static fs::path resolvePluginPath(const std::vector<std::string>& names) {
+    const auto dirs = defaultPluginDirs();
     for (const auto& name : candidatePluginFileNames(names)) {
-        fs::path direct{name};
-        if ((direct.is_absolute() || direct.has_parent_path()) && fs::exists(direct)) {
-            return direct;
+        if (!isSafePluginName(name)) {
+            spdlog::warn("Rejecting unsafe storage plugin name '{}'", name);
+            continue;
         }
-
-        // Prefer repo-local build artifacts first to avoid loading an older globally-installed
-        // plugin when running from a development checkout.
-        fs::path local = fs::path("plugins") / "object_storage_s3" / name;
-        if (fs::exists(local)) {
-            return local;
-        }
-
-        fs::path buildPlugin = fs::path("build") / "plugins" / "object_storage_s3" / name;
-        if (fs::exists(buildPlugin)) {
-            return buildPlugin;
-        }
-
-        // Standardized Debug tree (setup.sh Debug -> build/debug).
-        fs::path debugBuildPlugin =
-            fs::path("build") / "debug" / "plugins" / "object_storage_s3" / name;
-        if (fs::exists(debugBuildPlugin)) {
-            return debugBuildPlugin;
-        }
-
-        fs::path builddirPlugin = fs::path("builddir") / "plugins" / "object_storage_s3" / name;
-        if (fs::exists(builddirPlugin)) {
-            return builddirPlugin;
-        }
-
-        fs::path buildFlat = fs::path("build") / name;
-        if (fs::exists(buildFlat)) {
-            return buildFlat;
-        }
-
-        // Standardized Debug tree (setup.sh Debug -> build/debug).
-        fs::path debugBuildFlat = fs::path("build") / "debug" / name;
-        if (fs::exists(debugBuildFlat)) {
-            return debugBuildFlat;
-        }
-
-        fs::path builddirFlat = fs::path("builddir") / name;
-        if (fs::exists(builddirFlat)) {
-            return builddirFlat;
-        }
-
-        for (const auto& dir : defaultPluginDirs()) {
+        for (const auto& dir : dirs) {
+            std::error_code ec;
             fs::path p = dir / name;
-            if (fs::exists(p)) {
+            if (fs::exists(p, ec) && !ec) {
                 return p;
             }
         }
@@ -249,6 +228,10 @@ static std::unique_ptr<IStorageBackend> loadSpecific(const char* createSym, cons
 
 std::unique_ptr<IStorageBackend> tryCreatePluginBackendByName(const std::string& name,
                                                               const BackendConfig& config) {
+    if (!isSafePluginName(name)) {
+        spdlog::warn("Rejecting unsafe storage plugin name '{}'", name);
+        return nullptr;
+    }
     std::vector<std::string> candidates;
     candidates.push_back(name);
     if (!name.starts_with("yams_"))

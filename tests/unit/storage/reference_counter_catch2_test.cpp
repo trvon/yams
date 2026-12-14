@@ -1030,11 +1030,21 @@ TEST_CASE_METHOD(ReferenceCounterFixture,
                  "[storage][refcount][stats][cache][restore-failure]") {
     REQUIRE(refCounter->increment(generateHash(672), 512, 1024).has_value());
     REQUIRE(refCounter->getStats().has_value());
-    const auto missingBackup = std::filesystem::path(testDbPath.string() + ".does-not-exist");
-    REQUIRE_FALSE(refCounter->restore(missingBackup).has_value());
+
+    // A corrupt backup image passes source-file staging, closes the handle, and fails
+    // re-initialization; subsequent getStats() must fail safely with DatabaseError instead of
+    // dereferencing a null handle.
+    const auto corruptBackup = std::filesystem::path(testDbPath.string() + ".corrupt-backup");
+    {
+        std::ofstream out(corruptBackup, std::ios::binary | std::ios::trunc);
+        out << "not-a-valid-sqlite-database";
+    }
+    REQUIRE_FALSE(refCounter->restore(corruptBackup).has_value());
     const auto stats = refCounter->getStats();
     REQUIRE_FALSE(stats.has_value());
     CHECK(stats.error().code == yams::ErrorCode::DatabaseError);
+    std::error_code rmEc;
+    std::filesystem::remove(corruptBackup, rmEc);
 }
 
 TEST_CASE_METHOD(ReferenceCounterFixture, "ReferenceCounter statistics track local mutations",
@@ -3011,4 +3021,25 @@ TEST_CASE("ReferenceCounter opens refs.db with PRAGMA synchronous = FULL",
     auto syncMode = fixture.refCounter->testing_querySynchronousMode();
     REQUIRE(syncMode.has_value());
     CHECK(syncMode.value() == 2); // 2 == FULL
+}
+
+TEST_CASE("ReferenceCounter::restore missing source preserves live database",
+          "[storage][reference][restore][hardening][catch2]") {
+    ReferenceCounterFixture fixture;
+    const auto hash = fixture.generateHash(9901);
+    REQUIRE(fixture.refCounter->increment(hash, 512, 1024).has_value());
+    CHECK(fixture.refCounter->getRefCount(hash).value() == 1u);
+
+    const auto missingPath =
+        std::filesystem::temp_directory_path() / "yams_nonexistent_restore_backup_9901.db";
+    auto restoreRes = fixture.refCounter->restore(missingPath);
+    REQUIRE_FALSE(restoreRes.has_value());
+
+    // Live DB must remain open and intact (no null-deref or data loss).
+    auto refCount = fixture.refCounter->getRefCount(hash);
+    REQUIRE(refCount.has_value());
+    CHECK(refCount.value() == 1u);
+    auto integrity = fixture.refCounter->verifyIntegrity();
+    REQUIRE(integrity.has_value());
+    CHECK(integrity.value());
 }

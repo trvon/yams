@@ -147,6 +147,7 @@ public:
 
     [[nodiscard]] bool isRunning() const noexcept;
     [[nodiscard]] std::uint16_t port() const noexcept;
+    [[nodiscard]] std::size_t activeConnections() const noexcept;
     [[nodiscard]] std::string baseUrl() const;
 
 private:

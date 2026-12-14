@@ -39,15 +39,13 @@ namespace {
 
 using Sha256Digest = std::array<std::uint8_t, 32>;
 
-Sha256Digest sha256Digest(std::span<const std::byte> data) {
-    auto res = yams::crypto::sha256Raw(std::span<const std::uint8_t>(
+Result<Sha256Digest> sha256Digest(std::span<const std::byte> data) {
+    return yams::crypto::sha256Raw(std::span<const std::uint8_t>(
         reinterpret_cast<const std::uint8_t*>(data.data()), data.size()));
-    return res ? res.value() : Sha256Digest{};
 }
 
-Sha256Digest sha256Digest(std::string_view text) {
-    auto res = yams::crypto::sha256Raw(text);
-    return res ? res.value() : Sha256Digest{};
+Result<Sha256Digest> sha256Digest(std::string_view text) {
+    return yams::crypto::sha256Raw(text);
 }
 
 std::optional<Sha256Digest> parseSha256Hex(std::string_view hex) {
@@ -63,35 +61,8 @@ std::optional<Sha256Digest> parseSha256Hex(std::string_view hex) {
     return digest;
 }
 
-std::string toLowerAscii(std::string_view input) {
-    std::string out;
-    out.reserve(input.size());
-    for (const unsigned char ch : input) {
-        out.push_back(static_cast<char>(std::tolower(ch)));
-    }
-    return out;
-}
-
-std::string toUpperAscii(std::string_view input) {
-    std::string out;
-    out.reserve(input.size());
-    for (const unsigned char ch : input) {
-        out.push_back(static_cast<char>(std::toupper(ch)));
-    }
-    return out;
-}
-
-std::string_view trimAscii(std::string_view sv) noexcept {
-    while (!sv.empty() &&
-           (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
-        sv.remove_prefix(1);
-    }
-    while (!sv.empty() &&
-           (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
-        sv.remove_suffix(1);
-    }
-    return sv;
-}
+using yams::common::asciiToLowerCopy;
+using yams::common::trimCopy;
 
 std::vector<std::byte> toBytes(std::string_view text) {
     std::vector<std::byte> out(text.size());
@@ -125,7 +96,7 @@ std::optional<std::string_view>
 findHeader(const std::unordered_map<std::string, std::string>& headers,
            std::string_view lowerName) {
     for (const auto& [k, v] : headers) {
-        if (k.size() == lowerName.size() && toLowerAscii(k) == lowerName) {
+        if (k.size() == lowerName.size() && asciiToLowerCopy(k) == lowerName) {
             return std::string_view(v);
         }
     }
@@ -135,20 +106,20 @@ findHeader(const std::unordered_map<std::string, std::string>& headers,
 std::optional<std::string>
 extractCapabilityToken(const std::unordered_map<std::string, std::string>& headers) {
     if (auto auth = findHeader(headers, "authorization")) {
-        const auto trimmed = trimAscii(*auth);
+        const auto trimmed = trimCopy(*auth);
         constexpr std::string_view kBearer = "bearer ";
         if (trimmed.size() > kBearer.size() &&
-            toLowerAscii(trimmed.substr(0, kBearer.size())) == kBearer) {
-            const auto token = trimAscii(trimmed.substr(kBearer.size()));
+            asciiToLowerCopy(std::string_view(trimmed).substr(0, kBearer.size())) == kBearer) {
+            auto token = trimCopy(std::string_view(trimmed).substr(kBearer.size()));
             if (!token.empty()) {
-                return std::string(token);
+                return token;
             }
         }
     }
     if (auto xToken = findHeader(headers, "x-mailbox-token")) {
-        const auto token = trimAscii(*xToken);
+        auto token = trimCopy(*xToken);
         if (!token.empty()) {
-            return std::string(token);
+            return token;
         }
     }
     return std::nullopt;
@@ -242,21 +213,21 @@ std::string formatQuotedEtag(const Sha256Digest& digest) {
     return etag;
 }
 
-std::string_view stripWeakAndQuotes(std::string_view tag) noexcept {
-    tag = trimAscii(tag);
-    if (tag.size() >= 2 && (tag[0] == 'W' || tag[0] == 'w') && tag[1] == '/') {
-        tag.remove_prefix(2);
-        tag = trimAscii(tag);
+std::string stripWeakAndQuotes(std::string_view tag) {
+    std::string trimmed = trimCopy(tag);
+    std::string_view sv(trimmed);
+    if (sv.size() >= 2 && (sv[0] == 'W' || sv[0] == 'w') && sv[1] == '/') {
+        trimmed = trimCopy(sv.substr(2));
+        sv = trimmed;
     }
-    if (tag.size() >= 2 && tag.front() == '"' && tag.back() == '"') {
-        tag.remove_prefix(1);
-        tag.remove_suffix(1);
+    if (sv.size() >= 2 && sv.front() == '"' && sv.back() == '"') {
+        return std::string(sv.substr(1, sv.size() - 2));
     }
-    return tag;
+    return trimmed;
 }
 
 bool etagMatchesIfNoneMatch(std::string_view currentEtag, std::string_view ifNoneMatchHeader) {
-    const auto trimmed = trimAscii(ifNoneMatchHeader);
+    const auto trimmed = trimCopy(ifNoneMatchHeader);
     if (trimmed == "*") {
         return true;
     }
@@ -264,8 +235,9 @@ bool etagMatchesIfNoneMatch(std::string_view currentEtag, std::string_view ifNon
     std::size_t pos = 0;
     while (pos < trimmed.size()) {
         const auto comma = trimmed.find(',', pos);
-        const auto item = (comma == std::string_view::npos) ? trimmed.substr(pos)
-                                                            : trimmed.substr(pos, comma - pos);
+        const auto item = (comma == std::string::npos)
+                              ? std::string_view(trimmed).substr(pos)
+                              : std::string_view(trimmed).substr(pos, comma - pos);
         if (stripWeakAndQuotes(item) == canonicalCurrent) {
             return true;
         }
@@ -345,7 +317,11 @@ MailboxService::MailboxService(std::shared_ptr<IStorageBackend> backend)
 MailboxService::~MailboxService() = default;
 
 std::string MailboxService::hashToken(std::string_view plaintextToken) {
-    return yams::crypto::hexEncode(sha256Digest(plaintextToken));
+    auto digest = sha256Digest(plaintextToken);
+    if (!digest) {
+        return {};
+    }
+    return yams::crypto::hexEncode(digest.value());
 }
 
 Result<void> MailboxService::registerMailbox(MailboxConfig config) {
@@ -390,13 +366,21 @@ Result<void> MailboxService::registerMailbox(MailboxConfig config) {
         }
         auto data = backend_->retrieve(fullKey);
         if (!data) {
-            continue;
+            if (data.error().code == ErrorCode::ChunkNotFound ||
+                data.error().code == ErrorCode::NotFound) {
+                continue;
+            }
+            return data.error();
+        }
+        auto digest = sha256Digest(data.value());
+        if (!digest) {
+            return digest.error();
         }
         const auto sz = static_cast<std::uint64_t>(data.value().size());
         entry->usedBytes += sz;
         entry->objects[logicalKey] = MailboxEntry::ObjectMeta{
             sz,
-            formatQuotedEtag(sha256Digest(data.value())),
+            formatQuotedEtag(digest.value()),
         };
     }
 
@@ -439,8 +423,8 @@ Result<MailboxQuotaStats> MailboxService::getQuotaStats(std::string_view mailbox
 
 std::optional<MailboxHttpResponse>
 MailboxService::authenticateRequestHeaders(const MailboxHttpRequest& request) const {
-    const std::string method = toUpperAscii(request.method);
-    const bool headOnly = (method == "HEAD");
+    const std::string method = asciiToLowerCopy(request.method);
+    const bool headOnly = (method == "head");
 
     if (request.target.empty() || request.target.front() != '/' ||
         request.target.find('\0') != std::string::npos) {
@@ -466,7 +450,10 @@ MailboxService::authenticateRequestHeaders(const MailboxHttpRequest& request) co
     if (!presentedToken) {
         return makeErrorResponse(404, "Not Found", "not_found", headOnly);
     }
-    const Sha256Digest presentedHash = sha256Digest(*presentedToken);
+    auto presentedHash = sha256Digest(*presentedToken);
+    if (!presentedHash) {
+        return makeErrorResponse(500, "Internal Server Error", "hash_failed", headOnly);
+    }
 
     std::shared_ptr<MailboxEntry> entryPtr;
     {
@@ -479,15 +466,15 @@ MailboxService::authenticateRequestHeaders(const MailboxHttpRequest& request) co
     }
 
     std::lock_guard<std::mutex> entryLock(entryPtr->mutex);
-    if (entryPtr->authenticate(presentedHash) == MailboxRole::None) {
+    if (entryPtr->authenticate(presentedHash.value()) == MailboxRole::None) {
         return makeErrorResponse(404, "Not Found", "not_found", headOnly);
     }
     return std::nullopt;
 }
 
 MailboxHttpResponse MailboxService::handleRequest(const MailboxHttpRequest& request) {
-    const std::string method = toUpperAscii(request.method);
-    const bool headOnly = (method == "HEAD");
+    const std::string method = asciiToLowerCopy(request.method);
+    const bool headOnly = (method == "head");
 
     // Reject targets without leading '/', or containing NUL bytes.
     if (request.target.empty() || request.target.front() != '/' ||
@@ -523,7 +510,10 @@ MailboxHttpResponse MailboxService::handleRequest(const MailboxHttpRequest& requ
     if (!presentedToken) {
         return makeErrorResponse(404, "Not Found", "not_found", headOnly);
     }
-    const Sha256Digest presentedHash = sha256Digest(*presentedToken);
+    auto presentedHash = sha256Digest(*presentedToken);
+    if (!presentedHash) {
+        return makeErrorResponse(500, "Internal Server Error", "hash_failed", headOnly);
+    }
 
     std::shared_ptr<MailboxEntry> entryPtr;
     {
@@ -537,19 +527,19 @@ MailboxHttpResponse MailboxService::handleRequest(const MailboxHttpRequest& requ
 
     std::lock_guard<std::mutex> entryLock(entryPtr->mutex);
     MailboxEntry& entry = *entryPtr;
-    const MailboxRole role = entry.authenticate(presentedHash);
+    const MailboxRole role = entry.authenticate(presentedHash.value());
     if (role == MailboxRole::None) {
         return makeErrorResponse(404, "Not Found", "not_found", headOnly);
     }
 
     // Listing endpoint: GET /<mbox> or GET /<mbox>/
     if (!hasKeyPart || rawObjectKey.empty()) {
-        if (method == "GET") {
+        if (method == "get") {
             return handleList(entry, rawQuery);
         }
-        if (method == "PUT" || method == "DELETE" || method == "POST") {
+        if (method == "put" || method == "delete" || method == "post") {
             if (role == MailboxRole::Reader ||
-                (role == MailboxRole::Writer && (method == "DELETE" || method == "POST"))) {
+                (role == MailboxRole::Writer && (method == "delete" || method == "post"))) {
                 return makeErrorResponse(403, "Forbidden", "forbidden", headOnly);
             }
             return makeErrorResponse(400, "Bad Request", "missing_object_key", headOnly);
@@ -568,13 +558,13 @@ MailboxHttpResponse MailboxService::handleRequest(const MailboxHttpRequest& requ
 
     // Token rotation endpoint: POST /<mbox>/_rotate (owner-only).
     if (*decodedKey == "_rotate") {
-        if (method == "POST") {
+        if (method == "post") {
             if (role != MailboxRole::Owner) {
                 return makeErrorResponse(403, "Forbidden", "forbidden", headOnly);
             }
             return handleRotate(entry, request.body);
         }
-        if (method == "PUT" || method == "DELETE") {
+        if (method == "put" || method == "delete") {
             if (role != MailboxRole::Owner) {
                 return makeErrorResponse(403, "Forbidden", "forbidden", headOnly);
             }
@@ -583,23 +573,23 @@ MailboxHttpResponse MailboxService::handleRequest(const MailboxHttpRequest& requ
         return makeErrorResponse(404, "Not Found", "not_found", headOnly);
     }
 
-    if (method == "GET" || method == "HEAD") {
+    if (method == "get" || method == "head") {
         auto ifNoneMatch = findHeader(request.headers, "if-none-match");
         return handleGetOrHead(entry, *decodedKey, headOnly, ifNoneMatch);
     }
-    if (method == "PUT") {
+    if (method == "put") {
         if (role == MailboxRole::Reader) {
             return makeErrorResponse(403, "Forbidden", "forbidden", false);
         }
         return handlePut(entry, *decodedKey, request.body);
     }
-    if (method == "DELETE") {
+    if (method == "delete") {
         if (role != MailboxRole::Owner) {
             return makeErrorResponse(403, "Forbidden", "forbidden", false);
         }
         return handleDelete(entry, *decodedKey);
     }
-    if (method == "POST") {
+    if (method == "post") {
         if (role != MailboxRole::Owner) {
             return makeErrorResponse(403, "Forbidden", "forbidden", false);
         }
@@ -714,7 +704,11 @@ MailboxHttpResponse MailboxService::handleGetOrHead(MailboxEntry& entry, std::st
     }
 
     const auto& data = retrieved.value();
-    const std::string etag = formatQuotedEtag(sha256Digest(data));
+    auto digest = sha256Digest(data);
+    if (!digest) {
+        return makeErrorResponse(500, "Internal Server Error", "hash_failed", headOnly);
+    }
+    const std::string etag = formatQuotedEtag(digest.value());
     const auto sz = static_cast<std::uint64_t>(data.size());
 
     if (cacheIt == entry.objects.end()) {
@@ -786,7 +780,11 @@ MailboxHttpResponse MailboxService::handlePut(MailboxEntry& entry, std::string_v
         return makeErrorResponse(500, "Internal Server Error", "storage_write_failed");
     }
 
-    const std::string etag = formatQuotedEtag(sha256Digest(body));
+    auto digest = sha256Digest(body);
+    if (!digest) {
+        return makeErrorResponse(500, "Internal Server Error", "hash_failed");
+    }
+    const std::string etag = formatQuotedEtag(digest.value());
     entry.usedBytes = baseUsed + newSize;
     entry.objects[keyStr] = MailboxEntry::ObjectMeta{newSize, etag};
 
@@ -907,14 +905,15 @@ struct MailboxHttpServer::Impl {
     public:
         Connection(tcp::socket socket, std::shared_ptr<MailboxService> service,
                    std::size_t maxHeaderBytes, std::size_t maxBodyBytes,
-                   std::uint32_t timeoutSeconds, std::atomic<std::size_t>* activeConnections)
+                   std::uint32_t timeoutSeconds,
+                   std::shared_ptr<std::atomic<std::size_t>> activeConnections)
             : socket_(std::move(socket)), timer_(socket_.get_executor()),
               service_(std::move(service)), maxHeaderBytes_(maxHeaderBytes),
               maxBodyBytes_(maxBodyBytes), timeoutSeconds_(timeoutSeconds),
-              activeConnections_(activeConnections), buffer_(maxHeaderBytes) {}
+              activeConnections_(std::move(activeConnections)), buffer_(maxHeaderBytes) {}
 
         ~Connection() {
-            if (activeConnections_ != nullptr) {
+            if (activeConnections_) {
                 activeConnections_->fetch_sub(1, std::memory_order_acq_rel);
             }
         }
@@ -1012,9 +1011,9 @@ struct MailboxHttpServer::Impl {
                     writeResponse(makeErrorResponse(400, "Bad Request", "malformed_header"), false);
                     return;
                 }
-                const std::string name = std::string(trimAscii(line.substr(0, colon)));
-                const std::string value = std::string(trimAscii(line.substr(colon + 1)));
-                const std::string lowerName = toLowerAscii(name);
+                const std::string name = trimCopy(line.substr(0, colon));
+                const std::string value = trimCopy(line.substr(colon + 1));
+                const std::string lowerName = asciiToLowerCopy(name);
                 if (lowerName == "transfer-encoding") {
                     writeResponse(
                         makeErrorResponse(501, "Not Implemented", "unsupported_transfer_encoding"),
@@ -1058,12 +1057,18 @@ struct MailboxHttpServer::Impl {
             // Authenticate headers BEFORE allocating the request body buffer so unauthenticated
             // clients cannot trigger large pre-auth memory allocations.
             if (auto authErr = service_->authenticateRequestHeaders(request_)) {
-                const bool isHead = (toUpperAscii(request_.method) == "HEAD");
+                const bool isHead = (asciiToLowerCopy(request_.method) == "head");
                 writeResponse(std::move(*authErr), isHead);
                 return;
             }
 
-            request_.body.resize(expectedBodyBytes_);
+            try {
+                request_.body.resize(expectedBodyBytes_);
+            } catch (const std::bad_alloc&) {
+                writeResponse(makeErrorResponse(503, "Service Unavailable", "out_of_memory"),
+                              false);
+                return;
+            }
             const std::size_t buffered = std::min(buffer_.size(), expectedBodyBytes_);
             if (buffered > 0) {
                 const auto copied = boost::asio::buffer_copy(
@@ -1090,7 +1095,7 @@ struct MailboxHttpServer::Impl {
         }
 
         void dispatch() {
-            const bool isHead = (toUpperAscii(request_.method) == "HEAD");
+            const bool isHead = (asciiToLowerCopy(request_.method) == "head");
             MailboxHttpResponse resp = service_->handleRequest(request_);
             writeResponse(std::move(resp), isHead);
         }
@@ -1103,7 +1108,7 @@ struct MailboxHttpServer::Impl {
 
             bool hasContentLength = false;
             for (const auto& [k, v] : resp.headers) {
-                const auto lower = toLowerAscii(k);
+                const auto lower = asciiToLowerCopy(k);
                 if (lower == "connection") {
                     continue;
                 }
@@ -1145,7 +1150,7 @@ struct MailboxHttpServer::Impl {
         std::size_t maxHeaderBytes_;
         std::size_t maxBodyBytes_;
         std::uint32_t timeoutSeconds_;
-        std::atomic<std::size_t>* activeConnections_;
+        std::shared_ptr<std::atomic<std::size_t>> activeConnections_;
         boost::asio::streambuf buffer_;
         MailboxHttpRequest request_;
         std::size_t expectedBodyBytes_{0};
@@ -1211,9 +1216,10 @@ struct MailboxHttpServer::Impl {
             if (!ec && running_.load(std::memory_order_acquire)) {
                 const std::size_t limit =
                     std::max<std::size_t>(config_.maxConcurrentConnections, 1);
-                const std::size_t prev = activeConnections_.fetch_add(1, std::memory_order_acq_rel);
+                const std::size_t prev =
+                    activeConnections_->fetch_add(1, std::memory_order_acq_rel);
                 if (prev >= limit) {
-                    activeConnections_.fetch_sub(1, std::memory_order_acq_rel);
+                    activeConnections_->fetch_sub(1, std::memory_order_acq_rel);
                     boost::system::error_code ignored;
                     socket.shutdown(tcp::socket::shutdown_both, ignored);
                     socket.close(ignored);
@@ -1221,7 +1227,7 @@ struct MailboxHttpServer::Impl {
                     auto conn = std::make_shared<Connection>(
                         std::move(socket), service_, config_.maxHeaderBytes,
                         config_.maxRequestBodyBytes, config_.connectionTimeoutSeconds,
-                        &activeConnections_);
+                        activeConnections_);
                     conn->start();
                 }
             }
@@ -1265,7 +1271,8 @@ struct MailboxHttpServer::Impl {
     std::thread ioThread_;
     std::atomic<bool> running_{false};
     std::atomic<std::uint16_t> boundPort_{0};
-    std::atomic<std::size_t> activeConnections_{0};
+    std::shared_ptr<std::atomic<std::size_t>> activeConnections_{
+        std::make_shared<std::atomic<std::size_t>>(0)};
 };
 
 MailboxHttpServer::MailboxHttpServer(std::shared_ptr<MailboxService> service,
@@ -1292,6 +1299,12 @@ bool MailboxHttpServer::isRunning() const noexcept {
 
 std::uint16_t MailboxHttpServer::port() const noexcept {
     return impl_ ? impl_->boundPort_.load(std::memory_order_acquire) : 0;
+}
+
+std::size_t MailboxHttpServer::activeConnections() const noexcept {
+    return (impl_ && impl_->activeConnections_)
+               ? impl_->activeConnections_->load(std::memory_order_acquire)
+               : 0;
 }
 
 std::string MailboxHttpServer::baseUrl() const {

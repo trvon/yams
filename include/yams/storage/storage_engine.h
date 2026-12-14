@@ -97,6 +97,20 @@ public:
     virtual Result<std::vector<std::byte>> retrieve(std::string_view hash) const = 0;
     virtual Result<RawObject> retrieveRaw(std::string_view hash) const = 0;
     virtual Result<bool> exists(std::string_view hash) const noexcept = 0;
+    // Replace an existing object only if it already exists on disk (returns ChunkNotFound if
+    // absent). Used by background compression/decompression to avoid resurrecting GC-deleted
+    // blocks.
+    virtual Result<void> replaceIfExists(std::string_view hash, std::span<const std::byte> data) {
+        auto ex = exists(hash);
+        if (!ex) {
+            return ex.error();
+        }
+        if (!ex.value()) {
+            return Error{ErrorCode::ChunkNotFound, "Object does not exist"};
+        }
+        return replace(hash, data);
+    }
+
     virtual Result<void> remove(std::string_view hash) = 0;
 
     // Get on-disk size of a block (returns compressed size if compression is enabled)
@@ -149,6 +163,7 @@ public:
     // Core operations
     Result<void> store(std::string_view hash, std::span<const std::byte> data) override;
     Result<void> replace(std::string_view hash, std::span<const std::byte> data) override;
+    Result<void> replaceIfExists(std::string_view hash, std::span<const std::byte> data) override;
     Result<std::vector<std::byte>> retrieve(std::string_view hash) const override;
     Result<RawObject> retrieveRaw(std::string_view hash) const override;
     Result<bool> exists(std::string_view hash) const noexcept override;
@@ -169,6 +184,7 @@ public:
         const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) override;
     // Expose base storage path (useful for wrappers to log the true root)
     std::filesystem::path getBasePath() const;
+    [[nodiscard]] bool verifyReadsEnabled() const noexcept;
 
     // Statistics and maintenance
     StorageStats getStats() const noexcept override;
@@ -195,7 +211,7 @@ private:
 
     // Path management
     [[nodiscard]] std::filesystem::path getObjectPath(std::string_view hash) const;
-    [[nodiscard]] std::filesystem::path getTempPath() const;
+    [[nodiscard]] Result<std::filesystem::path> getTempPath() const;
 
     // Internal operations
     Result<void> ensureDirectoryExists(const std::filesystem::path& path) const;

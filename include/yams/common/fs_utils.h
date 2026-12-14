@@ -565,6 +565,29 @@ namespace detail {
 #endif
 }
 
+/// Atomically replace `destPath` with `srcPath`, replacing an existing destination on both
+/// POSIX and Windows (unlike `std::filesystem::rename` which fails on existing destinations
+/// on Windows).
+[[nodiscard]] inline Result<void> atomicReplaceFile(const std::filesystem::path& srcPath,
+                                                    const std::filesystem::path& destPath) {
+#ifdef _WIN32
+    if (!::MoveFileExW(srcPath.wstring().c_str(), destPath.wstring().c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return Error{ErrorCode::IOError,
+                     "MoveFileExW() failed (win32 error " +
+                         std::to_string(static_cast<unsigned long>(::GetLastError())) + ")"};
+    }
+    return {};
+#else
+    std::error_code renameEc;
+    std::filesystem::rename(srcPath, destPath, renameEc);
+    if (renameEc) {
+        return Error{ErrorCode::IOError, "rename() failed: " + renameEc.message()};
+    }
+    return {};
+#endif
+}
+
 [[nodiscard]] inline Result<void> atomicWriteFile(const std::filesystem::path& destPath,
                                                   std::string_view text,
                                                   AtomicWriteOptions opts = {}) {
@@ -573,5 +596,79 @@ namespace detail {
                                reinterpret_cast<const std::uint8_t*>(text.data()), text.size()),
                            opts);
 }
+
+#ifndef _WIN32
+/// Sync an open file descriptor to durable storage (APFS barrier-aware on macOS).
+[[nodiscard]] inline bool syncFileDescriptor(int fd) noexcept {
+#if defined(__APPLE__) && defined(F_BARRIERFSYNC)
+    if (::fcntl(fd, F_BARRIERFSYNC) == 0) {
+        return true;
+    }
+    if (::fcntl(fd, F_FULLFSYNC) == 0) {
+        return true;
+    }
+#elif defined(__APPLE__)
+    if (::fcntl(fd, F_FULLFSYNC) == 0) {
+        return true;
+    }
+#endif
+    while (::fsync(fd) != 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+/// Open `path` read-only and sync its data to durable storage.
+[[nodiscard]] inline bool fsyncFile(const std::filesystem::path& path) noexcept {
+    int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const int fd = ::open(path.c_str(), flags);
+    if (fd < 0) {
+        return false;
+    }
+    const bool ok = syncFileDescriptor(fd);
+    ::close(fd);
+    return ok;
+}
+
+/// Sync a directory so preceding renames/unlinks inside it are durable.
+/// Returns true if the filesystem reports that directory fsync is unsupported
+/// (EINVAL/EROFS/ENOSYS/EOPNOTSUPP).
+[[nodiscard]] inline bool fsyncDirectory(const std::filesystem::path& dir) {
+    const std::filesystem::path targetDir = dir.empty() ? std::filesystem::path(".") : dir;
+    int flags = O_RDONLY;
+#ifdef O_DIRECTORY
+    flags |= O_DIRECTORY;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const int dirFd = ::open(targetDir.c_str(), flags);
+    if (dirFd < 0) {
+        const int err = errno;
+        return err == EINVAL || err == EROFS || err == ENOSYS || err == EOPNOTSUPP;
+    }
+    int rc = 0;
+    do {
+        rc = ::fsync(dirFd);
+    } while (rc != 0 && errno == EINTR);
+    const int syncErr = rc == 0 ? 0 : errno;
+    ::close(dirFd);
+    return rc == 0 || syncErr == EINVAL || syncErr == EROFS || syncErr == ENOSYS ||
+           syncErr == EOPNOTSUPP;
+}
+#else
+[[nodiscard]] inline bool fsyncFile(const std::filesystem::path&) noexcept {
+    return true;
+}
+[[nodiscard]] inline bool fsyncDirectory(const std::filesystem::path&) {
+    return true;
+}
+#endif
 
 } // namespace yams::common
