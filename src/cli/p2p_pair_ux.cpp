@@ -7,6 +7,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -18,11 +19,16 @@
 #include <string_view>
 #include <vector>
 
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+
 #include <yams/common/fs_utils.h>
 #include <yams/common/string_utils.h>
 #include <yams/config/config_helpers.h>
 #include <yams/crypto/encoding.h>
 #include <yams/crypto/kdf.h>
+#include <yams/crypto/openssl_raii.h>
 #include <yams/memory_sync/memory_sync_config.h>
 #include <yams/memory_sync/pairing_uri.h>
 
@@ -31,7 +37,7 @@ namespace yams::cli {
 namespace {
 
 // ============================================================================
-// Pure C++ ISO/IEC 18004 Byte-Mode QR Encoder (ECC Level L, Versions 1..15)
+// Pure C++ ISO/IEC 18004 Byte-Mode QR Encoder (ECC Level L, Versions 1..22)
 // ============================================================================
 
 struct QrVersionSpec {
@@ -56,22 +62,15 @@ struct QrVersionSpec {
     }
 };
 
-constexpr std::array<QrVersionSpec, 15> kQrVersionsL = {{
-    {1, 26, 7, 1, 19, 0, 0},
-    {2, 44, 10, 1, 34, 0, 0},
-    {3, 70, 15, 1, 55, 0, 0},
-    {4, 100, 20, 1, 80, 0, 0},
-    {5, 134, 26, 1, 108, 0, 0},
-    {6, 172, 18, 2, 68, 0, 0},
-    {7, 196, 20, 2, 78, 0, 0},
-    {8, 242, 24, 2, 97, 0, 0},
-    {9, 292, 30, 2, 116, 0, 0},
-    {10, 346, 18, 2, 68, 2, 69},
-    {11, 404, 20, 4, 81, 0, 0},
-    {12, 466, 24, 2, 92, 2, 93},
-    {13, 532, 26, 4, 107, 0, 0},
-    {14, 581, 30, 3, 115, 1, 116},
-    {15, 655, 22, 5, 87, 1, 88},
+constexpr std::array<QrVersionSpec, 22> kQrVersionsL = {{
+    {1, 26, 7, 1, 19, 0, 0},        {2, 44, 10, 1, 34, 0, 0},       {3, 70, 15, 1, 55, 0, 0},
+    {4, 100, 20, 1, 80, 0, 0},      {5, 134, 26, 1, 108, 0, 0},     {6, 172, 18, 2, 68, 0, 0},
+    {7, 196, 20, 2, 78, 0, 0},      {8, 242, 24, 2, 97, 0, 0},      {9, 292, 30, 2, 116, 0, 0},
+    {10, 346, 18, 2, 68, 2, 69},    {11, 404, 20, 4, 81, 0, 0},     {12, 466, 24, 2, 92, 2, 93},
+    {13, 532, 26, 4, 107, 0, 0},    {14, 581, 30, 3, 115, 1, 116},  {15, 655, 22, 5, 87, 1, 88},
+    {16, 733, 24, 5, 98, 1, 99},    {17, 815, 28, 1, 107, 5, 108},  {18, 901, 30, 5, 120, 1, 121},
+    {19, 991, 28, 3, 113, 4, 114},  {20, 1085, 28, 3, 107, 5, 108}, {21, 1156, 28, 4, 116, 4, 117},
+    {22, 1258, 28, 2, 111, 7, 112},
 }};
 
 std::vector<int> alignmentCenters(int version) {
@@ -106,6 +105,20 @@ std::vector<int> alignmentCenters(int version) {
             return {6, 26, 46, 66};
         case 15:
             return {6, 26, 48, 70};
+        case 16:
+            return {6, 26, 50, 74};
+        case 17:
+            return {6, 30, 54, 78};
+        case 18:
+            return {6, 30, 56, 82};
+        case 19:
+            return {6, 30, 58, 86};
+        case 20:
+            return {6, 34, 62, 90};
+        case 21:
+            return {6, 28, 50, 72, 94};
+        case 22:
+            return {6, 26, 50, 74, 98};
         default:
             return {};
     }
@@ -491,7 +504,7 @@ Result<QrMatrix> buildQrMatrix(std::string_view payload) {
     }
     if (selected == nullptr) {
         return Error{ErrorCode::InvalidArgument,
-                     "QR payload exceeds Version 15 ECC-L byte capacity (520 bytes)"};
+                     "QR payload exceeds Version 22 ECC-L byte capacity (1003 bytes)"};
     }
 
     const int version = selected->version;
@@ -697,6 +710,121 @@ std::string_view healthLevelToString(SyncHealthLevel level) noexcept {
     return "disabled";
 }
 
+constexpr std::size_t kMaxSigningKeyBytes = std::size_t{64} * 1024;
+constexpr std::size_t kMaxManifestBytes = std::size_t{1024} * 1024;
+
+int rejectEncryptedPem(char* buffer, int size, int readWrite, void* userData) {
+    (void)buffer;
+    (void)size;
+    (void)readWrite;
+    (void)userData;
+    return 0;
+}
+
+Result<std::string> readBoundedFile(const std::filesystem::path& path, std::size_t maxBytes,
+                                    std::string_view label) {
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::exists(path, ec)) {
+        return Error{ErrorCode::NotFound, std::string(label) + " not found: " + path.string()};
+    }
+    const auto fileSize = std::filesystem::file_size(path, ec);
+    if (ec || fileSize == 0 || fileSize > maxBytes) {
+        return Error{ErrorCode::InvalidArgument,
+                     std::string(label) + " is empty or exceeds size limit: " + path.string()};
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        return Error{ErrorCode::IOError,
+                     "cannot open " + std::string(label) + ": " + path.string()};
+    }
+    std::string content(static_cast<std::size_t>(fileSize), '\0');
+    in.read(content.data(), static_cast<std::streamsize>(content.size()));
+    if (!in) {
+        return Error{ErrorCode::IOError,
+                     "cannot read complete " + std::string(label) + ": " + path.string()};
+    }
+    return content;
+}
+
+Result<std::filesystem::path>
+resolvePrivateKeyPathFromManifest(const std::filesystem::path& manifestPath) {
+    auto bytes = readBoundedFile(manifestPath, kMaxManifestBytes, "writer_auth_manifest");
+    if (!bytes) {
+        return bytes.error();
+    }
+    try {
+        const auto manifest = nlohmann::json::parse(bytes.value());
+        const auto& local = manifest.at("local_key");
+        std::filesystem::path keyPath(local.at("private_key_path").get<std::string>());
+        if (keyPath.empty()) {
+            return Error{ErrorCode::InvalidArgument,
+                         "writer_auth_manifest local_key.private_key_path is empty"};
+        }
+        if (!keyPath.is_absolute() && manifestPath.has_parent_path()) {
+            keyPath = manifestPath.parent_path() / keyPath;
+        }
+        return keyPath;
+    } catch (const std::exception& ex) {
+        return Error{ErrorCode::InvalidArgument,
+                     std::string("malformed writer_auth_manifest: ") + ex.what()};
+    }
+}
+
+Result<yams::crypto::PkeyPtr> loadEd25519PrivateKey(std::string_view pem) {
+    if (pem.empty() || pem.size() > kMaxSigningKeyBytes) {
+        return Error{ErrorCode::InvalidArgument, "Ed25519 private key PEM is empty or oversized"};
+    }
+    yams::crypto::BioPtr bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
+    if (!bio) {
+        return Error{ErrorCode::InternalError, "failed to allocate OpenSSL BIO for private key"};
+    }
+    yams::crypto::PkeyPtr key(
+        PEM_read_bio_PrivateKey(bio.get(), nullptr, rejectEncryptedPem, nullptr));
+    if (!key) {
+        return Error{ErrorCode::InvalidArgument,
+                     "failed to parse unencrypted Ed25519 private key PEM"};
+    }
+    if (EVP_PKEY_base_id(key.get()) != EVP_PKEY_ED25519) {
+        return Error{ErrorCode::InvalidArgument, "local signing key is not an Ed25519 key"};
+    }
+    return key;
+}
+
+Result<std::string> exportPublicKeyPem(EVP_PKEY* key) {
+    yams::crypto::BioPtr bio(BIO_new(BIO_s_mem()));
+    if (!bio || PEM_write_bio_PUBKEY(bio.get(), key) != 1) {
+        return Error{ErrorCode::InternalError, "failed to export Ed25519 public key PEM"};
+    }
+    char* rawData = nullptr;
+    const long len = BIO_get_mem_data(bio.get(), &rawData);
+    if (rawData == nullptr || len <= 0) {
+        return Error{ErrorCode::InternalError, "exported Ed25519 public key PEM is empty"};
+    }
+    return std::string(rawData, static_cast<std::size_t>(len));
+}
+
+Result<std::string> signEd25519PayloadHex(EVP_PKEY* privateKey, std::string_view payload) {
+    yams::crypto::MdCtxPtr ctx(EVP_MD_CTX_new());
+    if (!ctx || EVP_DigestSignInit(ctx.get(), nullptr, nullptr, nullptr, privateKey) != 1) {
+        return Error{ErrorCode::InternalError, "failed to initialize Ed25519 signing"};
+    }
+    std::size_t sigLen = 0;
+    if (EVP_DigestSign(ctx.get(), nullptr, &sigLen,
+                       reinterpret_cast<const unsigned char*>(payload.data()),
+                       payload.size()) != 1 ||
+        sigLen != 64) {
+        return Error{ErrorCode::InternalError, "failed to size Ed25519 signature"};
+    }
+    std::array<std::uint8_t, 64> sig{};
+    if (EVP_DigestSign(ctx.get(), sig.data(), &sigLen,
+                       reinterpret_cast<const unsigned char*>(payload.data()),
+                       payload.size()) != 1 ||
+        sigLen != 64) {
+        return Error{ErrorCode::InternalError, "failed to sign Ed25519 invite payload"};
+    }
+    return yams::crypto::hexEncode(sig);
+}
+
 } // namespace
 
 Result<std::string> renderTerminalQrUtf8(std::string_view payload) {
@@ -743,6 +871,92 @@ Result<std::string> renderTerminalQrUtf8(std::string_view payload) {
         }
     }
     return out;
+}
+
+Result<SignedInviteResult> mintSignedInviteToken(const SignedInviteRequest& request) {
+    if (!memory_sync::isCanonicalCorpusId(request.corpusId)) {
+        return Error{ErrorCode::InvalidArgument,
+                     "signed invite requires a canonical corpus/ring ID"};
+    }
+    if (request.epoch == 0) {
+        return Error{ErrorCode::InvalidArgument, "signed invite requires a positive epoch"};
+    }
+    if (request.inviterNodeId.empty()) {
+        return Error{ErrorCode::InvalidArgument, "signed invite requires inviter node ID"};
+    }
+    if (request.ttlSeconds < SignedInviteRequest::kMinTtlSeconds ||
+        request.ttlSeconds > SignedInviteRequest::kMaxTtlSeconds) {
+        return Error{ErrorCode::InvalidArgument,
+                     "signed invite TTL must be between 60 and 86400 seconds"};
+    }
+
+    std::filesystem::path keyPath;
+    if (!request.writerAuthManifestPath.empty()) {
+        auto resolved = resolvePrivateKeyPathFromManifest(request.writerAuthManifestPath);
+        if (resolved) {
+            keyPath = std::move(resolved.value());
+        } else if (request.identityKeyPath.empty()) {
+            return resolved.error();
+        }
+    }
+    if (keyPath.empty()) {
+        if (request.identityKeyPath.empty()) {
+            return Error{ErrorCode::NotFound,
+                         "no local Ed25519 signing key configured (writer_auth_manifest or "
+                         "identity_key)"};
+        }
+        keyPath = request.identityKeyPath;
+    }
+
+    auto pemRes = readBoundedFile(keyPath, kMaxSigningKeyBytes, "Ed25519 private key");
+    if (!pemRes) {
+        return pemRes.error();
+    }
+    std::string privateKeyPem = std::move(pemRes.value());
+    yams::crypto::ScopedCleanse cleansePrivateKey(privateKeyPem);
+
+    auto pkeyRes = loadEd25519PrivateKey(privateKeyPem);
+    if (!pkeyRes) {
+        return pkeyRes.error();
+    }
+    auto pubPemRes = exportPublicKeyPem(pkeyRes.value().get());
+    if (!pubPemRes) {
+        return pubPemRes.error();
+    }
+
+    memory_sync::SyncInviteToken token;
+    token.version = memory_sync::SyncInviteToken::kCurrentVersion;
+    token.corpusId = request.corpusId;
+    token.epoch = request.epoch;
+    token.role = request.role;
+    token.inviterNodeId = request.inviterNodeId;
+    token.inviterPubKey = pubPemRes.value();
+
+    const auto nowUnixSec = std::chrono::duration_cast<std::chrono::seconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count();
+    token.expiresAtUnixSec = nowUnixSec + static_cast<std::int64_t>(request.ttlSeconds);
+
+    if (auto rngRes = yams::crypto::randomBytes(token.nonce); !rngRes) {
+        return rngRes.error();
+    }
+
+    auto sigHexRes = signEd25519PayloadHex(pkeyRes.value().get(), token.canonicalPayload());
+    if (!sigHexRes) {
+        return sigHexRes.error();
+    }
+    token.signatureHex = std::move(sigHexRes.value());
+
+    auto tokenStrRes = token.toTokenString();
+    if (!tokenStrRes) {
+        return tokenStrRes.error();
+    }
+
+    SignedInviteResult result;
+    result.tokenString = std::move(tokenStrRes.value());
+    result.inviterPubKeyPem = std::move(pubPemRes.value());
+    result.expiresAtUnixSec = token.expiresAtUnixSec;
+    return result;
 }
 
 Result<std::string> buildPairingUri(const PairingUri& uri) {
@@ -929,6 +1143,10 @@ MemorySyncConfigSummary readMemorySyncConfigSummary(const std::filesystem::path&
             summary.transport = val;
         } else if (key == "mode") {
             summary.mode = val;
+        } else if (key == "writer_auth_manifest") {
+            summary.writerAuthManifestPath = val;
+        } else if (key == "identity_key" || key == "identity_key_path") {
+            summary.identityKeyPath = val;
         }
     }
     return summary;
