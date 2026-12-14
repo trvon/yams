@@ -656,7 +656,7 @@ FusionTelemetryCounts recordFusionTelemetryAndStats(
         std::to_string(counts.vectorOnlyAboveThreshold);
     response.debugStats["vector_only_near_miss_eligible"] =
         std::to_string(counts.vectorOnlyNearMissEligible);
-    response.debugStats["adaptive_fusion_enabled"] = workingConfig.enableAdaptiveFusion ? "1" : "0";
+    response.debugStats["adaptive_fusion_enabled"] = "0";
     response.debugStats["no_anchor_threshold_relaxed"] = noAnchorThresholdRelaxed ? "1" : "0";
     return counts;
 }
@@ -731,10 +731,7 @@ void populateStageTraceDebugStats(const StageTraceContext& ctx, SearchResponse& 
             const bool scoreEligible =
                 workingConfig.enableStrongVectorOnlyRelief &&
                 signal.maxVectorRaw >= static_cast<double>(workingConfig.strongVectorOnlyMinScore);
-            const bool rankEligible = workingConfig.enableStrongVectorOnlyRelief &&
-                                      workingConfig.strongVectorOnlyTopRank > 0 &&
-                                      signal.bestVectorRank != std::numeric_limits<size_t>::max() &&
-                                      signal.bestVectorRank < workingConfig.strongVectorOnlyTopRank;
+            const bool rankEligible = false;
             if (scoreEligible) {
                 strongVectorOnlyScoreEligibleDocs++;
             }
@@ -796,7 +793,7 @@ void populateStageTraceDebugStats(const StageTraceContext& ctx, SearchResponse& 
         {"vector_only_penalty", workingConfig.vectorOnlyPenalty},
         {"strong_vector_only_relief_enabled", workingConfig.enableStrongVectorOnlyRelief},
         {"strong_vector_only_min_score", workingConfig.strongVectorOnlyMinScore},
-        {"strong_vector_only_top_rank", workingConfig.strongVectorOnlyTopRank},
+        {"strong_vector_only_top_rank", size_t{0}},
         {"strong_vector_only_penalty", workingConfig.strongVectorOnlyPenalty},
         {"strong_vector_only_docs", strongVectorOnlyDocs},
         {"strong_vector_only_score_eligible_docs", strongVectorOnlyScoreEligibleDocs},
@@ -1266,7 +1263,7 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
         response.debugStats["semantic_budget_mode"] =
             shortQueryBudgeted ? "short_query+pressure" : "pressure";
     }
-    if (corpusWarming && !workingConfig.bypassCorpusWarmingGate) {
+    if (corpusWarming) {
         workingConfig.enableGraphRerank = false;
         workingConfig.graphRerankTopN = 0;
         workingConfig.graphScoringBudgetMs = 0;
@@ -1886,8 +1883,7 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
         workingConfig.enableStrongVectorOnlyRelief ? "1" : "0";
     response.debugStats["strong_vector_only_min_score"] =
         fmt::format("{:.3f}", workingConfig.strongVectorOnlyMinScore);
-    response.debugStats["strong_vector_only_top_rank"] =
-        std::to_string(workingConfig.strongVectorOnlyTopRank);
+    response.debugStats["strong_vector_only_top_rank"] = "0";
     response.debugStats["strong_vector_only_penalty"] =
         fmt::format("{:.3f}", workingConfig.strongVectorOnlyPenalty);
     response.debugStats["relaxed_vector_retry_enabled"] = relaxedVectorRetryEnabled ? "1" : "0";
@@ -2096,7 +2092,7 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
         telemetry.vectorOnlyNearMissEligibleCount = fusionTelemetry.vectorOnlyNearMissEligible;
         telemetry.semanticRescueTarget = semanticRescueTarget;
         telemetry.semanticRescueFinalCount = semanticRescueFinalCount;
-        telemetry.adaptiveFusionEnabled = workingConfig.enableAdaptiveFusion;
+        telemetry.adaptiveFusionEnabled = false;
         telemetry.zoomLevel = effectiveZoomLevel;
 
         nlohmann::json stageSummary;

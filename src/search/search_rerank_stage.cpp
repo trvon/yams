@@ -273,8 +273,7 @@ RerankStageOutcome runSearchRerankStage(const RerankStageRequest& request) {
                       workingConfig.enableGraphRerank ? 1 : 0, request.kgScorer ? 1 : 0,
                       !results.empty() ? 1 : 0, results.size(),
                       request.gateDiagnostic.shortQueryBudgeted ? 1 : 0,
-                      request.gateDiagnostic.corpusWarming ? 1 : 0,
-                      workingConfig.bypassCorpusWarmingGate ? 1 : 0,
+                      request.gateDiagnostic.corpusWarming ? 1 : 0, 0,
                       request.gateDiagnostic.lexicalReady ? 1 : 0,
                       request.gateDiagnostic.awaitingDrain ? 1 : 0,
                       request.gateDiagnostic.postIngestInFlight,
@@ -306,8 +305,10 @@ RerankStageOutcome runSearchRerankStage(const RerankStageRequest& request) {
             graphCfg.budget =
                 std::chrono::milliseconds(std::max(0, workingConfig.graphScoringBudgetMs));
             graphCfg.enable_path_enumeration = workingConfig.graphEnablePathEnumeration;
-            graphCfg.max_paths = workingConfig.graphMaxPaths;
-            graphCfg.hop_decay = std::clamp(workingConfig.graphHopDecay, 0.0f, 1.0f);
+            constexpr std::size_t kGraphMaxPaths = 32;
+            constexpr float kGraphHopDecay = 0.90f;
+            graphCfg.max_paths = kGraphMaxPaths;
+            graphCfg.hop_decay = kGraphHopDecay;
 
             std::vector<std::string> candidateIds;
             candidateIds.reserve(rerankWindow);
@@ -365,8 +366,7 @@ RerankStageOutcome runSearchRerankStage(const RerankStageRequest& request) {
                     if (lookup && lookup.value().snapshot) {
                         TopologyCommunityStats communityStats;
                         communitySupport = topologyCommunitySupport(
-                            *lookup.value().snapshot, candidateIds,
-                            workingConfig.graphCommunityReferenceSize, &communityStats);
+                            *lookup.value().snapshot, candidateIds, 8.0f, &communityStats);
                         graphCommunitySupportedDocs = communityStats.supportedDocs;
                         graphLargestCommunity = communityStats.largestCommunity;
                         graphCommunitySourceUsed = "topology_snapshot";
@@ -375,11 +375,9 @@ RerankStageOutcome runSearchRerankStage(const RerankStageRequest& request) {
                 if (communitySupport.empty()) {
                     communitySupport = computeReciprocalCommunitySupport(
                         request.kgStore, candidateIds,
-                        std::max<std::size_t>(8, workingConfig.graphMaxNeighbors),
-                        workingConfig.graphCommunityReferenceSize, &graphCommunitySupportedDocs,
-                        &graphCommunityEdges, &graphLargestCommunity,
-                        workingConfig.graphCommunityDecayHalfLifeDays,
-                        workingConfig.graphCommunityMinEdgeWeight);
+                        std::max<std::size_t>(8, workingConfig.graphMaxNeighbors), 8.0f,
+                        &graphCommunitySupportedDocs, &graphCommunityEdges, &graphLargestCommunity,
+                        0.0f, 0.0f);
                 }
 
                 std::vector<float> rawSignals(rerankWindow, 0.0f);
@@ -489,8 +487,8 @@ RerankStageOutcome runSearchRerankStage(const RerankStageRequest& request) {
                     }
                 }
 
-                if (!boosted && workingConfig.graphFallbackToTopSignal &&
-                    topSignalIndex < rerankWindow && rawSignals[topSignalIndex] > 0.0f) {
+                if (!boosted && topSignalIndex < rerankWindow &&
+                    rawSignals[topSignalIndex] > 0.0f) {
                     const float fallbackBoost =
                         std::min(maxBoost * 0.5f, rerankWeight * rawSignals[topSignalIndex]);
                     if (fallbackBoost > 0.0f) {

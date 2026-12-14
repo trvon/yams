@@ -61,7 +61,7 @@ bool applyConceptBoost(std::vector<SearchResult>& results,
     }
 
     std::vector<uint32_t> matchCounts(scanLimit, 0);
-    const size_t minChunkSize = std::max<size_t>(1, config.minChunkSizeForParallel);
+    const size_t minChunkSize = 50;
     const size_t maxThreads = std::max<size_t>(1, std::thread::hardware_concurrency());
     const size_t chunkTarget = (scanLimit + minChunkSize - 1) / minChunkSize;
     const size_t numThreads = std::min(maxThreads, std::max<size_t>(1, chunkTarget));
