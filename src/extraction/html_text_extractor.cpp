@@ -1,8 +1,10 @@
 #include <spdlog/spdlog.h>
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <fstream>
-#include <sstream>
+#include <string_view>
+#include <yams/common/string_utils.h>
 #include <yams/extraction/html_text_extractor.h>
 #include <yams/extraction/text_extractor.h>
 
@@ -17,22 +19,41 @@ Result<ExtractionResult> HtmlTextExtractor::extract(const std::filesystem::path&
     result.extractionMethod = "html_text";
 
     try {
-        // Check file size
+        // Check file size upfront as a fast-path rejection
         auto fileSize = std::filesystem::file_size(path);
         if (fileSize > config.maxFileSize) {
             return Error{ErrorCode::ResourceExhausted,
                          "File exceeds maximum size: " + std::to_string(fileSize)};
         }
 
-        // Read file content
+        // Read file content in binary mode with a strict upper bound (guards against TOCTOU growth)
         std::ifstream file(path, std::ios::binary);
         if (!file) {
             return Error{ErrorCode::FileNotFound, "Cannot open file: " + path.string()};
         }
 
-        std::stringstream buffer;
-        buffer << file.rdbuf();
-        std::string html = buffer.str();
+        std::string html;
+        html.reserve(static_cast<size_t>(fileSize));
+        std::array<char, 65536> chunk{};
+        while (file) {
+            const size_t remaining = config.maxFileSize - html.size();
+            const size_t toRead =
+                (remaining == 0) ? size_t{1}
+                                 : std::min(chunk.size(), remaining < chunk.size() ? remaining + 1
+                                                                                   : chunk.size());
+            file.read(chunk.data(), static_cast<std::streamsize>(toRead));
+            const auto got = file.gcount();
+            if (got <= 0) {
+                break;
+            }
+            const auto bytesRead = static_cast<size_t>(got);
+            if (bytesRead > remaining) {
+                return Error{ErrorCode::ResourceExhausted,
+                             "File exceeds maximum size: " +
+                                 std::to_string(html.size() + bytesRead)};
+            }
+            html.append(chunk.data(), bytesRead);
+        }
 
         // Extract text from HTML
         result.text = extractTextFromHtml(html);
@@ -70,6 +91,11 @@ Result<ExtractionResult> HtmlTextExtractor::extractFromBuffer(std::span<const st
     result.extractionMethod = "html_text_buffer";
 
     try {
+        if (data.size() > config.maxFileSize) {
+            return Error{ErrorCode::ResourceExhausted,
+                         "Buffer exceeds maximum size: " + std::to_string(data.size())};
+        }
+
         // Convert bytes to string
         std::string html(reinterpret_cast<const char*>(data.data()), data.size());
 
@@ -269,9 +295,7 @@ std::string HtmlTextExtractor::convertBlockTagsToNewlines(const std::string& htm
         std::string tag_name = tag_content.substr(0, space_pos);
 
         // Convert to lowercase for comparison
-        std::string tag_lower = tag_name;
-        std::transform(tag_lower.begin(), tag_lower.end(), tag_lower.begin(),
-                       [](unsigned char c) { return std::tolower(c); });
+        std::string tag_lower = yams::common::asciiToLowerCopy(tag_name);
 
         // Check if this is a block tag
         bool is_block_tag =
@@ -340,11 +364,14 @@ std::string HtmlTextExtractor::decodeHtmlEntities(const std::string& text) {
             continue;
         }
 
-        // Check for numeric entities &#123;
-        if (pos + 2 < text.size() && text[pos + 1] == '#' && std::isdigit(text[pos + 2])) {
-            size_t end = text.find(';', pos + 2);
-            if (end != std::string::npos && end - pos < 10) { // Reasonable length
-                std::string num_str = text.substr(pos + 2, end - pos - 2);
+        // Check for numeric entities &#123; (bounded window avoids O(N^2) scans without ';')
+        if (pos + 2 < text.size() && text[pos + 1] == '#' &&
+            std::isdigit(static_cast<unsigned char>(text[pos + 2]))) {
+            const size_t windowLen = std::min<size_t>(8, text.size() - (pos + 2));
+            const size_t relEnd = std::string_view(text).substr(pos + 2, windowLen).find(';');
+            if (relEnd != std::string_view::npos) {
+                const size_t end = pos + 2 + relEnd;
+                std::string num_str = text.substr(pos + 2, relEnd);
                 try {
                     int code = std::stoi(num_str);
                     if (code > 0 && code < 128) {
@@ -358,12 +385,15 @@ std::string HtmlTextExtractor::decodeHtmlEntities(const std::string& text) {
             }
         }
 
-        // Check for hex entities &#x1A;
+        // Check for hex entities &#x1A; (bounded window avoids O(N^2) scans without ';')
         if (pos + 3 < text.size() && text[pos + 1] == '#' &&
-            (text[pos + 2] == 'x' || text[pos + 2] == 'X') && std::isxdigit(text[pos + 3])) {
-            size_t end = text.find(';', pos + 3);
-            if (end != std::string::npos && end - pos < 12) { // Reasonable length
-                std::string hex_str = text.substr(pos + 3, end - pos - 3);
+            (text[pos + 2] == 'x' || text[pos + 2] == 'X') &&
+            std::isxdigit(static_cast<unsigned char>(text[pos + 3]))) {
+            const size_t windowLen = std::min<size_t>(9, text.size() - (pos + 3));
+            const size_t relEnd = std::string_view(text).substr(pos + 3, windowLen).find(';');
+            if (relEnd != std::string_view::npos) {
+                const size_t end = pos + 3 + relEnd;
+                std::string hex_str = text.substr(pos + 3, relEnd);
                 try {
                     int code = std::stoi(hex_str, nullptr, 16);
                     if (code > 0 && code < 128) {
@@ -407,7 +437,7 @@ std::string HtmlTextExtractor::cleanWhitespace(const std::string& text) {
             if (consecutiveNewlines <= 2) {
                 result += '\n';
             }
-        } else if (std::isspace(c)) {
+        } else if (std::isspace(static_cast<unsigned char>(c))) {
             if (!lastWasSpace && !lastWasNewline) {
                 result += ' ';
                 lastWasSpace = true;
@@ -478,9 +508,7 @@ std::string HtmlTextExtractor::extractMetaDescription(const std::string& html) {
         }
 
         std::string meta_tag = html.substr(meta_start, meta_end - meta_start + 1);
-        std::string meta_lower = meta_tag;
-        std::transform(meta_lower.begin(), meta_lower.end(), meta_lower.begin(),
-                       [](unsigned char c) { return std::tolower(c); });
+        std::string meta_lower = yams::common::asciiToLowerCopy(meta_tag);
 
         // Check if this is a description meta tag
         bool is_description =
@@ -496,7 +524,8 @@ std::string HtmlTextExtractor::extractMetaDescription(const std::string& html) {
                 content_pos += 8; // Skip "content="
 
                 // Find the quote character
-                while (content_pos < meta_tag.size() && std::isspace(meta_tag[content_pos])) {
+                while (content_pos < meta_tag.size() &&
+                       std::isspace(static_cast<unsigned char>(meta_tag[content_pos]))) {
                     content_pos++;
                 }
 

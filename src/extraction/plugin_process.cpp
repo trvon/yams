@@ -3,6 +3,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -22,6 +23,11 @@
 #include <signal.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#else
+extern char** environ;
+#endif
 #endif
 
 namespace yams::extraction {
@@ -71,6 +77,105 @@ std::wstring escape_arg(const std::string& arg) {
 }
 #endif
 
+constexpr size_t kMaxStdoutBufferBytes = 64ULL * 1024 * 1024; // 64 MiB
+constexpr size_t kMaxStderrBufferBytes = 4ULL * 1024 * 1024;  // 4 MiB
+
+#ifndef _WIN32
+char** get_current_environ() noexcept {
+#ifdef __APPLE__
+    char*** envp = _NSGetEnviron();
+    return envp ? *envp : nullptr;
+#else
+    return environ;
+#endif
+}
+
+class UniqueFd {
+public:
+    UniqueFd() noexcept = default;
+    explicit UniqueFd(int fd) noexcept : fd_(fd) {}
+    ~UniqueFd() { reset(); }
+
+    UniqueFd(const UniqueFd&) = delete;
+    UniqueFd& operator=(const UniqueFd&) = delete;
+    UniqueFd(UniqueFd&& other) noexcept : fd_(other.release()) {}
+    UniqueFd& operator=(UniqueFd&& other) noexcept {
+        if (this != &other) {
+            reset(other.release());
+        }
+        return *this;
+    }
+
+    [[nodiscard]] int get() const noexcept { return fd_; }
+    [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
+
+    int release() noexcept {
+        int old = fd_;
+        fd_ = -1;
+        return old;
+    }
+
+    void reset(int new_fd = -1) noexcept {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+        fd_ = new_fd;
+    }
+
+private:
+    int fd_{-1};
+};
+
+#if !defined(__linux__)
+// Serializes pipe()+fcntl(FD_CLOEXEC) against concurrent fork() on platforms without pipe2().
+std::mutex& posix_cloexec_fork_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+#endif
+
+bool create_cloexec_pipe(UniqueFd& read_end, UniqueFd& write_end, std::string& err_msg) {
+    int fds[2] = {-1, -1};
+#if defined(__linux__)
+    if (pipe2(fds, O_CLOEXEC) < 0) {
+        err_msg = strerrorCopy(errno);
+        return false;
+    }
+    read_end.reset(fds[0]);
+    write_end.reset(fds[1]);
+    return true;
+#else
+    std::lock_guard<std::mutex> lock(posix_cloexec_fork_mutex());
+    if (pipe(fds) < 0) {
+        err_msg = strerrorCopy(errno);
+        return false;
+    }
+    UniqueFd r(fds[0]);
+    UniqueFd w(fds[1]);
+    if (fcntl(r.get(), F_SETFD, FD_CLOEXEC) < 0 || fcntl(w.get(), F_SETFD, FD_CLOEXEC) < 0) {
+        err_msg = strerrorCopy(errno);
+        return false;
+    }
+    read_end = std::move(r);
+    write_end = std::move(w);
+    return true;
+#endif
+}
+
+bool dup_to_std_fd(int fd, int target) noexcept {
+    if (fd == target) {
+        int flags = fcntl(target, F_GETFD);
+        return flags >= 0 && fcntl(target, F_SETFD, flags & ~FD_CLOEXEC) == 0;
+    }
+    while (dup2(fd, target) < 0) {
+        if (errno != EINTR) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 } // anonymous namespace
 
 /**
@@ -92,6 +197,7 @@ public:
     void terminate(std::chrono::milliseconds timeout);
     [[nodiscard]] std::vector<std::byte> read_stdout();
     void consume_stdout(size_t bytes);
+    [[nodiscard]] std::optional<std::string> read_stdout_line();
     [[nodiscard]] std::vector<std::byte> read_stderr();
     size_t write_stdin(std::span<const std::byte> data);
     void close_stdin();
@@ -105,24 +211,29 @@ private:
     void setup_pipes();
     void start_io_threads();
     void stop_io_threads();
-    void read_stdout_loop();
-    void read_stderr_loop();
+    void read_stdout_loop(yams::compat::stop_token stop);
+    void read_stderr_loop(yams::compat::stop_token stop);
+    void set_exit_code(int code) const noexcept {
+        exit_code_value_.store(code, std::memory_order_relaxed);
+        has_exit_code_.store(true, std::memory_order_release);
+    }
 
     PluginProcessConfig config_;
-    std::atomic<ProcessState> state_{ProcessState::Unstarted};
+    mutable std::atomic<ProcessState> state_{ProcessState::Unstarted};
     std::chrono::steady_clock::time_point start_time_;
-    std::optional<int> exit_code_;
+    mutable std::atomic<bool> has_exit_code_{false};
+    mutable std::atomic<int> exit_code_value_{0};
 
     // I/O buffers and synchronization
     std::vector<std::byte> stdout_buffer_;
+    size_t stdout_read_pos_{0};
+    size_t stdout_scan_pos_{0};
     std::vector<std::byte> stderr_buffer_;
+    bool stdout_overflow_logged_{false};
+    bool stderr_overflow_logged_{false};
     mutable std::mutex stdout_mutex_;
     mutable std::mutex stderr_mutex_;
     mutable std::mutex stdin_mutex_;
-
-    // I/O threads
-    yams::compat::jthread stdout_thread_; // C++20: auto-join on destruction
-    yams::compat::jthread stderr_thread_;
 
 #ifdef _WIN32
     // Windows-specific handles
@@ -133,12 +244,19 @@ private:
     HANDLE stderr_read_{INVALID_HANDLE_VALUE};
     DWORD process_id_{0};
 #else
-    // Unix-specific handles
+    // Unix-specific handles (declared before I/O threads so threads join before FDs close)
     pid_t process_id_{-1};
-    int stdin_fd_{-1};
-    int stdout_fd_{-1};
-    int stderr_fd_{-1};
+    UniqueFd stdin_fd_;
+    UniqueFd stdout_fd_;
+    UniqueFd stderr_fd_;
+    UniqueFd child_stdin_fd_;
+    UniqueFd child_stdout_fd_;
+    UniqueFd child_stderr_fd_;
 #endif
+
+    // I/O threads
+    yams::compat::jthread stdout_thread_; // C++20: auto-join on destruction
+    yams::compat::jthread stderr_thread_;
 };
 
 // ============================================================================
@@ -150,10 +268,13 @@ private:
 PluginProcess::Impl::Impl(PluginProcessConfig config) : config_{std::move(config)} {
     spdlog::debug("PluginProcess: Spawning process: {}", config_.executable.string());
 
-    // Ignore SIGPIPE globally to prevent crashes when plugin terminates unexpectedly
+    // Ignore SIGPIPE globally once to prevent crashes when plugin terminates unexpectedly
     // PBI-002: Critical fix for external_plugin_extractor SIGPIPE crashes (signal 13)
-    signal(SIGPIPE, SIG_IGN);
-    spdlog::debug("PluginProcess: SIGPIPE handling configured (ignored globally)");
+    static std::once_flag sigpipe_once;
+    std::call_once(sigpipe_once, []() {
+        signal(SIGPIPE, SIG_IGN);
+        spdlog::debug("PluginProcess: SIGPIPE handling configured (ignored globally)");
+    });
 
     state_.store(ProcessState::Starting, std::memory_order_release);
     start_time_ = std::chrono::steady_clock::now();
@@ -179,138 +300,242 @@ PluginProcess::Impl::~Impl() {
     }
     stop_io_threads();
 
-    // Close file descriptors
-    if (stdin_fd_ >= 0)
-        close(stdin_fd_);
-    if (stdout_fd_ >= 0)
-        close(stdout_fd_);
-    if (stderr_fd_ >= 0)
-        close(stderr_fd_);
+    // Close file descriptors explicitly after I/O threads have exited
+    stdin_fd_.reset();
+    stdout_fd_.reset();
+    stderr_fd_.reset();
+    child_stdin_fd_.reset();
+    child_stdout_fd_.reset();
+    child_stderr_fd_.reset();
 
     spdlog::debug("PluginProcess::~Impl(): Destructor completed");
 }
 
 void PluginProcess::Impl::setup_pipes() {
-    int stdin_pipe[2] = {-1, -1};
-    int stdout_pipe[2] = {-1, -1};
-    int stderr_pipe[2] = {-1, -1};
+    UniqueFd stdin_read;
+    UniqueFd stdin_write;
+    UniqueFd stdout_read;
+    UniqueFd stdout_write;
+    UniqueFd stderr_read;
+    UniqueFd stderr_write;
 
-    auto closePair = [](int (&fds)[2]) {
-        if (fds[0] >= 0)
-            close(fds[0]);
-        if (fds[1] >= 0)
-            close(fds[1]);
-    };
-
-    if (pipe(stdin_pipe) < 0 || pipe(stdout_pipe) < 0 || pipe(stderr_pipe) < 0) {
-        const auto message = strerrorCopy(errno);
-        closePair(stdin_pipe);
-        closePair(stdout_pipe);
-        closePair(stderr_pipe);
-        throw std::runtime_error("Failed to create pipes: " + message);
+    std::string err_msg;
+    if (!create_cloexec_pipe(stdin_read, stdin_write, err_msg) ||
+        !create_cloexec_pipe(stdout_read, stdout_write, err_msg) ||
+        !create_cloexec_pipe(stderr_read, stderr_write, err_msg)) {
+        throw std::runtime_error("Failed to create pipes: " + err_msg);
     }
 
-    // Set non-blocking on read ends
-    fcntl(stdout_pipe[0], F_SETFL, O_NONBLOCK);
-    fcntl(stderr_pipe[0], F_SETFL, O_NONBLOCK);
+    // Set non-blocking on parent read ends so I/O loops can poll stop_token cleanly
+    auto set_nonblock = [](int fd) {
+        int flags = fcntl(fd, F_GETFL);
+        if (flags >= 0) {
+            (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    };
+    set_nonblock(stdout_read.get());
+    set_nonblock(stderr_read.get());
 
-    stdin_fd_ = stdin_pipe[1];   // Parent writes to child stdin
-    stdout_fd_ = stdout_pipe[0]; // Parent reads from child stdout
-    stderr_fd_ = stderr_pipe[0]; // Parent reads from child stderr
-
-    // Store child ends for fork
-    config_.env["__YAMS_STDIN_FD__"] = std::to_string(stdin_pipe[0]);
-    config_.env["__YAMS_STDOUT_FD__"] = std::to_string(stdout_pipe[1]);
-    config_.env["__YAMS_STDERR_FD__"] = std::to_string(stderr_pipe[1]);
+    stdin_fd_ = std::move(stdin_write);  // Parent writes to child stdin
+    stdout_fd_ = std::move(stdout_read); // Parent reads from child stdout
+    stderr_fd_ = std::move(stderr_read); // Parent reads from child stderr
+    child_stdin_fd_ = std::move(stdin_read);
+    child_stdout_fd_ = std::move(stdout_write);
+    child_stderr_fd_ = std::move(stderr_write);
 }
 
 void PluginProcess::Impl::spawn_process() {
-    // Create a pipe to detect exec failures. The write end has FD_CLOEXEC set,
-    // so if exec succeeds, the pipe is automatically closed and the parent sees EOF.
+    // Create a pipe to detect exec failures. Both ends have FD_CLOEXEC set,
+    // so if exec succeeds, the write end is automatically closed and the parent sees EOF.
     // If exec fails, the child writes the errno to the pipe before exiting.
-    int exec_status_pipe[2] = {-1, -1};
-    if (pipe(exec_status_pipe) < 0) {
-        throw std::runtime_error("Failed to create exec status pipe: " + strerrorCopy(errno));
+    UniqueFd exec_status_read;
+    UniqueFd exec_status_write;
+    std::string pipe_err;
+    if (!create_cloexec_pipe(exec_status_read, exec_status_write, pipe_err)) {
+        throw std::runtime_error("Failed to create exec status pipe: " + pipe_err);
     }
-    // Set FD_CLOEXEC on the write end - this is the key to detecting exec failures
-    fcntl(exec_status_pipe[1], F_SETFD, FD_CLOEXEC);
 
-    pid_t pid = fork();
+    // Prepare all strings, argv, envp, workdir, and executable search candidates BEFORE fork()
+    // so the child performs zero heap allocations between fork() and execve().
+    std::string exe_str = config_.executable.string();
+    std::vector<char*> argv;
+    argv.reserve(config_.args.size() + 2);
+    argv.push_back(exe_str.data());
+    for (const auto& arg : config_.args) {
+        argv.push_back(const_cast<char*>(arg.c_str()));
+    }
+    argv.push_back(nullptr);
+
+    std::string workdir_str;
+    const char* workdir_cstr = nullptr;
+    if (config_.workdir) {
+        workdir_str = config_.workdir->string();
+        workdir_cstr = workdir_str.c_str();
+    }
+
+    // Build merged environment (parent environ + config_.env overrides)
+    std::unordered_map<std::string, std::string> merged_env;
+    if (char** cur_env = get_current_environ()) {
+        for (char** ep = cur_env; *ep != nullptr; ++ep) {
+            std::string_view entry(*ep);
+            const size_t eq = entry.find('=');
+            if (eq != std::string_view::npos) {
+                merged_env.emplace(std::string(entry.substr(0, eq)),
+                                   std::string(entry.substr(eq + 1)));
+            }
+        }
+    }
+    for (const auto& [key, value] : config_.env) {
+        if (!key.starts_with("__YAMS_")) {
+            merged_env[key] = value;
+        }
+    }
+
+    std::vector<std::string> env_storage;
+    env_storage.reserve(merged_env.size());
+    std::vector<char*> envp;
+    envp.reserve(merged_env.size() + 1);
+    for (const auto& [key, value] : merged_env) {
+        env_storage.push_back(key + "=" + value);
+    }
+    for (auto& entry : env_storage) {
+        envp.push_back(entry.data());
+    }
+    envp.push_back(nullptr);
+
+    // Pre-build /bin/sh fallback argv before fork() for ENOEXEC (matching execvp() semantics)
+    // with zero heap allocations in the child. Slot 1 is populated with the candidate path.
+    std::string sh_path = "/bin/sh";
+    std::vector<char*> sh_argv;
+    sh_argv.reserve(config_.args.size() + 3);
+    sh_argv.push_back(sh_path.data());
+    sh_argv.push_back(nullptr);
+    for (const auto& arg : config_.args) {
+        sh_argv.push_back(const_cast<char*>(arg.c_str()));
+    }
+    sh_argv.push_back(nullptr);
+
+    // Pre-compute PATH search candidates before fork() so execve() can replace execvp() safely
+    std::vector<std::string> candidate_paths;
+    if (exe_str.find('/') != std::string::npos) {
+        candidate_paths.push_back(exe_str);
+    } else {
+        std::string path_env = "/usr/bin:/bin";
+        if (auto it = merged_env.find("PATH"); it != merged_env.end()) {
+            path_env = it->second;
+        }
+        size_t start = 0;
+        while (start <= path_env.size()) {
+            const size_t colon = path_env.find(':', start);
+            const std::string_view dir =
+                (colon == std::string::npos)
+                    ? std::string_view(path_env).substr(start)
+                    : std::string_view(path_env).substr(start, colon - start);
+            if (dir.empty()) {
+                candidate_paths.push_back("./" + exe_str);
+            } else if (dir.back() == '/') {
+                candidate_paths.push_back(std::string(dir) + exe_str);
+            } else {
+                candidate_paths.push_back(std::string(dir) + "/" + exe_str);
+            }
+            if (colon == std::string::npos) {
+                break;
+            }
+            start = colon + 1;
+        }
+    }
+    std::vector<const char*> candidate_cstrs;
+    candidate_cstrs.reserve(candidate_paths.size());
+    for (const auto& candidate : candidate_paths) {
+        candidate_cstrs.push_back(candidate.c_str());
+    }
+
+    const int child_stdin = child_stdin_fd_.get();
+    const int child_stdout = child_stdout_fd_.get();
+    const int child_stderr = child_stderr_fd_.get();
+    const int status_read = exec_status_read.get();
+    const int status_write = exec_status_write.get();
+    const bool redirect_stderr = config_.redirect_stderr;
+    const size_t num_candidates = candidate_cstrs.size();
+    const char* const* candidates_ptr = candidate_cstrs.data();
+    char* const* argv_ptr = argv.data();
+    char** sh_argv_ptr = sh_argv.data();
+    const char* sh_path_cstr = sh_path.c_str();
+    char* const* envp_ptr = envp.data();
+
+    pid_t pid = -1;
+    {
+#if !defined(__linux__)
+        std::lock_guard<std::mutex> fork_lock(posix_cloexec_fork_mutex());
+#endif
+        pid = fork();
+    }
 
     if (pid < 0) {
-        close(exec_status_pipe[0]);
-        close(exec_status_pipe[1]);
         throw std::runtime_error("fork() failed: " + strerrorCopy(errno));
     }
 
     if (pid == 0) {
-        // Child process
-        close(exec_status_pipe[0]); // Close read end in child
-
+        // Child process: async-signal-safe syscalls only (zero heap allocations).
+        ::close(status_read);
         setpgid(0, 0);
-        int child_stdin = std::stoi(config_.env.at("__YAMS_STDIN_FD__"));
-        int child_stdout = std::stoi(config_.env.at("__YAMS_STDOUT_FD__"));
-        int child_stderr = std::stoi(config_.env.at("__YAMS_STDERR_FD__"));
 
-        // Redirect standard streams
-        dup2(child_stdin, STDIN_FILENO);
-        dup2(child_stdout, STDOUT_FILENO);
-        if (config_.redirect_stderr) {
-            dup2(child_stderr, STDERR_FILENO);
+        if (!dup_to_std_fd(child_stdin, STDIN_FILENO) ||
+            !dup_to_std_fd(child_stdout, STDOUT_FILENO) ||
+            (redirect_stderr && !dup_to_std_fd(child_stderr, STDERR_FILENO))) {
+            int err = errno;
+            (void)write(status_write, &err, sizeof(err));
+            _exit(127);
         }
 
-        // Close unused pipe ends
-        close(stdin_fd_);
-        close(stdout_fd_);
-        close(stderr_fd_);
-        close(child_stdin);
-        close(child_stdout);
-        close(child_stderr);
-
-        // Set working directory
-        if (config_.workdir) {
-            if (chdir(config_.workdir->c_str()) < 0) {
+        if (workdir_cstr != nullptr) {
+            if (chdir(workdir_cstr) < 0) {
                 int err = errno;
-                (void)write(exec_status_pipe[1], &err, sizeof(err));
+                (void)write(status_write, &err, sizeof(err));
                 _exit(127);
             }
         }
 
-        // Set environment variables
-        for (const auto& [key, value] : config_.env) {
-            if (!key.starts_with("__YAMS_")) {
-                (void)setenv(key.c_str(), value.c_str(), 1); // NOLINT(concurrency-mt-unsafe)
+        // All non-stdio pipe FDs carry FD_CLOEXEC and close automatically on execve().
+        int saved_err = ENOENT;
+        for (size_t i = 0; i < num_candidates; ++i) {
+            execve(candidates_ptr[i], argv_ptr, envp_ptr);
+            const int err = errno;
+            if (err == ENOEXEC) {
+                sh_argv_ptr[1] = const_cast<char*>(candidates_ptr[i]);
+                execve(sh_path_cstr, sh_argv_ptr, envp_ptr);
+                saved_err = errno;
+                break;
+            }
+            if (num_candidates == 1) {
+                saved_err = err;
+                break;
+            }
+            if (err != ENOENT && err != ENOTDIR) {
+                saved_err = err;
             }
         }
 
-        // Build argv
-        std::vector<char*> argv;
-        std::string exe_str = config_.executable.string();
-        argv.push_back(const_cast<char*>(exe_str.c_str()));
-        for (const auto& arg : config_.args) {
-            argv.push_back(const_cast<char*>(arg.c_str()));
-        }
-        argv.push_back(nullptr);
-
-        // Execute - if this succeeds, exec_status_pipe[1] is closed automatically (FD_CLOEXEC)
-        execvp(argv[0], argv.data());
-
-        // If exec fails, write the error code to the pipe
-        int err = errno;
-        (void)write(exec_status_pipe[1], &err, sizeof(err));
+        (void)write(status_write, &saved_err, sizeof(saved_err));
         _exit(127);
     }
 
-    // Parent process
+    // Parent process: close child pipe ends and exec-status write end immediately
     process_id_ = pid;
-    close(exec_status_pipe[1]); // Close write end in parent
+    child_stdin_fd_.reset();
+    child_stdout_fd_.reset();
+    child_stderr_fd_.reset();
+    exec_status_write.reset();
 
     // Read from the exec status pipe to check if exec succeeded
     // If exec succeeded, the pipe was closed by FD_CLOEXEC and read returns 0
     // If exec failed, we get the errno value
     int exec_error = 0;
-    ssize_t n = read(exec_status_pipe[0], &exec_error, sizeof(exec_error));
-    close(exec_status_pipe[0]);
+    ssize_t n = 0;
+    do {
+        n = read(exec_status_read.get(), &exec_error, sizeof(exec_error));
+    } while (n < 0 && errno == EINTR);
+    exec_status_read.reset();
 
     if (n < 0) {
         state_.store(ProcessState::Failed, std::memory_order_release);
@@ -320,28 +545,26 @@ void PluginProcess::Impl::spawn_process() {
     if (n > 0) {
         // exec failed - reap the zombie child
         int status = 0;
-        const pid_t waited = waitpid(pid, &status, 0);
+        pid_t waited = -1;
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
         if (waited == pid) {
             if (WIFEXITED(status)) {
-                exit_code_ = WEXITSTATUS(status);
+                set_exit_code(WEXITSTATUS(status));
             } else if (WIFSIGNALED(status)) {
-                exit_code_ = 128 + WTERMSIG(status);
+                set_exit_code(128 + WTERMSIG(status));
             } else {
-                exit_code_ = 127;
+                set_exit_code(127);
             }
         } else {
-            exit_code_ = 127;
+            set_exit_code(127);
         }
         state_.store(ProcessState::Failed, std::memory_order_release);
         throw std::runtime_error("exec failed: " + strerrorCopy(exec_error) +
                                  " (executable: " + config_.executable.string() + ")");
     }
     // n == 0 means EOF, exec succeeded
-
-    // Close child ends of pipes
-    close(std::stoi(config_.env.at("__YAMS_STDIN_FD__")));
-    close(std::stoi(config_.env.at("__YAMS_STDOUT_FD__")));
-    close(std::stoi(config_.env.at("__YAMS_STDERR_FD__")));
 
     spdlog::info("PluginProcess: Spawned process {} (pid={})", config_.executable.string(),
                  process_id_);
@@ -370,10 +593,7 @@ void PluginProcess::Impl::terminate(std::chrono::milliseconds timeout) {
     // Close stdin to signal EOF to the child process first
     {
         std::lock_guard lock{stdin_mutex_};
-        if (stdin_fd_ >= 0) {
-            close(stdin_fd_);
-            stdin_fd_ = -1;
-        }
+        stdin_fd_.reset();
     }
 
     // Try graceful shutdown (SIGTERM) to the process group
@@ -401,9 +621,9 @@ bool PluginProcess::Impl::wait_for_exit(std::chrono::milliseconds timeout) {
 
         if (result > 0) {
             if (WIFEXITED(status)) {
-                exit_code_ = WEXITSTATUS(status);
+                set_exit_code(WEXITSTATUS(status));
             } else if (WIFSIGNALED(status)) {
-                exit_code_ = 128 + WTERMSIG(status);
+                set_exit_code(128 + WTERMSIG(status));
             }
             return true;
         }
@@ -417,33 +637,44 @@ bool PluginProcess::Impl::wait_for_exit(std::chrono::milliseconds timeout) {
 size_t PluginProcess::Impl::write_stdin(std::span<const std::byte> data) {
     std::lock_guard lock{stdin_mutex_};
 
-    if (stdin_fd_ < 0 || !is_alive()) {
+    if (!stdin_fd_.valid() || !is_alive()) {
         return 0;
     }
 
-    ssize_t written = write(stdin_fd_, data.data(), data.size());
-    if (written < 0) {
-        // PBI-002: Detect broken pipe (plugin terminated unexpectedly)
-        if (errno == EPIPE) {
-            spdlog::error("PluginProcess: Broken pipe detected (plugin terminated) - errno: EPIPE");
-            state_.store(ProcessState::Terminated, std::memory_order_release);
-            return 0;
+    size_t total_written = 0;
+    while (total_written < data.size()) {
+        ssize_t written =
+            write(stdin_fd_.get(), data.data() + total_written, data.size() - total_written);
+        if (written < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            // PBI-002: Detect broken pipe (plugin terminated unexpectedly)
+            if (errno == EPIPE) {
+                spdlog::error(
+                    "PluginProcess: Broken pipe detected (plugin terminated) - errno: EPIPE");
+                state_.store(ProcessState::Terminated, std::memory_order_release);
+                return total_written;
+            }
+            spdlog::error("PluginProcess: Failed to write to stdin: {} (errno: {})",
+                          strerrorCopy(errno), errno);
+            return total_written;
         }
-        spdlog::error("PluginProcess: Failed to write to stdin: {} (errno: {})",
-                      strerrorCopy(errno), errno);
-        return 0;
+        if (written == 0) {
+            break;
+        }
+        total_written += static_cast<size_t>(written);
     }
 
-    return static_cast<size_t>(written);
+    return total_written;
 }
 
 void PluginProcess::Impl::close_stdin() {
     std::lock_guard lock{stdin_mutex_};
 
-    if (stdin_fd_ >= 0) {
-        spdlog::debug("PluginProcess: Closing stdin fd={} to signal EOF", stdin_fd_);
-        close(stdin_fd_);
-        stdin_fd_ = -1;
+    if (stdin_fd_.valid()) {
+        spdlog::debug("PluginProcess: Closing stdin fd={} to signal EOF", stdin_fd_.get());
+        stdin_fd_.reset();
     }
 }
 
@@ -714,7 +945,7 @@ bool PluginProcess::Impl::wait_for_exit(std::chrono::milliseconds timeout) {
     if (result == WAIT_OBJECT_0) {
         DWORD code;
         if (GetExitCodeProcess(process_handle_, &code)) {
-            exit_code_ = static_cast<int>(code);
+            set_exit_code(static_cast<int>(code));
         }
         return true;
     }
@@ -757,13 +988,13 @@ void PluginProcess::Impl::close_stdin() {
 
 void PluginProcess::Impl::start_io_threads() {
     // Stdout pump thread (C++20 jthread with stop_token)
-    stdout_thread_ =
-        yams::compat::jthread{[this](yams::compat::stop_token /*stop*/) { read_stdout_loop(); }};
+    stdout_thread_ = yams::compat::jthread{
+        [this](yams::compat::stop_token stop) { read_stdout_loop(std::move(stop)); }};
 
     // Stderr pump thread
     if (config_.redirect_stderr) {
         stderr_thread_ = yams::compat::jthread{
-            [this](yams::compat::stop_token /*stop*/) { read_stderr_loop(); }};
+            [this](yams::compat::stop_token stop) { read_stderr_loop(std::move(stop)); }};
     }
 }
 
@@ -804,52 +1035,72 @@ void PluginProcess::Impl::stop_io_threads() {
     spdlog::debug("PluginProcess: I/O threads stopped");
 }
 
-void PluginProcess::Impl::read_stdout_loop() {
+void PluginProcess::Impl::read_stdout_loop(yams::compat::stop_token stop) {
     std::array<std::byte, 4096> buffer;
 
-    // Keep reading until EOF or error, not just while process is alive.
-    // Data written to pipe before process exit is still readable.
-    while (true) {
+    auto append_bounded = [this](const std::byte* data, size_t count) {
+        std::lock_guard lock{stdout_mutex_};
+        const size_t buffered = stdout_buffer_.size() - stdout_read_pos_;
+        if (buffered < kMaxStdoutBufferBytes) {
+            const size_t avail = kMaxStdoutBufferBytes - buffered;
+            const size_t to_copy = std::min(count, avail);
+            stdout_buffer_.insert(stdout_buffer_.end(), data, data + to_copy);
+            if (to_copy < count && !stdout_overflow_logged_) {
+                stdout_overflow_logged_ = true;
+                spdlog::error(
+                    "PluginProcess: stdout buffer cap ({} bytes) reached; truncating excess output",
+                    kMaxStdoutBufferBytes);
+            }
+        } else if (!stdout_overflow_logged_) {
+            stdout_overflow_logged_ = true;
+            spdlog::error(
+                "PluginProcess: stdout buffer cap ({} bytes) reached; dropping excess output",
+                kMaxStdoutBufferBytes);
+        }
+    };
+
+    // Keep reading until EOF, error, or stop request.
+    while (!stop.stop_requested()) {
 #ifdef _WIN32
         // Check handle validity before blocking ReadFile call
         if (stdout_read_ == INVALID_HANDLE_VALUE) {
             break;
         }
-        DWORD bytes_read;
+        DWORD bytes_read = 0;
         if (ReadFile(stdout_read_, buffer.data(), static_cast<DWORD>(buffer.size()), &bytes_read,
                      nullptr) &&
             bytes_read > 0) {
-            std::lock_guard lock{stdout_mutex_};
-            stdout_buffer_.insert(stdout_buffer_.end(), buffer.begin(),
-                                  buffer.begin() + bytes_read);
+            append_bounded(buffer.data(), static_cast<size_t>(bytes_read));
         } else {
-            // ReadFile failed or returned 0 bytes - could be handle closed or process terminated
-            // If handle was closed to unblock us, exit the loop
             if (GetLastError() == ERROR_INVALID_HANDLE || stdout_read_ == INVALID_HANDLE_VALUE) {
                 break;
             }
-            // EOF or broken pipe - process has exited and no more data
             if (bytes_read == 0) {
+                break;
+            }
+            if (stop.stop_requested()) {
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds{10});
         }
 #else
-        ssize_t bytes_read = read(stdout_fd_, buffer.data(), buffer.size());
+        if (!stdout_fd_.valid()) {
+            break;
+        }
+        ssize_t bytes_read = read(stdout_fd_.get(), buffer.data(), buffer.size());
         if (bytes_read > 0) {
-            std::lock_guard lock{stdout_mutex_};
-            stdout_buffer_.insert(stdout_buffer_.end(), buffer.begin(),
-                                  buffer.begin() + bytes_read);
+            append_bounded(buffer.data(), static_cast<size_t>(bytes_read));
         } else if (bytes_read == 0) {
             // EOF - pipe closed by writer (process exited)
             break;
         } else {
-            // Error - check if it's a real error or just interrupted
             if (errno == EINTR) {
-                continue; // Retry on interrupt
+                continue; // Re-check stop_requested() at loop top
             }
-            // EAGAIN/EWOULDBLOCK shouldn't happen on blocking fd, but handle anyway
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (stop.stop_requested()) {
+                    break;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds{10});
                 continue;
             }
@@ -860,62 +1111,74 @@ void PluginProcess::Impl::read_stdout_loop() {
     }
 }
 
-void PluginProcess::Impl::read_stderr_loop() {
+void PluginProcess::Impl::read_stderr_loop(yams::compat::stop_token stop) {
     std::array<std::byte, 4096> buffer;
 
-    // Keep reading until EOF or error, not just while process is alive.
-    // Data written to pipe before process exit is still readable.
-    while (true) {
+    auto append_bounded = [this](const std::byte* data, size_t count) {
+        {
+            std::lock_guard lock{stderr_mutex_};
+            if (stderr_buffer_.size() < kMaxStderrBufferBytes) {
+                const size_t avail = kMaxStderrBufferBytes - stderr_buffer_.size();
+                const size_t to_copy = std::min(count, avail);
+                stderr_buffer_.insert(stderr_buffer_.end(), data, data + to_copy);
+                if (to_copy < count && !stderr_overflow_logged_) {
+                    stderr_overflow_logged_ = true;
+                    spdlog::warn("PluginProcess: stderr buffer cap ({} bytes) reached; truncating "
+                                 "excess output",
+                                 kMaxStderrBufferBytes);
+                }
+            } else if (!stderr_overflow_logged_) {
+                stderr_overflow_logged_ = true;
+                spdlog::warn(
+                    "PluginProcess: stderr buffer cap ({} bytes) reached; dropping excess output",
+                    kMaxStderrBufferBytes);
+            }
+        }
+        std::string_view msg = span_to_string_view(std::span<const std::byte>(data, count));
+        spdlog::debug("Plugin stderr: {}", msg);
+    };
+
+    // Keep reading until EOF, error, or stop request.
+    while (!stop.stop_requested()) {
 #ifdef _WIN32
-        // Check handle validity before blocking ReadFile call
         if (stderr_read_ == INVALID_HANDLE_VALUE) {
             break;
         }
-        DWORD bytes_read;
+        DWORD bytes_read = 0;
         if (ReadFile(stderr_read_, buffer.data(), static_cast<DWORD>(buffer.size()), &bytes_read,
                      nullptr) &&
             bytes_read > 0) {
-            std::lock_guard lock{stderr_mutex_};
-            stderr_buffer_.insert(stderr_buffer_.end(), buffer.begin(),
-                                  buffer.begin() + bytes_read);
-
-            // Log stderr output
-            std::string_view msg = span_to_string_view(
-                std::span<const std::byte>(buffer.data(), static_cast<size_t>(bytes_read)));
-            spdlog::debug("Plugin stderr: {}", msg);
+            append_bounded(buffer.data(), static_cast<size_t>(bytes_read));
         } else {
-            // ReadFile failed or returned 0 bytes - could be handle closed or process terminated
-            // If handle was closed to unblock us, exit the loop
             if (GetLastError() == ERROR_INVALID_HANDLE || stderr_read_ == INVALID_HANDLE_VALUE) {
                 break;
             }
-            // EOF or broken pipe - process has exited and no more data
             if (bytes_read == 0) {
+                break;
+            }
+            if (stop.stop_requested()) {
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds{10});
         }
 #else
-        ssize_t bytes_read = read(stderr_fd_, buffer.data(), buffer.size());
+        if (!stderr_fd_.valid()) {
+            break;
+        }
+        ssize_t bytes_read = read(stderr_fd_.get(), buffer.data(), buffer.size());
         if (bytes_read > 0) {
-            std::lock_guard lock{stderr_mutex_};
-            stderr_buffer_.insert(stderr_buffer_.end(), buffer.begin(),
-                                  buffer.begin() + bytes_read);
-
-            // Log stderr output
-            std::string_view msg = span_to_string_view(
-                std::span<const std::byte>(buffer.data(), static_cast<size_t>(bytes_read)));
-            spdlog::debug("Plugin stderr: {}", msg);
+            append_bounded(buffer.data(), static_cast<size_t>(bytes_read));
         } else if (bytes_read == 0) {
             // EOF - pipe closed by writer (process exited)
             break;
         } else {
-            // Error - check if it's a real error or just interrupted
             if (errno == EINTR) {
-                continue; // Retry on interrupt
+                continue; // Re-check stop_requested() at loop top
             }
-            // EAGAIN/EWOULDBLOCK shouldn't happen on blocking fd, but handle anyway
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (stop.stop_requested()) {
+                    break;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds{10});
                 continue;
             }
@@ -944,12 +1207,8 @@ bool PluginProcess::Impl::is_alive() const noexcept {
         if (GetExitCodeProcess(process_handle_, &exit_code)) {
             // STILL_ACTIVE means process hasn't exited yet
             if (exit_code != STILL_ACTIVE) {
-                // Process has exited - update internal state
-                // Note: this is mutable even though we're const, because
-                // we're just caching observed external state
-                const_cast<std::atomic<ProcessState>&>(state_).store(ProcessState::Terminated,
-                                                                     std::memory_order_release);
-                const_cast<std::optional<int>&>(exit_code_) = static_cast<int>(exit_code);
+                state_.store(ProcessState::Terminated, std::memory_order_release);
+                set_exit_code(static_cast<int>(exit_code));
                 return false;
             }
         }
@@ -959,8 +1218,7 @@ bool PluginProcess::Impl::is_alive() const noexcept {
     if (process_id_ > 0) {
         if (kill(process_id_, 0) == -1 && errno == ESRCH) {
             // Process doesn't exist anymore
-            const_cast<std::atomic<ProcessState>&>(state_).store(ProcessState::Terminated,
-                                                                 std::memory_order_release);
+            state_.store(ProcessState::Terminated, std::memory_order_release);
             return false;
         }
     }
@@ -970,15 +1228,59 @@ bool PluginProcess::Impl::is_alive() const noexcept {
 
 std::vector<std::byte> PluginProcess::Impl::read_stdout() {
     std::lock_guard lock{stdout_mutex_};
-    return stdout_buffer_;
+    return std::vector<std::byte>(stdout_buffer_.begin() + static_cast<ptrdiff_t>(stdout_read_pos_),
+                                  stdout_buffer_.end());
 }
 
 void PluginProcess::Impl::consume_stdout(size_t bytes) {
     std::lock_guard lock{stdout_mutex_};
-    if (bytes > 0 && bytes <= stdout_buffer_.size()) {
-        stdout_buffer_.erase(stdout_buffer_.begin(),
-                             stdout_buffer_.begin() + static_cast<ptrdiff_t>(bytes));
+    const size_t buffered = stdout_buffer_.size() - stdout_read_pos_;
+    if (bytes > 0 && bytes <= buffered) {
+        stdout_read_pos_ += bytes;
+        if (stdout_scan_pos_ < stdout_read_pos_) {
+            stdout_scan_pos_ = stdout_read_pos_;
+        }
+        if (stdout_read_pos_ == stdout_buffer_.size()) {
+            stdout_buffer_.clear();
+            stdout_read_pos_ = 0;
+            stdout_scan_pos_ = 0;
+        } else if (stdout_read_pos_ >= 4096 && stdout_read_pos_ * 2 >= stdout_buffer_.size()) {
+            stdout_buffer_.erase(stdout_buffer_.begin(),
+                                 stdout_buffer_.begin() + static_cast<ptrdiff_t>(stdout_read_pos_));
+            stdout_scan_pos_ -= stdout_read_pos_;
+            stdout_read_pos_ = 0;
+        }
     }
+}
+
+std::optional<std::string> PluginProcess::Impl::read_stdout_line() {
+    std::lock_guard lock{stdout_mutex_};
+    if (stdout_scan_pos_ < stdout_read_pos_) {
+        stdout_scan_pos_ = stdout_read_pos_;
+    }
+    auto it = std::find(stdout_buffer_.begin() + static_cast<ptrdiff_t>(stdout_scan_pos_),
+                        stdout_buffer_.end(), std::byte{'\n'});
+    if (it == stdout_buffer_.end()) {
+        stdout_scan_pos_ = stdout_buffer_.size();
+        return std::nullopt;
+    }
+    const auto newline_pos = static_cast<size_t>(std::distance(stdout_buffer_.begin(), it));
+    const size_t line_len = newline_pos - stdout_read_pos_;
+    std::string line(reinterpret_cast<const char*>(stdout_buffer_.data() + stdout_read_pos_),
+                     line_len);
+    stdout_read_pos_ = newline_pos + 1;
+    stdout_scan_pos_ = stdout_read_pos_;
+    if (stdout_read_pos_ == stdout_buffer_.size()) {
+        stdout_buffer_.clear();
+        stdout_read_pos_ = 0;
+        stdout_scan_pos_ = 0;
+    } else if (stdout_read_pos_ >= 4096 && stdout_read_pos_ * 2 >= stdout_buffer_.size()) {
+        stdout_buffer_.erase(stdout_buffer_.begin(),
+                             stdout_buffer_.begin() + static_cast<ptrdiff_t>(stdout_read_pos_));
+        stdout_scan_pos_ -= stdout_read_pos_;
+        stdout_read_pos_ = 0;
+    }
+    return line;
 }
 
 std::vector<std::byte> PluginProcess::Impl::read_stderr() {
@@ -996,7 +1298,10 @@ std::chrono::milliseconds PluginProcess::Impl::uptime() const noexcept {
 }
 
 std::optional<int> PluginProcess::Impl::exit_code() const noexcept {
-    return exit_code_;
+    if (!has_exit_code_.load(std::memory_order_acquire)) {
+        return std::nullopt;
+    }
+    return exit_code_value_.load(std::memory_order_relaxed);
 }
 
 // ============================================================================
@@ -1029,6 +1334,10 @@ std::vector<std::byte> PluginProcess::read_stdout() {
 
 void PluginProcess::consume_stdout(size_t bytes) {
     impl_->consume_stdout(bytes);
+}
+
+std::optional<std::string> PluginProcess::read_stdout_line() {
+    return impl_->read_stdout_line();
 }
 
 std::vector<std::byte> PluginProcess::read_stderr() {

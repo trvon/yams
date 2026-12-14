@@ -1,4 +1,5 @@
 #define NOMINMAX
+#include <yams/common/string_utils.h>
 #include <yams/storage/storage_backend.h>
 #include <yams/storage/storage_engine.h>
 
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <limits>
 #include <list>
 #include <mutex>
 #include <optional>
@@ -80,6 +82,7 @@ public:
         auto age = std::chrono::duration_cast<std::chrono::seconds>(now - iter->second.timestamp);
         if (age.count() > static_cast<long>(ttl_)) {
             currentSize_ -= iter->second.size;
+            accessOrder_.remove(key);
             cache_.erase(iter);
             return std::nullopt;
         }
@@ -99,6 +102,11 @@ public:
         if (iter != cache_.end()) {
             currentSize_ -= iter->second.size;
             accessOrder_.remove(key);
+            cache_.erase(iter);
+        }
+
+        if (maxSize_ == 0 || data.size() > maxSize_) {
+            return;
         }
 
         // Evict LRU entries if needed
@@ -119,6 +127,16 @@ public:
         accessOrder_.push_front(key);
     }
 
+    void erase(const std::string& key) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto iter = cache_.find(key);
+        if (iter != cache_.end()) {
+            currentSize_ -= iter->second.size;
+            accessOrder_.remove(key);
+            cache_.erase(iter);
+        }
+    }
+
     void clear() {
         std::lock_guard<std::mutex> lock(mutex_);
         cache_.clear();
@@ -135,14 +153,54 @@ private:
     mutable std::mutex mutex_;
 };
 
+constexpr size_t kMaxHttpResponseBytes = 256ULL * 1024ULL * 1024ULL;
+constexpr size_t kMaxHttpHeaders = 1024;
+constexpr size_t kMaxHttpHeaderLineBytes = 64ULL * 1024ULL;
+
+struct ResponseBuffer {
+    std::vector<uint8_t> data;
+    size_t maxBytes{kMaxHttpResponseBytes};
+    bool overflowed{false};
+};
+
+struct CurlSlistGuard {
+    curl_slist* list{nullptr};
+    CurlSlistGuard() = default;
+    CurlSlistGuard(const CurlSlistGuard&) = delete;
+    CurlSlistGuard& operator=(const CurlSlistGuard&) = delete;
+    ~CurlSlistGuard() {
+        if (list != nullptr) {
+            curl_slist_free_all(list);
+        }
+    }
+};
+
 // Write callback for libcurl
 static auto writeCallback(void* contents, size_t size, size_t nmemb, void* userp) -> size_t {
-    auto* out = static_cast<std::vector<uint8_t>*>(userp);
-    size_t totalSize = size * nmemb;
-    auto* bytes = static_cast<uint8_t*>(contents);
-    std::span<const uint8_t> src(bytes, totalSize);
-    out->insert(out->end(), src.begin(), src.end());
-    return totalSize;
+    if (userp == nullptr) {
+        return 0;
+    }
+    auto* buf = static_cast<ResponseBuffer*>(userp);
+    if (nmemb != 0 && size > std::numeric_limits<size_t>::max() / nmemb) {
+        buf->overflowed = true;
+        return 0;
+    }
+    const size_t totalSize = size * nmemb;
+    if (totalSize == 0) {
+        return 0;
+    }
+    if (contents == nullptr || totalSize > buf->maxBytes - buf->data.size()) {
+        buf->overflowed = true;
+        return 0;
+    }
+    try {
+        auto* bytes = static_cast<uint8_t*>(contents);
+        buf->data.insert(buf->data.end(), bytes, bytes + totalSize);
+        return totalSize;
+    } catch (...) {
+        buf->overflowed = true;
+        return 0;
+    }
 }
 
 // Read callback for libcurl uploads
@@ -171,7 +229,6 @@ class URLBackend::Impl {
 public:
     std::atomic<bool> healthy{true};
     std::atomic<uint64_t> errorCount{0};
-    std::string lastError;
 
     // Retry helpers
     static auto isRetryable(const Error& err) -> bool {
@@ -183,10 +240,14 @@ public:
     }
 
     void backoff(int attempt) const {
-        int delay = static_cast<int>(config.baseRetryMs) * (1 << attempt);
+        const int shift = std::clamp(attempt, 0, 30);
+        const uint64_t multiplier = 1ULL << shift;
+        uint64_t delay = (config.baseRetryMs > 60000ULL / multiplier)
+                             ? 60000ULL
+                             : config.baseRetryMs * multiplier;
         if (config.jitterMs > 0) {
             static thread_local std::mt19937 rng{std::random_device{}()};
-            std::uniform_int_distribution<int> dist(0, static_cast<int>(config.jitterMs));
+            std::uniform_int_distribution<uint64_t> dist(0, config.jitterMs);
             delay += dist(rng);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(delay));
@@ -198,24 +259,42 @@ public:
     };
 
     static auto headerCallback(char* buffer, size_t size, size_t nitems, void* userdata) -> size_t {
-        auto line = std::string(buffer, size * nitems);
-        auto pos = line.find(':');
-        if (pos != std::string::npos) {
-            auto name = line.substr(0, pos);
-            auto value = line.substr(pos + 1);
-            while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
-                value.erase(0, 1);
-            }
-            while (!value.empty() && (value.back() == '\r' || value.back() == '\n')) {
-                value.pop_back();
-            }
-            auto* hdrs = static_cast<HeadResult*>(userdata);
-            hdrs->headers[name] = value;
+        if (nitems != 0 && size > std::numeric_limits<size_t>::max() / nitems) {
+            return 0;
         }
-        return size * nitems;
+        const size_t totalSize = size * nitems;
+        if (userdata == nullptr || buffer == nullptr || totalSize == 0) {
+            return totalSize;
+        }
+        if (totalSize > kMaxHttpHeaderLineBytes) {
+            return 0;
+        }
+        try {
+            auto* hdrs = static_cast<HeadResult*>(userdata);
+            if (hdrs->headers.size() >= kMaxHttpHeaders) {
+                return totalSize;
+            }
+            auto line = std::string(buffer, totalSize);
+            auto pos = line.find(':');
+            if (pos != std::string::npos) {
+                auto name = line.substr(0, pos);
+                auto value = line.substr(pos + 1);
+                while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+                    value.erase(0, 1);
+                }
+                while (!value.empty() && (value.back() == '\r' || value.back() == '\n')) {
+                    value.pop_back();
+                }
+                hdrs->headers[std::move(name)] = std::move(value);
+            }
+            return totalSize;
+        } catch (...) {
+            return 0;
+        }
     }
 
     auto performHEADOnce(const std::string& url) -> Result<HeadResult> {
+        CurlSlistGuard authHeaders;
         CURL* curl = curl_easy_init();
         if (curl == nullptr) {
             return {Error{ErrorCode::Unknown, "CURL init failed"}};
@@ -226,43 +305,33 @@ public:
         curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerCallback);
         curl_easy_setopt(curl, CURLOPT_HEADERDATA, &result);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, static_cast<long>(config.requestTimeout));
-        configureAuth(curl);
+        configureAuth(curl, authHeaders);
         CURLcode res = curl_easy_perform(curl);
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &result.statusCode);
         curl_easy_cleanup(curl);
         if (res != CURLE_OK) {
             healthy.store(false);
             ++errorCount;
-            lastError = curl_easy_strerror(res);
-            return {Error{ErrorCode::NetworkError, lastError}};
+            return {Error{ErrorCode::NetworkError, curl_easy_strerror(res)}};
         }
 
         if (result.statusCode != 0 && result.statusCode != HTTP_NOT_FOUND &&
             !isHttpSuccess(result.statusCode)) {
             healthy.store(false);
             ++errorCount;
-            lastError = "HTTP error: " + std::to_string(result.statusCode);
-            return {Error{ErrorCode::NetworkError, lastError}};
+            return {
+                Error{ErrorCode::NetworkError, "HTTP error: " + std::to_string(result.statusCode)}};
         }
 
         healthy.store(true);
         return result;
     }
 
-    // existing members unchanged...
     BackendConfig config;
     std::string scheme;
     std::string host;
     std::string basePath;
     std::unique_ptr<LRUCache> cache;
-    curl_slist* authHeaders_{nullptr};
-
-    ~Impl() {
-        if (authHeaders_) {
-            curl_slist_free_all(authHeaders_);
-            authHeaders_ = nullptr;
-        }
-    }
 
     auto parseURL(const std::string& url) -> Result<void> {
         // Parse URL: scheme://[user:pass@]host[:port]/path
@@ -309,16 +378,39 @@ public:
         return {};
     }
 
-    auto buildURL(std::string_view key) const -> std::string {
+    auto buildURL(std::string_view key) const -> Result<std::string> {
+        if (key.empty()) {
+            return Error{ErrorCode::InvalidArgument, "URL backend key must not be empty"};
+        }
+        std::size_t segStart = 0;
+        for (std::size_t i = 0; i <= key.size(); ++i) {
+            if (i < key.size()) {
+                const auto ch = static_cast<unsigned char>(key[i]);
+                if (ch == '?' || ch == '#' || ch == '\\' || ch < 0x20 || ch == 0x7f) {
+                    return Error{ErrorCode::InvalidArgument,
+                                 "URL backend key contains forbidden character"};
+                }
+                if (ch != '/') {
+                    continue;
+                }
+            }
+            const auto segment = key.substr(segStart, i - segStart);
+            if (segment == "..") {
+                return Error{ErrorCode::InvalidArgument,
+                             "URL backend key must not contain '..' segments"};
+            }
+            segStart = i + 1;
+        }
+
         std::string url = scheme + "://" + host + basePath;
         if (!url.empty() && url.back() != '/') {
             url += '/';
         }
-        url += std::string(key);
+        url += yams::common::percentEncode(key, /*encodeSlash=*/false);
         return url;
     }
 
-    auto configureAuth(CURL* curl) -> Result<void> {
+    auto configureAuth(CURL* curl, CurlSlistGuard& authHeaders) const -> Result<void> {
         if (!config.credentials.empty()) {
             // Use credentials from URL or config
             auto userIt = config.credentials.find("username");
@@ -335,12 +427,10 @@ public:
                 if (headerValue.find(": ") == std::string::npos) {
                     headerValue = "Authorization: " + headerValue;
                 }
-                if (authHeaders_) {
-                    curl_slist_free_all(authHeaders_);
-                }
-                authHeaders_ = curl_slist_append(nullptr, headerValue.c_str());
-                if (authHeaders_) {
-                    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, authHeaders_);
+                curl_slist* updated = curl_slist_append(authHeaders.list, headerValue.c_str());
+                if (updated != nullptr) {
+                    authHeaders.list = updated;
+                    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, authHeaders.list);
                 }
             }
         }
@@ -352,24 +442,30 @@ public:
     }
 
     auto performGETOnce(const std::string& url) -> Result<std::vector<std::byte>> {
+        CurlSlistGuard authHeaders;
         CURL* curl = curl_easy_init();
         if (curl == nullptr) {
             return {Error{ErrorCode::Unknown, "Failed to initialize CURL"}};
         }
 
-        std::vector<uint8_t> buffer;
+        ResponseBuffer buffer;
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, static_cast<long>(config.requestTimeout));
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 
-        configureAuth(curl);
+        configureAuth(curl, authHeaders);
 
         CURLcode res = curl_easy_perform(curl);
         long httpCode = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
         curl_easy_cleanup(curl);
+
+        if (buffer.overflowed) {
+            return {
+                Error{ErrorCode::ResourceExhausted, "HTTP response exceeded maximum allowed size"}};
+        }
 
         if (res != CURLE_OK) {
             return {Error{ErrorCode::NetworkError, curl_easy_strerror(res)}};
@@ -384,14 +480,15 @@ public:
         }
 
         // Convert to std::byte vector
-        std::vector<std::byte> result(buffer.size());
-        std::ranges::transform(buffer, result.begin(),
+        std::vector<std::byte> result(buffer.data.size());
+        std::ranges::transform(buffer.data, result.begin(),
                                [](uint8_t byteVal) { return std::byte{byteVal}; });
 
         return result;
     }
 
     auto performPUTOnce(const std::string& url, std::span<const std::byte> data) -> Result<void> {
+        CurlSlistGuard authHeaders;
         CURL* curl = curl_easy_init();
         if (curl == nullptr) {
             return {Error{ErrorCode::Unknown, "Failed to initialize CURL"}};
@@ -406,7 +503,7 @@ public:
         curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(data.size()));
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, static_cast<long>(config.requestTimeout));
 
-        configureAuth(curl);
+        configureAuth(curl, authHeaders);
 
         CURLcode res = curl_easy_perform(curl);
         long httpCode = 0;
@@ -425,6 +522,7 @@ public:
     }
 
     auto performDELETEOnce(const std::string& url) -> Result<void> {
+        CurlSlistGuard authHeaders;
         CURL* curl = curl_easy_init();
         if (curl == nullptr) {
             return {Error{ErrorCode::Unknown, "Failed to initialize CURL"}};
@@ -434,7 +532,7 @@ public:
         curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, static_cast<long>(config.requestTimeout));
 
-        configureAuth(curl);
+        configureAuth(curl, authHeaders);
 
         CURLcode res = curl_easy_perform(curl);
         long httpCode = 0;
@@ -534,10 +632,13 @@ auto URLBackend::initialize(const BackendConfig& config) -> Result<void> {
 }
 
 auto URLBackend::store(std::string_view key, std::span<const std::byte> data) -> Result<void> {
-    std::string url = pImpl->buildURL(key);
+    auto url = pImpl->buildURL(key);
+    if (!url) {
+        return url.error();
+    }
 
-    auto result = pImpl->performPUT(url, data);
-    if (result) {
+    auto result = pImpl->performPUT(url.value(), data);
+    if (result && pImpl->cache) {
         // Update cache on successful write
         pImpl->cache->put(std::string(key), std::vector<std::byte>(data.begin(), data.end()));
     }
@@ -546,19 +647,25 @@ auto URLBackend::store(std::string_view key, std::span<const std::byte> data) ->
 }
 
 auto URLBackend::retrieve(std::string_view key) const -> Result<std::vector<std::byte>> {
+    auto url = pImpl->buildURL(key);
+    if (!url) {
+        return url.error();
+    }
+
     std::string keyStr(key);
 
     // Check cache first
-    if (auto cached = pImpl->cache->get(keyStr)) {
-        spdlog::debug("Cache hit for key: {}", key);
-        return cached.value();
+    if (pImpl->cache) {
+        if (auto cached = pImpl->cache->get(keyStr)) {
+            spdlog::debug("Cache hit for key: {}", key);
+            return cached.value();
+        }
     }
 
     // Fetch from remote
-    std::string url = pImpl->buildURL(key);
-    auto result = pImpl->performGET(url);
+    auto result = pImpl->performGET(url.value());
 
-    if (result) {
+    if (result && pImpl->cache) {
         // Update cache
         pImpl->cache->put(keyStr, result.value());
     }
@@ -567,8 +674,11 @@ auto URLBackend::retrieve(std::string_view key) const -> Result<std::vector<std:
 }
 
 auto URLBackend::exists(std::string_view key) const -> Result<bool> {
-    std::string url = pImpl->buildURL(key);
-    auto headResult = pImpl->performHEAD(url);
+    auto url = pImpl->buildURL(key);
+    if (!url) {
+        return url.error();
+    }
+    auto headResult = pImpl->performHEAD(url.value());
     if (!headResult) {
         // Convert network errors into false (not found) where appropriate
         if (headResult.error().code == ErrorCode::ChunkNotFound) {
@@ -589,8 +699,15 @@ auto URLBackend::exists(std::string_view key) const -> Result<bool> {
 }
 
 auto URLBackend::remove(std::string_view key) -> Result<void> {
-    std::string url = pImpl->buildURL(key);
-    return pImpl->performDELETE(url);
+    auto url = pImpl->buildURL(key);
+    if (!url) {
+        return url.error();
+    }
+    auto result = pImpl->performDELETE(url.value());
+    if (result && pImpl->cache) {
+        pImpl->cache->erase(std::string(key));
+    }
+    return result;
 }
 
 auto URLBackend::list(std::string_view prefix) const -> Result<std::vector<std::string>> {
@@ -607,34 +724,32 @@ auto URLBackend::list(std::string_view prefix) const -> Result<std::vector<std::
     }
     if (!prefix.empty()) {
         url += "?prefix=";
-        CURL* esc = curl_easy_init();
-        if (esc != nullptr) {
-            char* escaped = curl_easy_escape(esc, prefix.data(), static_cast<int>(prefix.size()));
-            if (escaped != nullptr) {
-                url += escaped;
-                curl_free(escaped);
-            }
-            curl_easy_cleanup(esc);
-        }
+        url += yams::common::percentEncode(prefix, /*encodeSlash=*/true);
     }
 
+    CurlSlistGuard authHeaders;
     CURL* curl = curl_easy_init();
     if (curl == nullptr) {
         return Error{ErrorCode::NetworkError, "Failed to initialize CURL for listing"};
     }
 
-    std::vector<uint8_t> buffer;
+    ResponseBuffer buffer;
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, static_cast<long>(pImpl->config.requestTimeout));
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    pImpl->configureAuth(curl);
+    pImpl->configureAuth(curl, authHeaders);
 
     CURLcode res = curl_easy_perform(curl);
     long httpCode = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
     curl_easy_cleanup(curl);
+
+    if (buffer.overflowed) {
+        return Error{ErrorCode::ResourceExhausted,
+                     "List HTTP response exceeded maximum allowed size"};
+    }
 
     if (res != CURLE_OK) {
         return Error{ErrorCode::NetworkError, curl_easy_strerror(res)};
@@ -647,7 +762,7 @@ auto URLBackend::list(std::string_view prefix) const -> Result<std::vector<std::
     }
 
     std::vector<std::string> keys;
-    std::string_view body(reinterpret_cast<const char*>(buffer.data()), buffer.size());
+    std::string_view body(reinterpret_cast<const char*>(buffer.data.data()), buffer.data.size());
     size_t pos = 0;
     while (pos < body.size()) {
         size_t nl = body.find('\n', pos);
@@ -696,7 +811,9 @@ auto URLBackend::getType() const -> std::string {
 }
 
 auto URLBackend::flush() -> Result<void> {
-    pImpl->cache->clear();
+    if (pImpl->cache) {
+        pImpl->cache->clear();
+    }
     return {};
 }
 

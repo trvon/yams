@@ -6,6 +6,7 @@
 #include <yams/storage/storage_backend.h>
 #include <yams/storage/storage_backend_engine_adapter.h>
 
+#include <nlohmann/json.hpp>
 #include <curl/curl.h>
 
 #if defined(__APPLE__)
@@ -99,17 +100,37 @@ std::string stripBearerPrefix(std::string value) {
     return value;
 }
 
+constexpr size_t kMaxCloudflareResponseBytes = 4ULL * 1024ULL * 1024ULL;
+
+struct CloudflareResponseBuffer {
+    std::string body;
+    bool overflowed{false};
+};
+
 size_t writeResponse(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    if (!userdata) {
+        return 0;
+    }
+    auto* buf = static_cast<CloudflareResponseBuffer*>(userdata);
     if (size != 0 && nmemb > std::numeric_limits<size_t>::max() / size) {
+        buf->overflowed = true;
         return 0;
     }
     const size_t bytes = size * nmemb;
-    if (!userdata || !ptr || bytes == 0) {
+    if (bytes == 0) {
         return 0;
     }
-    auto* out = static_cast<std::string*>(userdata);
-    out->append(ptr, bytes);
-    return bytes;
+    if (!ptr || bytes > kMaxCloudflareResponseBytes - buf->body.size()) {
+        buf->overflowed = true;
+        return 0;
+    }
+    try {
+        buf->body.append(ptr, bytes);
+        return bytes;
+    } catch (...) {
+        buf->overflowed = true;
+        return 0;
+    }
 }
 
 struct CloudflareApiResponse {
@@ -158,7 +179,7 @@ Result<CloudflareApiResponse> callCloudflareApi(const std::string& method, const
         return Error{ErrorCode::InternalError, "Failed to initialize curl"};
     }
 
-    std::string responseBody;
+    CloudflareResponseBuffer responseBuf;
     std::string requestBody;
     struct curl_slist* headers = nullptr;
     auto cleanup = [&]() {
@@ -172,8 +193,8 @@ Result<CloudflareApiResponse> callCloudflareApi(const std::string& method, const
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeResponse);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBody);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBuf);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
 
     std::string authHeader = "Authorization: Bearer " + bearerToken;
     headers = curl_slist_append(headers, authHeader.c_str());
@@ -199,6 +220,12 @@ Result<CloudflareApiResponse> callCloudflareApi(const std::string& method, const
     long httpStatus = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpStatus);
 
+    if (responseBuf.overflowed) {
+        cleanup();
+        return Error{ErrorCode::ResourceExhausted,
+                     "Cloudflare API response exceeded maximum allowed size"};
+    }
+
     if (performCode != CURLE_OK) {
         std::string err =
             std::string("Cloudflare API request failed: ") + curl_easy_strerror(performCode);
@@ -209,21 +236,21 @@ Result<CloudflareApiResponse> callCloudflareApi(const std::string& method, const
     if (httpStatus >= 400) {
         std::string message =
             "Cloudflare API request failed (HTTP " + std::to_string(httpStatus) + ")";
-        message += ": " + extractCloudflareErrorMessage(responseBody);
+        message += ": " + extractCloudflareErrorMessage(responseBuf.body);
         cleanup();
         return Error{ErrorCode::PermissionDenied, message};
     }
 
-    if (!cloudflareCallSucceeded(responseBody)) {
+    if (!cloudflareCallSucceeded(responseBuf.body)) {
         std::string message = "Cloudflare API returned success=false: ";
-        message += extractCloudflareErrorMessage(responseBody);
+        message += extractCloudflareErrorMessage(responseBuf.body);
         cleanup();
         return Error{ErrorCode::PermissionDenied, message};
     }
 
     CloudflareApiResponse response;
     response.statusCode = httpStatus;
-    response.body = std::move(responseBody);
+    response.body = std::move(responseBuf.body);
     cleanup();
     return response;
 }
@@ -266,11 +293,11 @@ Result<R2TemporaryCredentials>
 requestR2TemporaryCredentials(const std::string& accountId, const std::string& bucket,
                               const std::string& apiToken, const std::string& parentAccessKeyId,
                               const std::string& permission, int ttlSeconds) {
-    std::string payload = "{"
-                          "\"bucket\":\"" +
-                          bucket + "\"," + "\"parentAccessKeyId\":\"" + parentAccessKeyId + "\"," +
-                          "\"permission\":\"" + permission + "\"," +
-                          "\"ttlSeconds\":" + std::to_string(ttlSeconds) + "}";
+    const std::string payload = nlohmann::json{
+        {"bucket", bucket},
+        {"parentAccessKeyId", parentAccessKeyId},
+        {"permission", permission},
+        {"ttlSeconds", ttlSeconds}}.dump();
 
     auto response = callCloudflareApi("POST",
                                       "https://api.cloudflare.com/client/v4/accounts/" + accountId +
@@ -311,7 +338,15 @@ std::string getOrDefault(const std::map<std::string, std::string>& cfg, const st
 } // namespace
 
 std::size_t testingWriteResponse(char* ptr, std::size_t size, std::size_t nmemb, void* userdata) {
-    return writeResponse(ptr, size, nmemb, userdata);
+    if (!userdata) {
+        return writeResponse(ptr, size, nmemb, nullptr);
+    }
+    auto* out = static_cast<std::string*>(userdata);
+    CloudflareResponseBuffer buf;
+    buf.body = std::move(*out);
+    const std::size_t written = writeResponse(ptr, size, nmemb, &buf);
+    *out = std::move(buf.body);
+    return written;
 }
 
 Result<std::string> loadCloudflareApiTokenFromKeychain(std::string_view accountIdView) {

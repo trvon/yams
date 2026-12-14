@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -140,13 +141,16 @@ public:
     handshakeHash() const noexcept {
         return handshakeHash_;
     }
-    [[nodiscard]] std::uint64_t txNonce() const noexcept { return txNonce_; }
-    [[nodiscard]] std::uint64_t rxNonce() const noexcept { return rxNonce_; }
-    [[nodiscard]] bool valid() const noexcept { return valid_; }
+    [[nodiscard]] std::uint64_t txNonce() const noexcept;
+    [[nodiscard]] std::uint64_t rxNonce() const noexcept;
+    [[nodiscard]] bool valid() const noexcept;
 
 private:
     void cleanse() noexcept;
+    void cleanseLocked() noexcept;
 
+    mutable std::mutex txMutex_;
+    mutable std::mutex rxMutex_;
     std::array<std::uint8_t, kAeadKeySize> txKey_{};
     std::array<std::uint8_t, kAeadKeySize> rxKey_{};
     std::array<std::uint8_t, kHandshakeHashSize> handshakeHash_{};

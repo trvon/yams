@@ -119,7 +119,7 @@ CompressionDecision CompressionPolicy::shouldCompress(const api::ContentMetadata
     }
 
     // Step 4: Check file type
-    if (!isCompressibleType(metadata.mimeType, metadata.name)) {
+    if (!isCompressibleTypeLocked(metadata.mimeType, metadata.name)) {
         return CompressionDecision::dontCompress("File type is not compressible");
     }
 
@@ -130,7 +130,7 @@ CompressionDecision CompressionPolicy::shouldCompress(const api::ContentMetadata
 
     // Step 6: Determine algorithm and level
     auto algo = selectAlgorithm(metadata, pattern);
-    auto level = selectLevel(algo, metadata, pattern);
+    auto level = selectLevelLocked(algo, metadata, pattern);
 
     // Step 7: Build reason
     std::string reason;
@@ -162,6 +162,13 @@ CompressionAlgorithm CompressionPolicy::selectAlgorithm(const api::ContentMetada
 uint8_t CompressionPolicy::selectLevel(CompressionAlgorithm algo,
                                        const api::ContentMetadata& metadata,
                                        const AccessPattern& pattern) const {
+    std::lock_guard lock(rulesMutex_);
+    return selectLevelLocked(algo, metadata, pattern);
+}
+
+uint8_t CompressionPolicy::selectLevelLocked(CompressionAlgorithm algo,
+                                             const api::ContentMetadata& metadata,
+                                             const AccessPattern& pattern) const {
     switch (algo) {
         case CompressionAlgorithm::Zstandard:
             if (pattern.accessFrequency() > rules_.hotFileAccessesPerDay) {
@@ -187,6 +194,12 @@ uint8_t CompressionPolicy::selectLevel(CompressionAlgorithm algo,
 
 bool CompressionPolicy::isCompressibleType(const std::string& mimeType,
                                            std::string_view filename) const {
+    std::lock_guard lock(rulesMutex_);
+    return isCompressibleTypeLocked(mimeType, filename);
+}
+
+bool CompressionPolicy::isCompressibleTypeLocked(const std::string& mimeType,
+                                                 std::string_view filename) const {
     // First check excluded types
     if (rules_.excludedTypes.count(yams::common::asciiToLowerCopy(mimeType)) > 0) {
         return false;

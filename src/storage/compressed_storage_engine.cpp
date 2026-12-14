@@ -14,11 +14,14 @@
 #ifndef _WIN32
 #include <unistd.h>
 #endif
+#include "storage_key.h"
+
 #include <yams/compression/compression_header.h>
 #include <yams/compression/compression_stats.h>
 #include <yams/compression/compression_utils.h>
 #include <yams/compression/compressor_interface.h>
 #include <yams/config/config_helpers.h>
+#include <yams/crypto/hasher.h>
 #include <yams/storage/compressed_storage_engine.h>
 
 namespace yams::storage {
@@ -146,8 +149,10 @@ public:
 
     ~Impl() { shutdown(); }
 
+    enum class WriteMode : std::uint8_t { Store, Replace, ReplaceIfExists };
+
     Result<void> store(std::string_view hash, std::span<const std::byte> data) {
-        return writeWithCompression(hash, data, /*replaceExisting=*/false);
+        return writeWithCompression(hash, data, WriteMode::Store);
     }
 
     Result<IStorageEngine::RawObject> retrieveRaw(std::string_view hash) const {
@@ -174,24 +179,50 @@ public:
 
         auto& obj = rawResult.value();
         std::span<const std::byte> data{obj.data.data(), obj.data.size()};
+        std::vector<std::byte> decoded;
         if (!obj.header) {
             auto inspected = inspectStoredCompressionHeader(data);
             if (!inspected) {
                 return inspected.error();
             }
             if (!inspected.value()) {
-                return std::move(obj.data);
+                decoded = std::move(obj.data);
+            } else {
+                auto decomp = decompressData(data);
+                if (!decomp) {
+                    return decomp.error();
+                }
+                decoded = std::move(decomp.value());
+            }
+        } else {
+            auto decomp = decompressData(data);
+            if (!decomp) {
+                return decomp.error();
+            }
+            decoded = std::move(decomp.value());
+        }
+
+        const auto* baseEngine = underlyingStorageEngine();
+        if (baseEngine != nullptr && baseEngine->verifyReadsEnabled() && !isManifestKey(hash)) {
+            auto computed = crypto::SHA256Hasher::hash(std::span<const std::byte>(decoded));
+            if (computed != hash) {
+                spdlog::error("CompressedStorageEngine retrieve hash mismatch for {}: computed={}",
+                              hash, computed);
+                return Result<std::vector<std::byte>>(ErrorCode::HashMismatch);
             }
         }
 
-        // Decompress data
-        return decompressData(data);
+        return decoded;
     }
 
     Result<bool> exists(std::string_view hash) const noexcept { return underlying_->exists(hash); }
 
     Result<void> replace(std::string_view hash, std::span<const std::byte> data) {
-        return writeWithCompression(hash, data, /*replaceExisting=*/true);
+        return writeWithCompression(hash, data, WriteMode::Replace);
+    }
+
+    Result<void> replaceIfExists(std::string_view hash, std::span<const std::byte> data) {
+        return writeWithCompression(hash, data, WriteMode::ReplaceIfExists);
     }
 
     bool hasUnderlying() const noexcept { return underlying_ != nullptr; }
@@ -457,9 +488,10 @@ public:
             return compressedResult.error();
         }
 
-        // Replace with compressed version
+        // Replace with compressed version only if the block still exists (avoid resurrecting
+        // blocks deleted by concurrent GC).
         const auto& compressed = compressedResult.value();
-        return underlying_->replace(hash, std::span<const std::byte>(compressed));
+        return underlying_->replaceIfExists(hash, std::span<const std::byte>(compressed));
     }
 
     Result<void> decompressExisting(std::string_view hash) {
@@ -482,9 +514,9 @@ public:
             return decompressedResult.error();
         }
 
-        // Replace with decompressed version
+        // Replace with decompressed version only if the block still exists.
         const auto& decompressed = decompressedResult.value();
-        return underlying_->replace(hash, std::span<const std::byte>(decompressed));
+        return underlying_->replaceIfExists(hash, std::span<const std::byte>(decompressed));
     }
 
     void setPolicyRules(compression::CompressionPolicy::Rules rules) {
@@ -638,16 +670,6 @@ private:
     std::atomic<bool> shutdownFlag_;
     std::atomic<size_t> activeJobs_{0};
 
-    // Metadata cache
-    struct CachedMetadata {
-        bool isCompressed;
-        size_t originalSize;
-        compression::CompressionAlgorithm algorithm;
-        std::chrono::steady_clock::time_point cachedAt;
-    };
-    mutable std::unordered_map<std::string, CachedMetadata> metadataCache_;
-    mutable std::mutex cacheMutex_;
-
     AtomicAlgoStats* fastAlgoStats(compression::CompressionAlgorithm algo) const noexcept {
         if (algo == compression::CompressionAlgorithm::Zstandard) {
             return &zstdAlgoStats_;
@@ -708,10 +730,17 @@ private:
     }
 
     Result<void> writeWithCompression(std::string_view hash, std::span<const std::byte> data,
-                                      bool replaceExisting) {
+                                      WriteMode mode) {
         auto writeUnderlying = [&](std::span<const std::byte> payload) -> Result<void> {
-            return replaceExisting ? underlying_->replace(hash, payload)
-                                   : underlying_->store(hash, payload);
+            switch (mode) {
+                case WriteMode::Store:
+                    return underlying_->store(hash, payload);
+                case WriteMode::Replace:
+                    return underlying_->replace(hash, payload);
+                case WriteMode::ReplaceIfExists:
+                    return underlying_->replaceIfExists(hash, payload);
+            }
+            return underlying_->store(hash, payload);
         };
 
         if (!compressionEnabled_) {
@@ -919,7 +948,10 @@ private:
                 }
             }
 
-            activeJobs_--;
+            {
+                std::lock_guard lock(asyncMutex_);
+                activeJobs_--;
+            }
             asyncCV_.notify_all();
         }
     }
@@ -995,6 +1027,11 @@ Result<void> CompressedStorageEngine::store(std::string_view hash,
 Result<void> CompressedStorageEngine::replace(std::string_view hash,
                                               std::span<const std::byte> data) {
     return pImpl->replace(hash, data);
+}
+
+Result<void> CompressedStorageEngine::replaceIfExists(std::string_view hash,
+                                                      std::span<const std::byte> data) {
+    return pImpl->replaceIfExists(hash, data);
 }
 
 Result<std::vector<std::byte>> CompressedStorageEngine::retrieve(std::string_view hash) const {

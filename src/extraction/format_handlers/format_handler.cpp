@@ -1,44 +1,21 @@
+#include <yams/common/string_utils.h>
 #include <yams/extraction/format_handlers/format_handler.hpp>
 
 #include <algorithm>
-#include <cctype>
 #include <charconv>
 #include <limits>
 #include <string_view>
 
 namespace yams::extraction::format {
 
-// Helpers
-static inline std::string_view trimView(std::string_view sv) {
-    size_t start = 0;
-    size_t end = sv.size();
-
-    while (start < end && std::isspace(static_cast<unsigned char>(sv[start]))) {
-        ++start;
-    }
-    while (end > start) {
-        const char c = sv[end - 1];
-        if (!std::isspace(static_cast<unsigned char>(c))) {
-            break;
-        }
-        --end;
-    }
-    return sv.substr(start, end - start);
-}
-
-static inline std::string trim(std::string_view sv) {
-    sv = trimView(sv);
-    return std::string(sv.begin(), sv.end());
-}
-
 static inline bool parseInt(std::string_view sv, int& out) {
-    sv = trimView(sv);
-    if (sv.empty())
+    const std::string trimmed = yams::common::trimCopy(sv);
+    if (trimmed.empty())
         return false;
 
     int value = 0;
-    auto* first = sv.data();
-    auto* last = sv.data() + sv.size();
+    const auto* first = trimmed.data();
+    const auto* last = trimmed.data() + trimmed.size();
     auto res = std::from_chars(first, last, value);
     if (res.ec != std::errc{} || res.ptr != last)
         return false;
@@ -48,7 +25,7 @@ static inline bool parseInt(std::string_view sv, int& out) {
 
 // Parse list token like "N" or "A-B" into [start,end] (1-based, closed interval)
 static Result<std::pair<int, int>> parseRangeToken(std::string_view tok) {
-    auto s = trim(tok);
+    auto s = yams::common::trimCopy(tok);
     if (s.empty()) {
         return Error{ErrorCode::InvalidArgument, "Empty range token"};
     }
@@ -131,7 +108,8 @@ Result<std::vector<std::pair<int, int>>> parseClosedRanges(const std::string& ex
         auto cur = ranges.front();
         for (size_t i = 1; i < ranges.size(); ++i) {
             const auto& nxt = ranges[i];
-            if (nxt.first <= cur.second + 1) {
+            // Safe from signed overflow: parseRangeToken enforces nxt.first >= 1.
+            if (nxt.first - 1 <= cur.second) {
                 // overlap or adjacent; merge
                 cur.second = std::max(cur.second, nxt.second);
             } else {

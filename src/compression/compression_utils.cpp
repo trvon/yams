@@ -1,7 +1,6 @@
 #include <spdlog/fmt/fmt.h>
 #include <array>
 #include <cstring>
-#include <openssl/evp.h>
 #include <yams/common/crc32.h>
 #include <yams/compression/compression_utils.h>
 
@@ -71,10 +70,10 @@ Result<std::string> getCompressionStats(const CompressionResult& result) {
     const double ratio = result.ratio();
     const double reductionPercent = result.originalSize > 0 ? result.spaceSaved() * 100.0 : 0.0;
 
-    const double throughputMBps =
-        result.duration.count() > 0 ? (static_cast<double>(result.originalSize) / (1024 * 1024)) /
-                                          (static_cast<double>(result.duration.count()) / 1000000.0)
-                                    : 0.0;
+    const double throughputMBps = result.duration.count() > 0
+                                      ? (static_cast<double>(result.originalSize) / (1024 * 1024)) /
+                                            (static_cast<double>(result.duration.count()) / 1000.0)
+                                      : 0.0;
 
     std::string algorithmName;
     switch (result.algorithm) {
@@ -95,7 +94,7 @@ Result<std::string> getCompressionStats(const CompressionResult& result) {
                        "Original size: {} bytes\n"
                        "Compressed size: {} bytes\n"
                        "Compression ratio: {:.2f}x ({:.1f}% reduction)\n"
-                       "Compression time: {}μs\n"
+                       "Compression time: {}ms\n"
                        "Throughput: {:.2f} MB/s",
                        algorithmName, result.level, result.originalSize, result.compressedSize,
                        ratio, reductionPercent, result.duration.count(), throughputMBps);

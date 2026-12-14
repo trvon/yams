@@ -7,8 +7,8 @@
 #include <yams/crypto/kdf.h>
 #include <yams/crypto/openssl_raii.h>
 
-#include <curl/curl.h>
 #include <nlohmann/json.hpp>
+#include <curl/curl.h>
 #include <openssl/crypto.h>
 
 #include <algorithm>
@@ -24,32 +24,28 @@
 namespace yams::storage {
 namespace {
 
-std::string sha256Hex(std::span<const std::byte> data) {
+Result<std::string> sha256Hex(std::span<const std::byte> data) {
     auto digest = yams::crypto::sha256Raw(std::span<const std::uint8_t>(
         reinterpret_cast<const std::uint8_t*>(data.data()), data.size()));
     if (!digest) {
-        return {};
+        return digest.error();
     }
     return yams::crypto::hexEncode(digest.value());
 }
 
-std::string sha256HexStr(std::string_view s) {
+Result<std::string> sha256HexStr(std::string_view s) {
     auto digest = yams::crypto::sha256Raw(s);
     if (!digest) {
-        return {};
+        return digest.error();
     }
     return yams::crypto::hexEncode(digest.value());
 }
 
-std::array<std::uint8_t, 32> hmacSha256Bytes(std::span<const std::uint8_t> key,
-                                             std::string_view msg) {
-    auto res = yams::crypto::hmacSha256(
+Result<std::array<std::uint8_t, 32>> hmacSha256Bytes(std::span<const std::uint8_t> key,
+                                                     std::string_view msg) {
+    return yams::crypto::hmacSha256(
         key, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(msg.data()),
                                            msg.size()));
-    if (!res) {
-        return {};
-    }
-    return res.value();
 }
 
 std::string buildCanonicalQuery(std::vector<std::pair<std::string, std::string>> params) {
@@ -385,9 +381,15 @@ struct MailboxHttpBackend::Impl {
             std::string dateStamp;
             utcTimestamps(amzDate, dateStamp);
             const std::string host = extractHost(cfg.endpoint);
-            const auto signedReq = MailboxHttpBackend::signSigV4Request(
+            auto signedReqRes = MailboxHttpBackend::signSigV4Request(
                 method, canonicalUri, queryParams, host, payload, cfg.region, cfg.accessKey,
                 cfg.secretKey, amzDate, dateStamp);
+            if (!signedReqRes) {
+                res.curlError = "SigV4 signing failed: " + signedReqRes.error().message;
+                failedOperations.fetch_add(1, std::memory_order_relaxed);
+                return res;
+            }
+            const auto& signedReq = signedReqRes.value();
 
             headers = curl_slist_append(headers, ("Host: " + signedReq.host).c_str());
             headers = curl_slist_append(headers, ("x-amz-date: " + amzDate).c_str());
@@ -469,7 +471,7 @@ MailboxHttpBackend::MailboxHttpBackend(Config config)
 
 MailboxHttpBackend::~MailboxHttpBackend() = default;
 
-MailboxHttpBackend::SigV4SignedRequest MailboxHttpBackend::signSigV4Request(
+Result<MailboxHttpBackend::SigV4SignedRequest> MailboxHttpBackend::signSigV4Request(
     std::string_view method, std::string_view canonicalUri,
     std::vector<std::pair<std::string, std::string>> queryParams, std::string_view host,
     std::span<const std::byte> payload, std::string_view region, std::string_view accessKey,
@@ -478,7 +480,11 @@ MailboxHttpBackend::SigV4SignedRequest MailboxHttpBackend::signSigV4Request(
     out.host = std::string(host);
     out.canonicalUri = yams::common::percentEncode(canonicalUri, false);
     out.canonicalQuery = buildCanonicalQuery(std::move(queryParams));
-    out.payloadHash = sha256Hex(payload);
+    auto payloadHashRes = sha256Hex(payload);
+    if (!payloadHashRes) {
+        return payloadHashRes.error();
+    }
+    out.payloadHash = std::move(payloadHashRes.value());
 
     const std::string canonicalHeaders = "host:" + out.host + "\n" +
                                          "x-amz-content-sha256:" + out.payloadHash + "\n" +
@@ -489,27 +495,54 @@ MailboxHttpBackend::SigV4SignedRequest MailboxHttpBackend::signSigV4Request(
                            out.canonicalQuery + "\n" + canonicalHeaders + "\n" +
                            std::string(kSignedHeaders) + "\n" + out.payloadHash;
 
+    auto canonicalRequestHashRes = sha256HexStr(out.canonicalRequest);
+    if (!canonicalRequestHashRes) {
+        return canonicalRequestHashRes.error();
+    }
     const std::string scope =
         std::string(dateStamp) + "/" + std::string(region) + "/s3/aws4_request";
     out.stringToSign = "AWS4-HMAC-SHA256\n" + std::string(amzDate) + "\n" + scope + "\n" +
-                       sha256HexStr(out.canonicalRequest);
+                       canonicalRequestHashRes.value();
 
     std::string kSecret = "AWS4" + std::string(secretKey);
     yams::crypto::ScopedCleanse secretGuard(kSecret);
-    auto kDate =
+    auto kDateRes =
         hmacSha256Bytes(std::span<const std::uint8_t>(
                             reinterpret_cast<const std::uint8_t*>(kSecret.data()), kSecret.size()),
                         dateStamp);
+    if (!kDateRes) {
+        return kDateRes.error();
+    }
+    auto kDate = kDateRes.value();
     yams::crypto::ScopedCleanse dateGuard(kDate);
-    auto kRegion = hmacSha256Bytes(kDate, region);
-    yams::crypto::ScopedCleanse regionGuard(kRegion);
-    auto kService = hmacSha256Bytes(kRegion, "s3");
-    yams::crypto::ScopedCleanse serviceGuard(kService);
-    auto kSigning = hmacSha256Bytes(kService, "aws4_request");
-    yams::crypto::ScopedCleanse signingGuard(kSigning);
-    auto sigRaw = hmacSha256Bytes(kSigning, out.stringToSign);
 
-    out.signature = yams::crypto::hexEncode(sigRaw);
+    auto kRegionRes = hmacSha256Bytes(kDate, region);
+    if (!kRegionRes) {
+        return kRegionRes.error();
+    }
+    auto kRegion = kRegionRes.value();
+    yams::crypto::ScopedCleanse regionGuard(kRegion);
+
+    auto kServiceRes = hmacSha256Bytes(kRegion, "s3");
+    if (!kServiceRes) {
+        return kServiceRes.error();
+    }
+    auto kService = kServiceRes.value();
+    yams::crypto::ScopedCleanse serviceGuard(kService);
+
+    auto kSigningRes = hmacSha256Bytes(kService, "aws4_request");
+    if (!kSigningRes) {
+        return kSigningRes.error();
+    }
+    auto kSigning = kSigningRes.value();
+    yams::crypto::ScopedCleanse signingGuard(kSigning);
+
+    auto sigRawRes = hmacSha256Bytes(kSigning, out.stringToSign);
+    if (!sigRawRes) {
+        return sigRawRes.error();
+    }
+
+    out.signature = yams::crypto::hexEncode(sigRawRes.value());
     out.authorizationHeader =
         "Authorization: AWS4-HMAC-SHA256 Credential=" + std::string(accessKey) + "/" + scope +
         ", SignedHeaders=" + std::string(kSignedHeaders) + ", Signature=" + out.signature;
