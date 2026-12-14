@@ -178,6 +178,16 @@ public:
     void consume_stdout(size_t bytes);
 
     /**
+     * @brief Extract the next newline-delimited line from stdout buffer (non-blocking)
+     *
+     * Searches for '\n' under the buffer lock and removes the line (including '\n')
+     * without copying the entire remaining stdout buffer.
+     *
+     * @return Next line without trailing '\n', or std::nullopt if no complete line is available
+     */
+    [[nodiscard]] std::optional<std::string> read_stdout_line();
+
+    /**
      * @brief Read available data from stderr (non-blocking)
      *
      * Returns a copy of the buffered stderr data, taken under the buffer lock. The

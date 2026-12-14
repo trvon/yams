@@ -1,7 +1,7 @@
 #include <spdlog/spdlog.h>
 #include <algorithm>
-#include <cctype>
 #include <memory>
+#include <yams/common/string_utils.h>
 #include <yams/detection/file_type_detector.h>
 #include <yams/extraction/plain_text_extractor.h>
 #include <yams/extraction/text_extractor.h>
@@ -47,15 +47,17 @@ TextExtractorFactory& TextExtractorFactory::instance() {
 }
 
 std::unique_ptr<ITextExtractor> TextExtractorFactory::create(const std::string& extension) {
-    std::string ext = extension;
-    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    std::string ext = yams::common::asciiToLowerCopy(extension);
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = extractors_.find(ext);
-    if (it != extractors_.end()) {
-        return it->second();
+    ExtractorCreator creator;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = extractors_.find(ext);
+        if (it != extractors_.end()) {
+            creator = it->second;
+        }
     }
-    return nullptr;
+    return creator ? creator() : nullptr;
 }
 
 std::unique_ptr<ITextExtractor>
@@ -67,8 +69,7 @@ void TextExtractorFactory::registerExtractor(const std::vector<std::string>& ext
                                              ExtractorCreator creator) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (const auto& ext : extensions) {
-        std::string normalized = ext;
-        std::transform(normalized.begin(), normalized.end(), normalized.begin(), ::tolower);
+        std::string normalized = yams::common::asciiToLowerCopy(ext);
         extractors_[normalized] = creator;
     }
 }
@@ -85,8 +86,7 @@ std::vector<std::string> TextExtractorFactory::supportedExtensions() const {
 }
 
 bool TextExtractorFactory::isSupported(const std::string& extension) const {
-    std::string ext = extension;
-    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    std::string ext = yams::common::asciiToLowerCopy(extension);
 
     std::lock_guard<std::mutex> lock(mutex_);
     return extractors_.find(ext) != extractors_.end();

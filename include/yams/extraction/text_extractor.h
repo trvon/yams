@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -7,6 +8,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <yams/common/string_utils.h>
 #include <yams/core/types.h>
 
 namespace yams::extraction {
@@ -90,8 +92,7 @@ public:
      * @return True if the file can be processed by this extractor
      */
     virtual bool canExtract(const std::filesystem::path& path) const {
-        auto ext = path.extension().string();
-        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+        auto ext = yams::common::asciiToLowerCopy(path.extension().string());
         auto supported = supportedExtensions();
         return std::find(supported.begin(), supported.end(), ext) != supported.end();
     }

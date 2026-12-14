@@ -91,10 +91,10 @@ src/search/search_lexical_pipeline.cpp:593:portability/env-read # reviewed raw e
 src/storage/reference_counter.cpp:215:portability/env-read # reviewed raw environment read
 src/storage/reference_counter.cpp:272:portability/env-read # reviewed raw environment read
 src/storage/reference_db.cpp:357:portability/path-cstr # std::string filename, not filesystem::path
-src/storage/s3_signer.cpp:83:portability/env-read # reviewed raw environment read
-src/storage/s3_signer.cpp:159:portability/env-read # reviewed raw environment read
-src/storage/s3_signer.cpp:161:portability/env-read # reviewed raw environment read
-src/storage/s3_signer.cpp:163:portability/env-read # reviewed raw environment read
+src/storage/s3_signer.cpp:73:portability/env-read # reviewed raw environment read
+src/storage/s3_signer.cpp:150:portability/env-read # reviewed raw environment read
+src/storage/s3_signer.cpp:152:portability/env-read # reviewed raw environment read
+src/storage/s3_signer.cpp:154:portability/env-read # reviewed raw environment read
 src/vector/sqlite_vec_schema_conn.cpp:409:portability/path-cstr # std::string filename, not filesystem::path
 tests/benchmarks/beir_loader.h:89:portability/env-read # reviewed raw environment read
 tests/benchmarks/bench_utils.h:42:portability/env-read # reviewed raw environment read

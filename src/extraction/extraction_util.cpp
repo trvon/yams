@@ -3,6 +3,7 @@
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <memory>
+#include <yams/common/string_utils.h>
 #include <yams/detection/file_type_detector.h>
 #include <yams/extraction/text_extractor.h>
 
@@ -19,7 +20,7 @@ std::optional<std::string> extractTextFromBytes(const std::vector<std::byte>& by
     if (!normalizedExt.empty() && normalizedExt[0] != '.') {
         normalizedExt = "." + normalizedExt;
     }
-    std::transform(normalizedExt.begin(), normalizedExt.end(), normalizedExt.begin(), ::tolower);
+    normalizedExt = yams::common::asciiToLowerCopy(std::move(normalizedExt));
 
     // 1) Try built-in extractors via TextExtractorFactory first
     //    This handles PlainTextExtractor (.txt, .md, source code, etc.) and HtmlTextExtractor
@@ -148,7 +149,7 @@ extractDocumentContent(std::shared_ptr<yams::api::IContentStore> store, const st
     std::string normalizedExt = extension;
     if (!normalizedExt.empty() && normalizedExt[0] != '.')
         normalizedExt = "." + normalizedExt;
-    std::transform(normalizedExt.begin(), normalizedExt.end(), normalizedExt.begin(), ::tolower);
+    normalizedExt = yams::common::asciiToLowerCopy(std::move(normalizedExt));
 
     std::string text;
     std::unordered_map<std::string, std::string> metadata;

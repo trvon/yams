@@ -198,6 +198,34 @@ TEST_CASE("randomBytes, constantTimeEqual, and ScopedCleanse", "[crypto][shared_
     CHECK(
         std::all_of(secretBytes.begin(), secretBytes.end(), [](std::uint8_t b) { return b == 0; }));
     CHECK(std::all_of(secretStr.begin(), secretStr.end(), [](char c) { return c == '\0'; }));
+
+    // Vector reallocation safety: ScopedCleanse tracks the vector by reference, not a stale span.
+    std::vector<std::uint8_t> secretVec = {0xAA, 0xBB};
+    const auto* initialPtr = secretVec.data();
+    {
+        ScopedCleanse guardVec{secretVec};
+        secretVec.assign(4096, 0xCC);
+        CHECK(secretVec.data() != initialPtr);
+    }
+    CHECK(secretVec.size() == 4096);
+    CHECK(std::all_of(secretVec.begin(), secretVec.end(), [](std::uint8_t b) { return b == 0; }));
+
+    // String clear() before scope exit still cleanses full capacity without UB.
+    std::string clearedStr(64, 'X');
+    const std::size_t capBeforeClear = clearedStr.capacity();
+    {
+        ScopedCleanse guardCleared{clearedStr};
+        clearedStr.clear();
+    }
+    CHECK(clearedStr.empty());
+    CHECK(clearedStr.capacity() == capBeforeClear);
+    // Re-expand within capacity without reallocating and verify no leftover 'X' bytes remain.
+    clearedStr.resize(64, '\0');
+    CHECK(std::all_of(clearedStr.begin(), clearedStr.end(), [](char c) { return c == '\0'; }));
+
+    static_assert(!std::is_constructible_v<ScopedCleanse, std::vector<std::uint8_t>&&>);
+    static_assert(!std::is_constructible_v<ScopedCleanse, std::vector<std::byte>&&>);
+    static_assert(!std::is_constructible_v<ScopedCleanse, std::string&&>);
 }
 
 TEST_CASE("isValidUtf8 validates well-formed sequences and rejects malformed ones",

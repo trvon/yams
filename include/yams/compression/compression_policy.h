@@ -263,6 +263,11 @@ private:
      */
     enum class FileTemperature { Hot, Warm, Cold };
     [[nodiscard]] FileTemperature classifyTemperature(const AccessPattern& pattern) const;
+    [[nodiscard]] uint8_t selectLevelLocked(CompressionAlgorithm algo,
+                                            const api::ContentMetadata& metadata,
+                                            const AccessPattern& pattern) const;
+    [[nodiscard]] bool isCompressibleTypeLocked(const std::string& mimeType,
+                                                std::string_view filename) const;
 };
 
 /**
