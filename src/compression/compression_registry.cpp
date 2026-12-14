@@ -57,16 +57,20 @@ ICompressor* CompressionRegistry::getThreadLocalCompressor(CompressionAlgorithm 
 
 std::unique_ptr<ICompressor>
 CompressionRegistry::createCompressor(CompressionAlgorithm algorithm) const {
-    std::lock_guard lock(mutex_);
+    CompressorFactory factory;
+    {
+        std::lock_guard lock(mutex_);
 
-    auto it = factories_.find(algorithm);
-    if (it == factories_.end()) {
-        spdlog::error("Compressor not found for algorithm: {}", static_cast<int>(algorithm));
-        return nullptr;
+        auto it = factories_.find(algorithm);
+        if (it == factories_.end()) {
+            spdlog::error("Compressor not found for algorithm: {}", static_cast<int>(algorithm));
+            return nullptr;
+        }
+        factory = it->second;
     }
 
     try {
-        auto compressor = it->second();
+        auto compressor = factory();
         if (!compressor) {
             spdlog::error("Factory returned null compressor");
             return nullptr;

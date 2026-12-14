@@ -1,7 +1,9 @@
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/compression_utils.h>
@@ -111,14 +113,17 @@ CompressionHeader CompressionHeader::fromResult(const CompressionResult& result,
 //-----------------------------------------------------------------------------
 
 std::vector<std::byte> ExtendedCompressionHeader::serialize() const {
-    const size_t totalSize = sizeof(uint32_t) * 2 + sizeof(uint64_t) * 2 + customMetadata.size();
+    const size_t boundedMetadataSize =
+        std::min<size_t>(customMetadata.size(), std::numeric_limits<uint32_t>::max());
+    const uint32_t actualMetadataSize = static_cast<uint32_t>(boundedMetadataSize);
+    const size_t totalSize = sizeof(uint32_t) * 2 + sizeof(uint64_t) * 2 + boundedMetadataSize;
     std::vector<std::byte> data(totalSize);
 
     size_t offset = 0;
 
     // Write fixed fields
-    std::memcpy(data.data() + offset, &metadataSize, sizeof(metadataSize));
-    offset += sizeof(metadataSize);
+    std::memcpy(data.data() + offset, &actualMetadataSize, sizeof(actualMetadataSize));
+    offset += sizeof(actualMetadataSize);
 
     std::memcpy(data.data() + offset, &chunkCount, sizeof(chunkCount));
     offset += sizeof(chunkCount);
@@ -130,8 +135,8 @@ std::vector<std::byte> ExtendedCompressionHeader::serialize() const {
     offset += sizeof(chunkIndex);
 
     // Write custom metadata
-    if (!customMetadata.empty()) {
-        std::memcpy(data.data() + offset, customMetadata.data(), customMetadata.size());
+    if (boundedMetadataSize > 0) {
+        std::memcpy(data.data() + offset, customMetadata.data(), boundedMetadataSize);
     }
 
     return data;
@@ -215,9 +220,9 @@ bool CompressedBlock::validate() const {
         return false;
     }
 
-    // Check data size matches header
-    const size_t expectedSize = CompressionHeader::SIZE + header_.compressedSize;
-    if (data_.size() != expectedSize) {
+    // Check data size matches header without size_t overflow
+    if (data_.size() < CompressionHeader::SIZE ||
+        data_.size() - CompressionHeader::SIZE != header_.compressedSize) {
         return false;
     }
 

@@ -384,6 +384,97 @@ TEST_CASE("Hex helpers reject odd-length strings", "[detection][utilities]") {
     CHECK_FALSE(bytes);
 }
 
+TEST_CASE("Hex helpers reject non-hex prefixes, signs, and whitespace", "[detection][utilities]") {
+    CHECK_FALSE(FileTypeDetector::hexToBytes("0x").has_value());
+    CHECK_FALSE(FileTypeDetector::hexToBytes("-1").has_value());
+    CHECK_FALSE(FileTypeDetector::hexToBytes(" 5").has_value());
+    CHECK_FALSE(FileTypeDetector::hexToBytes("+A").has_value());
+    CHECK_FALSE(FileTypeDetector::hexToBytes("0X12").has_value());
+    CHECK_FALSE(FileTypeDetector::hexToBytes("\xFF\xFE").has_value());
+}
+
+TEST_CASE_METHOD(DetectorFixture, "Cache with cacheSize == 0 does not crash",
+                 "[detection][cache]") {
+    auto config = configWithCustomPatterns();
+    config.cacheResults = true;
+    config.cacheSize = 0;
+    config.useLibMagic = false;
+    REQUIRE(detector.initialize(config));
+
+    std::array<std::byte, 8> pngData{std::byte{0x89}, std::byte{0x50}, std::byte{0x4E},
+                                     std::byte{0x47}, std::byte{0x0D}, std::byte{0x0A},
+                                     std::byte{0x1A}, std::byte{0x0A}};
+
+    auto res1 = detector.detectFromBuffer(pngData);
+    REQUIRE(res1);
+    CHECK(res1.value().mimeType == "image/png");
+
+    auto res2 = detector.detectFromBuffer(pngData);
+    REQUIRE(res2);
+    CHECK(res2.value().mimeType == "image/png");
+
+    auto stats = detector.getCacheStats();
+    CHECK(stats.entries == 0);
+}
+
+TEST_CASE_METHOD(DetectorFixture, "Negative JSON pattern offset is rejected",
+                 "[detection][patterns]") {
+    const auto badJson = dir.createDataFile(
+        "negative_offset.json",
+        R"({"patterns":[{"hex":"89504E47","offset":-1,"type":"image","mime":"image/png"}]})");
+
+    auto res = detector.loadPatternsFromFile(badJson);
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == yams::ErrorCode::InvalidArgument);
+}
+
+TEST_CASE_METHOD(DetectorFixture, "Buffer cache distinguishes payloads sharing a 32-byte prefix",
+                 "[detection][cache]") {
+    auto config = configWithCustomPatterns();
+    config.useLibMagic = false;
+    config.useBuiltinPatterns = true;
+    config.useCustomPatterns = false;
+    config.cacheResults = true;
+    config.cacheSize = 16;
+    REQUIRE(detector.initialize(config));
+
+    FilePattern patA;
+    patA.pattern = {std::byte{'A'}, std::byte{'A'}, std::byte{'A'}, std::byte{'A'}};
+    patA.patternHex = "41414141";
+    patA.offset = 64;
+    patA.fileType = "archive";
+    patA.mimeType = "application/x-test-alpha";
+    patA.description = "Test Alpha";
+    patA.confidence = 1.0f;
+    REQUIRE(detector.addPattern(patA));
+
+    FilePattern patB;
+    patB.pattern = {std::byte{'B'}, std::byte{'B'}, std::byte{'B'}, std::byte{'B'}};
+    patB.patternHex = "42424242";
+    patB.offset = 64;
+    patB.fileType = "document";
+    patB.mimeType = "application/x-test-beta";
+    patB.description = "Test Beta";
+    patB.confidence = 1.0f;
+    REQUIRE(detector.addPattern(patB));
+
+    // Identical first 32 bytes (and identical total length 128), differing at offset 64
+    std::vector<std::byte> bufA(128, std::byte{0x50});
+    std::vector<std::byte> bufB(128, std::byte{0x50});
+    for (size_t i = 0; i < 4; ++i) {
+        bufA[64 + i] = std::byte{'A'};
+        bufB[64 + i] = std::byte{'B'};
+    }
+
+    auto resA = detector.detectFromBuffer(bufA);
+    REQUIRE(resA);
+    CHECK(resA.value().mimeType == "application/x-test-alpha");
+
+    auto resB = detector.detectFromBuffer(bufB);
+    REQUIRE(resB);
+    CHECK(resB.value().mimeType == "application/x-test-beta");
+}
+
 TEST_CASE_METHOD(DetectorFixture, "addPattern rejects invalid input", "[detection][patterns]") {
     FilePattern pattern;
     pattern.fileType = "image";

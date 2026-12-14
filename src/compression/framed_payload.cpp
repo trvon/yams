@@ -2,6 +2,8 @@
 
 #include <chrono>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <string>
 
 #include <yams/compression/compression_header.h>
@@ -70,23 +72,36 @@ Result<std::vector<std::byte>> decodeFramedPayload(std::span<const std::byte> fr
         return Error{ErrorCode::CorruptedData, "framed payload body CRC mismatch"};
     }
 
+    constexpr uint64_t kMaxFramedUncompressedSize = 256ULL * 1024 * 1024; // 256 MiB
+    if (header.uncompressedSize > kMaxFramedUncompressedSize ||
+        header.uncompressedSize > std::numeric_limits<std::size_t>::max()) {
+        return Error{ErrorCode::InvalidData, "framed payload uncompressed size " +
+                                                 std::to_string(header.uncompressedSize) +
+                                                 " exceeds maximum allowed (" +
+                                                 std::to_string(kMaxFramedUncompressedSize) + ")"};
+    }
+
     const auto algorithm = static_cast<CompressionAlgorithm>(header.algorithm);
     std::vector<std::byte> out;
-    if (algorithm == CompressionAlgorithm::None) {
-        out.assign(body.begin(), body.end());
-    } else {
-        auto* compressor = CompressionRegistry::instance().getThreadLocalCompressor(algorithm);
-        if (!compressor) {
-            return Error{ErrorCode::NotSupported,
-                         std::string("no decoder for compression algorithm ") +
-                             algorithmName(algorithm)};
+    try {
+        if (algorithm == CompressionAlgorithm::None) {
+            out.assign(body.begin(), body.end());
+        } else {
+            auto* compressor = CompressionRegistry::instance().getThreadLocalCompressor(algorithm);
+            if (!compressor) {
+                return Error{ErrorCode::NotSupported,
+                             std::string("no decoder for compression algorithm ") +
+                                 algorithmName(algorithm)};
+            }
+            auto decompressed =
+                compressor->decompress(body, static_cast<std::size_t>(header.uncompressedSize));
+            if (!decompressed) {
+                return decompressed.error();
+            }
+            out = std::move(decompressed.value());
         }
-        auto decompressed =
-            compressor->decompress(body, static_cast<std::size_t>(header.uncompressedSize));
-        if (!decompressed) {
-            return decompressed.error();
-        }
-        out = std::move(decompressed.value());
+    } catch (const std::bad_alloc&) {
+        return Error{ErrorCode::ResourceExhausted, "out of memory while decoding framed payload"};
     }
 
     if (out.size() != header.uncompressedSize) {
