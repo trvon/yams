@@ -3,6 +3,9 @@ threads_dep = dependency('threads')
 curl_dep = dependency('libcurl', required: true)
 openssl_dep = dependency('openssl', modules: ['crypto'], required: true)
 sqlite_dep = dependency('sqlite3', required: true)
+openssl_dep = dependency('openssl', modules: ['crypto'], required: true)
+json_dep = dependency('nlohmann_json', required: true)
+boost_dep = dependency('boost', required: true)
 yams_core = dependency('yams_core', required: false)
 yams_crypto = dependency('yams_crypto', required: false)
 yams_compression = dependency('yams_compression', required: false)
@@ -33,6 +36,7 @@ yams_storage_engine = static_library('yams_storage_engine',
     'sealed_backend.cpp',
     'mailbox_http_backend.cpp',
     'object_storage_plugin_loader.cpp',
+    'mailbox_server.cpp',
   ],
   include_directories: include_directories('../../include'),
   dependencies: [
@@ -40,6 +44,8 @@ yams_storage_engine = static_library('yams_storage_engine',
     threads_dep,
     curl_dep,
     openssl_dep,
+    json_dep,
+    boost_dep,
     yams_core,
     yams_crypto,
     yams_compression,
@@ -67,7 +73,7 @@ yams_reference_counter = static_library('yams_reference_counter',
 yams_storage_engine_dep = declare_dependency(
   link_with: yams_storage_engine,
   include_directories: include_directories('../../include'),
-  dependencies: [yams_config],
+  dependencies: [yams_config, boost_dep, openssl_dep, json_dep],
 )
 meson.override_dependency('yams_storage_engine', yams_storage_engine_dep)
 
