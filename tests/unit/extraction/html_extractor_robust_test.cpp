@@ -363,3 +363,62 @@ TEST_CASE("HtmlTextExtractor - Unclosed tags stay linear", "[extraction][html][r
     const auto elapsed = std::chrono::steady_clock::now() - start;
     CHECK(elapsed < std::chrono::seconds(5));
 }
+
+TEST_CASE("HtmlTextExtractor - Malformed numeric/hex entities stay linear",
+          "[extraction][html][robust]") {
+    HtmlTextExtractor extractor;
+    ExtractionConfig config;
+
+    std::string decSpam;
+    decSpam.reserve(100000);
+    while (decSpam.size() < 100000) {
+        decSpam += "&#1";
+    }
+    std::string hexSpam;
+    hexSpam.reserve(100000);
+    while (hexSpam.size() < 100000) {
+        hexSpam += "&#x1";
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    for (const std::string* payload : {&decSpam, &hexSpam}) {
+        auto result = extractor.extractFromBuffer(
+            std::as_bytes(std::span(payload->data(), payload->size())), config);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value().success);
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    CHECK(elapsed < std::chrono::seconds(2));
+}
+
+TEST_CASE("HtmlTextExtractor - High-bit non-ASCII bytes and maxFileSize enforcement",
+          "[extraction][html][robust]") {
+    HtmlTextExtractor extractor;
+
+    SECTION("Non-ASCII bytes in text, entities, and meta description are handled safely") {
+        ExtractionConfig config;
+        config.extractMetadata = true;
+        std::string html =
+            "<html><head><meta name=\"description\" content=\"caf\xC3\xA9 \xFF\xFE\">"
+            "</head><body><p>na\xC3\xAFve &#\x80; &#x\xFF; \xE2\x82\xAC</p></body>"
+            "</html>";
+
+        auto result =
+            extractor.extractFromBuffer(std::as_bytes(std::span(html.data(), html.size())), config);
+        REQUIRE(result.has_value());
+        CHECK(result.value().success);
+        CHECK(result.value().text.find("na\xC3\xAFve") != std::string::npos);
+        CHECK(result.value().metadata["description"].find("caf\xC3\xA9") != std::string::npos);
+    }
+
+    SECTION("extractFromBuffer enforces maxFileSize") {
+        ExtractionConfig config;
+        config.maxFileSize = 32;
+        std::string html = "<html><body>" + std::string(128, 'x') + "</body></html>";
+
+        auto result =
+            extractor.extractFromBuffer(std::as_bytes(std::span(html.data(), html.size())), config);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == yams::ErrorCode::ResourceExhausted);
+    }
+}

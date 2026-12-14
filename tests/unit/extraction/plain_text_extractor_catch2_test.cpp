@@ -4,6 +4,7 @@
 // (any un-specialized MIME hits this).
 
 #include <catch2/catch_test_macros.hpp>
+#include <yams/common/utf8_utils.h>
 #include <yams/extraction/plain_text_extractor.h>
 #include <yams/extraction/title_util.h>
 
@@ -208,4 +209,71 @@ TEST_CASE("title_util: detectDocumentSections handles empty, plain, and sectione
     CHECK(sectioned.sections.size() >= 2u);
     CHECK_FALSE(sectioned.abstract.empty());
     CHECK_FALSE(sectioned.body.empty());
+}
+
+TEST_CASE("PlainTextExtractor: extractFromBuffer enforces maxFileSize and strict UTF-8",
+          "[extraction][plain-text]") {
+    PlainTextExtractor ex;
+
+    SECTION("Oversize buffer is rejected") {
+        ExtractionConfig cfg;
+        cfg.maxFileSize = 64;
+        std::string payload(128, 'a');
+        auto r = ex.extractFromBuffer(asBytes(payload), cfg);
+        REQUIRE(r);
+        CHECK_FALSE(r.value().isSuccess());
+        CHECK(r.value().error.find("too large") != std::string::npos);
+    }
+
+    SECTION("Overlong and surrogate UTF-8 sequences are rejected") {
+        // Overlong encoding of '/': 0xC0 0xAF
+        std::string overlong = "hello \xC0\xAF world";
+        auto r1 = ex.extractFromBuffer(asBytes(overlong));
+        REQUIRE(r1);
+        CHECK_FALSE(r1.value().isSuccess());
+
+        // UTF-16 surrogate U+D800 encoded in UTF-8: 0xED 0xA0 0x80
+        std::string surrogate = "hello \xED\xA0\x80 world";
+        auto r2 = ex.extractFromBuffer(asBytes(surrogate));
+        REQUIRE(r2);
+        CHECK_FALSE(r2.value().isSuccess());
+    }
+
+    SECTION("extract() handles non-ASCII Latin-1 file via convertToUtf8") {
+        auto dir = makeTempDir();
+        // "café" in ISO-8859-1 (0xE9)
+        auto file = writeTempFile(dir, "latin1.TXT", "caf\xE9");
+        auto r = ex.extract(file);
+        REQUIRE(r);
+        CHECK(r.value().isSuccess());
+        CHECK(yams::common::isValidUtf8(r.value().text));
+        CHECK(r.value().text == "caf\xC3\xA9");
+        std::filesystem::remove_all(dir);
+    }
+}
+
+TEST_CASE("title_util: preserves multi-byte UTF-8 boundaries and clamps long lines",
+          "[extraction][title-util]") {
+    using namespace yams::extraction::util;
+
+    // 119 ASCII bytes + 3-byte UTF-8 character ("€" = 0xE2 0x82 0xAC) + more text.
+    // Truncating at 120 bytes naively would split "€".
+    std::string title = std::string(119, 'a') + "\xE2\x82\xAC" + " trailing";
+    std::string normalized = normalizeTitleCandidate(title);
+    CHECK(normalized.size() == 119u);
+    CHECK(yams::common::isValidUtf8(normalized));
+
+    // Repeated 4-byte emoji (🚀 = 0xF0 0x9F 0x9A 0x80): 35 * 4 = 140 bytes -> must truncate to 120
+    std::string emojis;
+    for (int i = 0; i < 35; ++i) {
+        emojis += "\xF0\x9F\x9A\x80";
+    }
+    std::string normalizedEmoji = normalizeTitleCandidate(emojis);
+    CHECK(normalizedEmoji.size() == 120u);
+    CHECK(yams::common::isValidUtf8(normalizedEmoji));
+
+    // Single very long line without newlines must respect scan window
+    std::string hugeLine(64 * 1024, 'x');
+    auto sections = detectDocumentSections(hugeLine);
+    CHECK(sections.title.size() <= 120u);
 }

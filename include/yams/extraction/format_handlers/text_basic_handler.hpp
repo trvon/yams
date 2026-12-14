@@ -273,8 +273,8 @@ private:
         if (a.size() != b.size())
             return false;
         for (size_t i = 0; i < a.size(); ++i) {
-            if (static_cast<unsigned char>(std::tolower(a[i])) !=
-                static_cast<unsigned char>(std::tolower(b[i]))) {
+            if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                std::tolower(static_cast<unsigned char>(b[i]))) {
                 return false;
             }
         }

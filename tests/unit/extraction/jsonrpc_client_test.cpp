@@ -148,3 +148,43 @@ TEST_CASE("JsonRpcClient stale response handling", "[extraction][jsonrpc]") {
         REQUIRE((*result)["count"] == 3);
     }
 }
+
+TEST_CASE("JsonRpcClient malformed response handling", "[extraction][jsonrpc]") {
+    std::string python = getPythonExecutable();
+
+    // Inline script that reads one request per line and emits malformed JSON-RPC payloads
+    // that previously triggered uncaught nlohmann::json::type_error.
+    const std::string script = R"(
+import sys
+responses = [
+    '{"jsonrpc":"2.0","id":"not_an_int","result":{}}',
+    '{"jsonrpc":"2.0","id":2,"error":"not_an_object"}',
+    '{"jsonrpc":"2.0","id":3,"error":{"code":"bad","message":123}}',
+    '12345',
+]
+for resp in responses:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    sys.stdout.write(resp + "\n")
+    sys.stdout.flush()
+)";
+
+    PluginProcessConfig config{.executable = python, .args = {"-u", "-c", script}};
+    PluginProcess process{std::move(config)};
+    REQUIRE(process.is_alive());
+
+    JsonRpcClient client{process};
+
+    // None of these should throw nlohmann::json::type_error; all must return std::nullopt.
+    CHECK_NOTHROW([&]() {
+        auto r1 = client.call("m1", json::object(), std::chrono::milliseconds{1000});
+        CHECK_FALSE(r1.has_value());
+        auto r2 = client.call("m2", json::object(), std::chrono::milliseconds{1000});
+        CHECK_FALSE(r2.has_value());
+        auto r3 = client.call("m3", json::object(), std::chrono::milliseconds{1000});
+        CHECK_FALSE(r3.has_value());
+        auto r4 = client.call("m4", json::object(), std::chrono::milliseconds{1000});
+        CHECK_FALSE(r4.has_value());
+    }());
+}
