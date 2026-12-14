@@ -351,11 +351,10 @@ daemon pinned a weak machine's CPU with p2p and topology work.
   (`setup.sh Profiling`, Linux x86, pinned cores and RAM): idle CPU and RSS
   over time with the feature on. Profile before and after. Code reading is not
   evidence of a fix.
-- Gaps as of 2026-10: `BackgroundTaskManager`, `p2p_transport` (accept thread,
-  one thread per session, 5 s reconnect loop) and `WriteCoordinator` do not
-  consult the governor. Topology rebuilds and semantic maintenance are admitted
-  through `admitDeferrable` but then run to completion with no pressure check
-  inside `TopologyManager::runRebuild`. Fix these before adding background work.
+- Baseline governor wiring is in place for `BackgroundTaskManager` (per-batch
+  checks), `p2p_transport` / `p2p_manager` (`canAdmitWork`), `WriteCoordinator`
+  (`pressureLevelProvider`), and `TopologyManager::runRebuild` (pre-load defer +
+  route-fit cancellation). Any new background loop must follow the same pattern.
 
 ## Bug-Bounty (Repo Use)
 
