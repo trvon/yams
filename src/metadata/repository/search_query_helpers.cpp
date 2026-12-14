@@ -232,7 +232,8 @@ bool hasAdvancedFts5Operators(const std::string& query) {
 // doubled operators). Operator words (AND/OR/NOT, NEAR(...)), quoted phrases, parentheses and
 // `column:term` filters are kept; any other term that is not an FTS5 bareword is quoted so
 // punctuation such as "IL-6" cannot break the expression.
-static std::optional<std::string> normalizeAdvancedFts5Query(const std::string& query) {
+static std::optional<std::string> normalizeAdvancedFts5Query(const std::string& query,
+                                                             bool inNear = false) {
     enum class Kind { Operand, Binary, Unary, Open, Close };
     std::vector<std::pair<Kind, std::string>> tokens;
 
@@ -266,6 +267,9 @@ static std::optional<std::string> normalizeAdvancedFts5Query(const std::string& 
             continue;
         }
         if (c == '(' || c == ')') {
+            if (inNear) {
+                return std::nullopt;
+            }
             tokens.emplace_back(c == '(' ? Kind::Open : Kind::Close, std::string(1, c));
             ++i;
             continue;
@@ -290,43 +294,69 @@ static std::optional<std::string> normalizeAdvancedFts5Query(const std::string& 
         i = end;
 
         if (word == "AND" || word == "OR") {
+            if (inNear) {
+                return std::nullopt;
+            }
             tokens.emplace_back(Kind::Binary, std::move(word));
             continue;
         }
         if (word == "NOT") {
+            if (inNear) {
+                return std::nullopt;
+            }
             // FTS5 NOT is binary ("a NOT b"); position is validated below.
             tokens.emplace_back(Kind::Unary, std::move(word));
             continue;
         }
         if (word == "NEAR" && i < query.size() && query[i] == '(') {
+            if (inNear) {
+                return std::nullopt;
+            }
             // NEAR(phrase phrase [, N]) is an operand; accept only well-formed groups.
-            const auto close = query.find(')', i);
-            if (close == std::string::npos) {
+            // Scan for the closing ')' with quote awareness so quoted ')' cannot split the group.
+            size_t close = std::string::npos;
+            bool inQuoted = false;
+            for (size_t pos = i + 1; pos < query.size(); ++pos) {
+                if (query[pos] == '"') {
+                    if (inQuoted && pos + 1 < query.size() && query[pos + 1] == '"') {
+                        ++pos;
+                        continue;
+                    }
+                    inQuoted = !inQuoted;
+                } else if (!inQuoted) {
+                    if (query[pos] == '(') {
+                        return std::nullopt;
+                    }
+                    if (query[pos] == ')') {
+                        close = pos;
+                        break;
+                    }
+                }
+            }
+            if (close == std::string::npos || inQuoted) {
                 return std::nullopt;
             }
             const std::string inner = query.substr(i + 1, close - i - 1);
-            if (inner.find('(') != std::string::npos) {
-                return std::nullopt;
-            }
             std::string group = word + "(";
             std::string distance;
             std::string terms = inner;
             if (const auto comma = inner.rfind(','); comma != std::string::npos) {
                 distance = inner.substr(comma + 1);
                 terms = inner.substr(0, comma);
-                distance.erase(0, distance.find_first_not_of(" \t"));
+                const auto firstNonWs = distance.find_first_not_of(" \t");
+                if (firstNonWs == std::string::npos) {
+                    return std::nullopt;
+                }
+                distance.erase(0, firstNonWs);
                 distance.erase(distance.find_last_not_of(" \t") + 1);
-                if (distance.empty() ||
+                if (distance.empty() || distance.size() > 9 ||
                     !std::all_of(distance.begin(), distance.end(),
                                  [](unsigned char d) { return std::isdigit(d) != 0; })) {
                     return std::nullopt;
                 }
             }
-            auto inside = normalizeAdvancedFts5Query(terms);
-            if (!inside || inside->empty() || inside->find_first_of("()") != std::string::npos ||
-                inside->find(" AND ") != std::string::npos ||
-                inside->find(" OR ") != std::string::npos ||
-                inside->find("NOT ") != std::string::npos) {
+            auto inside = normalizeAdvancedFts5Query(terms, /*inNear=*/true);
+            if (!inside || inside->empty()) {
                 return std::nullopt;
             }
             group += *inside;
@@ -346,11 +376,15 @@ static std::optional<std::string> normalizeAdvancedFts5Query(const std::string& 
         }
         bool initial = false;
         if (word.size() > 1 && word.front() == '^') {
+            if (inNear) {
+                return std::nullopt;
+            }
             initial = true;
             word.erase(word.begin());
         }
         // column:term filter (documented power-user syntax); the column name must be an
         // identifier and the term a bareword, otherwise the whole word is treated as text.
+        // FTS5 rejects column filters inside NEAR(...) groups.
         const auto colon = word.find(':');
         if (!initial && colon != std::string::npos && colon > 0 && colon + 1 < word.size() &&
             word[colon + 1] != ':') {
@@ -359,6 +393,9 @@ static std::optional<std::string> normalizeAdvancedFts5Query(const std::string& 
             // Only real documents_fts columns: "ratio:2", "file_path:main", etc. are text.
             static const std::unordered_set<std::string> kFtsColumns = {"content", "title"};
             if (kFtsColumns.contains(column) && isFts5Bareword(term)) {
+                if (inNear) {
+                    return std::nullopt;
+                }
                 tokens.emplace_back(Kind::Operand, column + ":" + renderFts5Token(term, prefix));
                 continue;
             }
