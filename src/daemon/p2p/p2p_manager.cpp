@@ -141,7 +141,22 @@ detail::InboundSessionOutcome detail::runInboundSession(FrameSource& frames,
     if (!handshake) {
         return {.stage = Stage::Handshake, .result = handshake.error()};
     }
+    // The peer has passed mutual TLS + SPKI pinning / allow_first_contact trust admission.
+    // Enroll its TLS-verified Ed25519 public key into runtime trust so direct deltas signed
+    // with its key verify without requiring manual pre-listing in static writers.json.
+    if (!identity.peerPublicKeyPem.empty()) {
+        if (auto enrolled =
+                service.enrollRuntimePeer(handshake.value().peerNodeId, identity.peerPublicKeyPem,
+                                          memory_sync::SyncRole::Writer);
+            !enrolled) {
+            spdlog::warn("[p2p] failed to enroll runtime writer key for {}: {}",
+                         handshake.value().peerNodeId, enrolled.error().message);
+        }
+    }
     if (auto history = enforcePeerHistory(service, options.nodeId, handshake.value()); !history) {
+        detail::sendDeltaError(frames, "peer_history", history.error(),
+                               std::min(options.timeout, std::chrono::milliseconds(1000)));
+        frames.close();
         return {.stage = Stage::PeerHistory, .result = history.error()};
     }
     auto exchanged = detail::acceptDeltaExchange(
@@ -636,6 +651,14 @@ private:
         }
         if (expectedNode && handshake.value().peerNodeId != *expectedNode) {
             return Error{ErrorCode::Unauthorized, "P2P endpoint identity changed"};
+        }
+        if (const auto peerPubKey = connection.value().peerPublicKeyPem(); !peerPubKey.empty()) {
+            if (auto enrolled = service_.enrollRuntimePeer(handshake.value().peerNodeId, peerPubKey,
+                                                           memory_sync::SyncRole::Writer);
+                !enrolled) {
+                spdlog::warn("[p2p] failed to enroll outbound peer writer key for {}: {}",
+                             handshake.value().peerNodeId, enrolled.error().message);
+            }
         }
         if (auto history = enforcePeerHistory(handshake.value()); !history) {
             return history.error();

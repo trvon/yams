@@ -46,6 +46,10 @@ EmbeddedSyncClient::create(EmbeddedSyncClientOptions options) {
     auto syncService = std::make_unique<memory_sync::MemorySyncService>(
         std::move(backend), std::move(syncConfig), options.canAdmitWork, false);
 
+    if (options.runtimeTrust) {
+        syncService->setRuntimeTrust(std::move(options.runtimeTrust), options.localRole);
+    }
+
     if (auto recovered = syncService->syncFully(); !recovered) {
         return Error{recovered.error().code,
                      "embedded sync client local op-store recovery failed: " +

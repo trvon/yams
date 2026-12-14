@@ -232,7 +232,7 @@ private:
     /**
      * Check if config migration is needed and prompt user
      */
-    void checkConfigMigration();
+    void checkConfigMigration(bool suppressStdout = false);
 
     struct RunParsePlan {
         std::vector<char*> argv;
@@ -252,7 +252,7 @@ private:
                                     std::string_view subcmd) const;
     void applyParsedLogLevel();
     void applyParsedDataDirPrecedence();
-    void runConfigMigrationPreflight(std::string_view subcmd);
+    void runConfigMigrationPreflight(std::string_view subcmd, bool suppressStdout = false);
     int runPendingCommand();
 
 private:

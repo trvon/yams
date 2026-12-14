@@ -283,6 +283,9 @@ Error transportError(const TimedOperation& operation, std::string_view action,
     if (locallyClosed || operation.error == boost::asio::error::operation_aborted) {
         return Error{ErrorCode::OperationCancelled, std::string(action) + " cancelled"};
     }
+    if (operation.error == boost::asio::ssl::error::stream_truncated) {
+        return Error{ErrorCode::NotFound, "peer closed connection (stream truncated)"};
+    }
     if (operation.error == boost::asio::error::eof ||
         operation.error == boost::asio::error::connection_reset ||
         operation.error == boost::asio::error::broken_pipe) {
@@ -433,6 +436,7 @@ public:
     std::unique_ptr<TlsStream> stream;
     std::string localNodeId;
     std::string peerPin;
+    std::string peerPublicKeyPem;
     std::string peerCn;
     std::atomic<bool> closed{false};
     std::mutex operationMutex;
@@ -548,6 +552,19 @@ public:
         std::unique_ptr<X509, decltype(&X509_free)> peerGuard(peer, X509_free);
         peerPin = certificatePin(peer);
         peerCn = certificateCommonName(peer);
+        if (auto* peerKey = X509_get0_pubkey(peer);
+            peerKey != nullptr && EVP_PKEY_base_id(peerKey) == EVP_PKEY_ED25519) {
+            if (auto* bio = BIO_new(BIO_s_mem()); bio != nullptr) {
+                std::unique_ptr<BIO, decltype(&BIO_free)> bioGuard(bio, BIO_free);
+                if (PEM_write_bio_PUBKEY(bio, peerKey) == 1) {
+                    char* pemData = nullptr;
+                    const long pemLen = BIO_get_mem_data(bio, &pemData);
+                    if (pemLen > 0 && pemData != nullptr) {
+                        peerPublicKeyPem.assign(pemData, static_cast<std::size_t>(pemLen));
+                    }
+                }
+            }
+        }
         if (peerPin.empty() || peerCn.empty()) {
             return Error{ErrorCode::Unauthorized, "p2p peer certificate identity is incomplete"};
         }
@@ -678,6 +695,9 @@ Result<std::vector<std::byte>> P2pConnection::readFrame(std::chrono::millisecond
 }
 std::string P2pConnection::peerSpkiPin() const {
     return impl_ ? impl_->peerPin : std::string{};
+}
+std::string P2pConnection::peerPublicKeyPem() const {
+    return impl_ ? impl_->peerPublicKeyPem : std::string{};
 }
 std::string P2pConnection::peerCertCn() const {
     return impl_ ? impl_->peerCn : std::string{};

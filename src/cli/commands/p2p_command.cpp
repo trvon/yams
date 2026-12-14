@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 YAMS Contributors
 
+#include <atomic>
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 
 // pi-lens-ignore: fatal error
 #include <nlohmann/json.hpp>
@@ -374,6 +377,14 @@ public:
                              ->check(CLI::Range(SignedInviteRequest::kMinTtlSeconds,
                                                 SignedInviteRequest::kMaxTtlSeconds));
         pair->add_option("--mailbox", pairMailbox_, "Optional mailbox relay URL");
+        pairWatchOption_ =
+            pair->add_flag("--watch,!--no-watch", pairWatch_,
+                           "Watch for an incoming peer connection and sync completion "
+                           "(default: on for interactive TTY, off with --json)");
+        pairTimeoutOption_ = pair->add_option("--timeout", pairWatchTimeoutSeconds_,
+                                              "Maximum seconds to watch for a peer connection "
+                                              "(default: min(ttl, 300))")
+                                 ->check(CLI::Range(1U, SignedInviteRequest::kMaxTtlSeconds));
         pair->callback([this]() { failOn(runPair()); });
 
         auto* pause = cmd->add_subcommand("pause", "Pause memory sync in config.toml");
@@ -765,6 +776,108 @@ private:
             }
         }
         std::cout << "\nOn the other device, run:\n  yams p2p pair '" << built.value() << "'\n";
+
+        const bool shouldWatch = (pairWatchOption_ != nullptr && pairWatchOption_->count() > 0)
+                                     ? pairWatch_
+                                     : (ui::stdout_is_tty() && !jsonOutput_);
+        if (shouldWatch && !jsonOutput_) {
+            const std::uint32_t watchTimeoutSec =
+                (pairTimeoutOption_ != nullptr && pairTimeoutOption_->count() > 0)
+                    ? pairWatchTimeoutSeconds_
+                    : std::min<std::uint32_t>(pairTtlSeconds_, 300U);
+            return runPairWatchLoop(watchTimeoutSec);
+        }
+        return {};
+    }
+
+    PairWatchSnapshot fetchPairWatchSnapshot() const {
+        PairWatchSnapshot snap;
+        if (auto statusResp = call({daemon::MemorySyncOperation::Status, {}, {}}); statusResp) {
+            const auto& st = statusResp.value();
+            snap.peerCount = st.peerCount;
+            snap.inboundSessions = st.inboundSessions;
+            snap.inboundFailures = st.inboundFailures;
+            snap.outboundSessions = st.outboundSessions;
+            snap.successfulCycles = st.successfulCycles;
+            snap.records = st.records;
+            snap.authFailures = st.authFailures;
+            snap.lastInboundFailureStage = st.lastInboundFailureStage;
+            snap.lastInboundFailure = st.lastInboundFailure;
+        }
+        if (auto peersResp = call({daemon::MemorySyncOperation::Peers, {}, {}}); peersResp) {
+            if (auto payload = parseControlPayload(peersResp.value());
+                payload && payload.value().is_array()) {
+                for (const auto& peer : payload.value()) {
+                    if (peer.is_object()) {
+                        const auto id = peer.value("node_id", std::string{});
+                        if (!id.empty()) {
+                            snap.connectedPeerIds.push_back(id);
+                        }
+                    }
+                }
+            }
+        }
+        return snap;
+    }
+
+    static std::atomic<bool>& pairWatchInterrupted() noexcept {
+        static std::atomic<bool> interrupted{false};
+        return interrupted;
+    }
+
+    static void handlePairWatchSigInt(int) noexcept {
+        pairWatchInterrupted().store(true, std::memory_order_release);
+    }
+
+    Result<void> runPairWatchLoop(std::uint32_t timeoutSeconds) {
+        pairWatchInterrupted().store(false, std::memory_order_release);
+        auto prevHandler = std::signal(SIGINT, &P2PCommand::handlePairWatchSigInt);
+        struct SignalGuard {
+            void (*prev)(int);
+            ~SignalGuard() { std::signal(SIGINT, prev); }
+        } signalGuard{prevHandler};
+
+        std::cout << "\n";
+        ui::LiveLine liveLine(std::cout);
+
+        const auto baseline = fetchPairWatchSnapshot();
+        PairWatchState state = makeInitialPairWatchState(baseline);
+        const auto start = std::chrono::steady_clock::now();
+        std::size_t spinnerIdx = 0;
+
+        state = stepPairWatch(state, baseline, 0U, timeoutSeconds, spinnerIdx++,
+                              pairWatchInterrupted().load(std::memory_order_acquire));
+        liveLine.update(state.statusLine);
+
+        while (!state.done) {
+            // Sleep in 100ms slices for up to 1s so Ctrl-C interrupts promptly.
+            for (int slice = 0; slice < 10; ++slice) {
+                if (pairWatchInterrupted().load(std::memory_order_acquire)) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            const bool interrupted = pairWatchInterrupted().load(std::memory_order_acquire);
+            const auto elapsed =
+                static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                               std::chrono::steady_clock::now() - start)
+                                               .count());
+            const auto snapshot = interrupted ? baseline : fetchPairWatchSnapshot();
+            state =
+                stepPairWatch(state, snapshot, elapsed, timeoutSeconds, spinnerIdx++, interrupted);
+            if (state.done) {
+                liveLine.finish(state.statusLine);
+            } else {
+                liveLine.update(state.statusLine);
+            }
+        }
+
+        if (!state.hint.empty()) {
+            std::cout << state.hint << "\n";
+        }
+        if (state.phase == PairWatchPhase::AuthError) {
+            return Error{ErrorCode::Unauthorized, state.statusLine};
+        }
         return {};
     }
 
@@ -959,6 +1072,10 @@ private:
     std::string syncConfigPath_;
     bool pairAssumeYes_{false};
     bool pairNoQr_{false};
+    bool pairWatch_{false};
+    std::uint32_t pairWatchTimeoutSeconds_{300};
+    CLI::Option* pairWatchOption_{nullptr};
+    CLI::Option* pairTimeoutOption_{nullptr};
     bool jsonOutput_{false};
 };
 

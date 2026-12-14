@@ -87,6 +87,8 @@ public:
 
     /// Peer certificate's SPKI pin (hex), captured during handshake.
     std::string peerSpkiPin() const;
+    /// Peer certificate's Ed25519 SubjectPublicKeyInfo PEM (empty for non-Ed25519 certs).
+    std::string peerPublicKeyPem() const;
     /// Peer certificate CN (the peer's writer node id), captured during handshake.
     std::string peerCertCn() const;
     /// The peer identity this channel authenticated against (server-side: from

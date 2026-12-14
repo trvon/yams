@@ -202,6 +202,28 @@ public:
                          SyncRole localRole = SyncRole::Writer) noexcept {
         runtimeTrust_ = std::move(trustStore);
         localRole_ = localRole;
+        if (runtimeTrustHolder_) {
+            std::lock_guard<std::mutex> lock(runtimeTrustHolder_->mutex);
+            runtimeTrustHolder_->store = runtimeTrust_;
+        }
+    }
+
+    /// Enroll an authenticated peer's Ed25519 public key into the runtime trust store if the
+    /// peer is not already present (preserving any prior Reader restriction or Revocation).
+    Result<void> enrollRuntimePeer(std::string_view nodeId, std::string_view publicKeyPem,
+                                   SyncRole role = SyncRole::Writer) {
+        if (!runtimeTrust_) {
+            runtimeTrust_ = std::make_shared<RuntimeTrustStore>();
+            if (runtimeTrustHolder_) {
+                std::lock_guard<std::mutex> lock(runtimeTrustHolder_->mutex);
+                runtimeTrustHolder_->store = runtimeTrust_;
+            }
+        }
+        const std::string peerId(nodeId);
+        if (runtimeTrust_->getPeer(peerId).has_value()) {
+            return {};
+        }
+        return runtimeTrust_->enrollPeer(peerId, std::string(publicKeyPem), role);
     }
 
     [[nodiscard]] SyncRole localRole() const noexcept { return localRole_; }
@@ -952,7 +974,12 @@ private:
     /// Verification attempts, cache hits included. Unconditional so the object layout
     /// stays identical in library and test translation units.
     std::size_t fixedLayoutVerifyAttempts_{0};
+    struct RuntimeTrustHolder {
+        mutable std::mutex mutex;
+        std::shared_ptr<RuntimeTrustStore> store;
+    };
     std::shared_ptr<RuntimeTrustStore> runtimeTrust_{};
+    std::shared_ptr<RuntimeTrustHolder> runtimeTrustHolder_{std::make_shared<RuntimeTrustHolder>()};
     SyncRole localRole_{SyncRole::Writer};
 };
 

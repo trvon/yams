@@ -154,4 +154,52 @@ setMemorySyncEnabledInConfig(const std::filesystem::path& configPath, bool enabl
 buildSyncStatusSummary(const MemorySyncConfigSummary& config,
                        const std::optional<daemon::MemorySyncResponse>& syncStatus);
 
+enum class PairWatchPhase : std::uint8_t {
+    Waiting = 0,
+    Connected = 1,
+    Synced = 2,
+    AuthError = 3,
+    TimedOut = 4,
+    Cancelled = 5,
+};
+
+struct PairWatchSnapshot {
+    std::uint64_t peerCount{0};
+    std::uint64_t inboundSessions{0};
+    std::uint64_t inboundFailures{0};
+    std::uint64_t outboundSessions{0};
+    std::uint64_t successfulCycles{0};
+    std::uint64_t records{0};
+    std::uint64_t authFailures{0};
+    std::string lastInboundFailureStage;
+    std::string lastInboundFailure;
+    std::vector<std::string> connectedPeerIds;
+};
+
+struct PairWatchState {
+    PairWatchPhase phase{PairWatchPhase::Waiting};
+    std::uint64_t baselinePeerCount{0};
+    std::uint64_t baselineInboundSessions{0};
+    std::uint64_t baselineInboundFailures{0};
+    std::uint64_t baselineSuccessfulCycles{0};
+    std::uint64_t baselineAuthFailures{0};
+    std::vector<std::string> baselinePeerIds;
+    std::string connectedPeerId;
+    std::string statusLine;
+    std::string hint;
+    bool done{false};
+};
+
+/// Construct the initial `PairWatchState` from a baseline daemon Status + Peers snapshot.
+[[nodiscard]] PairWatchState makeInitialPairWatchState(const PairWatchSnapshot& baseline);
+
+/// Pure state-machine transition for `yams p2p pair --watch`.
+/// Computes the next watch phase, formatted live status line, and any actionable recovery hint
+/// without performing I/O or touching TTYs.
+[[nodiscard]] PairWatchState stepPairWatch(const PairWatchState& previous,
+                                           const PairWatchSnapshot& current,
+                                           std::uint32_t elapsedSeconds,
+                                           std::uint32_t timeoutSeconds, std::size_t spinnerIndex,
+                                           bool cancelled = false);
+
 } // namespace yams::cli

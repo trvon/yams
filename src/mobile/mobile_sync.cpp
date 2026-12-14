@@ -3,20 +3,26 @@
 
 #include "mobile_sync.h"
 
+#include <yams/api/content_store.h>
 #include <yams/common/fs_utils.h>
 #include <yams/crypto/ed25519.h>
 #include <yams/crypto/encoding.h>
 #include <yams/crypto/openssl_raii.h>
 #include <yams/daemon/p2p/embedded_sync_client.h>
+#include <yams/memory_sync/content_blob_sync.h>
 #include <yams/memory_sync/mailbox_bridge.h>
 #include <yams/memory_sync/memory_sync.h>
+#include <yams/memory_sync/memory_sync_service.h>
 #include <yams/memory_sync/pairing_uri.h>
 #include <yams/memory_sync/sync_trust.h>
 #include <yams/memory_sync/writer_auth.h>
+#include <yams/metadata/metadata_repository.h>
+#include <yams/metadata/metadata_sync_adapter.h>
 #include <yams/storage/mailbox_http_backend.h>
 #include <yams/storage/storage_backend.h>
 
 #include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -31,12 +37,14 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace yams::mobile::sync {
@@ -48,9 +56,12 @@ constexpr std::int64_t kDefaultInviteTtlSec = 600;
 constexpr std::int64_t kMaxInviteTtlSec = 86400 * 30;
 constexpr std::uint16_t kDefaultPort = 8443;
 constexpr std::size_t kMaxRequestJsonBytes = 64U * 1024U;
-constexpr std::int64_t kDefaultSyncTimeoutMs = 5000;
+constexpr std::int64_t kDefaultSyncTimeoutMs = 15000;
+constexpr std::int64_t kMinSessionTimeoutMs = 30000;
 constexpr std::int64_t kMinSyncTimeoutMs = 100;
 constexpr std::int64_t kMaxSyncTimeoutMs = 60000;
+constexpr std::size_t kMaxOutboundPublishDocsPerCycle = 500U;
+constexpr std::size_t kMaxFtsIndexBytes = 2U * 1024U * 1024U;
 
 std::int64_t nowUnixSec() {
     return std::chrono::duration_cast<std::chrono::seconds>(
@@ -129,6 +140,8 @@ struct PersistedSyncState {
     bool onDeviceOnly = false;
     std::uint64_t pendingDeltas = 0;
     std::int64_t lastSyncUnixSec = 0;
+    std::string lastError;
+    std::string lastErrorStage;
     std::unordered_map<std::string, PeerRecord> peers;
     std::unordered_map<std::string, IssuedInviteRecord> issuedInvites;
     std::set<std::string> usedNonces;
@@ -212,6 +225,8 @@ nlohmann::json stateToJson(const PersistedSyncState& state) {
         {"onDeviceOnly", state.onDeviceOnly},
         {"pendingDeltas", state.pendingDeltas},
         {"lastSyncUnixSec", state.lastSyncUnixSec},
+        {"lastError", state.lastError},
+        {"lastErrorStage", state.lastErrorStage},
         {"peers", std::move(peersArr)},
         {"issuedInvites", std::move(invitesArr)},
         {"usedNonces", std::move(usedArr)},
@@ -251,6 +266,8 @@ Result<PersistedSyncState> loadOrInitState(const std::filesystem::path& path) {
         state.onDeviceOnly = parsed.value("onDeviceOnly", false);
         state.pendingDeltas = parsed.value("pendingDeltas", std::uint64_t{0});
         state.lastSyncUnixSec = parsed.value("lastSyncUnixSec", std::int64_t{0});
+        state.lastError = parsed.value("lastError", std::string{});
+        state.lastErrorStage = parsed.value("lastErrorStage", std::string{});
 
         if (!yams::memory_sync::parseSyncRole(state.localRole).has_value()) {
             state.localRole = "writer";
@@ -442,10 +459,184 @@ std::string formatLanConnectionString(const PeerRecord& peer, const std::string&
     return uri;
 }
 
+std::string sanitizeCorpusDirComponent(std::string_view corpusId) {
+    std::string sanitized;
+    sanitized.reserve(std::min<std::size_t>(corpusId.size(), 64U));
+    for (unsigned char c : corpusId) {
+        if (sanitized.size() >= 64U) {
+            break;
+        }
+        if (std::isalnum(c) || c == '-' || c == '_') {
+            sanitized.push_back(static_cast<char>(c));
+        } else {
+            sanitized.push_back('_');
+        }
+    }
+    if (sanitized.empty()) {
+        sanitized = "corpus";
+    }
+    return sanitized;
+}
+
+std::filesystem::path resolveCorpusSyncStorePath(const std::filesystem::path& dataDir,
+                                                 const std::string& corpusId, std::uint64_t epoch,
+                                                 const std::string& primaryCorpusId,
+                                                 std::uint64_t primaryEpoch) {
+    if (corpusId == primaryCorpusId && epoch == primaryEpoch) {
+        return dataDir / "sync_store";
+    }
+    return dataDir / "sync_store_corpora" /
+           (sanitizeCorpusDirComponent(corpusId) + "_e" + std::to_string(epoch));
+}
+
+bool isTextLikeForFts(std::string_view mimeType, std::span<const std::byte> bytes) {
+    if (bytes.empty() || bytes.size() > kMaxFtsIndexBytes) {
+        return false;
+    }
+    if (!mimeType.empty() && !mimeType.starts_with("text/") && mimeType != "application/json" &&
+        mimeType != "application/xml" && mimeType != "application/javascript" &&
+        mimeType != "application/x-yaml" && mimeType != "application/markdown" &&
+        mimeType != "application/octet-stream") {
+        return false;
+    }
+    // Reject obvious binary payloads containing NUL bytes.
+    const std::size_t probeLen = std::min<std::size_t>(bytes.size(), 4096U);
+    for (std::size_t i = 0; i < probeLen; ++i) {
+        if (bytes[i] == std::byte{0}) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Result<std::size_t> publishLocalDocumentsToService(api::IContentStore& contentStore,
+                                                   metadata::MetadataRepository& metadataRepo,
+                                                   memory_sync::MemorySyncService& syncService) {
+    metadata::DocumentQueryOptions queryOpts;
+    queryOpts.limit = static_cast<int>(kMaxOutboundPublishDocsPerCycle);
+    auto docsRes = metadataRepo.queryDocuments(queryOpts);
+    if (!docsRes) {
+        return docsRes.error();
+    }
+
+    memory_sync::ContentBlobSyncAdapter contentAdapter{contentStore, syncService};
+    metadata::MetadataSyncAdapter metadataAdapter{metadataRepo, syncService};
+    const std::uint64_t publishLimit = syncService.maxPublishValueBytes();
+
+    std::size_t publishedDocs = 0;
+    for (const auto& doc : docsRes.value()) {
+        if (!memory_sync::isSha256Digest(doc.sha256Hash)) {
+            continue;
+        }
+        if (doc.fileSize > 0 && static_cast<std::uint64_t>(doc.fileSize) > publishLimit) {
+            continue;
+        }
+
+        const std::string docKey = "document/" + doc.sha256Hash;
+        const bool alreadyPublished = syncService.readCommitted(docKey).has_value();
+
+        auto blobRes = contentAdapter.publishExisting(doc.sha256Hash);
+        if (!blobRes) {
+            // Skip missing/corrupt individual blobs rather than aborting the whole sync pass.
+            if (blobRes.error().code == ErrorCode::NotFound ||
+                blobRes.error().code == ErrorCode::ChunkNotFound ||
+                blobRes.error().code == ErrorCode::HashMismatch ||
+                blobRes.error().code == ErrorCode::InvalidData ||
+                blobRes.error().code == ErrorCode::InvalidArgument) {
+                continue;
+            }
+            return blobRes.error();
+        }
+
+        auto metaRes = metadataRepo.getAllMetadata(doc.id);
+        if (!metaRes) {
+            return metaRes.error();
+        }
+        std::vector<std::pair<std::string, metadata::MetadataValue>> tags;
+        tags.reserve(metaRes.value().size());
+        for (const auto& [k, v] : metaRes.value()) {
+            tags.emplace_back(k, v);
+        }
+
+        if (metadata::MetadataSyncAdapter::serializedRecordBytes(doc, tags) > publishLimit) {
+            continue;
+        }
+        auto docPub = metadataAdapter.publish(doc, tags);
+        if (!docPub) {
+            if (docPub.error().code == ErrorCode::InvalidArgument ||
+                docPub.error().code == ErrorCode::InvalidData) {
+                continue;
+            }
+            return docPub.error();
+        }
+
+        if (!alreadyPublished || blobRes.value()) {
+            ++publishedDocs;
+        }
+    }
+    return publishedDocs;
+}
+
+Result<std::size_t> materializeServiceToLocal(api::IContentStore& contentStore,
+                                              metadata::MetadataRepository& metadataRepo,
+                                              memory_sync::MemorySyncService& syncService) {
+    // Quarantine boundary: MemorySyncLoop excludes records from quarantined, revoked, or
+    // unauthorized writers before they ever enter the committed winner snapshot (`AdapterView`).
+    // Both adapters below only read committed winners, so quarantined writers' records are never
+    // materialized into local ContentStore or MetadataRepository.
+    memory_sync::ContentBlobSyncAdapter contentAdapter{contentStore, syncService};
+    auto blobPass = contentAdapter.applyCommitted();
+    if (!blobPass) {
+        return blobPass.error();
+    }
+    if (blobPass.value().failure) {
+        return *blobPass.value().failure;
+    }
+
+    auto contentExistsCb = [&contentStore](std::string_view hash) -> Result<bool> {
+        return contentStore.exists(std::string(hash));
+    };
+    auto postIngestCb = [&contentStore, &metadataRepo](const metadata::DocumentInfo& doc) {
+        auto storedDoc = metadataRepo.getDocumentByHash(doc.sha256Hash);
+        if (!storedDoc || !storedDoc.value().has_value()) {
+            return;
+        }
+        auto bytesRes = contentStore.retrieveBytes(doc.sha256Hash);
+        if (!bytesRes || !isTextLikeForFts(doc.mimeType, bytesRes.value())) {
+            return;
+        }
+        const auto& bytes = bytesRes.value();
+        std::string text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        const std::string title =
+            !storedDoc.value()->fileName.empty() ? storedDoc.value()->fileName : doc.filePath;
+        const std::string mimeType =
+            !storedDoc.value()->mimeType.empty() ? storedDoc.value()->mimeType : "text/plain";
+        (void)metadataRepo.indexDocumentContent(storedDoc.value()->id, title, text, mimeType);
+    };
+
+    metadata::MetadataSyncAdapter metadataAdapter{
+        metadataRepo, syncService, std::move(contentExistsCb), std::move(postIngestCb)};
+    auto metaApplied = metadataAdapter.apply();
+    if (!metaApplied) {
+        return metaApplied.error();
+    }
+    return metaApplied.value();
+}
+
 } // namespace
 
-MobileSyncStore::MobileSyncStore(std::filesystem::path dataDir)
-    : dataDir_(std::move(dataDir)), statePath_(dataDir_ / "sync_state.json") {}
+MobileSyncStore::MobileSyncStore(std::filesystem::path dataDir,
+                                 std::shared_ptr<api::IContentStore> contentStore,
+                                 std::shared_ptr<metadata::MetadataRepository> metadataRepo)
+    : dataDir_(std::move(dataDir)), statePath_(dataDir_ / "sync_state.json"),
+      contentStore_(std::move(contentStore)), metadataRepo_(std::move(metadataRepo)) {}
+
+void MobileSyncStore::setStorage(std::shared_ptr<api::IContentStore> contentStore,
+                                 std::shared_ptr<metadata::MetadataRepository> metadataRepo) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    contentStore_ = std::move(contentStore);
+    metadataRepo_ = std::move(metadataRepo);
+}
 
 Result<std::string> MobileSyncStore::statusJson() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -467,10 +658,16 @@ Result<std::string> MobileSyncStore::statusJson() {
     }
 
     nlohmann::json out{
-        {"protocolVersion", state.protocolVersion}, {"corpusId", state.corpusId},
-        {"localNodeId", state.localNodeId},         {"localRole", state.localRole},
-        {"onDeviceOnly", state.onDeviceOnly},       {"peers", std::move(peersArr)},
-        {"pendingDeltas", state.pendingDeltas},     {"lastSyncUnixSec", state.lastSyncUnixSec},
+        {"protocolVersion", state.protocolVersion},
+        {"corpusId", state.corpusId},
+        {"localNodeId", state.localNodeId},
+        {"localRole", state.localRole},
+        {"onDeviceOnly", state.onDeviceOnly},
+        {"peers", std::move(peersArr)},
+        {"pendingDeltas", state.pendingDeltas},
+        {"lastSyncUnixSec", state.lastSyncUnixSec},
+        {"lastError", state.lastError},
+        {"lastErrorStage", state.lastErrorStage},
     };
     return out.dump();
 }
@@ -751,7 +948,8 @@ Result<std::string> MobileSyncStore::acceptInviteJson(std::string_view requestJs
         if (auto it = state.issuedInvites.find(nonceHex); it != state.issuedInvites.end()) {
             it->second.used = true;
         }
-        if (state.corpusId == "default" || state.corpusId.empty()) {
+        if (state.corpusId == "default" || state.corpusId.empty() ||
+            (state.corpusId == token.corpusId && token.epoch > state.epoch)) {
             state.corpusId = token.corpusId;
             state.epoch = token.epoch;
         }
@@ -908,8 +1106,10 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
         }
     }
 
-    // Load state under mutex_ and release before performing any network or storage sync I/O.
+    // Load state and storage handles under mutex_ and release before performing any I/O.
     PersistedSyncState state;
+    std::shared_ptr<api::IContentStore> contentStore;
+    std::shared_ptr<metadata::MetadataRepository> metadataRepo;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto stateRes = loadOrInitState(statePath_);
@@ -917,6 +1117,8 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
             return stateRes.error();
         }
         state = std::move(stateRes).value();
+        contentStore = contentStore_;
+        metadataRepo = metadataRepo_;
     }
 
     const std::int64_t startedAtUnixSec = nowUnixSec();
@@ -967,20 +1169,44 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
         return out.dump();
     }
 
-    const std::string effectiveCorpusId = state.corpusId.empty() ? "default" : state.corpusId;
-    const std::uint64_t effectiveEpoch = state.epoch > 0 ? state.epoch : 1U;
+    const std::string primaryCorpusId = state.corpusId.empty() ? "default" : state.corpusId;
+    const std::uint64_t primaryEpoch = state.epoch > 0 ? state.epoch : 1U;
+    const auto localRole = yams::memory_sync::parseSyncRole(state.localRole)
+                               .value_or(yams::memory_sync::SyncRole::Writer);
 
-    // Resolve mailbox target (explicit request overrides peer metadata).
-    std::optional<std::filesystem::path> mailboxDirTarget;
-    std::string mailboxHttpTarget;
+    struct MailboxTarget {
+        std::optional<std::filesystem::path> dirPath;
+        std::string httpUrl;
+        std::string corpusId;
+        std::uint64_t epoch{1};
+    };
+
+    // Resolve mailbox target(s): explicit request overrides peer metadata; otherwise use each
+    // mailbox-configured peer's own (corpusId, epoch).
+    std::vector<MailboxTarget> mailboxTargets;
     if (mode == "mailbox" || mode == "auto") {
         if (!reqMailboxDir.empty()) {
-            mailboxDirTarget = std::filesystem::path(reqMailboxDir);
+            mailboxTargets.push_back(MailboxTarget{
+                .dirPath = std::filesystem::path(reqMailboxDir),
+                .httpUrl = {},
+                .corpusId = primaryCorpusId,
+                .epoch = primaryEpoch,
+            });
         } else if (!reqMailboxUrl.empty()) {
             if (auto localPath = parseFileMailboxPath(reqMailboxUrl)) {
-                mailboxDirTarget = std::move(*localPath);
+                mailboxTargets.push_back(MailboxTarget{
+                    .dirPath = std::move(*localPath),
+                    .httpUrl = {},
+                    .corpusId = primaryCorpusId,
+                    .epoch = primaryEpoch,
+                });
             } else if (isHttpUrl(reqMailboxUrl)) {
-                mailboxHttpTarget = reqMailboxUrl;
+                mailboxTargets.push_back(MailboxTarget{
+                    .dirPath = std::nullopt,
+                    .httpUrl = reqMailboxUrl,
+                    .corpusId = primaryCorpusId,
+                    .epoch = primaryEpoch,
+                });
             } else {
                 return Error{ErrorCode::InvalidArgument,
                              "mailbox_url must use http://, https://, or file:// scheme"};
@@ -990,13 +1216,23 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
                 if (peer.mailboxUrl.empty()) {
                     continue;
                 }
+                const std::string peerCorpus =
+                    peer.corpusId.empty() ? primaryCorpusId : peer.corpusId;
+                const std::uint64_t peerEpoch = peer.epoch > 0 ? peer.epoch : primaryEpoch;
                 if (auto localPath = parseFileMailboxPath(peer.mailboxUrl)) {
-                    mailboxDirTarget = std::move(*localPath);
-                    break;
-                }
-                if (isHttpUrl(peer.mailboxUrl)) {
-                    mailboxHttpTarget = peer.mailboxUrl;
-                    break;
+                    mailboxTargets.push_back(MailboxTarget{
+                        .dirPath = std::move(*localPath),
+                        .httpUrl = {},
+                        .corpusId = peerCorpus,
+                        .epoch = peerEpoch,
+                    });
+                } else if (isHttpUrl(peer.mailboxUrl)) {
+                    mailboxTargets.push_back(MailboxTarget{
+                        .dirPath = std::nullopt,
+                        .httpUrl = peer.mailboxUrl,
+                        .corpusId = peerCorpus,
+                        .epoch = peerEpoch,
+                    });
                 }
             }
         }
@@ -1011,7 +1247,7 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
         }
     }
 
-    const bool hasMailboxTarget = mailboxDirTarget.has_value() || !mailboxHttpTarget.empty();
+    const bool hasMailboxTarget = !mailboxTargets.empty();
     if (!hasMailboxTarget && lanPeers.empty()) {
         nlohmann::json out{
             {"triggered", false},
@@ -1025,7 +1261,7 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
         return out.dump();
     }
 
-    auto persistLastSync = [&](std::int64_t syncedAt) -> Result<void> {
+    auto persistSyncSuccess = [&](std::int64_t syncedAt) -> Result<void> {
         std::lock_guard<std::mutex> lock(mutex_);
         auto freshRes = loadOrInitState(statePath_);
         if (!freshRes) {
@@ -1033,86 +1269,192 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
         }
         auto fresh = std::move(freshRes).value();
         fresh.lastSyncUnixSec = syncedAt;
+        fresh.lastError.clear();
+        fresh.lastErrorStage.clear();
         return saveState(statePath_, fresh);
     };
 
-    auto writerAuthRes = buildWriterAuthenticator(state, effectiveCorpusId, effectiveEpoch);
-    if (!writerAuthRes) {
-        return writerAuthRes.error();
-    }
-    const auto writerAuth = std::move(writerAuthRes).value();
-
-    const std::filesystem::path localSyncStorePath = dataDir_ / "sync_store";
-    {
-        std::error_code ec;
-        std::filesystem::create_directories(localSyncStorePath, ec);
-        if (ec) {
-            return Error{ErrorCode::IOError,
-                         "failed to create mobile sync store directory: " + ec.message()};
+    auto persistSyncError = [&](std::string_view stage, std::string_view message) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto freshRes = loadOrInitState(statePath_);
+        if (!freshRes) {
+            return;
         }
-    }
+        auto fresh = std::move(freshRes).value();
+        fresh.lastErrorStage = std::string(stage);
+        fresh.lastError = std::string(message);
+        (void)saveState(statePath_, fresh);
+    };
 
-    // 1. Live Mailbox transport (HTTP Bearer or local directory/file://).
+    auto trustStoreRes = buildRuntimeTrustStore(state);
+    if (!trustStoreRes) {
+        persistSyncError("trust_init", trustStoreRes.error().message);
+        return trustStoreRes.error();
+    }
+    const auto trustStore = std::move(trustStoreRes).value();
+
+    // 1. Live Mailbox transport (HTTP Bearer or local directory/file://), routed per-peer
+    //    (corpusId, epoch) with isolated op-store directories.
     if (hasMailboxTarget) {
-        auto trustStoreRes = buildRuntimeTrustStore(state);
-        if (!trustStoreRes) {
-            return trustStoreRes.error();
-        }
+        std::size_t syncedMailboxes = 0;
+        std::size_t mbPushed = 0;
+        std::size_t mbPulled = 0;
+        std::size_t mbApplied = 0;
+        std::size_t mbReplayed = 0;
+        std::size_t mbQuarantined = 0;
+        std::size_t mbPublishedDocs = 0;
+        std::size_t mbAppliedDocs = 0;
+        std::string mbLastError;
+        std::string mbLastStage = "mailbox";
 
-        yams::storage::FilesystemBackend localStore;
-        yams::storage::BackendConfig localCfg;
-        localCfg.type = "filesystem";
-        localCfg.localPath = localSyncStorePath;
-        if (auto init = localStore.initialize(localCfg); !init) {
-            return init.error();
-        }
-
-        yams::memory_sync::MemorySyncControl ctrl;
-        ctrl.exclusiveBackend = true;
-        yams::memory_sync::MemorySyncLoop localLoop(
-            localStore, state.localNodeId, effectiveCorpusId, effectiveEpoch,
-            /*allowLegacyUnbound=*/false, {}, std::move(ctrl), {}, writerAuth,
-            effectiveCorpusId + ":" + std::to_string(effectiveEpoch));
-        const auto localRole = yams::memory_sync::parseSyncRole(state.localRole)
-                                   .value_or(yams::memory_sync::SyncRole::Writer);
-        localLoop.setRuntimeTrust(trustStoreRes.value(), localRole);
-
-        if (auto recovered = localLoop.sync(); !recovered) {
-            return recovered.error();
-        }
-
-        std::shared_ptr<yams::storage::IStorageBackend> mailboxBackend;
-        if (mailboxDirTarget.has_value()) {
-            std::error_code ec;
-            std::filesystem::create_directories(*mailboxDirTarget, ec);
-            if (ec) {
-                return Error{ErrorCode::IOError,
-                             "failed to access mailbox directory: " + ec.message()};
+        for (const auto& target : mailboxTargets) {
+            auto mbWriterAuthRes = buildWriterAuthenticator(state, target.corpusId, target.epoch);
+            if (!mbWriterAuthRes) {
+                mbLastError = mbWriterAuthRes.error().message;
+                mbLastStage = "writer_auth";
+                continue;
             }
-            auto fsMailbox = std::make_shared<yams::storage::FilesystemBackend>();
-            yams::storage::BackendConfig mbCfg;
-            mbCfg.type = "filesystem";
-            mbCfg.localPath = *mailboxDirTarget;
-            if (auto init = fsMailbox->initialize(mbCfg); !init) {
-                return init.error();
+            const auto mbWriterAuth = std::move(mbWriterAuthRes).value();
+
+            const std::filesystem::path mbStorePath = resolveCorpusSyncStorePath(
+                dataDir_, target.corpusId, target.epoch, primaryCorpusId, primaryEpoch);
+            {
+                std::error_code ec;
+                std::filesystem::create_directories(mbStorePath, ec);
+                if (ec) {
+                    mbLastError = "failed to create mobile sync store directory: " + ec.message();
+                    mbLastStage = "store_init";
+                    continue;
+                }
             }
-            mailboxBackend = std::move(fsMailbox);
-        } else {
-            yams::storage::MailboxHttpBackend::Config httpCfg;
-            httpCfg.mode = yams::storage::MailboxHttpBackend::Mode::BearerHttp;
-            httpCfg.endpoint = mailboxHttpTarget;
-            httpCfg.secretKey = reqBearerToken;
-            httpCfg.timeoutMs = static_cast<long>(timeoutMs);
-            mailboxBackend =
-                std::make_shared<yams::storage::MailboxHttpBackend>(std::move(httpCfg));
+
+            // Outbound publish into local op-store before mailbox push.
+            if (contentStore && metadataRepo && localRole == yams::memory_sync::SyncRole::Writer) {
+                auto pubBackend = std::make_unique<yams::storage::FilesystemBackend>();
+                yams::storage::BackendConfig pubCfg;
+                pubCfg.type = "filesystem";
+                pubCfg.localPath = mbStorePath;
+                if (auto init = pubBackend->initialize(pubCfg); init) {
+                    yams::memory_sync::MemorySyncConfig syncCfg(
+                        state.localNodeId, 5000, target.corpusId, target.epoch, {}, false,
+                        mbWriterAuth, target.corpusId + ":" + std::to_string(target.epoch));
+                    syncCfg.exclusiveBackend = true;
+                    yams::memory_sync::MemorySyncService pubSvc(std::move(pubBackend),
+                                                                std::move(syncCfg), {}, false);
+                    pubSvc.setRuntimeTrust(trustStore, localRole);
+                    if (auto rec = pubSvc.syncFully(); rec) {
+                        if (auto pubRes = publishLocalDocumentsToService(*contentStore,
+                                                                         *metadataRepo, pubSvc);
+                            pubRes) {
+                            mbPublishedDocs += pubRes.value();
+                        }
+                    }
+                }
+            }
+
+            bool mailboxOk = false;
+            {
+                yams::storage::FilesystemBackend localStore;
+                yams::storage::BackendConfig localCfg;
+                localCfg.type = "filesystem";
+                localCfg.localPath = mbStorePath;
+                if (auto init = localStore.initialize(localCfg); !init) {
+                    mbLastError = init.error().message;
+                    mbLastStage = "store_init";
+                    continue;
+                }
+
+                yams::memory_sync::MemorySyncControl ctrl;
+                ctrl.exclusiveBackend = true;
+                yams::memory_sync::MemorySyncLoop localLoop(
+                    localStore, state.localNodeId, target.corpusId, target.epoch,
+                    /*allowLegacyUnbound=*/false, {}, std::move(ctrl), {}, mbWriterAuth,
+                    target.corpusId + ":" + std::to_string(target.epoch));
+                localLoop.setRuntimeTrust(trustStore, localRole);
+
+                if (auto recovered = localLoop.sync(); !recovered) {
+                    mbLastError = recovered.error().message;
+                    mbLastStage = "local_recover";
+                    continue;
+                }
+
+                std::shared_ptr<yams::storage::IStorageBackend> mailboxBackend;
+                if (target.dirPath.has_value()) {
+                    std::error_code ec;
+                    std::filesystem::create_directories(*target.dirPath, ec);
+                    if (ec) {
+                        mbLastError = "failed to access mailbox directory: " + ec.message();
+                        mbLastStage = "mailbox";
+                        continue;
+                    }
+                    auto fsMailbox = std::make_shared<yams::storage::FilesystemBackend>();
+                    yams::storage::BackendConfig mbCfg;
+                    mbCfg.type = "filesystem";
+                    mbCfg.localPath = *target.dirPath;
+                    if (auto init = fsMailbox->initialize(mbCfg); !init) {
+                        mbLastError = init.error().message;
+                        mbLastStage = "mailbox";
+                        continue;
+                    }
+                    mailboxBackend = std::move(fsMailbox);
+                } else {
+                    yams::storage::MailboxHttpBackend::Config httpCfg;
+                    httpCfg.mode = yams::storage::MailboxHttpBackend::Mode::BearerHttp;
+                    httpCfg.endpoint = target.httpUrl;
+                    httpCfg.secretKey = reqBearerToken;
+                    httpCfg.timeoutMs = static_cast<long>(timeoutMs);
+                    mailboxBackend =
+                        std::make_shared<yams::storage::MailboxHttpBackend>(std::move(httpCfg));
+                }
+
+                yams::memory_sync::MailboxBridge bridge(localLoop, std::move(mailboxBackend));
+                auto syncRes = bridge.syncOnce();
+                if (syncRes) {
+                    const auto& stats = syncRes.value();
+                    ++syncedMailboxes;
+                    mbPushed += stats.push.deltasUploaded;
+                    mbPulled += stats.pull.deltasFetched;
+                    mbApplied += stats.pull.deltasApplied;
+                    mbReplayed += stats.pull.deltasReplayed;
+                    mbQuarantined += stats.pull.deltasQuarantined;
+                    mailboxOk = true;
+                } else {
+                    mbLastError = syncRes.error().message;
+                    mbLastStage = "mailbox";
+                }
+            }
+
+            // Inbound materialization after mailbox pull (localLoop released above).
+            if (mailboxOk && contentStore && metadataRepo) {
+                auto matBackend = std::make_unique<yams::storage::FilesystemBackend>();
+                yams::storage::BackendConfig matCfg;
+                matCfg.type = "filesystem";
+                matCfg.localPath = mbStorePath;
+                if (auto init = matBackend->initialize(matCfg); init) {
+                    yams::memory_sync::MemorySyncConfig syncCfg(
+                        state.localNodeId, 5000, target.corpusId, target.epoch, {}, false,
+                        mbWriterAuth, target.corpusId + ":" + std::to_string(target.epoch));
+                    syncCfg.exclusiveBackend = true;
+                    yams::memory_sync::MemorySyncService matSvc(std::move(matBackend),
+                                                                std::move(syncCfg), {}, false);
+                    matSvc.setRuntimeTrust(trustStore, localRole);
+                    if (auto rec = matSvc.syncFully(); rec) {
+                        auto matRes =
+                            materializeServiceToLocal(*contentStore, *metadataRepo, matSvc);
+                        if (matRes) {
+                            mbAppliedDocs += matRes.value();
+                        } else {
+                            mbLastError = matRes.error().message;
+                            mbLastStage = "materialize";
+                        }
+                    }
+                }
+            }
         }
 
-        yams::memory_sync::MailboxBridge bridge(localLoop, std::move(mailboxBackend));
-        auto syncRes = bridge.syncOnce();
-        if (syncRes) {
-            const auto& stats = syncRes.value();
+        if (syncedMailboxes > 0) {
             const std::int64_t syncedAt = nowUnixSec();
-            if (auto saved = persistLastSync(syncedAt); !saved) {
+            if (auto saved = persistSyncSuccess(syncedAt); !saved) {
                 return saved.error();
             }
             nlohmann::json out{
@@ -1121,11 +1463,13 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
                 {"mode", mode},
                 {"transport", "mailbox"},
                 {"reachable", true},
-                {"pushed_deltas", stats.push.deltasUploaded},
-                {"pulled_deltas", stats.pull.deltasFetched},
-                {"applied_deltas", stats.pull.deltasApplied},
-                {"replayed_deltas", stats.pull.deltasReplayed},
-                {"quarantined_deltas", stats.pull.deltasQuarantined},
+                {"pushed_deltas", mbPushed},
+                {"pulled_deltas", mbPulled},
+                {"applied_deltas", mbApplied},
+                {"replayed_deltas", mbReplayed},
+                {"quarantined_deltas", mbQuarantined},
+                {"publishedDocs", mbPublishedDocs},
+                {"appliedDocs", mbAppliedDocs},
                 {"syncedAtUnixSec", syncedAt},
                 {"last_sync_unix_sec", syncedAt},
             };
@@ -1133,6 +1477,7 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
         }
 
         if (mode == "mailbox" || lanPeers.empty()) {
+            persistSyncError(mbLastStage, mbLastError);
             nlohmann::json out{
                 {"triggered", false},
                 {"dryRun", false},
@@ -1140,7 +1485,8 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
                 {"transport", "mailbox"},
                 {"reachable", false},
                 {"reason", "mailbox_unreachable"},
-                {"error", syncRes.error().message},
+                {"stage", mbLastStage},
+                {"error", mbLastError},
                 {"syncedAtUnixSec", nowUnixSec()},
                 {"last_sync_unix_sec", state.lastSyncUnixSec},
             };
@@ -1148,56 +1494,126 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
         }
     }
 
-    // 2. Live LAN client-only transport (short-lived EmbeddedSyncClient, never listens).
-    yams::daemon::p2p::EmbeddedSyncClientOptions clientOpts;
-    clientOpts.nodeId = state.localNodeId;
-    clientOpts.corpusId = effectiveCorpusId;
-    clientOpts.corpusEpoch = effectiveEpoch;
-    clientOpts.privateKeyPem = state.localPrivateKeyPem;
-    clientOpts.databasePath = dataDir_ / "p2p_peers.db";
-    clientOpts.storagePath = localSyncStorePath;
-    clientOpts.writerAuth = writerAuth;
-    clientOpts.allowFirstContact = false;
-    clientOpts.onDeviceOnly = false;
-    clientOpts.timeout = std::chrono::milliseconds(timeoutMs);
-    clientOpts.sessionTimeout = std::chrono::milliseconds(std::max<std::int64_t>(timeoutMs, 10000));
-
-    auto clientRes = yams::daemon::p2p::EmbeddedSyncClient::create(std::move(clientOpts));
-    if (!clientRes) {
-        return clientRes.error();
+    // 2. Live LAN client-only transport (short-lived EmbeddedSyncClient per (corpusId, epoch)
+    //    group, never listens).
+    std::map<std::pair<std::string, std::uint64_t>, std::vector<PeerRecord>> lanGroups;
+    for (const auto& peer : lanPeers) {
+        const std::string peerCorpus = peer.corpusId.empty() ? primaryCorpusId : peer.corpusId;
+        const std::uint64_t peerEpoch = peer.epoch > 0 ? peer.epoch : primaryEpoch;
+        lanGroups[{peerCorpus, peerEpoch}].push_back(peer);
     }
-    auto& client = *clientRes.value();
 
     std::size_t connectedPeers = 0;
     std::size_t pushedDeltas = 0;
     std::size_t pulledDeltas = 0;
     std::size_t appliedDeltas = 0;
+    std::size_t publishedDocs = 0;
+    std::size_t appliedDocs = 0;
     std::string lastError;
+    std::string lastStage = "lan_sync";
 
-    for (const auto& peer : lanPeers) {
-        std::string spkiPin;
-        if (!peer.publicKeyPem.empty()) {
-            if (auto pinRes = computeSpkiPinFromPublicKeyPem(peer.publicKeyPem)) {
-                spkiPin = std::move(pinRes).value();
-                (void)client.enrollPeer(peer.nodeId, spkiPin);
+    for (const auto& [corpusKey, groupPeers] : lanGroups) {
+        const auto& [groupCorpusId, groupEpoch] = corpusKey;
+        auto groupWriterAuthRes = buildWriterAuthenticator(state, groupCorpusId, groupEpoch);
+        if (!groupWriterAuthRes) {
+            lastError = groupWriterAuthRes.error().message;
+            lastStage = "writer_auth";
+            continue;
+        }
+        const auto groupWriterAuth = std::move(groupWriterAuthRes).value();
+
+        const std::filesystem::path groupSyncStorePath = resolveCorpusSyncStorePath(
+            dataDir_, groupCorpusId, groupEpoch, primaryCorpusId, primaryEpoch);
+        {
+            std::error_code ec;
+            std::filesystem::create_directories(groupSyncStorePath, ec);
+            if (ec) {
+                lastError = "failed to create mobile sync store directory: " + ec.message();
+                lastStage = "store_init";
+                continue;
             }
         }
-        const std::string connStr =
-            formatLanConnectionString(peer, effectiveCorpusId, effectiveEpoch, spkiPin);
-        auto res = client.syncWithPeerOnce(connStr);
-        if (res) {
-            ++connectedPeers;
-            pushedDeltas += res.value().deltasSent;
-            pulledDeltas += res.value().deltasReceived;
-            appliedDeltas += res.value().merged;
-        } else {
-            lastError = res.error().message;
+
+        yams::daemon::p2p::EmbeddedSyncClientOptions clientOpts;
+        clientOpts.nodeId = state.localNodeId;
+        clientOpts.corpusId = groupCorpusId;
+        clientOpts.corpusEpoch = groupEpoch;
+        clientOpts.privateKeyPem = state.localPrivateKeyPem;
+        clientOpts.databasePath = dataDir_ / "p2p_peers.db";
+        clientOpts.storagePath = groupSyncStorePath;
+        clientOpts.writerAuth = groupWriterAuth;
+        clientOpts.runtimeTrust = trustStore;
+        clientOpts.localRole = localRole;
+        clientOpts.allowFirstContact = false;
+        clientOpts.onDeviceOnly = false;
+        clientOpts.timeout = std::chrono::milliseconds(timeoutMs);
+        clientOpts.sessionTimeout =
+            std::chrono::milliseconds(std::max<std::int64_t>(timeoutMs, kMinSessionTimeoutMs));
+
+        auto clientRes = yams::daemon::p2p::EmbeddedSyncClient::create(std::move(clientOpts));
+        if (!clientRes) {
+            lastError = clientRes.error().message;
+            lastStage = "client_init";
+            continue;
+        }
+        auto& client = *clientRes.value();
+
+        // Outbound publish pass: push local mobile documents into the sync op-store before
+        // connecting to peers so mobile-created notes replicate outbound.
+        if (contentStore && metadataRepo && localRole == yams::memory_sync::SyncRole::Writer) {
+            auto pubRes =
+                publishLocalDocumentsToService(*contentStore, *metadataRepo, client.syncService());
+            if (pubRes) {
+                publishedDocs += pubRes.value();
+            } else {
+                lastError = pubRes.error().message;
+                lastStage = "publish";
+            }
+        }
+
+        std::size_t groupConnected = 0;
+        for (const auto& peer : groupPeers) {
+            std::string spkiPin;
+            if (!peer.publicKeyPem.empty()) {
+                if (auto pinRes = computeSpkiPinFromPublicKeyPem(peer.publicKeyPem)) {
+                    spkiPin = std::move(pinRes).value();
+                    (void)client.enrollPeer(peer.nodeId, spkiPin);
+                }
+            }
+            const std::string connStr =
+                formatLanConnectionString(peer, groupCorpusId, groupEpoch, spkiPin);
+            auto res = client.syncWithPeerOnce(connStr);
+            if (res) {
+                ++groupConnected;
+                ++connectedPeers;
+                pushedDeltas += res.value().deltasSent;
+                pulledDeltas += res.value().deltasReceived;
+                appliedDeltas += res.value().merged;
+            } else {
+                lastError = res.error().message;
+                lastStage = "lan_sync";
+            }
+        }
+
+        // Inbound materialization pass: apply pulled blobs + document metadata into local
+        // ContentStore and MetadataRepository so synced documents are immediately queryable.
+        if (groupConnected > 0 && contentStore && metadataRepo) {
+            auto matRes =
+                materializeServiceToLocal(*contentStore, *metadataRepo, client.syncService());
+            if (matRes) {
+                appliedDocs += matRes.value();
+            } else {
+                spdlog::warn("[mobile_sync] inbound materialization failed for {}:{}: {}",
+                             groupCorpusId, groupEpoch, matRes.error().message);
+                lastError = matRes.error().message;
+                lastStage = "materialize";
+            }
         }
     }
 
     if (connectedPeers > 0) {
         const std::int64_t syncedAt = nowUnixSec();
-        if (auto saved = persistLastSync(syncedAt); !saved) {
+        if (auto saved = persistSyncSuccess(syncedAt); !saved) {
             return saved.error();
         }
         nlohmann::json out{
@@ -1210,12 +1626,15 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
             {"pushed_deltas", pushedDeltas},
             {"pulled_deltas", pulledDeltas},
             {"applied_deltas", appliedDeltas},
+            {"publishedDocs", publishedDocs},
+            {"appliedDocs", appliedDocs},
             {"syncedAtUnixSec", syncedAt},
             {"last_sync_unix_sec", syncedAt},
         };
         return out.dump();
     }
 
+    persistSyncError(lastStage, lastError);
     nlohmann::json out{
         {"triggered", false},
         {"dryRun", false},
@@ -1224,6 +1643,7 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
         {"reachable", false},
         {"connected_peers", 0U},
         {"reason", "peer_unreachable"},
+        {"stage", lastStage},
         {"error", lastError},
         {"syncedAtUnixSec", nowUnixSec()},
         {"last_sync_unix_sec", state.lastSyncUnixSec},

@@ -12,6 +12,7 @@
 #include <yams/cli/env_utils.h>
 #include <yams/cli/plugin_util.h>
 #include <yams/cli/result_helpers.h>
+#include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
 #include <yams/common/fs_utils.h>
 #include <yams/config/config_helpers.h>
@@ -575,11 +576,11 @@ void YamsCLI::applyParsedDataDirPrecedence() {
     }
 }
 
-void YamsCLI::runConfigMigrationPreflight(std::string_view subcmd) {
+void YamsCLI::runConfigMigrationPreflight(std::string_view subcmd, bool suppressStdout) {
     if (subcmd == "completion") {
         return;
     }
-    checkConfigMigration();
+    checkConfigMigration(suppressStdout);
 }
 
 int YamsCLI::runPendingCommand() {
@@ -807,9 +808,22 @@ int YamsCLI::run(int argc, char* argv[]) {
             }
         }
 
+        bool jsonArgPresent = jsonOutput_;
+        if (!jsonArgPresent) {
+            for (int i = 1; i < argc; ++i) {
+                if (argv[i] == nullptr) {
+                    continue;
+                }
+                const std::string_view arg(argv[i]);
+                if (arg == "--json" || arg == "--format=json") {
+                    jsonArgPresent = true;
+                    break;
+                }
+            }
+        }
         applyParsedLogLevel();
         applyParsedDataDirPrecedence();
-        runConfigMigrationPreflight(routedSubcmd);
+        runConfigMigrationPreflight(routedSubcmd, jsonArgPresent);
 
         // Storage initialization is performed lazily by commands via ensureStorageInitialized()
 
@@ -1721,7 +1735,7 @@ const daemon::ResolvedEmbeddingConfig& YamsCLI::getEmbeddingPolicy() {
     return *embeddingPolicy_;
 }
 
-void YamsCLI::checkConfigMigration() {
+void YamsCLI::checkConfigMigration(bool suppressStdout) {
     try {
         auto configPath = getConfigPath();
         config::ConfigMigrator migrator;
@@ -1735,12 +1749,12 @@ void YamsCLI::checkConfigMigration() {
         }
 
         if (needsResult.value()) {
-            // In non-interactive mode (tests, CI), auto-accept migration
-            bool autoMigrate = false;
+            // In non-interactive mode (tests, CI, --json, or non-TTY stdin/stdout), never block
+            // on stdin or pollute stdout with interactive migration prompts.
             const auto nonInteractive = yams::config::getenv_copy("YAMS_NON_INTERACTIVE");
-            if (envValueTruthy(nonInteractive.c_str())) {
-                autoMigrate = true;
-            }
+            const bool quietNonInteractive =
+                suppressStdout || jsonOutput_ || !ui::stdin_is_tty() || !ui::stdout_is_tty();
+            bool autoMigrate = envValueTruthy(nonInteractive.c_str()) || quietNonInteractive;
 
             if (!autoMigrate) {
                 std::cout << "\nConfiguration Migration Required\n";
@@ -1758,12 +1772,20 @@ void YamsCLI::checkConfigMigration() {
 
             if (autoMigrate) {
                 auto migrateResult = migrator.migrateToLatest(configPath, true);
-                if (migrateResult) {
+                if (quietNonInteractive) {
+                    if (migrateResult) {
+                        spdlog::debug("Configuration automatically migrated to v3: {}",
+                                      configPath.string());
+                    } else {
+                        spdlog::warn("Automatic configuration migration failed: {}",
+                                     migrateResult.error().message);
+                    }
+                } else if (migrateResult) {
                     std::cout << "✅ Configuration successfully migrated to v3\n\n";
                 } else {
                     std::cout << "❌ Migration failed: " << migrateResult.error().message << "\n\n";
                 }
-            } else {
+            } else if (!quietNonInteractive) {
                 std::cout << "Migration skipped. Some features may not work correctly.\n\n";
             }
         }

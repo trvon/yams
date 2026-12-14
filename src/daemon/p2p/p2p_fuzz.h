@@ -105,6 +105,10 @@ Result<DeltaExchangeStats> acceptDeltaExchange(FrameSource& frames, const std::s
                                                const PeerHandshakeResult& handshake,
                                                const DeltaExchangeOptions& options);
 
+/// Best-effort structured error frame sent before closing a rejected delta/history session.
+void sendDeltaError(FrameSource& frames, std::string_view stage, const Error& error,
+                    std::chrono::milliseconds timeout);
+
 // --- Manager inbound session -----------------------------------------------------------------
 
 /// Daemon identity and bounds the manager applies to every inbound session.

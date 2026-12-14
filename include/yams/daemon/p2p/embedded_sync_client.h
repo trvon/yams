@@ -8,6 +8,7 @@
 #include <yams/daemon/p2p/p2p_manager.h>
 #include <yams/memory_sync/memory_sync.h>
 #include <yams/memory_sync/memory_sync_service.h>
+#include <yams/memory_sync/sync_trust.h>
 #include <yams/memory_sync/writer_auth.h>
 #include <yams/storage/storage_backend.h>
 
@@ -38,6 +39,10 @@ struct EmbeddedSyncClientOptions {
     /// Optional custom storage backend; takes precedence over `storagePath` when non-null.
     std::unique_ptr<storage::IStorageBackend> backend;
     std::shared_ptr<const memory_sync::WriterAuthenticator> writerAuth;
+    /// Optional runtime trust store for verifying incoming peer deltas against enrolled Ed25519
+    /// public keys using each record's signingKeyId instead of a hardcoded "<nodeId>-v1" keyId.
+    std::shared_ptr<memory_sync::RuntimeTrustStore> runtimeTrust;
+    memory_sync::SyncRole localRole{memory_sync::SyncRole::Writer};
     std::string controlScope;
     memory_sync::MemorySyncLimits syncLimits{};
     bool allowFirstContact{false};
