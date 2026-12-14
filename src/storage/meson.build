@@ -1,6 +1,7 @@
 spdlog_dep = dependency('spdlog', required: true)
 threads_dep = dependency('threads')
 curl_dep = dependency('libcurl', required: true)
+openssl_dep = dependency('openssl', modules: ['crypto'], required: true)
 sqlite_dep = dependency('sqlite3', required: true)
 yams_core = dependency('yams_core', required: false)
 yams_crypto = dependency('yams_crypto', required: false)
@@ -29,6 +30,8 @@ yams_storage_engine = static_library('yams_storage_engine',
     'storage_runtime_resolver.cpp',
     'url_backend.cpp',
     's3_signer.cpp',
+    'sealed_backend.cpp',
+    'mailbox_http_backend.cpp',
     'object_storage_plugin_loader.cpp',
   ],
   include_directories: include_directories('../../include'),
@@ -36,6 +39,7 @@ yams_storage_engine = static_library('yams_storage_engine',
     spdlog_dep,
     threads_dep,
     curl_dep,
+    openssl_dep,
     yams_core,
     yams_crypto,
     yams_compression,

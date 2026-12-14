@@ -4,6 +4,10 @@ json_dep = dependency('nlohmann_json', required: true)
 yams_core = dependency('yams_core', required: false)
 
 crypto_src = files(
+  'encoding.cpp',
+  'kdf.cpp',
+  'pq_noise.cpp',
+  'primitives.cpp',
   'sha256_hasher.cpp',
   'writer_auth.cpp',
 )
@@ -20,6 +24,6 @@ yams_crypto = static_library('yams_crypto',
 yams_crypto_dep = declare_dependency(
   link_with: yams_crypto,
   include_directories: include_directories('../../include'),
-  dependencies: [json_dep],
+  dependencies: [json_dep, openssl_dep],
 )
 meson.override_dependency('yams_crypto', yams_crypto_dep)

@@ -1764,6 +1764,16 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
+    'name': 'sealed_backend',
+    'sources': files(
+      'unit/storage/sealed_backend_catch2_test.cpp',
+    ),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'storage', 'sealed', 'mailbox'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
     'name': 'version_vector',
     'sources': files('unit/memory_sync/version_vector_catch2_test.cpp'),
     'deps': [dependency('nlohmann_json')],
@@ -1880,6 +1890,22 @@ if catch2_dep.found()
       dependency('yams_core'),
     ],
     cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_shared_primitives_exe = executable('catch2_shared_primitives',
+    files('unit/crypto/shared_primitives_catch2_test.cpp'),
+    include_directories: incs,
+    dependencies: [
+      catch2_dep,
+      catch2_main_dep,
+      dependency('OpenSSL'),
+      dependency('yams_crypto'),
+      dependency('yams_memory_sync'),
+      dependency('yams_core'),
+    ],
+    cpp_args: test_cpp_noerror_args,
     build_rpath: ':'.join(_test_rpaths),
     install: false,
   )
@@ -3277,6 +3303,15 @@ if catch2_dep.found()
     'timeout': 60,
   }]
 
+  catch2_test_table += [{
+    'name': 'pq_noise',
+    'target': 'pq_noise_catch2_test',
+    'sources': files('unit/crypto/pq_noise_catch2_test.cpp'),
+    'deps': crypto_test_deps,
+    'suite': ['catch2', 'unit', 'crypto'],
+    'timeout': 60,
+  }]
+
 #Service tests
   catch2_test_table += [{
     'name': 'grep_service',
@@ -3825,6 +3860,12 @@ if catch2_dep.found()
 
   test('sync_trust', catch2_sync_trust_exe,
     suite: ['catch2', 'unit', 'memory-sync'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 60
+  )
+
+  test('shared_primitives', catch2_shared_primitives_exe,
+    suite: ['catch2', 'unit', 'crypto', 'memory-sync'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 60
   )

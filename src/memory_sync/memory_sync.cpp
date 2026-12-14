@@ -6,7 +6,9 @@
 #include <spdlog/spdlog.h>
 #include <yams/memory_sync/sync_failure_reporter.h>
 
+#include <mutex>
 #include <typeinfo>
+#include <unordered_map>
 
 #include "sweep_store.h"
 
@@ -24,6 +26,73 @@ namespace {
 /// One attempt per window once a sweep proves it cannot satisfy its own bounds.
 constexpr std::chrono::seconds kSweepBackoffBase{5};
 constexpr std::chrono::seconds kSweepBackoffCap{600};
+
+/// Bounded content-addressed memo of already-verified index envelopes.
+/// Because an index key's trailing digest is SHA-256(serialized_envelope), the
+/// deserialized MemoryIndexRecord and serialized size are immutable functions of
+/// that digest. Loops only consult this cache when their own `verifiedEnvelopes_`
+/// set already vouches for the digest under the loop's trust/corpus/epoch policy,
+/// eliminating O(N) redundant backend_->retrieve(key) calls across sync cycles.
+struct CachedEnvelope {
+    MemoryIndexRecord record;
+    std::size_t envelopeBytes{0};
+    std::size_t accountedBytes{0};
+};
+
+constexpr std::size_t kMaxCachedEnvelopes = 65536;
+constexpr std::size_t kMaxCachedEnvelopeBytes = 16ULL * 1024ULL * 1024ULL;
+
+struct EnvelopeCacheState {
+    std::unordered_map<std::string, CachedEnvelope> entries;
+    std::size_t totalBytes{0};
+};
+
+std::mutex& envelopeCacheMutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+EnvelopeCacheState& envelopeCache() {
+    static EnvelopeCacheState state;
+    return state;
+}
+
+std::optional<CachedEnvelope> lookupCachedEnvelope(const std::string& recordHash) {
+    std::lock_guard lock(envelopeCacheMutex());
+    auto& state = envelopeCache();
+    auto it = state.entries.find(recordHash);
+    if (it == state.entries.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+void storeCachedEnvelope(const std::string& recordHash, const MemoryIndexRecord& record,
+                         std::size_t envelopeBytes) {
+    const std::size_t entryBytes = envelopeBytes + recordHash.size() + sizeof(CachedEnvelope);
+    if (entryBytes > kMaxCachedEnvelopeBytes) {
+        return;
+    }
+    try {
+        std::lock_guard lock(envelopeCacheMutex());
+        auto& state = envelopeCache();
+        if (state.entries.contains(recordHash)) {
+            return;
+        }
+        if (state.entries.size() >= kMaxCachedEnvelopes ||
+            state.totalBytes + entryBytes > kMaxCachedEnvelopeBytes) {
+            state.entries.clear();
+            state.totalBytes = 0;
+        }
+        auto [_, inserted] =
+            state.entries.emplace(recordHash, CachedEnvelope{record, envelopeBytes, entryBytes});
+        if (inserted) {
+            state.totalBytes += entryBytes;
+        }
+    } catch (...) {
+        // Cache is purely an optimization; ignore allocation failures.
+    }
+}
 } // namespace
 
 bool MemorySyncLoop::WriteCountingBackend::filesystemSnapshotEligible() const {
@@ -1294,94 +1363,154 @@ Result<std::map<std::string, MemoryIndexRecord>> MemorySyncLoop::syncImpl() {
             quarantine(key, "invalid index key shape");
             continue;
         }
-        if (auto ready = beforeRemoteWork(); !ready) {
-            return ready.error();
-        }
-        auto fetched = backend_->retrieve(key);
-        if (!fetched) {
-            quarantine(key, fetched.error().message);
-            continue;
-        }
-        if (fetched.value().size() > limits_.maxEnvelopeBytes) {
-            quarantine(key, "index envelope exceeds configured size limit");
-            continue;
-        }
-        const auto envelopeHash = hashContent(fetched.value());
-        if (envelopeHash != expectedRecordHash) {
-            quarantine(key, "index envelope digest mismatch");
-            continue;
-        }
-        auto record = deserialize(fetched.value());
-        if (!record) {
-            quarantine(key, record.error().message);
-            continue;
-        }
-        const bool authenticationRequired = writerAuth_ && writerAuth_->required();
-        if (authenticationRequired &&
-            record.value().schemaVersion != kAuthenticatedMemoryIndexSchemaVersion) {
-            legacyUnauthenticatedHistory_ = true;
-        }
         std::string candidateRecordHash = expectedRecordHash;
-        std::size_t envelopeBytes = fetched.value().size();
-        if (record.value().schemaVersion < kMemoryIndexSchemaVersion) {
-            if (!allowLegacyUnbound_ || (writerAuth_ && writerAuth_->required())) {
-                quarantine(key, "legacy envelope lacks authenticated corpus binding");
+        std::size_t envelopeBytes = 0;
+        Result<MemoryIndexRecord> record = Error{ErrorCode::NotFound, "unloaded"};
+
+        // Skip backend_->retrieve(key) only on an exclusive backend where no external
+        // writer can overwrite or corrupt key between sweeps, and this loop already
+        // completed a sweep that verified expectedRecordHash.
+        bool cacheHit = false;
+        if (control_.exclusiveBackend && completeScan_.has_value() &&
+            verifiedEnvelopes_.contains(expectedRecordHash)) {
+            if (auto cached = lookupCachedEnvelope(expectedRecordHash);
+                cached && cached->envelopeBytes <= limits_.maxEnvelopeBytes &&
+                cached->record.schemaVersion >= kMemoryIndexSchemaVersion) {
+                record = std::move(cached->record);
+                envelopeBytes = cached->envelopeBytes;
+                cacheHit = true;
+            }
+        }
+
+        if (!cacheHit) {
+            if (auto ready = beforeRemoteWork(); !ready) {
+                return ready.error();
+            }
+            auto fetched = backend_->retrieve(key);
+            if (!fetched) {
+                quarantine(key, fetched.error().message);
                 continue;
             }
-            if (record.value().origin.empty() ||
-                record.value().vv.get(record.value().origin) == 0) {
-                quarantine(key, "legacy envelope has invalid causal origin");
+            if (fetched.value().size() > limits_.maxEnvelopeBytes) {
+                quarantine(key, "index envelope exceeds configured size limit");
                 continue;
             }
-            record.value().schemaVersion = kMemoryIndexSchemaVersion;
-            record.value().corpusId = corpusId_;
-            record.value().corpusEpoch = corpusEpoch_;
-            record.value().logicalKey = logicalKey;
-            record.value().recordKind = std::string(kMemoryValueRecordKind);
-            record.value().operationId = makeOperationId(
-                record.value().origin, record.value().vv.get(record.value().origin));
-            const auto upgradedBytes = serialize(record.value());
-            envelopeBytes = std::max(envelopeBytes, upgradedBytes.size());
-            candidateRecordHash = hashContent(upgradedBytes);
-            const auto upgradedKey = indexKey(logicalKey, candidateRecordHash);
-            const auto upgradedExists = backend_->exists(upgradedKey);
-            if (!upgradedExists) {
-                quarantine(key, upgradedExists.error().message);
+            const auto envelopeHash = hashContent(fetched.value());
+            if (envelopeHash != expectedRecordHash) {
+                quarantine(key, "index envelope digest mismatch");
                 continue;
             }
-            if (!upgradedExists.value()) {
-                if (auto upgraded = backend_->store(upgradedKey, upgradedBytes); !upgraded) {
-                    quarantine(key, upgraded.error().message);
+            record = deserialize(fetched.value());
+            if (!record) {
+                quarantine(key, record.error().message);
+                continue;
+            }
+            const bool authenticationRequired = writerAuth_ && writerAuth_->required();
+            if (authenticationRequired &&
+                record.value().schemaVersion != kAuthenticatedMemoryIndexSchemaVersion) {
+                legacyUnauthenticatedHistory_ = true;
+            }
+            envelopeBytes = fetched.value().size();
+            if (record.value().schemaVersion < kMemoryIndexSchemaVersion) {
+                if (!allowLegacyUnbound_ || (writerAuth_ && writerAuth_->required())) {
+                    quarantine(key, "legacy envelope lacks authenticated corpus binding");
+                    continue;
+                }
+                if (record.value().origin.empty() ||
+                    record.value().vv.get(record.value().origin) == 0) {
+                    quarantine(key, "legacy envelope has invalid causal origin");
+                    continue;
+                }
+                record.value().schemaVersion = kMemoryIndexSchemaVersion;
+                record.value().corpusId = corpusId_;
+                record.value().corpusEpoch = corpusEpoch_;
+                record.value().logicalKey = logicalKey;
+                record.value().recordKind = std::string(kMemoryValueRecordKind);
+                record.value().operationId = makeOperationId(
+                    record.value().origin, record.value().vv.get(record.value().origin));
+                const auto upgradedBytes = serialize(record.value());
+                envelopeBytes = std::max(envelopeBytes, upgradedBytes.size());
+                candidateRecordHash = hashContent(upgradedBytes);
+                const auto upgradedKey = indexKey(logicalKey, candidateRecordHash);
+                const auto upgradedExists = backend_->exists(upgradedKey);
+                if (!upgradedExists) {
+                    quarantine(key, upgradedExists.error().message);
+                    continue;
+                }
+                if (!upgradedExists.value()) {
+                    if (auto upgraded = backend_->store(upgradedKey, upgradedBytes); !upgraded) {
+                        quarantine(key, upgraded.error().message);
+                        continue;
+                    }
+                }
+            }
+            if (!record.value().hasValidCausalIdentity(corpusId_, corpusEpoch_)) {
+                quarantine(key,
+                           "record identity does not match configured corpus or causal origin");
+                continue;
+            }
+            if (runtimeTrust_) {
+                const auto trustDecision = runtimeTrust_->authorizeRecord(
+                    record.value().origin, record.value().vv.get(record.value().origin));
+                if (trustDecision == TrustDecision::ReaderWriteRejected) {
+                    continue;
+                }
+                if (trustDecision == TrustDecision::Revoked) {
+                    quarantine(key, "writer is revoked after counter");
+                    continue;
+                }
+                if (trustDecision == TrustDecision::Unauthorized) {
+                    quarantine(key, "writer is not authorized");
                     continue;
                 }
             }
-        }
-        if (!record.value().hasValidCausalIdentity(corpusId_, corpusEpoch_)) {
-            quarantine(key, "record identity does not match configured corpus or causal origin");
-            continue;
-        }
-        if (runtimeTrust_) {
-            const auto trustDecision = runtimeTrust_->authorizeRecord(
-                record.value().origin, record.value().vv.get(record.value().origin));
-            if (trustDecision == TrustDecision::ReaderWriteRejected) {
+            const bool authenticatedSchema =
+                record.value().schemaVersion == kAuthenticatedMemoryIndexSchemaVersion;
+            if ((authenticatedSchema || authenticationRequired || runtimeTrust_ != nullptr) &&
+                !verifiedEnvelope(envelopeHash, record.value())) {
+                recordAuthFailure();
+                quarantine(key, "writer authentication failed");
                 continue;
             }
-            if (trustDecision == TrustDecision::Revoked) {
-                quarantine(key, "writer is revoked after counter");
+            // Memoize verified non-legacy envelopes so subsequent sync cycles skip retrieve().
+            if (candidateRecordHash == expectedRecordHash &&
+                record.value().schemaVersion >= kMemoryIndexSchemaVersion) {
+                if (!authenticatedSchema && !authenticationRequired && runtimeTrust_ == nullptr &&
+                    limits_.maxVerifiedEnvelopes > 0) {
+                    try {
+                        if (verifiedEnvelopes_.size() >= limits_.maxVerifiedEnvelopes) {
+                            verifiedEnvelopes_.clear();
+                        }
+                        verifiedEnvelopes_.insert(expectedRecordHash);
+                    } catch (...) {
+                        verifiedEnvelopes_.clear();
+                    }
+                }
+                if (verifiedEnvelopes_.contains(expectedRecordHash)) {
+                    storeCachedEnvelope(expectedRecordHash, record.value(), envelopeBytes);
+                }
+            }
+        } else {
+            if (!record.value().hasValidCausalIdentity(corpusId_, corpusEpoch_)) {
+                quarantine(key,
+                           "record identity does not match configured corpus or causal origin");
                 continue;
             }
-            if (trustDecision == TrustDecision::Unauthorized) {
-                quarantine(key, "writer is not authorized");
-                continue;
+            if (runtimeTrust_) {
+                const auto trustDecision = runtimeTrust_->authorizeRecord(
+                    record.value().origin, record.value().vv.get(record.value().origin));
+                if (trustDecision == TrustDecision::ReaderWriteRejected) {
+                    continue;
+                }
+                if (trustDecision == TrustDecision::Revoked) {
+                    quarantine(key, "writer is revoked after counter");
+                    continue;
+                }
+                if (trustDecision == TrustDecision::Unauthorized) {
+                    quarantine(key, "writer is not authorized");
+                    continue;
+                }
             }
-        }
-        const bool authenticatedSchema =
-            record.value().schemaVersion == kAuthenticatedMemoryIndexSchemaVersion;
-        if ((authenticatedSchema || authenticationRequired || runtimeTrust_ != nullptr) &&
-            !verifiedEnvelope(envelopeHash, record.value())) {
-            recordAuthFailure();
-            quarantine(key, "writer authentication failed");
-            continue;
         }
 
         // Charge every causally valid observation BEFORE retaining identities, including

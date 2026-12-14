@@ -41,6 +41,21 @@ inline size_t wellFormedUtf8Length(const unsigned char* data, size_t i, size_t s
     return 0;
 }
 
+// Returns true if the entire input is well-formed UTF-8.
+[[nodiscard]] inline bool isValidUtf8(std::string_view s) noexcept {
+    const auto* data = reinterpret_cast<const unsigned char*>(s.data());
+    const size_t size = s.size();
+    size_t i = 0;
+    while (i < size) {
+        const size_t len = wellFormedUtf8Length(data, i, size);
+        if (len == 0) {
+            return false;
+        }
+        i += len;
+    }
+    return true;
+}
+
 // Replace each byte that does not start a well-formed UTF-8 sequence with '?' so the result
 // satisfies Protobuf string constraints.
 inline std::string sanitizeUtf8(std::string_view input) {
