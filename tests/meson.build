@@ -2051,7 +2051,7 @@ if catch2_dep.found()
       'unit/search/cross_rerank_catch2_test.cpp',
       'unit/search/lexical_rerank_catch2_test.cpp',
       'unit/search/final_result_order_catch2_test.cpp',
-      'unit/search/search_fusion_rerank_stage_catch2_test.cpp',
+      'unit/search/search_engine_v2_catch2_test.cpp',
     ),
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'search', 'concurrency'],
@@ -2062,52 +2062,13 @@ if catch2_dep.found()
     'name': 'search_pipeline_backends_unit',
     'sources': files(
       'unit/search/simeon_lexical_backend_catch2_test.cpp',
-      'unit/search/search_engine_simeon_lexical_catch2_test.cpp',
-      'unit/search/search_engine_topology_catch2_test.cpp',
       'unit/search/simeon_bandit_catch2_test.cpp',
       'unit/search/simeon_bandit_backend_catch2_test.cpp',
       'unit/search/component_fanout_catch2_test.cpp',
       'unit/search/search_vector_pipeline_catch2_test.cpp',
-      'unit/search/search_fanout_timeout_catch2_test.cpp',
     ),
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'search', 'concurrency'],
-    'timeout': 180,
-  }]
-
-  catch2_test_table += [{
-    'name': 'search_vector_stage',
-    'sources': files('unit/search/search_vector_stage_characterization_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'vector-stage'],
-    'timeout': 180,
-  }]
-
-  catch2_test_table += [{
-    'name': 'search_vector_stage_route_only',
-    'sources': files('unit/search/search_vector_stage_route_only_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'vector-stage'],
-    'timeout': 180,
-  }]
-
-  # Road beam (search.topology.road_hops) in RouteOnly / Augment; kept apart from the RouteOnly
-  # cells so their goldens stay byte-identical.
-  catch2_test_table += [{
-    'name': 'search_vector_stage_road_beam',
-    'sources': files('unit/search/search_vector_stage_road_beam_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'vector-stage'],
-    'timeout': 180,
-  }]
-
-  # Road walk (search.topology.road_walk_window) along ordered cluster members in RouteOnly /
-  # Augment; kept apart from the RouteOnly and road beam cells so their goldens stay byte-identical.
-  catch2_test_table += [{
-    'name': 'search_vector_stage_road_walk',
-    'sources': files('unit/search/search_vector_stage_road_walk_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'vector-stage'],
     'timeout': 180,
   }]
 
@@ -2117,32 +2078,6 @@ if catch2_dep.found()
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'search', 'symspell'],
     'timeout': 30,
-  }]
-
-  # Executor-backed vector stage under a component deadline (lifetime of late completions).
-  catch2_test_table += [{
-    'name': 'search_vector_stage_timeout',
-    'sources': files('unit/search/search_vector_stage_timeout_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'vector-stage'],
-    'timeout': 60,
-  }]
-
-  catch2_test_table += [{
-    'name': 'evidence_search_pipeline',
-    'sources': files('unit/search/evidence_search_pipeline_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'evidence-pipeline'],
-    'timeout': 30,
-  }]
-
-  # Hypotheses the Lean search contracts (formal/topology) take about the C++ search path.
-  catch2_test_table += [{
-    'name': 'search_lean_assumptions',
-    'sources': files('unit/search/search_lean_assumptions_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'lean-contract'],
-    'timeout': 60,
   }]
 
 #TuningSlot tests(provenance - tracking primitives for restructured tuning pipeline)

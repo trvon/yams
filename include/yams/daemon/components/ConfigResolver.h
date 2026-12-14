@@ -180,6 +180,16 @@ public:
         std::optional<float> vectorWeight;
         std::optional<std::size_t> lexicalRerankDepth;
         std::optional<float> lexicalRerankWeight;
+        std::optional<float> v2ProseLexicalWeight;
+        std::optional<float> v2CodeLexicalWeight;
+        std::optional<float> v2SimeonLexicalBlend;
+        std::optional<std::size_t> v2CandidateLimit;
+        std::optional<bool> v2EnableSimeonLexical;
+        std::optional<bool> v2EnableVector;
+        std::optional<bool> v2AutoTuneFromCorpus;
+        std::optional<bool> v2EnableQppAlpha;
+        std::optional<std::size_t> v2RerankTopK;
+        std::optional<float> v2RerankBlend;
     };
 
     struct TopologyEnginePolicy {

@@ -541,6 +541,24 @@ struct SearchEngineConfig {
         return CorpusProfile::MIXED;
     }
 
+    /// Bounded configuration for SearchEngine (Stage 1 lexical/vector + Stage 2
+    /// corpus-adaptive / QPP convex fusion + optional Stage 3 top-K cross-rerank).
+    /// Optional fields defer to CorpusAutoTuner when unset.
+    struct V2Config {
+        std::optional<float> proseLexicalWeight;
+        std::optional<float> codeLexicalWeight;
+        std::optional<float> simeonLexicalBlend;
+        size_t candidateLimit = 100;
+        bool enableSimeonLexical = true;
+        bool enableVector = true;
+        bool autoTuneFromCorpus = true;
+        bool enableQppAlpha = true;
+        std::optional<size_t> rerankTopK;
+        std::optional<float> rerankBlend;
+        bool enableLexicalTieBreak = true;
+        float lexicalTieBreakEpsilon = 0.005f;
+    } v2{};
+
     // Per-query simeon bandit arm selection. When non-empty, the lexical
     // pipeline calls SimeonLexicalBackend::scoreBanditRouted() with this
     // arm name instead of the default strategy/router-based scoring.
@@ -590,6 +608,7 @@ struct SearchEngineConfig {
     /// weights. These switches define which implementation runs and are not tuning outputs.
     void applyExecutionPolicyFrom(const SearchEngineConfig& source) {
         applyTopologyPolicyFrom(source);
+        v2 = source.v2;
         fusionStrategy = source.fusionStrategy;
         if (source.rerankTopK != SearchEngineConfig{}.rerankTopK) {
             rerankTopK = source.rerankTopK;
