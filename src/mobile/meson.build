@@ -1,5 +1,6 @@
 mobile_sources = [
   'mobile_bindings.cpp',
+  'mobile_sync.cpp',
   'pdf_layout.cpp',
 ]
 
@@ -17,7 +18,9 @@ mobile_deps = [
   dependency('yams_manifest'),
   dependency('yams_chunking'),
   dependency('yams_crypto'),
+  dependency('yams_memory_sync'),
   dependency('yams_daemon'),
+  dependency('openssl', modules: ['crypto']),
   boost_dep,
   dependency('nlohmann_json'),
   dependency('sqlite3'),

@@ -21,10 +21,10 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
-#include <unistd.h>
 #endif
 
 #include <nlohmann/json.hpp>
@@ -515,8 +515,7 @@ TEST_CASE("Embedded mobile cat and diff return stored document content", "[mobil
     yams_mobile_context_destroy(ctx);
 }
 
-TEST_CASE("Embedded mobile list_versions returns the path series oldest first",
-          "[mobile][abi]") {
+TEST_CASE("Embedded mobile list_versions returns the path series oldest first", "[mobile][abi]") {
     const auto workingDir = make_unique_temp_dir();
     TempDirGuard guard(workingDir);
 
@@ -588,8 +587,7 @@ TEST_CASE("Embedded mobile list_versions returns the path series oldest first",
         yams_mobile_versions_request req{};
         req.header = yams_mobile_request_header_default();
         yams_mobile_metadata_result_t* result = nullptr;
-        CHECK(yams_mobile_list_versions(ctx, &req, &result) ==
-              YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(yams_mobile_list_versions(ctx, &req, &result) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
         CHECK(result == nullptr);
         const std::string unknown(64, 'a');
         req.document_hash = unknown.c_str();
@@ -1840,4 +1838,263 @@ TEST_CASE("Embedded mobile grep, metadata, and download ABI round trip", "[mobil
     }
 
     yams_mobile_context_destroy(ctx);
+}
+
+TEST_CASE("Mobile sync ABI rejects null and invalid arguments", "[mobile][abi][sync]") {
+    yams_mobile_string_view out{};
+    CHECK(yams_mobile_sync_status(nullptr, &out) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_generate_invite(nullptr, "{}", &out) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_accept_invite(nullptr, "{}", &out) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_revoke_peer(nullptr, "{}", &out) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_trigger(nullptr, "{}", &out) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+
+    const auto workingDir = make_unique_temp_dir();
+    TempDirGuard guard(workingDir);
+    yams_mobile_context_config config = yams_mobile_context_config_default();
+    config.working_directory = workingDir.c_str();
+    const auto cacheDir = workingDir + "/cache";
+    config.cache_directory = cacheDir.c_str();
+
+    yams_mobile_context_t* ctx = nullptr;
+    REQUIRE(yams_mobile_context_create(&config, &ctx) == YAMS_MOBILE_STATUS_OK);
+    REQUIRE(ctx != nullptr);
+
+    CHECK(yams_mobile_sync_status(ctx, nullptr) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_generate_invite(ctx, nullptr, &out) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_generate_invite(ctx, "{}", nullptr) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_accept_invite(ctx, nullptr, &out) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_accept_invite(ctx, "{}", nullptr) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_revoke_peer(ctx, nullptr, &out) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_revoke_peer(ctx, "{}", nullptr) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_trigger(ctx, nullptr, &out) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_trigger(ctx, "{}", nullptr) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+
+    // Malformed JSON and invalid field values
+    CHECK(yams_mobile_sync_generate_invite(ctx, "{not-json", &out) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_generate_invite(ctx, R"({"host":""})", &out) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_generate_invite(ctx, R"({"host":"127.0.0.1","port":70000})", &out) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_generate_invite(ctx, R"({"host":"127.0.0.1","role":"admin"})", &out) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_generate_invite(ctx, R"({"host":"127.0.0.1","ttlSec":0})", &out) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+
+    CHECK(yams_mobile_sync_accept_invite(ctx, R"({"uri":"https://example.com"})", &out) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+    CHECK(yams_mobile_sync_revoke_peer(ctx, R"({"nodeId":"unknown-node","revokedAfterCounter":1})",
+                                       &out) == YAMS_MOBILE_STATUS_NOT_FOUND);
+    CHECK(yams_mobile_sync_trigger(ctx, R"({"mode":"carrier-pigeon"})", &out) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+
+    yams_mobile_context_destroy(ctx);
+}
+
+TEST_CASE("Mobile sync ABI invite, SAS enroll, trigger, revoke, and persistence",
+          "[mobile][abi][sync]") {
+    const auto inviterDir = make_unique_temp_dir();
+    const auto joinerDir = make_unique_temp_dir();
+    TempDirGuard inviterGuard(inviterDir);
+    TempDirGuard joinerGuard(joinerDir);
+
+    auto makeCtx = [](const std::string& dir) {
+        yams_mobile_context_config config = yams_mobile_context_config_default();
+        config.working_directory = dir.c_str();
+        const std::string cacheDir = dir + "/cache";
+        config.cache_directory = cacheDir.c_str();
+        yams_mobile_context_t* ctx = nullptr;
+        REQUIRE(yams_mobile_context_create(&config, &ctx) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(ctx != nullptr);
+        return ctx;
+    };
+
+    auto parseAndDestroy = [](yams_mobile_string_view& view) {
+        REQUIRE(view.data != nullptr);
+        REQUIRE(view.length > 0U);
+        auto parsed = nlohmann::json::parse(std::string(view.data, view.length));
+        yams_mobile_string_view_destroy(&view);
+        CHECK(view.data == nullptr);
+        CHECK(view.length == 0U);
+        return parsed;
+    };
+
+    yams_mobile_context_t* inviter = makeCtx(inviterDir);
+    yams_mobile_context_t* joiner = makeCtx(joinerDir);
+
+    // 1. Check initial status schema on both contexts.
+    yams_mobile_string_view statusView{};
+    REQUIRE(yams_mobile_sync_status(joiner, &statusView) == YAMS_MOBILE_STATUS_OK);
+    const auto initialStatus = parseAndDestroy(statusView);
+    CHECK(initialStatus.at("protocolVersion").get<int>() == 1);
+    CHECK(initialStatus.contains("corpusId"));
+    CHECK_FALSE(initialStatus.at("localNodeId").get<std::string>().empty());
+    const std::string joinerNodeId = initialStatus.at("localNodeId").get<std::string>();
+    CHECK(initialStatus.at("localRole").get<std::string>() == "writer");
+    CHECK(initialStatus.at("onDeviceOnly").get<bool>() == false);
+    REQUIRE(initialStatus.at("peers").is_array());
+    CHECK(initialStatus.at("peers").empty());
+    CHECK(initialStatus.at("pendingDeltas").get<std::uint64_t>() == 0U);
+    CHECK(initialStatus.at("lastSyncUnixSec").get<std::int64_t>() == 0);
+
+    // 2. Generate invite from inviter.
+    const std::string genReq =
+        R"({"host":"192.168.1.42","port":8443,"corpusId":"corpus-alpha","epoch":3,"role":"reader","ttlSec":600,"mailboxUrl":"https://relay.example/mb"})";
+    yams_mobile_string_view inviteView{};
+    REQUIRE(yams_mobile_sync_generate_invite(inviter, genReq.c_str(), &inviteView) ==
+            YAMS_MOBILE_STATUS_OK);
+    const auto inviteJson = parseAndDestroy(inviteView);
+    const std::string uri = inviteJson.at("uri").get<std::string>();
+    const std::string token = inviteJson.at("token").get<std::string>();
+    CHECK(uri.starts_with("yams://192.168.1.42:8443?"));
+    CHECK(uri.find("ring=corpus-alpha") != std::string::npos);
+    CHECK(uri.find("tok=yams-invite-v1") != std::string::npos);
+    CHECK(uri.find("mbox=") != std::string::npos);
+    CHECK(token.starts_with("yams-invite-v1:"));
+    CHECK(inviteJson.at("nonceHex").get<std::string>().size() == 32U);
+    CHECK(inviteJson.at("expiresAtUnixSec").get<std::int64_t>() > 0);
+    CHECK(inviteJson.at("role").get<std::string>() == "reader");
+    CHECK(inviteJson.at("corpusId").get<std::string>() == "corpus-alpha");
+    CHECK(inviteJson.at("epoch").get<std::uint64_t>() == 3U);
+
+    // 3. Preview invite on joiner (confirm=false) -> deterministic 6-digit SAS, not enrolled.
+    const std::string previewReq = nlohmann::json{{"uri", uri}, {"confirm", false}}.dump();
+    yams_mobile_string_view previewView1{};
+    REQUIRE(yams_mobile_sync_accept_invite(joiner, previewReq.c_str(), &previewView1) ==
+            YAMS_MOBILE_STATUS_OK);
+    const auto preview1 = parseAndDestroy(previewView1);
+    CHECK(preview1.at("enrolled").get<bool>() == false);
+    const std::string sasCode = preview1.at("sasCode").get<std::string>();
+    const std::string peerNodeId = preview1.at("peerNodeId").get<std::string>();
+    CHECK(sasCode.size() == 6U);
+    CHECK(std::all_of(sasCode.begin(), sasCode.end(),
+                      [](unsigned char c) { return std::isdigit(c) != 0; }));
+    CHECK(preview1.at("role").get<std::string>() == "reader");
+    CHECK(preview1.at("corpusId").get<std::string>() == "corpus-alpha");
+    CHECK(preview1.at("epoch").get<std::uint64_t>() == 3U);
+
+    yams_mobile_string_view previewView2{};
+    REQUIRE(yams_mobile_sync_accept_invite(joiner, previewReq.c_str(), &previewView2) ==
+            YAMS_MOBILE_STATUS_OK);
+    const auto preview2 = parseAndDestroy(previewView2);
+    CHECK(preview2.at("sasCode").get<std::string>() == sasCode);
+
+    // 4. Reject mismatched SAS code, confirm:true without confirmedSas, and tampered URI.
+    const std::string wrongSas = (sasCode == "000000") ? "000001" : "000000";
+    const std::string badConfirmReq =
+        nlohmann::json{{"uri", uri}, {"confirmedSas", wrongSas}}.dump();
+    yams_mobile_string_view badConfirmView{};
+    CHECK(yams_mobile_sync_accept_invite(joiner, badConfirmReq.c_str(), &badConfirmView) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+
+    const std::string missingSasConfirmReq = nlohmann::json{{"uri", uri}, {"confirm", true}}.dump();
+    CHECK(yams_mobile_sync_accept_invite(joiner, missingSasConfirmReq.c_str(), &badConfirmView) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+
+    // Tampering with a signed field in the URI fails token/URI cross-check.
+    std::string tamperedUri = uri;
+    const auto rolePos = tamperedUri.find("role=reader");
+    REQUIRE(rolePos != std::string::npos);
+    tamperedUri.replace(rolePos, 11, "role=writer");
+    const std::string tamperedReq = nlohmann::json{{"uri", tamperedUri}, {"confirm", false}}.dump();
+    CHECK(yams_mobile_sync_accept_invite(joiner, tamperedReq.c_str(), &badConfirmView) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+
+    // 5. Confirm invite with matching SAS code -> enrolls peer.
+    const std::string confirmReq = nlohmann::json{{"uri", uri}, {"confirmedSas", sasCode}}.dump();
+    yams_mobile_string_view confirmView{};
+    REQUIRE(yams_mobile_sync_accept_invite(joiner, confirmReq.c_str(), &confirmView) ==
+            YAMS_MOBILE_STATUS_OK);
+    const auto confirmed = parseAndDestroy(confirmView);
+    CHECK(confirmed.at("enrolled").get<bool>() == true);
+    CHECK(confirmed.at("peerNodeId").get<std::string>() == peerNodeId);
+    CHECK(confirmed.at("sasCode").get<std::string>() == sasCode);
+
+    // Replaying the same single-use invite nonce must fail.
+    yams_mobile_string_view replayView{};
+    CHECK(yams_mobile_sync_accept_invite(joiner, confirmReq.c_str(), &replayView) ==
+          YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+
+    // 6. Status now reflects enrolled peer.
+    REQUIRE(yams_mobile_sync_status(joiner, &statusView) == YAMS_MOBILE_STATUS_OK);
+    const auto enrolledStatus = parseAndDestroy(statusView);
+    REQUIRE(enrolledStatus.at("peers").size() == 1U);
+    CHECK(enrolledStatus.at("peers")[0].at("nodeId").get<std::string>() == peerNodeId);
+    CHECK(enrolledStatus.at("peers")[0].at("role").get<std::string>() == "reader");
+    CHECK(enrolledStatus.at("peers")[0].at("revoked").get<bool>() == false);
+
+    // 7. Trigger sync (dryRun reports eligible peer count; live trigger reports UNAVAILABLE
+    // until mobile sync transport is wired).
+    yams_mobile_string_view triggerView{};
+    REQUIRE(yams_mobile_sync_trigger(joiner, R"({"mode":"auto","dryRun":true})", &triggerView) ==
+            YAMS_MOBILE_STATUS_OK);
+    const auto dryTrig = parseAndDestroy(triggerView);
+    CHECK(dryTrig.at("triggered").get<bool>() == false);
+    CHECK(dryTrig.at("dryRun").get<bool>() == true);
+    CHECK(dryTrig.at("mode").get<std::string>() == "auto");
+    CHECK(dryTrig.at("peerCount").get<std::uint64_t>() == 1U);
+    CHECK(dryTrig.at("syncedAtUnixSec").get<std::int64_t>() > 0);
+
+    CHECK(yams_mobile_sync_trigger(joiner, R"({"mode":"mailbox","dryRun":false})", &triggerView) ==
+          YAMS_MOBILE_STATUS_UNAVAILABLE);
+
+    // 8. Revoke peer with revokedAfterCounter=42.
+    const std::string revokeReq =
+        nlohmann::json{{"nodeId", peerNodeId}, {"revokedAfterCounter", 42}}.dump();
+    yams_mobile_string_view revokeView{};
+    REQUIRE(yams_mobile_sync_revoke_peer(joiner, revokeReq.c_str(), &revokeView) ==
+            YAMS_MOBILE_STATUS_OK);
+    const auto revokedJson = parseAndDestroy(revokeView);
+    CHECK(revokedJson.at("revoked").get<bool>() == true);
+    CHECK(revokedJson.at("nodeId").get<std::string>() == peerNodeId);
+    CHECK(revokedJson.at("revokedAfterCounter").get<std::uint64_t>() == 42U);
+
+    // 9. Destroy and recreate joiner context; verify full persistence.
+    yams_mobile_context_destroy(joiner);
+    joiner = makeCtx(joinerDir);
+
+    REQUIRE(yams_mobile_sync_status(joiner, &statusView) == YAMS_MOBILE_STATUS_OK);
+    const auto persistedStatus = parseAndDestroy(statusView);
+    CHECK(persistedStatus.at("localNodeId").get<std::string>() == joinerNodeId);
+    CHECK(persistedStatus.at("corpusId").get<std::string>() == "corpus-alpha");
+    CHECK(persistedStatus.at("lastSyncUnixSec").get<std::int64_t>() == 0);
+    REQUIRE(persistedStatus.at("peers").size() == 1U);
+    CHECK(persistedStatus.at("peers")[0].at("nodeId").get<std::string>() == peerNodeId);
+    CHECK(persistedStatus.at("peers")[0].at("revoked").get<bool>() == true);
+    CHECK(persistedStatus.at("peers")[0].at("revokedAfterCounter").get<std::uint64_t>() == 42U);
+
+    // Active peer count after revocation is 0.
+    REQUIRE(yams_mobile_sync_trigger(joiner, R"({"mode":"auto","dryRun":true})", &triggerView) ==
+            YAMS_MOBILE_STATUS_OK);
+    const auto afterRevokeTrig = parseAndDestroy(triggerView);
+    CHECK(afterRevokeTrig.at("peerCount").get<std::uint64_t>() == 0U);
+
+    // 10. onDeviceOnly=true blocks trigger cleanly with UNAVAILABLE.
+    {
+        const auto stateFile = std::filesystem::path(joinerDir) / "sync_state.json";
+        std::ifstream in(stateFile, std::ios::binary);
+        auto stateDoc = nlohmann::json::parse(in);
+        stateDoc["onDeviceOnly"] = true;
+        std::ofstream out(stateFile, std::ios::binary | std::ios::trunc);
+        out << stateDoc.dump(2);
+    }
+    yams_mobile_context_destroy(joiner);
+    joiner = makeCtx(joinerDir);
+
+    REQUIRE(yams_mobile_sync_status(joiner, &statusView) == YAMS_MOBILE_STATUS_OK);
+    const auto onDeviceStatus = parseAndDestroy(statusView);
+    CHECK(onDeviceStatus.at("onDeviceOnly").get<bool>() == true);
+
+    yams_mobile_string_view blockedView{};
+    CHECK(yams_mobile_sync_trigger(joiner, R"({"mode":"auto","dryRun":false})", &blockedView) ==
+          YAMS_MOBILE_STATUS_UNAVAILABLE);
+
+    yams_mobile_context_destroy(joiner);
+    yams_mobile_context_destroy(inviter);
 }
