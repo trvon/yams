@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
@@ -24,6 +25,10 @@ struct PkeyDeleter {
 
 struct PkeyCtxDeleter {
     void operator()(EVP_PKEY_CTX* ptr) const noexcept { EVP_PKEY_CTX_free(ptr); }
+};
+
+struct CipherDeleter {
+    void operator()(EVP_CIPHER* ptr) const noexcept { EVP_CIPHER_free(ptr); }
 };
 
 struct CipherCtxDeleter {
@@ -48,6 +53,7 @@ struct BioDeleter {
 
 using PkeyPtr = std::unique_ptr<EVP_PKEY, PkeyDeleter>;
 using PkeyCtxPtr = std::unique_ptr<EVP_PKEY_CTX, PkeyCtxDeleter>;
+using CipherPtr = std::unique_ptr<EVP_CIPHER, CipherDeleter>;
 using CipherCtxPtr = std::unique_ptr<EVP_CIPHER_CTX, CipherCtxDeleter>;
 using MdCtxPtr = std::unique_ptr<EVP_MD_CTX, MdCtxDeleter>;
 using KdfPtr = std::unique_ptr<EVP_KDF, KdfDeleter>;
@@ -63,7 +69,15 @@ public:
     explicit ScopedCleanse(std::span<std::byte> bytes) noexcept
         : data_(bytes.data()), size_(bytes.size()) {}
 
+    explicit ScopedCleanse(std::vector<std::uint8_t>& vec) noexcept : vecU8_(&vec) {}
+
+    explicit ScopedCleanse(std::vector<std::byte>& vec) noexcept : vecByte_(&vec) {}
+
     explicit ScopedCleanse(std::string& str) noexcept : str_(&str) {}
+
+    explicit ScopedCleanse(std::vector<std::uint8_t>&&) = delete;
+    explicit ScopedCleanse(std::vector<std::byte>&&) = delete;
+    explicit ScopedCleanse(std::string&&) = delete;
 
     ScopedCleanse(const ScopedCleanse&) = delete;
     ScopedCleanse& operator=(const ScopedCleanse&) = delete;
@@ -72,18 +86,44 @@ public:
 
     ~ScopedCleanse() noexcept {
         if (str_ != nullptr) {
-            if (!str_->empty()) {
-                OPENSSL_cleanse(str_->data(), str_->size());
-            }
+            cleanseContainer(*str_);
+        } else if (vecU8_ != nullptr) {
+            cleanseContainer(*vecU8_);
+        } else if (vecByte_ != nullptr) {
+            cleanseContainer(*vecByte_);
         } else if (data_ != nullptr && size_ > 0) {
             OPENSSL_cleanse(data_, size_);
         }
     }
 
 private:
+    template <typename Container> static void cleanseContainer(Container& container) noexcept {
+        const std::size_t origSize = container.size();
+        const std::size_t cap = container.capacity();
+        if (cap > origSize) {
+            try {
+                container.resize(cap);
+            } catch (...) {
+                // Fall back to cleansing the active range if resize unexpectedly fails.
+            }
+        }
+        if (!container.empty()) {
+            OPENSSL_cleanse(container.data(),
+                            container.size() * sizeof(typename Container::value_type));
+        }
+        if (container.size() != origSize) {
+            try {
+                container.resize(origSize);
+            } catch (...) {
+            }
+        }
+    }
+
     void* data_{nullptr};
     std::size_t size_{0};
     std::string* str_{nullptr};
+    std::vector<std::uint8_t>* vecU8_{nullptr};
+    std::vector<std::byte>* vecByte_{nullptr};
 };
 
 /// Drain the OpenSSL thread error queue into a human-readable string.

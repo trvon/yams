@@ -1,4 +1,5 @@
 #include <yams/common/string_utils.h>
+#include <yams/common/utf8_utils.h>
 #include <yams/extraction/title_util.h>
 
 #include <algorithm>
@@ -65,7 +66,17 @@ std::string normalizeTitleCandidate(std::string s) {
     }
     s = collapseWhitespace(std::move(s));
     if (s.size() > kMaxTitleLen) {
-        s.resize(kMaxTitleLen);
+        const auto* bytes = reinterpret_cast<const unsigned char*>(s.data());
+        size_t safeLen = 0;
+        while (safeLen < kMaxTitleLen) {
+            const size_t charLen = yams::common::wellFormedUtf8Length(bytes, safeLen, s.size());
+            const size_t step = (charLen > 0) ? charLen : 1;
+            if (safeLen + step > kMaxTitleLen) {
+                break;
+            }
+            safeLen += step;
+        }
+        s.resize(safeLen);
     }
     return s;
 }
@@ -195,9 +206,10 @@ DocumentSections detectDocumentSections(std::string_view text) {
 
     // Parse lines in the scan window
     {
+        const std::string_view scanWindow = text.substr(0, scanEnd);
         std::size_t pos = 0;
         while (pos < scanEnd && lines.size() < 200) {
-            auto nl = text.find('\n', pos);
+            auto nl = scanWindow.find('\n', pos);
             if (nl == std::string_view::npos)
                 nl = scanEnd;
             if (nl > pos) {

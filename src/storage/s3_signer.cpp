@@ -1,18 +1,19 @@
 #include <yams/storage/s3_signer.h>
 #include <yams/storage/storage_runtime_resolver.h>
 
-#include <yams/crypto/hasher.h>
-
-#include <openssl/evp.h>
-#include <openssl/hmac.h>
+#include <yams/crypto/encoding.h>
+#include <yams/crypto/kdf.h>
+#include <yams/crypto/openssl_raii.h>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <ctime>
 #include <iomanip>
 #include <regex>
+#include <span>
 #include <sstream>
 #include <string_view>
 
@@ -33,17 +34,6 @@ std::string trimWhitespace(std::string s) {
     }
     const auto last = s.find_last_not_of(" \t\r\n");
     return s.substr(first, last - first + 1);
-}
-
-std::string hexEncode(const unsigned char* data, std::size_t len) {
-    static const char* hex = "0123456789abcdef";
-    std::string out;
-    out.resize(len * 2);
-    for (size_t i = 0; i < len; ++i) {
-        out[2 * i] = hex[(data[i] >> 4) & 0xF];
-        out[2 * i + 1] = hex[data[i] & 0xF];
-    }
-    return out;
 }
 
 struct ParsedUrl {
@@ -115,20 +105,19 @@ std::string formatAmzDate(std::string* outShortDate) {
     return std::string(bufTs);
 }
 
-std::array<unsigned char, 32> hmacSha256(std::string_view key, std::string_view data) {
-    std::array<unsigned char, 32> out{};
-    unsigned int len = 0;
-    HMAC(EVP_sha256(), key.data(), (int)key.size(), (const unsigned char*)data.data(),
-         (int)data.size(), out.data(), &len);
-    return out;
+Result<std::array<std::uint8_t, 32>> hmacSha256Bytes(std::span<const std::uint8_t> key,
+                                                     std::string_view data) {
+    return yams::crypto::hmacSha256(
+        key, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(data.data()),
+                                           data.size()));
 }
 
-std::string sha256Hex(std::string_view data) {
-    auto hasher = crypto::createSHA256Hasher();
-    hasher->init();
-    hasher->update(
-        std::span<const std::byte>(reinterpret_cast<const std::byte*>(data.data()), data.size()));
-    return hasher->finalize();
+Result<std::string> sha256Hex(std::string_view data) {
+    auto digest = yams::crypto::sha256Raw(data);
+    if (!digest) {
+        return digest.error();
+    }
+    return yams::crypto::hexEncode(digest.value());
 }
 
 } // namespace
@@ -142,7 +131,9 @@ S3Signer::signRequest(CURL* curl, const BackendConfig& config, const std::string
     // Resolve credentials
     std::string accessKey;
     std::string secretKey;
+    yams::crypto::ScopedCleanse secretKeyGuard(secretKey);
     std::string sessionToken;
+    yams::crypto::ScopedCleanse sessionTokenGuard(sessionToken);
 
     if (auto it = config.credentials.find("access_key"); it != config.credentials.end()) {
         accessKey = it->second;
@@ -206,8 +197,12 @@ S3Signer::signRequest(CURL* curl, const BackendConfig& config, const std::string
         // SHA256 of empty string
         payloadHex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     } else {
-        payloadHex = sha256Hex(
+        auto payloadHexRes = sha256Hex(
             std::string_view(reinterpret_cast<const char*>(payload.data()), payload.size()));
+        if (!payloadHexRes) {
+            return payloadHexRes.error();
+        }
+        payloadHex = std::move(payloadHexRes.value());
     }
 
     // Prepare dates
@@ -265,7 +260,11 @@ S3Signer::signRequest(CURL* curl, const BackendConfig& config, const std::string
        << payloadHex;
     std::string canonicalRequest = cr.str();
 
-    std::string canonicalRequestHash = sha256Hex(canonicalRequest);
+    auto canonicalRequestHashRes = sha256Hex(canonicalRequest);
+    if (!canonicalRequestHashRes) {
+        return canonicalRequestHashRes.error();
+    }
+    const std::string& canonicalRequestHash = canonicalRequestHashRes.value();
 
     // String to sign
     std::ostringstream sts;
@@ -277,15 +276,43 @@ S3Signer::signRequest(CURL* curl, const BackendConfig& config, const std::string
 
     // Derive signing key
     std::string kSecret = "AWS4" + secretKey;
-    auto kDate = hmacSha256(kSecret, ymd);
-    auto kRegion = hmacSha256(std::string_view((const char*)kDate.data(), kDate.size()), region);
-    auto kService =
-        hmacSha256(std::string_view((const char*)kRegion.data(), kRegion.size()), service);
-    auto kSigning = hmacSha256(std::string_view((const char*)kService.data(), kService.size()),
-                               std::string_view("aws4_request"));
-    auto sig =
-        hmacSha256(std::string_view((const char*)kSigning.data(), kSigning.size()), stringToSign);
-    std::string signature = hexEncode(sig.data(), sig.size());
+    yams::crypto::ScopedCleanse kSecretGuard(kSecret);
+    auto kDateRes =
+        hmacSha256Bytes(std::span<const std::uint8_t>(
+                            reinterpret_cast<const std::uint8_t*>(kSecret.data()), kSecret.size()),
+                        ymd);
+    if (!kDateRes) {
+        return kDateRes.error();
+    }
+    auto kDate = kDateRes.value();
+    yams::crypto::ScopedCleanse kDateGuard(kDate);
+
+    auto kRegionRes = hmacSha256Bytes(kDate, region);
+    if (!kRegionRes) {
+        return kRegionRes.error();
+    }
+    auto kRegion = kRegionRes.value();
+    yams::crypto::ScopedCleanse kRegionGuard(kRegion);
+
+    auto kServiceRes = hmacSha256Bytes(kRegion, service);
+    if (!kServiceRes) {
+        return kServiceRes.error();
+    }
+    auto kService = kServiceRes.value();
+    yams::crypto::ScopedCleanse kServiceGuard(kService);
+
+    auto kSigningRes = hmacSha256Bytes(kService, std::string_view("aws4_request"));
+    if (!kSigningRes) {
+        return kSigningRes.error();
+    }
+    auto kSigning = kSigningRes.value();
+    yams::crypto::ScopedCleanse kSigningGuard(kSigning);
+
+    auto sigRes = hmacSha256Bytes(kSigning, stringToSign);
+    if (!sigRes) {
+        return sigRes.error();
+    }
+    std::string signature = yams::crypto::hexEncode(sigRes.value());
 
     // Authorization header
     std::ostringstream auth;

@@ -83,3 +83,12 @@ TEST_CASE("TextBasicHandler: a line range selects those lines",
     REQUIRE_FALSE(invalid);
     CHECK((invalid.error().code == yams::ErrorCode::InvalidArgument));
 }
+
+TEST_CASE("parseClosedRanges: handles INT_MAX without signed integer overflow",
+          "[unit][extraction][text-basic-handler]") {
+    auto res = yams::extraction::format::parseClosedRanges("1-2147483647,2147483647");
+    REQUIRE(res.has_value());
+    REQUIRE(res.value().size() == 1u);
+    CHECK(res.value()[0].first == 1);
+    CHECK(res.value()[0].second == 2147483647);
+}

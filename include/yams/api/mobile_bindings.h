@@ -266,10 +266,20 @@ yams_mobile_search_execute(yams_mobile_context_t* ctx, const yams_mobile_search_
 
 YAMS_MOBILE_API void yams_mobile_search_result_destroy(yams_mobile_search_result_t* result);
 
+/* Stores a document on disk. When out_hash is non-null, it receives a
+ * thread-local UTF-8 view of the resulting SHA-256 hash valid until the next
+ * yams_mobile_store_document or yams_mobile_download call on the same thread.
+ * Copy the bytes before making another call; do NOT pass out_hash to
+ * yams_mobile_string_view_destroy. */
 YAMS_MOBILE_API yams_mobile_status yams_mobile_store_document(
     yams_mobile_context_t* ctx, const yams_mobile_document_store_request* request,
     yams_mobile_string_view* out_hash);
 
+/* Downloads a URL and stores it. When out_hash is non-null, it receives a
+ * thread-local UTF-8 view of the resulting SHA-256 hash valid until the next
+ * yams_mobile_store_document or yams_mobile_download call on the same thread.
+ * Copy the bytes before making another call; do NOT pass out_hash to
+ * yams_mobile_string_view_destroy. */
 YAMS_MOBILE_API yams_mobile_status yams_mobile_download(yams_mobile_context_t* ctx,
                                                         const yams_mobile_download_request* request,
                                                         yams_mobile_string_view* out_hash);
@@ -324,6 +334,9 @@ yams_mobile_metadata_result_json(const yams_mobile_metadata_result_t* result);
 YAMS_MOBILE_API yams_mobile_string_view
 yams_mobile_vector_status_result_json(const yams_mobile_vector_status_result_t* result);
 
+/* Returned views are owned by `result` and remain valid until the
+ * corresponding `*_result_destroy` call (simultaneous json + stats_json views
+ * are safe in both embedded and daemon modes). */
 YAMS_MOBILE_API yams_mobile_string_view
 yams_mobile_grep_result_stats_json(const yams_mobile_grep_result_t* result);
 

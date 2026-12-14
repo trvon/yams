@@ -147,11 +147,16 @@ public:
     // Return the best available handler for mime/ext based on supports() and priority.
     // nullptr when none can handle the provided descriptors.
     std::shared_ptr<IFormatHandler> selectBest(std::string_view mime, std::string_view ext) const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<std::shared_ptr<IFormatHandler>> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            snapshot = handlers_;
+        }
+
         std::shared_ptr<IFormatHandler> best;
         int bestPriority = std::numeric_limits<int>::min();
 
-        for (const auto& h : handlers_) {
+        for (const auto& h : snapshot) {
             if (!h)
                 continue;
             if (!h->supports(mime, ext))
