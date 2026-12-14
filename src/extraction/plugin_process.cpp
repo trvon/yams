@@ -126,6 +126,14 @@ private:
     int fd_{-1};
 };
 
+#if !defined(__linux__)
+// Serializes pipe()+fcntl(FD_CLOEXEC) against concurrent fork() on platforms without pipe2().
+std::mutex& posix_cloexec_fork_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+#endif
+
 bool create_cloexec_pipe(UniqueFd& read_end, UniqueFd& write_end, std::string& err_msg) {
     int fds[2] = {-1, -1};
 #if defined(__linux__)
@@ -137,6 +145,7 @@ bool create_cloexec_pipe(UniqueFd& read_end, UniqueFd& write_end, std::string& e
     write_end.reset(fds[1]);
     return true;
 #else
+    std::lock_guard<std::mutex> lock(posix_cloexec_fork_mutex());
     if (pipe(fds) < 0) {
         err_msg = strerrorCopy(errno);
         return false;
@@ -217,6 +226,8 @@ private:
 
     // I/O buffers and synchronization
     std::vector<std::byte> stdout_buffer_;
+    size_t stdout_read_pos_{0};
+    size_t stdout_scan_pos_{0};
     std::vector<std::byte> stderr_buffer_;
     bool stdout_overflow_logged_{false};
     bool stderr_overflow_logged_{false};
@@ -392,13 +403,25 @@ void PluginProcess::Impl::spawn_process() {
     }
     envp.push_back(nullptr);
 
+    // Pre-build /bin/sh fallback argv before fork() for ENOEXEC (matching execvp() semantics)
+    // with zero heap allocations in the child. Slot 1 is populated with the candidate path.
+    std::string sh_path = "/bin/sh";
+    std::vector<char*> sh_argv;
+    sh_argv.reserve(config_.args.size() + 3);
+    sh_argv.push_back(sh_path.data());
+    sh_argv.push_back(nullptr);
+    for (const auto& arg : config_.args) {
+        sh_argv.push_back(const_cast<char*>(arg.c_str()));
+    }
+    sh_argv.push_back(nullptr);
+
     // Pre-compute PATH search candidates before fork() so execve() can replace execvp() safely
     std::vector<std::string> candidate_paths;
     if (exe_str.find('/') != std::string::npos) {
         candidate_paths.push_back(exe_str);
     } else {
         std::string path_env = "/usr/bin:/bin";
-        if (auto it = merged_env.find("PATH"); it != merged_env.end() && !it->second.empty()) {
+        if (auto it = merged_env.find("PATH"); it != merged_env.end()) {
             path_env = it->second;
         }
         size_t start = 0;
@@ -436,9 +459,17 @@ void PluginProcess::Impl::spawn_process() {
     const size_t num_candidates = candidate_cstrs.size();
     const char* const* candidates_ptr = candidate_cstrs.data();
     char* const* argv_ptr = argv.data();
+    char** sh_argv_ptr = sh_argv.data();
+    const char* sh_path_cstr = sh_path.c_str();
     char* const* envp_ptr = envp.data();
 
-    pid_t pid = fork();
+    pid_t pid = -1;
+    {
+#if !defined(__linux__)
+        std::lock_guard<std::mutex> fork_lock(posix_cloexec_fork_mutex());
+#endif
+        pid = fork();
+    }
 
     if (pid < 0) {
         throw std::runtime_error("fork() failed: " + strerrorCopy(errno));
@@ -470,7 +501,13 @@ void PluginProcess::Impl::spawn_process() {
         for (size_t i = 0; i < num_candidates; ++i) {
             execve(candidates_ptr[i], argv_ptr, envp_ptr);
             const int err = errno;
-            if (num_candidates == 1 || err == ENOEXEC) {
+            if (err == ENOEXEC) {
+                sh_argv_ptr[1] = const_cast<char*>(candidates_ptr[i]);
+                execve(sh_path_cstr, sh_argv_ptr, envp_ptr);
+                saved_err = errno;
+                break;
+            }
+            if (num_candidates == 1) {
                 saved_err = err;
                 break;
             }
@@ -1003,8 +1040,9 @@ void PluginProcess::Impl::read_stdout_loop(yams::compat::stop_token stop) {
 
     auto append_bounded = [this](const std::byte* data, size_t count) {
         std::lock_guard lock{stdout_mutex_};
-        if (stdout_buffer_.size() < kMaxStdoutBufferBytes) {
-            const size_t avail = kMaxStdoutBufferBytes - stdout_buffer_.size();
+        const size_t buffered = stdout_buffer_.size() - stdout_read_pos_;
+        if (buffered < kMaxStdoutBufferBytes) {
+            const size_t avail = kMaxStdoutBufferBytes - buffered;
             const size_t to_copy = std::min(count, avail);
             stdout_buffer_.insert(stdout_buffer_.end(), data, data + to_copy);
             if (to_copy < count && !stdout_overflow_logged_) {
@@ -1190,26 +1228,58 @@ bool PluginProcess::Impl::is_alive() const noexcept {
 
 std::vector<std::byte> PluginProcess::Impl::read_stdout() {
     std::lock_guard lock{stdout_mutex_};
-    return stdout_buffer_;
+    return std::vector<std::byte>(stdout_buffer_.begin() + static_cast<ptrdiff_t>(stdout_read_pos_),
+                                  stdout_buffer_.end());
 }
 
 void PluginProcess::Impl::consume_stdout(size_t bytes) {
     std::lock_guard lock{stdout_mutex_};
-    if (bytes > 0 && bytes <= stdout_buffer_.size()) {
-        stdout_buffer_.erase(stdout_buffer_.begin(),
-                             stdout_buffer_.begin() + static_cast<ptrdiff_t>(bytes));
+    const size_t buffered = stdout_buffer_.size() - stdout_read_pos_;
+    if (bytes > 0 && bytes <= buffered) {
+        stdout_read_pos_ += bytes;
+        if (stdout_scan_pos_ < stdout_read_pos_) {
+            stdout_scan_pos_ = stdout_read_pos_;
+        }
+        if (stdout_read_pos_ == stdout_buffer_.size()) {
+            stdout_buffer_.clear();
+            stdout_read_pos_ = 0;
+            stdout_scan_pos_ = 0;
+        } else if (stdout_read_pos_ >= 4096 && stdout_read_pos_ * 2 >= stdout_buffer_.size()) {
+            stdout_buffer_.erase(stdout_buffer_.begin(),
+                                 stdout_buffer_.begin() + static_cast<ptrdiff_t>(stdout_read_pos_));
+            stdout_scan_pos_ -= stdout_read_pos_;
+            stdout_read_pos_ = 0;
+        }
     }
 }
 
 std::optional<std::string> PluginProcess::Impl::read_stdout_line() {
     std::lock_guard lock{stdout_mutex_};
-    auto it = std::find(stdout_buffer_.begin(), stdout_buffer_.end(), std::byte{'\n'});
+    if (stdout_scan_pos_ < stdout_read_pos_) {
+        stdout_scan_pos_ = stdout_read_pos_;
+    }
+    auto it = std::find(stdout_buffer_.begin() + static_cast<ptrdiff_t>(stdout_scan_pos_),
+                        stdout_buffer_.end(), std::byte{'\n'});
     if (it == stdout_buffer_.end()) {
+        stdout_scan_pos_ = stdout_buffer_.size();
         return std::nullopt;
     }
-    const auto line_len = static_cast<size_t>(std::distance(stdout_buffer_.begin(), it));
-    std::string line(reinterpret_cast<const char*>(stdout_buffer_.data()), line_len);
-    stdout_buffer_.erase(stdout_buffer_.begin(), it + 1);
+    const auto newline_pos = static_cast<size_t>(std::distance(stdout_buffer_.begin(), it));
+    const size_t line_len = newline_pos - stdout_read_pos_;
+    std::string line(reinterpret_cast<const char*>(stdout_buffer_.data() + stdout_read_pos_),
+                     line_len);
+    stdout_read_pos_ = newline_pos + 1;
+    stdout_scan_pos_ = stdout_read_pos_;
+    if (stdout_read_pos_ == stdout_buffer_.size()) {
+        stdout_buffer_.clear();
+        stdout_read_pos_ = 0;
+        stdout_scan_pos_ = 0;
+    } else if (stdout_read_pos_ >= 4096 && stdout_read_pos_ * 2 >= stdout_buffer_.size()) {
+        stdout_buffer_.erase(stdout_buffer_.begin(),
+                             stdout_buffer_.begin() + static_cast<ptrdiff_t>(stdout_read_pos_));
+        stdout_scan_pos_ -= stdout_read_pos_;
+        stdout_read_pos_ = 0;
+    }
     return line;
 }
 
