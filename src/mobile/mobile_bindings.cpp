@@ -771,8 +771,14 @@ std::filesystem::path make_temp_directory() {
         return created;
     }
     std::error_code ec;
-    auto fallback = std::filesystem::temp_directory_path(ec) / "yams_mobile_fallback";
-    yams::common::ensureDirectories(fallback, ec);
+    auto tempRoot = std::filesystem::temp_directory_path(ec);
+    if (ec || tempRoot.empty() || !tempRoot.is_absolute()) {
+        return {};
+    }
+    auto fallback = tempRoot / "yams_mobile_fallback";
+    if (!yams::common::ensureDirectories(fallback, ec) || ec) {
+        return {};
+    }
     return fallback;
 }
 
@@ -909,16 +915,30 @@ OwnedStringViewRegistry& owned_string_views() {
 }
 
 void shutdown_state(MobileState& state) noexcept {
-    try {
-        // Close daemon connections while the worker pool that runs their handlers is alive.
-        if (state.daemon_client) {
+    // Close daemon connections while the worker pool that runs their handlers is alive.
+    // Isolate each step so a throwing disconnect never skips joining worker threads or
+    // releasing owned string views.
+    if (state.daemon_client) {
+        try {
             state.daemon_client->disconnect();
+        } catch (...) {
+        }
+        try {
             state.daemon_client.reset();
+        } catch (...) {
         }
-        if (state.worker_pool) {
+    }
+    if (state.worker_pool) {
+        try {
             state.worker_pool->join();
-            state.worker_pool.reset();
+        } catch (...) {
         }
+        try {
+            state.worker_pool.reset();
+        } catch (...) {
+        }
+    }
+    try {
         owned_string_views().releaseAllForOwner(&state);
     } catch (...) {
     }
@@ -1126,6 +1146,10 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_context_create(
             config->working_directory && *config->working_directory
                 ? std::filesystem::path(config->working_directory)
                 : make_temp_directory();
+        if (ctx->state.config.working_directory.empty()) {
+            set_last_error("failed to resolve or create temporary working directory");
+            return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
+        }
         ctx->state.config.cache_directory = config->cache_directory && *config->cache_directory
                                                 ? std::filesystem::path(config->cache_directory)
                                                 : (ctx->state.config.working_directory / "cache");
