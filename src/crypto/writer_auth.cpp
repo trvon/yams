@@ -25,7 +25,6 @@ namespace {
 
 using Pkey = std::shared_ptr<EVP_PKEY>;
 
-constexpr std::size_t kMaxPemBytes = std::size_t{64} * 1024;
 constexpr std::size_t kMaxTrustedKeys = 8192;
 
 std::string opensslDetail(const char* prefix) {

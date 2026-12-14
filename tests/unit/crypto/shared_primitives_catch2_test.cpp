@@ -3,6 +3,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "../../common/test_helpers_catch2.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -38,16 +40,7 @@ std::string readFileString(const std::filesystem::path& path) {
     return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
 }
 
-struct TempDirGuard {
-    std::filesystem::path path;
-    TempDirGuard() : path(yams::common::createTempDirectory("yams_shared_prims_")) {}
-    ~TempDirGuard() {
-        std::error_code ec;
-        if (!path.empty()) {
-            std::filesystem::remove_all(path, ec);
-        }
-    }
-};
+using TempDirGuard = yams::test::TempDirGuard;
 
 } // namespace
 
@@ -276,9 +269,9 @@ TEST_CASE("atomicWriteFile creates, overwrites, sets mode, and is symlink-safe",
     using namespace yams::common;
 
     TempDirGuard dir;
-    REQUIRE_FALSE(dir.path.empty());
+    REQUIRE_FALSE(dir.path().empty());
 
-    const auto target = dir.path / "state.json";
+    const auto target = dir.path() / "state.json";
 
     // New file write with default restrictive 0600 mode.
     REQUIRE(atomicWriteFile(target, std::string_view{"{\"v\":1}"}).has_value());
@@ -296,7 +289,7 @@ TEST_CASE("atomicWriteFile creates, overwrites, sets mode, and is symlink-safe",
 
     // Ensure no leftover temp files remain in the directory.
     int fileCount = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(dir.path)) {
+    for (const auto& entry : std::filesystem::directory_iterator(dir.path())) {
         (void)entry;
         ++fileCount;
     }
@@ -305,8 +298,8 @@ TEST_CASE("atomicWriteFile creates, overwrites, sets mode, and is symlink-safe",
 #ifndef _WIN32
     // Symlink safety: writing to a symlink path replaces the symlink itself, leaving the
     // original symlink target untouched.
-    const auto realTarget = dir.path / "real_target.txt";
-    const auto linkPath = dir.path / "link_dest.txt";
+    const auto realTarget = dir.path() / "real_target.txt";
+    const auto linkPath = dir.path() / "link_dest.txt";
     REQUIRE(atomicWriteFile(realTarget, std::string_view{"original"}).has_value());
     REQUIRE(::symlink(realTarget.c_str(), linkPath.c_str()) == 0);
 

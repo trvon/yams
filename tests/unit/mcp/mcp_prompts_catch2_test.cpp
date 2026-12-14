@@ -2,6 +2,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "../../common/test_helpers_catch2.h"
+
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -33,24 +35,7 @@ public:
     }
 };
 
-class TempDirGuard {
-public:
-    TempDirGuard() {
-        auto base = std::filesystem::temp_directory_path();
-        dir_ = base / ("yams-mcp-prompts-test-" + yams::core::generateUUID());
-        std::filesystem::create_directories(dir_);
-    }
-
-    ~TempDirGuard() {
-        std::error_code ec;
-        std::filesystem::remove_all(dir_, ec);
-    }
-
-    const std::filesystem::path& path() const { return dir_; }
-
-private:
-    std::filesystem::path dir_;
-};
+using TempDirGuard = yams::test::TempDirGuard;
 
 } // namespace
 

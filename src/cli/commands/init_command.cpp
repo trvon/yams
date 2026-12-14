@@ -13,6 +13,9 @@
 #include <yams/config/config_migration.h>
 #include <yams/config/static_embedding_table.h>
 #include <yams/core/uuid.h>
+#include <yams/crypto/encoding.h>
+#include <yams/crypto/kdf.h>
+#include <yams/crypto/openssl_raii.h>
 #include <yams/daemon/resource/plugin_trust.h>
 #include <yams/downloader/downloader.hpp>
 #include <yams/storage/storage_runtime_resolver.h>
@@ -37,7 +40,6 @@
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>
-#include <openssl/rand.h>
 
 namespace yams::cli {
 
@@ -1009,24 +1011,12 @@ private:
         }
     }
 
-    static std::string toHex(const unsigned char* data, size_t len) {
-        static const char* kHex = "0123456789abcdef";
-        std::string out;
-        out.resize(len * 2);
-        for (size_t i = 0; i < len; ++i) {
-            const auto value = static_cast<unsigned int>(data[i]);
-            out[2 * i] = kHex[(value >> 4U) & 0xFU];
-            out[2 * i + 1] = kHex[value & 0xFU];
-        }
-        return out;
-    }
-
     static Result<std::string> generateApiKey(size_t numBytes) {
-        std::vector<unsigned char> buf(numBytes);
-        if (RAND_bytes(buf.data(), static_cast<int>(buf.size())) != 1) {
+        std::vector<std::uint8_t> buf(numBytes);
+        if (auto rnd = yams::crypto::randomBytes(buf); !rnd) {
             return Error{ErrorCode::InternalError, "Failed to generate a secure API key"};
         }
-        return toHex(buf.data(), buf.size());
+        return yams::crypto::hexEncode(buf);
     }
 
     void setupUserPluginsDirAndTrust() {
