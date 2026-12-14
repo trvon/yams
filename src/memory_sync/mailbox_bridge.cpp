@@ -3,6 +3,7 @@
 
 #include <yams/memory_sync/mailbox_bridge.h>
 
+#include <charconv>
 #include <cstring>
 #include <utility>
 
@@ -20,6 +21,13 @@ constexpr std::string_view kIndexPrefix = "index/";
 bool isMissingError(ErrorCode code) noexcept {
     return code == ErrorCode::NotFound || code == ErrorCode::FileNotFound ||
            code == ErrorCode::ChunkNotFound;
+}
+
+void updateHashText(crypto::SHA256Hasher& hasher, std::string_view text) {
+    if (!text.empty()) {
+        hasher.update(std::span<const std::byte>{reinterpret_cast<const std::byte*>(text.data()),
+                                                 text.size()});
+    }
 }
 
 std::vector<std::byte> toBytes(std::string_view text) {
@@ -49,17 +57,20 @@ std::vector<std::byte> MailboxBridge::computeHeadPayload() const {
     crypto::SHA256Hasher hasher;
     hasher.init();
     constexpr std::string_view kDomain = "yams-mailbox-head-v1\n";
-    hasher.update(std::span<const std::byte>{reinterpret_cast<const std::byte*>(kDomain.data()),
-                                             kDomain.size()});
+    updateHashText(hasher, kDomain);
+    char counterBuf[32];
     for (const auto& [writer, counter] : mailboxKnownVv_.counters()) {
-        const std::string line = writer + "=" + std::to_string(counter) + "\n";
-        hasher.update(std::span<const std::byte>{reinterpret_cast<const std::byte*>(line.data()),
-                                                 line.size()});
+        updateHashText(hasher, writer);
+        updateHashText(hasher, "=");
+        auto [ptr, ec] = std::to_chars(counterBuf, counterBuf + sizeof(counterBuf), counter);
+        if (ec == std::errc{}) {
+            updateHashText(hasher, std::string_view(counterBuf, ptr - counterBuf));
+        }
+        updateHashText(hasher, "\n");
     }
     for (const auto& hash : mailboxKnownHashes_) {
-        const std::string line = hash + "\n";
-        hasher.update(std::span<const std::byte>{reinterpret_cast<const std::byte*>(line.data()),
-                                                 line.size()});
+        updateHashText(hasher, hash);
+        updateHashText(hasher, "\n");
     }
     const std::string digest = hasher.finalize();
 
@@ -107,11 +118,8 @@ Result<MailboxPullStats> MailboxBridge::pullFromMailbox() {
     }
     consecutiveFastPathHits_ = 0;
 
-    struct PulledEntry {
-        std::string recordHash;
-        MemoryDelta delta;
-    };
-    std::vector<PulledEntry> pulled;
+    std::vector<std::string> pulledHashes;
+    std::vector<MemoryDelta> pulledDeltas;
     std::size_t pulledBytes = 0;
     bool pullTruncated = false;
 
@@ -126,7 +134,8 @@ Result<MailboxPullStats> MailboxBridge::pullFromMailbox() {
         stats.indexKeysScanned += page.value().keys.size();
 
         for (const auto& key : page.value().keys) {
-            if (pulled.size() >= config_.maxDeltasPerPull || pulledBytes >= config_.maxPullBytes) {
+            if (pulledDeltas.size() >= config_.maxDeltasPerPull ||
+                pulledBytes >= config_.maxPullBytes) {
                 pullTruncated = true;
                 break;
             }
@@ -175,18 +184,16 @@ Result<MailboxPullStats> MailboxBridge::pullFromMailbox() {
                 payload = std::move(blob.value());
             }
             const std::size_t entryBytes = recordBytes.value().size() + payload.size();
-            if (!pulled.empty() && pulledBytes + entryBytes > config_.maxPullBytes) {
+            if (!pulledDeltas.empty() && pulledBytes + entryBytes > config_.maxPullBytes) {
                 pullTruncated = true;
                 break;
             }
             pulledBytes += entryBytes;
             ++stats.deltasFetched;
-            pulled.push_back(PulledEntry{
-                .recordHash = recordHash,
-                .delta = MemoryDelta{.logicalKey = logicalKey,
-                                     .record = std::move(record.value()),
-                                     .payload = std::move(payload)},
-            });
+            pulledHashes.push_back(recordHash);
+            pulledDeltas.push_back(MemoryDelta{.logicalKey = logicalKey,
+                                               .record = std::move(record.value()),
+                                               .payload = std::move(payload)});
         }
 
         if (pullTruncated || !page.value().nextCursor || page.value().nextCursor->empty()) {
@@ -195,14 +202,8 @@ Result<MailboxPullStats> MailboxBridge::pullFromMailbox() {
         cursor = std::move(*page.value().nextCursor);
     }
 
-    if (!pulled.empty()) {
-        std::vector<MemoryDelta> batch;
-        batch.reserve(pulled.size());
-        for (const auto& entry : pulled) {
-            batch.push_back(entry.delta);
-        }
-
-        auto applied = localLoop_.applyDeltas(batch);
+    if (!pulledDeltas.empty()) {
+        auto applied = localLoop_.applyDeltas(pulledDeltas);
         if (!applied) {
             return applied.error();
         }
@@ -210,14 +211,14 @@ Result<MailboxPullStats> MailboxBridge::pullFromMailbox() {
         stats.deltasReplayed = applied.value().replayed;
         stats.deltasQuarantined += applied.value().quarantined.size();
 
-        for (const auto& entry : pulled) {
-            if (applied.value().quarantined.contains(entry.delta.record.operationId)) {
+        for (std::size_t i = 0; i < pulledDeltas.size(); ++i) {
+            const auto& rec = pulledDeltas[i].record;
+            if (applied.value().quarantined.contains(rec.operationId)) {
                 continue;
             }
-            const auto& rec = entry.delta.record;
-            mailboxKnownHashes_.insert(entry.recordHash);
+            mailboxKnownHashes_.insert(pulledHashes[i]);
             mailboxKnownVv_.observe(rec.origin, rec.vv.get(rec.origin));
-            ingressSource_[entry.recordHash] = IngressSource::Mailbox;
+            ingressSource_[pulledHashes[i]] = IngressSource::Mailbox;
         }
     }
 
