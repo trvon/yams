@@ -108,7 +108,6 @@ struct TunedParams {
     float vectorOnlyNearMissPenalty = 0.60f;
     bool enableStrongVectorOnlyRelief = false;
     float strongVectorOnlyMinScore = 0.97f;
-    size_t strongVectorOnlyTopRank = 0;
     float strongVectorOnlyPenalty = 0.95f;
     size_t lexicalFloorTopN = 0;
     float lexicalFloorBoost = 0.0f;
@@ -118,7 +117,6 @@ struct TunedParams {
     float semanticRescueMinVectorScore = 0.0f;
     size_t fusionEvidenceRescueSlots = 0;
     float fusionEvidenceRescueMinScore = 0.0f;
-    bool enableAdaptiveFusion = false;
 
     // Weak-query signal thresholds (drive weak-query vector/entity fanout boost)
     size_t weakQueryMinTextHits = 3;
@@ -163,8 +161,6 @@ struct TunedParams {
     size_t entityVectorMaxResults = 100;
     size_t tagMaxResults = 250;
     size_t metadataMaxResults = 200;
-    size_t semanticBudgetVectorMaxResults = 32;
-    size_t semanticBudgetEntityVectorMaxResults = 16;
 
     // Graph reranking controls (dynamically adapted by SearchTuner)
     bool enableGraphRerank = false;
@@ -177,15 +173,12 @@ struct TunedParams {
     int graphScoringBudgetMs = 10;
     bool graphEnablePathEnumeration = false;
     bool enableGraphQueryExpansion = false;
-    size_t graphExpansionMinHits = 8;
     size_t graphExpansionMaxTerms = 8;
     size_t graphExpansionMaxSeeds = 6;
     size_t graphExpansionQueryNeighborK = 12;
-    float graphExpansionQueryNeighborMinScore = 0.84f;
     bool graphVectorRequireCorroboration = true;
     bool graphVectorRequireTextAnchoring = true;
     bool graphVectorRequireBaselineTextAnchoring = true;
-    float graphTextMinAdmissionScore = 0.0010f;
     float graphExpansionFtsPenalty = 0.78f;
     float graphExpansionVectorPenalty = 0.82f;
 
@@ -195,15 +188,9 @@ struct TunedParams {
     float graphCoverageSignalWeight = 0.20F;
     float graphPathSignalWeight = 0.10F;
     float graphCorroborationFloor = 0.35F;
-    float graphCommunityReferenceSize = 8.0f;
-    float graphCommunityDecayHalfLifeDays = 0.0f;
-    float graphCommunityMinEdgeWeight = 0.0f;
     bool graphUseQueryConcepts = true;
-    bool graphFallbackToTopSignal = true;
     size_t graphMaxNeighbors = 16;
     size_t graphMaxHops = 1;
-    size_t graphMaxPaths = 32;
-    float graphHopDecay = 0.90f;
 
     /**
      * @brief Apply tuned parameters to a SearchEngineConfig.
@@ -230,15 +217,12 @@ struct TunedParams {
         config.graphScoringBudgetMs = graphScoringBudgetMs;
         config.graphEnablePathEnumeration = graphEnablePathEnumeration;
         config.enableGraphQueryExpansion = enableGraphQueryExpansion;
-        config.graphExpansionMinHits = graphExpansionMinHits;
         config.graphExpansionMaxTerms = graphExpansionMaxTerms;
         config.graphExpansionMaxSeeds = graphExpansionMaxSeeds;
         config.graphExpansionQueryNeighborK = graphExpansionQueryNeighborK;
-        config.graphExpansionQueryNeighborMinScore = graphExpansionQueryNeighborMinScore;
         config.graphVectorRequireCorroboration = graphVectorRequireCorroboration;
         config.graphVectorRequireTextAnchoring = graphVectorRequireTextAnchoring;
         config.graphVectorRequireBaselineTextAnchoring = graphVectorRequireBaselineTextAnchoring;
-        config.graphTextMinAdmissionScore = graphTextMinAdmissionScore;
         config.graphExpansionFtsPenalty = graphExpansionFtsPenalty;
         config.graphExpansionVectorPenalty = graphExpansionVectorPenalty;
         config.graphEntitySignalWeight = graphEntitySignalWeight;
@@ -246,15 +230,9 @@ struct TunedParams {
         config.graphCoverageSignalWeight = graphCoverageSignalWeight;
         config.graphPathSignalWeight = graphPathSignalWeight;
         config.graphCorroborationFloor = graphCorroborationFloor;
-        config.graphCommunityReferenceSize = graphCommunityReferenceSize;
-        config.graphCommunityDecayHalfLifeDays = graphCommunityDecayHalfLifeDays;
-        config.graphCommunityMinEdgeWeight = graphCommunityMinEdgeWeight;
         config.graphUseQueryConcepts = graphUseQueryConcepts;
-        config.graphFallbackToTopSignal = graphFallbackToTopSignal;
         config.graphMaxNeighbors = graphMaxNeighbors;
         config.graphMaxHops = graphMaxHops;
-        config.graphMaxPaths = graphMaxPaths;
-        config.graphHopDecay = graphHopDecay;
         config.vectorMaxResults = vectorMaxResults;
         config.bm25NormDivisor = bm25NormDivisor;
         config.textMaxResults = textMaxResults;
@@ -262,8 +240,6 @@ struct TunedParams {
         config.entityVectorMaxResults = entityVectorMaxResults;
         config.tagMaxResults = tagMaxResults;
         config.metadataMaxResults = metadataMaxResults;
-        config.semanticBudgetVectorMaxResults = semanticBudgetVectorMaxResults;
-        config.semanticBudgetEntityVectorMaxResults = semanticBudgetEntityVectorMaxResults;
         config.vectorOnlyThreshold = vectorOnlyThreshold;
         config.vectorOnlyPenalty = vectorOnlyPenalty;
         config.vectorOnlyNearMissReserve = vectorOnlyNearMissReserve;
@@ -271,7 +247,6 @@ struct TunedParams {
         config.vectorOnlyNearMissPenalty = vectorOnlyNearMissPenalty;
         config.enableStrongVectorOnlyRelief = enableStrongVectorOnlyRelief;
         config.strongVectorOnlyMinScore = strongVectorOnlyMinScore;
-        config.strongVectorOnlyTopRank = strongVectorOnlyTopRank;
         config.strongVectorOnlyPenalty = strongVectorOnlyPenalty;
         config.lexicalFloorTopN = lexicalFloorTopN;
         config.lexicalFloorBoost = lexicalFloorBoost;
@@ -281,7 +256,6 @@ struct TunedParams {
         config.semanticRescueMinVectorScore = semanticRescueMinVectorScore;
         config.fusionEvidenceRescueSlots = fusionEvidenceRescueSlots;
         config.fusionEvidenceRescueMinScore = fusionEvidenceRescueMinScore;
-        config.enableAdaptiveFusion = enableAdaptiveFusion;
         config.weakQueryMinTextHits = weakQueryMinTextHits;
         config.weakQueryMinTopTextScore = weakQueryMinTopTextScore;
         config.enableWeakQueryFanoutBoost = enableWeakQueryFanoutBoost;
@@ -339,15 +313,12 @@ struct TunedParams {
         graphScoringBudgetMs = config.graphScoringBudgetMs;
         graphEnablePathEnumeration = config.graphEnablePathEnumeration;
         enableGraphQueryExpansion = config.enableGraphQueryExpansion;
-        graphExpansionMinHits = config.graphExpansionMinHits;
         graphExpansionMaxTerms = config.graphExpansionMaxTerms;
         graphExpansionMaxSeeds = config.graphExpansionMaxSeeds;
         graphExpansionQueryNeighborK = config.graphExpansionQueryNeighborK;
-        graphExpansionQueryNeighborMinScore = config.graphExpansionQueryNeighborMinScore;
         graphVectorRequireCorroboration = config.graphVectorRequireCorroboration;
         graphVectorRequireTextAnchoring = config.graphVectorRequireTextAnchoring;
         graphVectorRequireBaselineTextAnchoring = config.graphVectorRequireBaselineTextAnchoring;
-        graphTextMinAdmissionScore = config.graphTextMinAdmissionScore;
         graphExpansionFtsPenalty = config.graphExpansionFtsPenalty;
         graphExpansionVectorPenalty = config.graphExpansionVectorPenalty;
         graphEntitySignalWeight = config.graphEntitySignalWeight;
@@ -355,15 +326,9 @@ struct TunedParams {
         graphCoverageSignalWeight = config.graphCoverageSignalWeight;
         graphPathSignalWeight = config.graphPathSignalWeight;
         graphCorroborationFloor = config.graphCorroborationFloor;
-        graphCommunityReferenceSize = config.graphCommunityReferenceSize;
-        graphCommunityDecayHalfLifeDays = config.graphCommunityDecayHalfLifeDays;
-        graphCommunityMinEdgeWeight = config.graphCommunityMinEdgeWeight;
         graphUseQueryConcepts = config.graphUseQueryConcepts;
-        graphFallbackToTopSignal = config.graphFallbackToTopSignal;
         graphMaxNeighbors = config.graphMaxNeighbors;
         graphMaxHops = config.graphMaxHops;
-        graphMaxPaths = config.graphMaxPaths;
-        graphHopDecay = config.graphHopDecay;
         vectorMaxResults = config.vectorMaxResults;
         bm25NormDivisor = config.bm25NormDivisor;
         textMaxResults = config.textMaxResults;
@@ -371,8 +336,6 @@ struct TunedParams {
         entityVectorMaxResults = config.entityVectorMaxResults;
         tagMaxResults = config.tagMaxResults;
         metadataMaxResults = config.metadataMaxResults;
-        semanticBudgetVectorMaxResults = config.semanticBudgetVectorMaxResults;
-        semanticBudgetEntityVectorMaxResults = config.semanticBudgetEntityVectorMaxResults;
         vectorOnlyThreshold = config.vectorOnlyThreshold;
         vectorOnlyPenalty = config.vectorOnlyPenalty;
         vectorOnlyNearMissReserve = config.vectorOnlyNearMissReserve;
@@ -380,7 +343,6 @@ struct TunedParams {
         vectorOnlyNearMissPenalty = config.vectorOnlyNearMissPenalty;
         enableStrongVectorOnlyRelief = config.enableStrongVectorOnlyRelief;
         strongVectorOnlyMinScore = config.strongVectorOnlyMinScore;
-        strongVectorOnlyTopRank = config.strongVectorOnlyTopRank;
         strongVectorOnlyPenalty = config.strongVectorOnlyPenalty;
         lexicalFloorTopN = config.lexicalFloorTopN;
         lexicalFloorBoost = config.lexicalFloorBoost;
@@ -390,7 +352,6 @@ struct TunedParams {
         semanticRescueMinVectorScore = config.semanticRescueMinVectorScore;
         fusionEvidenceRescueSlots = config.fusionEvidenceRescueSlots;
         fusionEvidenceRescueMinScore = config.fusionEvidenceRescueMinScore;
-        enableAdaptiveFusion = config.enableAdaptiveFusion;
         weakQueryMinTextHits = config.weakQueryMinTextHits;
         weakQueryMinTopTextScore = config.weakQueryMinTopTextScore;
         enableWeakQueryFanoutBoost = config.enableWeakQueryFanoutBoost;

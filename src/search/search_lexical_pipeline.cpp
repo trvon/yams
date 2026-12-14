@@ -54,7 +54,8 @@ void appendLexicalBatchAtRank(const std::string& query, QueryIntent queryIntent,
     inputs.sourceTag = source;
     inputs.startRank = startRank;
     if (source == ComponentResult::Source::GraphText) {
-        inputs.admissionMinScore = config.graphTextMinAdmissionScore;
+        constexpr float kGraphTextMinAdmissionScore = 0.0010f;
+        inputs.admissionMinScore = kGraphTextMinAdmissionScore;
     }
 
     auto scored = detail::scoreLexicalBatch(inputs);
@@ -580,7 +581,8 @@ std::vector<ComponentResult> queryFullTextPipeline(
                                    expansionStats, seenHashes, results);
     }
 
-    if (config.enableGraphQueryExpansion && baseFtsHitCount < config.graphExpansionMinHits) {
+    constexpr std::size_t kGraphExpansionMinHits = 8;
+    if (config.enableGraphQueryExpansion && baseFtsHitCount < kGraphExpansionMinHits) {
         auto graphTerms = graphTermProvider();
         applyGraphExpansionTerms(metadataRepo, query, queryIntent, config, limit, baseFtsHitCount,
                                  graphTerms, expansionStats, seenHashes, results);
@@ -622,7 +624,8 @@ GraphDocumentExpansionStats appendGraphDocumentExpansionTerms(
         inputs.penalty = config.graphExpansionFtsPenalty * std::clamp(term.score, 0.2f, 1.0f);
         inputs.sourceTag = ComponentResult::Source::GraphText;
         inputs.startRank = results.size();
-        inputs.admissionMinScore = config.graphTextMinAdmissionScore;
+        constexpr float kGraphTextMinAdmissionScore = 0.0010f;
+        inputs.admissionMinScore = kGraphTextMinAdmissionScore;
 
         auto scored = detail::scoreLexicalBatch(inputs);
 

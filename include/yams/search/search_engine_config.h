@@ -89,7 +89,6 @@ struct SearchEngineConfig {
     float vectorOnlyThreshold = 0.90f;
     bool enableStrongVectorOnlyRelief = false;
     float strongVectorOnlyMinScore = 0.97f;
-    size_t strongVectorOnlyTopRank = 0;
     float strongVectorOnlyPenalty = 0.95f;
     size_t vectorOnlyNearMissReserve = 0;
     float vectorOnlyNearMissSlack = 0.05f;
@@ -339,7 +338,6 @@ struct SearchEngineConfig {
                                                  : topologyExpansionOutputLimit;
     }
 
-    bool bypassCorpusWarmingGate = false;
     enum class FusionStrategy {
         Rrf,          // Reciprocal Rank Fusion weighted by component weight + raw score factor
         ConvexMinMax, // Convex combination over per-query min-max normalized scores (Bruch et al.
@@ -359,7 +357,6 @@ struct SearchEngineConfig {
 
     float rrfK = 12.0f;
     float bm25NormDivisor = 25.0f;
-    bool enableAdaptiveFusion = false;
 
     enum class ChunkAggregation {
         MAX,
@@ -394,15 +391,12 @@ struct SearchEngineConfig {
     float subPhraseScoringPenalty = 0.70f;
 
     bool enableGraphQueryExpansion = false;
-    size_t graphExpansionMinHits = 8;
     size_t graphExpansionMaxTerms = 8;
     size_t graphExpansionMaxSeeds = 6;
     size_t graphExpansionQueryNeighborK = 12;
-    float graphExpansionQueryNeighborMinScore = 0.84f;
     bool graphVectorRequireCorroboration = true;
     bool graphVectorRequireTextAnchoring = true;
     bool graphVectorRequireBaselineTextAnchoring = true;
-    float graphTextMinAdmissionScore = 0.0010f;
     float graphExpansionFtsPenalty = 0.78f;
     float graphExpansionVectorPenalty = 0.82f;
 
@@ -413,10 +407,7 @@ struct SearchEngineConfig {
     size_t entityVectorMaxResults = 100;
     size_t tagMaxResults = 250;
     size_t metadataMaxResults = 200;
-    size_t semanticBudgetVectorMaxResults = 32;
-    size_t semanticBudgetEntityVectorMaxResults = 16;
 
-    size_t minChunkSizeForParallel = 50;
     bool includeDebugInfo = false;
     bool includeComponentTiming = false;
 
@@ -446,18 +437,12 @@ struct SearchEngineConfig {
     float graphRerankMaxBoost = 0.20f;
     float graphRerankMinSignal = 0.01f;
     float graphCommunityWeight = 0.10f;
-    float graphCommunityReferenceSize = 8.0f;
-    float graphCommunityDecayHalfLifeDays = 0.0f;
-    float graphCommunityMinEdgeWeight = 0.0f;
     bool graphUseQueryConcepts = true;
-    bool graphFallbackToTopSignal = true;
 
     size_t graphMaxNeighbors = 16;
     size_t graphMaxHops = 1;
     int graphScoringBudgetMs = 10;
     bool graphEnablePathEnumeration = false;
-    size_t graphMaxPaths = 32;
-    float graphHopDecay = 0.90f;
 
     float graphEntitySignalWeight = 0.40F;
     float graphStructuralSignalWeight = 0.20F;

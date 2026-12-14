@@ -1197,7 +1197,8 @@ Result<SearchFanoutOutcome> executeSearchFanout(const SearchFanoutRequest& reque
             if (queryEmbedding.has_value()) {
                 yams::vector::VectorSearchParams vecParams;
                 vecParams.k = workingConfig.graphExpansionQueryNeighborK + 6;
-                vecParams.similarity_threshold = workingConfig.graphExpansionQueryNeighborMinScore;
+                constexpr float kGraphExpansionQueryNeighborMinScore = 0.84f;
+                vecParams.similarity_threshold = kGraphExpansionQueryNeighborMinScore;
                 auto neighbors = request.vectorDb->search(queryEmbedding.value(), vecParams);
 
                 std::vector<GraphExpansionSeedDoc> seedDocs;
@@ -1353,12 +1354,10 @@ Result<SearchFanoutOutcome> executeSearchFanout(const SearchFanoutRequest& reque
                  workingConfig.topologyVectorPolicy ==
                      SearchEngineConfig::TopologyVectorPolicy::Augment);
             if (canPrefetchGlobalVector) {
-                prefetchedVectorLimit =
-                    semanticBudgetActive
-                        ? std::min(workingConfig.vectorMaxResults,
-                                   std::max<std::size_t>(
-                                       1, workingConfig.semanticBudgetVectorMaxResults))
-                        : workingConfig.vectorMaxResults;
+                prefetchedVectorLimit = semanticBudgetActive
+                                            ? std::min(workingConfig.vectorMaxResults,
+                                                       std::max<std::size_t>(1, std::size_t{32}))
+                                            : workingConfig.vectorMaxResults;
                 prefetchedGlobalVector = std::make_shared<PrefetchedGlobalVector>();
                 prefetchedGlobalVector->config = workingConfig;
                 prefetchedGlobalVector->relaxedRetryEnabled = request.relaxedVectorRetryEnabled;
@@ -1495,11 +1494,10 @@ Result<SearchFanoutOutcome> executeSearchFanout(const SearchFanoutRequest& reque
             const bool semanticBudgetCapApplied = semanticBudgetActive;
             if (semanticBudgetCapApplied) {
                 outcome.effectiveVectorMaxResults = std::min(
-                    outcome.effectiveVectorMaxResults,
-                    std::max<std::size_t>(1, workingConfig.semanticBudgetVectorMaxResults));
-                outcome.effectiveEntityVectorMaxResults = std::min(
-                    outcome.effectiveEntityVectorMaxResults,
-                    std::max<std::size_t>(1, workingConfig.semanticBudgetEntityVectorMaxResults));
+                    outcome.effectiveVectorMaxResults, std::max<std::size_t>(1, std::size_t{32}));
+                outcome.effectiveEntityVectorMaxResults =
+                    std::min(outcome.effectiveEntityVectorMaxResults,
+                             std::max<std::size_t>(1, std::size_t{16}));
                 response.debugStats["semantic_budget_vector_cap"] =
                     std::to_string(outcome.effectiveVectorMaxResults);
                 response.debugStats["semantic_budget_entity_vector_cap"] =
@@ -2116,13 +2114,12 @@ Result<SearchFanoutOutcome> executeSearchFanout(const SearchFanoutRequest& reque
                 outcome.effectiveVectorMaxResults = workingConfig.vectorMaxResults;
                 outcome.effectiveEntityVectorMaxResults = workingConfig.entityVectorMaxResults;
                 if (semanticBudgetActive) {
-                    outcome.effectiveVectorMaxResults = std::min(
-                        outcome.effectiveVectorMaxResults,
-                        std::max<std::size_t>(1, workingConfig.semanticBudgetVectorMaxResults));
+                    outcome.effectiveVectorMaxResults =
+                        std::min(outcome.effectiveVectorMaxResults,
+                                 std::max<std::size_t>(1, std::size_t{32}));
                     outcome.effectiveEntityVectorMaxResults =
                         std::min(outcome.effectiveEntityVectorMaxResults,
-                                 std::max<std::size_t>(
-                                     1, workingConfig.semanticBudgetEntityVectorMaxResults));
+                                 std::max<std::size_t>(1, std::size_t{16}));
                     response.debugStats["semantic_budget_vector_cap"] =
                         std::to_string(outcome.effectiveVectorMaxResults);
                     response.debugStats["semantic_budget_entity_vector_cap"] =
