@@ -297,6 +297,69 @@ TEST_CASE("SHA256Hasher - Error handling", "[crypto][sha256][error]") {
         REQUIRE_FALSE(result.has_value());
         REQUIRE(result.error().code == ErrorCode::FileNotFound);
     }
+
+    SECTION("Directory read failure throws in hashFile and returns IOError in hashFileAsync") {
+        auto dirPath = fixture.testDir / "subdir_not_a_file";
+        std::filesystem::create_directories(dirPath);
+
+        REQUIRE_THROWS_AS(fixture.hasher->hashFile(dirPath), std::runtime_error);
+
+        auto future = fixture.hasher->hashFileAsync(dirPath);
+        auto result = future.get();
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error().code == ErrorCode::IOError);
+    }
+
+    SECTION("Concurrent hashFileAsync survives hasher destruction without races") {
+        constexpr std::size_t kFiles = 8;
+        std::vector<std::filesystem::path> paths;
+        std::vector<std::string> expected;
+        paths.reserve(kFiles);
+        expected.reserve(kFiles);
+
+        for (std::size_t i = 0; i < kFiles; ++i) {
+            auto content = generateRandomBytes(32768 + i * 1337);
+            expected.push_back(SHA256Hasher::hash(content));
+            paths.push_back(createTestFile(
+                fixture.testDir, "async_concurrent_" + std::to_string(i) + ".bin", content));
+        }
+
+        std::vector<std::future<Result<std::string>>> futures;
+        futures.reserve(kFiles);
+        {
+            auto transientHasher = std::make_unique<SHA256Hasher>();
+            for (const auto& p : paths) {
+                futures.push_back(transientHasher->hashFileAsync(p));
+            }
+            // transientHasher destroyed while async tasks are still running
+        }
+
+        for (std::size_t i = 0; i < kFiles; ++i) {
+            auto result = futures[i].get();
+            REQUIRE(result.has_value());
+            CHECK(result.value() == expected[i]);
+        }
+    }
+
+    SECTION("Move preserves progressCallback and moved-from hasher rejects calls cleanly") {
+        auto content = generateRandomBytes(8192);
+        auto path = createTestFile(fixture.testDir, "moved_callback.bin", content);
+
+        bool callbackInvoked = false;
+        SHA256Hasher original;
+        original.setProgressCallback([&](uint64_t, uint64_t) { callbackInvoked = true; });
+        original.update({}); // empty span is a safe no-op
+
+        SHA256Hasher moved(std::move(original));
+        const auto digest = moved.hashFile(path);
+        CHECK(digest == SHA256Hasher::hash(content));
+        CHECK(callbackInvoked);
+
+        REQUIRE_THROWS_AS(original.init(), std::runtime_error);
+        REQUIRE_THROWS_AS(original.update({}), std::runtime_error);
+        REQUIRE_THROWS_AS(original.finalize(), std::runtime_error);
+        REQUIRE_THROWS_AS(original.hashFile(path), std::runtime_error);
+    }
 }
 
 #ifdef NDEBUG

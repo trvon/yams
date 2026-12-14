@@ -413,14 +413,19 @@ TEST_CASE("MailboxHttpBackend SigV4 canonical request and signature are determin
         {"max-keys", "100"},
     };
 
-    const auto s1 = MailboxHttpBackend::signSigV4Request(
+    const auto s1Res = MailboxHttpBackend::signSigV4Request(
         "GET", "/yams-bucket", query, "127.0.0.1:9000", payload, "us-east-1",
         "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "20260412T120000Z",
         "20260412");
-    const auto s2 = MailboxHttpBackend::signSigV4Request(
+    REQUIRE(s1Res.has_value());
+    const auto& s1 = s1Res.value();
+
+    const auto s2Res = MailboxHttpBackend::signSigV4Request(
         "GET", "/yams-bucket", query, "127.0.0.1:9000", payload, "us-east-1",
         "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "20260412T120000Z",
         "20260412");
+    REQUIRE(s2Res.has_value());
+    const auto& s2 = s2Res.value();
 
     CHECK(s1.canonicalQuery == "list-type=2&max-keys=100&prefix=mbox%2Findex%2F");
     CHECK(s1.canonicalRequest == s2.canonicalRequest);
@@ -434,16 +439,18 @@ TEST_CASE("MailboxHttpBackend SigV4 canonical request and signature are determin
               s1.signature);
 
     // Changing payload or secret key must produce a different signature.
-    const auto sDifferentPayload = MailboxHttpBackend::signSigV4Request(
+    const auto sDifferentPayloadRes = MailboxHttpBackend::signSigV4Request(
         "GET", "/yams-bucket", query, "127.0.0.1:9000", toBytes("other-mailbox"), "us-east-1",
         "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "20260412T120000Z",
         "20260412");
-    CHECK(sDifferentPayload.signature != s1.signature);
+    REQUIRE(sDifferentPayloadRes.has_value());
+    CHECK(sDifferentPayloadRes.value().signature != s1.signature);
 
-    const auto sDifferentSecret = MailboxHttpBackend::signSigV4Request(
+    const auto sDifferentSecretRes = MailboxHttpBackend::signSigV4Request(
         "GET", "/yams-bucket", query, "127.0.0.1:9000", payload, "us-east-1",
         "AKIAIOSFODNN7EXAMPLE", "different-secret", "20260412T120000Z", "20260412");
-    CHECK(sDifferentSecret.signature != s1.signature);
+    REQUIRE(sDifferentSecretRes.has_value());
+    CHECK(sDifferentSecretRes.value().signature != s1.signature);
 }
 
 TEST_CASE("MailboxHttpBackend ListObjectsV2 XML parser handles pagination and escaping",

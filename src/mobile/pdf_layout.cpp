@@ -132,31 +132,37 @@ Result<std::string> layoutJson(const std::string& path, int page) {
     if (page < 0)
         return Error{ErrorCode::InvalidArgument, "page must be >= 0"};
     auto& c = cache();
-    std::lock_guard lock(c.mutex);
-    auto opened = openCached(c, path);
-    if (!opened)
-        return opened.error();
-    ZpdfDocument* h = opened.value();
-    const int count = zpdf_page_count(h);
-    if (page >= count)
-        return Error{ErrorCode::NotFound, "page out of range"};
-
+    int count = 0;
     double media[4] = {};
     double crop[4] = {};
     int rotation = 0;
-    if (zpdf_get_page_geometry(h, page, media, crop, &rotation) != 0)
-        return Error{ErrorCode::InvalidData, "page geometry unavailable"};
-
     nlohmann::json words = nlohmann::json::array();
-    std::size_t n = 0;
-    WordsGuard wg{zpdf_extract_words(h, page, &n), 0};
-    wg.count = n;
-    if (wg.ptr) {
-        for (std::size_t i = 0; i < wg.count; ++i) {
-            std::string text(reinterpret_cast<const char*>(wg.ptr[i].text), wg.ptr[i].text_len);
-            words.push_back(
-                nlohmann::json::array({wg.ptr[i].x0, wg.ptr[i].y0, wg.ptr[i].x1, wg.ptr[i].y1,
-                                       wg.ptr[i].font_size, std::move(text)}));
+    {
+        std::lock_guard lock(c.mutex);
+        auto opened = openCached(c, path);
+        if (!opened)
+            return opened.error();
+        ZpdfDocument* h = opened.value();
+        count = zpdf_page_count(h);
+        if (page >= count)
+            return Error{ErrorCode::NotFound, "page out of range"};
+
+        if (zpdf_get_page_geometry(h, page, media, crop, &rotation) != 0)
+            return Error{ErrorCode::InvalidData, "page geometry unavailable"};
+
+        std::size_t n = 0;
+        WordsGuard wg{zpdf_extract_words(h, page, &n), 0};
+        wg.count = n;
+        if (wg.ptr) {
+            for (std::size_t i = 0; i < wg.count; ++i) {
+                std::string text;
+                if (wg.ptr[i].text != nullptr && wg.ptr[i].text_len > 0) {
+                    text.assign(reinterpret_cast<const char*>(wg.ptr[i].text), wg.ptr[i].text_len);
+                }
+                words.push_back(
+                    nlohmann::json::array({wg.ptr[i].x0, wg.ptr[i].y0, wg.ptr[i].x1, wg.ptr[i].y1,
+                                           wg.ptr[i].font_size, std::move(text)}));
+            }
         }
     }
 
