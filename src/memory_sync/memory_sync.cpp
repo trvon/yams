@@ -1359,10 +1359,15 @@ void MemorySyncLoop::testingSetScratchAllocationObserver(std::function<void()> o
 #endif
 
 Result<std::shared_ptr<MemorySyncLoop::SweepStore>> MemorySyncLoop::makeSweepStore() {
-    auto verifier = [auth = writerAuth_, trust = runtimeTrust_, corpus = corpusId_,
+    auto verifier = [auth = writerAuth_, trustHolder = runtimeTrustHolder_, corpus = corpusId_,
                      epoch = corpusEpoch_](const MemoryIndexRecord& record) {
         if (!record.hasValidIdentity(corpus, epoch, record.logicalKey)) {
             return false;
+        }
+        std::shared_ptr<RuntimeTrustStore> trust;
+        if (trustHolder) {
+            std::lock_guard<std::mutex> lock(trustHolder->mutex);
+            trust = trustHolder->store;
         }
         const bool signedRecord = record.schemaVersion == kAuthenticatedMemoryIndexSchemaVersion;
         if (!(signedRecord || (auth && auth->required()) || trust != nullptr)) {
@@ -1581,7 +1586,8 @@ Result<std::map<std::string, MemoryIndexRecord>> MemorySyncLoop::syncImpl() {
                     quarantine(key, "writer is revoked after counter");
                     continue;
                 }
-                if (trustDecision == TrustDecision::Unauthorized) {
+                if (trustDecision == TrustDecision::Unauthorized &&
+                    !(writerAuth_ && writerAuth_->verify(record.value()))) {
                     quarantine(key, "writer is not authorized");
                     continue;
                 }
@@ -1628,7 +1634,8 @@ Result<std::map<std::string, MemoryIndexRecord>> MemorySyncLoop::syncImpl() {
                     quarantine(key, "writer is revoked after counter");
                     continue;
                 }
-                if (trustDecision == TrustDecision::Unauthorized) {
+                if (trustDecision == TrustDecision::Unauthorized &&
+                    !(writerAuth_ && writerAuth_->verify(record.value()))) {
                     quarantine(key, "writer is not authorized");
                     continue;
                 }
@@ -2530,7 +2537,8 @@ Result<DeltaApplyResult> MemorySyncLoop::applyDeltas(std::span<const MemoryDelta
                 result.quarantined[delta->record.operationId] = "writer is revoked after counter";
                 continue;
             }
-            if (decision == TrustDecision::Unauthorized) {
+            if (decision == TrustDecision::Unauthorized &&
+                !(writerAuth_ && writerAuth_->verify(delta->record))) {
                 result.quarantined[delta->record.operationId] = "writer is not authorized";
                 continue;
             }

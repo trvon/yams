@@ -273,6 +273,13 @@ public:
         loop_.setRuntimeTrust(std::move(trustStore), localRole);
     }
 
+    /// Enroll an authenticated peer's Ed25519 public key into runtime trust if not already present.
+    Result<void> enrollRuntimePeer(std::string_view nodeId, std::string_view publicKeyPem,
+                                   SyncRole role = SyncRole::Writer) {
+        std::lock_guard<std::mutex> lock(loopMutex_);
+        return loop_.enrollRuntimePeer(nodeId, publicKeyPem, role);
+    }
+
     /// Start the periodic sync worker (idempotent).
     Result<void> start() {
         if (activeCallbackSnapshot() != nullptr) {

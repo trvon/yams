@@ -400,3 +400,161 @@ TEST_CASE("MobileSyncStore E2E LAN sync: non-v1 keyId auth, bidirectional materi
 
     responder.stop();
 }
+
+TEST_CASE("Desktop P2pManager auto-enrolls first-contact mobile writer key and sends structured "
+          "delta_error on quarantine",
+          "[mobile][sync][p2p][e2e]") {
+    const auto tempRoot = makeUniqueTempDir("yams-mobile-sync-first-contact");
+    TempDirGuard guard(tempRoot);
+
+    const std::string corpusId = "desktop-ring";
+    const std::uint64_t corpusEpoch = 1;
+
+    // Desktop responder with writer_auth_required = true, NO pre-configured RuntimeTrustStore,
+    // and NO mobile key pre-listed in static trustedKeys (matching real yams-daemon startup).
+    LocalStorageHarness desktopStorage(tempRoot / "desktop_data");
+    const std::string desktopBody = "seeded desktop note for first-contact mobile writer";
+    const auto desktopDoc = desktopStorage.insertNote("desktop_seed.txt", desktopBody);
+
+    auto desktopKpRes = yams::crypto::generateEd25519KeyPairPem();
+    REQUIRE(desktopKpRes.has_value());
+    const auto& desktopKp = desktopKpRes.value();
+    const std::string desktopNodeId = "desktop-daemon-1";
+
+    yams::memory_sync::WriterAuthConfig desktopAuthCfg;
+    desktopAuthCfg.required = true;
+    desktopAuthCfg.localWriterId = desktopNodeId;
+    desktopAuthCfg.localKeyId = "desktop-k1";
+    desktopAuthCfg.localPrivateKeyPem = desktopKp.privateKeyPem;
+    desktopAuthCfg.trustedKeys.push_back(yams::memory_sync::TrustedWriterKey{
+        .writerId = desktopNodeId,
+        .keyId = "desktop-k1",
+        .publicKeyPem = desktopKp.publicKeyPem,
+        .revoked = false,
+    });
+    auto desktopWriterAuth = yams::memory_sync::WriterAuthenticator::create(
+        std::move(desktopAuthCfg), corpusId, corpusEpoch);
+    REQUIRE(desktopWriterAuth.has_value());
+
+    const auto desktopOpStore = tempRoot / "desktop_op_store";
+    std::filesystem::create_directories(desktopOpStore);
+    auto desktopBackend = std::make_unique<yams::storage::FilesystemBackend>();
+    yams::storage::BackendConfig backendCfg;
+    backendCfg.type = "filesystem";
+    backendCfg.localPath = desktopOpStore;
+    REQUIRE(desktopBackend->initialize(backendCfg).has_value());
+
+    yams::memory_sync::MemorySyncConfig desktopSyncCfg(
+        desktopNodeId, 5000, corpusId, corpusEpoch, {}, false, desktopWriterAuth.value(),
+        corpusId + ":" + std::to_string(corpusEpoch));
+    desktopSyncCfg.exclusiveBackend = true;
+
+    yams::memory_sync::MemorySyncService desktopSync(std::move(desktopBackend),
+                                                     std::move(desktopSyncCfg), {}, false);
+    REQUIRE(desktopSync.syncFully().has_value());
+
+    {
+        yams::memory_sync::ContentBlobSyncAdapter blobAdapter{*desktopStorage.store, desktopSync};
+        REQUIRE(blobAdapter.publishExisting(desktopDoc.sha256Hash).has_value());
+        yams::metadata::MetadataSyncAdapter metaAdapter{*desktopStorage.repo, desktopSync};
+        REQUIRE(metaAdapter.publish(desktopDoc, {}).has_value());
+    }
+
+    yams::daemon::p2p::P2pManagerOptions responderOpts{
+        .nodeId = desktopNodeId,
+        .corpusId = corpusId,
+        .corpusEpoch = corpusEpoch,
+        .privateKeyPem = desktopKp.privateKeyPem,
+        .databasePath = tempRoot / "desktop_p2p_peers.db",
+        .listenHost = "127.0.0.1",
+        .listenPort = 0,
+        .allowFirstContact = true,
+        .timeout = std::chrono::seconds(10),
+        .sessionTimeout = std::chrono::seconds(30),
+        .roleMode = yams::daemon::p2p::P2pRoleMode::Hub,
+    };
+    auto responderRes =
+        yams::daemon::p2p::P2pManager::create(std::move(responderOpts), desktopSync);
+    REQUIRE(responderRes.has_value());
+    auto& responder = *responderRes.value();
+    REQUIRE(responder.start().has_value());
+    const std::uint16_t responderPort = responder.boundPort();
+    REQUIRE(responderPort > 0);
+
+    // Mobile store pairs via signed invite and pulls desktop doc.
+    LocalStorageHarness mobileStorage(tempRoot / "mobile_data");
+    yams::mobile::sync::MobileSyncStore mobileSync(tempRoot / "mobile_sync", mobileStorage.store,
+                                                   mobileStorage.repo);
+    auto initStatus = nlohmann::json::parse(mobileSync.statusJson().value());
+    const std::string mobileNodeId = initStatus.at("localNodeId").get<std::string>();
+
+    const std::string liveUri =
+        buildSignedInviteUri("127.0.0.1", responderPort, corpusId, corpusEpoch, desktopNodeId,
+                             desktopKp.privateKeyPem, desktopKp.publicKeyPem);
+    auto previewRes =
+        mobileSync.acceptInviteJson(nlohmann::json{{"uri", liveUri}, {"confirm", false}}.dump());
+    REQUIRE(previewRes.has_value());
+    const auto sas = nlohmann::json::parse(previewRes.value()).at("sasCode").get<std::string>();
+    REQUIRE(
+        mobileSync
+            .acceptInviteJson(
+                nlohmann::json{{"uri", liveUri}, {"confirm", true}, {"confirmedSas", sas}}.dump())
+            .has_value());
+
+    // 1. First sync: mobile pulls desktop doc.
+    auto pullRes = mobileSync.triggerJson(nlohmann::json{{"mode", "lan"}}.dump());
+    REQUIRE(pullRes.has_value());
+    auto pullJson = nlohmann::json::parse(pullRes.value());
+    CHECK(pullJson.at("triggered") == true);
+    CHECK(pullJson.at("appliedDocs").get<std::size_t>() >= 1U);
+    CHECK(mobileStorage.repo->getDocumentByHash(desktopDoc.sha256Hash).value().has_value());
+
+    // 2. Mobile creates a local note and pushes it back to desktop WITHOUT being quarantined.
+    const auto mobileDoc =
+        mobileStorage.insertNote("mobile_outbound.txt", "mobile note pushed to desktop daemon");
+    auto pushRes = mobileSync.triggerJson(nlohmann::json{{"mode", "lan"}}.dump());
+    REQUIRE(pushRes.has_value());
+    auto pushJson = nlohmann::json::parse(pushRes.value());
+    INFO("Mobile -> Desktop push response: " << pushJson.dump());
+    CHECK(pushJson.at("triggered") == true);
+    CHECK(pushJson.at("publishedDocs").get<std::size_t>() >= 1U);
+    CHECK(pushJson.at("pushed_deltas").get<std::size_t>() >= 2U);
+    CHECK(desktopSync.quarantinedRecordCount() == 0U);
+    CHECK_FALSE(desktopSync.replicationState().quarantinedWriters.contains(mobileNodeId));
+
+    // Materialize on desktop and confirm the mobile note arrived in desktop's MetadataRepository.
+    {
+        yams::memory_sync::ContentBlobSyncAdapter blobAdapter{*desktopStorage.store, desktopSync};
+        auto blobPass = blobAdapter.applyCommitted();
+        REQUIRE(blobPass.has_value());
+        CHECK_FALSE(blobPass.value().failure.has_value());
+        yams::metadata::MetadataSyncAdapter metaAdapter{
+            *desktopStorage.repo, desktopSync,
+            [&](std::string_view hash) { return desktopStorage.store->exists(std::string(hash)); }};
+        auto metaApplied = metaAdapter.apply();
+        REQUIRE(metaApplied.has_value());
+        CHECK(metaApplied.value() >= 1U);
+    }
+    auto desktopHasMobile = desktopStorage.repo->getDocumentByHash(mobileDoc.sha256Hash);
+    REQUIRE(desktopHasMobile.has_value());
+    CHECK(desktopHasMobile.value().has_value());
+
+    // 3. Quarantine the mobile writer on desktop and verify mobile receives a structured
+    //    error message instead of "stream truncated".
+    REQUIRE(desktopSync.quarantineWriter(mobileNodeId, desktopNodeId, "manual quarantine test")
+                .has_value());
+    auto rejectedRes = mobileSync.triggerJson(nlohmann::json{{"mode", "lan"}}.dump());
+    REQUIRE(rejectedRes.has_value());
+    auto rejectedJson = nlohmann::json::parse(rejectedRes.value());
+    INFO("Quarantined rejection response: " << rejectedJson.dump());
+    CHECK(rejectedJson.at("triggered") == false);
+    const std::string errMsg = rejectedJson.at("error").get<std::string>();
+    CHECK(errMsg.find("quarantined") != std::string::npos);
+    CHECK(errMsg.find("stream truncated") == std::string::npos);
+
+    auto statusAfterReject = nlohmann::json::parse(mobileSync.statusJson().value());
+    CHECK(statusAfterReject.at("lastError").get<std::string>().find("quarantined") !=
+          std::string::npos);
+
+    responder.stop();
+}

@@ -29,6 +29,74 @@ using detail::readJson;
 using detail::readJsonFrame;
 using detail::writeJson;
 
+constexpr std::size_t kMaxDeltaErrorStageBytes = 64;
+constexpr std::size_t kMaxDeltaErrorMessageBytes = 512;
+
+Json deltaErrorJson(std::string_view stage, const Error& error) {
+    std::string safeStage(stage.substr(0, kMaxDeltaErrorStageBytes));
+    std::string safeMessage(error.message.substr(0, kMaxDeltaErrorMessageBytes));
+    return {{"type", "delta_error"},
+            {"stage", std::move(safeStage)},
+            {"error", std::move(safeMessage)}};
+}
+
+struct DeltaErrorPayload {
+    std::string stage;
+    std::string message;
+};
+
+Result<DeltaErrorPayload> parseDeltaError(const Json& json) {
+    if (!json.is_object() || json.value("type", std::string{}) != "delta_error") {
+        return Error{ErrorCode::ValidationError, "invalid p2p delta_error frame"};
+    }
+    const auto stage = json.value("stage", std::string{});
+    const auto message = json.value("error", std::string{});
+    if (stage.empty() || stage.size() > kMaxDeltaErrorStageBytes || message.empty() ||
+        message.size() > kMaxDeltaErrorMessageBytes) {
+        return Error{ErrorCode::ValidationError, "p2p delta_error frame violates field bounds"};
+    }
+    return DeltaErrorPayload{.stage = stage, .message = message};
+}
+
+Result<Json> readControlJson(FrameSource& frames, std::chrono::milliseconds timeout) {
+    auto json = readJson(frames, timeout);
+    if (!json) {
+        return json.error();
+    }
+    if (json.value().is_object() && json.value().value("type", std::string{}) == "delta_error") {
+        auto parsed = parseDeltaError(json.value());
+        if (!parsed) {
+            return parsed.error();
+        }
+        return Error{ErrorCode::Unauthorized,
+                     "peer rejected " + parsed.value().stage + ": " + parsed.value().message};
+    }
+    return json;
+}
+
+Result<detail::JsonFrame> readControlJsonFrame(FrameSource& frames,
+                                               std::chrono::milliseconds timeout) {
+    auto frame = readJsonFrame(frames, timeout);
+    if (!frame) {
+        return frame.error();
+    }
+    if (frame.value().json.is_object() &&
+        frame.value().json.value("type", std::string{}) == "delta_error") {
+        auto parsed = parseDeltaError(frame.value().json);
+        if (!parsed) {
+            return parsed.error();
+        }
+        return Error{ErrorCode::Unauthorized,
+                     "peer rejected " + parsed.value().stage + ": " + parsed.value().message};
+    }
+    return frame;
+}
+
+bool isTransportCloseError(ErrorCode code) noexcept {
+    return code == ErrorCode::NetworkError || code == ErrorCode::NotFound ||
+           code == ErrorCode::Timeout || code == ErrorCode::OperationCancelled;
+}
+
 struct DeltaAcknowledgement {
     memory_sync::VersionVector version;
     std::size_t quarantined{0};
@@ -186,7 +254,7 @@ struct ReceivedDelta {
 Result<ReceivedDelta> receiveDeltaRecord(FrameSource& frames, const DeltaExchangeOptions& options,
                                          std::size_t remainingBytes) {
     constexpr std::size_t kFramePrefixBytes = 4;
-    auto control = readJsonFrame(frames, options.timeout);
+    auto control = readControlJsonFrame(frames, options.timeout);
     if (!control) {
         return control.error();
     }
@@ -221,7 +289,7 @@ using ReceivedBatch = detail::ReceivedDeltaBatch;
 Result<ReceivedBatch> receiveBatch(FrameSource& frames, const DeltaExchangeOptions& options,
                                    std::size_t remainingDeltas, std::size_t remainingBytes) {
     constexpr std::size_t kFramePrefixBytes = 4;
-    auto control = readJsonFrame(frames, options.timeout);
+    auto control = readControlJsonFrame(frames, options.timeout);
     if (!control) {
         return control.error();
     }
@@ -292,7 +360,7 @@ Result<DeltaAcknowledgement> parseAcknowledgement(const Json& json) {
 
 Result<DeltaAcknowledgement> receiveAcknowledgement(FrameSource& frames,
                                                     std::chrono::milliseconds timeout) {
-    auto json = readJson(frames, timeout);
+    auto json = readControlJson(frames, timeout);
     if (!json) {
         return json.error();
     }
@@ -517,7 +585,7 @@ Result<BootstrapPhaseResult> sendBootstrapPhase(FrameSource& frames, const std::
             return sent.error();
         }
     }
-    auto ack = readJson(frames, options.timeout);
+    auto ack = readControlJson(frames, options.timeout);
     if (!ack) {
         return ack.error();
     }
@@ -543,7 +611,7 @@ Result<BootstrapPhaseResult> receiveBootstrapPhase(FrameSource& frames,
                                                    const DeltaExchangeOptions& options) {
     YAMS_ZONE_SCOPED_N("p2p.delta.bootstrap_recv");
     BootstrapPhaseResult result{.peerVersion = handshake.localVersion};
-    auto mode = readJson(frames, options.timeout);
+    auto mode = readControlJson(frames, options.timeout);
     if (!mode) {
         return mode.error();
     }
@@ -560,7 +628,7 @@ Result<BootstrapPhaseResult> receiveBootstrapPhase(FrameSource& frames,
                      "cold bootstrap requires a durable zero state and explicit operator "
                      "enrollment"};
     }
-    auto begin = readJsonFrame(frames, options.timeout);
+    auto begin = readControlJsonFrame(frames, options.timeout);
     if (!begin) {
         return begin.error();
     }
@@ -915,6 +983,10 @@ Result<DeltaExchangeStats> runDeltaExchange(FrameSource& frames, const std::stri
                                             ExchangeRole role) {
     YAMS_ZONE_SCOPED_N("p2p.delta.exchange");
     const auto fail = [&](Error error) -> Result<DeltaExchangeStats> {
+        if (!isTransportCloseError(error.code)) {
+            detail::sendDeltaError(frames, "delta_exchange", error,
+                                   std::min(options.timeout, std::chrono::milliseconds(1000)));
+        }
         frames.close();
         return error;
     };
@@ -1023,6 +1095,10 @@ Result<void> detail::validateDeltaControlFrame(std::span<const std::byte> frame,
             auto acknowledgement = parseSnapshotAcknowledgement(parsed.value());
             return acknowledgement ? Result<void>{} : Result<void>{acknowledgement.error()};
         }
+        if (type == "delta_error") {
+            auto err = parseDeltaError(parsed.value());
+            return err ? Result<void>{} : Result<void>{err.error()};
+        }
         return Error{ErrorCode::ValidationError, "unknown p2p delta control message"};
     } catch (const std::exception& error) {
         return Error{ErrorCode::ValidationError,
@@ -1068,6 +1144,26 @@ Result<DeltaExchangeStats> detail::acceptDeltaExchange(FrameSource& frames,
                                                        const DeltaExchangeOptions& options) {
     return runDeltaExchange(frames, localNodeId, service, handshake, options,
                             ExchangeRole::Acceptor);
+}
+
+void detail::sendDeltaError(FrameSource& frames, std::string_view stage, const Error& error,
+                            std::chrono::milliseconds timeout) {
+    if (isTransportCloseError(error.code)) {
+        return;
+    }
+    const auto clamped =
+        timeout > std::chrono::milliseconds::zero() ? timeout : std::chrono::milliseconds(1000);
+    if (writeJson(frames, deltaErrorJson(stage, error), clamped)) {
+        // Allow the peer to read the error frame before closing the socket so loopback/LAN
+        // stacks do not tear down the stream with TCP RST while the error frame is in flight.
+        const auto drainTimeout = std::min(clamped, std::chrono::milliseconds(250));
+        for (int i = 0; i < 4; ++i) {
+            auto drained = frames.readFrame(drainTimeout, kP2pMaxControlFrameBytes);
+            if (!drained) {
+                break;
+            }
+        }
+    }
 }
 
 Result<DeltaExchangeStats> initiateDeltaExchange(P2pConnection& connection,
