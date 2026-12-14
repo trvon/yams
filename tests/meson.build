@@ -775,6 +775,14 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
+    'name': 'multi_corpus_series',
+    'sources': files('unit/p2p/multi_corpus_series_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'p2p'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
     'name': 'admission_policy',
     'sources': files('unit/daemon/admission_policy_catch2_test.cpp'),
     'deps': test_deps,
