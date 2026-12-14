@@ -1,6 +1,7 @@
 #include "windows_path.h" // IWYU pragma: keep -- used by _WIN32 path handling
 
 #include <yams/common/fs_utils.h>
+#include <yams/config/config_helpers.h>
 #include <yams/crypto/hasher.h>
 #include <yams/profiling.h>
 #include <yams/storage/object_storage_plugin_loader.h>
@@ -13,8 +14,10 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <regex>
+#include <shared_mutex>
 #include <system_error>
 #include <unordered_map>
 #include <utility>
@@ -146,6 +149,11 @@ Result<ObjectListPage> IStorageBackend::listPage(std::string_view prefix,
 }
 
 // Registry for custom backends
+static std::shared_mutex& getBackendRegistryMutex() {
+    static std::shared_mutex mutex;
+    return mutex;
+}
+
 static std::unordered_map<std::string, std::function<std::unique_ptr<IStorageBackend>()>>&
 getBackendRegistry() {
     static std::unordered_map<std::string, std::function<std::unique_ptr<IStorageBackend>()>>
@@ -161,10 +169,16 @@ std::unique_ptr<IStorageBackend> StorageBackendFactory::create(const BackendConf
                    [](unsigned char c) { return std::tolower(c); });
 
     // Check for custom registered backends first
-    auto& registry = getBackendRegistry();
-    auto it = registry.find(type);
-    if (it != registry.end()) {
-        auto backend = it->second();
+    std::function<std::unique_ptr<IStorageBackend>()> customFactory;
+    {
+        std::shared_lock lock(getBackendRegistryMutex());
+        auto& registry = getBackendRegistry();
+        if (auto it = registry.find(type); it != registry.end()) {
+            customFactory = it->second;
+        }
+    }
+    if (customFactory) {
+        auto backend = customFactory();
         if (auto result = backend->initialize(config); !result) {
             spdlog::error("Failed to initialize {} backend: {}", type, result.error().message);
             return nullptr;
@@ -306,8 +320,10 @@ BackendConfig StorageBackendFactory::parseURL(const std::string& url) {
 
 void StorageBackendFactory::registerBackend(
     const std::string& type, std::function<std::unique_ptr<IStorageBackend>()> factory) {
-    auto& registry = getBackendRegistry();
-    registry[type] = std::move(factory);
+    {
+        std::unique_lock lock(getBackendRegistryMutex());
+        getBackendRegistry()[type] = std::move(factory);
+    }
     spdlog::info("Registered custom storage backend: {}", type);
 }
 
@@ -468,24 +484,10 @@ std::filesystem::path legacyRelativePath(std::string_view key) {
 
 // Written to a temporary name and renamed, so the marker either exists whole or not at all.
 bool writeLayoutMarker(const std::filesystem::path& basePath) {
-    const auto marker = basePath / kLayoutMarker;
-    auto staged = marker;
-    staged += ".tmp";
-    {
-        std::ofstream out(longPath(staged), std::ios::trunc);
-        out << "1\n";
-        out.flush();
-        if (!out) {
-            return false;
-        }
-    }
-    std::error_code ec;
-    std::filesystem::rename(longPath(staged), longPath(marker), ec);
-    if (ec) {
-        std::filesystem::remove(longPath(staged), ec);
-        return false;
-    }
-    return true;
+    return yams::common::atomicWriteFile(longPath(basePath / kLayoutMarker),
+                                         std::string_view{"1\n"},
+                                         {.restrictiveMode = false, .fsyncFile = true})
+        .has_value();
 }
 
 // Moved and Superseded leave only the namespaced copy. Pending means the namespaced copy exists
@@ -515,14 +517,17 @@ Migration migrateLegacyObject(const std::filesystem::path& objectsDir,
         const bool linked = !ec;
         std::error_code removeEc;
         std::filesystem::remove(longPath(legacyPath), removeEc);
-        if (removeEc && std::filesystem::exists(longPath(legacyPath))) {
+        std::error_code existsEc;
+        if (removeEc && std::filesystem::exists(longPath(legacyPath), existsEc) && !existsEc) {
             return Migration::Pending;
         }
         return linked ? Migration::Moved : Migration::Superseded;
     }
     // Another backend on the same root may have moved it first.
-    if (!std::filesystem::exists(longPath(legacyPath)) &&
-        std::filesystem::exists(longPath(target))) {
+    std::error_code legacyExistsEc;
+    std::error_code targetExistsEc;
+    if (!std::filesystem::exists(longPath(legacyPath), legacyExistsEc) && !legacyExistsEc &&
+        std::filesystem::exists(longPath(target), targetExistsEc) && !targetExistsEc) {
         return Migration::Superseded;
     }
     return Migration::Failed;
@@ -562,15 +567,18 @@ Result<void> FilesystemBackend::initialize(const BackendConfig& config) {
 
     if (basePath_.empty()) {
         // Use default path
-        const char* homeEnv =
-            std::getenv("HOME"); // NOLINT(concurrency-mt-unsafe): process config snapshot
+        std::error_code cwdEc;
+        const auto homeEnv = yams::config::getenv_optional("HOME");
         std::filesystem::path homeDir =
-            homeEnv ? std::filesystem::path(homeEnv) : std::filesystem::current_path();
+            homeEnv ? std::filesystem::path(*homeEnv) : std::filesystem::current_path(cwdEc);
+        if (cwdEc) {
+            return Error{ErrorCode::InvalidPath,
+                         "Failed to resolve current directory: " + cwdEc.message()};
+        }
 
-        const char* xdgDataEnv =
-            std::getenv("XDG_DATA_HOME"); // NOLINT(concurrency-mt-unsafe): process config snapshot
+        const auto xdgDataEnv = yams::config::getenv_optional("XDG_DATA_HOME");
         std::filesystem::path dataHome =
-            xdgDataEnv ? std::filesystem::path(xdgDataEnv) : (homeDir / ".local" / "share");
+            xdgDataEnv ? std::filesystem::path(*xdgDataEnv) : (homeDir / ".local" / "share");
 
         basePath_ = dataHome / "yams" / "storage";
     }
@@ -601,9 +609,12 @@ Result<void> FilesystemBackend::initialize(const BackendConfig& config) {
 
     // Without the marker, the root predates the namespaced layout or is new. A new root has
     // nothing in objects/ besides the namespace tree, so it can be marked right away.
-    bool legacy = !std::filesystem::exists(longPath(basePath_ / kLayoutMarker));
+    std::error_code markerEc;
+    bool legacy = !std::filesystem::exists(longPath(basePath_ / kLayoutMarker), markerEc) ||
+                  static_cast<bool>(markerEc);
     if (legacy) {
         legacy = false;
+        ec.clear();
         for (std::filesystem::directory_iterator it(longPath(basePath_ / "objects"), ec), end;
              !ec && it != end; it.increment(ec)) {
             if (it->path().filename() != kNamespaceDir) {
@@ -628,7 +639,8 @@ bool FilesystemBackend::legacyHierarchicalPending() const {
         return false;
     }
     // Another backend on the same root may have finished the migration.
-    if (std::filesystem::exists(longPath(basePath_ / kLayoutMarker))) {
+    std::error_code ec;
+    if (std::filesystem::exists(longPath(basePath_ / kLayoutMarker), ec) && !ec) {
         legacyHierarchical_.store(false, std::memory_order_release);
         return false;
     }
@@ -691,7 +703,8 @@ FilesystemBackend::resolveExisting(std::string_view key) const {
         return resolvedPath.error();
     }
     const auto& objectPath = resolvedPath.value();
-    if (std::filesystem::exists(longPath(objectPath))) {
+    std::error_code ec;
+    if (std::filesystem::exists(longPath(objectPath), ec) && !ec) {
         return std::optional{objectPath};
     }
     if (!isHierarchicalKey(key) || !legacyHierarchicalPending()) {
@@ -701,10 +714,12 @@ FilesystemBackend::resolveExisting(std::string_view key) const {
     if (!legacy) {
         return legacy.error();
     }
-    if (std::filesystem::exists(longPath(legacy.value()))) {
+    ec.clear();
+    if (std::filesystem::exists(longPath(legacy.value()), ec) && !ec) {
         return std::optional{legacy.value()};
     }
-    if (std::filesystem::exists(longPath(objectPath))) {
+    ec.clear();
+    if (std::filesystem::exists(longPath(objectPath), ec) && !ec) {
         return std::optional{objectPath};
     }
     return std::optional<std::filesystem::path>{};
@@ -727,54 +742,12 @@ Result<void> FilesystemBackend::store(std::string_view key, std::span<const std:
     }
     objectPath = resolvedPath.value();
 
-    // Write to temp file first for atomicity
-    // Use hash of key for temp filename to avoid path issues with keys containing slashes
-    auto hasher = crypto::createSHA256Hasher();
-    auto tempHash = hasher->hash(
-        std::span<const std::byte>(reinterpret_cast<const std::byte*>(key.data()), key.size()));
-    auto tempPath = basePath_ / "temp" / (tempHash + ".tmp");
-
-    // clear() may remove the owned namespace between service generations. Recreate the
-    // temporary staging directory lazily so the same backend can be restarted safely.
-    std::error_code ec;
-    if (!yams::common::ensureDirectories(longPath(basePath_ / "temp"), ec)) {
-        return Result<void>(
-            Error{ErrorCode::PermissionDenied, "Failed to create temp directory: " + ec.message()});
-    }
-
-    {
-        std::ofstream file(longPath(tempPath), std::ios::binary);
-        if (!file) {
-            return Result<void>(Error{ErrorCode::PermissionDenied, "Failed to create temp file"});
-        }
-
-        file.write(reinterpret_cast<const char*>(data.data()),
-                   static_cast<std::streamsize>(data.size()));
-
-        if (!file) {
-            std::filesystem::remove(longPath(tempPath));
-            return Result<void>(Error{ErrorCode::Unknown, "Failed to write data"});
-        }
-    }
-
-    // Atomic rename
-    ec.clear();
-    std::filesystem::rename(longPath(tempPath), longPath(objectPath), ec);
-
-    if (ec) {
-        std::filesystem::remove(longPath(tempPath));
-
-        // Check if file already exists (not an error for content-addressed storage)
-        if (std::filesystem::exists(longPath(objectPath))) {
-            retireLegacyCopy(key);
-            return {};
-        }
-
-        return Result<void>(Error{
-            ErrorCode::Unknown,
-            "Failed to rename file: " + ec.message() + " (code=" + std::to_string(ec.value()) +
-                ", source_chars=" + std::to_string(tempPath.native().size()) +
-                ", destination_chars=" + std::to_string(objectPath.native().size()) + ")"});
+    const std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(data.data()),
+                                              data.size());
+    if (auto writeRes = yams::common::atomicWriteFile(
+            longPath(objectPath), bytes, {.restrictiveMode = false, .fsyncFile = true});
+        !writeRes) {
+        return writeRes.error();
     }
 
     retireLegacyCopy(key);
@@ -812,10 +785,16 @@ Result<std::vector<std::byte>> FilesystemBackend::retrieve(std::string_view key)
     }
 
     auto fileSize = file.tellg();
+    if (fileSize < 0) {
+        return Result<std::vector<std::byte>>(
+            Error{ErrorCode::IOError, "Failed to determine file size"});
+    }
     file.seekg(0, std::ios::beg);
 
     std::vector<std::byte> buffer(static_cast<size_t>(fileSize));
-    file.read(reinterpret_cast<char*>(buffer.data()), fileSize);
+    if (fileSize > 0) {
+        file.read(reinterpret_cast<char*>(buffer.data()), fileSize);
+    }
 
     if (!file) {
         return Result<std::vector<std::byte>>(Error{ErrorCode::Unknown, "Failed to read file"});
@@ -848,7 +827,9 @@ Result<void> FilesystemBackend::remove(std::string_view key) {
         }
         std::error_code legacyEc;
         std::filesystem::remove(longPath(legacy.value()), legacyEc);
-        if (legacyEc && std::filesystem::exists(longPath(legacy.value()))) {
+        std::error_code legacyExistsEc;
+        if (legacyEc && std::filesystem::exists(longPath(legacy.value()), legacyExistsEc) &&
+            !legacyExistsEc) {
             return Error{ErrorCode::PermissionDenied,
                          "Failed to remove file: " + legacyEc.message()};
         }
@@ -857,7 +838,8 @@ Result<void> FilesystemBackend::remove(std::string_view key) {
     std::error_code ec;
     std::filesystem::remove(longPath(objectPath), ec);
 
-    if (ec && std::filesystem::exists(longPath(objectPath))) {
+    std::error_code existsEc;
+    if (ec && std::filesystem::exists(longPath(objectPath), existsEc) && !existsEc) {
         return Result<void>(
             Error{ErrorCode::PermissionDenied, "Failed to remove file: " + ec.message()});
     }
@@ -871,7 +853,8 @@ Result<void> FilesystemBackend::clear() {
     for (const auto* component : {"objects", "temp"}) {
         std::error_code ec;
         std::filesystem::remove_all(longPath(basePath_ / component), ec);
-        if (ec && std::filesystem::exists(longPath(basePath_ / component))) {
+        std::error_code existsEc;
+        if (ec && std::filesystem::exists(longPath(basePath_ / component), existsEc) && !existsEc) {
             return Error{ErrorCode::PermissionDenied,
                          "Failed to clear filesystem backend: " + ec.message()};
         }
@@ -936,7 +919,11 @@ Result<void> FilesystemBackend::visitKeys(std::string_view prefix, Visitor&& vis
     };
 
     const auto objectsDir = basePath_ / "objects";
-    if (!std::filesystem::exists(longPath(objectsDir))) {
+    std::error_code objectsEc;
+    if (!std::filesystem::exists(longPath(objectsDir), objectsEc)) {
+        if (objectsEc) {
+            return Error{ErrorCode::PermissionDenied, objectsEc.message()};
+        }
         return checkCancelled();
     }
 
@@ -946,8 +933,11 @@ Result<void> FilesystemBackend::visitKeys(std::string_view prefix, Visitor&& vis
         if (flatKeysMayMatch || migrate) {
             std::size_t legacyFound = 0;
             std::size_t unmigrated = 0;
-            for (auto it = std::filesystem::recursive_directory_iterator(traversalPath(objectsDir));
-                 it != std::filesystem::recursive_directory_iterator(); ++it) {
+            std::error_code walkEc;
+            for (std::filesystem::recursive_directory_iterator
+                     it(traversalPath(objectsDir), walkEc),
+                 end;
+                 !walkEc && it != end; it.increment(walkEc)) {
                 if (auto ready = onEntry(); !ready) {
                     return ready.error();
                 }
@@ -956,7 +946,13 @@ Result<void> FilesystemBackend::visitKeys(std::string_view prefix, Visitor&& vis
                     it.disable_recursion_pending();
                     continue;
                 }
-                if (!entry.is_regular_file()) {
+                std::error_code entryEc;
+                if (!entry.is_regular_file(entryEc) || entryEc) {
+                    continue;
+                }
+                // Skip transient sibling temp files created by atomicWriteFile().
+                const auto fileName = plainPath(entry.path()).filename().string();
+                if (fileName.starts_with('.') && fileName.find(".tmp.") != std::string::npos) {
                     continue;
                 }
                 // Derive the key lexically from the de-prefixed entry path. filesystem::relative()
@@ -981,6 +977,9 @@ Result<void> FilesystemBackend::visitKeys(std::string_view prefix, Visitor&& vis
                 if (emit(std::move(key))) {
                     return checkCancelled();
                 }
+            }
+            if (walkEc) {
+                return Error{ErrorCode::PermissionDenied, walkEc.message()};
             }
             // Entries moved while the directory walk runs are not guaranteed to be seen exactly
             // once, so the pass that moves objects only prunes. The layout is committed by a
@@ -1018,18 +1017,24 @@ Result<void> FilesystemBackend::visitKeys(std::string_view prefix, Visitor&& vis
         if (auto contained = verifyFilesystemContainment(objectsDir, start); !contained) {
             return contained.error(); // a symlinked start would list outside the root
         }
-        if (!std::filesystem::is_directory(longPath(start))) {
+        std::error_code startDirEc;
+        if (!std::filesystem::is_directory(longPath(start), startDirEc) || startDirEc) {
+            if (startDirEc && startDirEc != std::errc::no_such_file_or_directory) {
+                return Error{ErrorCode::PermissionDenied, startDirEc.message()};
+            }
             return checkCancelled();
         }
         const bool filterTopLevel = keyBase.empty() && !prefix.empty();
-        for (auto it = std::filesystem::recursive_directory_iterator(traversalPath(start));
-             it != std::filesystem::recursive_directory_iterator(); ++it) {
+        std::error_code nsWalkEc;
+        for (std::filesystem::recursive_directory_iterator it(traversalPath(start), nsWalkEc), end;
+             !nsWalkEc && it != end; it.increment(nsWalkEc)) {
             if (auto ready = onEntry(); !ready) {
                 return ready.error();
             }
             const auto& entry = *it;
             const auto name = plainPath(entry.path()).filename().string();
-            if (entry.is_directory()) {
+            std::error_code entryEc;
+            if (entry.is_directory(entryEc) && !entryEc) {
                 const auto decoded = decodeDirectory(name);
                 // Not written by this layout, or a top-level namespace a slashless prefix
                 // cannot match: every key below starts with "<name>/".
@@ -1039,7 +1044,8 @@ Result<void> FilesystemBackend::visitKeys(std::string_view prefix, Visitor&& vis
                 }
                 continue;
             }
-            if (!entry.is_regular_file()) {
+            entryEc.clear();
+            if (!entry.is_regular_file(entryEc) || entryEc) {
                 continue;
             }
             auto leaf = decodeLeaf(name);
@@ -1058,6 +1064,9 @@ Result<void> FilesystemBackend::visitKeys(std::string_view prefix, Visitor&& vis
             if (emit(std::move(key))) {
                 return checkCancelled();
             }
+        }
+        if (nsWalkEc) {
+            return Error{ErrorCode::PermissionDenied, nsWalkEc.message()};
         }
     } catch (const std::filesystem::filesystem_error& e) {
         return Error{ErrorCode::PermissionDenied, e.what()};
@@ -1155,16 +1164,21 @@ Result<ObjectListPage> FilesystemBackend::listPage(std::string_view prefix,
 Result<::yams::StorageStats> FilesystemBackend::getStats() const {
     ::yams::StorageStats stats;
 
-    try {
-        for (const auto& entry :
-             std::filesystem::recursive_directory_iterator(traversalPath(basePath_ / "objects"))) {
-            if (entry.is_regular_file()) {
+    std::error_code ec;
+    for (std::filesystem::recursive_directory_iterator it(traversalPath(basePath_ / "objects"), ec),
+         end;
+         !ec && it != end; it.increment(ec)) {
+        std::error_code entryEc;
+        if (it->is_regular_file(entryEc) && !entryEc) {
+            const auto sz = it->file_size(entryEc);
+            if (!entryEc) {
                 stats.totalObjects++;
-                stats.totalBytes += entry.file_size();
+                stats.totalBytes += sz;
             }
         }
-    } catch (const std::filesystem::filesystem_error& e) {
-        spdlog::warn("Failed to compute storage stats: {}", e.what());
+    }
+    if (ec) {
+        spdlog::warn("Failed to compute storage stats: {}", ec.message());
     }
 
     return stats;

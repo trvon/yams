@@ -1,3 +1,4 @@
+#include <yams/common/fs_utils.h>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/framed_payload.h>
 #include <yams/manifest/manifest_manager.h>
@@ -240,13 +241,16 @@ void GarbageCollector::scheduleCollection(std::chrono::seconds interval, const G
 
         while (!pImpl->stopScheduler) {
             // Wait for interval or stop signal
-            std::unique_lock lock(pImpl->schedulerMutex);
-            if (pImpl->schedulerCv.wait_for(lock, interval,
-                                            [this] { return pImpl->stopScheduler.load(); })) {
-                break; // Stop requested
+            {
+                std::unique_lock lock(pImpl->schedulerMutex);
+                if (pImpl->schedulerCv.wait_for(lock, interval,
+                                                [this] { return pImpl->stopScheduler.load(); })) {
+                    break; // Stop requested
+                }
             }
 
-            // Run collection
+            // Run collection with schedulerMutex released so stopScheduledCollection() never
+            // blocks behind a long-running GC pass.
             if (!pImpl->stopScheduler) {
                 spdlog::debug("Running scheduled garbage collection");
                 auto result = collect(options);
@@ -283,63 +287,6 @@ std::unique_ptr<GarbageCollector> createGarbageCollector(ReferenceCounter& refCo
 }
 
 namespace {
-
-#ifndef _WIN32
-bool syncRebuildFd(int fd) noexcept {
-#if defined(__APPLE__) && defined(F_BARRIERFSYNC)
-    if (::fcntl(fd, F_BARRIERFSYNC) == 0) {
-        return true;
-    }
-    return ::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0;
-#elif defined(__APPLE__)
-    return ::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0;
-#else
-    return ::fsync(fd) == 0;
-#endif
-}
-
-bool fsyncRebuildFile(const std::filesystem::path& path) {
-    int flags = O_RDONLY;
-#ifdef O_CLOEXEC
-    flags |= O_CLOEXEC;
-#endif
-    const int fd = ::open(path.c_str(), flags);
-    if (fd < 0) {
-        return false;
-    }
-    const bool ok = syncRebuildFd(fd);
-    ::close(fd);
-    return ok;
-}
-
-bool fsyncRebuildDirectory(const std::filesystem::path& dir) {
-    const std::filesystem::path targetDir = dir.empty() ? std::filesystem::path(".") : dir;
-    int flags = O_RDONLY;
-#ifdef O_DIRECTORY
-    flags |= O_DIRECTORY;
-#endif
-#ifdef O_CLOEXEC
-    flags |= O_CLOEXEC;
-#endif
-    const int dirFd = ::open(targetDir.c_str(), flags);
-    if (dirFd < 0) {
-        const int err = errno;
-        return err == EINVAL || err == EROFS || err == ENOSYS || err == EOPNOTSUPP;
-    }
-    const int rc = ::fsync(dirFd);
-    const int syncErr = rc == 0 ? 0 : errno;
-    ::close(dirFd);
-    return rc == 0 || syncErr == EINVAL || syncErr == EROFS || syncErr == ENOSYS ||
-           syncErr == EOPNOTSUPP;
-}
-#else
-bool fsyncRebuildFile(const std::filesystem::path&) {
-    return true;
-}
-bool fsyncRebuildDirectory(const std::filesystem::path&) {
-    return true;
-}
-#endif
 
 Result<void> scanManifestRoot(const std::filesystem::path& root,
                               const manifest::ManifestManager& manifestManager,
@@ -635,12 +582,17 @@ Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
             }
         }
 
-        // 4. Rebuild into a temporary database before atomically swapping into dbPath.
+        // 4. Rebuild into a unique temporary database before atomically swapping into dbPath.
         if (!dbPath.parent_path().empty()) {
-            fs::create_directories(dbPath.parent_path(), ec);
+            std::error_code dirEc;
+            fs::create_directories(dbPath.parent_path(), dirEc);
+            if (dirEc) {
+                return Error{ErrorCode::IOError,
+                             "Failed to create reference database directory: " + dirEc.message()};
+            }
         }
         auto tempDbPath = dbPath;
-        tempDbPath += ".rebuild.tmp";
+        tempDbPath += ".rebuild.tmp." + yams::common::detail::randomTempSuffixHex();
         std::error_code rmEc;
         fs::remove(tempDbPath, rmEc);
         auto tempWal = tempDbPath;
@@ -716,8 +668,10 @@ Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
             }
         }
 
-        if (!fsyncRebuildFile(tempDbPath)) {
-            spdlog::warn("fsync failed on rebuilt reference database {}", tempDbPath.string());
+        if (!yams::common::fsyncFile(tempDbPath)) {
+            fs::remove(tempDbPath, rmEc);
+            return Error{ErrorCode::IOError,
+                         "fsync failed on rebuilt reference database " + tempDbPath.string()};
         }
 
         // Remove stale sidecars at destination before swapping rebuilt DB into place.
@@ -727,9 +681,15 @@ Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
         destShm += "-shm";
         fs::remove(destWal, rmEc);
         fs::remove(destShm, rmEc);
-        fs::rename(tempDbPath, dbPath);
+        std::error_code renameEc;
+        fs::rename(tempDbPath, dbPath, renameEc);
+        if (renameEc) {
+            fs::remove(tempDbPath, rmEc);
+            return Error{ErrorCode::IOError,
+                         "Failed to swap rebuilt reference database: " + renameEc.message()};
+        }
 
-        if (!fsyncRebuildDirectory(dbPath.parent_path())) {
+        if (!yams::common::fsyncDirectory(dbPath.parent_path())) {
             spdlog::warn("Directory fsync failed after reference database swap at {}",
                          dbPath.parent_path().string());
         }

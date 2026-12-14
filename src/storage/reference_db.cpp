@@ -372,13 +372,24 @@ void Database::backup(const std::filesystem::path& destPath) {
             fmt::format("Failed to initialize backup to '{}': {}", dest, errMsg));
     }
 
-    // Copy entire database
-    rc = sqlite3_backup_step(backup, -1);
-    sqlite3_backup_finish(backup);
+    // Copy entire database, retrying transient lock contention.
+    constexpr int kMaxBackupRetries = 50;
+    int retries = 0;
+    do {
+        rc = sqlite3_backup_step(backup, -1);
+        if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) {
+            sqlite3_sleep(10);
+            ++retries;
+        }
+    } while ((rc == SQLITE_BUSY || rc == SQLITE_LOCKED) && retries < kMaxBackupRetries);
+
+    const int finishRc = sqlite3_backup_finish(backup);
+    const std::string errMsg = destDb ? sqlite3_errmsg(destDb) : "unknown error";
     sqlite3_close(destDb);
 
-    if (rc != SQLITE_DONE) {
-        throw std::runtime_error("Backup failed");
+    if (rc != SQLITE_DONE || finishRc != SQLITE_OK) {
+        throw std::runtime_error(fmt::format("Backup to '{}' failed (step={}, finish={}): {}", dest,
+                                             rc, finishRc, errMsg));
     }
 }
 

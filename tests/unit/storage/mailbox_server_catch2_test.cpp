@@ -754,3 +754,39 @@ TEST_CASE("MailboxHttpServer rejects unauthenticated large Content-Length pre-bo
     server.stop();
     CHECK_FALSE(server.isRunning());
 }
+
+TEST_CASE("MailboxHttpServer clean teardown with in-flight connection",
+          "[storage][mailbox][network][hardening]") {
+    auto backend = std::make_shared<InMemoryBackend>();
+    auto service = std::make_shared<MailboxService>(backend);
+    REQUIRE(service->registerMailbox(makeDefaultConfig("mbox-td", "r-tok", "w-tok", "o-tok"))
+                .has_value());
+
+    using tcp = boost::asio::ip::tcp;
+    boost::asio::io_context clientIoc;
+    tcp::socket slowClient(clientIoc);
+
+    {
+        MailboxHttpServerConfig serverCfg;
+        serverCfg.bindAddress = "127.0.0.1";
+        serverCfg.port = 0;
+        serverCfg.connectionTimeoutSeconds = 30;
+        MailboxHttpServer server(service, serverCfg);
+        REQUIRE(server.start().has_value());
+
+        slowClient.connect(
+            tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), server.port()));
+        const std::string partialHeaders = "GET /mbox-td/head HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+        boost::system::error_code writeEc;
+        boost::asio::write(slowClient, boost::asio::buffer(partialHeaders), writeEc);
+        REQUIRE_FALSE(writeEc);
+
+        // Give the server ioThread a moment to accept and arm async_read_until, then destroy
+        // MailboxHttpServer directly while Connection is still owned by ioContext_.
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+
+    boost::system::error_code closeEc;
+    slowClient.close(closeEc);
+    SUCCEED("MailboxHttpServer destroyed cleanly with active connection");
+}
