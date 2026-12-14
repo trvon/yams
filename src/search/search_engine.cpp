@@ -395,11 +395,491 @@ applySearchTopKLimit(std::vector<SearchResult>& results, const SearchEngineConfi
     return outcome;
 }
 
-} // namespace
+void publishRerankOutcomeDebugStats(
+    detail::RerankStageOutcome& rerankOutcome, const SearchEngineConfig& workingConfig,
+    SearchResponse& response, std::map<std::string, int64_t>& componentTiming,
+    std::vector<std::string>& contributing, std::vector<std::string>& skipped,
+    std::vector<std::string>& failed, SearchTraceCollector& traceCollector) {
+    if (rerankOutcome.graphRerankRan) {
+        componentTiming["graph_rerank"] = rerankOutcome.graphRerankTimeMicros;
+        switch (rerankOutcome.graphRerankStatus) {
+            case detail::RerankSubstageStatus::Applied:
+                contributing.push_back("graph_rerank");
+                traceCollector.markStageResult("graph_rerank", {},
+                                               rerankOutcome.graphRerankTimeMicros, true);
+                break;
+            case detail::RerankSubstageStatus::Skipped:
+                skipped.push_back("graph_rerank");
+                traceCollector.markStageSkipped("graph_rerank",
+                                                rerankOutcome.graphRerankSkipReason);
+                break;
+            case detail::RerankSubstageStatus::Failed:
+                failed.push_back("graph_rerank");
+                traceCollector.markStageFailure("graph_rerank");
+                break;
+            case detail::RerankSubstageStatus::NotRun:
+                break;
+        }
+        if (rerankOutcome.graphCommunityStatsRecorded) {
+            response.debugStats["graph_community_source"] = rerankOutcome.graphCommunitySourceUsed;
+            response.debugStats["graph_community_supported_docs"] =
+                std::to_string(rerankOutcome.graphCommunitySupportedDocs);
+            response.debugStats["graph_community_edge_count"] =
+                std::to_string(rerankOutcome.graphCommunityEdges);
+            response.debugStats["graph_community_largest_size"] =
+                std::to_string(rerankOutcome.graphLargestCommunity);
+            response.debugStats["graph_community_signal_mass"] =
+                fmt::format("{:.4f}", rerankOutcome.graphCommunitySignalMass);
+            response.debugStats["graph_community_boosted_docs"] =
+                std::to_string(rerankOutcome.graphCommunityBoostedDocs);
+            response.debugStats["graph_community_weight"] =
+                fmt::format("{:.4f}", rerankOutcome.graphCommunityWeight);
+        }
+        if (rerankOutcome.graphTraceJsonRecorded) {
+            response.debugStats["graph_explanations_json"] =
+                std::move(rerankOutcome.graphExplanationsJson);
+            response.debugStats["graph_doc_probe_json"] =
+                std::move(rerankOutcome.graphDocProbeJson);
+        }
 
-#if YAMS_HAS_RANGES
-namespace ranges_helpers {} // namespace ranges_helpers
-#endif
+        // Periodic diagnostic log to verify KG entity signal at query time.
+        static std::atomic<uint64_t> grQueryCount{0};
+        const auto n = grQueryCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n % 50) == 0 || n == 1) {
+            spdlog::info("[graph_rerank] n={} window={} matched={} applied={} concepts={} "
+                         "skipped={} failed={} budget_ms={} elapsed_us={}",
+                         n, rerankOutcome.graphRerankWindow, rerankOutcome.graphMatchedCandidates,
+                         rerankOutcome.graphRerankApplied ? 1 : 0,
+                         rerankOutcome.graphQueryConceptCount, skipped.size(), failed.size(),
+                         workingConfig.graphScoringBudgetMs, rerankOutcome.graphRerankTimeMicros);
+        }
+    }
+
+    if (rerankOutcome.lexicalRerankRan) {
+        const auto& lexical = rerankOutcome.lexicalRerankOutcome;
+        componentTiming["lexical_rerank"] = rerankOutcome.lexicalRerankTimeMicros;
+        response.debugStats["lexical_rerank_depth"] = std::to_string(lexical.depth);
+        response.debugStats["lexical_rerank_matched"] = std::to_string(lexical.matched);
+        response.debugStats["lexical_rerank_applied"] =
+            rerankOutcome.lexicalRerankApplied ? "1" : "0";
+        response.debugStats["lexical_rerank_us"] =
+            std::to_string(rerankOutcome.lexicalRerankTimeMicros);
+        response.debugStats["static_rerank_applied"] = lexical.semanticApplied ? "1" : "0";
+        response.debugStats["static_rerank_us"] = std::to_string(lexical.semanticMicros);
+        response.debugStats["lexical_rerank_bm25_us"] = std::to_string(lexical.lexicalMicros);
+        if (!lexical.semanticError.empty()) {
+            response.debugStats["static_rerank_error"] = lexical.semanticError;
+        }
+        if (!lexical.skipReason.empty()) {
+            response.debugStats["lexical_rerank_skip_reason"] = lexical.skipReason;
+        }
+        if (lexical.status == detail::LexicalRerankOutcome::Status::Failed) {
+            response.debugStats["lexical_rerank_error"] = lexical.errorMessage;
+        }
+    }
+
+    if (rerankOutcome.crossRerankRan) {
+        const auto& cross = rerankOutcome.crossRerankOutcome;
+        response.debugStats["cross_rerank_configured"] = "1";
+        response.debugStats["cross_rerank_available"] =
+            rerankOutcome.crossRerankAvailable ? "1" : "0";
+        response.debugStats["cross_rerank_window"] =
+            std::to_string(rerankOutcome.crossRerankWindow);
+        response.debugStats["cross_rerank_snippet_max_chars"] =
+            std::to_string(workingConfig.rerankSnippetMaxChars);
+        response.debugStats["cross_rerank_scoring_mode"] = rerankOutcome.crossRerankScoringMode;
+        response.debugStats["cross_rerank_simeon_outer_maxsim"] =
+            rerankOutcome.crossRerankSimeonOuterMaxSim ? "1" : "0";
+        componentTiming["cross_rerank"] = rerankOutcome.crossRerankTimeMicros;
+        if (cross.attempted) {
+            traceCollector.markStageAttempted("cross_rerank");
+        }
+        if (!cross.errorMessage.empty()) {
+            response.debugStats["cross_rerank_error"] = cross.errorMessage;
+        }
+        switch (cross.status) {
+            case detail::CrossRerankOutcome::Status::Skipped:
+                response.debugStats["cross_rerank_skip_reason"] = cross.skipReason;
+                skipped.push_back("cross_rerank");
+                traceCollector.markStageSkipped("cross_rerank", cross.skipReason);
+                break;
+            case detail::CrossRerankOutcome::Status::Failed:
+                failed.push_back("cross_rerank");
+                traceCollector.markStageFailure("cross_rerank",
+                                                rerankOutcome.crossRerankTimeMicros);
+                break;
+            case detail::CrossRerankOutcome::Status::Applied:
+                contributing.push_back("cross_rerank");
+                response.debugStats["cross_rerank_skip_reason"] = "";
+                response.debugStats["cross_rerank_blend_weight"] =
+                    fmt::format("{:.3f}", cross.blendWeight);
+                response.debugStats["cross_rerank_replace_scores"] =
+                    cross.replaceScores ? "1" : "0";
+                response.debugStats["cross_rerank_score_gap"] =
+                    fmt::format("{:.6f}", cross.scoreGap);
+                traceCollector.markStageResult("cross_rerank", cross.components,
+                                               rerankOutcome.crossRerankTimeMicros, true);
+                break;
+        }
+    } else {
+        response.debugStats["cross_rerank_configured"] = "0";
+        response.debugStats["cross_rerank_available"] =
+            rerankOutcome.crossRerankAvailable ? "1" : "0";
+    }
+}
+
+void populateExtensionFacet(SearchResponse& response) {
+    if (response.results.empty()) {
+        return;
+    }
+    std::unordered_map<std::string_view, size_t> extCounts;
+    for (const auto& r : response.results) {
+        std::string_view path = r.document.filePath;
+        auto pos = path.rfind('.');
+        std::string_view ext = (pos != std::string_view::npos) ? path.substr(pos) : "no ext";
+        extCounts[ext]++;
+    }
+
+    std::vector<std::pair<std::string, size_t>> sortedExts;
+    sortedExts.reserve(extCounts.size());
+    for (auto& kv : extCounts) {
+        sortedExts.emplace_back(std::string(kv.first), kv.second);
+    }
+    std::sort(sortedExts.begin(), sortedExts.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+
+    constexpr size_t kMaxFacetValues = 10;
+    SearchFacet facet;
+    facet.name = "extension";
+    facet.displayName = "File Type";
+    for (size_t i = 0; i < std::min(sortedExts.size(), kMaxFacetValues); ++i) {
+        SearchFacet::FacetValue fv;
+        fv.value = sortedExts[i].first;
+        fv.display = sortedExts[i].first;
+        fv.count = sortedExts[i].second;
+        facet.values.push_back(std::move(fv));
+    }
+    facet.totalValues = sortedExts.size();
+    response.facets.push_back(std::move(facet));
+}
+
+struct FusionTelemetryCounts {
+    std::vector<std::string> fusionDroppedDocIds;
+    size_t fusionDroppedDocCount{0};
+    size_t anchoredPreFusionDocCount{0};
+    size_t anchoredFusionDroppedDocCount{0};
+    size_t topTextPreFusionDocCount{0};
+    size_t topTextFusionDroppedDocCount{0};
+    size_t vectorOnlyDocs{0};
+    size_t vectorOnlyBelowThreshold{0};
+    size_t vectorOnlyAboveThreshold{0};
+    size_t vectorOnlyNearMissEligible{0};
+};
+
+FusionTelemetryCounts recordFusionTelemetryAndStats(
+    const std::vector<std::string>& preFusionDocIds,
+    const std::vector<std::string>& postFusionAllDocIds,
+    const std::unordered_map<std::string, PreFusionDocSignal>& preFusionSignals,
+    const SearchEngineConfig& workingConfig, bool noAnchorThresholdRelaxed,
+    SearchResponse& response) {
+    FusionTelemetryCounts counts;
+    counts.fusionDroppedDocIds = setDifferenceIds(preFusionDocIds, postFusionAllDocIds);
+    counts.fusionDroppedDocCount = counts.fusionDroppedDocIds.size();
+
+    std::unordered_set<std::string> fusionDroppedSet;
+    fusionDroppedSet.reserve(counts.fusionDroppedDocIds.size());
+    for (const auto& docId : counts.fusionDroppedDocIds) {
+        fusionDroppedSet.insert(docId);
+    }
+
+    const size_t lexicalFloorTopNForTelemetry =
+        workingConfig.lexicalFloorTopN == 0 ? size_t{12} : workingConfig.lexicalFloorTopN;
+    const bool nearMissReserveEnabled = workingConfig.vectorOnlyNearMissReserve > 0;
+    const double nearMissSlack =
+        std::clamp(static_cast<double>(workingConfig.vectorOnlyNearMissSlack), 0.0, 1.0);
+    for (const auto& [docId, signal] : preFusionSignals) {
+        if (signal.hasAnchoring) {
+            counts.anchoredPreFusionDocCount++;
+            if (fusionDroppedSet.contains(docId)) {
+                counts.anchoredFusionDroppedDocCount++;
+            }
+            if (signal.bestTextRank != std::numeric_limits<size_t>::max() &&
+                signal.bestTextRank < lexicalFloorTopNForTelemetry) {
+                counts.topTextPreFusionDocCount++;
+                if (fusionDroppedSet.contains(docId)) {
+                    counts.topTextFusionDroppedDocCount++;
+                }
+            }
+        }
+
+        if (signal.hasVector && !signal.hasAnchoring) {
+            counts.vectorOnlyDocs++;
+            if (signal.maxVectorRaw < static_cast<double>(workingConfig.vectorOnlyThreshold)) {
+                counts.vectorOnlyBelowThreshold++;
+                if (nearMissReserveEnabled &&
+                    signal.maxVectorRaw + nearMissSlack >=
+                        static_cast<double>(workingConfig.vectorOnlyThreshold)) {
+                    counts.vectorOnlyNearMissEligible++;
+                }
+            } else {
+                counts.vectorOnlyAboveThreshold++;
+            }
+        }
+    }
+
+    const auto rateString = [](size_t part, size_t total) {
+        const double rate =
+            total == 0 ? 0.0 : static_cast<double>(part) / static_cast<double>(total);
+        return fmt::format("{:.6f}", rate);
+    };
+    response.debugStats["fusion_pre_fusion_unique_count"] = std::to_string(preFusionDocIds.size());
+    response.debugStats["fusion_post_fusion_count"] = std::to_string(postFusionAllDocIds.size());
+    response.debugStats["fusion_dropped_count"] = std::to_string(counts.fusionDroppedDocCount);
+    response.debugStats["fusion_dropped_rate"] =
+        rateString(counts.fusionDroppedDocCount, preFusionDocIds.size());
+    response.debugStats["anchored_pre_fusion_count"] =
+        std::to_string(counts.anchoredPreFusionDocCount);
+    response.debugStats["anchored_fusion_dropped_count"] =
+        std::to_string(counts.anchoredFusionDroppedDocCount);
+    response.debugStats["anchored_fusion_dropped_rate"] =
+        rateString(counts.anchoredFusionDroppedDocCount, counts.anchoredPreFusionDocCount);
+    response.debugStats["top_text_pre_fusion_count"] =
+        std::to_string(counts.topTextPreFusionDocCount);
+    response.debugStats["top_text_fusion_dropped_count"] =
+        std::to_string(counts.topTextFusionDroppedDocCount);
+    response.debugStats["top_text_fusion_dropped_rate"] =
+        rateString(counts.topTextFusionDroppedDocCount, counts.topTextPreFusionDocCount);
+    response.debugStats["vector_only_docs"] = std::to_string(counts.vectorOnlyDocs);
+    response.debugStats["vector_only_below_threshold"] =
+        std::to_string(counts.vectorOnlyBelowThreshold);
+    response.debugStats["vector_only_above_threshold"] =
+        std::to_string(counts.vectorOnlyAboveThreshold);
+    response.debugStats["vector_only_near_miss_eligible"] =
+        std::to_string(counts.vectorOnlyNearMissEligible);
+    response.debugStats["adaptive_fusion_enabled"] = workingConfig.enableAdaptiveFusion ? "1" : "0";
+    response.debugStats["no_anchor_threshold_relaxed"] = noAnchorThresholdRelaxed ? "1" : "0";
+    return counts;
+}
+
+struct StageTraceContext {
+    const SearchEngineConfig& workingConfig;
+    const QueryRouteDecision& routeDecision;
+    QueryIntent intent;
+    SearchEngineConfig::NavigationZoomLevel effectiveZoomLevel;
+    bool zoomLevelInferredFromIntent;
+    size_t userLimit;
+    size_t fusionCandidateLimit;
+    bool graphRerankApplied;
+    bool crossRerankApplied;
+    double rerankGuardScoreGap;
+    size_t semanticRescueTarget;
+    size_t semanticRescueFinalCount;
+    double semanticRescueRate;
+    const std::vector<ComponentResult>& allComponentResults;
+    const std::unordered_map<std::string, PreFusionDocSignal>& preFusionSignals;
+    const std::vector<std::string>& preFusionDocIds;
+    const std::vector<std::string>& postFusionAllDocIds;
+    const std::vector<SearchResult>& postFusionSnapshot;
+    const std::vector<SearchResult>& graphlessPostFusionSnapshot;
+    const std::vector<SearchResult>& postGraphSnapshot;
+    const FusionTelemetryCounts& fusionTelemetry;
+};
+
+void populateStageTraceDebugStats(const StageTraceContext& ctx, SearchResponse& response) {
+    const auto& workingConfig = ctx.workingConfig;
+    const size_t traceTopDefault =
+        std::max(ctx.userLimit, std::max(workingConfig.rerankTopK, workingConfig.graphRerankTopN));
+    const size_t traceTopCount =
+        envSizeTOrDefault("YAMS_SEARCH_STAGE_TRACE_TOP_N", traceTopDefault, 1, 10000);
+    const size_t componentTopDefault = std::min<size_t>(traceTopCount, 25);
+    const size_t componentTopCount =
+        std::min(traceTopCount, envSizeTOrDefault("YAMS_SEARCH_STAGE_TRACE_COMPONENT_TOP_N",
+                                                  componentTopDefault, 1, 10000));
+
+    const auto& graphlessBasis = ctx.graphlessPostFusionSnapshot.empty()
+                                     ? ctx.postFusionSnapshot
+                                     : ctx.graphlessPostFusionSnapshot;
+    const auto& postGraphBasis =
+        ctx.postGraphSnapshot.empty() ? ctx.postFusionSnapshot : ctx.postGraphSnapshot;
+
+    const std::vector<std::string> graphlessPostFusionAllDocIds =
+        collectRankedResultDocIds(graphlessBasis);
+    const std::vector<std::string> postGraphAllDocIds = collectRankedResultDocIds(postGraphBasis);
+    const std::vector<std::string> finalAllDocIds = collectRankedResultDocIds(response.results);
+
+    const std::vector<std::string> graphAddedPostFusionDocIds =
+        setDifferenceIds(ctx.postFusionAllDocIds, graphlessPostFusionAllDocIds);
+    const std::vector<std::string> graphDisplacedPostFusionDocIds =
+        setDifferenceIds(graphlessPostFusionAllDocIds, ctx.postFusionAllDocIds);
+
+    size_t strongVectorOnlyDocs = 0;
+    size_t strongVectorOnlyScoreEligibleDocs = 0;
+    size_t strongVectorOnlyRankEligibleDocs = 0;
+    size_t anchorAndVectorDocs = 0;
+    size_t anchorOnlyDocs = 0;
+    std::vector<std::pair<std::string, double>> vectorOnlyBelowDocs;
+    std::vector<std::pair<std::string, double>> vectorOnlyAboveDocs;
+
+    for (const auto& [docId, signal] : ctx.preFusionSignals) {
+        if (signal.hasAnchoring && signal.hasVector) {
+            anchorAndVectorDocs++;
+        } else if (signal.hasAnchoring && !signal.hasVector) {
+            anchorOnlyDocs++;
+        }
+
+        if (signal.hasVector && !signal.hasAnchoring) {
+            const bool scoreEligible =
+                workingConfig.enableStrongVectorOnlyRelief &&
+                signal.maxVectorRaw >= static_cast<double>(workingConfig.strongVectorOnlyMinScore);
+            const bool rankEligible = workingConfig.enableStrongVectorOnlyRelief &&
+                                      workingConfig.strongVectorOnlyTopRank > 0 &&
+                                      signal.bestVectorRank != std::numeric_limits<size_t>::max() &&
+                                      signal.bestVectorRank < workingConfig.strongVectorOnlyTopRank;
+            if (scoreEligible) {
+                strongVectorOnlyScoreEligibleDocs++;
+            }
+            if (rankEligible) {
+                strongVectorOnlyRankEligibleDocs++;
+            }
+            if (scoreEligible || rankEligible) {
+                strongVectorOnlyDocs++;
+            }
+
+            if (signal.maxVectorRaw < static_cast<double>(workingConfig.vectorOnlyThreshold)) {
+                vectorOnlyBelowDocs.emplace_back(docId, signal.maxVectorRaw);
+            } else {
+                vectorOnlyAboveDocs.emplace_back(docId, signal.maxVectorRaw);
+            }
+        }
+    }
+
+    auto byScoreDesc = [](const auto& a, const auto& b) {
+        if (a.second != b.second) {
+            return a.second > b.second;
+        }
+        return a.first < b.first;
+    };
+    std::sort(vectorOnlyBelowDocs.begin(), vectorOnlyBelowDocs.end(), byScoreDesc);
+    std::sort(vectorOnlyAboveDocs.begin(), vectorOnlyAboveDocs.end(), byScoreDesc);
+
+    std::vector<std::string> vectorOnlyBelowTop;
+    std::vector<std::string> vectorOnlyAboveTop;
+    vectorOnlyBelowTop.reserve(std::min(componentTopCount, vectorOnlyBelowDocs.size()));
+    vectorOnlyAboveTop.reserve(std::min(componentTopCount, vectorOnlyAboveDocs.size()));
+    for (size_t i = 0; i < std::min(componentTopCount, vectorOnlyBelowDocs.size()); ++i) {
+        vectorOnlyBelowTop.push_back(vectorOnlyBelowDocs[i].first);
+    }
+    for (size_t i = 0; i < std::min(componentTopCount, vectorOnlyAboveDocs.size()); ++i) {
+        vectorOnlyAboveTop.push_back(vectorOnlyAboveDocs[i].first);
+    }
+
+    const json componentSummary =
+        buildComponentHitSummaryJson(ctx.allComponentResults, componentTopCount);
+    const json fusionTopSummary = buildFusionTopSummaryJson(ctx.postFusionSnapshot, traceTopCount);
+    const json graphlessFusionTopSummary = buildFusionTopSummaryJson(graphlessBasis, traceTopCount);
+    const json graphTopSummary = buildFusionTopSummaryJson(postGraphBasis, traceTopCount);
+    const json finalTopSummary = buildFusionTopSummaryJson(response.results, traceTopCount);
+    const json graphDisplacementSummary = {
+        {"graph_added_post_fusion_count", graphAddedPostFusionDocIds.size()},
+        {"graph_displaced_post_fusion_count", graphDisplacedPostFusionDocIds.size()},
+        {"graph_added_post_fusion_doc_ids", graphAddedPostFusionDocIds},
+        {"graph_displaced_post_fusion_doc_ids", graphDisplacedPostFusionDocIds},
+    };
+    const json preFusionSignalSummary = {
+        {"vector_only_docs", ctx.fusionTelemetry.vectorOnlyDocs},
+        {"vector_only_below_threshold", ctx.fusionTelemetry.vectorOnlyBelowThreshold},
+        {"vector_only_above_threshold", ctx.fusionTelemetry.vectorOnlyAboveThreshold},
+        {"vector_only_near_miss_eligible", ctx.fusionTelemetry.vectorOnlyNearMissEligible},
+        {"anchor_and_vector_docs", anchorAndVectorDocs},
+        {"anchor_only_docs", anchorOnlyDocs},
+        {"vector_only_threshold", workingConfig.vectorOnlyThreshold},
+        {"vector_only_penalty", workingConfig.vectorOnlyPenalty},
+        {"strong_vector_only_relief_enabled", workingConfig.enableStrongVectorOnlyRelief},
+        {"strong_vector_only_min_score", workingConfig.strongVectorOnlyMinScore},
+        {"strong_vector_only_top_rank", workingConfig.strongVectorOnlyTopRank},
+        {"strong_vector_only_penalty", workingConfig.strongVectorOnlyPenalty},
+        {"strong_vector_only_docs", strongVectorOnlyDocs},
+        {"strong_vector_only_score_eligible_docs", strongVectorOnlyScoreEligibleDocs},
+        {"strong_vector_only_rank_eligible_docs", strongVectorOnlyRankEligibleDocs},
+        {"vector_only_near_miss_reserve", workingConfig.vectorOnlyNearMissReserve},
+        {"vector_only_near_miss_slack", workingConfig.vectorOnlyNearMissSlack},
+        {"vector_only_near_miss_penalty", workingConfig.vectorOnlyNearMissPenalty},
+        {"semantic_rescue_slots", workingConfig.semanticRescueSlots},
+        {"semantic_rescue_min_vector_score", workingConfig.semanticRescueMinVectorScore},
+        {"semantic_rescue_target", ctx.semanticRescueTarget},
+        {"semantic_rescue_final_count", ctx.semanticRescueFinalCount},
+        {"semantic_rescue_rate", ctx.semanticRescueRate},
+        {"weak_query_min_text_hits", workingConfig.weakQueryMinTextHits},
+        {"weak_query_min_top_text_score", workingConfig.weakQueryMinTopTextScore},
+        {"vector_only_below_top_doc_ids", vectorOnlyBelowTop},
+        {"vector_only_above_top_doc_ids", vectorOnlyAboveTop},
+    };
+
+    response.debugStats["trace_enabled"] = "1";
+    response.debugStats["trace_query_intent"] = queryIntentToString(ctx.intent);
+    response.debugStats["trace_query_intent_reason"] = ctx.routeDecision.intent.reason;
+    response.debugStats["trace_retrieval_mode"] =
+        queryRetrievalModeToString(ctx.routeDecision.retrievalMode.label);
+    response.debugStats["trace_retrieval_mode_reason"] = ctx.routeDecision.retrievalMode.reason;
+    response.debugStats["trace_query_community"] =
+        ctx.routeDecision.community.has_value()
+            ? queryCommunityToString(ctx.routeDecision.community->label)
+            : "none";
+    response.debugStats["trace_query_community_reason"] =
+        ctx.routeDecision.community.has_value() ? ctx.routeDecision.community->reason : "";
+    response.debugStats["trace_zoom_level"] =
+        SearchEngineConfig::navigationZoomLevelToString(ctx.effectiveZoomLevel);
+    response.debugStats["trace_zoom_source"] =
+        ctx.zoomLevelInferredFromIntent ? "intent_auto" : "configured";
+    response.debugStats["trace_user_limit"] = std::to_string(ctx.userLimit);
+    response.debugStats["trace_fusion_candidate_limit"] = std::to_string(ctx.fusionCandidateLimit);
+    response.debugStats["trace_top_window"] = std::to_string(traceTopCount);
+    response.debugStats["trace_top_window_default"] = std::to_string(traceTopDefault);
+    response.debugStats["trace_component_top_window"] = std::to_string(componentTopCount);
+    response.debugStats["trace_component_top_window_default"] = std::to_string(componentTopDefault);
+    response.debugStats["trace_graph_rerank_applied"] = ctx.graphRerankApplied ? "1" : "0";
+    response.debugStats["trace_cross_rerank_applied"] = ctx.crossRerankApplied ? "1" : "0";
+    response.debugStats["trace_rerank_guard_score_gap"] =
+        fmt::format("{:.6f}", ctx.rerankGuardScoreGap);
+
+    response.debugStats["trace_pre_fusion_unique_count"] =
+        std::to_string(ctx.preFusionDocIds.size());
+    response.debugStats["trace_post_fusion_count"] = std::to_string(ctx.postFusionAllDocIds.size());
+    response.debugStats["trace_post_graph_count"] = std::to_string(postGraphAllDocIds.size());
+    response.debugStats["trace_final_count"] = std::to_string(finalAllDocIds.size());
+    response.debugStats["trace_fusion_dropped_count"] =
+        std::to_string(ctx.fusionTelemetry.fusionDroppedDocIds.size());
+
+    response.debugStats["trace_pre_fusion_doc_ids"] = joinWithTab(ctx.preFusionDocIds);
+    response.debugStats["trace_post_fusion_doc_ids"] = joinWithTab(ctx.postFusionAllDocIds);
+    response.debugStats["trace_graphless_post_fusion_doc_ids"] =
+        joinWithTab(graphlessPostFusionAllDocIds);
+    response.debugStats["trace_post_graph_doc_ids"] = joinWithTab(postGraphAllDocIds);
+    response.debugStats["trace_final_doc_ids"] = joinWithTab(finalAllDocIds);
+    response.debugStats["trace_fusion_dropped_doc_ids"] =
+        joinWithTab(ctx.fusionTelemetry.fusionDroppedDocIds);
+    response.debugStats["trace_graph_added_post_fusion_doc_ids"] =
+        joinWithTab(graphAddedPostFusionDocIds);
+    response.debugStats["trace_graph_displaced_post_fusion_doc_ids"] =
+        joinWithTab(graphDisplacedPostFusionDocIds);
+
+    response.debugStats["trace_post_fusion_top_doc_ids"] =
+        joinWithTab(collectRankedResultDocIds(ctx.postFusionSnapshot, traceTopCount));
+    response.debugStats["trace_post_graph_top_doc_ids"] =
+        joinWithTab(collectRankedResultDocIds(postGraphBasis, traceTopCount));
+    response.debugStats["trace_final_top_doc_ids"] =
+        joinWithTab(collectRankedResultDocIds(response.results, traceTopCount));
+
+    response.debugStats["trace_component_hits_json"] = componentSummary.dump();
+    response.debugStats["trace_prefusion_signal_summary_json"] = preFusionSignalSummary.dump();
+    response.debugStats["trace_fusion_top_json"] = fusionTopSummary.dump();
+    response.debugStats["trace_graphless_fusion_top_json"] = graphlessFusionTopSummary.dump();
+    response.debugStats["trace_post_graph_top_json"] = graphTopSummary.dump();
+    response.debugStats["trace_final_top_json"] = finalTopSummary.dump();
+    response.debugStats["trace_graph_displacement_summary_json"] = graphDisplacementSummary.dump();
+}
+
+} // namespace
 
 // ============================================================================
 // SearchEngine::Impl
@@ -616,15 +1096,6 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
     std::vector<std::string> skipped;
     std::map<std::string, int64_t> componentTiming;
     const bool stageTraceEnabled = envFlagEnabled("YAMS_SEARCH_STAGE_TRACE");
-    size_t fusionDroppedDocCount = 0;
-    size_t anchoredPreFusionDocCount = 0;
-    size_t anchoredFusionDroppedDocCount = 0;
-    size_t topTextPreFusionDocCount = 0;
-    size_t topTextFusionDroppedDocCount = 0;
-    size_t vectorOnlyDocs = 0;
-    size_t vectorOnlyBelowThreshold = 0;
-    size_t vectorOnlyAboveThreshold = 0;
-    size_t vectorOnlyNearMissEligible = 0;
     bool relaxedVectorRetryEnabled = false;
     SearchEngineConfig workingConfig = config_;
     std::optional<SearchTuner::Snapshot> tunerSnapshot;
@@ -1112,135 +1583,8 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
     const std::size_t graphQueryConceptCount = rerankOutcome.graphQueryConceptCount;
     const auto& postGraphSnapshot = rerankOutcome.postGraphSnapshot;
 
-    if (rerankOutcome.graphRerankRan) {
-        componentTiming["graph_rerank"] = rerankOutcome.graphRerankTimeMicros;
-        switch (rerankOutcome.graphRerankStatus) {
-            case detail::RerankSubstageStatus::Applied:
-                contributing.push_back("graph_rerank");
-                traceCollector.markStageResult("graph_rerank", {},
-                                               rerankOutcome.graphRerankTimeMicros, true);
-                break;
-            case detail::RerankSubstageStatus::Skipped:
-                skipped.push_back("graph_rerank");
-                traceCollector.markStageSkipped("graph_rerank",
-                                                rerankOutcome.graphRerankSkipReason);
-                break;
-            case detail::RerankSubstageStatus::Failed:
-                failed.push_back("graph_rerank");
-                traceCollector.markStageFailure("graph_rerank");
-                break;
-            case detail::RerankSubstageStatus::NotRun:
-                break;
-        }
-        if (rerankOutcome.graphCommunityStatsRecorded) {
-            response.debugStats["graph_community_source"] = rerankOutcome.graphCommunitySourceUsed;
-            response.debugStats["graph_community_supported_docs"] =
-                std::to_string(rerankOutcome.graphCommunitySupportedDocs);
-            response.debugStats["graph_community_edge_count"] =
-                std::to_string(rerankOutcome.graphCommunityEdges);
-            response.debugStats["graph_community_largest_size"] =
-                std::to_string(rerankOutcome.graphLargestCommunity);
-            response.debugStats["graph_community_signal_mass"] =
-                fmt::format("{:.4f}", rerankOutcome.graphCommunitySignalMass);
-            response.debugStats["graph_community_boosted_docs"] =
-                std::to_string(rerankOutcome.graphCommunityBoostedDocs);
-            response.debugStats["graph_community_weight"] =
-                fmt::format("{:.4f}", rerankOutcome.graphCommunityWeight);
-        }
-        if (rerankOutcome.graphTraceJsonRecorded) {
-            response.debugStats["graph_explanations_json"] =
-                std::move(rerankOutcome.graphExplanationsJson);
-            response.debugStats["graph_doc_probe_json"] =
-                std::move(rerankOutcome.graphDocProbeJson);
-        }
-
-        // Diagnostic: log graph reranker activity periodically so we can trace
-        // whether the KG entities are producing useful signal at query time.
-        {
-            static std::atomic<uint64_t> grQueryCount{0};
-            const auto n = grQueryCount.fetch_add(1, std::memory_order_relaxed) + 1;
-            if ((n % 50) == 0 || n == 1) {
-                spdlog::info("[graph_rerank] n={} window={} matched={} applied={} concepts={} "
-                             "skipped={} failed={} budget_ms={} elapsed_us={}",
-                             n, rerankOutcome.graphRerankWindow, graphMatchedCandidates,
-                             graphRerankApplied ? 1 : 0, graphQueryConceptCount, skipped.size(),
-                             failed.size(), workingConfig.graphScoringBudgetMs,
-                             rerankOutcome.graphRerankTimeMicros);
-            }
-        }
-    }
-
-    if (rerankOutcome.lexicalRerankRan) {
-        const auto& lexical = rerankOutcome.lexicalRerankOutcome;
-        componentTiming["lexical_rerank"] = rerankOutcome.lexicalRerankTimeMicros;
-        response.debugStats["lexical_rerank_depth"] = std::to_string(lexical.depth);
-        response.debugStats["lexical_rerank_matched"] = std::to_string(lexical.matched);
-        response.debugStats["lexical_rerank_applied"] =
-            rerankOutcome.lexicalRerankApplied ? "1" : "0";
-        response.debugStats["lexical_rerank_us"] =
-            std::to_string(rerankOutcome.lexicalRerankTimeMicros);
-        response.debugStats["static_rerank_applied"] = lexical.semanticApplied ? "1" : "0";
-        response.debugStats["static_rerank_us"] = std::to_string(lexical.semanticMicros);
-        response.debugStats["lexical_rerank_bm25_us"] = std::to_string(lexical.lexicalMicros);
-        if (!lexical.semanticError.empty()) {
-            response.debugStats["static_rerank_error"] = lexical.semanticError;
-        }
-        if (!lexical.skipReason.empty()) {
-            response.debugStats["lexical_rerank_skip_reason"] = lexical.skipReason;
-        }
-        if (lexical.status == detail::LexicalRerankOutcome::Status::Failed) {
-            response.debugStats["lexical_rerank_error"] = lexical.errorMessage;
-        }
-    }
-
-    if (rerankOutcome.crossRerankRan) {
-        const auto& cross = rerankOutcome.crossRerankOutcome;
-        response.debugStats["cross_rerank_configured"] = "1";
-        response.debugStats["cross_rerank_available"] =
-            rerankOutcome.crossRerankAvailable ? "1" : "0";
-        response.debugStats["cross_rerank_window"] =
-            std::to_string(rerankOutcome.crossRerankWindow);
-        response.debugStats["cross_rerank_snippet_max_chars"] =
-            std::to_string(workingConfig.rerankSnippetMaxChars);
-        response.debugStats["cross_rerank_scoring_mode"] = rerankOutcome.crossRerankScoringMode;
-        response.debugStats["cross_rerank_simeon_outer_maxsim"] =
-            rerankOutcome.crossRerankSimeonOuterMaxSim ? "1" : "0";
-        componentTiming["cross_rerank"] = rerankOutcome.crossRerankTimeMicros;
-        if (cross.attempted) {
-            traceCollector.markStageAttempted("cross_rerank");
-        }
-        if (!cross.errorMessage.empty()) {
-            response.debugStats["cross_rerank_error"] = cross.errorMessage;
-        }
-        switch (cross.status) {
-            case detail::CrossRerankOutcome::Status::Skipped:
-                response.debugStats["cross_rerank_skip_reason"] = cross.skipReason;
-                skipped.push_back("cross_rerank");
-                traceCollector.markStageSkipped("cross_rerank", cross.skipReason);
-                break;
-            case detail::CrossRerankOutcome::Status::Failed:
-                failed.push_back("cross_rerank");
-                traceCollector.markStageFailure("cross_rerank",
-                                                rerankOutcome.crossRerankTimeMicros);
-                break;
-            case detail::CrossRerankOutcome::Status::Applied:
-                contributing.push_back("cross_rerank");
-                response.debugStats["cross_rerank_skip_reason"] = "";
-                response.debugStats["cross_rerank_blend_weight"] =
-                    fmt::format("{:.3f}", cross.blendWeight);
-                response.debugStats["cross_rerank_replace_scores"] =
-                    cross.replaceScores ? "1" : "0";
-                response.debugStats["cross_rerank_score_gap"] =
-                    fmt::format("{:.6f}", cross.scoreGap);
-                traceCollector.markStageResult("cross_rerank", cross.components,
-                                               rerankOutcome.crossRerankTimeMicros, true);
-                break;
-        }
-    } else {
-        response.debugStats["cross_rerank_configured"] = "0";
-        response.debugStats["cross_rerank_available"] =
-            rerankOutcome.crossRerankAvailable ? "1" : "0";
-    }
+    publishRerankOutcomeDebugStats(rerankOutcome, workingConfig, response, componentTiming,
+                                   contributing, skipped, failed, traceCollector);
 
     const size_t compactRerankWindow = 0;
     if (effectiveVectorMaxResults == 0) {
@@ -1369,23 +1713,6 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
         return docIdForResult(a) < docIdForResult(b);
     };
 
-    const auto buriedSemanticRescueBetter = [&semanticRescueSignalForResult, &docIdForResult](
-                                                const SearchResult& a, const SearchResult& b) {
-        const auto* signalA = semanticRescueSignalForResult(a);
-        const auto* signalB = semanticRescueSignalForResult(b);
-        const double rawVectorA = signalA != nullptr ? signalA->maxVectorRaw : 0.0;
-        const double rawVectorB = signalB != nullptr ? signalB->maxVectorRaw : 0.0;
-        if (rawVectorA != rawVectorB) {
-            return rawVectorA > rawVectorB;
-        }
-
-        if (a.score != b.score) {
-            return a.score > b.score;
-        }
-
-        return docIdForResult(a) < docIdForResult(b);
-    };
-
     const auto evidenceRescueScore = [&lexicalAnchorScore](const SearchResult& result) {
         const double lexical = lexicalAnchorScore(result);
         const double vector = result.vectorScore.value_or(0.0);
@@ -1435,7 +1762,7 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
         applySearchTopKLimit(response.results, workingConfig, userLimit, buriedVectorRankThreshold,
                              finalLexicalAwareLess, isFinalSemanticRescueCandidate,
                              finalSemanticRescueBetter, isBuriedFinalSemanticRescueCandidate,
-                             buriedSemanticRescueBetter, isFinalEvidenceRescueCandidate,
+                             finalSemanticRescueBetter, isFinalEvidenceRescueCandidate,
                              finalEvidenceRescueBetter, evidenceRescueScore, docIdForResult);
     const auto& semanticRescuePromotedDocIds = topKOutcome.semanticRescuePromotedDocIds;
     const auto& semanticRescueDisplacedDocIds = topKOutcome.semanticRescueDisplacedDocIds;
@@ -1694,37 +2021,7 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
             workingConfig.semanticRescueMinVectorScore);
     }
 
-    if (!response.results.empty()) {
-        std::unordered_map<std::string_view, size_t> extCounts;
-        for (const auto& r : response.results) {
-            std::string_view path = r.document.filePath;
-            auto pos = path.rfind('.');
-            std::string_view ext = (pos != std::string_view::npos) ? path.substr(pos) : "no ext";
-            extCounts[ext]++;
-        }
-
-        std::vector<std::pair<std::string, size_t>> sortedExts;
-        sortedExts.reserve(extCounts.size());
-        for (auto& kv : extCounts) {
-            sortedExts.emplace_back(std::string(kv.first), kv.second);
-        }
-        std::sort(sortedExts.begin(), sortedExts.end(),
-                  [](const auto& a, const auto& b) { return a.second > b.second; });
-
-        constexpr size_t kMaxFacetValues = 10;
-        SearchFacet facet;
-        facet.name = "extension";
-        facet.displayName = "File Type";
-        for (size_t i = 0; i < std::min(sortedExts.size(), kMaxFacetValues); ++i) {
-            SearchFacet::FacetValue fv;
-            fv.value = sortedExts[i].first;
-            fv.display = sortedExts[i].first;
-            fv.count = sortedExts[i].second;
-            facet.values.push_back(std::move(fv));
-        }
-        facet.totalValues = sortedExts.size();
-        response.facets.push_back(std::move(facet));
-    }
+    populateExtensionFacet(response);
 
     SearchObservability observability{
         .timedOutComponents = std::move(timedOut),
@@ -1741,274 +2038,36 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
     };
     observability.applyComponentStatus(response);
 
-    const std::vector<std::string> fusionDroppedDocIds =
-        setDifferenceIds(preFusionDocIds, postFusionAllDocIds);
-    fusionDroppedDocCount = fusionDroppedDocIds.size();
-
-    std::unordered_set<std::string> fusionDroppedSet;
-    fusionDroppedSet.reserve(fusionDroppedDocIds.size());
-    for (const auto& docId : fusionDroppedDocIds) {
-        fusionDroppedSet.insert(docId);
-    }
-
-    const size_t lexicalFloorTopNForTelemetry =
-        workingConfig.lexicalFloorTopN == 0 ? size_t{12} : workingConfig.lexicalFloorTopN;
-    const bool nearMissReserveEnabled = workingConfig.vectorOnlyNearMissReserve > 0;
-    const double nearMissSlack =
-        std::clamp(static_cast<double>(workingConfig.vectorOnlyNearMissSlack), 0.0, 1.0);
-    for (const auto& [docId, signal] : preFusionSignals) {
-        if (signal.hasAnchoring) {
-            anchoredPreFusionDocCount++;
-            if (fusionDroppedSet.contains(docId)) {
-                anchoredFusionDroppedDocCount++;
-            }
-        }
-
-        if (signal.hasAnchoring) {
-            if (signal.bestTextRank != std::numeric_limits<size_t>::max() &&
-                signal.bestTextRank < lexicalFloorTopNForTelemetry) {
-                topTextPreFusionDocCount++;
-                if (fusionDroppedSet.contains(docId)) {
-                    topTextFusionDroppedDocCount++;
-                }
-            }
-        }
-
-        if (signal.hasVector && !signal.hasAnchoring) {
-            vectorOnlyDocs++;
-            if (signal.maxVectorRaw < static_cast<double>(workingConfig.vectorOnlyThreshold)) {
-                vectorOnlyBelowThreshold++;
-                if (nearMissReserveEnabled &&
-                    signal.maxVectorRaw + nearMissSlack >=
-                        static_cast<double>(workingConfig.vectorOnlyThreshold)) {
-                    vectorOnlyNearMissEligible++;
-                }
-            } else {
-                vectorOnlyAboveThreshold++;
-            }
-        }
-    }
-
-    const auto rateString = [](size_t part, size_t total) {
-        const double rate =
-            total == 0 ? 0.0 : static_cast<double>(part) / static_cast<double>(total);
-        return fmt::format("{:.6f}", rate);
-    };
-    response.debugStats["fusion_pre_fusion_unique_count"] = std::to_string(preFusionDocIds.size());
-    response.debugStats["fusion_post_fusion_count"] = std::to_string(postFusionAllDocIds.size());
-    response.debugStats["fusion_dropped_count"] = std::to_string(fusionDroppedDocCount);
-    response.debugStats["fusion_dropped_rate"] =
-        rateString(fusionDroppedDocCount, preFusionDocIds.size());
-    response.debugStats["anchored_pre_fusion_count"] = std::to_string(anchoredPreFusionDocCount);
-    response.debugStats["anchored_fusion_dropped_count"] =
-        std::to_string(anchoredFusionDroppedDocCount);
-    response.debugStats["anchored_fusion_dropped_rate"] =
-        rateString(anchoredFusionDroppedDocCount, anchoredPreFusionDocCount);
-    response.debugStats["top_text_pre_fusion_count"] = std::to_string(topTextPreFusionDocCount);
-    response.debugStats["top_text_fusion_dropped_count"] =
-        std::to_string(topTextFusionDroppedDocCount);
-    response.debugStats["top_text_fusion_dropped_rate"] =
-        rateString(topTextFusionDroppedDocCount, topTextPreFusionDocCount);
-    response.debugStats["vector_only_docs"] = std::to_string(vectorOnlyDocs);
-    response.debugStats["vector_only_below_threshold"] = std::to_string(vectorOnlyBelowThreshold);
-    response.debugStats["vector_only_above_threshold"] = std::to_string(vectorOnlyAboveThreshold);
-    response.debugStats["vector_only_near_miss_eligible"] =
-        std::to_string(vectorOnlyNearMissEligible);
-    response.debugStats["adaptive_fusion_enabled"] = workingConfig.enableAdaptiveFusion ? "1" : "0";
-    response.debugStats["no_anchor_threshold_relaxed"] = noAnchorThresholdRelaxed ? "1" : "0";
+    const FusionTelemetryCounts fusionTelemetry =
+        recordFusionTelemetryAndStats(preFusionDocIds, postFusionAllDocIds, preFusionSignals,
+                                      workingConfig, noAnchorThresholdRelaxed, response);
 
     if (stageTraceEnabled) {
-        const size_t traceTopDefault =
-            std::max(userLimit, std::max(workingConfig.rerankTopK, workingConfig.graphRerankTopN));
-        const size_t traceTopCount =
-            envSizeTOrDefault("YAMS_SEARCH_STAGE_TRACE_TOP_N", traceTopDefault, 1, 10000);
-        const size_t componentTopDefault = std::min<size_t>(traceTopCount, 25);
-        const size_t componentTopCount =
-            std::min(traceTopCount, envSizeTOrDefault("YAMS_SEARCH_STAGE_TRACE_COMPONENT_TOP_N",
-                                                      componentTopDefault, 1, 10000));
-
-        const std::vector<std::string> graphlessPostFusionAllDocIds = collectRankedResultDocIds(
-            graphlessPostFusionSnapshot.empty() ? postFusionSnapshot : graphlessPostFusionSnapshot);
-        const std::vector<std::string> postGraphAllDocIds = collectRankedResultDocIds(
-            postGraphSnapshot.empty() ? postFusionSnapshot : postGraphSnapshot);
-        const std::vector<std::string> finalAllDocIds = collectRankedResultDocIds(response.results);
-
-        const std::vector<std::string> graphAddedPostFusionDocIds =
-            setDifferenceIds(postFusionAllDocIds, graphlessPostFusionAllDocIds);
-        const std::vector<std::string> graphDisplacedPostFusionDocIds =
-            setDifferenceIds(graphlessPostFusionAllDocIds, postFusionAllDocIds);
-
-        size_t strongVectorOnlyDocs = 0;
-        size_t strongVectorOnlyScoreEligibleDocs = 0;
-        size_t strongVectorOnlyRankEligibleDocs = 0;
-        size_t anchorAndVectorDocs = 0;
-        size_t anchorOnlyDocs = 0;
-        std::vector<std::pair<std::string, double>> vectorOnlyBelowDocs;
-        std::vector<std::pair<std::string, double>> vectorOnlyAboveDocs;
-
-        for (const auto& [docId, signal] : preFusionSignals) {
-            if (signal.hasAnchoring && signal.hasVector) {
-                anchorAndVectorDocs++;
-            } else if (signal.hasAnchoring && !signal.hasVector) {
-                anchorOnlyDocs++;
-            }
-
-            if (signal.hasVector && !signal.hasAnchoring) {
-                const bool scoreEligible =
-                    workingConfig.enableStrongVectorOnlyRelief &&
-                    signal.maxVectorRaw >=
-                        static_cast<double>(workingConfig.strongVectorOnlyMinScore);
-                const bool rankEligible =
-                    workingConfig.enableStrongVectorOnlyRelief &&
-                    workingConfig.strongVectorOnlyTopRank > 0 &&
-                    signal.bestVectorRank != std::numeric_limits<size_t>::max() &&
-                    signal.bestVectorRank < workingConfig.strongVectorOnlyTopRank;
-                if (scoreEligible) {
-                    strongVectorOnlyScoreEligibleDocs++;
-                }
-                if (rankEligible) {
-                    strongVectorOnlyRankEligibleDocs++;
-                }
-                if (scoreEligible || rankEligible) {
-                    strongVectorOnlyDocs++;
-                }
-
-                if (signal.maxVectorRaw < static_cast<double>(workingConfig.vectorOnlyThreshold)) {
-                    vectorOnlyBelowDocs.emplace_back(docId, signal.maxVectorRaw);
-                } else {
-                    vectorOnlyAboveDocs.emplace_back(docId, signal.maxVectorRaw);
-                }
-            }
-        }
-
-        auto byScoreDesc = [](const auto& a, const auto& b) {
-            if (a.second != b.second) {
-                return a.second > b.second;
-            }
-            return a.first < b.first;
-        };
-        std::sort(vectorOnlyBelowDocs.begin(), vectorOnlyBelowDocs.end(), byScoreDesc);
-        std::sort(vectorOnlyAboveDocs.begin(), vectorOnlyAboveDocs.end(), byScoreDesc);
-
-        std::vector<std::string> vectorOnlyBelowTop;
-        std::vector<std::string> vectorOnlyAboveTop;
-        vectorOnlyBelowTop.reserve(std::min(componentTopCount, vectorOnlyBelowDocs.size()));
-        vectorOnlyAboveTop.reserve(std::min(componentTopCount, vectorOnlyAboveDocs.size()));
-        for (size_t i = 0; i < std::min(componentTopCount, vectorOnlyBelowDocs.size()); ++i) {
-            vectorOnlyBelowTop.push_back(vectorOnlyBelowDocs[i].first);
-        }
-        for (size_t i = 0; i < std::min(componentTopCount, vectorOnlyAboveDocs.size()); ++i) {
-            vectorOnlyAboveTop.push_back(vectorOnlyAboveDocs[i].first);
-        }
-
-        const json componentSummary =
-            buildComponentHitSummaryJson(allComponentResults, componentTopCount);
-        const json fusionTopSummary = buildFusionTopSummaryJson(postFusionSnapshot, traceTopCount);
-        const json graphlessFusionTopSummary = buildFusionTopSummaryJson(
-            graphlessPostFusionSnapshot.empty() ? postFusionSnapshot : graphlessPostFusionSnapshot,
-            traceTopCount);
-        const json graphTopSummary = buildFusionTopSummaryJson(
-            postGraphSnapshot.empty() ? postFusionSnapshot : postGraphSnapshot, traceTopCount);
-        const json finalTopSummary = buildFusionTopSummaryJson(response.results, traceTopCount);
-        const json graphDisplacementSummary = {
-            {"graph_added_post_fusion_count", graphAddedPostFusionDocIds.size()},
-            {"graph_displaced_post_fusion_count", graphDisplacedPostFusionDocIds.size()},
-            {"graph_added_post_fusion_doc_ids", graphAddedPostFusionDocIds},
-            {"graph_displaced_post_fusion_doc_ids", graphDisplacedPostFusionDocIds},
-        };
-        const json preFusionSignalSummary = {
-            {"vector_only_docs", vectorOnlyDocs},
-            {"vector_only_below_threshold", vectorOnlyBelowThreshold},
-            {"vector_only_above_threshold", vectorOnlyAboveThreshold},
-            {"vector_only_near_miss_eligible", vectorOnlyNearMissEligible},
-            {"anchor_and_vector_docs", anchorAndVectorDocs},
-            {"anchor_only_docs", anchorOnlyDocs},
-            {"vector_only_threshold", workingConfig.vectorOnlyThreshold},
-            {"vector_only_penalty", workingConfig.vectorOnlyPenalty},
-            {"strong_vector_only_relief_enabled", workingConfig.enableStrongVectorOnlyRelief},
-            {"strong_vector_only_min_score", workingConfig.strongVectorOnlyMinScore},
-            {"strong_vector_only_top_rank", workingConfig.strongVectorOnlyTopRank},
-            {"strong_vector_only_penalty", workingConfig.strongVectorOnlyPenalty},
-            {"strong_vector_only_docs", strongVectorOnlyDocs},
-            {"strong_vector_only_score_eligible_docs", strongVectorOnlyScoreEligibleDocs},
-            {"strong_vector_only_rank_eligible_docs", strongVectorOnlyRankEligibleDocs},
-            {"vector_only_near_miss_reserve", workingConfig.vectorOnlyNearMissReserve},
-            {"vector_only_near_miss_slack", workingConfig.vectorOnlyNearMissSlack},
-            {"vector_only_near_miss_penalty", workingConfig.vectorOnlyNearMissPenalty},
-            {"semantic_rescue_slots", workingConfig.semanticRescueSlots},
-            {"semantic_rescue_min_vector_score", workingConfig.semanticRescueMinVectorScore},
-            {"semantic_rescue_target", semanticRescueTarget},
-            {"semantic_rescue_final_count", semanticRescueFinalCount},
-            {"semantic_rescue_rate", semanticRescueRate},
-            {"weak_query_min_text_hits", workingConfig.weakQueryMinTextHits},
-            {"weak_query_min_top_text_score", workingConfig.weakQueryMinTopTextScore},
-            {"vector_only_below_top_doc_ids", vectorOnlyBelowTop},
-            {"vector_only_above_top_doc_ids", vectorOnlyAboveTop},
-        };
-
-        response.debugStats["trace_enabled"] = "1";
-        response.debugStats["trace_query_intent"] = queryIntentToString(intent);
-        response.debugStats["trace_query_intent_reason"] = routeDecision.intent.reason;
-        response.debugStats["trace_retrieval_mode"] =
-            queryRetrievalModeToString(routeDecision.retrievalMode.label);
-        response.debugStats["trace_retrieval_mode_reason"] = routeDecision.retrievalMode.reason;
-        response.debugStats["trace_query_community"] =
-            routeDecision.community.has_value()
-                ? queryCommunityToString(routeDecision.community->label)
-                : "none";
-        response.debugStats["trace_query_community_reason"] =
-            routeDecision.community.has_value() ? routeDecision.community->reason : "";
-        response.debugStats["trace_zoom_level"] =
-            SearchEngineConfig::navigationZoomLevelToString(effectiveZoomLevel);
-        response.debugStats["trace_zoom_source"] =
-            zoomLevelInferredFromIntent ? "intent_auto" : "configured";
-        response.debugStats["trace_user_limit"] = std::to_string(userLimit);
-        response.debugStats["trace_fusion_candidate_limit"] = std::to_string(fusionCandidateLimit);
-        response.debugStats["trace_top_window"] = std::to_string(traceTopCount);
-        response.debugStats["trace_top_window_default"] = std::to_string(traceTopDefault);
-        response.debugStats["trace_component_top_window"] = std::to_string(componentTopCount);
-        response.debugStats["trace_component_top_window_default"] =
-            std::to_string(componentTopDefault);
-        response.debugStats["trace_graph_rerank_applied"] = graphRerankApplied ? "1" : "0";
-        response.debugStats["trace_cross_rerank_applied"] = crossRerankApplied ? "1" : "0";
-        response.debugStats["trace_rerank_guard_score_gap"] =
-            fmt::format("{:.6f}", rerankGuardScoreGap);
-
-        response.debugStats["trace_pre_fusion_unique_count"] =
-            std::to_string(preFusionDocIds.size());
-        response.debugStats["trace_post_fusion_count"] = std::to_string(postFusionAllDocIds.size());
-        response.debugStats["trace_post_graph_count"] = std::to_string(postGraphAllDocIds.size());
-        response.debugStats["trace_final_count"] = std::to_string(finalAllDocIds.size());
-        response.debugStats["trace_fusion_dropped_count"] =
-            std::to_string(fusionDroppedDocIds.size());
-
-        response.debugStats["trace_pre_fusion_doc_ids"] = joinWithTab(preFusionDocIds);
-        response.debugStats["trace_post_fusion_doc_ids"] = joinWithTab(postFusionAllDocIds);
-        response.debugStats["trace_graphless_post_fusion_doc_ids"] =
-            joinWithTab(graphlessPostFusionAllDocIds);
-        response.debugStats["trace_post_graph_doc_ids"] = joinWithTab(postGraphAllDocIds);
-        response.debugStats["trace_final_doc_ids"] = joinWithTab(finalAllDocIds);
-        response.debugStats["trace_fusion_dropped_doc_ids"] = joinWithTab(fusionDroppedDocIds);
-        response.debugStats["trace_graph_added_post_fusion_doc_ids"] =
-            joinWithTab(graphAddedPostFusionDocIds);
-        response.debugStats["trace_graph_displaced_post_fusion_doc_ids"] =
-            joinWithTab(graphDisplacedPostFusionDocIds);
-
-        response.debugStats["trace_post_fusion_top_doc_ids"] =
-            joinWithTab(collectRankedResultDocIds(postFusionSnapshot, traceTopCount));
-        response.debugStats["trace_post_graph_top_doc_ids"] = joinWithTab(collectRankedResultDocIds(
-            postGraphSnapshot.empty() ? postFusionSnapshot : postGraphSnapshot, traceTopCount));
-        response.debugStats["trace_final_top_doc_ids"] =
-            joinWithTab(collectRankedResultDocIds(response.results, traceTopCount));
-
-        response.debugStats["trace_component_hits_json"] = componentSummary.dump();
-        response.debugStats["trace_prefusion_signal_summary_json"] = preFusionSignalSummary.dump();
-        response.debugStats["trace_fusion_top_json"] = fusionTopSummary.dump();
-        response.debugStats["trace_graphless_fusion_top_json"] = graphlessFusionTopSummary.dump();
-        response.debugStats["trace_post_graph_top_json"] = graphTopSummary.dump();
-        response.debugStats["trace_final_top_json"] = finalTopSummary.dump();
-        response.debugStats["trace_graph_displacement_summary_json"] =
-            graphDisplacementSummary.dump();
+        populateStageTraceDebugStats(
+            StageTraceContext{
+                .workingConfig = workingConfig,
+                .routeDecision = routeDecision,
+                .intent = intent,
+                .effectiveZoomLevel = effectiveZoomLevel,
+                .zoomLevelInferredFromIntent = zoomLevelInferredFromIntent,
+                .userLimit = userLimit,
+                .fusionCandidateLimit = fusionCandidateLimit,
+                .graphRerankApplied = graphRerankApplied,
+                .crossRerankApplied = crossRerankApplied,
+                .rerankGuardScoreGap = rerankGuardScoreGap,
+                .semanticRescueTarget = semanticRescueTarget,
+                .semanticRescueFinalCount = semanticRescueFinalCount,
+                .semanticRescueRate = semanticRescueRate,
+                .allComponentResults = allComponentResults,
+                .preFusionSignals = preFusionSignals,
+                .preFusionDocIds = preFusionDocIds,
+                .postFusionAllDocIds = postFusionAllDocIds,
+                .postFusionSnapshot = postFusionSnapshot,
+                .graphlessPostFusionSnapshot = graphlessPostFusionSnapshot,
+                .postGraphSnapshot = postGraphSnapshot,
+                .fusionTelemetry = fusionTelemetry,
+            },
+            response);
     }
 
     if (stageTraceEnabled) {
@@ -2026,15 +2085,15 @@ Result<SearchResponse> SearchEngine::Impl::searchInternal(const std::string& que
         telemetry.topWindow = std::max<size_t>(userLimit, size_t{25});
         telemetry.preFusionUniqueDocCount = preFusionDocIds.size();
         telemetry.postFusionDocCount = postFusionAllDocIds.size();
-        telemetry.fusionDroppedDocCount = fusionDroppedDocCount;
-        telemetry.anchoredPreFusionDocCount = anchoredPreFusionDocCount;
-        telemetry.anchoredFusionDroppedDocCount = anchoredFusionDroppedDocCount;
-        telemetry.topTextPreFusionDocCount = topTextPreFusionDocCount;
-        telemetry.topTextFusionDroppedDocCount = topTextFusionDroppedDocCount;
-        telemetry.vectorOnlyDocCount = vectorOnlyDocs;
-        telemetry.vectorOnlyBelowThresholdCount = vectorOnlyBelowThreshold;
-        telemetry.vectorOnlyAboveThresholdCount = vectorOnlyAboveThreshold;
-        telemetry.vectorOnlyNearMissEligibleCount = vectorOnlyNearMissEligible;
+        telemetry.fusionDroppedDocCount = fusionTelemetry.fusionDroppedDocCount;
+        telemetry.anchoredPreFusionDocCount = fusionTelemetry.anchoredPreFusionDocCount;
+        telemetry.anchoredFusionDroppedDocCount = fusionTelemetry.anchoredFusionDroppedDocCount;
+        telemetry.topTextPreFusionDocCount = fusionTelemetry.topTextPreFusionDocCount;
+        telemetry.topTextFusionDroppedDocCount = fusionTelemetry.topTextFusionDroppedDocCount;
+        telemetry.vectorOnlyDocCount = fusionTelemetry.vectorOnlyDocs;
+        telemetry.vectorOnlyBelowThresholdCount = fusionTelemetry.vectorOnlyBelowThreshold;
+        telemetry.vectorOnlyAboveThresholdCount = fusionTelemetry.vectorOnlyAboveThreshold;
+        telemetry.vectorOnlyNearMissEligibleCount = fusionTelemetry.vectorOnlyNearMissEligible;
         telemetry.semanticRescueTarget = semanticRescueTarget;
         telemetry.semanticRescueFinalCount = semanticRescueFinalCount;
         telemetry.adaptiveFusionEnabled = workingConfig.enableAdaptiveFusion;
