@@ -262,6 +262,16 @@ public:
         const VersionVector& peerVersion, std::size_t maxDeltas = 128,
         std::uint64_t maxWriterCounter = std::numeric_limits<std::uint64_t>::max());
 
+    /// Export durable operations from all non-quarantined writers (both local and
+    /// third-party origins) whose `(origin, counter)` exceeds `peerVersion[origin]`,
+    /// ordered causally so dependencies precede dependents while preserving each
+    /// original writer's Ed25519 signature without re-signing.
+    /// When `maxWriterCounters` is non-empty, each writer's export is capped at its
+    /// entry in `maxWriterCounters` (writers absent from the map are skipped).
+    Result<MemoryDeltaBatch>
+    exportAllDeltasAfter(const VersionVector& peerVersion, std::size_t maxDeltas = 128,
+                         const std::map<NodeId, std::uint64_t>& maxWriterCounters = {});
+
     /// Export the complete winner set at an exact handshake-frozen frontier. This is used only
     /// for bounded authenticated zero-state bootstrap; normal replication remains writer-local.
     Result<ColdBootstrapSnapshot> exportColdBootstrap(const ReplicationState& frozen,
@@ -434,6 +444,16 @@ public:
     }
 #endif
 
+    /// Canonical object-store key and envelope serialization helpers shared by
+    /// transport bridges (such as MailboxBridge) to avoid format drift.
+    static std::string blobKey(std::string_view hash);
+    static std::string indexKey(std::string_view logicalKey, std::string_view hash);
+    static std::string logicalKeyFromIndexKey(std::string_view key);
+    static std::string recordHashFromIndexKey(std::string_view key);
+    static std::string hashContent(std::span<const std::byte> content);
+    static std::vector<std::byte> serialize(const MemoryIndexRecord& record);
+    static Result<MemoryIndexRecord> deserialize(std::span<const std::byte> bytes);
+
     Result<std::vector<std::byte>> read(std::string_view logicalKey);
     /// Read the last complete generation on demand without starting a new sweep.
     Result<std::vector<std::byte>> readCommitted(std::string_view logicalKey);
@@ -498,6 +518,14 @@ private:
 
     Result<std::optional<MemoryDelta>> loadLocalDelta(const std::string& key,
                                                       const VersionVector& peerVersion);
+
+    Result<std::optional<MemoryDelta>> loadWriterDelta(const std::string& key,
+                                                       std::string_view expectedOrigin,
+                                                       const VersionVector& peerVersion);
+
+    Result<std::optional<MemoryIndexRecord>> loadWriterRecord(const std::string& key,
+                                                              std::string_view expectedOrigin,
+                                                              const VersionVector& peerVersion);
 
     struct ValidatedDelta {
         // pi-lens-ignore: no-bit-fields
@@ -622,14 +650,6 @@ private:
 
     static std::string acknowledgementKey(std::string_view operationId, std::string_view peerId);
 
-    static std::string blobKey(std::string_view hash);
-
-    static std::string indexKey(std::string_view logicalKey, std::string_view hash);
-
-    static std::string logicalKeyFromIndexKey(std::string_view key);
-
-    static std::string recordHashFromIndexKey(std::string_view key);
-
     std::string historyScopeHash(std::string_view writerId) const;
 
     static std::string paddedCounter(std::uint64_t counter);
@@ -709,12 +729,6 @@ private:
     void removeQuarantinedWinners();
 
     void pruneUnreferencedCachedBlobs();
-
-    static std::string hashContent(std::span<const std::byte> content);
-
-    static std::vector<std::byte> serialize(const MemoryIndexRecord& record);
-
-    static Result<MemoryIndexRecord> deserialize(std::span<const std::byte> bytes);
 
     void quarantine(std::string_view key, std::string_view reason);
 

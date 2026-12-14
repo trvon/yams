@@ -1840,6 +1840,24 @@ if catch2_dep.found()
     install: false,
   )
 
+  catch2_mailbox_bridge_exe = executable('catch2_mailbox_bridge',
+    files('unit/memory_sync/mailbox_bridge_catch2_test.cpp'),
+    include_directories: incs,
+    dependencies: [
+      catch2_dep,
+      catch2_main_dep,
+      dependency('nlohmann_json'),
+      dependency('OpenSSL'),
+      dependency('yams_storage_engine'),
+      dependency('yams_crypto'),
+      dependency('yams_memory_sync'),
+      dependency('yams_core'),
+    ],
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
   catch2_content_blob_sync_exe = executable('catch2_content_blob_sync',
     files('unit/memory_sync/content_blob_sync_catch2_test.cpp'),
     include_directories: incs,
@@ -3838,6 +3856,12 @@ if catch2_dep.found()
   )
 
   test('memory_sync', catch2_memory_sync_exe,
+    suite: ['catch2', 'unit', 'memory-sync'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 60
+  )
+
+  test('mailbox_bridge', catch2_mailbox_bridge_exe,
     suite: ['catch2', 'unit', 'memory-sync'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 60
