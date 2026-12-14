@@ -6,8 +6,8 @@
 #include <yams/storage/storage_backend.h>
 #include <yams/storage/storage_backend_engine_adapter.h>
 
-#include <curl/curl.h>
 #include <nlohmann/json.hpp>
+#include <curl/curl.h>
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -338,7 +338,15 @@ std::string getOrDefault(const std::map<std::string, std::string>& cfg, const st
 } // namespace
 
 std::size_t testingWriteResponse(char* ptr, std::size_t size, std::size_t nmemb, void* userdata) {
-    return writeResponse(ptr, size, nmemb, userdata);
+    if (!userdata) {
+        return writeResponse(ptr, size, nmemb, nullptr);
+    }
+    auto* out = static_cast<std::string*>(userdata);
+    CloudflareResponseBuffer buf;
+    buf.body = std::move(*out);
+    const std::size_t written = writeResponse(ptr, size, nmemb, &buf);
+    *out = std::move(buf.body);
+    return written;
 }
 
 Result<std::string> loadCloudflareApiTokenFromKeychain(std::string_view accountIdView) {

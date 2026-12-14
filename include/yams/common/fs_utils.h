@@ -565,6 +565,29 @@ namespace detail {
 #endif
 }
 
+/// Atomically replace `destPath` with `srcPath`, replacing an existing destination on both
+/// POSIX and Windows (unlike `std::filesystem::rename` which fails on existing destinations
+/// on Windows).
+[[nodiscard]] inline Result<void> atomicReplaceFile(const std::filesystem::path& srcPath,
+                                                    const std::filesystem::path& destPath) {
+#ifdef _WIN32
+    if (!::MoveFileExW(srcPath.wstring().c_str(), destPath.wstring().c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return Error{ErrorCode::IOError,
+                     "MoveFileExW() failed (win32 error " +
+                         std::to_string(static_cast<unsigned long>(::GetLastError())) + ")"};
+    }
+    return {};
+#else
+    std::error_code renameEc;
+    std::filesystem::rename(srcPath, destPath, renameEc);
+    if (renameEc) {
+        return Error{ErrorCode::IOError, "rename() failed: " + renameEc.message()};
+    }
+    return {};
+#endif
+}
+
 [[nodiscard]] inline Result<void> atomicWriteFile(const std::filesystem::path& destPath,
                                                   std::string_view text,
                                                   AtomicWriteOptions opts = {}) {

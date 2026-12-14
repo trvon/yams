@@ -846,12 +846,20 @@ Result<void> StorageEngine::replaceIfExists(std::string_view hash,
     std::lock_guard<std::mutex> lock(hashMutex);
 
     std::error_code szEc;
-    if (!std::filesystem::exists(objectPath, szEc) || szEc) {
+    const bool objectExists = std::filesystem::exists(objectPath, szEc);
+    if (szEc && szEc != std::errc::no_such_file_or_directory) {
+        return Error{ErrorCode::IOError, "Failed to stat object: " + szEc.message()};
+    }
+    if (!objectExists) {
         return Error{ErrorCode::ChunkNotFound, "Object does not exist"};
     }
+    szEc.clear();
     uint64_t oldSize = std::filesystem::file_size(objectPath, szEc);
     if (szEc) {
-        oldSize = 0;
+        if (szEc == std::errc::no_such_file_or_directory) {
+            return Error{ErrorCode::ChunkNotFound, "Object does not exist"};
+        }
+        return Error{ErrorCode::IOError, "Failed to read object size: " + szEc.message()};
     }
 
     auto result = atomicWrite(objectPath, data, /*treatExistingAsSuccess=*/false);
@@ -1195,11 +1203,24 @@ Result<uint64_t> StorageEngine::getStorageSize() const {
     for (std::filesystem::recursive_directory_iterator it(objectsRoot, ec), end; !ec && it != end;
          it.increment(ec)) {
         std::error_code entryEc;
-        if (it->is_regular_file(entryEc) && !entryEc) {
-            const auto sz = it->file_size(entryEc);
-            if (!entryEc) {
-                totalSize += sz;
+        const bool isReg = it->is_regular_file(entryEc);
+        if (entryEc) {
+            if (entryEc == std::errc::no_such_file_or_directory) {
+                continue;
             }
+            spdlog::error("Failed to stat storage object: {}", entryEc.message());
+            return Error{ErrorCode::IOError, entryEc.message()};
+        }
+        if (isReg) {
+            const auto sz = it->file_size(entryEc);
+            if (entryEc) {
+                if (entryEc == std::errc::no_such_file_or_directory) {
+                    continue;
+                }
+                spdlog::error("Failed to read storage object size: {}", entryEc.message());
+                return Error{ErrorCode::IOError, entryEc.message()};
+            }
+            totalSize += sz;
         }
     }
     if (ec) {

@@ -675,18 +675,27 @@ Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
         }
 
         // Remove stale sidecars at destination before swapping rebuilt DB into place.
+        // Fail before swapping if either sidecar cannot be removed so SQLite never replays
+        // stale WAL/SHM frames onto the newly rebuilt database.
         auto destWal = dbPath;
         destWal += "-wal";
         auto destShm = dbPath;
         destShm += "-shm";
-        fs::remove(destWal, rmEc);
-        fs::remove(destShm, rmEc);
-        std::error_code renameEc;
-        fs::rename(tempDbPath, dbPath, renameEc);
-        if (renameEc) {
+        for (const auto& sidecar : {destWal, destShm}) {
+            std::error_code scRmEc;
+            fs::remove(sidecar, scRmEc);
+            std::error_code scExistsEc;
+            const bool stillExists = fs::exists(sidecar, scExistsEc);
+            if (scRmEc && (scExistsEc || stillExists)) {
+                fs::remove(tempDbPath, rmEc);
+                return Error{ErrorCode::IOError, "Failed to remove stale database sidecar " +
+                                                     sidecar.string() + ": " + scRmEc.message()};
+            }
+        }
+        if (auto swapRes = yams::common::atomicReplaceFile(tempDbPath, dbPath); !swapRes) {
             fs::remove(tempDbPath, rmEc);
             return Error{ErrorCode::IOError,
-                         "Failed to swap rebuilt reference database: " + renameEc.message()};
+                         "Failed to swap rebuilt reference database: " + swapRes.error().message};
         }
 
         if (!yams::common::fsyncDirectory(dbPath.parent_path())) {

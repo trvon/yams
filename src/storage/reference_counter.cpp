@@ -1284,12 +1284,17 @@ Result<void> ReferenceCounter::Transaction::commit() {
         return Result<void>(ErrorCode::TransactionFailed);
     }
 
+    if (!counter_ || !counter_->pImpl) {
+        active_ = false;
+        return Result<void>(ErrorCode::TransactionFailed);
+    }
+
     try {
         const auto dbMutexWaitStart = std::chrono::steady_clock::now();
         std::unique_lock lock(counter_->pImpl->dbMutex);
         recordRefCounterCommitPhase("db_mutex_wait", dbMutexWaitStart);
 
-        if (!counter_ || !counter_->pImpl || !counter_->pImpl->db || !counter_->pImpl->stmtCache) {
+        if (!counter_->pImpl->db || !counter_->pImpl->stmtCache) {
             active_ = false;
             return Result<void>(ErrorCode::TransactionFailed);
         }
@@ -1907,7 +1912,20 @@ Result<void> ReferenceCounter::restore(const std::filesystem::path& srcPath) {
             return Error{ErrorCode::IOError, "Failed to fsync staged restore backup"};
         }
 
-        // Invalidate and close live database only after the staged replacement is durable.
+        // Validate the staged SQLite image before discarding the live database and sidecars.
+        {
+            Database probeDb(stagedPath);
+            auto integrityProbe = probeDb.checkIntegrity();
+            if (!integrityProbe || !integrityProbe.value()) {
+                std::error_code rmEc;
+                std::filesystem::remove(stagedPath, rmEc);
+                return Error{ErrorCode::InvalidData,
+                             "Staged restore backup failed SQLite integrity check"};
+            }
+        }
+
+        // Invalidate and close live database only after the staged replacement is durable and
+        // valid.
         pImpl->dbGeneration_.fetch_add(1, std::memory_order_release);
         pImpl->statsCache.reset();
         pImpl->stmtCache.reset();
@@ -1919,16 +1937,29 @@ Result<void> ReferenceCounter::restore(const std::filesystem::path& srcPath) {
         walPath += "-wal";
         auto shmPath = pImpl->config.databasePath;
         shmPath += "-shm";
-        std::filesystem::remove(walPath, rmEc);
-        std::filesystem::remove(shmPath, rmEc);
+        for (const auto& sidecar : {walPath, shmPath}) {
+            std::error_code scRmEc;
+            std::filesystem::remove(sidecar, scRmEc);
+            std::error_code scExistsEc;
+            const bool stillExists = std::filesystem::exists(sidecar, scExistsEc);
+            if (scRmEc && (scExistsEc || stillExists)) {
+                std::filesystem::remove(stagedPath, rmEc);
+                return Error{ErrorCode::IOError, "Failed to remove stale database sidecar " +
+                                                     sidecar.string() + ": " + scRmEc.message()};
+            }
+        }
 
-        // Atomically swap staged backup into place.
-        std::error_code renameEc;
-        std::filesystem::rename(stagedPath, pImpl->config.databasePath, renameEc);
-        if (renameEc) {
+        // Atomically swap staged backup into place (Windows-safe replacement).
+        if (auto swapRes = yams::common::atomicReplaceFile(stagedPath, pImpl->config.databasePath);
+            !swapRes) {
             std::filesystem::remove(stagedPath, rmEc);
-            return Error{ErrorCode::IOError,
-                         "Failed to replace database with staged backup: " + renameEc.message()};
+            return Error{ErrorCode::IOError, "Failed to replace database with staged backup: " +
+                                                 swapRes.error().message};
+        }
+
+        if (!yams::common::fsyncDirectory(pImpl->config.databasePath.parent_path())) {
+            spdlog::warn("Directory fsync failed after reference database restore at {}",
+                         pImpl->config.databasePath.parent_path().string());
         }
 
         // Re-initialize

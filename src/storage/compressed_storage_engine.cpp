@@ -149,8 +149,10 @@ public:
 
     ~Impl() { shutdown(); }
 
+    enum class WriteMode : std::uint8_t { Store, Replace, ReplaceIfExists };
+
     Result<void> store(std::string_view hash, std::span<const std::byte> data) {
-        return writeWithCompression(hash, data, /*replaceExisting=*/false);
+        return writeWithCompression(hash, data, WriteMode::Store);
     }
 
     Result<IStorageEngine::RawObject> retrieveRaw(std::string_view hash) const {
@@ -216,7 +218,11 @@ public:
     Result<bool> exists(std::string_view hash) const noexcept { return underlying_->exists(hash); }
 
     Result<void> replace(std::string_view hash, std::span<const std::byte> data) {
-        return writeWithCompression(hash, data, /*replaceExisting=*/true);
+        return writeWithCompression(hash, data, WriteMode::Replace);
+    }
+
+    Result<void> replaceIfExists(std::string_view hash, std::span<const std::byte> data) {
+        return writeWithCompression(hash, data, WriteMode::ReplaceIfExists);
     }
 
     bool hasUnderlying() const noexcept { return underlying_ != nullptr; }
@@ -724,10 +730,17 @@ private:
     }
 
     Result<void> writeWithCompression(std::string_view hash, std::span<const std::byte> data,
-                                      bool replaceExisting) {
+                                      WriteMode mode) {
         auto writeUnderlying = [&](std::span<const std::byte> payload) -> Result<void> {
-            return replaceExisting ? underlying_->replace(hash, payload)
-                                   : underlying_->store(hash, payload);
+            switch (mode) {
+                case WriteMode::Store:
+                    return underlying_->store(hash, payload);
+                case WriteMode::Replace:
+                    return underlying_->replace(hash, payload);
+                case WriteMode::ReplaceIfExists:
+                    return underlying_->replaceIfExists(hash, payload);
+            }
+            return underlying_->store(hash, payload);
         };
 
         if (!compressionEnabled_) {
@@ -1014,6 +1027,11 @@ Result<void> CompressedStorageEngine::store(std::string_view hash,
 Result<void> CompressedStorageEngine::replace(std::string_view hash,
                                               std::span<const std::byte> data) {
     return pImpl->replace(hash, data);
+}
+
+Result<void> CompressedStorageEngine::replaceIfExists(std::string_view hash,
+                                                      std::span<const std::byte> data) {
+    return pImpl->replaceIfExists(hash, data);
 }
 
 Result<std::vector<std::byte>> CompressedStorageEngine::retrieve(std::string_view hash) const {

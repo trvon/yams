@@ -1301,6 +1301,12 @@ std::uint16_t MailboxHttpServer::port() const noexcept {
     return impl_ ? impl_->boundPort_.load(std::memory_order_acquire) : 0;
 }
 
+std::size_t MailboxHttpServer::activeConnections() const noexcept {
+    return (impl_ && impl_->activeConnections_)
+               ? impl_->activeConnections_->load(std::memory_order_acquire)
+               : 0;
+}
+
 std::string MailboxHttpServer::baseUrl() const {
     return "http://" + impl_->config_.bindAddress + ":" + std::to_string(port());
 }

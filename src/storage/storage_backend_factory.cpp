@@ -704,7 +704,11 @@ FilesystemBackend::resolveExisting(std::string_view key) const {
     }
     const auto& objectPath = resolvedPath.value();
     std::error_code ec;
-    if (std::filesystem::exists(longPath(objectPath), ec) && !ec) {
+    const bool objectExists = std::filesystem::exists(longPath(objectPath), ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        return Error{ErrorCode::IOError, "Failed to stat object path: " + ec.message()};
+    }
+    if (!ec && objectExists) {
         return std::optional{objectPath};
     }
     if (!isHierarchicalKey(key) || !legacyHierarchicalPending()) {
@@ -715,11 +719,19 @@ FilesystemBackend::resolveExisting(std::string_view key) const {
         return legacy.error();
     }
     ec.clear();
-    if (std::filesystem::exists(longPath(legacy.value()), ec) && !ec) {
+    const bool legacyExists = std::filesystem::exists(longPath(legacy.value()), ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        return Error{ErrorCode::IOError, "Failed to stat legacy object path: " + ec.message()};
+    }
+    if (!ec && legacyExists) {
         return std::optional{legacy.value()};
     }
     ec.clear();
-    if (std::filesystem::exists(longPath(objectPath), ec) && !ec) {
+    const bool recheckExists = std::filesystem::exists(longPath(objectPath), ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        return Error{ErrorCode::IOError, "Failed to stat object path: " + ec.message()};
+    }
+    if (!ec && recheckExists) {
         return std::optional{objectPath};
     }
     return std::optional<std::filesystem::path>{};
@@ -828,8 +840,9 @@ Result<void> FilesystemBackend::remove(std::string_view key) {
         std::error_code legacyEc;
         std::filesystem::remove(longPath(legacy.value()), legacyEc);
         std::error_code legacyExistsEc;
-        if (legacyEc && std::filesystem::exists(longPath(legacy.value()), legacyExistsEc) &&
-            !legacyExistsEc) {
+        const bool legacyStillExists =
+            std::filesystem::exists(longPath(legacy.value()), legacyExistsEc);
+        if (legacyEc && (legacyExistsEc || legacyStillExists)) {
             return Error{ErrorCode::PermissionDenied,
                          "Failed to remove file: " + legacyEc.message()};
         }
@@ -839,7 +852,8 @@ Result<void> FilesystemBackend::remove(std::string_view key) {
     std::filesystem::remove(longPath(objectPath), ec);
 
     std::error_code existsEc;
-    if (ec && std::filesystem::exists(longPath(objectPath), existsEc) && !existsEc) {
+    const bool stillExists = std::filesystem::exists(longPath(objectPath), existsEc);
+    if (ec && (existsEc || stillExists)) {
         return Result<void>(
             Error{ErrorCode::PermissionDenied, "Failed to remove file: " + ec.message()});
     }
@@ -854,7 +868,8 @@ Result<void> FilesystemBackend::clear() {
         std::error_code ec;
         std::filesystem::remove_all(longPath(basePath_ / component), ec);
         std::error_code existsEc;
-        if (ec && std::filesystem::exists(longPath(basePath_ / component), existsEc) && !existsEc) {
+        const bool stillExists = std::filesystem::exists(longPath(basePath_ / component), existsEc);
+        if (ec && (existsEc || stillExists)) {
             return Error{ErrorCode::PermissionDenied,
                          "Failed to clear filesystem backend: " + ec.message()};
         }

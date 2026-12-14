@@ -781,9 +781,14 @@ TEST_CASE("MailboxHttpServer clean teardown with in-flight connection",
         boost::asio::write(slowClient, boost::asio::buffer(partialHeaders), writeEc);
         REQUIRE_FALSE(writeEc);
 
-        // Give the server ioThread a moment to accept and arm async_read_until, then destroy
-        // MailboxHttpServer directly while Connection is still owned by ioContext_.
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        // Wait deterministically until the server's accept callback has created and armed the
+        // Connection (observable via activeConnections()), then destroy MailboxHttpServer directly
+        // while Connection is still owned by ioContext_.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (server.activeConnections() == 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(server.activeConnections() >= 1);
     }
 
     boost::system::error_code closeEc;
