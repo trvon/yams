@@ -1155,6 +1155,7 @@ if catch2_dep.found()
       dependencies: onnx_provider_test_deps,
       cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
       build_rpath: ':'.join(_test_rpaths),
+      build_by_default: false,
       install: false,
     )
 
@@ -2004,19 +2005,10 @@ if catch2_dep.found()
     install: false,
   )
 
-#Search submodule tests
-#Migrated from GTest as part of yams - 3s4 / yams - 1yq
+# Search submodule tests (split from monolithic 24-file bundle for meson test parallelism)
   catch2_test_table += [{
-    'name': 'search_submodule',
+    'name': 'search_query_config_unit',
     'sources': files(
-      'unit/search/graph_expansion_catch2_test.cpp',
-      'unit/search/kg_scorer_simple_catch2_test.cpp',
-      'unit/search/lexical_scoring_catch2_test.cpp',
-      'unit/search/simeon_lexical_backend_catch2_test.cpp',
-      'unit/search/search_engine_simeon_lexical_catch2_test.cpp',
-      'unit/search/search_engine_topology_catch2_test.cpp',
-      'unit/search/simeon_bandit_catch2_test.cpp',
-      'unit/search/simeon_bandit_backend_catch2_test.cpp',
       'unit/search/query_helpers_catch2_test.cpp',
       'unit/search/query_router_catch2_test.cpp',
       'unit/search/query_concept_extractor_catch2_test.cpp',
@@ -2024,15 +2016,41 @@ if catch2_dep.found()
       'unit/search/search_engine_config_catch2_test.cpp',
       'unit/search/search_config_environment_catch2_test.cpp',
       'unit/search/search_tracing_catch2_test.cpp',
-      'unit/search/component_fanout_catch2_test.cpp',
+      'unit/search/search_facets_catch2_test.cpp',
+    ),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'search', 'concurrency'],
+    'timeout': 120,
+  }]
+
+  catch2_test_table += [{
+    'name': 'search_scoring_rerank_unit',
+    'sources': files(
+      'unit/search/graph_expansion_catch2_test.cpp',
+      'unit/search/kg_scorer_simple_catch2_test.cpp',
+      'unit/search/lexical_scoring_catch2_test.cpp',
       'unit/search/concept_boost_catch2_test.cpp',
       'unit/search/cross_rerank_catch2_test.cpp',
       'unit/search/lexical_rerank_catch2_test.cpp',
       'unit/search/final_result_order_catch2_test.cpp',
+      'unit/search/search_fusion_rerank_stage_catch2_test.cpp',
+    ),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'search', 'concurrency'],
+    'timeout': 120,
+  }]
+
+  catch2_test_table += [{
+    'name': 'search_pipeline_backends_unit',
+    'sources': files(
+      'unit/search/simeon_lexical_backend_catch2_test.cpp',
+      'unit/search/search_engine_simeon_lexical_catch2_test.cpp',
+      'unit/search/search_engine_topology_catch2_test.cpp',
+      'unit/search/simeon_bandit_catch2_test.cpp',
+      'unit/search/simeon_bandit_backend_catch2_test.cpp',
+      'unit/search/component_fanout_catch2_test.cpp',
       'unit/search/search_vector_pipeline_catch2_test.cpp',
       'unit/search/search_fanout_timeout_catch2_test.cpp',
-      'unit/search/search_fusion_rerank_stage_catch2_test.cpp',
-      'unit/search/search_facets_catch2_test.cpp',
     ),
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'search', 'concurrency'],
@@ -2186,6 +2204,7 @@ if catch2_dep.found()
     dependencies: [catch2_dep, catch2_main_dep] + test_deps,
     cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
     build_rpath: ':'.join(_test_rpaths),
+    build_by_default: false,
     install: false,
   )
 
