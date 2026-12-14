@@ -1913,15 +1913,20 @@ Result<void> ReferenceCounter::restore(const std::filesystem::path& srcPath) {
         }
 
         // Validate the staged SQLite image before discarding the live database and sidecars.
-        {
+        try {
             Database probeDb(stagedPath);
-            auto integrityProbe = probeDb.checkIntegrity();
-            if (!integrityProbe || !integrityProbe.value()) {
+            if (!probeDb.checkIntegrity()) {
                 std::error_code rmEc;
                 std::filesystem::remove(stagedPath, rmEc);
                 return Error{ErrorCode::InvalidData,
                              "Staged restore backup failed SQLite integrity check"};
             }
+        } catch (const std::exception& e) {
+            std::error_code rmEc;
+            std::filesystem::remove(stagedPath, rmEc);
+            return Error{ErrorCode::InvalidData,
+                         std::string("Staged restore backup is not a valid SQLite database: ") +
+                             e.what()};
         }
 
         // Invalidate and close live database only after the staged replacement is durable and
