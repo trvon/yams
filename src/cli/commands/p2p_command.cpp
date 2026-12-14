@@ -16,12 +16,15 @@
 
 #include <yams/cli/command.h>
 #include <yams/cli/daemon_helpers.h>
+#include <yams/cli/p2p_pair_ux.h>
 #include <yams/cli/p2p_status_format.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
+#include <yams/config/config_helpers.h>
 #include <yams/core/types.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/client/process_discovery.h>
+#include <yams/memory_sync/sync_trust.h>
 
 namespace yams::cli {
 
@@ -351,6 +354,36 @@ public:
         auto* status = cmd->add_subcommand("status", "Daemon memory-sync status");
         status->add_flag("--json", jsonOutput_, "Emit JSON");
         status->callback([this]() { failOn(runStatus()); });
+
+        auto* pair = cmd->add_subcommand(
+            "pair", "Show a pairing QR/URI for this node, or enroll and connect to a peer URI");
+        pair->add_option("uri", pairUri_,
+                         "Optional yams:// pairing URI from another device to enroll and connect");
+        pair->add_flag("-y,--yes", pairAssumeYes_, "Skip interactive confirmation when pairing");
+        pair->add_flag("--json", jsonOutput_, "Emit JSON");
+        pair->add_flag("--no-qr", pairNoQr_, "Do not print the terminal QR code");
+        pair->add_option("--host", pairHost_, "Advertised host/IP for the pairing URI");
+        pair->add_option("--port", pairPort_, "Advertised TCP port for the pairing URI");
+        pair->add_option("--ring", pairRing_, "Corpus/ring name override for the pairing URI");
+        pair->add_option("--role", pairRole_, "Role granted to the joining peer (writer)")
+            ->default_val("writer")
+            ->check(CLI::IsMember({"writer", "reader"}));
+        pairTtlOption_ =
+            pair->add_option("--ttl", pairTtlSeconds_,
+                             "Pairing invite TTL in seconds (unsupported until daemon invite "
+                             "expiry is wired over IPC)");
+        pair->add_option("--mailbox", pairMailbox_, "Optional mailbox relay URL");
+        pair->callback([this]() { failOn(runPair()); });
+
+        auto* pause = cmd->add_subcommand("pause", "Pause memory sync in config.toml");
+        pause->add_option("--config", syncConfigPath_, "Path to config.toml");
+        pause->add_flag("--json", jsonOutput_, "Emit JSON");
+        pause->callback([this]() { failOn(runToggleSync(false)); });
+
+        auto* resume = cmd->add_subcommand("resume", "Resume memory sync in config.toml");
+        resume->add_option("--config", syncConfigPath_, "Path to config.toml");
+        resume->add_flag("--json", jsonOutput_, "Emit JSON");
+        resume->callback([this]() { failOn(runToggleSync(true)); });
     }
 
     Result<void> execute() override { return {}; }
@@ -528,6 +561,307 @@ private:
         return {};
     }
 
+    static void splitListenAddress(std::string_view listen, std::string& hostOut,
+                                   std::uint16_t& portOut) {
+        if (listen.empty()) {
+            return;
+        }
+        std::string_view hostPart;
+        std::string_view portPart;
+        if (listen.starts_with('[')) {
+            const auto close = listen.find(']');
+            if (close == std::string_view::npos || close + 2 >= listen.size() ||
+                listen[close + 1] != ':') {
+                return;
+            }
+            hostPart = listen.substr(1, close - 1);
+            portPart = listen.substr(close + 2);
+        } else {
+            const auto colon = listen.rfind(':');
+            if (colon == std::string_view::npos || colon + 1 >= listen.size()) {
+                return;
+            }
+            hostPart = listen.substr(0, colon);
+            portPart = listen.substr(colon + 1);
+        }
+        const bool isWildcardHost =
+            hostPart.empty() || hostPart == "0.0.0.0" || hostPart == "::" || hostPart == "*";
+        try {
+            const unsigned long parsedPort = std::stoul(std::string(portPart));
+            if (parsedPort > 0 && parsedPort <= 65535UL) {
+                if (!isWildcardHost) {
+                    hostOut = std::string(hostPart);
+                }
+                portOut = static_cast<std::uint16_t>(parsedPort);
+            }
+        } catch (...) {
+        }
+    }
+
+    Result<void> runPair() {
+        if (!pairUri_.empty()) {
+            return runPairJoin();
+        }
+        return runPairOffer();
+    }
+
+    Result<void> runPairOffer() {
+        if (pairTtlOption_ != nullptr && pairTtlOption_->count() > 0) {
+            return Error{ErrorCode::NotSupported,
+                         "--ttl is not yet supported until expiring daemon invite tokens are "
+                         "wired over IPC"};
+        }
+        auto role = memory_sync::parseSyncRole(pairRole_);
+        if (!role) {
+            return Error{ErrorCode::InvalidArgument,
+                         "invalid --role value (expected writer or reader)"};
+        }
+        if (role.value() == memory_sync::SyncRole::Reader) {
+            return Error{ErrorCode::NotSupported,
+                         "--role reader is not yet supported until daemon-enforced reader "
+                         "enrollment is wired over IPC; use --role writer"};
+        }
+
+        auto idResp = call({daemon::MemorySyncOperation::Identity, {}, {}});
+        if (!idResp) {
+            if (idResp.error().code == ErrorCode::NotFound) {
+                return Error{ErrorCode::NotFound,
+                             idResp.error().message +
+                                 ". Start the daemon first with: yams daemon start"};
+            }
+            return idResp.error();
+        }
+        auto idPayload = parseControlPayload(idResp.value());
+        if (!idPayload) {
+            return idPayload.error();
+        }
+
+        const auto cfgPath = yams::config::get_config_path();
+        const auto cfg = readMemorySyncConfigSummary(cfgPath);
+
+        PairingUri uri;
+        uri.port = 9721;
+        splitListenAddress(cfg.listen, uri.host, uri.port);
+        if (!pairHost_.empty()) {
+            uri.host = pairHost_;
+        }
+        if (uri.host.empty()) {
+            return Error{ErrorCode::InvalidArgument,
+                         "cannot determine advertised host: daemon listen address is a wildcard "
+                         "or unset; pass --host <reachable-ip-or-hostname>"};
+        }
+        if (pairPort_ > 0) {
+            uri.port = pairPort_;
+        }
+        const std::string activeCorpus =
+            !idResp.value().corpusId.empty() ? idResp.value().corpusId : cfg.corpusId;
+        if (!pairRing_.empty() && !activeCorpus.empty() && pairRing_ != activeCorpus) {
+            return Error{ErrorCode::InvalidArgument,
+                         "--ring '" + pairRing_ +
+                             "' does not match the running daemon's active corpus '" +
+                             activeCorpus + "'"};
+        }
+        uri.ring = !pairRing_.empty() ? pairRing_ : activeCorpus;
+        uri.epoch = idResp.value().corpusEpoch > 0 ? idResp.value().corpusEpoch : cfg.corpusEpoch;
+        if (uri.epoch == 0) {
+            uri.epoch = 1;
+        }
+        uri.nodeId = idPayload.value().value("node_id", idResp.value().nodeId);
+        uri.spkiPin = idPayload.value().value("spki_pin", std::string{});
+        uri.role = role.value();
+        uri.mailboxUrl = pairMailbox_;
+
+        auto built = buildPairingUri(uri);
+        if (!built) {
+            return built.error();
+        }
+        const std::string sas = derivePairingSas(uri);
+
+        if (jsonOutput_) {
+            nlohmann::json out = {
+                {"mode", "invite"},
+                {"uri", built.value()},
+                {"sas", sas},
+                {"host", uri.host},
+                {"port", uri.port},
+                {"ring", uri.ring},
+                {"epoch", uri.epoch},
+                {"node", uri.nodeId},
+                {"pin", uri.spkiPin},
+                {"role", std::string(memory_sync::syncRoleToString(uri.role))},
+            };
+            if (!uri.mailboxUrl.empty()) {
+                out["mailbox"] = uri.mailboxUrl;
+            }
+            std::cout << out.dump(2) << '\n';
+            return {};
+        }
+
+        std::cout << "Pairing URI: " << built.value() << "\n";
+        std::cout << "SAS Code:    " << sas << "\n";
+        std::cout << "Ring:        " << uri.ring << " (epoch " << uri.epoch
+                  << ", role=" << memory_sync::syncRoleToString(uri.role) << ")\n";
+        if (!uri.mailboxUrl.empty()) {
+            std::cout << "Mailbox:     " << uri.mailboxUrl << "\n";
+        }
+        if (!pairNoQr_) {
+            auto qr = renderTerminalQrUtf8(built.value());
+            if (qr) {
+                std::cout << "\n" << qr.value() << "\n";
+            } else {
+                spdlog::warn("Unable to render pairing QR code: {}", qr.error().message);
+            }
+        }
+        std::cout << "\nOn the other device, run:\n  yams p2p pair '" << built.value() << "'\n";
+        return {};
+    }
+
+    Result<void> runPairJoin() {
+        auto parsed = parsePairingUri(pairUri_);
+        if (!parsed) {
+            return parsed.error();
+        }
+        const auto& uri = parsed.value();
+        if (uri.role == memory_sync::SyncRole::Reader) {
+            return Error{ErrorCode::NotSupported,
+                         "reader-scoped pairing URIs are not yet supported until daemon-enforced "
+                         "reader enrollment is wired over IPC"};
+        }
+        if (jsonOutput_ && !pairAssumeYes_) {
+            return Error{ErrorCode::InvalidArgument,
+                         "--json requires --yes when joining a pairing URI (cannot prompt for "
+                         "interactive SAS confirmation in JSON mode)"};
+        }
+        const std::string sas = derivePairingSas(uri);
+
+        if (!jsonOutput_) {
+            std::cout << "Peer Node:   " << uri.nodeId << "\n";
+            std::cout << "Endpoint:    " << uri.host << ":" << uri.port << "\n";
+            std::cout << "Ring:        " << uri.ring << " (epoch " << uri.epoch << ")\n";
+            std::cout << "Role:        " << memory_sync::syncRoleToString(uri.role) << "\n";
+            std::cout << "SPKI Pin:    " << uri.spkiPin << "\n";
+            if (!uri.mailboxUrl.empty()) {
+                std::cout << "Mailbox:     " << uri.mailboxUrl << "\n";
+            }
+            std::cout << "SAS Code:    " << sas << "\n";
+        }
+
+        if (!pairAssumeYes_) {
+            std::cout << "Verify the SAS code matches the other device. Enroll and connect? [y/N]: "
+                      << std::flush;
+            std::string answer;
+            if (!std::getline(std::cin, answer)) {
+                return Error{ErrorCode::InvalidState,
+                             "pairing cancelled (no confirmation; pass --yes to skip prompt)"};
+            }
+            yams::config::trim(answer);
+            std::transform(answer.begin(), answer.end(), answer.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (answer != "y" && answer != "yes") {
+                return Error{ErrorCode::InvalidState, "pairing cancelled by user"};
+            }
+        }
+
+        std::string localNodeId;
+        std::string localSpkiPin;
+        if (auto localIdResp = call({daemon::MemorySyncOperation::Identity, {}, {}}); localIdResp) {
+            if (auto localIdPayload = parseControlPayload(localIdResp.value()); localIdPayload) {
+                localNodeId = localIdPayload.value().value("node_id", localIdResp.value().nodeId);
+                localSpkiPin = localIdPayload.value().value("spki_pin", std::string{});
+            }
+        }
+        const std::string reciprocalEnrollCmd =
+            (!localNodeId.empty() && !localSpkiPin.empty())
+                ? ("yams p2p enroll " + localNodeId + " " + localSpkiPin)
+                : std::string{};
+
+        auto enrollResp = call({daemon::MemorySyncOperation::Enroll, uri.nodeId, uri.spkiPin});
+        if (!enrollResp) {
+            if (enrollResp.error().code == ErrorCode::NotFound) {
+                return Error{ErrorCode::NotFound,
+                             enrollResp.error().message +
+                                 ". Start the daemon first with: yams daemon start"};
+            }
+            return enrollResp.error();
+        }
+
+        auto connectUri = toDaemonConnectUri(uri);
+        if (!connectUri) {
+            return connectUri.error();
+        }
+        auto connectResp = call({daemon::MemorySyncOperation::Connect, connectUri.value(), {}});
+        if (!connectResp) {
+            if (!reciprocalEnrollCmd.empty()) {
+                return Error{connectResp.error().code,
+                             connectResp.error().message +
+                                 ". If the inviter enforces allow_first_contact = false, run on "
+                                 "the inviter first: " +
+                                 reciprocalEnrollCmd};
+            }
+            return connectResp.error();
+        }
+
+        if (jsonOutput_) {
+            auto connectPayload = parseControlPayload(connectResp.value());
+            nlohmann::json out = {
+                {"mode", "join"},
+                {"enrolled", true},
+                {"connected", true},
+                {"node", uri.nodeId},
+                {"ring", uri.ring},
+                {"epoch", uri.epoch},
+                {"role", std::string(memory_sync::syncRoleToString(uri.role))},
+                {"sas", sas},
+                {"connect", connectPayload ? connectPayload.value() : nlohmann::json::object()},
+            };
+            if (!reciprocalEnrollCmd.empty()) {
+                out["local_node"] = localNodeId;
+                out["local_pin"] = localSpkiPin;
+                out["reciprocal_enroll_command"] = reciprocalEnrollCmd;
+            }
+            std::cout << out.dump(2) << '\n';
+            return {};
+        }
+
+        auto connectText = formatConnect(connectResp.value(), false);
+        std::cout << "Paired and " << (connectText ? connectText.value() : "connected") << "\n";
+        if (!reciprocalEnrollCmd.empty()) {
+            std::cout << "\nTo complete mutual trust on the inviter (required with default "
+                         "allow_first_contact = false), run:\n  "
+                      << reciprocalEnrollCmd << "\n";
+        }
+        return {};
+    }
+
+    Result<void> runToggleSync(bool enabled) {
+        const auto configPath = yams::config::get_config_path(syncConfigPath_);
+        auto toggled = setMemorySyncEnabledInConfig(configPath, enabled);
+        if (!toggled) {
+            return toggled.error();
+        }
+        const auto& res = toggled.value();
+        const std::string action = enabled ? "resumed" : "paused";
+        const std::string nextStep = "yams daemon restart";
+
+        if (jsonOutput_) {
+            nlohmann::json out = {
+                {"action", action},
+                {"config_path", configPath.string()},
+                {"previous_enabled", res.previousEnabled},
+                {"enabled", res.newEnabled},
+                {"section_created", res.sectionCreated},
+                {"next_step", nextStep},
+            };
+            std::cout << out.dump(2) << '\n';
+            return {};
+        }
+
+        std::cout << "Memory sync " << action << " in " << configPath.string()
+                  << " (memory_sync.enabled = " << (enabled ? "true" : "false") << ").\n";
+        std::cout << "Next step: reload the daemon to apply changes:\n  " << nextStep << "\n";
+        return {};
+    }
+
     YamsCLI* cli_{nullptr};
     std::string connectionString_;
     std::string disconnectNodeId_;
@@ -538,6 +872,17 @@ private:
     std::string publishValue_;
     std::string deleteKey_;
     std::string readKey_;
+    std::string pairUri_;
+    std::string pairHost_;
+    std::uint16_t pairPort_{0};
+    std::string pairRing_;
+    std::string pairRole_{"writer"};
+    std::uint32_t pairTtlSeconds_{600};
+    CLI::Option* pairTtlOption_{nullptr};
+    std::string pairMailbox_;
+    std::string syncConfigPath_;
+    bool pairAssumeYes_{false};
+    bool pairNoQr_{false};
     bool jsonOutput_{false};
 };
 
