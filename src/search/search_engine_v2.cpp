@@ -175,7 +175,8 @@ SearchFusionOutput fuseSearchCandidates(const std::vector<SearchLegCandidate>& f
                                         const std::vector<SearchLegCandidate>& vectorCandidates,
                                         QueryIntent intent, const CorpusSearchProfile& profile,
                                         const SearchEngineConfig::V2Config& config,
-                                        const SearchParams& params) {
+                                        const SearchParams& params,
+                                        const std::unordered_set<std::string>* allowedHashes) {
     SearchFusionOutput output;
 
     const auto ftsNorm =
@@ -240,6 +241,9 @@ SearchFusionOutput fuseSearchCandidates(const std::vector<SearchLegCandidate>& f
 
     output.results.reserve(entries.size());
     for (auto& [hash, entry] : entries) {
+        if (allowedHashes != nullptr && !allowedHashes->contains(hash)) {
+            continue;
+        }
         if (!passesHardFilters(entry.document, params)) {
             continue;
         }
@@ -354,12 +358,48 @@ Result<SearchResponse> executeSearchV2(
     const QueryIntent intent = intentMatch ? intentMatch->label : QueryIntent::Mixed;
     const bool isCodeLike = (intent == QueryIntent::Code || intent == QueryIntent::Path);
 
+    // Pre-filter by tags when requested so direct SearchEngine callers receive filtered results
+    // and empty tag intersections short-circuit before running retrieval legs.
+    std::optional<std::unordered_set<std::string>> allowedTagHashes;
+    if (!params.tags.empty() && metadataRepo) {
+        auto taggedRes = metadataRepo->findDocumentsByTags(params.tags, params.matchAllTags);
+        if (taggedRes) {
+            if (taggedRes.value().empty()) {
+                response.executionTimeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                               std::chrono::steady_clock::now() - startTime)
+                                               .count();
+                response.debugStats["v2_tag_filter_matched"] = "0";
+                return response;
+            }
+            allowedTagHashes.emplace();
+            allowedTagHashes->reserve(taggedRes.value().size());
+            for (const auto& doc : taggedRes.value()) {
+                if (!doc.sha256Hash.empty()) {
+                    allowedTagHashes->insert(doc.sha256Hash);
+                }
+            }
+            response.debugStats["v2_tag_filter_matched"] = std::to_string(allowedTagHashes->size());
+        } else {
+            spdlog::debug("[search-v2] tag filter lookup failed: {}", taggedRes.error().message);
+        }
+    }
+
     const size_t userLimit = params.limit > 0 ? static_cast<size_t>(params.limit)
                                               : std::max<size_t>(1, config.maxResults);
     const size_t offset = params.offset > 0 ? static_cast<size_t>(params.offset) : 0;
     const size_t rerankTopK = cfg.rerankTopK.value_or(profile.rerankTopK);
     const float rerankBlend = cfg.rerankBlend.value_or(profile.rerankBlend);
-    const size_t poolLimit = std::max({cfg.candidateLimit, userLimit + offset, rerankTopK});
+    const bool hasHardFilter = !params.tags.empty() || static_cast<bool>(params.pathPredicate) ||
+                               (params.extension && !params.extension->empty()) ||
+                               (params.mimeType && !params.mimeType->empty()) ||
+                               params.modifiedAfter.has_value() ||
+                               params.modifiedBefore.has_value();
+    size_t poolLimit = std::max({cfg.candidateLimit, userLimit + offset, rerankTopK});
+    if (hasHardFilter) {
+        constexpr size_t kFilteredMinPool = 400;
+        constexpr size_t kFilteredMaxPool = 2000;
+        poolLimit = std::min(std::max(poolLimit * 4, kFilteredMinPool), kFilteredMaxPool);
+    }
 
     std::unordered_map<std::int64_t, std::pair<metadata::DocumentInfo, std::string>> docCache;
     std::vector<SearchLegCandidate> ftsCandidates;
@@ -515,8 +555,9 @@ Result<SearchResponse> executeSearchV2(
 
     // Stage 2: Corpus-calibrated + QPP-adaptive convex fusion
     const auto tFuse = std::chrono::steady_clock::now();
-    auto fused = fuseSearchCandidates(ftsCandidates, simeonCandidates, vectorCandidates, intent,
-                                      profile, cfg, params);
+    auto fused =
+        fuseSearchCandidates(ftsCandidates, simeonCandidates, vectorCandidates, intent, profile,
+                             cfg, params, allowedTagHashes ? &*allowedTagHashes : nullptr);
     response.componentTimingMicros["fusion"] =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
                                                               tFuse)

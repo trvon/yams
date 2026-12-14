@@ -14,6 +14,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace yams::metadata {
@@ -74,7 +75,8 @@ fuseSearchCandidates(const std::vector<SearchLegCandidate>& ftsCandidates,
                      const std::vector<SearchLegCandidate>& simeonCandidates,
                      const std::vector<SearchLegCandidate>& vectorCandidates, QueryIntent intent,
                      const CorpusSearchProfile& profile, const SearchEngineConfig::V2Config& config,
-                     const SearchParams& params);
+                     const SearchParams& params,
+                     const std::unordered_set<std::string>* allowedHashes = nullptr);
 
 /// Stage 3 top-K rerank blend: min-max normalizes `rerankScores` over the leading
 /// `min(rerankTopK, results.size())` items, convex-blends with `rerankBlend`, and re-sorts

@@ -199,6 +199,16 @@ TEST_CASE("SearchEngine V2 convex fusion, hard filters, and Stage 3 rerank",
         }
     }
 
+    SECTION("allowedHashes restricts fused candidates to tag-matched documents") {
+        const std::unordered_set<std::string> tagAllowed = {"h2", "h3"};
+        auto out = fuseSearchCandidates(fts, {}, vec, QueryIntent::Code, profile, cfg, params,
+                                        &tagAllowed);
+        REQUIRE(out.results.size() == 2);
+        for (const auto& r : out.results) {
+            CHECK(tagAllowed.contains(r.document.sha256Hash));
+        }
+    }
+
     SECTION("Stage 3 rerank reorders top-K window without touching tail") {
         auto out = fuseSearchCandidates(fts, {}, vec, QueryIntent::Code, profile, cfg, params);
         REQUIRE(out.results.size() == 4);
