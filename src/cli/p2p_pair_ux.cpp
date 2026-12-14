@@ -18,18 +18,13 @@
 #include <string_view>
 #include <vector>
 
-#include <openssl/sha.h>
-
-#ifndef _WIN32
-#include <cerrno>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/stat.h>
-#endif
-
 #include <yams/common/fs_utils.h>
+#include <yams/common/string_utils.h>
 #include <yams/config/config_helpers.h>
+#include <yams/crypto/encoding.h>
+#include <yams/crypto/kdf.h>
 #include <yams/memory_sync/memory_sync_config.h>
+#include <yams/memory_sync/pairing_uri.h>
 
 namespace yams::cli {
 
@@ -489,7 +484,7 @@ Result<QrMatrix> buildQrMatrix(std::string_view payload) {
 
     const QrVersionSpec* selected = nullptr;
     for (const auto& spec : kQrVersionsL) {
-        if (static_cast<int>(payload.size()) <= spec.maxByteCapacity()) {
+        if (payload.size() <= static_cast<std::size_t>(spec.maxByteCapacity())) {
             selected = &spec;
             break;
         }
@@ -576,64 +571,8 @@ Result<QrMatrix> buildQrMatrix(std::string_view payload) {
 }
 
 // ============================================================================
-// Percent-Encoding & URI Helpers
+// URI & Config Helpers
 // ============================================================================
-
-bool isUnreservedUriChar(unsigned char ch) noexcept {
-    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
-           ch == '-' || ch == '_' || ch == '.' || ch == '~';
-}
-
-std::string percentEncode(std::string_view input) {
-    static constexpr char kHex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(input.size());
-    for (unsigned char ch : input) {
-        if (isUnreservedUriChar(ch)) {
-            out.push_back(static_cast<char>(ch));
-        } else {
-            out.push_back('%');
-            out.push_back(kHex[ch >> 4U]);
-            out.push_back(kHex[ch & 0x0FU]);
-        }
-    }
-    return out;
-}
-
-int hexNibble(char ch) noexcept {
-    if (ch >= '0' && ch <= '9') {
-        return ch - '0';
-    }
-    if (ch >= 'a' && ch <= 'f') {
-        return 10 + (ch - 'a');
-    }
-    if (ch >= 'A' && ch <= 'F') {
-        return 10 + (ch - 'A');
-    }
-    return -1;
-}
-
-Result<std::string> percentDecode(std::string_view input) {
-    std::string out;
-    out.reserve(input.size());
-    for (std::size_t i = 0; i < input.size(); ++i) {
-        if (input[i] == '%') {
-            if (i + 2 >= input.size()) {
-                return Error{ErrorCode::InvalidArgument, "truncated percent-encoding in URI"};
-            }
-            const int hi = hexNibble(input[i + 1]);
-            const int lo = hexNibble(input[i + 2]);
-            if (hi < 0 || lo < 0) {
-                return Error{ErrorCode::InvalidArgument, "invalid percent-encoding in URI"};
-            }
-            out.push_back(static_cast<char>((hi << 4) | lo));
-            i += 2;
-        } else {
-            out.push_back(input[i]);
-        }
-    }
-    return out;
-}
 
 template <typename UnsignedT>
 Result<UnsignedT> parsePositiveUnsigned(std::string_view text, std::string_view fieldName) {
@@ -810,104 +749,32 @@ Result<std::string> buildPairingUri(const PairingUri& uri) {
     if (!isValidHostChars(uri.host)) {
         return Error{ErrorCode::InvalidArgument, "pairing URI host is missing or invalid"};
     }
-    if (uri.port == 0) {
-        return Error{ErrorCode::InvalidArgument, "pairing URI port must be between 1 and 65535"};
-    }
-    if (uri.ring.empty()) {
-        return Error{ErrorCode::InvalidArgument, "pairing URI ring (corpus) is required"};
-    }
-    if (!memory_sync::isCanonicalCorpusId(uri.ring)) {
-        return Error{ErrorCode::InvalidArgument,
-                     "pairing URI ring (corpus) must be a canonical corpus ID"};
-    }
-    if (uri.epoch == 0) {
-        return Error{ErrorCode::InvalidArgument, "pairing URI epoch must be positive"};
-    }
-    if (uri.nodeId.empty()) {
-        return Error{ErrorCode::InvalidArgument, "pairing URI node id is required"};
-    }
     const std::string pin = normalizePin(uri.spkiPin);
     if (pin.empty()) {
         return Error{ErrorCode::InvalidArgument, "pairing URI SPKI pin is required"};
     }
 
-    std::ostringstream out;
-    out << "yams://";
-    if (uri.host.find(':') != std::string::npos) {
-        out << '[' << uri.host << ']';
-    } else {
-        out << uri.host;
-    }
-    out << ':' << uri.port;
-    out << "?ring=" << percentEncode(uri.ring);
-    out << "&epoch=" << uri.epoch;
-    out << "&node=" << percentEncode(uri.nodeId);
-    out << "&pin=" << percentEncode(pin);
-    if (!uri.writerPubKey.empty()) {
-        out << "&wk=" << percentEncode(uri.writerPubKey);
-    }
-    if (!uri.inviteToken.empty()) {
-        out << "&tok=" << percentEncode(uri.inviteToken);
-    }
-    out << "&role=" << memory_sync::syncRoleToString(uri.role);
-    if (!uri.mailboxUrl.empty()) {
-        out << "&mbox=" << percentEncode(uri.mailboxUrl);
-    }
-    return out.str();
+    memory_sync::PairingUri canonical;
+    canonical.host = uri.host;
+    canonical.port = uri.port;
+    canonical.ring = uri.ring;
+    canonical.epoch = uri.epoch;
+    canonical.nodeId = uri.nodeId;
+    canonical.pin = pin;
+    canonical.writerPubKey = uri.writerPubKey;
+    canonical.token = uri.inviteToken;
+    canonical.role = uri.role;
+    canonical.mailboxUrl = uri.mailboxUrl;
+    return memory_sync::formatPairingUri(canonical);
 }
 
 Result<PairingUri> parsePairingUri(std::string_view uri) {
-    constexpr std::string_view kScheme = "yams://";
-    if (!uri.starts_with(kScheme)) {
-        return Error{ErrorCode::InvalidArgument, "pairing URI must start with yams://"};
-    }
-    std::string_view rest = uri.substr(kScheme.size());
-    if (rest.empty() || rest.find('#') != std::string_view::npos ||
-        rest.find('@') != std::string_view::npos) {
-        return Error{ErrorCode::InvalidArgument, "malformed pairing URI"};
-    }
-
-    const auto queryAt = rest.find('?');
-    if (queryAt == std::string_view::npos || queryAt + 1 >= rest.size()) {
+    // Reject unknown query keys and trailing '&' before delegating to canonical parser.
+    const auto queryAt = uri.find('?');
+    if (queryAt == std::string_view::npos || queryAt + 1 >= uri.size()) {
         return Error{ErrorCode::InvalidArgument, "pairing URI requires query parameters"};
     }
-    const std::string_view authority = rest.substr(0, queryAt);
-    const std::string_view query = rest.substr(queryAt + 1);
-    if (authority.find('/') != std::string_view::npos) {
-        return Error{ErrorCode::InvalidArgument, "pairing URI authority must not contain a path"};
-    }
-
-    PairingUri parsed;
-    std::string_view portText;
-    if (authority.starts_with('[')) {
-        const auto close = authority.find(']');
-        if (close == std::string_view::npos || close == 1 || close + 2 >= authority.size() ||
-            authority[close + 1] != ':') {
-            return Error{ErrorCode::InvalidArgument, "invalid bracketed host in pairing URI"};
-        }
-        parsed.host = std::string(authority.substr(1, close - 1));
-        portText = authority.substr(close + 2);
-    } else {
-        const auto colon = authority.rfind(':');
-        if (colon == std::string_view::npos || colon == 0 || colon + 1 >= authority.size() ||
-            authority.find(':') != colon) {
-            return Error{ErrorCode::InvalidArgument,
-                         "pairing URI authority must be host:port (bracket IPv6)"};
-        }
-        parsed.host = std::string(authority.substr(0, colon));
-        portText = authority.substr(colon + 1);
-    }
-    if (!isValidHostChars(parsed.host)) {
-        return Error{ErrorCode::InvalidArgument, "invalid host in pairing URI"};
-    }
-    auto portRes = parsePositiveUnsigned<std::uint32_t>(portText, "port");
-    if (!portRes || portRes.value() > 65535U) {
-        return Error{ErrorCode::InvalidArgument, "pairing URI port must be between 1 and 65535"};
-    }
-    parsed.port = static_cast<std::uint16_t>(portRes.value());
-
-    std::set<std::string> seen;
-    bool hasRole = false;
+    const std::string_view query = uri.substr(queryAt + 1);
     std::size_t offset = 0;
     while (offset < query.size()) {
         const auto sep = query.find('&', offset);
@@ -917,50 +784,13 @@ Result<PairingUri> parsePairingUri(std::string_view uri) {
         if (eq == std::string_view::npos || eq == 0 || eq + 1 >= pair.size()) {
             return Error{ErrorCode::InvalidArgument, "invalid query parameter in pairing URI"};
         }
-        const std::string key(pair.substr(0, eq));
-        auto decodedVal = percentDecode(pair.substr(eq + 1));
-        if (!decodedVal) {
-            return decodedVal.error();
+        const std::string_view key = pair.substr(0, eq);
+        if (key != "ring" && key != "corpus" && key != "epoch" && key != "node" && key != "pin" &&
+            key != "wk" && key != "tok" && key != "token" && key != "role" && key != "mbox" &&
+            key != "mailbox") {
+            return Error{ErrorCode::InvalidArgument,
+                         "unknown pairing URI parameter: " + std::string(key)};
         }
-        const std::string& val = decodedVal.value();
-        if (!seen.insert(key).second) {
-            return Error{ErrorCode::InvalidArgument, "duplicate pairing URI parameter: " + key};
-        }
-
-        if (key == "ring" || key == "corpus") {
-            if (!parsed.ring.empty()) {
-                return Error{ErrorCode::InvalidArgument,
-                             "duplicate ring/corpus parameter in pairing URI"};
-            }
-            parsed.ring = val;
-        } else if (key == "epoch") {
-            auto epochRes = parsePositiveUnsigned<std::uint64_t>(val, "epoch");
-            if (!epochRes) {
-                return epochRes.error();
-            }
-            parsed.epoch = epochRes.value();
-        } else if (key == "node") {
-            parsed.nodeId = val;
-        } else if (key == "pin") {
-            parsed.spkiPin = normalizePin(val);
-        } else if (key == "wk") {
-            parsed.writerPubKey = val;
-        } else if (key == "tok") {
-            parsed.inviteToken = val;
-        } else if (key == "role") {
-            auto role = memory_sync::parseSyncRole(val);
-            if (!role) {
-                return Error{ErrorCode::InvalidArgument,
-                             "invalid pairing URI role (expected writer or reader): " + val};
-            }
-            parsed.role = role.value();
-            hasRole = true;
-        } else if (key == "mbox") {
-            parsed.mailboxUrl = val;
-        } else {
-            return Error{ErrorCode::InvalidArgument, "unknown pairing URI parameter: " + key};
-        }
-
         if (sep == std::string_view::npos) {
             break;
         }
@@ -970,26 +800,30 @@ Result<PairingUri> parsePairingUri(std::string_view uri) {
         }
     }
 
-    if (parsed.ring.empty()) {
-        return Error{ErrorCode::InvalidArgument, "pairing URI missing required parameter: ring"};
+    auto parsedRes = memory_sync::parsePairingUri(uri);
+    if (!parsedRes) {
+        return parsedRes.error();
     }
-    if (!memory_sync::isCanonicalCorpusId(parsed.ring)) {
-        return Error{ErrorCode::InvalidArgument,
-                     "pairing URI ring (corpus) must be a canonical corpus ID"};
+    const auto& canonical = parsedRes.value();
+    if (!isValidHostChars(canonical.host)) {
+        return Error{ErrorCode::InvalidArgument, "invalid host in pairing URI"};
     }
-    if (parsed.epoch == 0) {
-        return Error{ErrorCode::InvalidArgument, "pairing URI missing required parameter: epoch"};
-    }
-    if (parsed.nodeId.empty()) {
-        return Error{ErrorCode::InvalidArgument, "pairing URI missing required parameter: node"};
-    }
-    if (parsed.spkiPin.empty()) {
+    const std::string normalizedPin = normalizePin(canonical.pin);
+    if (normalizedPin.empty()) {
         return Error{ErrorCode::InvalidArgument, "pairing URI missing required parameter: pin"};
     }
-    if (!hasRole) {
-        parsed.role = memory_sync::SyncRole::Writer;
-    }
 
+    PairingUri parsed;
+    parsed.host = canonical.host;
+    parsed.port = canonical.port;
+    parsed.ring = canonical.ring;
+    parsed.epoch = canonical.epoch;
+    parsed.nodeId = canonical.nodeId;
+    parsed.spkiPin = normalizedPin;
+    parsed.writerPubKey = canonical.writerPubKey;
+    parsed.inviteToken = canonical.token;
+    parsed.role = canonical.role;
+    parsed.mailboxUrl = canonical.mailboxUrl;
     return parsed;
 }
 
@@ -1033,8 +867,11 @@ std::string derivePairingSas(const PairingUri& uri, std::string_view localIdenti
                << localIdentity;
     const std::string payload = transcript.str();
 
-    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
-    SHA256(reinterpret_cast<const unsigned char*>(payload.data()), payload.size(), digest.data());
+    auto digestRes = yams::crypto::sha256Raw(payload);
+    if (!digestRes) {
+        return "000000";
+    }
+    const auto& digest = digestRes.value();
     const std::uint32_t value = (static_cast<std::uint32_t>(digest[0]) << 24U) |
                                 (static_cast<std::uint32_t>(digest[1]) << 16U) |
                                 (static_cast<std::uint32_t>(digest[2]) << 8U) |
@@ -1211,91 +1048,12 @@ Result<MemorySyncToggleResult> setMemorySyncEnabledInConfig(const std::filesyste
         serialized.push_back('\n');
     }
 
-    const std::string configPathStr = configPath.string();
-#ifndef _WIN32
-    mode_t targetMode = 0600;
-    if (fileExisted) {
-        struct stat origStat{};
-        if (::stat(configPathStr.c_str(), &origStat) == 0) {
-            targetMode = origStat.st_mode & 07777;
-        }
+    if (auto writeRes = yams::common::atomicWriteFile(
+            configPath, serialized,
+            {.restrictiveMode = true, .preservePermissions = true, .fsyncFile = true});
+        !writeRes) {
+        return writeRes.error();
     }
-
-    int fd = -1;
-    std::string tmpPathStr;
-    for (int attempt = 0; attempt < 16; ++attempt) {
-        tmpPathStr = configPathStr + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." +
-                     std::to_string(attempt);
-        fd = ::open(tmpPathStr.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-        if (fd >= 0) {
-            break;
-        }
-        if (errno != EEXIST) {
-            return Error{ErrorCode::IOError, "failed to create temp config file: " + tmpPathStr};
-        }
-    }
-    if (fd < 0) {
-        return Error{ErrorCode::IOError, "failed to create unique temp config file"};
-    }
-
-    std::size_t written = 0;
-    while (written < serialized.size()) {
-        const ssize_t n = ::write(fd, serialized.data() + written, serialized.size() - written);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            ::close(fd);
-            ::unlink(tmpPathStr.c_str());
-            return Error{ErrorCode::IOError, "failed to write temp config file: " + tmpPathStr};
-        }
-        written += static_cast<std::size_t>(n);
-    }
-    if (::fsync(fd) != 0) {
-        ::close(fd);
-        ::unlink(tmpPathStr.c_str());
-        return Error{ErrorCode::IOError, "failed to fsync temp config file: " + tmpPathStr};
-    }
-    if (fileExisted && ::fchmod(fd, targetMode) != 0) {
-        ::close(fd);
-        ::unlink(tmpPathStr.c_str());
-        return Error{ErrorCode::IOError, "failed to preserve config permissions: " + tmpPathStr};
-    }
-    if (::close(fd) != 0) {
-        ::unlink(tmpPathStr.c_str());
-        return Error{ErrorCode::IOError, "failed to close temp config file: " + tmpPathStr};
-    }
-
-    std::filesystem::rename(std::filesystem::path(tmpPathStr), configPath, ec);
-    if (ec) {
-        ::unlink(tmpPathStr.c_str());
-        return Error{ErrorCode::IOError, "failed to replace config file: " + configPathStr};
-    }
-#else
-    const auto tmpPath = std::filesystem::path(configPathStr + ".tmp");
-    {
-        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            return Error{ErrorCode::IOError,
-                         "failed to open temp config file: " + tmpPath.string()};
-        }
-        out.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
-        out.flush();
-        if (!out.good()) {
-            return Error{ErrorCode::IOError,
-                         "failed to write temp config file: " + tmpPath.string()};
-        }
-    }
-    if (std::filesystem::exists(configPath, ec) && !ec) {
-        std::filesystem::remove(configPath, ec);
-    }
-    ec.clear();
-    std::filesystem::rename(tmpPath, configPath, ec);
-    if (ec) {
-        std::filesystem::remove(tmpPath, ec);
-        return Error{ErrorCode::IOError, "failed to replace config file: " + configPathStr};
-    }
-#endif
 
     return result;
 }

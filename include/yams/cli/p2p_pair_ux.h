@@ -82,7 +82,7 @@ struct SyncStatusSummary {
 };
 
 /// Pure C++ ISO/IEC 18004 byte-mode QR encoder (ECC Level L, Versions 1..15) rendered with
-/// compact UTF-8 half-block characters (`▀`, `▄`, `█`, ` `) and a 2-module quiet zone.
+/// compact UTF-8 half-block characters (`▀`, `▄`, `█`, ` `) and a 4-module quiet zone.
 [[nodiscard]] Result<std::string> renderTerminalQrUtf8(std::string_view payload);
 
 /// Build a canonical `yams://` pairing URI from validated fields.
