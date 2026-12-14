@@ -16,6 +16,7 @@
 #include <iomanip>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <string_view>
 
@@ -328,6 +329,7 @@ const std::unordered_map<std::string, std::string>& getExtensionMimeMap() {
 
 class FileTypeDetector::Impl {
 public:
+    mutable std::shared_mutex lifecycleMutex; // Exclusive during initialize(), shared during detect
     FileTypeDetectorConfig config;
     mutable std::mutex configMutex;
     std::vector<FilePattern> patterns;
@@ -548,6 +550,10 @@ FileTypeDetector& FileTypeDetector::instance() {
 }
 
 Result<void> FileTypeDetector::initialize(const FileTypeDetectorConfig& config) {
+    // Hold exclusive lifecycle lock so concurrent detectFromBuffer() calls never observe
+    // partially-rebuilt patterns, cache, or libmagic state during reinitialization.
+    std::unique_lock<std::shared_mutex> lifecycleLock(pImpl->lifecycleMutex);
+
     // Reset internal state to ensure clean initialization between runs/tests
     {
         std::lock_guard<std::mutex> lock_config(pImpl->configMutex);
@@ -568,12 +574,20 @@ Result<void> FileTypeDetector::initialize(const FileTypeDetectorConfig& config) 
         pImpl->cacheStats.maxSize = config.cacheSize;
     }
 
-    // Initialize libmagic if requested
+    // Initialize or close libmagic according to the new config
     if (config.useLibMagic) {
         auto result = pImpl->initializeLibMagic();
         if (!result && result.error().code != ErrorCode::NotSupported) {
             // Warning: Failed to initialize libmagic
         }
+    } else {
+#ifdef YAMS_HAS_LIBMAGIC
+        std::lock_guard<std::mutex> lock_magic(pImpl->magicMutex);
+        if (pImpl->magicCookie) {
+            magic_close(pImpl->magicCookie);
+            pImpl->magicCookie = nullptr;
+        }
+#endif
     }
 
     // Load built-in patterns
@@ -730,6 +744,8 @@ Result<FileSignature> FileTypeDetector::detectFromBuffer(std::span<const std::by
         return Error{ErrorCode::InvalidArgument, "Empty buffer"};
     }
 
+    std::shared_lock<std::shared_mutex> lifecycleLock(pImpl->lifecycleMutex);
+
     FileTypeDetectorConfig cfg;
     {
         std::lock_guard<std::mutex> lock(pImpl->configMutex);
@@ -737,7 +753,9 @@ Result<FileSignature> FileTypeDetector::detectFromBuffer(std::span<const std::by
     }
 
     std::string cacheKey;
-    const bool useCache = cfg.cacheResults && cfg.cacheSize > 0;
+    // makeBufferCacheKey() only hashes the first 512 bytes; skip caching larger buffers so
+    // custom patterns at offset >= 512 cannot collide with cached detections.
+    const bool useCache = cfg.cacheResults && cfg.cacheSize > 0 && data.size() <= 512;
 
     // Check cache if enabled
     if (useCache) {

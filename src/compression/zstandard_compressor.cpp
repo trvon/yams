@@ -182,16 +182,15 @@ public:
                                      expectedSize, frameSize)};
         }
 
-        constexpr size_t kMaxAbsoluteSize = 16ULL * 1024 * 1024 * 1024; // 16 GiB explicit cap
-        constexpr size_t kMaxDefaultSize = 256ULL * 1024 * 1024;        // 256 MiB untrusted cap
-        constexpr size_t kMaxUpfrontAlloc = 16ULL * 1024 * 1024;        // 16 MiB upfront cap
+        constexpr size_t kMaxDefaultSize = 256ULL * 1024 * 1024; // 256 MiB untrusted cap
+        constexpr size_t kMaxUpfrontAlloc = 16ULL * 1024 * 1024; // 16 MiB upfront cap
         constexpr size_t kMaxUpfrontRatio = 8;
         constexpr size_t kMaxCompressionRatio = 1000;
 
-        if (expectedSize > kMaxAbsoluteSize) {
+        if (expectedSize > kMaxDefaultSize) {
             return Error{ErrorCode::InvalidData,
                          fmt::format("Reported decompressed size {} exceeds maximum allowed ({})",
-                                     expectedSize, kMaxAbsoluteSize)};
+                                     expectedSize, kMaxDefaultSize)};
         }
 
         // Unknown-size (streaming) frames: always decode incrementally so output grows only with
