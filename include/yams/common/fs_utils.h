@@ -365,11 +365,14 @@ namespace detail {
 
     const std::filesystem::path parent = destPath.parent_path();
     if (!parent.empty()) {
-        std::error_code dirEc;
-        std::filesystem::create_directories(parent, dirEc);
-        if (dirEc) {
-            return Error{ErrorCode::IOError,
-                         "Failed to create parent directory: " + dirEc.message()};
+        std::error_code existsEc;
+        if (!std::filesystem::exists(parent, existsEc) || existsEc) {
+            std::error_code dirEc;
+            std::filesystem::create_directories(parent, dirEc);
+            if (dirEc) {
+                return Error{ErrorCode::IOError,
+                             "Failed to create parent directory: " + dirEc.message()};
+            }
         }
     }
 
@@ -377,6 +380,23 @@ namespace detail {
     constexpr int kMaxAttempts = 16;
 
 #ifdef _WIN32
+    const auto toWin32LongPath = [](const std::filesystem::path& p) -> std::wstring {
+        std::wstring w = p.lexically_normal().wstring();
+        std::replace(w.begin(), w.end(), L'/', L'\\');
+        constexpr std::size_t kWin32SafePathLen = 248;
+        if (w.size() < kWin32SafePathLen || w.starts_with(LR"(\\?\)")) {
+            return w;
+        }
+        if (w.starts_with(LR"(\\)")) {
+            return std::wstring(LR"(\\?\UNC\)") + w.substr(2);
+        }
+        if (w.size() >= 3 && ((w[0] >= L'A' && w[0] <= L'Z') || (w[0] >= L'a' && w[0] <= L'z')) &&
+            w[1] == L':' && w[2] == L'\\') {
+            return std::wstring(LR"(\\?\)") + w;
+        }
+        return w;
+    };
+
     struct HandleGuard {
         HANDLE h{INVALID_HANDLE_VALUE};
         ~HandleGuard() noexcept { close(); }
@@ -391,7 +411,7 @@ namespace detail {
     };
 
     struct TempPathGuard {
-        std::filesystem::path path;
+        std::wstring path;
         bool active{false};
         ~TempPathGuard() noexcept {
             if (active && !path.empty()) {
@@ -407,11 +427,12 @@ namespace detail {
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         const auto candidate = (parent.empty() ? std::filesystem::path{} : parent) /
                                ("." + baseName + ".tmp." + detail::randomTempSuffixHex());
-        HANDLE h = CreateFileW(candidate.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        const std::wstring candidateW = toWin32LongPath(candidate);
+        HANDLE h = CreateFileW(candidateW.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             handleGuard.h = h;
-            tempGuard.path = candidate;
+            tempGuard.path = candidateW;
             tempGuard.active = true;
             break;
         }
@@ -448,7 +469,8 @@ namespace detail {
                      "CloseHandle failed (err=" + std::to_string(GetLastError()) + ")"};
     }
 
-    if (!MoveFileExW(tempGuard.path.c_str(), destPath.c_str(),
+    const std::wstring destW = toWin32LongPath(destPath);
+    if (!MoveFileExW(tempGuard.path.c_str(), destW.c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         return Error{ErrorCode::IOError,
                      "MoveFileExW failed (err=" + std::to_string(GetLastError()) + ")"};
