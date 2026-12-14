@@ -6,12 +6,10 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -33,12 +31,6 @@
 #include <yams/crypto/openssl_raii.h>
 #include <yams/memory_sync/memory_sync_config.h>
 #include <yams/memory_sync/pairing_uri.h>
-
-#ifndef _WIN32
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/stat.h>
-#endif
 
 namespace yams::cli {
 
@@ -729,113 +721,11 @@ int rejectEncryptedPem(char* buffer, int size, int readWrite, void* userData) {
     return 0;
 }
 
-Result<std::string> readBoundedFile(const std::filesystem::path& path, std::size_t maxBytes,
-                                    std::string_view label, bool ownerOnlyRead) {
-    if (path.empty()) {
-        return Error{ErrorCode::NotFound, std::string(label) + " path is empty"};
-    }
-#ifndef _WIN32
-    int flags = O_RDONLY;
-#ifdef O_CLOEXEC
-    flags |= O_CLOEXEC;
-#endif
-#ifdef O_NOFOLLOW
-    flags |= O_NOFOLLOW;
-#endif
-    const std::string pathStr = path.string();
-    const int fd = ::open(pathStr.c_str(), flags);
-    if (fd < 0) {
-        const int openErr = errno;
-        if (openErr == ENOENT) {
-            return Error{ErrorCode::NotFound, std::string(label) + " not found: " + pathStr};
-        }
-        if (openErr == ELOOP) {
-            return Error{ErrorCode::Unauthorized,
-                         std::string(label) + " must not be a symbolic link: " + pathStr};
-        }
-        return Error{ErrorCode::IOError, "cannot open " + std::string(label) + ": " + pathStr +
-                                             " (" + std::strerror(openErr) + ")"};
-    }
-    struct FdGuard {
-        int fd{-1};
-        ~FdGuard() {
-            if (fd >= 0) {
-                (void)::close(fd);
-            }
-        }
-    } guard{fd};
-
-    struct stat info{};
-    if (::fstat(fd, &info) != 0) {
-        return Error{ErrorCode::IOError, "cannot inspect " + std::string(label) + ": " + pathStr};
-    }
-    const mode_t unsafeMask = ownerOnlyRead ? mode_t{0077} : mode_t{0022};
-    if (!S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & unsafeMask) != 0) {
-        return Error{ErrorCode::Unauthorized,
-                     std::string(label) +
-                         " must be an owner-owned regular file with safe permissions: " + pathStr};
-    }
-    if (info.st_size <= 0 || static_cast<std::uintmax_t>(info.st_size) > maxBytes) {
-        return Error{ErrorCode::InvalidArgument,
-                     std::string(label) + " is empty or exceeds size limit: " + pathStr};
-    }
-    std::string content(static_cast<std::size_t>(info.st_size), '\0');
-    std::size_t totalRead = 0;
-    while (totalRead < content.size()) {
-        const ssize_t n = ::read(fd, content.data() + totalRead, content.size() - totalRead);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return Error{ErrorCode::IOError,
-                         "cannot read complete " + std::string(label) + ": " + pathStr};
-        }
-        if (n == 0) {
-            break;
-        }
-        totalRead += static_cast<std::size_t>(n);
-    }
-    if (totalRead != content.size()) {
-        return Error{ErrorCode::IOError,
-                     "cannot read complete " + std::string(label) + ": " + pathStr};
-    }
-    return content;
-#else
-    (void)ownerOnlyRead;
-    std::error_code ec;
-    const auto status = std::filesystem::symlink_status(path, ec);
-    if (ec || status.type() == std::filesystem::file_type::not_found) {
-        return Error{ErrorCode::NotFound, std::string(label) + " not found: " + path.string()};
-    }
-    if (status.type() == std::filesystem::file_type::symlink ||
-        status.type() != std::filesystem::file_type::regular) {
-        return Error{ErrorCode::Unauthorized,
-                     std::string(label) + " must be a regular non-symlink file: " + path.string()};
-    }
-    const auto fileSize = std::filesystem::file_size(path, ec);
-    if (ec || fileSize == 0 || fileSize > maxBytes) {
-        return Error{ErrorCode::InvalidArgument,
-                     std::string(label) + " is empty or exceeds size limit: " + path.string()};
-    }
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        return Error{ErrorCode::IOError,
-                     "cannot open " + std::string(label) + ": " + path.string()};
-    }
-    std::string content(static_cast<std::size_t>(fileSize), '\0');
-    in.read(content.data(), static_cast<std::streamsize>(content.size()));
-    if (!in) {
-        return Error{ErrorCode::IOError,
-                     "cannot read complete " + std::string(label) + ": " + path.string()};
-    }
-    return content;
-#endif
-}
-
 Result<std::filesystem::path>
 resolvePrivateKeyPathFromManifest(const std::filesystem::path& manifestPath,
                                   const SignedInviteRequest& request) {
-    auto bytes = readBoundedFile(manifestPath, kMaxManifestBytes, "writer_auth_manifest", false);
+    auto bytes = yams::common::readProtectedFile(manifestPath, kMaxManifestBytes,
+                                                 "writer_auth_manifest", false);
     if (!bytes) {
         return bytes.error();
     }
@@ -1005,8 +895,8 @@ Result<SignedInviteResult> mintSignedInviteToken(const SignedInviteRequest& requ
         keyPath = request.identityKeyPath;
     }
 
-    auto pemRes = readBoundedFile(keyPath, kMaxSigningKeyBytes, "Ed25519 private key",
-                                  /*ownerOnlyRead=*/true);
+    auto pemRes = yams::common::readProtectedFile(keyPath, kMaxSigningKeyBytes,
+                                                  "Ed25519 private key", /*ownerOnlyRead=*/true);
     if (!pemRes) {
         return pemRes.error();
     }

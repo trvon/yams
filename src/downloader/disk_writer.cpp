@@ -465,21 +465,10 @@ Expected<void> copyFileDurablyReplacing(const fs::path& src, const fs::path& dst
     if (auto synced = fsync_file(temp); !synced.ok()) {
         return fail(synced.error());
     }
-#if defined(_WIN32)
-    // Replace explicitly: the standard library's rename is not guaranteed to overwrite here.
-    if (MoveFileExW(temp.wstring().c_str(), dst.wstring().c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+    if (auto replaceRes = yams::common::atomicReplaceFile(temp, dst); !replaceRes) {
         return fail(Error{ErrorCode::IoError, "copy: rename into place failed for " + dst.string() +
-                                                  ": error " + std::to_string(GetLastError())});
+                                                  ": " + replaceRes.error().message});
     }
-#else
-    std::error_code ec;
-    fs::rename(temp, dst, ec);
-    if (ec) {
-        return fail(Error{ErrorCode::IoError, "copy: rename into place failed for " + dst.string() +
-                                                  ": " + ec.message()});
-    }
-#endif
     return fsync_dir(dst.parent_path());
 }
 

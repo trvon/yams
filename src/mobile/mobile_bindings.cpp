@@ -4072,36 +4072,15 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_export_document_to_file(yams_mobi
             return YAMS_MOBILE_STATUS_NOT_FOUND;
         }
 
-#ifdef _WIN32
-        if (!::MoveFileExW(tempPath.wstring().c_str(), destPath.wstring().c_str(),
-                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            set_last_error("failed to replace exported file into destination (win32 error " +
-                           std::to_string(::GetLastError()) + ")");
+        if (!yams::common::fsyncFile(tempPath)) {
+            set_last_error("failed to fsync temporary export file: " + tempPath.string());
             return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
         }
-#else
-        {
-            const std::string tempPathStr = tempPath.string();
-            const int syncFd = ::open(tempPathStr.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-            if (syncFd >= 0) {
-                const int syncRc = ::fsync(syncFd);
-                const int syncErr = errno;
-                ::close(syncFd);
-                if (syncRc != 0 && syncErr != EINVAL && syncErr != EROFS) {
-                    set_last_error("failed to fsync temporary export file: " +
-                                   std::string(std::strerror(syncErr)));
-                    return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
-                }
-            }
-        }
-        std::error_code renameEc;
-        std::filesystem::rename(tempPath, destPath, renameEc);
-        if (renameEc) {
-            set_last_error("failed to rename exported file into destination: " +
-                           renameEc.message());
+        if (auto replaceRes = yams::common::atomicReplaceFile(tempPath, destPath); !replaceRes) {
+            set_last_error("failed to replace exported file into destination: " +
+                           replaceRes.error().message);
             return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
         }
-#endif
 
         tempGuard.dismiss();
         set_last_error_nothrow("");

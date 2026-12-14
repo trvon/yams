@@ -273,59 +273,7 @@ yams::Result<std::string> readProtectedP2pFile(const std::filesystem::path& keyP
 #else
 yams::Result<std::string> readProtectedP2pFile(const std::filesystem::path& keyPath,
                                                bool ownerOnlyRead, std::size_t maxBytes) {
-    int flags = O_RDONLY;
-#ifdef O_CLOEXEC
-    flags |= O_CLOEXEC;
-#endif
-#ifdef O_NOFOLLOW
-    flags |= O_NOFOLLOW;
-#endif
-    const int file = ::open(keyPath.c_str(), flags);
-    if (file < 0) {
-        const auto openError = errno;
-        return yams::Error{
-            openError == ELOOP ? yams::ErrorCode::Unauthorized : yams::ErrorCode::IOError,
-            openError == ELOOP ? "P2P identity key must not be a symbolic link"
-                               : "cannot open P2P identity key: " + systemErrorMessage(openError)};
-    }
-    const auto closeFile = [&] { (void)::close(file); };
-    struct stat info{};
-    if (::fstat(file, &info) != 0) {
-        const auto message = systemErrorMessage(errno);
-        closeFile();
-        return yams::Error{yams::ErrorCode::IOError, "cannot inspect P2P identity key: " + message};
-    }
-    const mode_t unsafePermissions = ownerOnlyRead ? mode_t{0077} : mode_t{0022};
-    if (!S_ISREG(info.st_mode) || info.st_uid != ::geteuid() ||
-        (info.st_mode & unsafePermissions) != 0) {
-        closeFile();
-        return yams::Error{yams::ErrorCode::Unauthorized,
-                           "P2P trust file must be an effective-user-owned regular file without "
-                           "unsafe permissions"};
-    }
-    if (info.st_size <= 0 ||
-        static_cast<std::uintmax_t>(info.st_size) > static_cast<std::uintmax_t>(maxBytes)) {
-        closeFile();
-        return yams::Error{yams::ErrorCode::InvalidArgument,
-                           "P2P identity key is empty or oversized"};
-    }
-    std::string content(static_cast<std::size_t>(info.st_size), '\0');
-    std::size_t offset = 0;
-    while (offset < content.size()) {
-        const auto read = ::read(file, content.data() + offset, content.size() - offset);
-        if (read < 0 && errno == EINTR) {
-            continue;
-        }
-        if (read <= 0) {
-            const auto message = systemErrorMessage(errno);
-            closeFile();
-            return yams::Error{yams::ErrorCode::IOError,
-                               "cannot read complete P2P identity key: " + message};
-        }
-        offset += static_cast<std::size_t>(read);
-    }
-    closeFile();
-    return content;
+    return yams::common::readProtectedFile(keyPath, maxBytes, "P2P trust file", ownerOnlyRead);
 }
 #endif
 
