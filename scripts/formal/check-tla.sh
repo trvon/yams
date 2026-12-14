@@ -53,6 +53,12 @@ StorageGcReplace_new pass
 StorageGcReplace_nonatomicreplace invariant:NoBlockResurrection
 StorageGcReplace_nostalegen invariant:NoStaleTxCommit
 StorageGcReplace_uncheckedsidecar invariant:NoStaleWalReplay
+GovernorShutdownDrain_new pass
+GovernorShutdownDrain_nostopdrain invariant:NoWorkAfterStopReturns
+GovernorShutdownDrain_noyield invariant:NoBatchUnderCriticalPressure
+MobileSyncPairing_new pass
+MobileSyncPairing_nosascheck invariant:NoUnconfirmedConfirm
+MobileSyncPairing_noexpirycheck invariant:NoExpiredJoin
 "
 
 sha256_of() {
