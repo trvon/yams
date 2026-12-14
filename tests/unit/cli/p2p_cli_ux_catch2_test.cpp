@@ -16,7 +16,13 @@
 #endif
 
 #include <yams/cli/p2p_pair_ux.h>
+#include <yams/crypto/openssl_raii.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
+#include <yams/memory_sync/sync_trust.h>
+
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 
 namespace {
 
@@ -43,6 +49,25 @@ std::vector<std::string> splitLines(const std::string& text) {
         lines.push_back(line);
     }
     return lines;
+}
+
+std::string generateTestEd25519PrivateKeyPem() {
+    yams::crypto::PkeyCtxPtr kctx(EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr));
+    REQUIRE(kctx != nullptr);
+    REQUIRE(EVP_PKEY_keygen_init(kctx.get()) == 1);
+    EVP_PKEY* rawKey = nullptr;
+    REQUIRE(EVP_PKEY_keygen(kctx.get(), &rawKey) == 1);
+    yams::crypto::PkeyPtr key(rawKey);
+
+    yams::crypto::BioPtr bio(BIO_new(BIO_s_mem()));
+    REQUIRE(bio != nullptr);
+    REQUIRE(PEM_write_bio_PrivateKey(bio.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr) ==
+            1);
+    char* data = nullptr;
+    const long len = BIO_get_mem_data(bio.get(), &data);
+    REQUIRE(data != nullptr);
+    REQUIRE(len > 0);
+    return std::string(data, static_cast<std::size_t>(len));
 }
 
 } // namespace
@@ -81,9 +106,153 @@ TEST_CASE("renderTerminalQrUtf8 produces deterministic half-block QR with quiet 
         CHECK(line.substr(line.size() - 4) == "    ");
     }
 
-    // Rejects empty and oversized payloads
+    // Rejects empty and oversized payloads (> Version 22 ECC-L 1003-byte capacity)
     CHECK(!yams::cli::renderTerminalQrUtf8("").has_value());
-    CHECK(!yams::cli::renderTerminalQrUtf8(std::string(600, 'a')).has_value());
+    CHECK(!yams::cli::renderTerminalQrUtf8(std::string(1004, 'a')).has_value());
+}
+
+TEST_CASE("renderTerminalQrUtf8 supports QR versions 16 through 22 payloads", "[cli][p2p][qr]") {
+    for (const std::size_t len :
+         {std::size_t{600}, std::size_t{750}, std::size_t{900}, std::size_t{1003}}) {
+        const std::string payload(len, 'Q');
+        const auto qr = yams::cli::renderTerminalQrUtf8(payload);
+        REQUIRE(qr.has_value());
+        const auto lines = splitLines(qr.value());
+        REQUIRE(lines.size() > 40);
+        CHECK(lines[0].find_first_not_of(' ') == std::string::npos);
+        CHECK(lines[1].find_first_not_of(' ') == std::string::npos);
+        for (const auto& line : lines) {
+            REQUIRE(line.size() >= 8);
+            CHECK(line.substr(0, 4) == "    ");
+            CHECK(line.substr(line.size() - 4) == "    ");
+        }
+    }
+    CHECK(!yams::cli::renderTerminalQrUtf8(std::string(1004, 'Q')).has_value());
+}
+
+TEST_CASE("mintSignedInviteToken signs verifiable yams-invite-v1 tokens and round-trips in URI+QR",
+          "[cli][p2p][invite]") {
+    const auto cfgPath = makeTempConfigPath("signed_invite");
+    const auto dir = cfgPath.parent_path();
+    const auto keyPath = dir / "writer_ed25519.pem";
+    const auto manifestPath = dir / "writer_auth_manifest.json";
+
+    {
+        std::ofstream out(keyPath, std::ios::binary);
+        out << generateTestEd25519PrivateKeyPem();
+    }
+#ifndef _WIN32
+    std::filesystem::permissions(
+        keyPath, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+        std::filesystem::perm_options::replace);
+#endif
+    {
+        nlohmann::json manifest = {
+            {"schema_version", 1},
+            {"corpus_id", "team-memory"},
+            {"corpus_epoch", 4},
+            {"local_key",
+             {
+                 {"writer_id", "123e4567-e89b-42d3-a456-426614174000"},
+                 {"key_id", "k1"},
+                 {"private_key_path", "writer_ed25519.pem"},
+             }},
+        };
+        std::ofstream out(manifestPath);
+        out << manifest.dump(2);
+    }
+    {
+        std::ofstream out(cfgPath);
+        out << "[memory_sync]\n"
+            << "enabled = true\n"
+            << "node_id = \"123e4567-e89b-42d3-a456-426614174000\"\n"
+            << "corpus_id = \"team-memory\"\n"
+            << "corpus_epoch = 4\n"
+            << "writer_auth_manifest = \"" << manifestPath.string() << "\"\n"
+            << "identity_key = \"" << keyPath.string() << "\"\n";
+    }
+
+    const auto summary = yams::cli::readMemorySyncConfigSummary(cfgPath);
+    CHECK(summary.writerAuthManifestPath == manifestPath.string());
+    CHECK(summary.identityKeyPath == keyPath.string());
+
+    // 1. Mint via writer_auth_manifest
+    yams::cli::SignedInviteRequest req;
+    req.corpusId = "team-memory";
+    req.epoch = 4;
+    req.role = yams::memory_sync::SyncRole::Writer;
+    req.inviterNodeId = "123e4567-e89b-42d3-a456-426614174000";
+    req.ttlSeconds = 1800;
+    req.writerAuthManifestPath = manifestPath;
+
+    const auto nowBefore = std::chrono::duration_cast<std::chrono::seconds>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count();
+    const auto minted = yams::cli::mintSignedInviteToken(req);
+    REQUIRE(minted.has_value());
+    CHECK(minted.value().tokenString.starts_with("yams-invite-v1:"));
+    CHECK(minted.value().expiresAtUnixSec >= nowBefore + 1800);
+
+    const auto parsedToken =
+        yams::memory_sync::SyncInviteToken::fromTokenString(minted.value().tokenString);
+    REQUIRE(parsedToken.has_value());
+    CHECK(parsedToken.value().version == 1);
+    CHECK(parsedToken.value().corpusId == "team-memory");
+    CHECK(parsedToken.value().epoch == 4);
+    CHECK(parsedToken.value().role == yams::memory_sync::SyncRole::Writer);
+    CHECK(parsedToken.value().inviterNodeId == "123e4567-e89b-42d3-a456-426614174000");
+    CHECK(parsedToken.value().inviterPubKey == minted.value().inviterPubKeyPem);
+    CHECK(parsedToken.value().verifySignature());
+    CHECK_FALSE(parsedToken.value().isExpired(nowBefore));
+
+    // Round-trip through buildPairingUri / parsePairingUri and render as QR
+    yams::cli::PairingUri uri;
+    uri.host = "192.168.1.42";
+    uri.port = 9721;
+    uri.ring = req.corpusId;
+    uri.epoch = req.epoch;
+    uri.nodeId = req.inviterNodeId;
+    uri.spkiPin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    uri.inviteToken = minted.value().tokenString;
+    uri.role = req.role;
+    uri.mailboxUrl = "https://relay.example.com:8443/v1/mailbox";
+
+    const auto builtUri = yams::cli::buildPairingUri(uri);
+    REQUIRE(builtUri.has_value());
+    CHECK(builtUri.value().find("tok=yams-invite-v1%3A") != std::string::npos);
+
+    const auto parsedUri = yams::cli::parsePairingUri(builtUri.value());
+    REQUIRE(parsedUri.has_value());
+    CHECK(parsedUri.value().inviteToken == minted.value().tokenString);
+
+    const auto qr = yams::cli::renderTerminalQrUtf8(builtUri.value());
+    REQUIRE(qr.has_value());
+
+    // 2. Mint directly via identityKeyPath
+    yams::cli::SignedInviteRequest idReq = req;
+    idReq.writerAuthManifestPath.clear();
+    idReq.identityKeyPath = keyPath;
+    const auto mintedFromId = yams::cli::mintSignedInviteToken(idReq);
+    REQUIRE(mintedFromId.has_value());
+    const auto parsedFromId =
+        yams::memory_sync::SyncInviteToken::fromTokenString(mintedFromId.value().tokenString);
+    REQUIRE(parsedFromId.has_value());
+    CHECK(parsedFromId.value().verifySignature());
+
+    // 3. Reject out-of-range TTL and missing keys
+    auto badTtlLow = idReq;
+    badTtlLow.ttlSeconds = 59;
+    CHECK_FALSE(yams::cli::mintSignedInviteToken(badTtlLow).has_value());
+
+    auto badTtlHigh = idReq;
+    badTtlHigh.ttlSeconds = 86401;
+    CHECK_FALSE(yams::cli::mintSignedInviteToken(badTtlHigh).has_value());
+
+    auto noKey = idReq;
+    noKey.identityKeyPath.clear();
+    CHECK_FALSE(yams::cli::mintSignedInviteToken(noKey).has_value());
+
+    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("buildPairingUri and parsePairingUri round-trip with mailbox and roles",

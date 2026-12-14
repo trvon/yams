@@ -368,10 +368,11 @@ public:
         pair->add_option("--role", pairRole_, "Role granted to the joining peer (writer)")
             ->default_val("writer")
             ->check(CLI::IsMember({"writer", "reader"}));
-        pairTtlOption_ =
-            pair->add_option("--ttl", pairTtlSeconds_,
-                             "Pairing invite TTL in seconds (unsupported until daemon invite "
-                             "expiry is wired over IPC)");
+        pairTtlOption_ = pair->add_option("--ttl", pairTtlSeconds_,
+                                          "Pairing invite TTL in seconds (60..86400, default 1800)")
+                             ->default_val(SignedInviteRequest::kDefaultTtlSeconds)
+                             ->check(CLI::Range(SignedInviteRequest::kMinTtlSeconds,
+                                                SignedInviteRequest::kMaxTtlSeconds));
         pair->add_option("--mailbox", pairMailbox_, "Optional mailbox relay URL");
         pair->callback([this]() { failOn(runPair()); });
 
@@ -606,11 +607,7 @@ private:
     }
 
     Result<void> runPairOffer() {
-        if (pairTtlOption_ != nullptr && pairTtlOption_->count() > 0) {
-            return Error{ErrorCode::NotSupported,
-                         "--ttl is not yet supported until expiring daemon invite tokens are "
-                         "wired over IPC"};
-        }
+        const bool ttlExplicit = pairTtlOption_ != nullptr && pairTtlOption_->count() > 0;
         auto role = memory_sync::parseSyncRole(pairRole_);
         if (!role) {
             return Error{ErrorCode::InvalidArgument,
@@ -671,6 +668,57 @@ private:
         uri.role = role.value();
         uri.mailboxUrl = pairMailbox_;
 
+        std::int64_t expiresAtUnixSec = 0;
+        SignedInviteRequest inviteReq;
+        inviteReq.corpusId = uri.ring;
+        inviteReq.epoch = uri.epoch;
+        inviteReq.role = uri.role;
+        inviteReq.inviterNodeId = uri.nodeId;
+        inviteReq.ttlSeconds = pairTtlSeconds_;
+        if (!cfg.writerAuthManifestPath.empty()) {
+            std::filesystem::path manifestPath(cfg.writerAuthManifestPath);
+            if (!manifestPath.is_absolute() && cfgPath.has_parent_path()) {
+                manifestPath = cfgPath.parent_path() / manifestPath;
+            }
+            inviteReq.writerAuthManifestPath = std::move(manifestPath);
+        }
+        if (!cfg.identityKeyPath.empty()) {
+            std::filesystem::path keyPath(cfg.identityKeyPath);
+            if (!keyPath.is_absolute()) {
+                const auto dataDir =
+                    cli_ != nullptr ? cli_->getDataPath() : std::filesystem::path{};
+                if (!dataDir.empty()) {
+                    keyPath = dataDir / keyPath;
+                } else if (cfgPath.has_parent_path()) {
+                    keyPath = cfgPath.parent_path() / keyPath;
+                }
+            }
+            inviteReq.identityKeyPath = std::move(keyPath);
+        } else if (inviteReq.writerAuthManifestPath.empty() && cli_ != nullptr) {
+            const auto defaultKey = cli_->getDataPath() / "p2p" / "identity.pem";
+            std::error_code ec;
+            if (std::filesystem::exists(defaultKey, ec)) {
+                inviteReq.identityKeyPath = defaultKey;
+            }
+        }
+
+        if (!inviteReq.writerAuthManifestPath.empty() || !inviteReq.identityKeyPath.empty()) {
+            auto minted = mintSignedInviteToken(inviteReq);
+            if (minted) {
+                uri.inviteToken = std::move(minted.value().tokenString);
+                expiresAtUnixSec = minted.value().expiresAtUnixSec;
+            } else if (ttlExplicit) {
+                return minted.error();
+            } else {
+                spdlog::warn("Unable to mint signed invite token (pairing URI will omit tok=): {}",
+                             minted.error().message);
+            }
+        } else if (ttlExplicit) {
+            return Error{ErrorCode::NotFound,
+                         "--ttl requires a readable local Ed25519 signing key "
+                         "(memory_sync.writer_auth_manifest or memory_sync.identity_key)"};
+        }
+
         auto built = buildPairingUri(uri);
         if (!built) {
             return built.error();
@@ -690,6 +738,10 @@ private:
                 {"pin", uri.spkiPin},
                 {"role", std::string(memory_sync::syncRoleToString(uri.role))},
             };
+            if (!uri.inviteToken.empty()) {
+                out["token"] = uri.inviteToken;
+                out["expires_at"] = expiresAtUnixSec;
+            }
             if (!uri.mailboxUrl.empty()) {
                 out["mailbox"] = uri.mailboxUrl;
             }
@@ -722,6 +774,30 @@ private:
             return parsed.error();
         }
         const auto& uri = parsed.value();
+        if (!uri.inviteToken.empty()) {
+            auto parsedToken = memory_sync::SyncInviteToken::fromTokenString(uri.inviteToken);
+            if (!parsedToken) {
+                return Error{ErrorCode::InvalidArgument,
+                             "invalid signed invite token in pairing URI: " +
+                                 parsedToken.error().message};
+            }
+            const auto& token = parsedToken.value();
+            if (!token.verifySignature()) {
+                return Error{ErrorCode::Unauthorized,
+                             "signed invite token failed Ed25519 signature verification"};
+            }
+            const auto nowUnixSec = std::chrono::duration_cast<std::chrono::seconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count();
+            if (token.isExpired(nowUnixSec)) {
+                return Error{ErrorCode::Timeout, "signed invite token has expired"};
+            }
+            if (token.corpusId != uri.ring || token.epoch != uri.epoch ||
+                token.inviterNodeId != uri.nodeId || token.role != uri.role) {
+                return Error{ErrorCode::InvalidArgument,
+                             "signed invite token claims do not match pairing URI"};
+            }
+        }
         if (uri.role == memory_sync::SyncRole::Reader) {
             return Error{ErrorCode::NotSupported,
                          "reader-scoped pairing URIs are not yet supported until daemon-enforced "
@@ -877,7 +953,7 @@ private:
     std::uint16_t pairPort_{0};
     std::string pairRing_;
     std::string pairRole_{"writer"};
-    std::uint32_t pairTtlSeconds_{600};
+    std::uint32_t pairTtlSeconds_{SignedInviteRequest::kDefaultTtlSeconds};
     CLI::Option* pairTtlOption_{nullptr};
     std::string pairMailbox_;
     std::string syncConfigPath_;

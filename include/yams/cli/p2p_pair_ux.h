@@ -50,6 +50,30 @@ struct MemorySyncConfigSummary {
     std::string listen;
     std::string transport;
     std::string mode;
+    std::string writerAuthManifestPath;
+    std::string identityKeyPath;
+};
+
+/// Parameters for minting a signed `yams-invite-v1:` pairing token.
+struct SignedInviteRequest {
+    static constexpr std::uint32_t kDefaultTtlSeconds = 1800;
+    static constexpr std::uint32_t kMinTtlSeconds = 60;
+    static constexpr std::uint32_t kMaxTtlSeconds = 86400;
+
+    std::string corpusId;
+    std::uint64_t epoch{0};
+    memory_sync::SyncRole role{memory_sync::SyncRole::Writer};
+    std::string inviterNodeId;
+    std::uint32_t ttlSeconds{kDefaultTtlSeconds};
+    std::filesystem::path writerAuthManifestPath;
+    std::filesystem::path identityKeyPath;
+};
+
+/// Result of minting a signed `yams-invite-v1:` pairing token.
+struct SignedInviteResult {
+    std::string tokenString;
+    std::string inviterPubKeyPem;
+    std::int64_t expiresAtUnixSec{0};
 };
 
 enum class SyncHealthLevel : std::uint8_t {
@@ -81,9 +105,13 @@ struct SyncStatusSummary {
     nlohmann::json json;
 };
 
-/// Pure C++ ISO/IEC 18004 byte-mode QR encoder (ECC Level L, Versions 1..15) rendered with
+/// Pure C++ ISO/IEC 18004 byte-mode QR encoder (ECC Level L, Versions 1..22) rendered with
 /// compact UTF-8 half-block characters (`▀`, `▄`, `█`, ` `) and a 4-module quiet zone.
 [[nodiscard]] Result<std::string> renderTerminalQrUtf8(std::string_view payload);
+
+/// Mint a signed `yams-invite-v1:` token using the local Ed25519 private key resolved from
+/// `writerAuthManifestPath` (`local_key.private_key_path`) or `identityKeyPath`.
+[[nodiscard]] Result<SignedInviteResult> mintSignedInviteToken(const SignedInviteRequest& request);
 
 /// Build a canonical `yams://` pairing URI from validated fields.
 [[nodiscard]] Result<std::string> buildPairingUri(const PairingUri& uri);
