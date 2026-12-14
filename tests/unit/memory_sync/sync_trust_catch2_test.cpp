@@ -459,3 +459,50 @@ TEST_CASE("SyncInviteToken rejects invalid UTF-8 without throwing",
     REQUIRE_FALSE(issueBadInviter.has_value());
     CHECK(issueBadInviter.error().code == ErrorCode::InvalidArgument);
 }
+
+TEST_CASE("WriterAuthenticator::sign leaves record untouched on failure and signDigest rejects "
+          "invalid UTF-8",
+          "[memory_sync][writer_auth]") {
+    const auto writerKey = makeKeyPair();
+    const NodeId writerId = "22222222-2222-4222-8222-222222222222";
+
+    WriterAuthConfig cfg;
+    cfg.required = true;
+    cfg.localWriterId = writerId;
+    cfg.localKeyId = "k-sign";
+    cfg.localPrivateKeyPem = writerKey.privateKeyPem;
+    cfg.trustedKeys.push_back(TrustedWriterKey{
+        .writerId = writerId,
+        .keyId = "k-sign",
+        .publicKeyPem = writerKey.publicKeyPem,
+    });
+    auto authRes = WriterAuthenticator::create(std::move(cfg), "test-corpus", 1);
+    REQUIRE(authRes.has_value());
+    const auto& auth = *authRes.value();
+
+    // Invalid record (empty logicalKey fails hasValidIdentity) must not be partially mutated.
+    MemoryIndexRecord invalidRecord;
+    invalidRecord.schemaVersion = 1;
+    invalidRecord.corpusId = "test-corpus";
+    invalidRecord.corpusEpoch = 1;
+    invalidRecord.origin = writerId;
+    invalidRecord.logicalKey = "";
+    invalidRecord.signatureAlgorithm = "old-alg";
+    invalidRecord.signingKeyId = "old-key";
+    invalidRecord.signature = "old-sig";
+
+    auto signRes = auth.sign(invalidRecord);
+    REQUIRE_FALSE(signRes.has_value());
+    CHECK(signRes.error().code == ErrorCode::InvalidData);
+    CHECK(invalidRecord.schemaVersion == 1);
+    CHECK(invalidRecord.signatureAlgorithm == "old-alg");
+    CHECK(invalidRecord.signingKeyId == "old-key");
+    CHECK(invalidRecord.signature == "old-sig");
+
+    // Invalid UTF-8 domain in signDigest must return InvalidArgument instead of throwing.
+    const std::string badDomain = std::string("domain-\xFF\xFE");
+    const std::string validSha256(64, 'a');
+    auto digestRes = auth.signDigest(badDomain, validSha256);
+    REQUIRE_FALSE(digestRes.has_value());
+    CHECK(digestRes.error().code == ErrorCode::InvalidArgument);
+}

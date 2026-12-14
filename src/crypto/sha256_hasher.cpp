@@ -2,68 +2,107 @@
 #include <spdlog/spdlog.h>
 #include <array>
 #include <fstream>
+#include <stdexcept>
+#include <vector>
 #include <openssl/evp.h>
-#include <yams/core/assert.hpp>
+#include <yams/crypto/encoding.h>
 #include <yams/crypto/hasher.h>
+#include <yams/crypto/kdf.h>
+#include <yams/crypto/openssl_raii.h>
 
 namespace yams::crypto {
 
 namespace {
 
-std::string bytesToHex(const unsigned char* data, unsigned int size) {
-    YAMS_PRECONDITION(data != nullptr || size == 0, "data must be non-null when size > 0");
-    static constexpr char kHexDigits[] = "0123456789abcdef";
-    std::string out(static_cast<std::string::size_type>(size) * 2U, '\0');
-    for (unsigned int i = 0; i < size; ++i) {
-        const unsigned int value = data[i];
-        const size_t pos = static_cast<size_t>(i) * 2U;
-        out[pos] = kHexDigits[(value >> 4U) & 0x0FU];
-        out[pos + 1U] = kHexDigits[value & 0x0FU];
+Result<std::string> hashFileImpl(const std::filesystem::path& path,
+                                 const IContentHasher::ProgressCallback& progressCallback) {
+    std::error_code dirEc;
+    if (std::filesystem::is_directory(path, dirEc) && !dirEc) {
+        return Error{ErrorCode::IOError, fmt::format("Cannot hash directory: {}", path.string())};
     }
-    return out;
+
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open()) {
+        std::error_code existsEc;
+        const bool exists = std::filesystem::exists(path, existsEc);
+        const auto code = (!exists && !existsEc) ? ErrorCode::FileNotFound : ErrorCode::IOError;
+        return Error{code, fmt::format("Failed to open file: {}", path.string())};
+    }
+
+    MdCtxPtr ctx(EVP_MD_CTX_new());
+    if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1) {
+        return Error{ErrorCode::InternalError,
+                     "Failed to initialize SHA256 for hashFile: " + opensslErrorString()};
+    }
+
+    constexpr size_t bufferSize = DEFAULT_BUFFER_SIZE;
+    std::vector<std::byte> buffer(bufferSize);
+
+    std::error_code sizeEc;
+    uint64_t fileSize = std::filesystem::file_size(path, sizeEc);
+    if (sizeEc) {
+        fileSize = 0;
+    }
+    uint64_t processed = 0;
+
+    while (file) {
+        file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(bufferSize));
+        const auto bytesRead = file.gcount();
+
+        if (bytesRead > 0) {
+            if (EVP_DigestUpdate(ctx.get(), buffer.data(), static_cast<size_t>(bytesRead)) != 1) {
+                return Error{ErrorCode::InternalError,
+                             "Failed to update SHA256 for hashFile: " + opensslErrorString()};
+            }
+            processed += static_cast<uint64_t>(bytesRead);
+
+            if (progressCallback) {
+                progressCallback(processed, fileSize);
+            }
+        }
+    }
+
+    if (file.bad() || (!file.eof() && file.fail())) {
+        return Error{ErrorCode::IOError, fmt::format("Failed to read file: {}", path.string())};
+    }
+
+    std::array<std::uint8_t, EVP_MAX_MD_SIZE> hash{};
+    unsigned int hashLen = 0;
+    if (EVP_DigestFinal_ex(ctx.get(), hash.data(), &hashLen) != 1) {
+        return Error{ErrorCode::InternalError,
+                     "Failed to finalize SHA256 for hashFile: " + opensslErrorString()};
+    }
+
+    return hexEncode(std::span<const std::uint8_t>(hash.data(), hashLen));
 }
 
 } // namespace
 
 // SHA256Hasher instances are NOT thread-safe. Create one per thread.
 struct SHA256Hasher::Impl {
-    EVP_MD_CTX* ctx = nullptr;
+    MdCtxPtr ctx;
     ProgressCallback progressCallback;
 
     Impl() : ctx(EVP_MD_CTX_new()) {
         if (!ctx) {
-            throw std::runtime_error("Failed to create EVP_MD_CTX");
+            throw std::runtime_error("Failed to create EVP_MD_CTX: " + opensslErrorString());
         }
     }
 
-    ~Impl() {
-        if (ctx) {
-            EVP_MD_CTX_free(ctx);
-        }
-    }
+    ~Impl() = default;
 
     // Delete copy operations
     Impl(const Impl&) = delete;
     Impl& operator=(const Impl&) = delete;
 
-    // Move operations
-    Impl(Impl&& other) noexcept : ctx(other.ctx) { other.ctx = nullptr; }
-
-    Impl& operator=(Impl&& other) noexcept {
-        if (this != &other) {
-            if (ctx) {
-                EVP_MD_CTX_free(ctx);
-            }
-            ctx = other.ctx;
-            other.ctx = nullptr;
-        }
-        return *this;
-    }
+    // Default move operations preserve both ctx and progressCallback
+    Impl(Impl&&) noexcept = default;
+    Impl& operator=(Impl&&) noexcept = default;
 };
 
 SHA256Hasher::SHA256Hasher() : pImpl(std::make_unique<Impl>()) {
-    if (EVP_DigestInit_ex(pImpl->ctx, EVP_sha256(), nullptr) != 1) {
-        throw std::runtime_error("Failed to initialize SHA256");
+    if (EVP_DigestInit_ex(pImpl->ctx.get(), EVP_sha256(), nullptr) != 1) {
+        throw std::runtime_error("Failed to initialize SHA256: " + opensslErrorString());
     }
 }
 
@@ -73,119 +112,90 @@ SHA256Hasher::SHA256Hasher(SHA256Hasher&&) noexcept = default;
 SHA256Hasher& SHA256Hasher::operator=(SHA256Hasher&&) noexcept = default;
 
 void SHA256Hasher::init() {
-    if (EVP_DigestInit_ex(pImpl->ctx, EVP_sha256(), nullptr) != 1) {
-        throw std::runtime_error("Failed to initialize SHA256");
+    if (!pImpl || !pImpl->ctx) {
+        throw std::runtime_error("SHA256Hasher is in a moved-from state");
+    }
+    if (EVP_DigestInit_ex(pImpl->ctx.get(), EVP_sha256(), nullptr) != 1) {
+        throw std::runtime_error("Failed to initialize SHA256: " + opensslErrorString());
     }
 }
 
 void SHA256Hasher::update(std::span<const std::byte> data) {
-    if (EVP_DigestUpdate(pImpl->ctx, data.data(), data.size()) != 1) {
-        throw std::runtime_error("Failed to update SHA256");
+    if (!pImpl || !pImpl->ctx) {
+        throw std::runtime_error("SHA256Hasher is in a moved-from state");
+    }
+    if (data.empty()) {
+        return;
+    }
+    if (EVP_DigestUpdate(pImpl->ctx.get(), data.data(), data.size()) != 1) {
+        throw std::runtime_error("Failed to update SHA256: " + opensslErrorString());
     }
 }
 
 std::string SHA256Hasher::finalize() {
-    std::array<unsigned char, EVP_MAX_MD_SIZE> hash{};
+    if (!pImpl || !pImpl->ctx) {
+        throw std::runtime_error("SHA256Hasher is in a moved-from state");
+    }
+    std::array<std::uint8_t, EVP_MAX_MD_SIZE> hash{};
     unsigned int hashLen = 0;
 
-    if (EVP_DigestFinal_ex(pImpl->ctx, hash.data(), &hashLen) != 1) {
-        throw std::runtime_error("Failed to finalize SHA256");
+    if (EVP_DigestFinal_ex(pImpl->ctx.get(), hash.data(), &hashLen) != 1) {
+        throw std::runtime_error("Failed to finalize SHA256: " + opensslErrorString());
     }
 
-    std::string result = bytesToHex(hash.data(), hashLen);
+    std::string result = hexEncode(std::span<const std::uint8_t>(hash.data(), hashLen));
 
     // Reset for potential reuse
-    if (EVP_DigestInit_ex(pImpl->ctx, EVP_sha256(), nullptr) != 1) {
-        throw std::runtime_error("Failed to re-initialize SHA256 after finalize");
+    if (EVP_DigestInit_ex(pImpl->ctx.get(), EVP_sha256(), nullptr) != 1) {
+        throw std::runtime_error("Failed to re-initialize SHA256 after finalize: " +
+                                 opensslErrorString());
     }
 
     return result;
 }
 
 std::string SHA256Hasher::hashFile(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        throw std::runtime_error(fmt::format("Failed to open file: {}", path.string()));
+    if (!pImpl) {
+        throw std::runtime_error("SHA256Hasher is in a moved-from state");
     }
-
-    if (EVP_DigestInit_ex(pImpl->ctx, EVP_sha256(), nullptr) != 1) {
-        throw std::runtime_error("Failed to initialize SHA256 for hashFile");
+    auto res = hashFileImpl(path, pImpl->progressCallback);
+    if (!res) {
+        throw std::runtime_error(res.error().message);
     }
-
-    constexpr size_t bufferSize = DEFAULT_BUFFER_SIZE;
-    std::vector<std::byte> buffer(bufferSize);
-
-    auto fileSize = std::filesystem::file_size(path);
-    uint64_t processed = 0;
-
-    while (file) {
-        file.read(reinterpret_cast<char*>(buffer.data()), bufferSize);
-        auto bytesRead = file.gcount();
-
-        if (bytesRead > 0) {
-            if (EVP_DigestUpdate(pImpl->ctx, buffer.data(), static_cast<size_t>(bytesRead)) != 1) {
-                throw std::runtime_error("Failed to update SHA256 for hashFile");
-            }
-            processed += static_cast<uint64_t>(bytesRead);
-
-            if (pImpl->progressCallback) {
-                pImpl->progressCallback(processed, fileSize);
-            }
-        }
-    }
-
-    std::array<unsigned char, EVP_MAX_MD_SIZE> hash{};
-    unsigned int hashLen = 0;
-    if (EVP_DigestFinal_ex(pImpl->ctx, hash.data(), &hashLen) != 1) {
-        throw std::runtime_error("Failed to finalize SHA256 for hashFile");
-    }
-
-    return bytesToHex(hash.data(), hashLen);
+    return std::move(res.value());
 }
 
 std::future<Result<std::string>> SHA256Hasher::hashFileAsync(const std::filesystem::path& path) {
-    return std::async(std::launch::async, [this, path]() -> Result<std::string> {
-        try {
-            return hashFile(path);
-        } catch (const std::exception& e) {
-            spdlog::error("Failed to hash file {}: {}", path.string(), e.what());
-            return Result<std::string>(ErrorCode::FileNotFound);
-        }
-    });
+    ProgressCallback callback = pImpl ? pImpl->progressCallback : ProgressCallback{};
+    return std::async(
+        std::launch::async, [path, callback = std::move(callback)]() -> Result<std::string> {
+            try {
+                auto res = hashFileImpl(path, callback);
+                if (!res) {
+                    spdlog::error("Failed to hash file {}: {}", path.string(), res.error().message);
+                }
+                return res;
+            } catch (const std::exception& e) {
+                spdlog::error("Failed to hash file {}: {}", path.string(), e.what());
+                return Error{ErrorCode::InternalError, e.what()};
+            }
+        });
 }
 
 void SHA256Hasher::setProgressCallback(ProgressCallback callback) {
+    if (!pImpl) {
+        throw std::runtime_error("SHA256Hasher is in a moved-from state");
+    }
     pImpl->progressCallback = std::move(callback);
 }
 
 std::string SHA256Hasher::hash(std::span<const std::byte> data) {
-    auto* ctx = EVP_MD_CTX_new();
-    if (!ctx) {
-        throw std::runtime_error("Failed to initialize one-shot SHA256 context");
+    auto raw = sha256Raw(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(data.data()), data.size()));
+    if (!raw) {
+        throw std::runtime_error(raw.error().message);
     }
-
-    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-    unsigned int digestLen = 0;
-
-    if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
-        EVP_MD_CTX_free(ctx);
-        throw std::runtime_error("Failed to initialize one-shot SHA256 context");
-    }
-
-    if (!data.empty()) {
-        if (EVP_DigestUpdate(ctx, data.data(), data.size()) != 1) {
-            EVP_MD_CTX_free(ctx);
-            throw std::runtime_error("Failed to update one-shot SHA256 hash");
-        }
-    }
-
-    if (EVP_DigestFinal_ex(ctx, digest.data(), &digestLen) != 1) {
-        EVP_MD_CTX_free(ctx);
-        throw std::runtime_error("Failed to finalize one-shot SHA256 hash");
-    }
-
-    EVP_MD_CTX_free(ctx);
-    return bytesToHex(digest.data(), digestLen);
+    return hexEncode(raw.value());
 }
 
 std::unique_ptr<IContentHasher> createSHA256Hasher() {

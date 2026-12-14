@@ -97,7 +97,7 @@ public:
                                                          std::string_view ifNoneMatchEtag) const;
 
     // Pure helpers exposed for deterministic unit testing
-    static SigV4SignedRequest signSigV4Request(
+    static Result<SigV4SignedRequest> signSigV4Request(
         std::string_view method, std::string_view canonicalUri,
         std::vector<std::pair<std::string, std::string>> queryParams, std::string_view host,
         std::span<const std::byte> payload, std::string_view region, std::string_view accessKey,

@@ -30,11 +30,6 @@ constexpr std::array<std::uint8_t, kAeadNonceSize> kZeroNonce{};
 
 [[maybe_unused]] constexpr const char* kNotSupportedMsg = "OpenSSL >= 3.5 required for ML-KEM-768";
 
-struct CipherDeleter {
-    void operator()(EVP_CIPHER* p) const noexcept { EVP_CIPHER_free(p); }
-};
-using CipherPtr = std::unique_ptr<EVP_CIPHER, CipherDeleter>;
-
 std::string opensslContextError(const char* context) {
     const std::string detail = opensslErrorString();
     if (detail.empty() || detail == "unknown OpenSSL error") {
@@ -525,27 +520,53 @@ TransportState::~TransportState() {
     cleanse();
 }
 
-TransportState::TransportState(TransportState&& other) noexcept
-    : txKey_(other.txKey_), rxKey_(other.rxKey_), handshakeHash_(other.handshakeHash_),
-      txNonce_(other.txNonce_), rxNonce_(other.rxNonce_), valid_(other.valid_) {
-    other.cleanse();
+TransportState::TransportState(TransportState&& other) noexcept {
+    std::scoped_lock lock(other.txMutex_, other.rxMutex_);
+    txKey_ = other.txKey_;
+    rxKey_ = other.rxKey_;
+    handshakeHash_ = other.handshakeHash_;
+    txNonce_ = other.txNonce_;
+    rxNonce_ = other.rxNonce_;
+    valid_ = other.valid_;
+    other.cleanseLocked();
 }
 
 TransportState& TransportState::operator=(TransportState&& other) noexcept {
     if (this != &other) {
-        cleanse();
+        std::scoped_lock lock(txMutex_, rxMutex_, other.txMutex_, other.rxMutex_);
+        cleanseLocked();
         txKey_ = other.txKey_;
         rxKey_ = other.rxKey_;
         handshakeHash_ = other.handshakeHash_;
         txNonce_ = other.txNonce_;
         rxNonce_ = other.rxNonce_;
         valid_ = other.valid_;
-        other.cleanse();
+        other.cleanseLocked();
     }
     return *this;
 }
 
+std::uint64_t TransportState::txNonce() const noexcept {
+    std::lock_guard<std::mutex> lock(txMutex_);
+    return txNonce_;
+}
+
+std::uint64_t TransportState::rxNonce() const noexcept {
+    std::lock_guard<std::mutex> lock(rxMutex_);
+    return rxNonce_;
+}
+
+bool TransportState::valid() const noexcept {
+    std::scoped_lock lock(txMutex_, rxMutex_);
+    return valid_;
+}
+
 void TransportState::cleanse() noexcept {
+    std::scoped_lock lock(txMutex_, rxMutex_);
+    cleanseLocked();
+}
+
+void TransportState::cleanseLocked() noexcept {
     OPENSSL_cleanse(txKey_.data(), txKey_.size());
     OPENSSL_cleanse(rxKey_.data(), rxKey_.size());
     OPENSSL_cleanse(handshakeHash_.data(), handshakeHash_.size());
@@ -572,11 +593,16 @@ TransportState::fromKeys(const std::array<std::uint8_t, kAeadKeySize>& txKey,
 Result<std::vector<std::uint8_t>>
 TransportState::encryptFrame(std::span<const std::uint8_t> plaintext,
                              std::span<const std::uint8_t> aad) {
+    std::lock_guard<std::mutex> lock(txMutex_);
     if (!valid_) {
         return Error{ErrorCode::InvalidState, "TransportState is not initialized"};
     }
     if (txNonce_ == std::numeric_limits<std::uint64_t>::max()) {
         return Error{ErrorCode::ResourceExhausted, "TransportState TX nonce counter exhausted"};
+    }
+    constexpr auto kMaxInt = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (plaintext.size() > kMaxInt - kAeadTagSize || aad.size() > kMaxInt) {
+        return Error{ErrorCode::InvalidArgument, "AEAD input exceeds OpenSSL int size limit"};
     }
 
     const auto nonce = encodeNoiseNonce(txNonce_);
@@ -594,6 +620,7 @@ TransportState::encryptFrame(std::span<const std::uint8_t> plaintext,
 Result<std::vector<std::uint8_t>>
 TransportState::decryptFrame(std::span<const std::uint8_t> ciphertextWithTag,
                              std::span<const std::uint8_t> aad) {
+    std::lock_guard<std::mutex> lock(rxMutex_);
     if (!valid_) {
         return Error{ErrorCode::InvalidState, "TransportState is not initialized"};
     }
@@ -605,6 +632,10 @@ TransportState::decryptFrame(std::span<const std::uint8_t> ciphertextWithTag,
     }
 
     const std::size_t ptLen = ciphertextWithTag.size() - kAeadTagSize;
+    constexpr auto kMaxInt = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (ptLen > kMaxInt || aad.size() > kMaxInt) {
+        return Error{ErrorCode::InvalidArgument, "AEAD input exceeds OpenSSL int size limit"};
+    }
     const auto ctSpan = ciphertextWithTag.subspan(0, ptLen);
     const auto* tagPtr = ciphertextWithTag.data() + ptLen;
 
