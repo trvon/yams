@@ -1359,13 +1359,17 @@ void MemorySyncLoop::testingSetScratchAllocationObserver(std::function<void()> o
 #endif
 
 Result<std::shared_ptr<MemorySyncLoop::SweepStore>> MemorySyncLoop::makeSweepStore() {
-    auto verifier = [auth = writerAuth_, corpus = corpusId_,
+    auto verifier = [auth = writerAuth_, trust = runtimeTrust_, corpus = corpusId_,
                      epoch = corpusEpoch_](const MemoryIndexRecord& record) {
         if (!record.hasValidIdentity(corpus, epoch, record.logicalKey)) {
             return false;
         }
         const bool signedRecord = record.schemaVersion == kAuthenticatedMemoryIndexSchemaVersion;
-        return !(signedRecord || (auth && auth->required())) || (auth && auth->verify(record));
+        if (!(signedRecord || (auth && auth->required()) || trust != nullptr)) {
+            return true;
+        }
+        return (auth && auth->verify(record)) ||
+               (trust && verifyRecordWithRuntimeTrust(*trust, auth, corpus, epoch, record));
     };
     const auto rowBytes = std::max<std::size_t>(
         4096,
@@ -3557,10 +3561,15 @@ MemorySyncLoop::loadWriterRecord(const std::string& key, std::string_view expect
     }
     const bool authenticated =
         record.value().schemaVersion == kAuthenticatedMemoryIndexSchemaVersion;
-    if ((authenticated || (writerAuth_ && writerAuth_->required())) &&
-        (!writerAuth_ || !writerAuth_->verify(record.value()))) {
-        return Error{ErrorCode::Unauthorized,
-                     "local direct-delta envelope failed writer authentication"};
+    if (authenticated || (writerAuth_ && writerAuth_->required()) || runtimeTrust_) {
+        const bool verified =
+            (writerAuth_ && writerAuth_->verify(record.value())) ||
+            (runtimeTrust_ && verifyRecordWithRuntimeTrust(*runtimeTrust_, writerAuth_, corpusId_,
+                                                           corpusEpoch_, record.value()));
+        if (!verified) {
+            return Error{ErrorCode::Unauthorized,
+                         "local direct-delta envelope failed writer authentication"};
+        }
     }
     return std::optional<MemoryIndexRecord>{std::move(record.value())};
 }
@@ -4631,8 +4640,16 @@ Result<void> MemorySyncLoop::ensureHistoryEntries(std::string_view writerId,
                             record.value().hasValidIdentity(corpusId_, corpusEpoch_, logicalKey)) {
                             const bool authenticated = record.value().schemaVersion ==
                                                        kAuthenticatedMemoryIndexSchemaVersion;
-                            if ((!authenticated && !(writerAuth_ && writerAuth_->required())) ||
-                                (writerAuth_ && writerAuth_->verify(record.value()))) {
+                            const bool requiresAuth = authenticated ||
+                                                      (writerAuth_ && writerAuth_->required()) ||
+                                                      runtimeTrust_ != nullptr;
+                            const bool verified =
+                                !requiresAuth ||
+                                (writerAuth_ && writerAuth_->verify(record.value())) ||
+                                (runtimeTrust_ && verifyRecordWithRuntimeTrust(
+                                                      *runtimeTrust_, writerAuth_, corpusId_,
+                                                      corpusEpoch_, record.value()));
+                            if (verified) {
                                 const auto counter = record.value().vv.get(std::string(writerId));
                                 if (counter != 0 && counter <= state.targetCounter) {
                                     if (auto stored = storeHistoryMigrationCandidate(

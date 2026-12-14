@@ -1415,4 +1415,150 @@ buildSyncStatusSummary(const MemorySyncConfigSummary& config,
     return summary;
 }
 
+namespace {
+
+bool containsAsciiCaseInsensitive(std::string_view haystack, std::string_view needle) {
+    if (needle.empty() || haystack.size() < needle.size()) {
+        return false;
+    }
+    const auto it = std::search(
+        haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+        [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
+    return it != haystack.end();
+}
+
+bool isAuthOrSpkiFailure(const PairWatchState& previous, const PairWatchSnapshot& current) {
+    if (current.authFailures > previous.baselineAuthFailures) {
+        return true;
+    }
+    if (current.inboundFailures <= previous.baselineInboundFailures) {
+        return false;
+    }
+    if (containsAsciiCaseInsensitive(current.lastInboundFailureStage, "handshake") ||
+        containsAsciiCaseInsensitive(current.lastInboundFailureStage, "trust") ||
+        containsAsciiCaseInsensitive(current.lastInboundFailureStage, "auth")) {
+        return true;
+    }
+    return containsAsciiCaseInsensitive(current.lastInboundFailure, "spki") ||
+           containsAsciiCaseInsensitive(current.lastInboundFailure, "pin") ||
+           containsAsciiCaseInsensitive(current.lastInboundFailure, "trust") ||
+           containsAsciiCaseInsensitive(current.lastInboundFailure, "unauth") ||
+           containsAsciiCaseInsensitive(current.lastInboundFailure, "first contact") ||
+           containsAsciiCaseInsensitive(current.lastInboundFailure, "not enrolled") ||
+           containsAsciiCaseInsensitive(current.lastInboundFailure, "writer");
+}
+
+std::string findNewPeerId(const std::vector<std::string>& baseline,
+                          const std::vector<std::string>& current) {
+    for (const auto& peerId : current) {
+        if (std::find(baseline.begin(), baseline.end(), peerId) == baseline.end()) {
+            return peerId;
+        }
+    }
+    return {};
+}
+
+const char* pairWatchSpinnerFrame(std::size_t index) {
+    static constexpr const char* kFrames[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+    return kFrames[index % (sizeof(kFrames) / sizeof(kFrames[0]))];
+}
+
+} // namespace
+
+PairWatchState makeInitialPairWatchState(const PairWatchSnapshot& baseline) {
+    PairWatchState state;
+    state.phase = PairWatchPhase::Waiting;
+    state.baselinePeerCount = baseline.peerCount;
+    state.baselineInboundSessions = baseline.inboundSessions;
+    state.baselineInboundFailures = baseline.inboundFailures;
+    state.baselineSuccessfulCycles = baseline.successfulCycles;
+    state.baselineAuthFailures = baseline.authFailures;
+    state.baselinePeerIds = baseline.connectedPeerIds;
+    state.statusLine = "Waiting for peer to connect...";
+    state.done = false;
+    return state;
+}
+
+PairWatchState stepPairWatch(const PairWatchState& previous, const PairWatchSnapshot& current,
+                             std::uint32_t elapsedSeconds, std::uint32_t timeoutSeconds,
+                             std::size_t spinnerIndex, bool cancelled) {
+    PairWatchState next = previous;
+    next.hint.clear();
+
+    if (cancelled) {
+        next.phase = PairWatchPhase::Cancelled;
+        next.statusLine = "Stopped watching for peer.";
+        next.done = true;
+        return next;
+    }
+
+    if (isAuthOrSpkiFailure(previous, current)) {
+        next.phase = PairWatchPhase::AuthError;
+        next.statusLine =
+            "Peer rejected during pairing" + (!current.lastInboundFailure.empty()
+                                                  ? (": " + current.lastInboundFailure)
+                                                  : std::string(" (authentication/SPKI mismatch)"));
+        next.hint = "If this host enforces allow_first_contact = false, enroll the joining "
+                    "device first:\n  yams p2p enroll <peer-node-id> <peer-spki-pin>";
+        next.done = true;
+        return next;
+    }
+
+    std::string peerId = previous.connectedPeerId;
+    if (peerId.empty()) {
+        peerId = findNewPeerId(previous.baselinePeerIds, current.connectedPeerIds);
+    }
+    const bool newPeerObserved = !peerId.empty() || current.peerCount > previous.baselinePeerCount;
+    const bool newSessionCompleted =
+        current.inboundSessions > previous.baselineInboundSessions ||
+        (newPeerObserved && current.successfulCycles > previous.baselineSuccessfulCycles);
+
+    if (newSessionCompleted) {
+        next.phase = PairWatchPhase::Synced;
+        next.connectedPeerId = peerId;
+        std::ostringstream oss;
+        oss << "Synced";
+        if (!peerId.empty()) {
+            oss << " with " << peerId;
+        } else {
+            oss << " with peer";
+        }
+        oss << " (" << current.records << " records)";
+        next.statusLine = oss.str();
+        next.done = true;
+        return next;
+    }
+
+    if (newPeerObserved) {
+        next.phase = PairWatchPhase::Connected;
+        next.connectedPeerId = peerId;
+        std::ostringstream oss;
+        oss << pairWatchSpinnerFrame(spinnerIndex) << " Peer ";
+        if (!peerId.empty()) {
+            oss << peerId << " ";
+        }
+        oss << "connected — waiting for initial sync... (" << elapsedSeconds << "s / "
+            << timeoutSeconds << "s)";
+        next.statusLine = oss.str();
+        next.done = false;
+        return next;
+    }
+
+    if (timeoutSeconds > 0 && elapsedSeconds >= timeoutSeconds) {
+        next.phase = PairWatchPhase::TimedOut;
+        next.statusLine = "Timed out waiting for peer after " + std::to_string(timeoutSeconds) +
+                          "s (pairing URI remains valid until its TTL expires).";
+        next.done = true;
+        return next;
+    }
+
+    next.phase = PairWatchPhase::Waiting;
+    std::ostringstream oss;
+    oss << pairWatchSpinnerFrame(spinnerIndex) << " Waiting for peer to scan QR... ("
+        << elapsedSeconds << "s / " << timeoutSeconds << "s)";
+    next.statusLine = oss.str();
+    next.done = false;
+    return next;
+}
+
 } // namespace yams::cli

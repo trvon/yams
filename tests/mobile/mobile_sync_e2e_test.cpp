@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 YAMS Contributors
+
+#include <nlohmann/json.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include "../../src/mobile/mobile_sync.h"
+
+#include <yams/api/content_store_builder.h>
+#include <yams/crypto/ed25519.h>
+#include <yams/crypto/encoding.h>
+#include <yams/crypto/hasher.h>
+#include <yams/daemon/p2p/p2p_manager.h>
+#include <yams/memory_sync/content_blob_sync.h>
+#include <yams/memory_sync/memory_sync_config.h>
+#include <yams/memory_sync/memory_sync_service.h>
+#include <yams/memory_sync/pairing_uri.h>
+#include <yams/memory_sync/sync_trust.h>
+#include <yams/memory_sync/writer_auth.h>
+#include <yams/metadata/connection_pool.h>
+#include <yams/metadata/database.h>
+#include <yams/metadata/document_metadata.h>
+#include <yams/metadata/metadata_repository.h>
+#include <yams/metadata/metadata_sync_adapter.h>
+#include <yams/metadata/migration.h>
+#include <yams/storage/storage_backend.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <random>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::filesystem::path makeUniqueTempDir(std::string_view prefix) {
+    auto base = std::filesystem::temp_directory_path();
+    std::random_device rd;
+    std::mt19937_64 rng(rd());
+    std::filesystem::path candidate;
+    do {
+        candidate = base / (std::string(prefix) + "-" + std::to_string(rng()));
+    } while (std::filesystem::exists(candidate));
+    std::filesystem::create_directories(candidate);
+    return candidate;
+}
+
+struct TempDirGuard {
+    std::filesystem::path path;
+    explicit TempDirGuard(std::filesystem::path p) : path(std::move(p)) {}
+    ~TempDirGuard() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+};
+
+struct LocalStorageHarness {
+    std::filesystem::path rootDir;
+    std::unique_ptr<yams::metadata::Database> database;
+    std::unique_ptr<yams::metadata::ConnectionPool> pool;
+    std::shared_ptr<yams::metadata::MetadataRepository> repo;
+    std::shared_ptr<yams::api::IContentStore> store;
+
+    explicit LocalStorageHarness(std::filesystem::path dir) : rootDir(std::move(dir)) {
+        std::filesystem::create_directories(rootDir / "storage");
+        auto dbPath = rootDir / "yams.db";
+        database = std::make_unique<yams::metadata::Database>();
+        REQUIRE(
+            database->open(dbPath.string(), yams::metadata::ConnectionMode::Create).has_value());
+
+        yams::metadata::MigrationManager migrator(*database);
+        REQUIRE(migrator.initialize().has_value());
+        migrator.registerMigrations(yams::metadata::YamsMetadataMigrations::getAllMigrations());
+        REQUIRE(migrator.migrate().has_value());
+
+        yams::metadata::ConnectionPoolConfig poolCfg;
+        poolCfg.minConnections = 1;
+        poolCfg.maxConnections = 2;
+        pool = std::make_unique<yams::metadata::ConnectionPool>(dbPath.string(), poolCfg);
+        repo = std::make_shared<yams::metadata::MetadataRepository>(*pool);
+
+        yams::api::ContentStoreBuilder builder;
+        auto built = builder.withStoragePath(rootDir / "storage")
+                         .withCompression(false)
+                         .withDeduplication(true)
+                         .build();
+        REQUIRE(built.has_value());
+        store = std::shared_ptr<yams::api::IContentStore>(std::move(built.value()));
+    }
+
+    yams::metadata::DocumentInfo insertNote(const std::string& fileName,
+                                            const std::string& content) {
+        const auto filePath = rootDir / fileName;
+        {
+            std::ofstream out(filePath, std::ios::binary | std::ios::trunc);
+            out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        }
+        auto storeRes = store->store(filePath);
+        REQUIRE(storeRes.has_value());
+
+        yams::metadata::DocumentInfo doc;
+        doc.filePath = filePath.string();
+        doc.fileName = fileName;
+        doc.fileExtension = ".txt";
+        doc.fileSize = static_cast<std::int64_t>(content.size());
+        doc.sha256Hash = storeRes.value().contentHash;
+        doc.mimeType = "text/plain";
+        doc.createdTime =
+            std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+        doc.modifiedTime = doc.createdTime;
+        doc.indexedTime = doc.createdTime;
+        doc.contentExtracted = true;
+        doc.extractionStatus = yams::metadata::ExtractionStatus::Success;
+
+        auto insertedId = repo->insertDocument(doc);
+        REQUIRE(insertedId.has_value());
+        doc.id = insertedId.value();
+        return doc;
+    }
+};
+
+std::string buildSignedInviteUri(const std::string& host, std::uint16_t port,
+                                 const std::string& corpusId, std::uint64_t epoch,
+                                 const std::string& nodeId, const std::string& privateKeyPem,
+                                 const std::string& publicKeyPem) {
+    yams::memory_sync::SyncInviteToken token;
+    token.version = yams::memory_sync::SyncInviteToken::kCurrentVersion;
+    token.corpusId = corpusId;
+    token.epoch = epoch;
+    token.role = yams::memory_sync::SyncRole::Writer;
+    token.inviterNodeId = nodeId;
+    token.inviterPubKey = publicKeyPem;
+    token.expiresAtUnixSec = std::chrono::duration_cast<std::chrono::seconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count() +
+                             600;
+    REQUIRE(yams::crypto::randomBytes(token.nonce).has_value());
+    auto sig = yams::crypto::signEd25519Hex(privateKeyPem, token.canonicalPayload());
+    REQUIRE(sig.has_value());
+    token.signatureHex = std::move(sig).value();
+
+    auto tokStr = token.toTokenString();
+    REQUIRE(tokStr.has_value());
+
+    yams::memory_sync::PairingUri uri;
+    uri.host = host;
+    uri.port = port;
+    uri.ring = corpusId;
+    uri.epoch = epoch;
+    uri.nodeId = nodeId;
+    uri.token = std::move(tokStr).value();
+    uri.role = yams::memory_sync::SyncRole::Writer;
+    auto formatted = yams::memory_sync::formatPairingUri(uri);
+    REQUIRE(formatted.has_value());
+    return formatted.value();
+}
+
+} // namespace
+
+TEST_CASE("MobileSyncStore E2E LAN sync: non-v1 keyId auth, bidirectional materialization, and "
+          "structured error persistence",
+          "[mobile][sync][p2p][e2e]") {
+    const auto tempRoot = makeUniqueTempDir("yams-mobile-sync-e2e");
+    TempDirGuard guard(tempRoot);
+
+    const std::string corpusId = "team-sync";
+    const std::uint64_t corpusEpoch = 2;
+
+    // 1. Desktop responder harness with a seeded document.
+    LocalStorageHarness desktopStorage(tempRoot / "desktop_data");
+    const std::string desktopBody = "hello from desktop responder sync corpus";
+    const auto desktopDoc = desktopStorage.insertNote("desktop_note.txt", desktopBody);
+
+    auto desktopKpRes = yams::crypto::generateEd25519KeyPairPem();
+    REQUIRE(desktopKpRes.has_value());
+    const auto& desktopKp = desktopKpRes.value();
+    const std::string desktopNodeId = "desktop-hub-1";
+    // Deliberately use a non-"<nodeId>-v1" keyId to verify RuntimeTrustStore verification
+    // during direct delta_exchange without writer quarantine.
+    const std::string desktopKeyId = "desktop-custom-key-2026";
+
+    // 2. Mobile store harness (initialized first so we know its nodeId & public key).
+    LocalStorageHarness mobileStorage(tempRoot / "mobile_data");
+    yams::mobile::sync::MobileSyncStore mobileSync(tempRoot / "mobile_sync", mobileStorage.store,
+                                                   mobileStorage.repo);
+    auto initStatusRes = mobileSync.statusJson();
+    REQUIRE(initStatusRes.has_value());
+    auto initStatus = nlohmann::json::parse(initStatusRes.value());
+    const std::string mobileNodeId = initStatus.at("localNodeId").get<std::string>();
+    CHECK(initStatus.at("lastError").get<std::string>().empty());
+    CHECK(initStatus.at("lastErrorStage").get<std::string>().empty());
+
+    // Read mobile public key from sync_state.json so the responder trusts mobile as a writer.
+    std::string mobilePubKeyPem;
+    {
+        std::ifstream in(tempRoot / "mobile_sync" / "sync_state.json");
+        auto persisted = nlohmann::json::parse(in);
+        mobilePubKeyPem = persisted.at("localPublicKeyPem").get<std::string>();
+        REQUIRE(!mobilePubKeyPem.empty());
+    }
+
+    // 3. First exercise failure persistence against an unreachable peer, then revoke it.
+    {
+        auto deadKp = yams::crypto::generateEd25519KeyPairPem();
+        REQUIRE(deadKp.has_value());
+        const std::string deadUri =
+            buildSignedInviteUri("127.0.0.1", 1, corpusId, corpusEpoch, "dead-peer-1",
+                                 deadKp.value().privateKeyPem, deadKp.value().publicKeyPem);
+        auto prevRes = mobileSync.acceptInviteJson(
+            nlohmann::json{{"uri", deadUri}, {"confirm", false}}.dump());
+        REQUIRE(prevRes.has_value());
+        const auto sas = nlohmann::json::parse(prevRes.value()).at("sasCode").get<std::string>();
+        auto confRes = mobileSync.acceptInviteJson(
+            nlohmann::json{{"uri", deadUri}, {"confirm", true}, {"confirmedSas", sas}}.dump());
+        REQUIRE(confRes.has_value());
+
+        auto failTrigRes =
+            mobileSync.triggerJson(nlohmann::json{{"mode", "lan"}, {"timeoutMs", 1500}}.dump());
+        REQUIRE(failTrigRes.has_value());
+        auto failTrig = nlohmann::json::parse(failTrigRes.value());
+        CHECK(failTrig.at("triggered") == false);
+        CHECK(failTrig.at("reachable") == false);
+        CHECK(!failTrig.at("error").get<std::string>().empty());
+        CHECK(failTrig.at("stage").get<std::string>() == "lan_sync");
+
+        auto errStatusRes = mobileSync.statusJson();
+        REQUIRE(errStatusRes.has_value());
+        auto errStatus = nlohmann::json::parse(errStatusRes.value());
+        CHECK(!errStatus.at("lastError").get<std::string>().empty());
+        CHECK(errStatus.at("lastErrorStage").get<std::string>() == "lan_sync");
+
+        REQUIRE(mobileSync.revokePeerJson(nlohmann::json{{"nodeId", "dead-peer-1"}}.dump())
+                    .has_value());
+    }
+
+    // 4. Start desktop responder MemorySyncService + P2pManager on 127.0.0.1:0.
+    yams::memory_sync::WriterAuthConfig desktopAuthCfg;
+    desktopAuthCfg.required = true;
+    desktopAuthCfg.localWriterId = desktopNodeId;
+    desktopAuthCfg.localKeyId = desktopKeyId;
+    desktopAuthCfg.localPrivateKeyPem = desktopKp.privateKeyPem;
+    desktopAuthCfg.trustedKeys.push_back(yams::memory_sync::TrustedWriterKey{
+        .writerId = desktopNodeId,
+        .keyId = desktopKeyId,
+        .publicKeyPem = desktopKp.publicKeyPem,
+        .revoked = false,
+    });
+    auto desktopWriterAuth = yams::memory_sync::WriterAuthenticator::create(
+        std::move(desktopAuthCfg), corpusId, corpusEpoch);
+    REQUIRE(desktopWriterAuth.has_value());
+
+    auto desktopTrust = std::make_shared<yams::memory_sync::RuntimeTrustStore>();
+    REQUIRE(
+        desktopTrust
+            ->enrollPeer(desktopNodeId, desktopKp.publicKeyPem, yams::memory_sync::SyncRole::Writer)
+            .has_value());
+    REQUIRE(
+        desktopTrust->enrollPeer(mobileNodeId, mobilePubKeyPem, yams::memory_sync::SyncRole::Writer)
+            .has_value());
+
+    const auto desktopOpStore = tempRoot / "desktop_op_store";
+    std::filesystem::create_directories(desktopOpStore);
+    auto desktopBackend = std::make_unique<yams::storage::FilesystemBackend>();
+    yams::storage::BackendConfig backendCfg;
+    backendCfg.type = "filesystem";
+    backendCfg.localPath = desktopOpStore;
+    REQUIRE(desktopBackend->initialize(backendCfg).has_value());
+
+    yams::memory_sync::MemorySyncConfig desktopSyncCfg(
+        desktopNodeId, 5000, corpusId, corpusEpoch, {}, false, desktopWriterAuth.value(),
+        corpusId + ":" + std::to_string(corpusEpoch));
+    desktopSyncCfg.exclusiveBackend = true;
+
+    yams::memory_sync::MemorySyncService desktopSync(std::move(desktopBackend),
+                                                     std::move(desktopSyncCfg), {}, false);
+    desktopSync.setRuntimeTrust(desktopTrust, yams::memory_sync::SyncRole::Writer);
+    REQUIRE(desktopSync.syncFully().has_value());
+
+    // Publish seeded desktop document into desktopSync.
+    {
+        yams::memory_sync::ContentBlobSyncAdapter blobAdapter{*desktopStorage.store, desktopSync};
+        auto blobPub = blobAdapter.publishExisting(desktopDoc.sha256Hash);
+        REQUIRE(blobPub.has_value());
+        yams::metadata::MetadataSyncAdapter metaAdapter{*desktopStorage.repo, desktopSync};
+        REQUIRE(metaAdapter.publish(desktopDoc, {}).has_value());
+    }
+
+    yams::daemon::p2p::P2pManagerOptions responderOpts{
+        .nodeId = desktopNodeId,
+        .corpusId = corpusId,
+        .corpusEpoch = corpusEpoch,
+        .privateKeyPem = desktopKp.privateKeyPem,
+        .databasePath = tempRoot / "desktop_p2p_peers.db",
+        .listenHost = "127.0.0.1",
+        .listenPort = 0,
+        .allowFirstContact = true,
+        .timeout = std::chrono::seconds(10),
+        .sessionTimeout = std::chrono::seconds(30),
+        .roleMode = yams::daemon::p2p::P2pRoleMode::Hub,
+    };
+    auto responderRes =
+        yams::daemon::p2p::P2pManager::create(std::move(responderOpts), desktopSync);
+    REQUIRE(responderRes.has_value());
+    auto& responder = *responderRes.value();
+    REQUIRE(responder.start().has_value());
+    const std::uint16_t responderPort = responder.boundPort();
+    REQUIRE(responderPort > 0);
+
+    // 5. Pair mobile with the live desktop responder and trigger LAN sync.
+    const std::string liveUri =
+        buildSignedInviteUri("127.0.0.1", responderPort, corpusId, corpusEpoch, desktopNodeId,
+                             desktopKp.privateKeyPem, desktopKp.publicKeyPem);
+    auto previewRes =
+        mobileSync.acceptInviteJson(nlohmann::json{{"uri", liveUri}, {"confirm", false}}.dump());
+    REQUIRE(previewRes.has_value());
+    const auto liveSas = nlohmann::json::parse(previewRes.value()).at("sasCode").get<std::string>();
+    auto confirmRes = mobileSync.acceptInviteJson(
+        nlohmann::json{{"uri", liveUri}, {"confirm", true}, {"confirmedSas", liveSas}}.dump());
+    REQUIRE(confirmRes.has_value());
+    CHECK(nlohmann::json::parse(confirmRes.value()).at("enrolled") == true);
+
+    auto syncRes1 = mobileSync.triggerJson(nlohmann::json{{"mode", "lan"}}.dump());
+    REQUIRE(syncRes1.has_value());
+    auto syncJson1 = nlohmann::json::parse(syncRes1.value());
+    INFO("First LAN sync response: " << syncJson1.dump());
+    CHECK(syncJson1.at("triggered") == true);
+    CHECK(syncJson1.at("reachable") == true);
+    CHECK(syncJson1.at("connected_peers").get<std::size_t>() == 1U);
+    CHECK(syncJson1.at("pulled_deltas").get<std::size_t>() >= 2U);
+    CHECK(syncJson1.at("appliedDocs").get<std::size_t>() >= 1U);
+
+    // Verify lastError / lastErrorStage were cleared on success.
+    auto postStatusRes = mobileSync.statusJson();
+    REQUIRE(postStatusRes.has_value());
+    auto postStatus = nlohmann::json::parse(postStatusRes.value());
+    CHECK(postStatus.at("lastError").get<std::string>().empty());
+    CHECK(postStatus.at("lastErrorStage").get<std::string>().empty());
+
+    // Verify the desktop document materialized into mobile ContentStore + MetadataRepository.
+    auto mobileExists = mobileStorage.store->exists(desktopDoc.sha256Hash);
+    REQUIRE(mobileExists.has_value());
+    CHECK(mobileExists.value() == true);
+
+    auto mobileBytes = mobileStorage.store->retrieveBytes(desktopDoc.sha256Hash);
+    REQUIRE(mobileBytes.has_value());
+    std::string materializedText(reinterpret_cast<const char*>(mobileBytes.value().data()),
+                                 mobileBytes.value().size());
+    CHECK(materializedText == desktopBody);
+
+    yams::metadata::DocumentQueryOptions mobileQuery;
+    mobileQuery.limit = 50;
+    auto mobileDocs = mobileStorage.repo->queryDocuments(mobileQuery);
+    REQUIRE(mobileDocs.has_value());
+    bool foundDesktopDocOnMobile = false;
+    for (const auto& d : mobileDocs.value()) {
+        if (d.sha256Hash == desktopDoc.sha256Hash) {
+            foundDesktopDocOnMobile = true;
+            break;
+        }
+    }
+    CHECK(foundDesktopDocOnMobile);
+
+    // 6. Create a new note on mobile and verify bidirectional push back to desktop responder.
+    const std::string mobileBody = "note created on mobile device for desktop sync";
+    const auto mobileDoc = mobileStorage.insertNote("mobile_note.txt", mobileBody);
+
+    auto syncRes2 = mobileSync.triggerJson(nlohmann::json{{"mode", "lan"}}.dump());
+    REQUIRE(syncRes2.has_value());
+    auto syncJson2 = nlohmann::json::parse(syncRes2.value());
+    INFO("Second LAN sync response: " << syncJson2.dump());
+    CHECK(syncJson2.at("triggered") == true);
+    CHECK(syncJson2.at("publishedDocs").get<std::size_t>() >= 1U);
+    CHECK(syncJson2.at("pushed_deltas").get<std::size_t>() >= 2U);
+    CHECK(desktopSync.quarantinedRecordCount() == 0U);
+
+    // Materialize the pushed mobile document on the desktop responder and verify it appears.
+    {
+        yams::memory_sync::ContentBlobSyncAdapter blobAdapter{*desktopStorage.store, desktopSync};
+        auto blobPass = blobAdapter.applyCommitted();
+        REQUIRE(blobPass.has_value());
+        yams::metadata::MetadataSyncAdapter metaAdapter{
+            *desktopStorage.repo, desktopSync,
+            [&](std::string_view hash) { return desktopStorage.store->exists(std::string(hash)); }};
+        auto metaApplied = metaAdapter.apply();
+        REQUIRE(metaApplied.has_value());
+        CHECK(metaApplied.value() >= 1U);
+    }
+
+    auto desktopHasMobile = desktopStorage.repo->getDocumentByHash(mobileDoc.sha256Hash);
+    REQUIRE(desktopHasMobile.has_value());
+    CHECK(desktopHasMobile.value().has_value());
+
+    responder.stop();
+}

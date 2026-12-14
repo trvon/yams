@@ -283,6 +283,9 @@ Error transportError(const TimedOperation& operation, std::string_view action,
     if (locallyClosed || operation.error == boost::asio::error::operation_aborted) {
         return Error{ErrorCode::OperationCancelled, std::string(action) + " cancelled"};
     }
+    if (operation.error == boost::asio::ssl::error::stream_truncated) {
+        return Error{ErrorCode::NotFound, "peer closed connection (stream truncated)"};
+    }
     if (operation.error == boost::asio::error::eof ||
         operation.error == boost::asio::error::connection_reset ||
         operation.error == boost::asio::error::broken_pipe) {

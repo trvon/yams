@@ -265,6 +265,14 @@ public:
     MemorySyncService(const MemorySyncService&) = delete;
     MemorySyncService& operator=(const MemorySyncService&) = delete;
 
+    /// Configure runtime peer trust and local writer/reader role on the underlying sync loop.
+    /// Must be called before starting periodic sync or invoking direct-delta sessions.
+    void setRuntimeTrust(std::shared_ptr<RuntimeTrustStore> trustStore,
+                         SyncRole localRole = SyncRole::Writer) {
+        std::lock_guard<std::mutex> lock(loopMutex_);
+        loop_.setRuntimeTrust(std::move(trustStore), localRole);
+    }
+
     /// Start the periodic sync worker (idempotent).
     Result<void> start() {
         if (activeCallbackSnapshot() != nullptr) {

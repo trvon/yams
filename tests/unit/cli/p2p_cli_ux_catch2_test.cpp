@@ -546,3 +546,69 @@ TEST_CASE("buildSyncStatusSummary formats paused and enabled states cleanly",
     CHECK(liveWhilePaused.started == true);
     CHECK(liveWhilePaused.json.at("state") == "enabled");
 }
+
+TEST_CASE("stepPairWatch transitions cleanly across Waiting, Connected, Synced, AuthError, "
+          "Timeout, and Cancel",
+          "[cli][p2p][pair][watch]") {
+    yams::cli::PairWatchSnapshot baseline;
+    baseline.peerCount = 1;
+    baseline.inboundSessions = 2;
+    baseline.inboundFailures = 0;
+    baseline.successfulCycles = 5;
+    baseline.records = 10;
+    baseline.authFailures = 0;
+    baseline.connectedPeerIds = {"existing-peer"};
+
+    const auto init = yams::cli::makeInitialPairWatchState(baseline);
+    CHECK(init.phase == yams::cli::PairWatchPhase::Waiting);
+    CHECK(!init.done);
+
+    SECTION("Waiting -> Connected -> Synced") {
+        const auto s1 = yams::cli::stepPairWatch(init, baseline, 1, 60, 0);
+        CHECK(s1.phase == yams::cli::PairWatchPhase::Waiting);
+        CHECK(!s1.done);
+        CHECK(s1.statusLine.find("1s / 60s") != std::string::npos);
+
+        auto connectedSnap = baseline;
+        connectedSnap.peerCount = 2;
+        connectedSnap.connectedPeerIds.push_back("phone-node-1");
+        const auto s2 = yams::cli::stepPairWatch(s1, connectedSnap, 3, 60, 1);
+        CHECK(s2.phase == yams::cli::PairWatchPhase::Connected);
+        CHECK(!s2.done);
+        CHECK(s2.connectedPeerId == "phone-node-1");
+        CHECK(s2.statusLine.find("phone-node-1") != std::string::npos);
+
+        auto syncedSnap = connectedSnap;
+        syncedSnap.inboundSessions = 3;
+        syncedSnap.records = 14;
+        const auto s3 = yams::cli::stepPairWatch(s2, syncedSnap, 4, 60, 2);
+        CHECK(s3.phase == yams::cli::PairWatchPhase::Synced);
+        CHECK(s3.done);
+        CHECK(s3.statusLine.find("Synced with phone-node-1") != std::string::npos);
+        CHECK(s3.statusLine.find("14 records") != std::string::npos);
+    }
+
+    SECTION("Auth/SPKI failure yields AuthError with actionable yams p2p enroll hint") {
+        auto errSnap = baseline;
+        errSnap.inboundFailures = 1;
+        errSnap.lastInboundFailureStage = "handshake";
+        errSnap.lastInboundFailure = "peer SPKI pin not enrolled (allow_first_contact=false)";
+        const auto s = yams::cli::stepPairWatch(init, errSnap, 2, 60, 1);
+        CHECK(s.phase == yams::cli::PairWatchPhase::AuthError);
+        CHECK(s.done);
+        CHECK(s.hint.find("yams p2p enroll") != std::string::npos);
+    }
+
+    SECTION("Timeout transitions to TimedOut with done=true") {
+        const auto s = yams::cli::stepPairWatch(init, baseline, 60, 60, 5);
+        CHECK(s.phase == yams::cli::PairWatchPhase::TimedOut);
+        CHECK(s.done);
+        CHECK(s.statusLine.find("60s") != std::string::npos);
+    }
+
+    SECTION("Cancellation transitions to Cancelled with done=true") {
+        const auto s = yams::cli::stepPairWatch(init, baseline, 5, 60, 2, /*cancelled=*/true);
+        CHECK(s.phase == yams::cli::PairWatchPhase::Cancelled);
+        CHECK(s.done);
+    }
+}

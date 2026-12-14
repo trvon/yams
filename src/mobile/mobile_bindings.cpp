@@ -1296,6 +1296,10 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_context_create(
             // App context wiring
             ctx->state.app_context.store = ctx->state.content_store;
             ctx->state.app_context.metadataRepo = ctx->state.metadata_repo;
+            if (ctx->state.sync_store) {
+                ctx->state.sync_store->setStorage(ctx->state.content_store,
+                                                  ctx->state.metadata_repo);
+            }
             if (ctx->state.metadata_repo) {
                 ctx->state.app_context.metadataInsertWriter =
                     std::make_shared<yams::metadata::MetadataInsertWriter>(
