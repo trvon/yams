@@ -494,6 +494,14 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_cat(yams_mobile_context_t* ctx,
                                                    yams_mobile_string_view* out_content);
 YAMS_MOBILE_API void yams_mobile_cat_result_destroy(yams_mobile_string_view* content);
 
+/* Streams a stored document's raw bytes directly to `dest_path` without
+ * buffering the full document in memory. Writes to a sibling temporary file
+ * and atomically renames to `dest_path` on success, cleaning up the temporary
+ * file on failure. Embedded mode only (UNAVAILABLE through a daemon). */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_export_document_to_file(yams_mobile_context_t* ctx,
+                                                                       const char* hash,
+                                                                       const char* dest_path);
+
 YAMS_MOBILE_API yams_mobile_status yams_mobile_restore(yams_mobile_context_t* ctx,
                                                        const yams_mobile_restore_request* request,
                                                        yams_mobile_string_view* out_summary);

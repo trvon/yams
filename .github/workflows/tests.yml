@@ -704,7 +704,8 @@ jobs:
           elif [ "${{ matrix.suffix }}" = "linux-x86_64-mobile" ]; then
             $ARCH_PREFIX meson compile -C build/debug -j "$MESON_COMPILE_JOBS" \
               yams_mobile \
-              catch2_mobile_abi
+              catch2_mobile_abi \
+              catch2_mobile_export_document
           else
             if [ -n "$MESON_COMPILE_JOBS" ]; then
               $ARCH_PREFIX meson compile -C build/debug -j "$MESON_COMPILE_JOBS"
