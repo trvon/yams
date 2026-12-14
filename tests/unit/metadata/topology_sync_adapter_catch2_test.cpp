@@ -4,6 +4,8 @@
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "../../common/test_helpers_catch2.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -67,19 +69,7 @@ std::unique_ptr<yams::storage::FilesystemBackend> makeBackend(const std::filesys
     return backend;
 }
 
-struct TempDirGuard {
-    TempDirGuard() {
-        path = std::filesystem::temp_directory_path() /
-               ("yams-topology-sync-" +
-                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        std::filesystem::create_directories(path);
-    }
-    ~TempDirGuard() {
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-    }
-    std::filesystem::path path;
-};
+using TempDirGuard = yams::test::TempDirGuard;
 
 } // namespace
 
@@ -97,7 +87,7 @@ TEST_CASE("topology retraction checks local presence without hydrating graph pay
     KGFixture graph("topology_presence_bounded_");
     MemorySyncConfig config{"A", 60'000};
     config.exclusiveBackend = true;
-    MemorySyncService sync{makeBackend(temp.path / "sync"), config};
+    MemorySyncService sync{makeBackend(temp.path() / "sync"), config};
     TopologySyncAdapter adapter{*graph.store, sync};
     const auto properties = nlohmann::json{{"data", std::string(8192, 'p')}}.dump();
     if (edge) {
@@ -498,7 +488,7 @@ TEST_CASE("topology deferrals report an exact total with bounded diagnostic keys
     TempDirGuard tmp;
     MemorySyncConfig writerConfig{"writer"};
     writerConfig.exclusiveBackend = true;
-    MemorySyncService writer{makeBackend(tmp.path), writerConfig};
+    MemorySyncService writer{makeBackend(tmp.path()), writerConfig};
     constexpr std::size_t kEdges = 70;
     for (std::size_t i = 0; i < kEdges; ++i) {
         TopologyEdgeRecord record;
@@ -514,7 +504,7 @@ TEST_CASE("topology deferrals report an exact total with bounded diagnostic keys
     }
     MemorySyncConfig readerConfig{"reader"};
     readerConfig.exclusiveBackend = true;
-    MemorySyncService reader{makeBackend(tmp.path), readerConfig};
+    MemorySyncService reader{makeBackend(tmp.path()), readerConfig};
     REQUIRE(reader.syncFully().has_value());
     REQUIRE(reader.mergedRecordCount() == kEdges);
     KGFixture graph("topology_deferred_report_");
@@ -563,7 +553,7 @@ TEST_CASE("topology pressure or cancellation after a real target write rolls bac
     TempDirGuard tmp;
     MemorySyncConfig writerConfig{"writer"};
     writerConfig.exclusiveBackend = true;
-    MemorySyncService writer{makeBackend(tmp.path), writerConfig};
+    MemorySyncService writer{makeBackend(tmp.path()), writerConfig};
     constexpr std::size_t kNodes = 6;
     for (std::size_t i = 0; i < kNodes; ++i) {
         TopologyNodeRecord record;
@@ -575,7 +565,7 @@ TEST_CASE("topology pressure or cancellation after a real target write rolls bac
     }
     MemorySyncConfig readerConfig{"reader"};
     readerConfig.exclusiveBackend = true;
-    MemorySyncService reader{makeBackend(tmp.path),
+    MemorySyncService reader{makeBackend(tmp.path()),
                              readerConfig,
                              {},
                              true,
@@ -639,8 +629,8 @@ TEST_CASE("topology sync adapter rejects payload identity mismatches before muta
           "[metadata][topology][memory-sync][identity]") {
     TempDirGuard temp;
     KGFixture graph("topology_sync_mismatch_");
-    MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService reader{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     TopologySyncAdapter adapter{*graph.store, reader};
 
     SECTION("node value") {
@@ -702,7 +692,7 @@ TEST_CASE("topology adapter applies all nodes and edges beyond resident budgets"
     std::vector<KGNode> nodes;
     std::size_t maxPayloadBytes = 0;
     {
-        MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"writer"}};
+        MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"writer"}};
         TopologySyncAdapter publisher{*source.store, writer};
         std::vector<std::string> payloadKeys;
         for (int i = 0; i < 6; ++i) {
@@ -748,7 +738,7 @@ TEST_CASE("topology adapter applies all nodes and edges beyond resident budgets"
     }
     MemorySyncConfig config{"reader", 60'000, "local-test-corpus", 1, limits};
     config.exclusiveBackend = true;
-    MemorySyncService reader{makeBackend(temp.path / "sync"), config};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), config};
     REQUIRE(reader.syncFully().has_value());
     REQUIRE(reader.mergedRecordCount() == nodes.size() + nodes.size() - 1);
     TopologySyncAdapter consumer{*target.store, reader};
@@ -790,7 +780,7 @@ TEST_CASE("topology late-page identity failure preserves earlier nodes and delet
     KGFixture graph("topology_preflight_");
     REQUIRE(graph.store->upsertNode(KGNode{.nodeKey = "entity:retained", .type = "entity"})
                 .has_value());
-    MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"writer"}};
+    MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"writer"}};
     TopologyNodeRecord valid;
     valid.nodeKey = "entity:a";
     TopologyNodeRecord invalid;
@@ -804,7 +794,7 @@ TEST_CASE("topology late-page identity failure preserves earlier nodes and delet
     limits.maxIndexObjectsPerSync = 1;
     MemorySyncConfig config{"reader", 60'000, "local-test-corpus", 1, limits};
     config.exclusiveBackend = true;
-    MemorySyncService reader{makeBackend(temp.path / "sync"), config};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), config};
     REQUIRE(reader.syncFully().has_value());
     REQUIRE(reader.mergedRecordCount() == 3);
     TopologySyncAdapter consumer{*graph.store, reader};
@@ -824,8 +814,8 @@ TEST_CASE("topology sync adapter makes CALLS and DEFINED_IN edges traversable on
     TempDirGuard temp;
     KGFixture graphA("topology_sync_a_");
     KGFixture graphB("topology_sync_b_");
-    MemorySyncService syncA{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService syncB{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService syncA{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService syncB{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     TopologySyncAdapter adapterA{*graphA.store, syncA};
     TopologySyncAdapter adapterB{*graphB.store, syncB};
 
@@ -942,7 +932,7 @@ TEST_CASE("topology sync adapter rejects incomplete stable identities",
           "[metadata][topology][memory-sync]") {
     TempDirGuard temp;
     KGFixture graph("topology_sync_identity_");
-    MemorySyncService sync{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService sync{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
     TopologySyncAdapter adapter{*graph.store, sync};
 
     CHECK_FALSE(adapter.publishNode(KGNode{}).has_value());
@@ -955,8 +945,8 @@ TEST_CASE("topology sync adapter defers an edge whose endpoint has not replicate
     TempDirGuard temp;
     KGFixture graphA("topology_sync_defer_a_");
     KGFixture graphB("topology_sync_defer_b_");
-    MemorySyncService syncA{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService syncB{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService syncA{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService syncB{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     TopologySyncAdapter adapterA{*graphA.store, syncA};
 
     const KGNode source{.nodeKey = "entity:source", .label = "source", .type = "alpha"};
@@ -1020,8 +1010,8 @@ TEST_CASE("topology sync adapter drops an edge whose endpoint node was deleted",
     TempDirGuard temp;
     KGFixture graphA("topology_sync_tombstoned_a_");
     KGFixture graphB("topology_sync_tombstoned_b_");
-    MemorySyncService syncA{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService syncB{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService syncA{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService syncB{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     TopologySyncAdapter adapterA{*graphA.store, syncA};
 
     const KGNode member{.nodeKey = "doc:member", .label = "member", .type = "document"};
@@ -1064,7 +1054,7 @@ TEST_CASE("topology retraction reads cold own winners from the committed generat
     MemorySyncConfig config{"A", 60'000};
     config.exclusiveBackend = true;
     config.limits.maxCacheBytes = 1024;
-    MemorySyncService sync{makeBackend(temp.path / "sync"), config};
+    MemorySyncService sync{makeBackend(temp.path() / "sync"), config};
     TopologySyncAdapter adapter{*graph.store, sync};
     if (edge) {
         REQUIRE(adapter.publishEdge("source", KGEdge{.relation = "related"}, "target").has_value());
@@ -1102,8 +1092,8 @@ TEST_CASE("topology retraction preserves a remote winner newer than its own obse
     ownConfig.exclusiveBackend = true;
     MemorySyncConfig peerConfig{"Z", 60'000};
     peerConfig.exclusiveBackend = true;
-    MemorySyncService sync{makeBackend(temp.path / "own"), ownConfig};
-    MemorySyncService peer{makeBackend(temp.path / "peer"), peerConfig};
+    MemorySyncService sync{makeBackend(temp.path() / "own"), ownConfig};
+    MemorySyncService peer{makeBackend(temp.path() / "peer"), peerConfig};
     TopologySyncAdapter adapter{*graph.store, sync};
     TopologySyncAdapter remote{*graph.store, peer};
     if (edge) {
@@ -1167,7 +1157,7 @@ TEST_CASE("topology sync adapter leaves the writer's own records to its local gr
           "[metadata][topology][memory-sync][retraction]") {
     TempDirGuard temp;
     KGFixture graphA("topology_sync_own_a_");
-    MemorySyncService syncA{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService syncA{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
     TopologySyncAdapter adapterA{*graphA.store, syncA};
 
     const KGNode member{.nodeKey = "doc:own-member", .label = "member", .type = "document"};

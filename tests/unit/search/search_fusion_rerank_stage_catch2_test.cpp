@@ -4,6 +4,8 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "../../common/test_helpers_catch2.h"
+
 #include "src/search/search_fusion_stage.h"
 #include "src/search/search_rerank_stage.h"
 
@@ -116,18 +118,7 @@ public:
     std::vector<std::string> lastCandidates;
 };
 
-struct TempDirGuard {
-    std::filesystem::path dir;
-    explicit TempDirGuard(const char* prefix) {
-        dir = std::filesystem::temp_directory_path() /
-              (std::string(prefix) + std::to_string(std::random_device{}()));
-        std::filesystem::create_directories(dir);
-    }
-    ~TempDirGuard() {
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-    }
-};
+using TempDirGuard = yams::test::TempDirGuard;
 
 } // namespace
 
@@ -386,7 +377,7 @@ TEST_CASE(
         TempDirGuard tmp("yams_rerank_kg_guard_");
         yams::metadata::KnowledgeGraphStoreConfig kgCfg{};
         auto storeRes =
-            yams::metadata::makeSqliteKnowledgeGraphStore((tmp.dir / "kg.db").string(), kgCfg);
+            yams::metadata::makeSqliteKnowledgeGraphStore((tmp.path() / "kg.db").string(), kgCfg);
         REQUIRE(storeRes.has_value());
         std::shared_ptr<yams::metadata::KnowledgeGraphStore> kgStore(std::move(storeRes.value()));
 
@@ -601,7 +592,7 @@ TEST_CASE("runSearchRerankStage propagates cross-rerank, graph-rerank, and conce
 
     SECTION("lexical deep rerank invokes repository scorer and records outcome telemetry") {
         TempDirGuard tmp("yams_rerank_lex_");
-        const auto dbPath = (tmp.dir / "meta.db").string();
+        const auto dbPath = (tmp.path() / "meta.db").string();
         {
             yams::metadata::Database db;
             REQUIRE(db.open(dbPath, yams::metadata::ConnectionMode::Create));

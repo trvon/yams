@@ -3,6 +3,7 @@
 
 #define YAMS_DAEMON_TEST_HOOKS_IMPL 1
 #include <yams/core/thread_name.h>
+#include <yams/crypto/encoding.h>
 #include <yams/daemon/p2p/p2p_transport.h>
 #include <yams/profiling.h>
 #undef YAMS_DAEMON_TEST_HOOKS_IMPL
@@ -41,15 +42,8 @@
 namespace yams::daemon::p2p {
 
 std::string toHex(std::span<const std::byte> bytes) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(bytes.size() * 2);
-    for (const std::byte byte : bytes) {
-        const auto value = static_cast<unsigned char>(byte);
-        out.push_back(kHex[value >> 4]);
-        out.push_back(kHex[value & 0xf]);
-    }
-    return out;
+    return yams::crypto::hexEncode(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
 }
 
 namespace {
