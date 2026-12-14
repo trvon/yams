@@ -413,3 +413,49 @@ TEST_CASE("Reader role blocks local publish and rejects remote writes without qu
     CHECK(synced.value().contains("note/legit-shared"));
     CHECK(sharedObserver.quarantinedRecordCount() == 0);
 }
+
+TEST_CASE("SyncInviteToken rejects invalid UTF-8 without throwing",
+          "[memory_sync][sync_trust][utf8]") {
+    const auto inviterKey = makeKeyPair();
+    const auto joinerKey = makeKeyPair();
+    const std::string badUtf8 = std::string("corpus-\xBA\xFF-bad");
+
+    // Direct struct with invalid UTF-8 must never throw from canonicalPayload() or
+    // verifySignature().
+    SyncInviteToken badToken;
+    badToken.version = SyncInviteToken::kCurrentVersion;
+    badToken.corpusId = badUtf8;
+    badToken.epoch = 1;
+    badToken.role = SyncRole::Writer;
+    badToken.inviterNodeId = "11111111-1111-4111-8111-111111111111";
+    badToken.inviterPubKey = inviterKey.publicKeyPem;
+    badToken.expiresAtUnixSec = 2000000000;
+    badToken.signatureHex = std::string(128, 'a');
+
+    CHECK_NOTHROW(badToken.canonicalPayload());
+    CHECK_FALSE(badToken.canonicalPayload().empty());
+    CHECK_FALSE(badToken.verifySignature());
+
+    auto wireRes = badToken.toTokenString();
+    REQUIRE_FALSE(wireRes.has_value());
+    CHECK(wireRes.error().code == ErrorCode::InvalidArgument);
+
+    auto sasRes = deriveConfirmationCode(badToken, joinerKey.publicKeyPem);
+    REQUIRE_FALSE(sasRes.has_value());
+    CHECK(sasRes.error().code == ErrorCode::InvalidArgument);
+
+    // InviteRegistry with non-UTF-8 corpusId or inviterNodeId returns InvalidArgument instead of
+    // throwing.
+    InviteRegistry badCorpusRegistry(badUtf8, 1);
+    auto issueBadCorpus =
+        badCorpusRegistry.issue("11111111-1111-4111-8111-111111111111", inviterKey.privateKeyPem,
+                                inviterKey.publicKeyPem, SyncRole::Writer);
+    REQUIRE_FALSE(issueBadCorpus.has_value());
+    CHECK(issueBadCorpus.error().code == ErrorCode::InvalidArgument);
+
+    InviteRegistry okRegistry("valid-corpus", 1);
+    auto issueBadInviter = okRegistry.issue(badUtf8, inviterKey.privateKeyPem,
+                                            inviterKey.publicKeyPem, SyncRole::Reader);
+    REQUIRE_FALSE(issueBadInviter.has_value());
+    CHECK(issueBadInviter.error().code == ErrorCode::InvalidArgument);
+}

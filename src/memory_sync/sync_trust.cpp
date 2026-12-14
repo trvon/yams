@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 YAMS Contributors
 
+#include <yams/common/utf8_utils.h>
+#include <yams/crypto/encoding.h>
+#include <yams/crypto/kdf.h>
 #include <yams/memory_sync/sync_trust.h>
 
 #include <algorithm>
@@ -85,144 +88,6 @@ std::optional<std::array<unsigned char, 32>> extractRawPublicKey(EVP_PKEY* key) 
     return raw;
 }
 
-std::string hexEncode(std::span<const unsigned char> bytes) {
-    const auto hexDigit = [](unsigned char nibble) {
-        return static_cast<char>(nibble < 10 ? '0' + nibble : 'a' + (nibble - 10));
-    };
-    std::string encoded;
-    encoded.reserve(bytes.size() * 2);
-    for (const auto byte : bytes) {
-        encoded.push_back(hexDigit(byte >> 4));
-        encoded.push_back(hexDigit(byte & 0x0f));
-    }
-    return encoded;
-}
-
-std::optional<std::vector<unsigned char>> hexDecode(std::string_view encoded) {
-    if (encoded.size() % 2 != 0) {
-        return std::nullopt;
-    }
-    const auto nibble = [](unsigned char ch) -> int {
-        if (ch >= '0' && ch <= '9') {
-            return ch - '0';
-        }
-        if (ch >= 'a' && ch <= 'f') {
-            return ch - 'a' + 10;
-        }
-        return -1;
-    };
-    std::vector<unsigned char> decoded;
-    decoded.reserve(encoded.size() / 2);
-    for (std::size_t i = 0; i < encoded.size(); i += 2) {
-        const int high = nibble(static_cast<unsigned char>(encoded[i]));
-        const int low = nibble(static_cast<unsigned char>(encoded[i + 1]));
-        if (high < 0 || low < 0) {
-            return std::nullopt;
-        }
-        decoded.push_back(static_cast<unsigned char>((high << 4) | low));
-    }
-    return decoded;
-}
-
-std::string base64UrlEncode(std::string_view input) {
-    static constexpr char kTable[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    std::string out;
-    out.reserve(((input.size() + 2) / 3) * 4);
-    std::size_t i = 0;
-    while (i + 3 <= input.size()) {
-        const std::uint32_t triple =
-            (static_cast<std::uint32_t>(static_cast<unsigned char>(input[i])) << 16) |
-            (static_cast<std::uint32_t>(static_cast<unsigned char>(input[i + 1])) << 8) |
-            static_cast<std::uint32_t>(static_cast<unsigned char>(input[i + 2]));
-        out.push_back(kTable[(triple >> 18) & 0x3f]);
-        out.push_back(kTable[(triple >> 12) & 0x3f]);
-        out.push_back(kTable[(triple >> 6) & 0x3f]);
-        out.push_back(kTable[triple & 0x3f]);
-        i += 3;
-    }
-    const std::size_t rem = input.size() - i;
-    if (rem == 1) {
-        const std::uint32_t byte0 = static_cast<unsigned char>(input[i]);
-        out.push_back(kTable[(byte0 >> 2) & 0x3f]);
-        out.push_back(kTable[(byte0 & 0x03) << 4]);
-    } else if (rem == 2) {
-        const std::uint32_t pair =
-            (static_cast<std::uint32_t>(static_cast<unsigned char>(input[i])) << 8) |
-            static_cast<std::uint32_t>(static_cast<unsigned char>(input[i + 1]));
-        out.push_back(kTable[(pair >> 10) & 0x3f]);
-        out.push_back(kTable[(pair >> 4) & 0x3f]);
-        out.push_back(kTable[(pair & 0x0f) << 2]);
-    }
-    return out;
-}
-
-std::optional<std::string> base64UrlDecode(std::string_view encoded) {
-    if (encoded.empty() || encoded.size() % 4 == 1) {
-        return std::nullopt;
-    }
-    const auto decodeChar = [](unsigned char ch) -> int {
-        if (ch >= 'A' && ch <= 'Z') {
-            return ch - 'A';
-        }
-        if (ch >= 'a' && ch <= 'z') {
-            return ch - 'a' + 26;
-        }
-        if (ch >= '0' && ch <= '9') {
-            return ch - '0' + 52;
-        }
-        if (ch == '-') {
-            return 62;
-        }
-        if (ch == '_') {
-            return 63;
-        }
-        return -1;
-    };
-
-    std::string out;
-    out.reserve((encoded.size() / 4) * 3 + 2);
-    std::size_t i = 0;
-    while (i + 4 <= encoded.size()) {
-        const int v0 = decodeChar(static_cast<unsigned char>(encoded[i]));
-        const int v1 = decodeChar(static_cast<unsigned char>(encoded[i + 1]));
-        const int v2 = decodeChar(static_cast<unsigned char>(encoded[i + 2]));
-        const int v3 = decodeChar(static_cast<unsigned char>(encoded[i + 3]));
-        if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) {
-            return std::nullopt;
-        }
-        const std::uint32_t triple =
-            (static_cast<std::uint32_t>(v0) << 18) | (static_cast<std::uint32_t>(v1) << 12) |
-            (static_cast<std::uint32_t>(v2) << 6) | static_cast<std::uint32_t>(v3);
-        out.push_back(static_cast<char>((triple >> 16) & 0xff));
-        out.push_back(static_cast<char>((triple >> 8) & 0xff));
-        out.push_back(static_cast<char>(triple & 0xff));
-        i += 4;
-    }
-    const std::size_t rem = encoded.size() - i;
-    if (rem == 2) {
-        const int v0 = decodeChar(static_cast<unsigned char>(encoded[i]));
-        const int v1 = decodeChar(static_cast<unsigned char>(encoded[i + 1]));
-        if (v0 < 0 || v1 < 0 || (v1 & 0x0f) != 0) {
-            return std::nullopt;
-        }
-        out.push_back(static_cast<char>((v0 << 2) | (v1 >> 4)));
-    } else if (rem == 3) {
-        const int v0 = decodeChar(static_cast<unsigned char>(encoded[i]));
-        const int v1 = decodeChar(static_cast<unsigned char>(encoded[i + 1]));
-        const int v2 = decodeChar(static_cast<unsigned char>(encoded[i + 2]));
-        if (v0 < 0 || v1 < 0 || v2 < 0 || (v2 & 0x03) != 0) {
-            return std::nullopt;
-        }
-        const std::uint32_t combined = (static_cast<std::uint32_t>(v0) << 12) |
-                                       (static_cast<std::uint32_t>(v1) << 6) |
-                                       static_cast<std::uint32_t>(v2);
-        out.push_back(static_cast<char>((combined >> 10) & 0xff));
-        out.push_back(static_cast<char>((combined >> 2) & 0xff));
-    }
-    return out;
-}
-
 Result<std::string> signEd25519(EVP_PKEY* privateKey, std::string_view payload) {
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
     if (!ctx || EVP_DigestSignInit(ctx.get(), nullptr, nullptr, nullptr, privateKey) != 1) {
@@ -235,18 +100,18 @@ Result<std::string> signEd25519(EVP_PKEY* privateKey, std::string_view payload) 
         sigLen != 64) {
         return Error{ErrorCode::InternalError, "failed to size Ed25519 signature"};
     }
-    std::array<unsigned char, 64> sig{};
+    std::array<std::uint8_t, 64> sig{};
     if (EVP_DigestSign(ctx.get(), sig.data(), &sigLen,
                        reinterpret_cast<const unsigned char*>(payload.data()),
                        payload.size()) != 1 ||
         sigLen != 64) {
         return Error{ErrorCode::InternalError, "failed to sign Ed25519 payload"};
     }
-    return hexEncode(sig);
+    return yams::crypto::hexEncode(sig);
 }
 
 bool verifyEd25519(EVP_PKEY* publicKey, std::string_view payload, std::string_view sigHex) {
-    const auto sig = hexDecode(sigHex);
+    const auto sig = yams::crypto::hexDecode(sigHex, /*allowUppercase=*/false);
     if (!sig || sig->size() != 64) {
         return false;
     }
@@ -260,12 +125,11 @@ bool verifyEd25519(EVP_PKEY* publicKey, std::string_view payload, std::string_vi
 } // namespace
 
 std::string SyncInviteToken::canonicalPayload() const {
-    const std::string nonceHex =
-        hexEncode(std::span<const unsigned char>(nonce.data(), nonce.size()));
+    const std::string nonceHex = yams::crypto::hexEncode(nonce);
     return nlohmann::json::array({"yams-sync-invite-v1", version, corpusId, epoch,
                                   std::string(syncRoleToString(role)), inviterNodeId, inviterPubKey,
                                   expiresAtUnixSec, nonceHex})
-        .dump();
+        .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 Result<std::string> SyncInviteToken::toTokenString() const {
@@ -273,8 +137,11 @@ Result<std::string> SyncInviteToken::toTokenString() const {
         inviterPubKey.empty() || expiresAtUnixSec <= 0 || signatureHex.size() != 128) {
         return Error{ErrorCode::InvalidArgument, "invite token is incomplete"};
     }
-    const std::string nonceHex =
-        hexEncode(std::span<const unsigned char>(nonce.data(), nonce.size()));
+    if (!yams::common::isValidUtf8(corpusId) || !yams::common::isValidUtf8(inviterNodeId) ||
+        !yams::common::isValidUtf8(inviterPubKey) || !yams::common::isValidUtf8(signatureHex)) {
+        return Error{ErrorCode::InvalidArgument, "invite token contains invalid UTF-8"};
+    }
+    const std::string nonceHex = yams::crypto::hexEncode(nonce);
     const nlohmann::json wire = {
         {"v", version},
         {"corpus_id", corpusId},
@@ -286,23 +153,23 @@ Result<std::string> SyncInviteToken::toTokenString() const {
         {"nonce", nonceHex},
         {"sig", signatureHex},
     };
-    const std::string dumped = wire.dump();
+    const std::string dumped = wire.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     if (dumped.size() > kMaxTokenBytes) {
         return Error{ErrorCode::InvalidArgument, "invite token exceeds size limit"};
     }
-    return std::string(kWirePrefix) + base64UrlEncode(dumped);
+    return std::string(kWirePrefix) + yams::crypto::base64UrlEncode(dumped);
 }
 
 Result<SyncInviteToken> SyncInviteToken::fromTokenString(std::string_view encoded) {
     if (!encoded.starts_with(kWirePrefix) || encoded.size() > kMaxTokenBytes * 2) {
         return Error{ErrorCode::InvalidData, "invite token has invalid prefix or size"};
     }
-    const auto decoded = base64UrlDecode(encoded.substr(kWirePrefix.size()));
+    const auto decoded = yams::crypto::base64UrlDecode(encoded.substr(kWirePrefix.size()));
     if (!decoded || decoded->size() > kMaxTokenBytes) {
         return Error{ErrorCode::InvalidData, "invite token base64url payload is malformed"};
     }
     try {
-        const auto json = nlohmann::json::parse(*decoded);
+        const auto json = nlohmann::json::parse(decoded->begin(), decoded->end());
         if (!json.is_object()) {
             return Error{ErrorCode::InvalidData, "invite token payload must be a JSON object"};
         }
@@ -321,7 +188,8 @@ Result<SyncInviteToken> SyncInviteToken::fromTokenString(std::string_view encode
         token.inviterNodeId = json.at("inviter_node_id").get<std::string>();
         token.inviterPubKey = json.at("inviter_pub_key").get<std::string>();
         token.expiresAtUnixSec = json.at("expires_at").get<std::int64_t>();
-        const auto nonceBytes = hexDecode(json.at("nonce").get<std::string>());
+        const auto nonceBytes =
+            yams::crypto::hexDecode(json.at("nonce").get<std::string>(), /*allowUppercase=*/false);
         if (!nonceBytes || nonceBytes->size() != token.nonce.size()) {
             return Error{ErrorCode::InvalidData, "invite token nonce is malformed"};
         }
@@ -344,6 +212,10 @@ bool SyncInviteToken::verifySignature() const noexcept {
             inviterPubKey.empty() || expiresAtUnixSec <= 0) {
             return false;
         }
+        if (!yams::common::isValidUtf8(corpusId) || !yams::common::isValidUtf8(inviterNodeId) ||
+            !yams::common::isValidUtf8(inviterPubKey) || !yams::common::isValidUtf8(signatureHex)) {
+            return false;
+        }
         const auto pubKey = readPublicKey(inviterPubKey);
         if (!pubKey) {
             return false;
@@ -359,6 +231,12 @@ Result<std::string> deriveConfirmationCode(const SyncInviteToken& token,
     if (token.corpusId.empty() || token.epoch == 0 || token.inviterNodeId.empty()) {
         return Error{ErrorCode::InvalidArgument, "invite token is incomplete for SAS derivation"};
     }
+    if (!yams::common::isValidUtf8(token.corpusId) ||
+        !yams::common::isValidUtf8(token.inviterNodeId) ||
+        !yams::common::isValidUtf8(token.inviterPubKey) ||
+        !yams::common::isValidUtf8(joinerPubKeyPem)) {
+        return Error{ErrorCode::InvalidArgument, "invite token contains invalid UTF-8"};
+    }
     const auto inviterKey = readPublicKey(token.inviterPubKey);
     const auto joinerKey = readPublicKey(joinerPubKeyPem);
     if (!inviterKey || !joinerKey) {
@@ -372,20 +250,18 @@ Result<std::string> deriveConfirmationCode(const SyncInviteToken& token,
     }
 
     const std::string transcript =
-        nlohmann::json::array(
-            {"yams-sync-sas-v1", token.corpusId, token.epoch,
-             std::string(syncRoleToString(token.role)), token.inviterNodeId, hexEncode(*inviterRaw),
-             hexEncode(std::span<const unsigned char>(token.nonce.data(), token.nonce.size())),
-             hexEncode(*joinerRaw)})
-            .dump();
+        nlohmann::json::array({"yams-sync-sas-v1", token.corpusId, token.epoch,
+                               std::string(syncRoleToString(token.role)), token.inviterNodeId,
+                               yams::crypto::hexEncode(*inviterRaw),
+                               yams::crypto::hexEncode(token.nonce),
+                               yams::crypto::hexEncode(*joinerRaw)})
+            .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 
-    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-    unsigned int digestLen = 0;
-    if (EVP_Digest(transcript.data(), transcript.size(), digest.data(), &digestLen, EVP_sha256(),
-                   nullptr) != 1 ||
-        digestLen < 4) {
+    auto digestRes = yams::crypto::sha256Raw(transcript);
+    if (!digestRes) {
         return Error{ErrorCode::InternalError, "failed to hash SAS confirmation transcript"};
     }
+    const auto& digest = digestRes.value();
 
     const std::uint32_t value = (static_cast<std::uint32_t>(digest[0]) << 24) |
                                 (static_cast<std::uint32_t>(digest[1]) << 16) |
@@ -448,6 +324,11 @@ Result<SyncInviteToken> InviteRegistry::issue(const NodeId& inviterNodeId,
     if (!privRawPub || !pubRaw || *privRawPub != *pubRaw) {
         return Error{ErrorCode::InvalidArgument,
                      "inviter private key does not match inviter public key"};
+    }
+
+    if (!yams::common::isValidUtf8(corpusId_) || !yams::common::isValidUtf8(inviterNodeId)) {
+        return Error{ErrorCode::InvalidArgument,
+                     "invite corpus or inviter ID contains invalid UTF-8"};
     }
 
     SyncInviteToken token;
