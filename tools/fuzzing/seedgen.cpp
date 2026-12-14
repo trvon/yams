@@ -4,6 +4,8 @@
 #include <yams/daemon/ipc/ipc_protocol.h>
 #include <yams/daemon/ipc/message_framing.h>
 #include <yams/daemon/ipc/proto_serializer.h>
+#include <yams/memory_sync/sync_trust.h>
+#include <yams/memory_sync/writer_auth.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -269,6 +271,113 @@ std::vector<Message> buildStructuredMessages() {
     return msgs;
 }
 
+bool writeString(const fs::path& path, std::string_view text) {
+    return writeFile(
+        path, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(text.data()), text.size()));
+}
+
+void emitP2pInviteTrustSeeds(const fs::path& outDir) {
+    using namespace yams::memory_sync;
+    fs::create_directories(outDir);
+
+    auto inviter = generateWriterKeyPair();
+    auto peerWriter = generateWriterKeyPair();
+    auto peerReader = generateWriterKeyPair();
+
+    if (inviter && peerWriter && peerReader) {
+        InviteRegistry registry("seed-corpus", 1, std::chrono::minutes{10},
+                                [] { return std::int64_t{1700000000}; });
+
+        if (auto tok = registry.issue("inviter-node-1", inviter.value().privateKeyPem,
+                                      inviter.value().publicKeyPem, SyncRole::Writer);
+            tok) {
+            if (auto wire = tok.value().toTokenString(); wire) {
+                (void)writeString(outDir / "seed_invite_writer_valid.txt", wire.value());
+
+                auto tampered = wire.value();
+                if (tampered.size() > 24) {
+                    tampered[tampered.size() - 4] =
+                        (tampered[tampered.size() - 4] == 'A') ? 'B' : 'A';
+                }
+                (void)writeString(outDir / "seed_invite_writer_tampered.txt", tampered);
+            }
+        }
+
+        if (auto tok = registry.issue("inviter-node-1", inviter.value().privateKeyPem,
+                                      inviter.value().publicKeyPem, SyncRole::Reader);
+            tok) {
+            if (auto wire = tok.value().toTokenString(); wire) {
+                (void)writeString(outDir / "seed_invite_reader_valid.txt", wire.value());
+            }
+        }
+
+        RuntimeTrustStore store;
+        (void)store.enrollPeer("peer-writer", peerWriter.value().publicKeyPem, SyncRole::Writer);
+        (void)store.enrollPeer("peer-reader", peerReader.value().publicKeyPem, SyncRole::Reader);
+        (void)store.enrollPeer("peer-revoked", inviter.value().publicKeyPem, SyncRole::Writer);
+        (void)store.revokePeer("peer-revoked", 42);
+        (void)writeString(outDir / "seed_trust_store_valid.json", store.toJsonString());
+    }
+
+    // Adversarial wire/JSON/role seeds.
+    (void)writeString(outDir / "seed_adv_prefix_only.txt", "yams-invite-v1:");
+    (void)writeString(outDir / "seed_adv_bad_b64.txt", "yams-invite-v1:!!!not-base64!!!");
+    (void)writeString(outDir / "seed_adv_role_reader.txt", "reader");
+    (void)writeString(outDir / "seed_adv_role_writer.txt", "writer");
+    (void)writeString(
+        outDir / "seed_adv_trust_bad_role.json",
+        R"({"schema_version":1,"peers":[{"node_id":"p1","public_key_pem":"bad","role":"admin","revoked":true,"revoked_after_counter":0}]})");
+}
+
+void emitIngestionPipelineSeeds(const fs::path& outDir) {
+    fs::create_directories(outDir);
+
+    auto makeSeed = [](uint8_t extSel, uint8_t modeByte, uint8_t chunkByte, uint8_t sizeByte,
+                       std::string_view path, std::string_view payload) {
+        std::vector<uint8_t> buf;
+        buf.reserve(4 + path.size() + 1 + payload.size());
+        buf.push_back(extSel);
+        buf.push_back(modeByte);
+        buf.push_back(chunkByte);
+        buf.push_back(sizeByte);
+        buf.insert(buf.end(), path.begin(), path.end());
+        buf.push_back(0);
+        buf.insert(buf.end(), payload.begin(), payload.end());
+        return buf;
+    };
+
+    (void)writeFile(
+        outDir / "seed_html_doc.bin",
+        makeSeed(1, 0x12, 1, 8, "docs/index.html",
+                 "<!DOCTYPE html><html><head><title>YAMS</title><script>alert(1)</script></head>"
+                 "<body><h1>Overview</h1><p>Alpha &amp; Beta.</p></body></html>"));
+
+    (void)writeFile(
+        outDir / "seed_markdown_traversal.bin",
+        makeSeed(3, 0x0A, 4, 4, "../../etc/passwd",
+                 "# Heading\n\nParagraph one.\n\n## Subheading\n\n```cpp\nint x = 1;\n```\n"));
+
+    (void)writeFile(outDir / "seed_pdf_magic.bin",
+                    makeSeed(6, 0x00, 0, 16, "/var/data/report.pdf",
+                             "%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"));
+
+    const std::string epubPayload = std::string("PK\x03\x04\x14\x00\x00\x00\x00\x00", 10) +
+                                    "mimetypeapplication/epub+zipMETA-INF/container.xmlcontent.opf";
+    (void)writeFile(outDir / "seed_epub_zip.bin",
+                    makeSeed(7, 0x18, 2, 12, "books/sample.epub", epubPayload));
+
+    (void)writeFile(
+        outDir / "seed_xml_entity.bin",
+        makeSeed(5, 0x14, 3, 2, "dir//sub/./feed.xml",
+                 "<?xml version=\"1.0\"?><!DOCTYPE x [<!ENTITY a \"AAAA\">]><r>&a;</r>"));
+
+    const std::string utf16Payload("\xff\xfeH\x00e\x00l\x00l\x00o\x00\x00\xd8"
+                                   "A\x00",
+                                   16);
+    (void)writeFile(outDir / "seed_utf16_invalid.bin",
+                    makeSeed(0, 0x01, 0, 1, "notes\\win\\file.txt", utf16Payload));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -338,6 +447,9 @@ int main(int argc, char** argv) {
         const std::string stem = "llm_" + std::to_string(idx++);
         emit(stem, msg);
     }
+
+    emitP2pInviteTrustSeeds(args.outRoot / "p2p_invite_trust");
+    emitIngestionPipelineSeeds(args.outRoot / "ingestion_pipeline");
 
     std::cout << "Wrote structured seeds (max=" << args.maxSeeds << ") into "
               << args.outRoot.string() << "\n";

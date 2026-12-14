@@ -127,7 +127,7 @@ fuzz_p2p_delta = executable('fuzz_p2p_delta',
 # handshake validators and acceptor, the delta receive paths with fuzzed session bounds, and the
 # full manager inbound session. Each harness traps on an oracle violation.
 foreach p2p_target : ['p2p_json', 'p2p_connstr', 'p2p_handshake', 'p2p_delta_stream',
-                      'p2p_inbound']
+                      'p2p_inbound', 'p2p_invite_trust']
   executable('fuzz_' + p2p_target,
     'fuzz_' + p2p_target + '.cpp',
     include_directories: include_directories('../../include'),
@@ -178,6 +178,17 @@ fuzz_text_extractors = executable('fuzz_text_extractors',
   include_directories: include_directories('../../include'),
   link_with: yams_daemon_lib,
   dependencies: fuzz_deps,
+  cpp_args: fuzzer_args,
+  link_args: fuzzer_args,
+  build_by_default: true,
+)
+
+# End-to-end ingestion surface: MIME/magic detection, path metadata, extractors, and chunking
+fuzz_ingestion_pipeline = executable('fuzz_ingestion_pipeline',
+  'fuzz_ingestion_pipeline.cpp',
+  include_directories: include_directories('../../include'),
+  link_with: yams_daemon_lib,
+  dependencies: fuzz_deps + [dependency('spdlog')],
   cpp_args: fuzzer_args,
   link_args: fuzzer_args,
   build_by_default: true,
