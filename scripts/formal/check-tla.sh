@@ -42,6 +42,17 @@ ClientIoReset_lockfirst_wp_load pass
 ClientIoReset_lockfirst_rp_load property
 ClientIoReset_old_wp deadlock
 ClientIoReset_old_rp deadlock
+MailboxBridgeSync_new pass
+MailboxBridgeSync_noecho invariant:NoEchoUpload
+MailboxBridgeSync_noheadfallback property
+TrustRevocationRing_new pass
+TrustRevocationRing_nonmonotonic invariant:RevocationMonotonic
+TrustRevocationRing_untrustedflags invariant:NoUnauthorizedWrite
+TrustRevocationRing_noreadergate invariant:NoReaderOnPersonal
+StorageGcReplace_new pass
+StorageGcReplace_nonatomicreplace invariant:NoBlockResurrection
+StorageGcReplace_nostalegen invariant:NoStaleTxCommit
+StorageGcReplace_uncheckedsidecar invariant:NoStaleWalReplay
 "
 
 sha256_of() {
