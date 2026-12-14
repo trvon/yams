@@ -166,7 +166,12 @@ std::string SHA256Hasher::hashFile(const std::filesystem::path& path) {
 }
 
 std::future<Result<std::string>> SHA256Hasher::hashFileAsync(const std::filesystem::path& path) {
-    ProgressCallback callback = pImpl ? pImpl->progressCallback : ProgressCallback{};
+    if (!pImpl) {
+        std::promise<Result<std::string>> promise;
+        promise.set_value(Error{ErrorCode::InvalidState, "SHA256Hasher is in a moved-from state"});
+        return promise.get_future();
+    }
+    ProgressCallback callback = pImpl->progressCallback;
     return std::async(
         std::launch::async, [path, callback = std::move(callback)]() -> Result<std::string> {
             try {
