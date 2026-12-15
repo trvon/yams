@@ -1156,3 +1156,55 @@ TEST_CASE("direct P2P third-party forwarding fails closed on missing relayed com
         CHECK(text(cached.value()) == "relayed-payload");
     }
 }
+
+TEST_CASE("direct P2P delta stream rejects non-string control JSON fields without throwing",
+          "[daemon][p2p][delta][security][fuzz]") {
+    MemorySyncService receiver{std::make_unique<InMemoryBackend>(),
+                               MemorySyncConfig{"server-node", 60'000, "wire-delta-corpus", 1}};
+    yams::daemon::p2p::PeerHandshakeResult handshake;
+    handshake.peerNodeId = "peer-node";
+    handshake.peerPrefixVerified = true;
+    handshake.peerPrefixMatches = true;
+    const DeltaExchangeOptions options{.maxDeltasPerBatch = 16, .maxBatches = 4, .timeout = 3s};
+
+    auto makeFramed = [](std::string_view payload) {
+        std::vector<std::byte> out;
+        const auto len = static_cast<std::uint32_t>(payload.size());
+        out.reserve(4 + payload.size());
+        out.push_back(static_cast<std::byte>((len >> 24) & 0xffu));
+        out.push_back(static_cast<std::byte>((len >> 16) & 0xffu));
+        out.push_back(static_cast<std::byte>((len >> 8) & 0xffu));
+        out.push_back(static_cast<std::byte>(len & 0xffu));
+        for (char ch : payload) {
+            out.push_back(static_cast<std::byte>(ch));
+        }
+        return out;
+    };
+
+    SECTION("boolean type field in control frame returns ValidationError") {
+        const auto framed = makeFramed(R"({"type":false})");
+        yams::daemon::p2p::detail::BufferFrameSource source(framed);
+        auto result = yams::daemon::p2p::detail::receiveAllDeltas(source, "server-node", receiver,
+                                                                  handshake, options);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == yams::ErrorCode::ValidationError);
+    }
+
+    SECTION("non-string stage and error fields in delta_error frame return ValidationError") {
+        const auto framed = makeFramed(R"({"type":"delta_error","stage":42,"error":true})");
+        yams::daemon::p2p::detail::BufferFrameSource source(framed);
+        auto result = yams::daemon::p2p::detail::receiveAllDeltas(source, "server-node", receiver,
+                                                                  handshake, options);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == yams::ErrorCode::ValidationError);
+    }
+
+    SECTION("non-object JSON control frame returns ValidationError") {
+        const auto framed = makeFramed(R"(["delta_batch"])");
+        yams::daemon::p2p::detail::BufferFrameSource source(framed);
+        auto result = yams::daemon::p2p::detail::receiveAllDeltas(source, "server-node", receiver,
+                                                                  handshake, options);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == yams::ErrorCode::ValidationError);
+    }
+}
