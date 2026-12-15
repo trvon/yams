@@ -310,6 +310,9 @@ struct DocumentQueryOptions {
     std::vector<std::pair<std::string, std::string>> metadataFilters{};
     // Optional OR group, combined with metadataFilters and all other filters using AND.
     std::vector<std::pair<std::string, std::string>> metadataAnyFilters{};
+    /// Optional OR group matching any tag name via normalized `tag:<name>` keys or legacy
+    /// `key='tag', value=<name>` rows, case-insensitively on the tag name.
+    std::vector<std::string> metadataAnyTags{};
 
     // --- Repair / health-check filters (added for targeted stuck-doc detection) ---
     /// Filter by extraction status (e.g., Failed, Pending). Multiple values → OR.

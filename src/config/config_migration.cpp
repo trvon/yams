@@ -1,5 +1,6 @@
 #include <spdlog/spdlog.h>
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <ctime>
 #include <fstream>
@@ -707,20 +708,77 @@ ConfigMigrator::parseTomlConfig(const fs::path& path) {
         return Error{ErrorCode::FileNotFound, "Cannot open config file: " + path.string()};
     }
 
+    const auto stripInlineComment = [](std::string_view text) -> std::string {
+        bool inSingle = false;
+        bool inDouble = false;
+        bool escape = false;
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            const char c = text[i];
+            if (escape) {
+                escape = false;
+                continue;
+            }
+            if (inDouble && c == '\\') {
+                escape = true;
+                continue;
+            }
+            if (!inSingle && c == '"') {
+                inDouble = !inDouble;
+            } else if (!inDouble && c == '\'') {
+                inSingle = !inSingle;
+            } else if (!inSingle && !inDouble && c == '#') {
+                return std::string(text.substr(0, i));
+            }
+        }
+        return std::string(text);
+    };
+    const auto trim = [](std::string_view text) -> std::string {
+        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
+            text.remove_prefix(1);
+        }
+        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
+            text.remove_suffix(1);
+        }
+        return std::string(text);
+    };
+    const auto bracketDelta = [](std::string_view text) -> int {
+        int delta = 0;
+        bool inSingle = false;
+        bool inDouble = false;
+        bool escape = false;
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            const char c = text[i];
+            if (escape) {
+                escape = false;
+                continue;
+            }
+            if (inDouble && c == '\\') {
+                escape = true;
+                continue;
+            }
+            if (!inSingle && c == '"') {
+                inDouble = !inDouble;
+            } else if (!inDouble && c == '\'') {
+                inSingle = !inSingle;
+            } else if (!inSingle && !inDouble) {
+                if (c == '[') {
+                    ++delta;
+                } else if (c == ']') {
+                    --delta;
+                }
+            }
+        }
+        return delta;
+    };
+
     std::string line;
     std::string currentSection;
 
     while (std::getline(file, line)) {
-        // Skip comments and empty lines
-        if (line.empty() || line[0] == '#')
+        line = trim(stripInlineComment(line));
+        if (line.empty()) {
             continue;
-
-        // Trim whitespace
-        line.erase(0, line.find_first_not_of(" \t"));
-        line.erase(line.find_last_not_of(" \t") + 1);
-
-        if (line.empty() || line[0] == '#')
-            continue;
+        }
 
         // Check for section headers
         if (line[0] == '[') {
@@ -734,23 +792,26 @@ ConfigMigrator::parseTomlConfig(const fs::path& path) {
         // Parse key-value pairs
         size_t eq = line.find('=');
         if (eq != std::string::npos) {
-            std::string key = line.substr(0, eq);
-            std::string value = line.substr(eq + 1);
+            std::string key = trim(std::string_view(line).substr(0, eq));
+            std::string value = trim(std::string_view(line).substr(eq + 1));
 
-            // Trim whitespace
-            key.erase(0, key.find_first_not_of(" \t"));
-            key.erase(key.find_last_not_of(" \t") + 1);
-            value.erase(0, value.find_first_not_of(" \t"));
-            value.erase(value.find_last_not_of(" \t") + 1);
+            // Accumulate multiline arrays until their closing bracket at quote depth zero.
+            if (!value.empty() && value[0] == '[') {
+                int depth = bracketDelta(value);
+                while (depth > 0 && std::getline(file, line)) {
+                    const auto piece = trim(stripInlineComment(line));
+                    if (piece.empty()) {
+                        continue;
+                    }
+                    value.push_back(' ');
+                    value += piece;
+                    depth += bracketDelta(piece);
+                }
+            }
 
             // Remove quotes if present
             if (value.size() >= 2 && value[0] == '"' && value.back() == '"') {
                 value = value.substr(1, value.size() - 2);
-            }
-
-            // Handle arrays
-            if (!value.empty() && value[0] == '[') {
-                // Keep as-is for now
             }
 
             config[currentSection][key] = value;

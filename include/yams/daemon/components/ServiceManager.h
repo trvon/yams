@@ -1184,6 +1184,12 @@ private:
 
         std::int64_t documentIdCursor{0};
         std::string publishTagsSignature;
+        // Selective publish rescans selected documents when local metadata changes, using a
+        // separate cursor so periodic rescans do not starve the forward document pass.
+        std::int64_t selectiveRescanCursor{0};
+        bool selectiveRescanPending{false};
+        std::uint64_t selectiveChangeSequence{0};
+        std::chrono::steady_clock::time_point lastSelectiveRescan{};
         // The committed document being published and the last of its chunks already published.
         std::string committedVectorDocument;
         std::string committedVectorChunkCursor;

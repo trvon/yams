@@ -7,6 +7,7 @@
 #include "../../src/mobile/mobile_sync.h"
 
 #include <yams/api/content_store_builder.h>
+#include <yams/config/config_migration.h>
 #include <yams/crypto/ed25519.h>
 #include <yams/crypto/encoding.h>
 #include <yams/crypto/hasher.h>
@@ -29,6 +30,8 @@
 #include <yams/metadata/migration.h>
 #include <yams/storage/storage_backend.h>
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -868,8 +871,8 @@ TEST_CASE("P2P mode=query E2E: authenticated remote_search, remote_fetch SHA-256
 TEST_CASE("Selective desktop sync: publish_tags and query_tags config parsing, OR-tag filtering, "
           "and late-tagged document sweep",
           "[mobile][sync][p2p][publish_tags]") {
-    // 1. ConfigResolver::applyMemorySync parses TOML array and comma-separated string for
-    //    both publish_tags and query_tags, preserving mixed-case tags cleanly.
+    // 1. ConfigResolver::applyMemorySync parses TOML arrays/strings, preserves mixed case, and
+    //    distinguishes an explicitly configured empty list from an unset key.
     {
         yams::daemon::DaemonConfig cfg;
         yams::daemon::ConfigResolver::ConfigSections sections;
@@ -878,7 +881,9 @@ TEST_CASE("Selective desktop sync: publish_tags and query_tags config parsing, O
         REQUIRE(yams::daemon::ConfigResolver::applyMemorySync(sections, cfg));
         CHECK(cfg.memorySync.publishTags ==
               std::vector<std::string>{"Mobile", "Starred", "Pinned"});
+        CHECK(cfg.memorySync.publishTagsConfigured);
         CHECK(cfg.memorySync.queryTags == std::vector<std::string>{"Work", "Personal"});
+        CHECK(cfg.memorySync.queryTagsConfigured);
     }
     {
         yams::daemon::DaemonConfig cfg;
@@ -886,10 +891,54 @@ TEST_CASE("Selective desktop sync: publish_tags and query_tags config parsing, O
         sections["memory_sync"]["publish_tags"] = " mobile , SYNC-NOW , , mobile ";
         REQUIRE(yams::daemon::ConfigResolver::applyMemorySync(sections, cfg));
         CHECK(cfg.memorySync.publishTags == std::vector<std::string>{"mobile", "SYNC-NOW"});
+        CHECK(cfg.memorySync.publishTagsConfigured);
+    }
+    {
+        yams::daemon::DaemonConfig cfg;
+        yams::daemon::ConfigResolver::ConfigSections sections;
+        sections["memory_sync"]["publish_tags"] = "[]";
+        sections["memory_sync"]["query_tags"] = R"(["a,b", 'c'])";
+        REQUIRE(yams::daemon::ConfigResolver::applyMemorySync(sections, cfg));
+        CHECK(cfg.memorySync.publishTagsConfigured);
+        CHECK(cfg.memorySync.publishTags.empty());
+        CHECK(cfg.memorySync.queryTags == std::vector<std::string>{"a,b", "c"});
+    }
+    {
+        yams::daemon::DaemonConfig cfg;
+        yams::daemon::ConfigResolver::ConfigSections sections;
+        sections["memory_sync"]["enabled"] = "true";
+        sections["memory_sync"]["publish_tags"] = "[\"broken\"";
+        REQUIRE_FALSE(yams::daemon::ConfigResolver::applyMemorySync(sections, cfg));
+        CHECK_FALSE(cfg.memorySync.enabled);
     }
 
-    // 2. Verify DocumentQueryOptions::metadataAnyFilters gives OR semantics across publish_tags
-    //    and discovers late-tagged documents after cursor reset on a subsequent sweep.
+    // 1b. The real config-file reader handles inline comments, multiline arrays, and quoted commas.
+    {
+        const auto tempDir = makeUniqueTempDir("yams-publish-tags-toml");
+        TempDirGuard tempGuard(tempDir);
+        const auto configPath = tempDir / "config.toml";
+        {
+            std::ofstream out(configPath, std::ios::binary | std::ios::trunc);
+            out << "[memory_sync]\n"
+                   "publish_tags = [\n"
+                   "  \"Mobile\", # phone\n"
+                   "  'Starred',\n"
+                   "  \"a,b\",\n"
+                   "]\n"
+                   "query_tags = [\"Work\", \"Personal\"] # keep access narrow\n";
+        }
+        yams::config::ConfigMigrator migrator;
+        auto parsed = migrator.parseTomlConfig(configPath);
+        REQUIRE(parsed.has_value());
+        auto sections = parsed.value();
+        yams::daemon::DaemonConfig cfg;
+        REQUIRE(yams::daemon::ConfigResolver::applyMemorySync(sections, cfg));
+        CHECK(cfg.memorySync.publishTags == std::vector<std::string>{"Mobile", "Starred", "a,b"});
+        CHECK(cfg.memorySync.queryTags == std::vector<std::string>{"Work", "Personal"});
+    }
+
+    // 2. metadataAnyTags matches normalized and legacy tags case-insensitively with OR semantics,
+    //    and discovers late-tagged documents after a rescan.
     const auto tempRoot = makeUniqueTempDir("yams-publish-tags-filter");
     TempDirGuard guard(tempRoot);
     LocalStorageHarness storage(tempRoot / "data");
@@ -899,19 +948,19 @@ TEST_CASE("Selective desktop sync: publish_tags and query_tags config parsing, O
     REQUIRE(storage.repo
                 ->setMetadata(docMobile.id, "tag:mobile", yams::metadata::MetadataValue("mobile"))
                 .has_value());
-
-    const auto docStarred = storage.insertNote("s.txt", "tagged starred");
+    const auto docMixed = storage.insertNote("mixed.txt", "tagged mixed case");
     REQUIRE(
         storage.repo
-            ->setMetadata(docStarred.id, "tag:Starred", yams::metadata::MetadataValue("Starred"))
+            ->setMetadata(docMixed.id, "tag:Mobile", yams::metadata::MetadataValue("ignored value"))
             .has_value());
-
+    const auto docLegacy = storage.insertNote("legacy.txt", "tagged legacy");
+    REQUIRE(storage.repo->setMetadata(docLegacy.id, "tag", yams::metadata::MetadataValue("starred"))
+                .has_value());
     const auto docOther = storage.insertNote("o.txt", "tagged archive only");
     REQUIRE(storage.repo
                 ->setMetadata(docOther.id, "tag:archive", yams::metadata::MetadataValue("archive"))
                 .has_value());
 
-    // First sweep: cursor advances past docMobile and docStarred, then hits empty and resets to 0.
     std::int64_t cursor = 0;
     std::vector<std::string> firstPassHashes;
     auto runSelectiveStep = [&]() -> bool {
@@ -919,8 +968,7 @@ TEST_CASE("Selective desktop sync: publish_tags and query_tags config parsing, O
         opts.idGreaterThan = cursor;
         opts.limit = 1;
         opts.orderByIdAsc = true;
-        opts.metadataAnyFilters = {
-            {"tag:mobile", "mobile"}, {"tag:Starred", "Starred"}, {"tag:starred", "starred"}};
+        opts.metadataAnyTags = {"MOBILE", "Starred"};
         auto res = storage.repo->queryDocuments(opts);
         REQUIRE(res.has_value());
         if (res.value().empty()) {
@@ -935,22 +983,23 @@ TEST_CASE("Selective desktop sync: publish_tags and query_tags config parsing, O
     };
     while (runSelectiveStep()) {
     }
-    REQUIRE(firstPassHashes.size() == 2U);
+    REQUIRE(firstPassHashes.size() == 3U);
     CHECK(firstPassHashes[0] == docMobile.sha256Hash);
-    CHECK(firstPassHashes[1] == docStarred.sha256Hash);
-    CHECK(cursor == 0); // Reset at end of sweep.
+    CHECK(firstPassHashes[1] == docMixed.sha256Hash);
+    CHECK(firstPassHashes[2] == docLegacy.sha256Hash);
+    CHECK(cursor == 0);
 
-    // Now tag docLate (whose id < docMobile.id!) and run the next sweep: it MUST be found!
     REQUIRE(
         storage.repo->setMetadata(docLate.id, "tag:mobile", yams::metadata::MetadataValue("mobile"))
             .has_value());
     firstPassHashes.clear();
     while (runSelectiveStep()) {
     }
-    REQUIRE(firstPassHashes.size() == 3U);
+    REQUIRE(firstPassHashes.size() == 4U);
     CHECK(firstPassHashes[0] == docLate.sha256Hash);
     CHECK(firstPassHashes[1] == docMobile.sha256Hash);
-    CHECK(firstPassHashes[2] == docStarred.sha256Hash);
+    CHECK(firstPassHashes[2] == docMixed.sha256Hash);
+    CHECK(firstPassHashes[3] == docLegacy.sha256Hash);
 }
 
 TEST_CASE("P2P mode=query hardening: legacy hello_ack without mode, >400 KiB search truncation, "
