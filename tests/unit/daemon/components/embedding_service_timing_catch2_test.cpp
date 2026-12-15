@@ -2048,4 +2048,41 @@ TEST_CASE_METHOD(ServiceDerivationFixture,
     }
 }
 
+TEST_CASE("InferBatchTracker tracks RAII sub-batch lifecycle and slow-batch warnings",
+          "[daemon][embedding][tracker][catch2]") {
+    InferBatchTracker tracker;
+    CHECK(tracker.activeCount() == 0u);
+    CHECK(tracker.startedCount() == 0u);
+    CHECK(tracker.completedCount() == 0u);
+    CHECK(tracker.oldestActiveMs() == 0u);
+
+    int slowCallbacks = 0;
+    {
+        auto b1 = tracker.track(0, [&](std::uint64_t, const char*) { ++slowCallbacks; });
+        auto b2 = tracker.track(60'000, [&](std::uint64_t, const char*) { ++slowCallbacks; });
+        CHECK(tracker.activeCount() == 2u);
+        CHECK(tracker.startedCount() == 2u);
+        (void)b1.finish("done");
+        CHECK(tracker.activeCount() == 1u);
+        CHECK(tracker.completedCount() == 1u);
+        // b2 exits via RAII destructor
+    }
+    CHECK(tracker.activeCount() == 0u);
+    CHECK(tracker.completedCount() == 2u);
+    CHECK(slowCallbacks == 0);
+
+    // Deterministic slow-batch callback + noexcept RAII destructor guard.
+    {
+        auto b3 = tracker.track(1, [&](std::uint64_t, const char*) {
+            ++slowCallbacks;
+            throw std::runtime_error("slow callback failure");
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+    CHECK(tracker.activeCount() == 0u);
+    CHECK(tracker.completedCount() == 3u);
+    CHECK(tracker.warnCount() == 1u);
+    CHECK(slowCallbacks == 1);
+}
+
 } // namespace yams::daemon

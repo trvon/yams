@@ -76,6 +76,10 @@ RepairPipeline_new pass
 RepairPipeline_nogate invariant:GateMutex
 RepairPipeline_nopressure invariant:NoMaintenanceUnderPressure
 RepairPipeline_nostopdrain invariant:NoWorkAfterStopReturns
+EmbeddingPipeline_new pass
+EmbeddingPipeline_nocap invariant:BoundedInFlight
+EmbeddingPipeline_nogovernor invariant:NoDispatchUnderCritical
+EmbeddingPipeline_nostopdrain invariant:NoWorkAfterShutdownReturns
 "
 
 sha256_of() {
