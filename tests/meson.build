@@ -858,8 +858,7 @@ if catch2_dep.found()
       'unit/daemon/dispatch_response_mapper_catch2_test.cpp',
       'unit/daemon/proto_serializer_catch2_test.cpp',
     ),
-    # proto_serializer_catch2_test builds a descriptor pool directly.
-    'deps': test_deps + [protobuf_dep],
+    'deps': test_deps,
     'suite': ['catch2', 'unit', 'daemon', 'protocol'],
     'timeout': 60,
   }]

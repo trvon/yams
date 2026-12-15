@@ -1,4 +1,7 @@
-protobuf_dep = dependency('protobuf')
+protobuf_dep = dependency('protobuf-lite', required: false)
+if not protobuf_dep.found()
+  protobuf_dep = dependency('protobuf')
+endif
 nlohmann_json_dep = dependency('nlohmann_json')
 
 daemon_client_testing_cpp_args = []
@@ -34,9 +37,16 @@ if protobuf_dep.found()
     endif
   endif
 
-  # Normalize versions: protoc may report "34.1" while protobuf pkg-config
-  # reports "34.1.0". Treat them as matching if one is a prefix of the other.
-  _versions_match = protoc_version == protobuf_version or protobuf_version.startswith(protoc_version + '.') or protoc_version.startswith(protobuf_version + '.')
+  # Normalize versions:
+  # - Protobuf 3.x: protoc reports "3.21.12", pkg-config reports "3.21.12".
+  # - Protobuf 4.x+/7.x+: protoc reports "<release>" (e.g. "36.2"), while C++
+  #   pkg-config reports "<lang_major>.<release>" (e.g. "7.36.2").
+  _versions_match = (
+    protoc_version == protobuf_version
+    or protobuf_version.startswith(protoc_version + '.')
+    or protoc_version.startswith(protobuf_version + '.')
+    or protobuf_version.endswith('.' + protoc_version)
+  )
 
   if protoc_version != '' and not _versions_match
     fallback_ok = false
@@ -49,7 +59,12 @@ if protobuf_dep.found()
           fallback_version = fallback_version_text[1]
         endif
       endif
-      fallback_ok = fallback_version == protobuf_version or protobuf_version.startswith(fallback_version + '.') or fallback_version.startswith(protobuf_version + '.')
+      fallback_ok = (
+        fallback_version == protobuf_version
+        or protobuf_version.startswith(fallback_version + '.')
+        or fallback_version.startswith(protobuf_version + '.')
+        or protobuf_version.endswith('.' + fallback_version)
+      )
     endif
 
     if fallback_ok
