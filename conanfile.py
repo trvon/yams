@@ -118,18 +118,18 @@ class YamsConan(ConanFile):
 
     def requirements(self):
         # Core dependencies
-        self.requires("spdlog/1.13.0")
-        self.requires("cli11/2.4.1")
-        self.requires("nlohmann_json/3.11.3")
+        self.requires("spdlog/1.17.0")
+        self.requires("cli11/2.7.2")
+        self.requires("nlohmann_json/3.12.0")
         # force=True pins this version over any transitive sqlite3 requirement.
         # FTS5/JSON1/RTREE options live in default_options.
-        self.requires("sqlite3/3.44.2", force=True)
+        self.requires("sqlite3/3.55.0", force=True)
         self.requires("zlib/1.3.1")
-        self.requires("zstd/1.5.5")
+        self.requires("zstd/1.6.0")
         if self.settings.os not in ["iOS", "Android"]:  # type: ignore
-            self.requires("libarchive/3.7.6")
+            self.requires("libarchive/3.8.7")
         self.requires("openssl/3.5.10")
-        self.requires("libcurl/8.10.1")
+        self.requires("libcurl/8.24.0")
         self.requires("protobuf/3.21.12")
         if self.settings.os not in ["iOS", "Android"]:  # type: ignore
             self.requires("taglib/2.0")
@@ -138,7 +138,7 @@ class YamsConan(ConanFile):
         if self.options.build_tests:  # type: ignore
             # Catch2 must be a regular requirement so Meson dependency()
             # can resolve catch2/catch2-with-main via generated deps.
-            self.requires("catch2/3.5.2")
+            self.requires("catch2/3.16.1")
 
         # ONNX Runtime for vector/embedding support (optional)
         if self.options.enable_onnx:  # type: ignore
