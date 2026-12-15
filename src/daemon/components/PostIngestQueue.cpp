@@ -245,8 +245,9 @@ void PostIngestQueue::initializeChannels() {
     };
     postIngestChannel_ =
         bus.get_or_create_channel<InternalEventBus::PostIngestTask>("post_ingest", cap);
-    capacity_.store(postIngestChannel_ ? postIngestChannel_->capacity() : cap,
-                    std::memory_order_release);
+    if (capacity_.load(std::memory_order_relaxed) == 0) {
+        capacity_.store(cap, std::memory_order_release);
+    }
     postIngestRpcChannel_ = bus.get_or_create_channel<InternalEventBus::PostIngestTask>(
         "post_ingest_rpc", std::max<std::size_t>(64u, TuneAdvisor::postIngestRpcQueueMax()));
     kgChannel_ =
@@ -393,9 +394,12 @@ void PostIngestQueue::start() {
                     std::size_t idx;
                     ~ExitGuard() {
                         self->clearWakeTimer(static_cast<Stage>(idx));
-                        self->stageStarted_[idx].store(false, std::memory_order_release);
                         self->publishStageActivity(idx, false);
-                        self->notifyLifecycle();
+                        {
+                            std::lock_guard<std::mutex> lock(self->lifecycleMutex_);
+                            self->stageStarted_[idx].store(false, std::memory_order_release);
+                            self->lifecycleCv_.notify_all();
+                        }
                     }
                 } guard{this, idx};
                 co_await loopFn();
@@ -930,8 +934,11 @@ void PostIngestQueue::checkDrainAndSignal() {
         } catch (const std::exception& e) {
             spdlog::warn("[PostIngestQueue] drainCallback threw: {}", e.what());
         }
-        callbacksInFlight_.fetch_sub(1, std::memory_order_acq_rel);
-        notifyLifecycle();
+        {
+            std::lock_guard<std::mutex> lock(lifecycleMutex_);
+            callbacksInFlight_.fetch_sub(1, std::memory_order_acq_rel);
+            lifecycleCv_.notify_all();
+        }
     }
 }
 
@@ -977,8 +984,9 @@ PostIngestQueue::runStageLoop(Stage stage, boost::asio::any_io_executor workerEx
             bool active{true};
             ~InFlightLease() {
                 if (active) {
+                    std::lock_guard<std::mutex> lock(self->lifecycleMutex_);
                     self->stageInFlight_[idx].fetch_sub(1, std::memory_order_acq_rel);
-                    self->notifyLifecycle();
+                    self->lifecycleCv_.notify_all();
                 }
             }
             void release() noexcept { active = false; }
@@ -1037,9 +1045,12 @@ PostIngestQueue::runStageLoop(Stage stage, boost::asio::any_io_executor workerEx
                     std::size_t idx;
                     Stage stage;
                     ~InFlightGuard() {
-                        self->stageInFlight_[idx].fetch_sub(1, std::memory_order_acq_rel);
-                        self->notifyLifecycle();
                         self->signalWake(stage);
+                        {
+                            std::lock_guard<std::mutex> lock(self->lifecycleMutex_);
+                            self->stageInFlight_[idx].fetch_sub(1, std::memory_order_acq_rel);
+                            self->lifecycleCv_.notify_all();
+                        }
                     }
                 } guard{this, idx, stage};
                 try {
@@ -1412,8 +1423,11 @@ void PostIngestQueue::schedulePendingKgDrain() {
         pendingKgDrainScheduled_.store(false, std::memory_order_release);
         cancelPendingKgJobs(knowledgeGraphEnabled_.load(std::memory_order_acquire),
                             "KG drain scheduling failure");
-        callbacksInFlight_.fetch_sub(1, std::memory_order_acq_rel);
-        notifyLifecycle();
+        {
+            std::lock_guard<std::mutex> lock(lifecycleMutex_);
+            callbacksInFlight_.fetch_sub(1, std::memory_order_acq_rel);
+            lifecycleCv_.notify_all();
+        }
     }
 }
 

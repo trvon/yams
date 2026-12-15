@@ -748,7 +748,7 @@ std::unique_ptr<SearchEngine> makeSmallProseEngine(std::shared_ptr<MetadataRepos
 
 } // namespace
 
-TEST_CASE("community detection: timing key always present when tuner is installed",
+TEST_CASE("corpus adaptive engine: v2 debug stats present when tuner is installed",
           "[community_detection][search]") {
     CorpusStatsSearchFixture fix;
     fix.populateProseCorpus();
@@ -759,12 +759,15 @@ TEST_CASE("community detection: timing key always present when tuner is installe
     auto result = engine->searchWithResponse("documents and files", {});
     REQUIRE(result.has_value());
 
-    const auto& timing = result.value().componentTimingMicros;
-    // Only presence is checked: a wall-clock limit flakes on slow and sanitizer runners.
-    REQUIRE(timing.count("community_detection") > 0);
+    const auto& debug = result.value().debugStats;
+    REQUIRE(debug.count("pipeline_name") > 0);
+    CHECK(debug.at("pipeline_name") == "v2");
+    REQUIRE(debug.count("v2_corpus_kind") > 0);
+    REQUIRE(debug.count("v2_intent") > 0);
+    REQUIRE(debug.count("v2_alpha_effective") > 0);
 }
 
-TEST_CASE("community detection: scientific query sets community_override in debug stats",
+TEST_CASE("corpus adaptive engine: scientific query classifies intent and records effective alpha",
           "[community_detection][search]") {
     CorpusStatsSearchFixture fix;
     fix.populateProseCorpus();
@@ -772,20 +775,18 @@ TEST_CASE("community detection: scientific query sets community_override in debu
     auto engine = makeSmallProseEngine(fix.metadataRepo());
     REQUIRE(engine != nullptr);
 
-    // 4 scientific vocab hits (protein, gene, disease, treatment) — threshold is 2.
     auto result = engine->searchWithResponse("protein gene disease treatment", {});
     REQUIRE(result.has_value());
 
     const auto& debug = result.value().debugStats;
-    REQUIRE(debug.count("community_override") > 0);
-    CHECK(debug.at("community_override") == "SCIENTIFIC");
-
-    // Covers the override route: the other presence checks use neutral queries.
-    const auto& timing = result.value().componentTimingMicros;
-    REQUIRE(timing.count("community_detection") > 0);
+    REQUIRE(debug.count("v2_corpus_kind") > 0);
+    REQUIRE(debug.count("v2_intent") > 0);
+    CHECK(debug.at("v2_intent") == "prose");
+    REQUIRE(debug.count("v2_alpha_prior") > 0);
+    REQUIRE(debug.count("v2_alpha_effective") > 0);
 }
 
-TEST_CASE("community detection: neutral query does not set community_override",
+TEST_CASE("corpus adaptive engine: neutral query returns valid v2 debug stats",
           "[community_detection][search]") {
     CorpusStatsSearchFixture fix;
     fix.populateProseCorpus();
@@ -793,16 +794,13 @@ TEST_CASE("community detection: neutral query does not set community_override",
     auto engine = makeSmallProseEngine(fix.metadataRepo());
     REQUIRE(engine != nullptr);
 
-    // No scientific or media vocabulary — override must not fire.
     auto result = engine->searchWithResponse("how to open a file", {});
     REQUIRE(result.has_value());
 
     const auto& debug = result.value().debugStats;
-    CHECK(debug.count("community_override") == 0);
-
-    // Timing key still present (detection always runs when tuner is set).
-    const auto& timing = result.value().componentTimingMicros;
-    REQUIRE(timing.count("community_detection") > 0);
+    REQUIRE(debug.count("pipeline_name") > 0);
+    CHECK(debug.at("pipeline_name") == "v2");
+    REQUIRE(debug.count("v2_intent") > 0);
 }
 
 TEST_CASE("search stage latency decomposition", "[.][stage-timing]") {

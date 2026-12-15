@@ -1491,8 +1491,11 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                     recordDocumentSnapshotRow(db, docId, *item.snapshot, dedupedMetadataWrites));
             }
 
+            // Only record document_path_heads inline when this transaction also initialized the
+            // series metadata (brand-new path). Existing-path overwrites must let
+            // DocumentService::applyStoreVersioning inspect the prior head before advancing it.
             bool pathHeadRecorded = false;
-            if (item.recordPathHeadInTransaction && hasDocumentPaths_ &&
+            if (item.recordPathHeadInTransaction && pathSeriesInitialized && hasDocumentPaths_ &&
                 !itemDerived.normalizedPath.empty()) {
                 std::vector<std::pair<std::string, MetadataValue>> headTags;
                 headTags.reserve(dedupedMetadataWrites.size());
