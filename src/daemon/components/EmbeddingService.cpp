@@ -6,6 +6,7 @@
 #include "embedding_memory_accounting.h"
 #include "semantic_graph_candidate_policy.h"
 #include "startup_work_policy.h"
+#include <yams/daemon/components/embed_preparer.h>
 #include <yams/daemon/components/EmbeddingService.h>
 #include <yams/daemon/components/WriteCoordinator.h>
 
@@ -113,10 +114,7 @@ Result<void> EmbeddingService::initialize() {
 void EmbeddingService::start() {
     YAMS_ZONE_SCOPED_N("Embedding::start");
     pollerRunning_.store(false, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lock(inferTrackerMutex_);
-        activeInferSubBatches_.clear();
-    }
+    inferTracker_.clearActive();
     {
         std::lock_guard lock(stageActivityMutex_);
         stop_.store(false, std::memory_order_release);
@@ -357,50 +355,37 @@ std::size_t EmbeddingService::inFlightJobs() const {
 
 std::size_t EmbeddingService::activeInferSubBatches() const {
     YAMS_ZONE_SCOPED_N("Embedding::activeInferSubBatches");
-    std::lock_guard<std::mutex> lock(inferTrackerMutex_);
-    return activeInferSubBatches_.size();
+    return inferTracker_.activeCount();
 }
 
 uint64_t EmbeddingService::inferSubBatchStartedCount() const {
     YAMS_ZONE_SCOPED_N("Embedding::inferSubBatchStartedCount");
-    return inferSubBatchStarted_.load(std::memory_order_relaxed);
+    return inferTracker_.startedCount();
 }
 
 uint64_t EmbeddingService::inferSubBatchCompletedCount() const {
     YAMS_ZONE_SCOPED_N("Embedding::inferSubBatchCompletedCount");
-    return inferSubBatchCompleted_.load(std::memory_order_relaxed);
+    return inferTracker_.completedCount();
 }
 
 uint64_t EmbeddingService::inferSubBatchLastDurationMs() const {
     YAMS_ZONE_SCOPED_N("Embedding::inferSubBatchLastDurationMs");
-    return inferSubBatchLastDurationMs_.load(std::memory_order_relaxed);
+    return inferTracker_.lastDurationMs();
 }
 
 uint64_t EmbeddingService::inferSubBatchMaxDurationMs() const {
     YAMS_ZONE_SCOPED_N("Embedding::inferSubBatchMaxDurationMs");
-    return inferSubBatchMaxDurationMs_.load(std::memory_order_relaxed);
+    return inferTracker_.maxDurationMs();
 }
 
 uint64_t EmbeddingService::inferSubBatchWarnCount() const {
     YAMS_ZONE_SCOPED_N("Embedding::inferSubBatchWarnCount");
-    return inferSubBatchWarnCount_.load(std::memory_order_relaxed);
+    return inferTracker_.warnCount();
 }
 
 uint64_t EmbeddingService::inferOldestActiveMs() const {
     YAMS_ZONE_SCOPED_N("Embedding::inferOldestActiveMs");
-    std::lock_guard<std::mutex> lock(inferTrackerMutex_);
-    if (activeInferSubBatches_.empty()) {
-        return 0;
-    }
-    const auto now = std::chrono::steady_clock::now();
-    auto oldest = now;
-    for (const auto& [_, started] : activeInferSubBatches_) {
-        if (started < oldest) {
-            oldest = started;
-        }
-    }
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - oldest).count());
+    return inferTracker_.oldestActiveMs();
 }
 
 void EmbeddingService::updateSemanticNeighborGraph(
@@ -1351,10 +1336,9 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
             }
             const bool applyCoremlUnifiedCap = coremlUnifiedHardware && !usesSimeonPreferredModel();
             if (applyCoremlUnifiedCap) {
-                const auto lastInferMs =
-                    inferSubBatchLastDurationMs_.load(std::memory_order_relaxed);
-                const auto oldestInferMs = inferOldestActiveMs();
-                const auto warnCount = inferSubBatchWarnCount_.load(std::memory_order_relaxed);
+                const auto lastInferMs = inferTracker_.lastDurationMs();
+                const auto oldestInferMs = inferTracker_.oldestActiveMs();
+                const auto warnCount = inferTracker_.warnCount();
 
                 // Downshift aggressively on signs of pressure/stalls.
                 if (warnCount > lastWarnCountObserved || oldestInferMs > 20000 ||
@@ -2680,53 +2664,15 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
             spdlog::debug("EmbeddingService: generating embeddings for batch {}-{} of {}", start,
                           end, allChunks.size());
 
-            const auto tInfer = std::chrono::steady_clock::now();
-            const uint64_t inferToken =
-                inferTokenCounter_.fetch_add(1, std::memory_order_relaxed) + 1;
-            inferSubBatchStarted_.fetch_add(1, std::memory_order_relaxed);
-            {
-                std::lock_guard<std::mutex> lock(inferTrackerMutex_);
-                activeInferSubBatches_[inferToken] = tInfer;
-            }
-
-            uint64_t inferDurMs = 0;
-            auto inferFinalize = [&](const char* outcome) {
-                const uint64_t durMs =
-                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                              std::chrono::steady_clock::now() - tInfer)
-                                              .count());
-                inferDurMs = durMs;
-
-                inferSubBatchLastDurationMs_.store(durMs, std::memory_order_relaxed);
-                uint64_t prevMax = inferSubBatchMaxDurationMs_.load(std::memory_order_relaxed);
-                while (durMs > prevMax && !inferSubBatchMaxDurationMs_.compare_exchange_weak(
-                                              prevMax, durMs, std::memory_order_relaxed)) {
-                }
-
-                inferSubBatchCompleted_.fetch_add(1, std::memory_order_relaxed);
-                {
-                    std::lock_guard<std::mutex> lock(inferTrackerMutex_);
-                    activeInferSubBatches_.erase(inferToken);
-                }
-
-                if (durMs >= inferWarnMs) {
-                    inferSubBatchWarnCount_.fetch_add(1, std::memory_order_relaxed);
+            auto inferBatch =
+                inferTracker_.track(inferWarnMs, [&](std::uint64_t durMs, const char* outcome) {
                     spdlog::warn("[EmbeddingService] job={} slow infer {} dur_ms={} sub_batch=[{}, "
                                  "{}) size={} "
                                  "total_texts={} model='{}'",
                                  jobTag, outcome, durMs, start, end, subBatch.size(),
                                  allChunks.size(), modelName);
-                }
-            };
-
-            struct InferFinalizeGuard {
-                std::function<void()> fn;
-                ~InferFinalizeGuard() {
-                    if (fn) {
-                        fn();
-                    }
-                }
-            } inferGuard{[&]() { inferFinalize("exit"); }};
+                });
+            const auto tInfer = inferBatch.startedAt();
 
             if (timingEnabled || poolDebug) {
                 spdlog::info("[EmbeddingService] job={} infer_start sub_batch=[{}, {}) size={} "
@@ -2738,8 +2684,8 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
             bool usedSingleFallback = false;
             auto embedResult = provider->generateBatchEmbeddingsFor(modelName, subBatch);
             logPoolState("after_infer");
-            inferFinalize("done");
-            inferGuard.fn = nullptr;
+            const uint64_t inferDurMs = inferBatch.finish("done");
+            (void)inferDurMs;
             logPhase("infer", tInfer,
                      fmt::format("sub_batch=[{}, {}) size={} total_texts={} model='{}'", start, end,
                                  subBatch.size(), allChunks.size(), modelName));
@@ -3024,3 +2970,54 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
 
 } // namespace daemon
 } // namespace yams
+
+namespace yams::daemon::embed {
+
+std::optional<InternalEventBus::EmbedPreparedDoc>
+prepareEmbedPreparedDoc(const EmbedSourceDoc& src, yams::vector::DocumentChunker& chunker,
+                        const ConfigResolver::EmbeddingSelectionPolicy& selectionPolicy) {
+    if (src.hash.empty() || src.extractedText.empty()) {
+        return std::nullopt;
+    }
+
+    InternalEventBus::EmbedPreparedDoc doc;
+    doc.hash = src.hash;
+    doc.fileName = src.fileName;
+    doc.filePath = src.filePath;
+    doc.mimeType = src.mimeType;
+    doc.sourceTextHash = crypto::SHA256Hasher::hash(std::as_bytes(std::span(src.extractedText)));
+
+    auto chunks = chunker.chunkDocument(src.extractedText, src.hash);
+    if (chunks.empty()) {
+        InternalEventBus::EmbedPreparedChunk c;
+        c.chunkId = yams::vector::utils::generateChunkId(src.hash, 0);
+        c.content = src.extractedText;
+        c.startOffset = 0;
+        c.endOffset = src.extractedText.size();
+        doc.chunks.push_back(std::move(c));
+        return doc;
+    }
+
+    std::vector<std::string_view> chunkContents;
+    chunkContents.reserve(chunks.size());
+    for (const auto& c : chunks) {
+        chunkContents.emplace_back(c.content);
+    }
+
+    const auto selectedIndices = selectChunkIndices(chunkContents, selectionPolicy);
+    doc.chunks.reserve(selectedIndices.size());
+    for (const std::size_t idx : selectedIndices) {
+        auto& chunk = chunks[idx];
+        InternalEventBus::EmbedPreparedChunk out;
+        out.chunkId = chunk.chunk_id.empty() ? yams::vector::utils::generateChunkId(src.hash, idx)
+                                             : std::move(chunk.chunk_id);
+        out.content = std::move(chunk.content);
+        out.startOffset = chunk.start_offset;
+        out.endOffset = chunk.end_offset;
+        doc.chunks.push_back(std::move(out));
+    }
+
+    return doc;
+}
+
+} // namespace yams::daemon::embed
