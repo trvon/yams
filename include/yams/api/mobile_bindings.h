@@ -577,6 +577,26 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_trigger(yams_mobile_context_
                                                             const char* request_json,
                                                             yams_mobile_string_view* out_json);
 
+/* Execute a read-only remote search over an authenticated P2P query session.
+ * request_json: {"query":"...","limit":20,"tags":[...],"searchType":"hybrid",
+ *                "peerNodeId":"...","timeoutMs":15000}
+ * out_json: {"type":"remote_search_result","ok":true,"query":"...","total":N,
+ *            "results":[...],"peerNodeId":"..."}
+ * Free out_json with yams_mobile_string_view_destroy. */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_remote_search(
+    yams_mobile_context_t* ctx, const char* request_json, yams_mobile_string_view* out_json);
+
+/* Fetch a document by SHA-256 hash over an authenticated P2P query session,
+ * verifying SHA-256 and optionally persisting it offline.
+ * request_json: {"hash":"<64-hex>","maxBytes":16777216,"saveOffline":false,
+ *                "tempPath":"...","peerNodeId":"...","timeoutMs":15000}
+ * out_json: {"hash":"...","title":"...","path":"...","mime_type":"...","size":N,
+ *            "tags":[...],"savedOffline":true|false,"text":"..."|"base64":"..."|"tempPath":"..."}
+ * Free out_json with yams_mobile_string_view_destroy. */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_remote_fetch(yams_mobile_context_t* ctx,
+                                                                 const char* request_json,
+                                                                 yams_mobile_string_view* out_json);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

@@ -974,6 +974,20 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
     std::size_t skippedDocuments = 0;
     std::size_t skippedVectors = 0;
 
+    const auto& publishTags = config_.memorySync.publishTags;
+    const bool selectivePublish = !publishTags.empty();
+    const auto isDocumentPublishedInSync = [&](const std::string& docHash) -> bool {
+        if (docHash.empty()) {
+            return false;
+        }
+        const std::string docKey =
+            std::string(memory_sync::memoryStoreName(memory_sync::MemoryStore::Document)) + "/" +
+            docHash;
+        auto winners = memorySync_->committedWinnersAfter(docKey, "", 1);
+        return !winners.empty() && winners.front().first == docKey &&
+               !winners.front().second.isTombstone();
+    };
+
     const auto publishDocument = [&]() -> bool {
         if (!repository || !contentStore) {
             return false;
@@ -982,6 +996,12 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
         options.idGreaterThan = state.documentIdCursor;
         options.limit = 1;
         options.orderByIdAsc = true;
+        if (selectivePublish) {
+            options.metadataAnyFilters.reserve(publishTags.size());
+            for (const auto& tag : publishTags) {
+                options.metadataAnyFilters.emplace_back("tag:" + tag, tag);
+            }
+        }
         auto documents = repository->queryDocuments(options);
         if (!documents) {
             throw std::runtime_error(documents.error().message);
@@ -1126,6 +1146,11 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
                 state.committedVectorDocument = std::move(*next);
                 state.committedVectorChunkCursor.clear();
             }
+            if (selectivePublish && !isDocumentPublishedInSync(state.committedVectorDocument)) {
+                state.committedVectorDocument.clear();
+                state.committedVectorChunkCursor.clear();
+                continue;
+            }
             auto records = vectorDatabase->getVectorsPage(state.committedVectorDocument,
                                                           state.committedVectorChunkCursor, 1);
             if (!records) {
@@ -1150,30 +1175,40 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
         if (!vectorDatabase || !state.vectorSweep.begin(vectorDatabase->changeGeneration())) {
             return false;
         }
-        auto records = vectorDatabase->getVectorsPage(state.vectorDocumentHashCursor,
-                                                      state.vectorChunkIdCursor, 1);
-        if (!records) {
-            throw std::runtime_error(records.error().message);
-        }
-        if (records.value().empty()) {
-            // Pass complete. The next one starts from the beginning once the store has changed,
-            // so vectors added or re-embedded behind the cursor are published by it.
-            if (!state.vectorDocumentHashCursor.empty()) {
-                ++state.vectorSweepPasses;
+        while (!shouldStop()) {
+            auto records = vectorDatabase->getVectorsPage(state.vectorDocumentHashCursor,
+                                                          state.vectorChunkIdCursor, 1);
+            if (!records) {
+                throw std::runtime_error(records.error().message);
             }
-            state.vectorDocumentHashCursor.clear();
-            state.vectorChunkIdCursor.clear();
-            state.vectorSweep.complete();
-            return false;
+            if (records.value().empty()) {
+                // Pass complete. The next one starts from the beginning once the store has changed,
+                // so vectors added or re-embedded behind the cursor are published by it.
+                if (!state.vectorDocumentHashCursor.empty()) {
+                    ++state.vectorSweepPasses;
+                }
+                state.vectorDocumentHashCursor.clear();
+                state.vectorChunkIdCursor.clear();
+                state.vectorSweep.complete();
+                return false;
+            }
+            const auto& record = records.value().front();
+            state.vectorDocumentHashCursor = record.document_hash;
+            state.vectorChunkIdCursor = record.chunk_id;
+            if (selectivePublish && !isDocumentPublishedInSync(record.document_hash)) {
+                continue;
+            }
+            publishVectorRecord(record, /*reportSkip=*/state.vectorSweepPasses == 0);
+            return true;
         }
-        const auto& record = records.value().front();
-        publishVectorRecord(record, /*reportSkip=*/state.vectorSweepPasses == 0);
-        state.vectorDocumentHashCursor = record.document_hash;
-        state.vectorChunkIdCursor = record.chunk_id;
-        return true;
+        return false;
     };
 
     const auto publishTopology = [&]() -> bool {
+        if (selectivePublish) {
+            // Skip full-corpus topology publish when selective tag publishing is active.
+            return false;
+        }
         if (!kgStore || !state.topologySweep.begin(kgStore->changeGeneration())) {
             return false;
         }

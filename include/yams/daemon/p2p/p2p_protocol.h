@@ -28,6 +28,14 @@ inline constexpr std::size_t kMaxP2pReplicationWriters = 256;
 inline constexpr std::size_t kMaxP2pIdentityBytes = 256;
 inline constexpr std::size_t kMaxP2pWriterAdvance = 1024;
 inline constexpr std::size_t kMaxP2pWriterWindowBytes = std::size_t{64} * 1024 * 1024;
+inline constexpr std::size_t kMaxP2pQueryOpsPerSession = 16;
+inline constexpr std::size_t kMaxP2pRemoteSearchQueryBytes = 1024;
+inline constexpr std::size_t kMaxP2pRemoteSearchLimit = 50;
+inline constexpr std::size_t kMaxP2pRemoteSearchTags = 32;
+
+[[nodiscard]] inline bool isValidP2pSessionMode(std::string_view mode) noexcept {
+    return mode == "sync" || mode == "query";
+}
 
 struct PeerTrustDecision {
     bool firstContactPinned{false};
@@ -85,6 +93,7 @@ struct PeerHandshakeConfig {
     std::size_t maxWriterAdvance{kMaxP2pWriterAdvance};
     std::size_t maxWriterWindowBytes{kMaxP2pWriterWindowBytes};
     bool allowFirstContact{false};
+    std::string mode{"sync"};
     std::chrono::milliseconds timeout{std::chrono::seconds(5)};
 };
 

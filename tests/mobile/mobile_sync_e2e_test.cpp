@@ -10,7 +10,11 @@
 #include <yams/crypto/ed25519.h>
 #include <yams/crypto/encoding.h>
 #include <yams/crypto/hasher.h>
+#include <yams/daemon/components/ConfigResolver.h>
+#include <yams/daemon/daemon.h>
 #include <yams/daemon/p2p/p2p_manager.h>
+#include <yams/daemon/p2p/p2p_protocol.h>
+#include <yams/daemon/p2p/p2p_transport.h>
 #include <yams/memory_sync/content_blob_sync.h>
 #include <yams/memory_sync/memory_sync_config.h>
 #include <yams/memory_sync/memory_sync_service.h>
@@ -557,4 +561,360 @@ TEST_CASE("Desktop P2pManager auto-enrolls first-contact mobile writer key and s
           std::string::npos);
 
     responder.stop();
+}
+
+TEST_CASE("P2P mode=query E2E: authenticated remote_search, remote_fetch SHA-256 verification, "
+          "stream preview vs saveOffline, strict unpinned rejection, and onDeviceOnly gate",
+          "[mobile][sync][p2p][query][e2e]") {
+    const auto tempRoot = makeUniqueTempDir("yams-mobile-remote-query-e2e");
+    TempDirGuard guard(tempRoot);
+
+    const std::string corpusId = "remote-query-ring";
+    const std::uint64_t corpusEpoch = 1;
+
+    // 1. Seed desktop corpus with searchable notes (NOT published into MemorySyncService so we
+    //    prove mode="query" works purely read-only without any sync/delta exchange).
+    LocalStorageHarness desktopStorage(tempRoot / "desktop_data");
+    const std::string quantumBody =
+        "Quantum entanglement telemetry notes for orbital relay calibration";
+    const auto quantumDoc = desktopStorage.insertNote("quantum_relay.txt", quantumBody);
+    REQUIRE(
+        desktopStorage.repo
+            ->indexDocumentContent(quantumDoc.id, quantumDoc.fileName, quantumBody, "text/plain")
+            .has_value());
+    REQUIRE(desktopStorage.repo
+                ->setMetadata(quantumDoc.id, "tag:mobile", yams::metadata::MetadataValue("mobile"))
+                .has_value());
+
+    const std::string archiveBody = "Deep desktop archive reference manual not synced to mobile";
+    const auto archiveDoc = desktopStorage.insertNote("desktop_archive.txt", archiveBody);
+    REQUIRE(
+        desktopStorage.repo
+            ->indexDocumentContent(archiveDoc.id, archiveDoc.fileName, archiveBody, "text/plain")
+            .has_value());
+
+    auto desktopKpRes = yams::crypto::generateEd25519KeyPairPem();
+    REQUIRE(desktopKpRes.has_value());
+    const auto& desktopKp = desktopKpRes.value();
+    const std::string desktopNodeId = "desktop-query-hub";
+
+    // 2. Initialize mobile store and capture its public key & SPKI pin.
+    LocalStorageHarness mobileStorage(tempRoot / "mobile_data");
+    yams::mobile::sync::MobileSyncStore mobileSync(tempRoot / "mobile_sync", mobileStorage.store,
+                                                   mobileStorage.repo);
+    auto initStatus = nlohmann::json::parse(mobileSync.statusJson().value());
+    const std::string mobileNodeId = initStatus.at("localNodeId").get<std::string>();
+
+    std::string mobilePrivKeyPem;
+    std::string mobilePubKeyPem;
+    {
+        std::ifstream in(tempRoot / "mobile_sync" / "sync_state.json");
+        auto persisted = nlohmann::json::parse(in);
+        mobilePrivKeyPem = persisted.at("localPrivateKeyPem").get<std::string>();
+        mobilePubKeyPem = persisted.at("localPublicKeyPem").get<std::string>();
+        REQUIRE(!mobilePrivKeyPem.empty());
+        REQUIRE(!mobilePubKeyPem.empty());
+    }
+    auto mobileTlsIdRes =
+        yams::daemon::p2p::TlsIdentity::fromPrivateKeyPem(mobileNodeId, mobilePrivKeyPem);
+    REQUIRE(mobileTlsIdRes.has_value());
+    const std::string mobileSpkiPin = mobileTlsIdRes.value().spkiPin();
+
+    // 3. Start desktop MemorySyncService + P2pManager with allowFirstContact = true
+    //    (to verify that mode="query" STILL rejects unpinned peers!).
+    yams::memory_sync::WriterAuthConfig desktopAuthCfg;
+    desktopAuthCfg.required = true;
+    desktopAuthCfg.localWriterId = desktopNodeId;
+    desktopAuthCfg.localKeyId = "desktop-k1";
+    desktopAuthCfg.localPrivateKeyPem = desktopKp.privateKeyPem;
+    desktopAuthCfg.trustedKeys.push_back(yams::memory_sync::TrustedWriterKey{
+        .writerId = desktopNodeId,
+        .keyId = "desktop-k1",
+        .publicKeyPem = desktopKp.publicKeyPem,
+        .revoked = false,
+    });
+    auto desktopWriterAuth = yams::memory_sync::WriterAuthenticator::create(
+        std::move(desktopAuthCfg), corpusId, corpusEpoch);
+    REQUIRE(desktopWriterAuth.has_value());
+
+    const auto desktopOpStore = tempRoot / "desktop_op_store";
+    std::filesystem::create_directories(desktopOpStore);
+    auto desktopBackend = std::make_unique<yams::storage::FilesystemBackend>();
+    yams::storage::BackendConfig backendCfg;
+    backendCfg.type = "filesystem";
+    backendCfg.localPath = desktopOpStore;
+    REQUIRE(desktopBackend->initialize(backendCfg).has_value());
+
+    yams::memory_sync::MemorySyncConfig desktopSyncCfg(
+        desktopNodeId, 5000, corpusId, corpusEpoch, {}, false, desktopWriterAuth.value(),
+        corpusId + ":" + std::to_string(corpusEpoch));
+    desktopSyncCfg.exclusiveBackend = true;
+
+    yams::memory_sync::MemorySyncService desktopSync(std::move(desktopBackend),
+                                                     std::move(desktopSyncCfg), {}, false);
+    REQUIRE(desktopSync.syncFully().has_value());
+
+    bool tamperNextFetch = false;
+    auto onRemoteSearch =
+        [&desktopStorage](const nlohmann::json& req) -> yams::Result<nlohmann::json> {
+        const std::string query = req.value("query", std::string{});
+        const int limit = static_cast<int>(req.value("limit", std::size_t{20}));
+        auto res = desktopStorage.repo->search(query, limit, 0);
+        if (!res) {
+            return res.error();
+        }
+        nlohmann::json resultsArr = nlohmann::json::array();
+        for (const auto& hit : res.value().results) {
+            nlohmann::json tagsArr = nlohmann::json::array();
+            if (auto allMeta = desktopStorage.repo->getAllMetadata(hit.document.id); allMeta) {
+                for (const auto& [k, v] : allMeta.value()) {
+                    if (k.starts_with("tag:") && !v.value.empty()) {
+                        tagsArr.push_back(v.value);
+                    }
+                }
+            }
+            resultsArr.push_back(nlohmann::json{
+                {"hash", hit.document.sha256Hash},
+                {"title", hit.document.fileName},
+                {"path", hit.document.filePath},
+                {"mime_type", hit.document.mimeType},
+                {"size", static_cast<std::uint64_t>(hit.document.fileSize)},
+                {"score", hit.score},
+                {"snippet", hit.snippet},
+                {"tags", std::move(tagsArr)},
+                {"modified_unix_sec", std::uint64_t{1700000000}},
+            });
+        }
+        return nlohmann::json{
+            {"type", "remote_search_result"},
+            {"ok", true},
+            {"query", query},
+            {"total", resultsArr.size()},
+            {"results", std::move(resultsArr)},
+        };
+    };
+
+    auto onRemoteFetch = [&desktopStorage, &tamperNextFetch](const nlohmann::json& req)
+        -> yams::Result<std::pair<nlohmann::json, std::vector<std::byte>>> {
+        const std::string hash = req.value("hash", std::string{});
+        auto docRes = desktopStorage.repo->getDocumentByHash(hash);
+        if (!docRes || !docRes.value().has_value()) {
+            return yams::Error{yams::ErrorCode::NotFound, "document not found"};
+        }
+        const auto& doc = *docRes.value();
+        auto bytesRes = desktopStorage.store->retrieveBytes(hash);
+        if (!bytesRes) {
+            return bytesRes.error();
+        }
+        auto payload = std::move(bytesRes.value());
+        if (tamperNextFetch && !payload.empty()) {
+            payload[0] ^= std::byte{0xFF};
+            tamperNextFetch = false;
+        }
+        nlohmann::json tagsArr = nlohmann::json::array();
+        if (auto allMeta = desktopStorage.repo->getAllMetadata(doc.id); allMeta) {
+            for (const auto& [k, v] : allMeta.value()) {
+                if (k.starts_with("tag:") && !v.value.empty()) {
+                    tagsArr.push_back(v.value);
+                }
+            }
+        }
+        nlohmann::json meta{
+            {"type", "remote_fetch_meta"},
+            {"ok", true},
+            {"hash", doc.sha256Hash},
+            {"title", doc.fileName},
+            {"path", doc.filePath},
+            {"mime_type", doc.mimeType},
+            {"size", payload.size()},
+            {"tags", std::move(tagsArr)},
+            {"modified_unix_sec", std::uint64_t{1700000000}},
+        };
+        return std::make_pair(std::move(meta), std::move(payload));
+    };
+
+    yams::daemon::p2p::P2pManagerOptions responderOpts{
+        .nodeId = desktopNodeId,
+        .corpusId = corpusId,
+        .corpusEpoch = corpusEpoch,
+        .privateKeyPem = desktopKp.privateKeyPem,
+        .databasePath = tempRoot / "desktop_p2p_peers.db",
+        .listenHost = "127.0.0.1",
+        .listenPort = 0,
+        .allowFirstContact = true, // Deliberately true: mode="query" MUST still reject unpinned!
+        .timeout = std::chrono::seconds(10),
+        .sessionTimeout = std::chrono::seconds(30),
+        .roleMode = yams::daemon::p2p::P2pRoleMode::Hub,
+        .onRemoteSearch = std::move(onRemoteSearch),
+        .onRemoteFetch = std::move(onRemoteFetch),
+    };
+    auto responderRes =
+        yams::daemon::p2p::P2pManager::create(std::move(responderOpts), desktopSync);
+    REQUIRE(responderRes.has_value());
+    auto& responder = *responderRes.value();
+    REQUIRE(responder.start().has_value());
+    const std::uint16_t responderPort = responder.boundPort();
+    REQUIRE(responderPort > 0);
+
+    // Pair mobile with desktop via signed invite (desktop has NOT pinned mobile yet).
+    const std::string liveUri =
+        buildSignedInviteUri("127.0.0.1", responderPort, corpusId, corpusEpoch, desktopNodeId,
+                             desktopKp.privateKeyPem, desktopKp.publicKeyPem);
+    auto previewRes =
+        mobileSync.acceptInviteJson(nlohmann::json{{"uri", liveUri}, {"confirm", false}}.dump());
+    REQUIRE(previewRes.has_value());
+    const auto sas = nlohmann::json::parse(previewRes.value()).at("sasCode").get<std::string>();
+    REQUIRE(
+        mobileSync
+            .acceptInviteJson(
+                nlohmann::json{{"uri", liveUri}, {"confirm", true}, {"confirmedSas", sas}}.dump())
+            .has_value());
+
+    // 4. Unpinned peer MUST be rejected on mode="query" even though allowFirstContact=true!
+    {
+        auto unpinnedRes = mobileSync.remoteSearchJson(nlohmann::json{{"query", "quantum"}}.dump());
+        CHECK_FALSE(unpinnedRes.has_value());
+        CHECK(unpinnedRes.error().code == yams::ErrorCode::Unauthorized);
+        // Responder's peer registry must remain untouched (0 peers pinned).
+        auto peersAfterReject = responder.peers();
+        REQUIRE(peersAfterReject.has_value());
+        CHECK(peersAfterReject.value().empty());
+    }
+
+    // 5. Explicitly pin mobile on responder, then run authenticated remote_search.
+    REQUIRE(responder.enrollPeer(mobileNodeId, mobileSpkiPin).has_value());
+    const auto mergedBefore = desktopSync.mergedRecordCount();
+
+    {
+        auto searchRes =
+            mobileSync.remoteSearchJson(nlohmann::json{{"query", "quantum"}, {"limit", 10}}.dump());
+        REQUIRE(searchRes.has_value());
+        auto searchJson = nlohmann::json::parse(searchRes.value());
+        INFO("Remote search response: " << searchJson.dump());
+        CHECK(searchJson.at("ok") == true);
+        CHECK(searchJson.at("peerNodeId") == desktopNodeId);
+        REQUIRE(searchJson.at("results").is_array());
+        REQUIRE(searchJson.at("results").size() == 1U);
+        const auto& hit = searchJson.at("results")[0];
+        CHECK(hit.at("hash") == quantumDoc.sha256Hash);
+        CHECK(hit.at("title") == "quantum_relay.txt");
+        CHECK(hit.at("mime_type") == "text/plain");
+        CHECK(hit.at("tags").size() == 1U);
+        CHECK(hit.at("tags")[0] == "mobile");
+    }
+
+    // Verify mode="query" was strictly read-only on MemorySyncService (no sync/delta exchange).
+    CHECK(desktopSync.mergedRecordCount() == mergedBefore);
+
+    // 6. remoteFetchJson with saveOffline: false -> stream-preview only, NOT persisted locally.
+    {
+        auto fetchRes = mobileSync.remoteFetchJson(
+            nlohmann::json{{"hash", archiveDoc.sha256Hash}, {"saveOffline", false}}.dump());
+        REQUIRE(fetchRes.has_value());
+        auto fetchJson = nlohmann::json::parse(fetchRes.value());
+        CHECK(fetchJson.at("hash") == archiveDoc.sha256Hash);
+        CHECK(fetchJson.at("savedOffline") == false);
+        CHECK(fetchJson.at("text") == archiveBody);
+        CHECK(mobileStorage.store->exists(archiveDoc.sha256Hash).value() == false);
+        CHECK_FALSE(
+            mobileStorage.repo->getDocumentByHash(archiveDoc.sha256Hash).value().has_value());
+    }
+
+    // 7. remoteFetchJson with tampered payload MUST fail SHA-256 verification with InvalidData.
+    {
+        tamperNextFetch = true;
+        auto tamperedRes = mobileSync.remoteFetchJson(
+            nlohmann::json{{"hash", archiveDoc.sha256Hash}, {"saveOffline", true}}.dump());
+        CHECK_FALSE(tamperedRes.has_value());
+        CHECK(tamperedRes.error().code == yams::ErrorCode::InvalidData);
+        CHECK(mobileStorage.store->exists(archiveDoc.sha256Hash).value() == false);
+    }
+
+    // 8. remoteFetchJson with saveOffline: true -> persists into ContentStore + MetadataRepository
+    // + FTS.
+    {
+        auto saveRes = mobileSync.remoteFetchJson(
+            nlohmann::json{{"hash", quantumDoc.sha256Hash}, {"saveOffline", true}}.dump());
+        REQUIRE(saveRes.has_value());
+        auto saveJson = nlohmann::json::parse(saveRes.value());
+        CHECK(saveJson.at("hash") == quantumDoc.sha256Hash);
+        CHECK(saveJson.at("savedOffline") == true);
+        CHECK(saveJson.at("text") == quantumBody);
+        CHECK(mobileStorage.store->exists(quantumDoc.sha256Hash).value() == true);
+        auto localDoc = mobileStorage.repo->getDocumentByHash(quantumDoc.sha256Hash);
+        REQUIRE(localDoc.has_value());
+        REQUIRE(localDoc.value().has_value());
+        auto ftsRes = mobileStorage.repo->search("entanglement", 10, 0);
+        REQUIRE(ftsRes.has_value());
+        CHECK(ftsRes.value().results.size() >= 1U);
+    }
+
+    // 9. onDeviceOnly blocks remoteSearchJson and remoteFetchJson with Unauthorized.
+    {
+        auto blockedSearch = mobileSync.remoteSearchJson(
+            nlohmann::json{{"query", "quantum"}, {"onDeviceOnly", true}}.dump());
+        CHECK_FALSE(blockedSearch.has_value());
+        CHECK(blockedSearch.error().code == yams::ErrorCode::Unauthorized);
+
+        auto blockedFetch = mobileSync.remoteFetchJson(
+            nlohmann::json{{"hash", quantumDoc.sha256Hash}, {"onDeviceOnly", true}}.dump());
+        CHECK_FALSE(blockedFetch.has_value());
+        CHECK(blockedFetch.error().code == yams::ErrorCode::Unauthorized);
+    }
+
+    responder.stop();
+}
+
+TEST_CASE("Selective desktop sync: publish_tags config parsing and OR-tag query filtering",
+          "[mobile][sync][p2p][publish_tags]") {
+    // 1. ConfigResolver::applyMemorySync parses TOML array and comma-separated string,
+    //    trimming whitespace, stripping quotes, lowercasing, and deduplicating.
+    {
+        yams::daemon::DaemonConfig cfg;
+        yams::daemon::ConfigResolver::ConfigSections sections;
+        sections["memory_sync"]["publish_tags"] = R"(["Mobile", " Starred ", "mobile", 'Pinned'])";
+        REQUIRE(yams::daemon::ConfigResolver::applyMemorySync(sections, cfg));
+        CHECK(cfg.memorySync.publishTags ==
+              std::vector<std::string>{"mobile", "starred", "pinned"});
+    }
+    {
+        yams::daemon::DaemonConfig cfg;
+        yams::daemon::ConfigResolver::ConfigSections sections;
+        sections["memory_sync"]["publish_tags"] = " Mobile , SYNC-NOW , , mobile ";
+        REQUIRE(yams::daemon::ConfigResolver::applyMemorySync(sections, cfg));
+        CHECK(cfg.memorySync.publishTags == std::vector<std::string>{"mobile", "sync-now"});
+    }
+
+    // 2. Verify DocumentQueryOptions::metadataAnyFilters gives OR semantics across publish_tags.
+    const auto tempRoot = makeUniqueTempDir("yams-publish-tags-filter");
+    TempDirGuard guard(tempRoot);
+    LocalStorageHarness storage(tempRoot / "data");
+
+    const auto docMobile = storage.insertNote("m.txt", "tagged mobile");
+    REQUIRE(storage.repo
+                ->setMetadata(docMobile.id, "tag:mobile", yams::metadata::MetadataValue("mobile"))
+                .has_value());
+
+    const auto docStarred = storage.insertNote("s.txt", "tagged starred");
+    REQUIRE(
+        storage.repo
+            ->setMetadata(docStarred.id, "tag:starred", yams::metadata::MetadataValue("starred"))
+            .has_value());
+
+    const auto docOther = storage.insertNote("o.txt", "tagged archive only");
+    REQUIRE(storage.repo
+                ->setMetadata(docOther.id, "tag:archive", yams::metadata::MetadataValue("archive"))
+                .has_value());
+
+    const auto docUntagged = storage.insertNote("u.txt", "untagged");
+    (void)docUntagged;
+
+    yams::metadata::DocumentQueryOptions opts;
+    opts.orderByIdAsc = true;
+    opts.metadataAnyFilters = {{"tag:mobile", "mobile"}, {"tag:starred", "starred"}};
+    auto matched = storage.repo->queryDocuments(opts);
+    REQUIRE(matched.has_value());
+    REQUIRE(matched.value().size() == 2U);
+    CHECK(matched.value()[0].sha256Hash == docMobile.sha256Hash);
+    CHECK(matched.value()[1].sha256Hash == docStarred.sha256Hash);
 }

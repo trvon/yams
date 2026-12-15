@@ -24,11 +24,14 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include <yams/api/content_store.h>
 #include <yams/common/fs_utils.h>
 #include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/p2p/p2p_daemon_admission.h>
 #include <yams/memory_sync/memory_sync_config.h>
 #include <yams/memory_sync/memory_sync_service.h>
+#include <yams/metadata/metadata_repository.h>
+#include <yams/search/search_engine.h>
 #include <yams/storage/storage_runtime_resolver.h>
 
 #ifdef _WIN32
@@ -578,6 +581,143 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
         spdlog::warn("[ServiceManager] memory_sync.allow_first_contact=true permits unsolicited "
                      "P2P peer enrollment; use operator-pinned enrollment instead");
     }
+    auto extractDocumentTags = [](const std::shared_ptr<metadata::MetadataRepository>& repo,
+                                  std::int64_t docId) -> nlohmann::json {
+        nlohmann::json tagsArr = nlohmann::json::array();
+        if (!repo || docId <= 0) {
+            return tagsArr;
+        }
+        auto allMeta = repo->getAllMetadata(docId);
+        if (!allMeta) {
+            return tagsArr;
+        }
+        for (const auto& [k, v] : allMeta.value()) {
+            if (k.starts_with("tag:") && !v.value.empty()) {
+                tagsArr.push_back(v.value);
+            }
+        }
+        return tagsArr;
+    };
+
+    auto onRemoteSearch =
+        [this, extractDocumentTags](const nlohmann::json& req) -> Result<nlohmann::json> {
+        const std::string query = req.value("query", std::string{});
+        const std::size_t limit =
+            std::clamp<std::size_t>(req.value("limit", std::size_t{20}), 1U, 50U);
+        const std::string searchType = req.value("search_type", std::string{"hybrid"});
+        std::vector<std::string> filterTags;
+        if (const auto it = req.find("tags"); it != req.end() && it->is_array()) {
+            for (const auto& t : *it) {
+                if (t.is_string()) {
+                    filterTags.push_back(t.get<std::string>());
+                }
+            }
+        }
+
+        auto repo = getMetadataRepo();
+        auto searchEngine = getSearchEngineSnapshot();
+        nlohmann::json resultsArr = nlohmann::json::array();
+
+        auto appendResult = [&](const metadata::SearchResult& hit) {
+            const auto modifiedSec = static_cast<std::uint64_t>(
+                std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::seconds>(
+                                              hit.document.modifiedTime.time_since_epoch())
+                                              .count()));
+            const std::string title =
+                !hit.document.fileName.empty() ? hit.document.fileName : hit.document.filePath;
+            resultsArr.push_back(nlohmann::json{
+                {"hash", hit.document.sha256Hash},
+                {"title", title},
+                {"path", hit.document.filePath},
+                {"mime_type", hit.document.mimeType},
+                {"size",
+                 static_cast<std::uint64_t>(std::max<std::int64_t>(0, hit.document.fileSize))},
+                {"score", hit.score},
+                {"snippet", hit.snippet},
+                {"tags", extractDocumentTags(repo, hit.document.id)},
+                {"modified_unix_sec", modifiedSec},
+            });
+        };
+
+        if (searchEngine && searchType != "fts") {
+            search::SearchParams params;
+            params.limit = static_cast<int>(limit);
+            params.tags = std::move(filterTags);
+            params.semanticOnly = (searchType == "semantic");
+            auto res = searchEngine->search(query, params);
+            if (!res) {
+                return res.error();
+            }
+            for (const auto& hit : res.value()) {
+                appendResult(hit);
+            }
+        } else if (repo) {
+            auto res = repo->search(query, static_cast<int>(limit), 0);
+            if (!res) {
+                return res.error();
+            }
+            for (const auto& hit : res.value().results) {
+                appendResult(hit);
+            }
+        } else {
+            return Error{ErrorCode::InvalidState, "search backend is unavailable"};
+        }
+
+        return nlohmann::json{
+            {"type", "remote_search_result"},
+            {"ok", true},
+            {"query", query},
+            {"total", resultsArr.size()},
+            {"results", std::move(resultsArr)},
+        };
+    };
+
+    auto onRemoteFetch = [this, extractDocumentTags](const nlohmann::json& req)
+        -> Result<std::pair<nlohmann::json, std::vector<std::byte>>> {
+        auto repo = getMetadataRepo();
+        auto store = getContentStore();
+        if (!repo || !store) {
+            return Error{ErrorCode::InvalidState, "document storage is unavailable"};
+        }
+        const std::string hash = req.value("hash", std::string{});
+        const std::size_t maxBytes = std::min<std::size_t>(
+            req.value("max_bytes", p2p::kP2pMaxValuePayloadBytes), p2p::kP2pMaxValuePayloadBytes);
+        auto docRes = repo->getDocumentByHash(hash);
+        if (!docRes) {
+            return docRes.error();
+        }
+        if (!docRes.value().has_value()) {
+            return Error{ErrorCode::NotFound, "document not found"};
+        }
+        const auto& doc = *docRes.value();
+        if (doc.fileSize > 0 && static_cast<std::uint64_t>(doc.fileSize) > maxBytes) {
+            return Error{ErrorCode::InvalidArgument, "document exceeds max_bytes limit"};
+        }
+        auto bytesRes = store->retrieveBytes(hash);
+        if (!bytesRes) {
+            return bytesRes.error();
+        }
+        if (bytesRes.value().size() > maxBytes) {
+            return Error{ErrorCode::InvalidArgument, "document payload exceeds max_bytes limit"};
+        }
+        const auto modifiedSec = static_cast<std::uint64_t>(std::max<std::int64_t>(
+            0, std::chrono::duration_cast<std::chrono::seconds>(doc.modifiedTime.time_since_epoch())
+                   .count()));
+        const std::string title = !doc.fileName.empty() ? doc.fileName : doc.filePath;
+        nlohmann::json meta{
+            {"type", "remote_fetch_meta"},
+            {"ok", true},
+            {"hash", doc.sha256Hash},
+            {"title", title},
+            {"path", doc.filePath},
+            {"mime_type", doc.mimeType},
+            {"size", bytesRes.value().size()},
+            {"tags", extractDocumentTags(repo, doc.id)},
+            {"modified_unix_sec", modifiedSec},
+        };
+        return std::make_pair(std::move(meta), std::move(bytesRes.value()));
+    };
+
     auto manager = p2p::P2pManager::create(
         p2p::P2pManagerOptions{.nodeId = policy.nodeId,
                                .corpusId = policy.corpusId,
@@ -592,7 +732,9 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
                                    std::chrono::milliseconds(policy.syncIntervalMs),
                                .timeout = std::chrono::seconds(10),
                                .canAdmitWork = p2p::makeDaemonOutboundAdmission(),
-                               .canAdmitInbound = p2p::makeDaemonInboundAdmission()},
+                               .canAdmitInbound = p2p::makeDaemonInboundAdmission(),
+                               .onRemoteSearch = std::move(onRemoteSearch),
+                               .onRemoteFetch = std::move(onRemoteFetch)},
         *memorySync_);
     if (!manager) {
         return manager.error();

@@ -50,6 +50,7 @@ if mobile_dep.found() and catch2_dep.found() and catch2_main_dep.found()
       dependency('yams_storage_engine'),
       dependency('yams_memory_sync'),
       dependency('yams_p2p'),
+      dependency('yams_daemon'),
       dependency('openssl', modules: ['crypto']),
       dependency('nlohmann_json'),
       dependency('spdlog'),

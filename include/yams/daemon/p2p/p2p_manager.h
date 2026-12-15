@@ -10,7 +10,10 @@
 #include <yams/daemon/p2p/p2p_admission.h>
 #include <yams/daemon/p2p/peer_registry.h>
 
+#include <nlohmann/json.hpp>
+
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -18,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yams::memory_sync {
@@ -75,6 +79,11 @@ struct P2pManagerOptions {
     /// Optional multi-corpus router for per-ring routing, role gating, and tombstone policy.
     /// Null preserves single-corpus legacy behavior.
     std::shared_ptr<MultiCorpusRouter> multiCorpusRouter;
+    /// Optional read-only remote query callbacks for `mode: "query"` inbound sessions.
+    std::function<Result<nlohmann::json>(const nlohmann::json& req)> onRemoteSearch{};
+    std::function<Result<std::pair<nlohmann::json, std::vector<std::byte>>>(
+        const nlohmann::json& req)>
+        onRemoteFetch{};
 };
 
 struct P2pLocalIdentity {

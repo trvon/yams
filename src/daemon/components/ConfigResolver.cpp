@@ -2282,6 +2282,50 @@ bool ConfigResolver::applyMemorySync(const ConfigSections& sections, DaemonConfi
         // pi-lens-ignore: clang:no_member -- daemon policy field is defined in daemon.h.
         policy.writerAuthManifestPath = it->second;
     }
+    if (const auto it = section->second.find("publish_tags"); it != section->second.end()) {
+        std::string raw = it->second;
+        auto trimWs = [](std::string_view sv) -> std::string_view {
+            while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+                sv.remove_prefix(1);
+            }
+            while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+                sv.remove_suffix(1);
+            }
+            return sv;
+        };
+        std::string_view view = trimWs(raw);
+        if (view.size() >= 2 && view.front() == '[' && view.back() == ']') {
+            view.remove_prefix(1);
+            view.remove_suffix(1);
+        }
+        policy.publishTags.clear();
+        std::size_t pos = 0;
+        while (pos <= view.size()) {
+            const std::size_t comma = view.find(',', pos);
+            std::string_view token =
+                comma == std::string_view::npos ? view.substr(pos) : view.substr(pos, comma - pos);
+            token = trimWs(token);
+            if (token.size() >= 2 && ((token.front() == '"' && token.back() == '"') ||
+                                      (token.front() == '\'' && token.back() == '\''))) {
+                token.remove_prefix(1);
+                token.remove_suffix(1);
+                token = trimWs(token);
+            }
+            if (!token.empty()) {
+                std::string lowered(token);
+                std::ranges::transform(lowered, lowered.begin(), [](unsigned char ch) {
+                    return static_cast<char>(std::tolower(ch));
+                });
+                if (std::ranges::find(policy.publishTags, lowered) == policy.publishTags.end()) {
+                    policy.publishTags.push_back(std::move(lowered));
+                }
+            }
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            pos = comma + 1;
+        }
+    }
     if (const auto it = section->second.find("temporary_session_ttl_ms");
         it != section->second.end()) {
         const auto ttl = parseUnsignedIntegral<std::uint32_t>(it->second);
