@@ -32,7 +32,11 @@ public:
 
         ~ScopedBatch() {
             if (tracker_) {
-                (void)finish("exit");
+                try {
+                    (void)finish("exit");
+                } catch (...) {
+                    // Never allow a throwing slow-batch callback to terminate during unwinding.
+                }
             }
         }
 

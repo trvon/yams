@@ -102,10 +102,18 @@ PollerExit ==
     /\ UNCHANGED <<queued, inFlight, semanticWriter, pressure,
                    dispatchedCritical, stopRequested, shutdownReturned>>
 
+DrainQueuedOnShutdown ==
+    /\ stopRequested
+    /\ ~pollerRunning
+    /\ queued > 0
+    /\ queued' = 0
+    /\ UNCHANGED <<inFlight, pollerRunning, semanticWriter, pressure,
+                   dispatchedCritical, stopRequested, shutdownReturned>>
+
 CompleteShutdown ==
     /\ stopRequested
     /\ ~shutdownReturned
-    /\ (SkipShutdownDrain \/ (~pollerRunning /\ inFlight = 0 /\ semanticWriter = "none"))
+    /\ (SkipShutdownDrain \/ (~pollerRunning /\ inFlight = 0 /\ queued = 0 /\ semanticWriter = "none"))
     /\ shutdownReturned' = TRUE
     /\ UNCHANGED <<queued, inFlight, pollerRunning, semanticWriter,
                    pressure, dispatchedCritical, stopRequested>>
@@ -119,6 +127,7 @@ Next ==
     \/ FinishSemanticWriter
     \/ RequestShutdown
     \/ PollerExit
+    \/ DrainQueuedOnShutdown
     \/ CompleteShutdown
 
 Spec == Init /\ [][Next]_vars
@@ -132,6 +141,6 @@ NoDispatchUnderCritical ==
     ~dispatchedCritical
 
 NoWorkAfterShutdownReturns ==
-    shutdownReturned => (~pollerRunning /\ inFlight = 0 /\ semanticWriter = "none")
+    shutdownReturned => (~pollerRunning /\ inFlight = 0 /\ queued = 0 /\ semanticWriter = "none")
 
 =============================================================================
