@@ -891,83 +891,30 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
                         }
                     }
                 }
-                if (auto immIt = liveMetaObj.find(std::string(kImmutableMetadataKey));
-                    immIt != liveMetaObj.end() && immIt->is_string() &&
-                    immIt->get<std::string>() == "1") {
-                    return Error{ErrorCode::PermissionDenied,
-                                 "Path '" + derived.normalizedPath +
-                                     "' is immutable and cannot be overwritten while active"};
+                YAMS_TRY_UNWRAP(protection,
+                                repository::validateAndMergePathProtection(
+                                    liveMetaObj, derived.normalizedPath, &effectivePathTags));
+                if (!protection.mergedLockedKeys.empty()) {
+                    const std::string encodedLocked =
+                        encodeLockedMetadataKeys(std::move(protection.mergedLockedKeys));
+                    bool replacedTag = false;
+                    for (auto& [k, v] : effectivePathTags) {
+                        if (k == kLockedKeysMetadataKey) {
+                            v = MetadataValue(encodedLocked);
+                            replacedTag = true;
+                        }
+                    }
+                    if (!replacedTag) {
+                        effectivePathTags.emplace_back(std::string(kLockedKeysMetadataKey),
+                                                       MetadataValue(encodedLocked));
+                    }
+                    metadataWrites.emplace_back(0, std::string(kLockedKeysMetadataKey),
+                                                MetadataValue(encodedLocked));
                 }
-                if (auto lockIt = liveMetaObj.find(std::string(kLockedKeysMetadataKey));
-                    lockIt != liveMetaObj.end() && lockIt->is_string()) {
-                    const auto existingLocked = parseLockedMetadataKeys(lockIt->get<std::string>());
-                    for (const auto& lockedKey : existingLocked) {
-                        std::optional<std::string> incomingVal;
-                        for (const auto& [k, v] : effectivePathTags) {
-                            if (k == lockedKey) {
-                                incomingVal = v.asString();
-                            }
-                        }
-                        auto prevValIt = liveMetaObj.find(lockedKey);
-                        if (prevValIt == liveMetaObj.end() || !prevValIt->is_string()) {
-                            if (incomingVal.has_value()) {
-                                return Error{ErrorCode::PermissionDenied,
-                                             "Locked metadata key '" + lockedKey +
-                                                 "' cannot be added when overwriting '" +
-                                                 derived.normalizedPath + "'"};
-                            }
-                            continue;
-                        }
-                        const std::string prevVal = prevValIt->get<std::string>();
-                        if (!incomingVal.has_value() || *incomingVal != prevVal) {
-                            return Error{ErrorCode::PermissionDenied,
-                                         "Locked metadata key '" + lockedKey +
-                                             "' cannot be modified or omitted when overwriting '" +
-                                             derived.normalizedPath + "'"};
-                        }
-                    }
-                    if (!existingLocked.empty()) {
-                        std::vector<std::string> mergedLocked = existingLocked;
-                        for (const auto& [k, v] : effectivePathTags) {
-                            if (k == kLockedKeysMetadataKey) {
-                                auto extra = parseLockedMetadataKeys(v.asString());
-                                mergedLocked.insert(mergedLocked.end(), extra.begin(), extra.end());
-                            }
-                        }
-                        const std::string encodedLocked =
-                            encodeLockedMetadataKeys(std::move(mergedLocked));
-                        bool replacedTag = false;
-                        for (auto& [k, v] : effectivePathTags) {
-                            if (k == kLockedKeysMetadataKey) {
-                                v = MetadataValue(encodedLocked);
-                                replacedTag = true;
-                            }
-                        }
-                        if (!replacedTag) {
-                            effectivePathTags.emplace_back(std::string(kLockedKeysMetadataKey),
-                                                           MetadataValue(encodedLocked));
-                        }
-                        metadataWrites.emplace_back(0, std::string(kLockedKeysMetadataKey),
-                                                    MetadataValue(encodedLocked));
-                    }
-                }
-
-                // Preserve prior active series metadata & tags when omitted on a new version.
-                if (liveMetaObj.is_object()) {
-                    std::unordered_set<std::string> incomingKeys;
-                    incomingKeys.reserve(effectivePathTags.size());
-                    for (const auto& [k, _] : effectivePathTags) {
-                        incomingKeys.insert(k);
-                    }
-                    for (const auto& [key, val] : liveMetaObj.items()) {
-                        if (!val.is_string() || isNonInheritableSeriesMetadataKey(key) ||
-                            incomingKeys.contains(key)) {
-                            continue;
-                        }
-                        MetadataValue inheritedVal(val.get<std::string>());
-                        effectivePathTags.emplace_back(key, inheritedVal);
-                        metadataWrites.emplace_back(0, key, std::move(inheritedVal));
-                    }
+                for (const auto& [key, val] : protection.inheritedMetadata) {
+                    MetadataValue inheritedVal(val);
+                    effectivePathTags.emplace_back(key, inheritedVal);
+                    metadataWrites.emplace_back(0, key, std::move(inheritedVal));
                 }
             }
 
@@ -1395,8 +1342,9 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
 
         for (auto& item : items) {
             const auto itemDerived = computePathDerivedValues(item.info.filePath);
-            std::vector<std::string> inheritedLockedKeys;
-            nlohmann::json inheritedSeriesMeta = nlohmann::json::object();
+            repository::PathProtectionResult protection;
+            repository::ExistingPathHead knownHead{};
+            bool hasKnownHead = false;
             if (hasDocumentPaths_ && !itemDerived.normalizedPath.empty()) {
                 nlohmann::json prevJson;
                 if (auto batchIt = batchPathMeta.find(itemDerived.normalizedPath);
@@ -1407,11 +1355,13 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                                               std::chrono::system_clock::now().time_since_epoch())
                                               .count();
                     const char* headProtSql =
-                        hasExpiresAt_ ? "SELECT h.deleted, h.metadata_json, d.expires_at "
+                        hasExpiresAt_ ? "SELECT h.deleted, h.metadata_json, d.expires_at, "
+                                        "h.document_id, h.revision "
                                         "FROM document_path_heads h "
                                         "LEFT JOIN main.documents d ON d.id = h.document_id "
                                         "WHERE h.file_path = ? LIMIT 1"
-                                      : "SELECT h.deleted, h.metadata_json, NULL "
+                                      : "SELECT h.deleted, h.metadata_json, NULL, "
+                                        "h.document_id, h.revision "
                                         "FROM document_path_heads h WHERE h.file_path = ? "
                                         "LIMIT 1";
                     YAMS_TRY_UNWRAP(protStmt, db.prepareCached(headProtSql));
@@ -1419,88 +1369,39 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                     YAMS_TRY(protStmt->clearBindings());
                     YAMS_TRY(protStmt->bind(1, itemDerived.normalizedPath));
                     YAMS_TRY_UNWRAP(hasHead, protStmt->step());
-                    if (hasHead && protStmt->getInt(0) == 0) {
-                        const bool expired = hasExpiresAt_ && !protStmt->isNull(2) &&
-                                             protStmt->getInt64(2) <= nowEpoch;
-                        if (!expired && !protStmt->isNull(1)) {
-                            prevJson =
-                                nlohmann::json::parse(protStmt->getString(1), nullptr, false);
+                    hasKnownHead = true;
+                    if (hasHead) {
+                        const bool deleted = protStmt->getInt(0) != 0;
+                        knownHead.exists = true;
+                        knownHead.documentId = protStmt->getInt64(3);
+                        knownHead.revision = protStmt->getInt64(4);
+                        knownHead.deleted = deleted;
+                        if (!deleted) {
+                            const bool expired = hasExpiresAt_ && !protStmt->isNull(2) &&
+                                                 protStmt->getInt64(2) <= nowEpoch;
+                            if (!expired && !protStmt->isNull(1)) {
+                                prevJson =
+                                    nlohmann::json::parse(protStmt->getString(1), nullptr, false);
+                            }
                         }
                     }
                 }
-                if (prevJson.is_object()) {
-                    inheritedSeriesMeta = prevJson;
-                    auto immIt = prevJson.find(std::string(kImmutableMetadataKey));
-                    if (immIt != prevJson.end() && immIt->is_string() &&
-                        immIt->get<std::string>() == "1") {
-                        return Error{ErrorCode::PermissionDenied,
-                                     "Path '" + itemDerived.normalizedPath +
-                                         "' is immutable and cannot be overwritten while "
-                                         "active"};
-                    }
-                    auto lockIt = prevJson.find(std::string(kLockedKeysMetadataKey));
-                    if (lockIt != prevJson.end() && lockIt->is_string()) {
-                        const auto existingLocked =
-                            parseLockedMetadataKeys(lockIt->get<std::string>());
-                        for (const auto& lockedKey : existingLocked) {
-                            std::optional<std::string> incomingVal;
-                            for (const auto& [k, v] : item.tags) {
-                                if (k == lockedKey) {
-                                    incomingVal = v.asString();
-                                }
-                            }
-                            auto prevValIt = prevJson.find(lockedKey);
-                            if (prevValIt == prevJson.end() || !prevValIt->is_string()) {
-                                if (incomingVal.has_value()) {
-                                    return Error{ErrorCode::PermissionDenied,
-                                                 "Locked metadata key '" + lockedKey +
-                                                     "' cannot be added when overwriting '" +
-                                                     itemDerived.normalizedPath + "'"};
-                                }
-                                continue;
-                            }
-                            const std::string prevVal = prevValIt->get<std::string>();
-                            if (!incomingVal.has_value() || *incomingVal != prevVal) {
-                                return Error{ErrorCode::PermissionDenied,
-                                             "Locked metadata key '" + lockedKey +
-                                                 "' cannot be modified or omitted when "
-                                                 "overwriting '" +
-                                                 itemDerived.normalizedPath + "'"};
-                            }
-                        }
-                        inheritedLockedKeys = existingLocked;
-                    }
-                }
+                YAMS_TRY_UNWRAP(prot, repository::validateAndMergePathProtection(
+                                          prevJson, itemDerived.normalizedPath, &item.tags));
+                protection = std::move(prot);
             }
 
             std::vector<repository::MetadataWriteEntry> metadataWrites;
-            metadataWrites.reserve(item.tags.size() + inheritedSeriesMeta.size() + 4);
-            if (inheritedSeriesMeta.is_object() && !inheritedSeriesMeta.empty()) {
-                std::unordered_set<std::string> incomingKeys;
-                incomingKeys.reserve(item.tags.size());
-                for (const auto& [k, _] : item.tags) {
-                    incomingKeys.insert(k);
-                }
-                for (const auto& [key, val] : inheritedSeriesMeta.items()) {
-                    if (!val.is_string() || isNonInheritableSeriesMetadataKey(key) ||
-                        incomingKeys.contains(key)) {
-                        continue;
-                    }
-                    metadataWrites.emplace_back(0, key, MetadataValue(val.get<std::string>()));
-                }
+            metadataWrites.reserve(item.tags.size() + protection.inheritedMetadata.size() + 4);
+            for (const auto& [key, val] : protection.inheritedMetadata) {
+                metadataWrites.emplace_back(0, key, MetadataValue(val));
             }
             for (const auto& [key, value] : item.tags) {
                 metadataWrites.emplace_back(0, key, value);
             }
-            if (!inheritedLockedKeys.empty()) {
-                std::vector<std::string> mergedLocked = std::move(inheritedLockedKeys);
-                for (const auto& [k, v] : item.tags) {
-                    if (k == kLockedKeysMetadataKey) {
-                        auto extra = parseLockedMetadataKeys(v.asString());
-                        mergedLocked.insert(mergedLocked.end(), extra.begin(), extra.end());
-                    }
-                }
-                const std::string encodedLocked = encodeLockedMetadataKeys(std::move(mergedLocked));
+            if (!protection.mergedLockedKeys.empty()) {
+                const std::string encodedLocked =
+                    encodeLockedMetadataKeys(std::move(protection.mergedLockedKeys));
                 metadataWrites.emplace_back(0, std::string(kLockedKeysMetadataKey),
                                             MetadataValue(encodedLocked));
             }
@@ -1580,7 +1481,8 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                     headTags.emplace_back(std::get<1>(entry), std::get<2>(entry));
                 }
                 YAMS_TRY(repository::upsertDocumentPathHeadInTransaction(
-                    db, item.info, docId, &headTags, itemDerived, /*knownHead=*/nullptr,
+                    db, item.info, docId, &headTags, itemDerived,
+                    hasKnownHead ? &knownHead : nullptr,
                     /*skipLegacyVersionLookup=*/pathSeriesInitialized, hasExpiresAt_));
                 pathHeadRecorded = true;
             }
