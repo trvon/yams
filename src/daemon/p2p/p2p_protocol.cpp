@@ -851,13 +851,23 @@ Result<PeerHandshakeResult> detail::initiatePeerHandshake(FrameSource& frames,
     if (!acknowledgement) {
         return fail(acknowledgement.error());
     }
-    if (!acknowledgement.value().is_object() ||
-        acknowledgement.value().value("type", std::string{}) != "hello_ack") {
+    const auto& ack = acknowledgement.value();
+    const auto typeIt = ack.is_object() ? ack.find("type") : ack.end();
+    if (!ack.is_object() || typeIt == ack.end() || !typeIt->is_string() ||
+        typeIt->get_ref<const std::string&>() != "hello_ack") {
         return fail(Error{ErrorCode::ValidationError, "unexpected p2p hello acknowledgement"});
     }
-    if (!acknowledgement.value().value("accepted", false)) {
-        return fail(Error{ErrorCode::Unauthorized,
-                          acknowledgement.value().value("reason", "p2p handshake rejected")});
+    const auto acceptedIt = ack.find("accepted");
+    if (acceptedIt == ack.end() || !acceptedIt->is_boolean()) {
+        return fail(Error{ErrorCode::ValidationError, "invalid p2p hello acknowledgement"});
+    }
+    if (!acceptedIt->get<bool>()) {
+        std::string reason = "p2p handshake rejected";
+        if (const auto reasonIt = ack.find("reason");
+            reasonIt != ack.end() && reasonIt->is_string()) {
+            reason = reasonIt->get_ref<const std::string&>();
+        }
+        return fail(Error{ErrorCode::Unauthorized, std::move(reason)});
     }
     auto peerHello = parseHello(acknowledgement.value(), "hello_ack");
     if (!peerHello) {

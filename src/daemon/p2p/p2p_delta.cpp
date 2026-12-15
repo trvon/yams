@@ -45,17 +45,28 @@ struct DeltaErrorPayload {
     std::string message;
 };
 
+std::optional<std::string_view> jsonStringField(const Json& json, std::string_view key) {
+    if (!json.is_object()) {
+        return std::nullopt;
+    }
+    const auto it = json.find(key);
+    if (it == json.end() || !it->is_string()) {
+        return std::nullopt;
+    }
+    return it->get_ref<const std::string&>();
+}
+
 Result<DeltaErrorPayload> parseDeltaError(const Json& json) {
-    if (!json.is_object() || json.value("type", std::string{}) != "delta_error") {
+    if (jsonStringField(json, "type") != "delta_error") {
         return Error{ErrorCode::ValidationError, "invalid p2p delta_error frame"};
     }
-    const auto stage = json.value("stage", std::string{});
-    const auto message = json.value("error", std::string{});
-    if (stage.empty() || stage.size() > kMaxDeltaErrorStageBytes || message.empty() ||
-        message.size() > kMaxDeltaErrorMessageBytes) {
+    const auto stage = jsonStringField(json, "stage");
+    const auto message = jsonStringField(json, "error");
+    if (!stage || !message || stage->empty() || stage->size() > kMaxDeltaErrorStageBytes ||
+        message->empty() || message->size() > kMaxDeltaErrorMessageBytes) {
         return Error{ErrorCode::ValidationError, "p2p delta_error frame violates field bounds"};
     }
-    return DeltaErrorPayload{.stage = stage, .message = message};
+    return DeltaErrorPayload{.stage = std::string(*stage), .message = std::string(*message)};
 }
 
 Result<Json> readControlJson(FrameSource& frames, std::chrono::milliseconds timeout) {
@@ -63,7 +74,14 @@ Result<Json> readControlJson(FrameSource& frames, std::chrono::milliseconds time
     if (!json) {
         return json.error();
     }
-    if (json.value().is_object() && json.value().value("type", std::string{}) == "delta_error") {
+    if (!json.value().is_object()) {
+        return Error{ErrorCode::ValidationError, "p2p control frame must be a JSON object"};
+    }
+    const auto type = jsonStringField(json.value(), "type");
+    if (!type) {
+        return Error{ErrorCode::ValidationError, "p2p control frame missing string type"};
+    }
+    if (*type == "delta_error") {
         auto parsed = parseDeltaError(json.value());
         if (!parsed) {
             return parsed.error();
@@ -80,8 +98,14 @@ Result<detail::JsonFrame> readControlJsonFrame(FrameSource& frames,
     if (!frame) {
         return frame.error();
     }
-    if (frame.value().json.is_object() &&
-        frame.value().json.value("type", std::string{}) == "delta_error") {
+    if (!frame.value().json.is_object()) {
+        return Error{ErrorCode::ValidationError, "p2p control frame must be a JSON object"};
+    }
+    const auto type = jsonStringField(frame.value().json, "type");
+    if (!type) {
+        return Error{ErrorCode::ValidationError, "p2p control frame missing string type"};
+    }
+    if (*type == "delta_error") {
         auto parsed = parseDeltaError(frame.value().json);
         if (!parsed) {
             return parsed.error();
