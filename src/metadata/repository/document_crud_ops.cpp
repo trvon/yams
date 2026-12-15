@@ -1082,6 +1082,25 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
                                                     MetadataValue(encodedLocked));
                     }
                 }
+
+                // Preserve prior active series metadata & tags when omitted on a new version.
+                if (liveMetaObj.is_object()) {
+                    std::unordered_set<std::string> incomingKeys;
+                    incomingKeys.reserve(effectivePathTags.size());
+                    for (const auto& [k, _] : effectivePathTags) {
+                        incomingKeys.insert(k);
+                    }
+                    for (const auto& [key, val] : liveMetaObj.items()) {
+                        if (!val.is_string() || key == "version" || key == "is_latest" ||
+                            key == "series_key" || key == "content_hash" ||
+                            key == kLockedKeysMetadataKey || incomingKeys.contains(key)) {
+                            continue;
+                        }
+                        MetadataValue inheritedVal(val.get<std::string>());
+                        effectivePathTags.emplace_back(key, inheritedVal);
+                        metadataWrites.emplace_back(0, key, std::move(inheritedVal));
+                    }
+                }
             }
 
             if (!expectHash.empty()) {
@@ -1499,6 +1518,7 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
             for (auto& item : items) {
                 const auto itemDerived = computePathDerivedValues(item.info.filePath);
                 std::vector<std::string> inheritedLockedKeys;
+                nlohmann::json inheritedSeriesMeta = nlohmann::json::object();
                 if (hasDocumentPaths_ && !itemDerived.normalizedPath.empty()) {
                     const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
                                               std::chrono::system_clock::now().time_since_epoch())
@@ -1522,6 +1542,7 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                             const auto prevJson =
                                 nlohmann::json::parse(protStmt->getString(1), nullptr, false);
                             if (prevJson.is_object()) {
+                                inheritedSeriesMeta = prevJson;
                                 auto immIt = prevJson.find(std::string(kImmutableMetadataKey));
                                 if (immIt != prevJson.end() && immIt->is_string() &&
                                     immIt->get<std::string>() == "1") {
@@ -1571,7 +1592,22 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                 }
 
                 std::vector<repository::MetadataWriteEntry> metadataWrites;
-                metadataWrites.reserve(item.tags.size() + 4);
+                metadataWrites.reserve(item.tags.size() + inheritedSeriesMeta.size() + 4);
+                if (inheritedSeriesMeta.is_object() && !inheritedSeriesMeta.empty()) {
+                    std::unordered_set<std::string> incomingKeys;
+                    incomingKeys.reserve(item.tags.size());
+                    for (const auto& [k, _] : item.tags) {
+                        incomingKeys.insert(k);
+                    }
+                    for (const auto& [key, val] : inheritedSeriesMeta.items()) {
+                        if (!val.is_string() || key == "version" || key == "is_latest" ||
+                            key == "series_key" || key == "content_hash" ||
+                            key == kLockedKeysMetadataKey || incomingKeys.contains(key)) {
+                            continue;
+                        }
+                        metadataWrites.emplace_back(0, key, MetadataValue(val.get<std::string>()));
+                    }
+                }
                 for (const auto& [key, value] : item.tags) {
                     metadataWrites.emplace_back(0, key, value);
                 }

@@ -3238,28 +3238,9 @@ void ServiceManager::recoverStaleWalIfPresent(const std::filesystem::path& dbPat
                      walSize);
     } else {
         const auto message = cpR.error().message;
-        spdlog::warn("[ServiceManager] WAL recovery checkpoint failed: {}", message);
-        tempDb->close();
-        if (message.find("malformed") != std::string::npos ||
-            message.find("corrupt") != std::string::npos) {
-            // The WAL may still hold committed transactions that were never checkpointed.
-            // Move it aside rather than deleting it so the data stays recoverable.
-            auto quarantined = quarantineSqliteSidecars(dbPath);
-            if (!quarantined) {
-                spdlog::error("[ServiceManager] Could not quarantine malformed stale WAL/SHM "
-                              "sidecars: {}",
-                              quarantined.error().message);
-            } else {
-                for (const auto& path : quarantined.value()) {
-                    spdlog::warn("[ServiceManager] Quarantined malformed stale SQLite sidecar to "
-                                 "{}; metadata DB will continue from its last checkpoint",
-                                 path.string());
-                }
-            }
-        } else {
-            spdlog::warn("[ServiceManager] Leaving WAL/SHM in place for a later retry");
-        }
-        return;
+        spdlog::warn("[ServiceManager] WAL recovery checkpoint failed: {}; leaving WAL/SHM paired "
+                     "with DB for integrity check / coherent quarantine",
+                     message);
     }
     tempDb->close();
 }

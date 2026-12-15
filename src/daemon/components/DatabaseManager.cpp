@@ -209,17 +209,22 @@ void DatabaseManager::shutdown() {
     }
 
     if (quarantineMalformedSidecars && !dbPath.empty()) {
-        // Every connection is closed, so the sidecars can be moved safely. Keep them rather
-        // than deleting: the WAL may hold committed transactions that never reached the DB.
-        auto quarantined = quarantineSqliteSidecars(std::filesystem::path(dbPath));
-        if (!quarantined) {
-            spdlog::error("[DatabaseManager] Could not quarantine malformed SQLite WAL/SHM "
-                          "sidecars: {}",
-                          quarantined.error().message);
+        if (!poolsQuiesced) {
+            spdlog::warn("[DatabaseManager] Skipping malformed SQLite sidecar quarantine because "
+                         "connection pools did not quiesce; leaving WAL/SHM intact");
         } else {
-            for (const auto& path : quarantined.value()) {
-                spdlog::warn("[DatabaseManager] Quarantined malformed SQLite sidecar to {}",
-                             path.string());
+            // Pools quiesced and primary handle closed. Keep sidecars rather than deleting: the
+            // WAL may hold committed transactions that never reached the DB.
+            auto quarantined = quarantineSqliteSidecars(std::filesystem::path(dbPath));
+            if (!quarantined) {
+                spdlog::error("[DatabaseManager] Could not quarantine malformed SQLite WAL/SHM "
+                              "sidecars: {}",
+                              quarantined.error().message);
+            } else {
+                for (const auto& path : quarantined.value()) {
+                    spdlog::warn("[DatabaseManager] Quarantined malformed SQLite sidecar to {}",
+                                 path.string());
+                }
             }
         }
     }

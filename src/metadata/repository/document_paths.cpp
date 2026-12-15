@@ -217,6 +217,7 @@ Result<void> upsertDocumentPathHeadInTransaction(
     int64_t prevRevision = 0;
     bool prevDeleted = false;
     std::vector<std::string> inheritedLockedKeys;
+    nlohmann::json inheritedMeta = nlohmann::json::object();
 
     if (knownHead != nullptr) {
         found = knownHead->exists;
@@ -243,6 +244,7 @@ Result<void> upsertDocumentPathHeadInTransaction(
             if (!prevDeleted && !prevExpired && !prevStmt->isNull(3)) {
                 const auto prevJson = nlohmann::json::parse(prevStmt->getString(3), nullptr, false);
                 if (prevJson.is_object()) {
+                    inheritedMeta = prevJson;
                     auto immIt = prevJson.find(std::string(kImmutableMetadataKey));
                     if (immIt != prevJson.end() && immIt->is_string() &&
                         immIt->get<std::string>() == "1") {
@@ -307,6 +309,15 @@ Result<void> upsertDocumentPathHeadInTransaction(
     }
 
     nlohmann::json values = nlohmann::json::object();
+    if (inheritedMeta.is_object()) {
+        for (const auto& [key, val] : inheritedMeta.items()) {
+            if (!val.is_string() || key == "version" || key == "is_latest" || key == "series_key" ||
+                key == "content_hash") {
+                continue;
+            }
+            values[key] = val.get<std::string>();
+        }
+    }
     if (metadata) {
         for (const auto& [key, value] : *metadata)
             values[key] = value.asString();

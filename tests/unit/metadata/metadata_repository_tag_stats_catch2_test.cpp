@@ -486,3 +486,87 @@ TEST_CASE("MetadataRepository deleteDocumentsBatch preserves cached counters on 
     REQUIRE((doomedAfter.value().has_value()));
     REQUIRE((blockerAfter.value().has_value()));
 }
+
+TEST_CASE("Series add merges omitted prior metadata and tags on non-CAS and CAS updates",
+          "[unit][metadata][repository][series-metadata-merge]") {
+    MetadataRepositoryFixture fix;
+
+    SECTION("non-CAS series update preserves omitted keys in metadata table and path heads") {
+        auto v1 = makeDocumentWithPath("notes/board.md", "hash-board-v1");
+        std::vector<BatchDocumentInsert> batch1;
+        batch1.push_back(BatchDocumentInsert{
+            .info = v1,
+            .tags = {{"task", MetadataValue("pbi-099")},
+                     {"phase", MetadataValue("start")},
+                     {"tag:active", MetadataValue("active")}},
+        });
+        auto r1 = fix.repository->batchInsertDocumentsWithMetadata(batch1);
+        REQUIRE(r1.has_value());
+        REQUIRE(r1.value().size() == 1);
+        REQUIRE(fix.repository->recordDocumentPath(v1, r1.value()[0].documentId, batch1[0].tags)
+                    .has_value());
+
+        auto v2 = makeDocumentWithPath("notes/board.md", "hash-board-v2");
+        std::vector<BatchDocumentInsert> batch2;
+        batch2.push_back(BatchDocumentInsert{
+            .info = v2,
+            .tags = {{"phase", MetadataValue("complete")}},
+        });
+        auto r2 = fix.repository->batchInsertDocumentsWithMetadata(batch2);
+        REQUIRE(r2.has_value());
+        REQUIRE(r2.value().size() == 1);
+        REQUIRE(fix.repository->recordDocumentPath(v2, r2.value()[0].documentId, batch2[0].tags)
+                    .has_value());
+
+        auto metaRes = fix.repository->getAllMetadata(r2.value()[0].documentId);
+        REQUIRE(metaRes.has_value());
+        CHECK(metaRes.value().at("task").asString() == "pbi-099");
+        CHECK(metaRes.value().at("phase").asString() == "complete");
+        CHECK(metaRes.value().at("tag:active").asString() == "active");
+
+        DocumentQueryOptions q;
+        q.metadataFilters.emplace_back("task", "pbi-099");
+        q.metadataFilters.emplace_back("phase", "complete");
+        q.tags = {"active"};
+        auto docs = fix.repository->queryDocuments(q);
+        REQUIRE(docs.has_value());
+        REQUIRE(docs.value().size() == 1);
+        CHECK(docs.value()[0].sha256Hash == "hash-board-v2");
+    }
+
+    SECTION("CAS series update preserves omitted keys in metadata table and path heads") {
+        auto v1 = makeDocumentWithPath("notes/cas-board.md", "hash-cas-v1");
+        std::vector<std::pair<std::string, MetadataValue>> tags1 = {
+            {"task", MetadataValue("pbi-100")},
+            {"owner", MetadataValue("alice")},
+            {"phase", MetadataValue("start")},
+            {"tag:pinned", MetadataValue("pinned")},
+        };
+        auto cas1 = fix.repository->insertDocumentWithMetadataCas(v1, tags1, "none");
+        REQUIRE(cas1.has_value());
+
+        auto v2 = makeDocumentWithPath("notes/cas-board.md", "hash-cas-v2");
+        std::vector<std::pair<std::string, MetadataValue>> tags2 = {
+            {"phase", MetadataValue("checkpoint")},
+        };
+        auto cas2 = fix.repository->insertDocumentWithMetadataCas(v2, tags2, "hash-cas-v1");
+        REQUIRE(cas2.has_value());
+
+        auto metaRes = fix.repository->getAllMetadata(cas2.value());
+        REQUIRE(metaRes.has_value());
+        CHECK(metaRes.value().at("task").asString() == "pbi-100");
+        CHECK(metaRes.value().at("owner").asString() == "alice");
+        CHECK(metaRes.value().at("phase").asString() == "checkpoint");
+        CHECK(metaRes.value().at("tag:pinned").asString() == "pinned");
+
+        DocumentQueryOptions q;
+        q.metadataFilters.emplace_back("task", "pbi-100");
+        q.metadataFilters.emplace_back("owner", "alice");
+        q.metadataFilters.emplace_back("phase", "checkpoint");
+        q.tags = {"pinned"};
+        auto docs = fix.repository->queryDocuments(q);
+        REQUIRE(docs.has_value());
+        REQUIRE(docs.value().size() == 1);
+        CHECK(docs.value()[0].sha256Hash == "hash-cas-v2");
+    }
+}
