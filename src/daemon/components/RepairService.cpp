@@ -3871,7 +3871,7 @@ PreparedEmbeddingRepair prepareEmbeddingRepairCandidates(const RepairServiceCont
     }
 
     auto candidateScanResult =
-        repair::selectEmbeddingRepairCandidates(*prepared.meta, req.includeMime, req.force);
+        yams::repair::selectEmbeddingRepairCandidates(*prepared.meta, req.includeMime, req.force);
     if (!candidateScanResult) {
         prepared.result.message = "Failed to query";
         return prepared;
