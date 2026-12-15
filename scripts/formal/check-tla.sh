@@ -80,6 +80,10 @@ EmbeddingPipeline_new pass
 EmbeddingPipeline_nocap invariant:BoundedInFlight
 EmbeddingPipeline_nogovernor invariant:NoDispatchUnderCritical
 EmbeddingPipeline_nostopdrain invariant:NoWorkAfterShutdownReturns
+IpcSessionLifecycle_new pass
+IpcSessionLifecycle_noleasecleanup invariant:ContextMatchesInflight
+IpcSessionLifecycle_nocloseguard invariant:NoWriteAfterClose
+IpcSessionLifecycle_nocancelabort invariant:NoEmitAfterAbort
 "
 
 sha256_of() {

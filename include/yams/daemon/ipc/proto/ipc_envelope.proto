@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package yams.daemon.ipc;
 
+option optimize_for = LITE_RUNTIME;
+
 // NOTE: Transport/framing (CRC, chunk flags) stays outside protobuf. We include request_id
 // here to ease removal of the legacy IPC protocol header.
 
