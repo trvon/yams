@@ -72,6 +72,10 @@ SqliteWriteLane_new pass
 SqliteWriteLane_nocascheck invariant:CasLinearizability
 SqliteWriteLane_partialcommit invariant:BatchAtomicity
 SqliteWriteLane_nostopdrain invariant:NoActiveWorkAfterStop
+RepairPipeline_new pass
+RepairPipeline_nogate invariant:GateMutex
+RepairPipeline_nopressure invariant:NoMaintenanceUnderPressure
+RepairPipeline_nostopdrain invariant:NoWorkAfterStopReturns
 "
 
 sha256_of() {

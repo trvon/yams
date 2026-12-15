@@ -48,6 +48,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/thread_pool.hpp>
+#include <boost/asio/use_future.hpp>
 
 #include <sqlite3.h>
 #include <algorithm>
@@ -342,6 +343,7 @@ RepairService::RepairService(RepairServiceContext ctx, StateComponent* state,
     : ctx_(ctx), state_(state), activeConnFn_(activeConnFn), cfg_(cfg),
       shutdownState_(std::make_shared<ShutdownState>()) {
     coordinator_ = ctx_.vectorIndexCoordinator;
+    registerDefaultOperations();
 }
 
 RepairService::~RepairService() {
@@ -462,16 +464,97 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
     });
 
     bool initialScanEnqueued = false;
-    bool vectorCleanupDone = false;
-    bool snapshotBackfillDone = false;
-    auto nextSnapshotBackfill = std::chrono::steady_clock::now();
-    auto nextRecoveryArtifactSweep = std::chrono::steady_clock::now();
     std::uint32_t deferTicks = 0;
     const std::uint32_t minDeferTicks = shutdownState->config.initialScanDeferTicks;
 
-    auto nextVectorVacuum = std::chrono::steady_clock::now() + cfg_.maintenanceDelay;
-    nextPathTreeRepair_ = std::chrono::steady_clock::now() + cfg_.maintenanceDelay;
-    auto nextSessionExpiry = std::chrono::steady_clock::now() + cfg_.maintenanceDelay;
+    const auto startNow = PeriodicMaintenanceScheduler::Clock::now();
+    nextPathTreeRepair_ = startNow + cfg_.maintenanceDelay;
+
+    PeriodicMaintenanceScheduler maintenance;
+    maintenance.add({
+        .name = "vector_cleanup",
+        .usesScanSlot = false,
+        .nextDue = startNow,
+        .enabled = [this]() { return maintenanceAllowed(); },
+        .run = [this]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+            performVectorCleanup();
+            return std::nullopt; // one-shot
+        },
+    });
+    maintenance.add({
+        .name = "legacy_snapshot_backfill",
+        .usesScanSlot = true,
+        .nextDue = startNow,
+        .enabled =
+            [this]() {
+                return maintenanceAllowed() &&
+                       ResourceGovernor::instance().getPressureLevel() <
+                           ResourcePressureLevel::Warning &&
+                       ResourceGovernor::instance().admitDeferrable(DeferrableWork::RepairScan);
+            },
+        .run = [this]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+            if (backfillLegacySnapshotKeysBatch()) {
+                return std::nullopt; // backfill complete
+            }
+            return std::chrono::milliseconds{200};
+        },
+    });
+    maintenance.add({
+        .name = "path_tree_repair",
+        .usesScanSlot = true,
+        .nextDue = startNow + cfg_.maintenanceDelay,
+        .enabled =
+            [this]() {
+                return cfg_.pathTreeRepairInterval.count() > 0 &&
+                       PeriodicMaintenanceScheduler::Clock::now() >= nextPathTreeRepair_;
+            },
+        .run = [this]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+            const bool ran = runPathTreeRepairBatch().has_value();
+            if (!ran) {
+                return std::chrono::milliseconds{0};
+            }
+            const auto now = PeriodicMaintenanceScheduler::Clock::now();
+            return (nextPathTreeRepair_ > now) ? (nextPathTreeRepair_ - now)
+                                               : PeriodicMaintenanceScheduler::Duration{0};
+        },
+    });
+    maintenance.add({
+        .name = "recovery_artifacts",
+        .usesScanSlot = false,
+        .nextDue = startNow,
+        .enabled = [this]() { return maintenanceAllowed(); },
+        .run = [this, shutdownState]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+            (void)runRecoveryArtifactMaintenance();
+            return shutdownState->config.recoveryArtifactSweepInterval;
+        },
+    });
+    maintenance.add({
+        .name = "vector_vacuum",
+        .usesScanSlot = true,
+        .nextDue = startNow + cfg_.maintenanceDelay,
+        .enabled =
+            [this]() {
+                return cfg_.vectorVacuumInterval.count() > 0 &&
+                       vectorVacuumAdmitted(collectVectorVacuumSignals());
+            },
+        .run = [this]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+            const auto outcome = runVectorVacuumMaintenance();
+            const bool yielded = outcome && (outcome->status == SqliteVacuumStatus::Busy ||
+                                             outcome->status == SqliteVacuumStatus::Interrupted);
+            return yielded ? PeriodicMaintenanceScheduler::Duration(cfg_.maintenanceDelay)
+                           : PeriodicMaintenanceScheduler::Duration(cfg_.vectorVacuumInterval);
+        },
+    });
+    maintenance.add({
+        .name = "session_expiry",
+        .usesScanSlot = false,
+        .nextDue = startNow + cfg_.maintenanceDelay,
+        .enabled = [this]() { return cfg_.sessionExpiry.count() > 0 && maintenanceAllowed(); },
+        .run = [this]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+            (void)runSessionExpiryMaintenance();
+            return std::chrono::hours{24};
+        },
+    });
 
     while (running_.load(std::memory_order_relaxed) &&
            shutdownState_->running.load(std::memory_order_acquire)) {
@@ -497,61 +580,9 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
             co_await timer.async_wait(boost::asio::use_awaitable);
         }
 
-        if (!vectorCleanupDone && maintenanceAllowed()) {
-            performVectorCleanup();
-            vectorCleanupDone = true;
-        }
-
-        // Legacy snapshot history backfill (migration 42): small batches, paused between,
-        // and only while the daemon is not under resource pressure.
-        // RepairScan-class work (backfill, path-tree repair, VACUUM, startup scan) runs at most
-        // one job per tick, so their DB writes never stack up in one iteration.
-        bool repairScanWorkThisTick = false;
-        if (!snapshotBackfillDone && std::chrono::steady_clock::now() >= nextSnapshotBackfill &&
-            maintenanceAllowed() &&
-            ResourceGovernor::instance().getPressureLevel() < ResourcePressureLevel::Warning &&
-            ResourceGovernor::instance().admitDeferrable(DeferrableWork::RepairScan)) {
-            snapshotBackfillDone = backfillLegacySnapshotKeysBatch();
-            nextSnapshotBackfill = std::chrono::steady_clock::now() + 200ms;
-            repairScanWorkThisTick = true;
-        }
-
-        // Path-tree repair: documents whose path-tree upsert was lost get their nodes back.
-        // One bounded batch per tick, resumed from a cursor; idle until the next interval once
-        // a pass completes. runPathTreeRepairBatch checks admission and reschedules itself.
-        if (!repairScanWorkThisTick && cfg_.pathTreeRepairInterval.count() > 0 &&
-            std::chrono::steady_clock::now() >= nextPathTreeRepair_) {
-            repairScanWorkThisTick = runPathTreeRepairBatch().has_value();
-        }
-
-        // Retention cleanup of crash-recovery leftovers (corrupt DB copies, ...): owned here
-        // rather than by startup so it runs only when the daemon is idle and never races
-        // recovery itself.
-        if (std::chrono::steady_clock::now() >= nextRecoveryArtifactSweep && maintenanceAllowed()) {
-            (void)runRecoveryArtifactMaintenance();
-            nextRecoveryArtifactSweep = std::chrono::steady_clock::now() +
-                                        shutdownState->config.recoveryArtifactSweepInterval;
-        }
-
-        // vectors.db VACUUM: rare, idle-only, and yields to any writer that shows up.
-        if (!repairScanWorkThisTick && cfg_.vectorVacuumInterval.count() > 0 &&
-            std::chrono::steady_clock::now() >= nextVectorVacuum &&
-            vectorVacuumAdmitted(collectVectorVacuumSignals())) {
-            const auto outcome = runVectorVacuumMaintenance();
-            const bool yielded = outcome && (outcome->status == SqliteVacuumStatus::Busy ||
-                                             outcome->status == SqliteVacuumStatus::Interrupted);
-            using Wait = std::chrono::steady_clock::duration;
-            nextVectorVacuum =
-                std::chrono::steady_clock::now() +
-                (yielded ? Wait(cfg_.maintenanceDelay) : Wait(cfg_.vectorVacuumInterval));
-        }
-
-        // Session store expiry: a directory scan once a day, only while no client is connected.
-        if (cfg_.sessionExpiry.count() > 0 &&
-            std::chrono::steady_clock::now() >= nextSessionExpiry && maintenanceAllowed()) {
-            (void)runSessionExpiryMaintenance();
-            nextSessionExpiry = std::chrono::steady_clock::now() + std::chrono::hours(24);
-        }
+        // Run due periodic/one-shot maintenance tasks; at most one RepairScan-class task per tick.
+        const bool repairScanWorkThisTick =
+            maintenance.runDue(PeriodicMaintenanceScheduler::Clock::now());
 
         // Deferred initial scan
         bool queueEmpty = false;
@@ -1761,102 +1792,96 @@ RepairResponse RepairService::RepairRun::finish() {
     return std::move(response_);
 }
 
-std::vector<RepairService::OnDemandRepairOperation>
-RepairService::buildRepairPlan(const RepairRequest& request) {
-    std::vector<OnDemandRepairOperation> operations;
-    operations.reserve(13);
-    auto include = [&](bool enabled, OnDemandRepairOperation operation) {
-        if (enabled) {
-            operations.push_back(operation);
-        }
+void RepairService::registerDefaultOperations() {
+    auto add = [&](std::string name, int priority, OperationRegistry::MatchFn matches,
+                   OperationRegistry::SyncRunFn run,
+                   OperationRegistry::AsyncRunFn runAsync = nullptr) {
+        operationRegistry_.upsert(OperationRegistry::Entry{
+            .name = std::move(name),
+            .priority = priority,
+            .enabled = true,
+            .matches = std::move(matches),
+            .run = std::move(run),
+            .runAsync = std::move(runAsync),
+        });
     };
-    include(request.repairStuckDocs || request.repairAll, OnDemandRepairOperation::StuckDocuments);
-    include(request.repairOrphans || request.repairAll, OnDemandRepairOperation::Orphans);
-    include(request.repairMime || request.repairAll, OnDemandRepairOperation::Mime);
-    include(request.repairDownloads || request.repairAll, OnDemandRepairOperation::Downloads);
-    include(request.repairPathTree || request.repairAll, OnDemandRepairOperation::PathTree);
-    include(request.repairDedupe || request.repairAll, OnDemandRepairOperation::Dedupe);
-    include(request.repairChunks || request.repairAll, OnDemandRepairOperation::Chunks);
-    include(request.repairBlockRefs || request.repairAll, OnDemandRepairOperation::BlockReferences);
-    include(request.repairGraph || request.repairAll, OnDemandRepairOperation::Graph);
-    include(request.repairFts5 || request.repairAll, OnDemandRepairOperation::Fts5);
-    include(request.repairEmbeddings || request.repairAll, OnDemandRepairOperation::Embeddings);
-    include(request.repairTopology, OnDemandRepairOperation::Topology);
-    include(request.optimizeDb || request.repairAll, OnDemandRepairOperation::Optimize);
-    return operations;
-}
 
-std::string_view RepairService::repairOperationName(OnDemandRepairOperation operation) noexcept {
-    switch (operation) {
-        case OnDemandRepairOperation::StuckDocuments:
-            return "stuck_docs";
-        case OnDemandRepairOperation::Orphans:
-            return "orphans";
-        case OnDemandRepairOperation::Mime:
-            return "mime";
-        case OnDemandRepairOperation::Downloads:
-            return "downloads";
-        case OnDemandRepairOperation::PathTree:
-            return "path_tree";
-        case OnDemandRepairOperation::Dedupe:
-            return "dedupe";
-        case OnDemandRepairOperation::Chunks:
-            return "chunks";
-        case OnDemandRepairOperation::BlockReferences:
-            return "block_refs";
-        case OnDemandRepairOperation::Graph:
-            return "graph";
-        case OnDemandRepairOperation::Fts5:
-            return "fts5";
-        case OnDemandRepairOperation::Embeddings:
-            return "embeddings";
-        case OnDemandRepairOperation::Topology:
-            return "topology";
-        case OnDemandRepairOperation::Optimize:
-            return "optimize";
-    }
-    return "unknown";
-}
-
-RepairOperationResult RepairService::runRepairOperation(OnDemandRepairOperation operation,
-                                                        const RepairRequest& request,
-                                                        const ProgressFn& progress,
-                                                        std::atomic<bool>* cancelRequested) {
-    switch (operation) {
-        case OnDemandRepairOperation::StuckDocuments:
-            return recoverStuckDocuments(request, progress);
-        case OnDemandRepairOperation::Orphans:
-            return cleanOrphanedMetadata(request.dryRun, request.verbose, request.removeCorrupt,
-                                         progress);
-        case OnDemandRepairOperation::Mime:
-            return repairMimeTypes(request.dryRun, request.verbose, progress);
-        case OnDemandRepairOperation::Downloads:
-            return repairDownloads(request.dryRun, request.verbose, progress);
-        case OnDemandRepairOperation::PathTree:
-            return rebuildPathTree(request.dryRun, progress, cancelRequested);
-        case OnDemandRepairOperation::Dedupe:
-            return applySemanticDedupe(request, progress);
-        case OnDemandRepairOperation::Chunks:
-            return cleanOrphanedChunks(request.dryRun, request.verbose, progress);
-        case OnDemandRepairOperation::BlockReferences:
-            return repairBlockReferences(request.dryRun, request.verbose, progress,
-                                         cancelRequested);
-        case OnDemandRepairOperation::Graph:
-            return repairKnowledgeGraph(request, progress, cancelRequested);
-        case OnDemandRepairOperation::Fts5:
-            return rebuildFts5Index(request, progress, cancelRequested);
-        case OnDemandRepairOperation::Embeddings:
-            return generateMissingEmbeddings(request, progress, cancelRequested);
-        case OnDemandRepairOperation::Topology:
-            return rebuildTopologyArtifacts(request, progress);
-        case OnDemandRepairOperation::Optimize:
-            return optimizeDatabase(request.dryRun, request.verbose, progress, cancelRequested);
-    }
-    RepairOperationResult result;
-    result.operation = "unknown";
-    result.failed = 1;
-    result.message = "Unknown repair operation";
-    return result;
+    add(
+        "stuck_docs", 130, [](const RepairRequest& r) { return r.repairStuckDocs || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return recoverStuckDocuments(ctx.request, ctx.progress);
+        },
+        [this](RepairOperationContext& ctx) -> boost::asio::awaitable<RepairOperationResult> {
+            co_return co_await recoverStuckDocumentsAsync(ctx.request, ctx.progress,
+                                                          ctx.cancelRequested);
+        });
+    add(
+        "orphans", 120, [](const RepairRequest& r) { return r.repairOrphans || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return cleanOrphanedMetadata(ctx.request.dryRun, ctx.request.verbose,
+                                         ctx.request.removeCorrupt, ctx.progress);
+        });
+    add(
+        "mime", 110, [](const RepairRequest& r) { return r.repairMime || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return repairMimeTypes(ctx.request.dryRun, ctx.request.verbose, ctx.progress);
+        });
+    add(
+        "downloads", 100, [](const RepairRequest& r) { return r.repairDownloads || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return repairDownloads(ctx.request.dryRun, ctx.request.verbose, ctx.progress);
+        });
+    add(
+        "path_tree", 90, [](const RepairRequest& r) { return r.repairPathTree || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return rebuildPathTree(ctx.request.dryRun, ctx.progress, ctx.cancelRequested);
+        });
+    add(
+        "dedupe", 80, [](const RepairRequest& r) { return r.repairDedupe || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return applySemanticDedupe(ctx.request, ctx.progress);
+        });
+    add(
+        "chunks", 70, [](const RepairRequest& r) { return r.repairChunks || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return cleanOrphanedChunks(ctx.request.dryRun, ctx.request.verbose, ctx.progress);
+        });
+    add(
+        "block_refs", 60, [](const RepairRequest& r) { return r.repairBlockRefs || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return repairBlockReferences(ctx.request.dryRun, ctx.request.verbose, ctx.progress,
+                                         ctx.cancelRequested);
+        });
+    add(
+        "graph", 50, [](const RepairRequest& r) { return r.repairGraph || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return repairKnowledgeGraph(ctx.request, ctx.progress, ctx.cancelRequested);
+        });
+    add(
+        "fts5", 40, [](const RepairRequest& r) { return r.repairFts5 || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return rebuildFts5Index(ctx.request, ctx.progress, ctx.cancelRequested);
+        });
+    add(
+        "embeddings", 30, [](const RepairRequest& r) { return r.repairEmbeddings || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return generateMissingEmbeddings(ctx.request, ctx.progress, ctx.cancelRequested);
+        },
+        [this](RepairOperationContext& ctx) -> boost::asio::awaitable<RepairOperationResult> {
+            co_return co_await generateMissingEmbeddingsAsync(ctx.request, ctx.progress,
+                                                              ctx.cancelRequested);
+        });
+    add(
+        "topology", 20, [](const RepairRequest& r) { return r.repairTopology; },
+        [this](RepairOperationContext& ctx) {
+            return rebuildTopologyArtifacts(ctx.request, ctx.progress);
+        });
+    add(
+        "optimize", 10, [](const RepairRequest& r) { return r.optimizeDb || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return optimizeDatabase(ctx.request.dryRun, ctx.request.verbose, ctx.progress,
+                                    ctx.cancelRequested);
+        });
 }
 
 RepairResponse RepairService::executeRepair(const RepairRequest& request, ProgressFn progress,
@@ -1871,13 +1896,13 @@ RepairResponse RepairService::executeRepair(const RepairRequest& request, Progre
     }
 
     RepairRun run(*this, std::move(progress), cancelRequested);
-    for (const auto operation : buildRepairPlan(request)) {
-        const auto name = repairOperationName(operation);
-        if (!run.begin(name)) {
+    RepairOperationContext ctx{request, run.progress(), cancelRequested};
+    for (const auto& entry : operationRegistry_.plan(request)) {
+        if (!run.begin(entry->name)) {
             break;
         }
-        auto result = runRepairOperation(operation, request, run.progress(), cancelRequested);
-        if (!run.complete(name, std::move(result))) {
+        auto result = entry->run(ctx);
+        if (!run.complete(entry->name, std::move(result))) {
             break;
         }
     }
@@ -1897,23 +1922,18 @@ RepairService::executeRepairAsync(const RepairRequest& request, ProgressFn progr
     }
 
     RepairRun run(*this, std::move(progress), cancelRequested);
-    for (const auto operation : buildRepairPlan(request)) {
-        const auto name = repairOperationName(operation);
-        if (!run.begin(name)) {
+    RepairOperationContext ctx{request, run.progress(), cancelRequested};
+    for (const auto& entry : operationRegistry_.plan(request)) {
+        if (!run.begin(entry->name)) {
             break;
         }
-
         RepairOperationResult result;
-        if (!request.foreground && operation == OnDemandRepairOperation::StuckDocuments) {
-            result = co_await recoverStuckDocumentsAsync(request, run.progress(), cancelRequested);
-        } else if (!request.foreground && operation == OnDemandRepairOperation::Embeddings) {
-            result =
-                co_await generateMissingEmbeddingsAsync(request, run.progress(), cancelRequested);
+        if (!request.foreground && entry->runAsync) {
+            result = co_await entry->runAsync(ctx);
         } else {
-            result = runRepairOperation(operation, request, run.progress(), cancelRequested);
+            result = entry->run(ctx);
         }
-
-        if (!run.complete(name, std::move(result))) {
+        if (!run.complete(entry->name, std::move(result))) {
             break;
         }
     }
@@ -2136,115 +2156,11 @@ RepairService::recoverStuckDocumentsAsync(const RepairRequest& req, const Progre
 
 RepairOperationResult RepairService::recoverStuckDocuments(const RepairRequest& req,
                                                            const ProgressFn& progress) {
-    RepairOperationResult result;
-    result.operation = "stuck_docs";
-
-    auto meta = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr;
-    if (!meta) {
-        result.failed = 1;
-        result.message = "Metadata repository not available";
-        return result;
-    }
-
-    auto* wc = ctx_.getWriteCoordinator ? ctx_.getWriteCoordinator() : nullptr;
-    MetadataWriteFacade metaFacade(wc, meta.get());
-
-    auto stuckDocs = detectStuckDocuments(req.maxRetries);
-    result.processed = stuckDocs.size();
-
-    if (stuckDocs.empty()) {
-        result.message = "No stuck documents found";
-        return result;
-    }
-
-    spdlog::info("RepairService: found {} stuck documents", stuckDocs.size());
-
-    if (req.dryRun) {
-        result.message = "Would recover " + std::to_string(stuckDocs.size()) + " stuck documents";
-        result.skipped = stuckDocs.size();
-        return result;
-    }
-
-    // Re-enqueue stuck documents for re-extraction via a high-priority PostIngestQueue channel.
-    // Use back-pressure retries with drain polling to avoid channel overflow and silent doc loss.
-    const std::size_t rpcCapacity = static_cast<std::size_t>(TuneAdvisor::postIngestRpcQueueMax());
-    const bool useRpcChannel = (rpcCapacity > 0);
-    auto postIngestChannel =
-        InternalEventBus::instance().get_or_create_channel<InternalEventBus::PostIngestTask>(
-            useRpcChannel ? "post_ingest_rpc" : "post_ingest",
-            useRpcChannel ? rpcCapacity : std::size_t(4096));
-
-    constexpr int kMaxRetryRounds = 20; // 20 rounds × 500ms = 10s max wait per document
-    constexpr auto kDrainPollInterval = std::chrono::milliseconds(500);
-
-    for (size_t i = 0; i < stuckDocs.size(); ++i) {
-        const auto& s = stuckDocs[i];
-
-        // Reset status before enqueuing so a fast PostIngest worker cannot race ahead and have
-        // its ExtractionStatus::Success overwritten back to Pending.
-        {
-            auto docRes = meta->getDocument(s.docId);
-            if (docRes && docRes.value().has_value()) {
-                // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-                auto doc = docRes.value().value();
-                doc.repairAttempts = s.repairAttempts + 1;
-                doc.repairAttemptedAt = std::chrono::time_point_cast<std::chrono::seconds>(
-                    std::chrono::system_clock::now());
-                metadata::MetadataOpScope opScope("repair_attempt_update");
-                (void)meta->updateDocument(doc);
-            }
-            metaFacade.updateExtractionStatus(s.docId, false, metadata::ExtractionStatus::Pending,
-                                              "RepairService: recovery attempt");
-            metaFacade.flush();
-            submitRepairStatusUpdate(ctx_, meta, std::vector<std::string>{s.hash},
-                                     metadata::RepairStatus::Pending,
-                                     "RepairService::repairAttempt/reset");
-        }
-
-        // Re-enqueue for extraction
-        InternalEventBus::PostIngestTask task;
-        task.hash = s.hash;
-        task.mime = ""; // will be re-detected
-
-        // Attempt the push with back-pressure retries
-        bool pushed = postIngestChannel->try_push(task);
-        if (!pushed) {
-            // Channel full — wait for consumer to drain, then retry
-            for (int retry = 0; retry < kMaxRetryRounds && !pushed; ++retry) {
-                std::this_thread::sleep_for(kDrainPollInterval);
-                pushed = postIngestChannel->try_push(task);
-            }
-        }
-
-        if (pushed) {
-            TuningManager::notifyWakeup();
-            ++result.succeeded;
-        } else {
-            ++result.failed;
-            spdlog::warn("RepairService: PostIngest channel full after retries, could not "
-                         "re-enqueue {} (consider increasing YAMS_POST_INGEST_RPC_QUEUE_MAX)",
-                         s.hash.substr(0, 12));
-        }
-
-        if (progress && (i + 1) % 10 == 0) {
-            RepairEvent ev;
-            ev.phase = "repairing";
-            ev.operation = "stuck_docs";
-            ev.processed = i + 1;
-            ev.total = stuckDocs.size();
-            ev.succeeded = result.succeeded;
-            ev.failed = result.failed;
-            progress(ev);
-        }
-    }
-
-    result.message = "Recovered " + std::to_string(result.succeeded) + " stuck documents";
-    if (result.failed > 0) {
-        result.message += " (" + std::to_string(result.failed) +
-                          " could not be enqueued — re-run repair to retry)";
-    }
-    metaFacade.flush();
-    return result;
+    boost::asio::io_context io;
+    auto fut = boost::asio::co_spawn(io, recoverStuckDocumentsAsync(req, progress, nullptr),
+                                     boost::asio::use_future);
+    io.run();
+    return fut.get();
 }
 
 // ============================================================================

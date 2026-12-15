@@ -3,6 +3,7 @@
 #include <yams/app/services/session_service.hpp>
 #include <yams/core/repair_fsm.h>
 #include <yams/core/types.h>
+#include <yams/daemon/components/RepairTaskRegistry.h>
 #include <yams/daemon/components/sqlite_vacuum.h>
 #include <yams/daemon/components/TopologyManager.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
@@ -308,6 +309,20 @@ public:
     void onDocumentRemoved(const DocumentRemovedEvent& event);
     void enqueueEmbeddingRepair(const std::vector<std::string>& hashes);
 
+    /// Context passed to each dynamically registered on-demand repair operation.
+    struct RepairOperationContext {
+        const RepairRequest& request;
+        const ProgressFn& progress;
+        std::atomic<bool>* cancelRequested{nullptr};
+    };
+
+    using OperationRegistry =
+        RepairOperationRegistry<RepairRequest, RepairOperationContext, RepairOperationResult>;
+
+    /// Access the dynamic on-demand repair operation registry (for runtime extension or tests).
+    OperationRegistry& operationRegistry() noexcept { return operationRegistry_; }
+    const OperationRegistry& operationRegistry() const noexcept { return operationRegistry_; }
+
     // ── On-demand repair (from RPC) ──
     RepairResponse executeRepair(const RepairRequest& request, ProgressFn progress,
                                  std::atomic<bool>* cancelRequested = nullptr);
@@ -428,22 +443,6 @@ public:
 #endif
 
 private:
-    enum class OnDemandRepairOperation : std::uint8_t {
-        StuckDocuments,
-        Orphans,
-        Mime,
-        Downloads,
-        PathTree,
-        Dedupe,
-        Chunks,
-        BlockReferences,
-        Graph,
-        Fts5,
-        Embeddings,
-        Topology,
-        Optimize,
-    };
-
     class RepairExecutionGuard {
     public:
         explicit RepairExecutionGuard(RepairService& owner);
@@ -477,12 +476,8 @@ private:
         std::vector<std::string> errors_;
     };
 
-    static std::vector<OnDemandRepairOperation> buildRepairPlan(const RepairRequest& request);
-    static std::string_view repairOperationName(OnDemandRepairOperation operation) noexcept;
-    RepairOperationResult runRepairOperation(OnDemandRepairOperation operation,
-                                             const RepairRequest& request,
-                                             const ProgressFn& progress,
-                                             std::atomic<bool>* cancelRequested);
+    void registerDefaultOperations();
+    OperationRegistry operationRegistry_;
 
     // ── Shutdown coordination ──
     struct ShutdownState {

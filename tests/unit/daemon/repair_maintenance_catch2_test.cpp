@@ -910,3 +910,107 @@ TEST_CASE("RepairPlanBuilder tiers configure optimizeDb and dedupe correctly",
         CHECK(repair::RepairPlanBuilder::hasWork(req));
     }
 }
+
+TEST_CASE("RepairOperationRegistry supports dynamic priority ordering, override, and disable",
+          "[daemon][repair][registry][catch2]") {
+    using Reg = RepairOperationRegistry<int, std::vector<std::string>, int>;
+    Reg reg;
+    reg.upsert({.name = "low",
+                .priority = 10,
+                .matches = [](const int& v) { return v > 0; },
+                .run =
+                    [](std::vector<std::string>& log) {
+                        log.push_back("low");
+                        return 1;
+                    }});
+    reg.upsert({.name = "high",
+                .priority = 50,
+                .matches = [](const int& v) { return v > 0; },
+                .run =
+                    [](std::vector<std::string>& log) {
+                        log.push_back("high");
+                        return 2;
+                    }});
+
+    std::vector<std::string> log;
+    for (const auto& entry : reg.plan(1)) {
+        (void)entry->run(log);
+    }
+    REQUIRE(log.size() == 2);
+    CHECK(log[0] == "high");
+    CHECK(log[1] == "low");
+
+    CHECK(reg.setEnabled("high", false));
+    log.clear();
+    for (const auto& entry : reg.plan(1)) {
+        (void)entry->run(log);
+    }
+    REQUIRE(log.size() == 1);
+    CHECK(log[0] == "low");
+
+    // Runtime override via upsert replaces existing handler without changing count.
+    reg.upsert({.name = "low",
+                .priority = 10,
+                .matches = [](const int& v) { return v > 0; },
+                .run =
+                    [](std::vector<std::string>& logOut) {
+                        logOut.push_back("low-v2");
+                        return 3;
+                    }});
+    CHECK(reg.size() == 2);
+    log.clear();
+    for (const auto& entry : reg.plan(1)) {
+        (void)entry->run(log);
+    }
+    REQUIRE(log.size() == 1);
+    CHECK(log[0] == "low-v2");
+}
+
+TEST_CASE("PeriodicMaintenanceScheduler enforces single scan slot and one-shot retirement",
+          "[daemon][repair][scheduler][catch2]") {
+    PeriodicMaintenanceScheduler sched;
+    const auto t0 = PeriodicMaintenanceScheduler::Clock::now();
+    int oneShotRuns = 0;
+    int scanARuns = 0;
+    int scanBRuns = 0;
+
+    sched.add({.name = "oneshot",
+               .usesScanSlot = false,
+               .nextDue = t0,
+               .enabled = []() { return true; },
+               .run = [&]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+                   ++oneShotRuns;
+                   return std::nullopt;
+               }});
+    sched.add({.name = "scan_a",
+               .usesScanSlot = true,
+               .nextDue = t0,
+               .enabled = []() { return true; },
+               .run = [&]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+                   ++scanARuns;
+                   return std::chrono::hours{1};
+               }});
+    sched.add({.name = "scan_b",
+               .usesScanSlot = true,
+               .nextDue = t0,
+               .enabled = []() { return true; },
+               .run = [&]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+                   ++scanBRuns;
+                   return std::chrono::hours{1};
+               }});
+
+    // First tick: oneshot + scan_a run; scan_b is deferred because scan slot is already taken.
+    CHECK(sched.runDue(t0));
+    CHECK(oneShotRuns == 1);
+    CHECK(scanARuns == 1);
+    CHECK(scanBRuns == 0);
+
+    // Second tick immediately after: oneshot retired, scan_a not due yet, scan_b runs now.
+    CHECK(sched.runDue(t0 + std::chrono::milliseconds{1}));
+    CHECK(oneShotRuns == 1);
+    CHECK(scanARuns == 1);
+    CHECK(scanBRuns == 1);
+
+    // Third tick: nothing due.
+    CHECK_FALSE(sched.runDue(t0 + std::chrono::milliseconds{2}));
+}
