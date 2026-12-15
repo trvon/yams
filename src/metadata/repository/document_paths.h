@@ -1,9 +1,11 @@
 #pragma once
 
+#include <nlohmann/json_fwd.hpp>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <yams/core/types.h>
@@ -23,6 +25,18 @@ struct ExistingPathHead {
     int64_t revision{0};
     bool deleted{false};
 };
+
+struct PathProtectionResult {
+    std::vector<std::string> mergedLockedKeys;
+    std::vector<std::pair<std::string, std::string>> inheritedMetadata;
+};
+
+/// Canonical path-protection evaluator: validates yams:immutable and yams:locked_keys on an
+/// active head's metadata JSON, merges locked keys, and collects inheritable series metadata
+/// omitted by incomingTags.
+Result<PathProtectionResult> validateAndMergePathProtection(
+    const nlohmann::json& prevMeta, std::string_view normalizedPath,
+    const std::vector<std::pair<std::string, MetadataValue>>* incomingTags);
 
 // A read projection, not a second content store. Explicit local path heads
 // override canonical document paths; legacy rows remain readable until indexed.

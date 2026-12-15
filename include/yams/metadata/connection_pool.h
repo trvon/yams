@@ -49,6 +49,8 @@ struct ConnectionPoolConfig {
     std::optional<int> walAutocheckpointPages;
     /// Optional SQLite journal_size_limit in bytes.
     std::optional<int64_t> journalSizeLimitBytes;
+    /// Minimum age between acquire()-time SELECT 1 health probes (0 disables caching).
+    std::chrono::seconds healthCheckInterval{30};
 };
 
 /**

@@ -27,7 +27,7 @@ include/yams/daemon/resource/gpu_info.h:370:portability/env-read # reviewed raw 
 include/yams/daemon/resource/gpu_info.h:387:portability/env-read # reviewed raw environment read
 include/yams/daemon/resource/gpu_info.h:441:portability/env-read # reviewed raw environment read
 include/yams/mcp/tool_registry.h:32:portability/env-read # reviewed raw environment read
-include/yams/metadata/connection_pool.h:317:portability/jthread # feature-test guarded std::jthread
+include/yams/metadata/connection_pool.h:319:portability/jthread # feature-test guarded std::jthread
 plugins/glint/gliner_session.cpp:37:portability/env-read # reviewed raw environment read
 plugins/onnx/model_provider.cpp:90:portability/env-read # reviewed raw environment read
 plugins/onnx/model_provider.cpp:101:portability/env-read # reviewed raw environment read
@@ -67,7 +67,7 @@ plugins/onnx/onnx_plugin.cpp:82:portability/env-read # reviewed raw environment 
 plugins/ort_runtime/ort_runtime_loader.cpp:137:portability/env-read # reviewed raw environment read
 plugins/ort_runtime/ort_runtime_loader.cpp:140:portability/env-read # reviewed raw environment read
 plugins/ort_runtime/ort_runtime_loader.cpp:148:portability/env-read # reviewed raw environment read
-src/app/services/document_service.cpp:1597:portability/env-read # reviewed raw environment read
+src/app/services/document_service.cpp:1603:portability/env-read # reviewed raw environment read
 src/app/services/search_service.cpp:516:portability/env-read # reviewed raw environment read
 src/cli/commands/add_command.cpp:341:portability/env-read # reviewed raw environment read
 src/cli/commands/search_command.cpp:1090:portability/env-read # reviewed raw environment read
@@ -77,7 +77,7 @@ src/daemon/components/DaemonMetrics.cpp:237:portability/env-read # reviewed raw 
 src/daemon/components/DaemonMetrics.cpp:2183:portability/env-read # reviewed raw environment read
 src/daemon/components/RequestDispatcher.cpp:1073:portability/env-read # reviewed raw environment read
 src/daemon/components/RequestDispatcher.cpp:1076:portability/env-read # reviewed raw environment read
-src/metadata/connection_pool.cpp:1037:portability/jthread # feature-test guarded std::jthread
+src/metadata/connection_pool.cpp:1040:portability/jthread # feature-test guarded std::jthread
 src/metadata/database.cpp:478:portability/path-cstr # std::string filename, not filesystem::path
 src/metadata/migration.cpp:1605:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:123:portability/env-read # reviewed raw environment read

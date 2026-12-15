@@ -68,6 +68,10 @@ PostIngestPipeline_tornroute invariant:NoTornRouteRead
 PostIngestPipeline_lostwake property
 PostIngestPipeline_nogovernor invariant:NoDispatchUnderCritical
 PostIngestPipeline_nostopdrain invariant:NoWorkAfterStopReturns
+SqliteWriteLane_new pass
+SqliteWriteLane_nocascheck invariant:CasLinearizability
+SqliteWriteLane_partialcommit invariant:BatchAtomicity
+SqliteWriteLane_nostopdrain invariant:NoActiveWorkAfterStop
 "
 
 sha256_of() {

@@ -504,7 +504,7 @@ struct StoreDocumentRequest {
     // Embedding/indexing control
     bool noEmbeddings{false};              // disable embedding generation
     bool skipInlineContentIndexing{false}; // async caller will dispatch post-ingest content index
-    bool combineMetadataPathTree{false};   // async caller may fold path-tree into metadata txn
+    bool combineMetadataPathTree{true};    // fold path-tree into metadata txn by default
 
     // Optional hash hint computed by the daemon front door before enqueueing async ingest.
     // When the backing file still matches the captured fingerprint, the content store can

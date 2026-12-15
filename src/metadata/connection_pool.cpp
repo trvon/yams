@@ -498,10 +498,19 @@ ConnectionPool::acquire(std::chrono::milliseconds timeout, ConnectionPriority pr
                 continue;
             }
 
-            // Release lock before validation (SQL queries should not block pool)
-            lock.unlock();
-            bool valid = isConnectionValid(**conn);
-            lock.lock();
+            // Only run SQLite SELECT 1 validation when a connection has been idle longer than
+            // healthCheckInterval; recently used open handles skip the extra round-trip.
+            const auto now = std::chrono::steady_clock::now();
+            const bool needsValidation =
+                !conn->db_ || !conn->db_->isOpen() ||
+                (config_.healthCheckInterval.count() > 0 &&
+                 (now - conn->lastAccessed()) >= config_.healthCheckInterval);
+            bool valid = conn->db_ && conn->db_->isOpen();
+            if (needsValidation) {
+                lock.unlock();
+                valid = isConnectionValid(**conn);
+                lock.lock();
+            }
 
             if (valid) {
                 break;
@@ -921,24 +930,18 @@ void ConnectionPool::returnConnection(PooledConnection* conn) {
         }
     }
 
-    // Perform validation outside the lock (SQL queries should not block pool)
-    // First, rollback any pending transaction
-    try {
-        conn->operator*().rollback(); // Ignore error
-    } catch (...) {
-        // If rollback fails, connection is likely stale
-        std::lock_guard<std::mutex> lock(mutex_);
-        leased_.erase(conn);
-        if (!shutdown_) {
-            activeConnections_--;
-            totalConnections_--;
+    // Roll back only if an uncommitted transaction is still active on this handle.
+    bool valid = (conn->db_ && conn->db_->isOpen());
+    if (valid && conn->db_->rawHandle() != nullptr &&
+        sqlite3_get_autocommit(conn->db_->rawHandle()) == 0) {
+        try {
+            conn->operator*().rollback();
+            valid = (sqlite3_get_autocommit(conn->db_->rawHandle()) != 0);
+        } catch (...) {
+            valid = false;
+            spdlog::warn("Failed to rollback transaction, discarding connection");
         }
-        spdlog::warn("Failed to rollback transaction, discarding connection");
-        return;
     }
-
-    // Validate outside lock
-    bool valid = isConnectionValid(**conn);
 
     std::lock_guard<std::mutex> lock(mutex_);
     leased_.erase(conn);

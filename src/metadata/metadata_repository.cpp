@@ -1382,7 +1382,7 @@ Result<void> indexDocumentContentImpl(Database& db, int64_t documentId, const st
 
     // Use INSERT OR REPLACE for atomic upsert (avoids race condition in delete-then-insert)
     // Note: content_type removed from FTS5 in migration v18 - never used in MATCH queries
-    auto stmtResult = db.prepare(R"(
+    auto stmtResult = db.prepareCached(R"(
              INSERT OR REPLACE INTO documents_fts (rowid, content, title)
              VALUES (?, ?, ?)
          )");
@@ -1390,7 +1390,7 @@ Result<void> indexDocumentContentImpl(Database& db, int64_t documentId, const st
     if (!stmtResult)
         return stmtResult.error();
 
-    Statement stmt = std::move(stmtResult).value();
+    auto& stmt = *stmtResult.value();
     auto bindResult = stmt.bindAll(documentId, sanitizedContent, sanitizedTitle);
     if (!bindResult)
         return bindResult.error();
@@ -1426,12 +1426,12 @@ Result<FtsIndexDelta> indexDocumentContentWithDelta(Database& db, int64_t docume
     }
 
     bool hadFtsEntry = false;
-    auto checkStmt = db.prepare("SELECT 1 FROM documents_fts WHERE rowid = ?");
+    auto checkStmt = db.prepareCached("SELECT 1 FROM documents_fts WHERE rowid = ?");
     if (!checkStmt) {
         db.execute("ROLLBACK");
         return checkStmt.error();
     }
-    auto& stmt = checkStmt.value();
+    auto& stmt = *checkStmt.value();
     if (auto bind = stmt.bind(1, documentId); !bind) {
         db.execute("ROLLBACK");
         return bind.error();

@@ -199,12 +199,16 @@ struct BatchDocumentInsert {
     std::optional<TreeSnapshotRecord> snapshot;
     bool updatePathTreeInTransaction = false;
     bool initializePathSeriesInTransaction = false;
+    bool recordPathHeadInTransaction = false;
+    std::optional<BatchContentEntry> inlineContent;
 };
 
 struct DocumentInsertOutcome {
     int64_t documentId{0};
     bool insertedNewDocument{false};
     bool pathSeriesInitialized{false};
+    bool pathHeadRecorded{false};
+    bool inlineContentIndexed{false};
 };
 
 /**
@@ -1419,6 +1423,17 @@ public:
 private:
     friend struct MetadataRepositoryTestAccess;
     class ContentBatchOps;
+    struct InlineContentBatchDelta {
+        uint64_t newlyExtracted{0};
+        uint64_t newlyIndexed{0};
+        uint64_t invalidatedEmbeddings{0};
+        uint64_t metadataWrites{0};
+        std::vector<int64_t> indexedDocIds;
+    };
+    Result<InlineContentBatchDelta>
+    applyInlineContentEntriesInTransaction(Database& db,
+                                           const std::vector<BatchContentEntry>& entries);
+    void applyInlineContentPostCommit(const InlineContentBatchDelta& delta);
 
     ConnectionPool& pool_;
     ConnectionPool* readPool_{nullptr};
