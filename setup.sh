@@ -324,12 +324,17 @@ COMPILER_OVERRIDE=${YAMS_COMPILER:-}
 if [[ "${USE_PROFILE}" == "true" ]]; then
 	echo "Skipping compiler auto-detection (using profile: ${CONAN_HOST_PROFILE})"
 	# Still set CC/CXX for Meson if not already set
-	if [[ -z "${CC:-}" ]] && command -v clang >/dev/null 2>&1; then
-		export CC="clang"
-		export CXX="clang++"
-	elif [[ -z "${CC:-}" ]] && command -v gcc >/dev/null 2>&1; then
-		export CC="gcc"
-		export CXX="g++"
+	if [[ -z "${CC:-}" ]]; then
+		if [[ "${CONAN_HOST_PROFILE}" == *apple-clang* ]] && [[ -x /usr/bin/clang ]] && [[ -x /usr/bin/clang++ ]]; then
+			export CC="/usr/bin/clang"
+			export CXX="/usr/bin/clang++"
+		elif command -v clang >/dev/null 2>&1; then
+			export CC="clang"
+			export CXX="clang++"
+		elif command -v gcc >/dev/null 2>&1; then
+			export CC="gcc"
+			export CXX="g++"
+		fi
 	fi
 	# Add profile to Conan args
 	# build_type is already set for the host context at the top of CONAN_ARGS.
