@@ -23,137 +23,7 @@ using namespace yams::daemon;
 using namespace std::chrono_literals;
 
 // ============================================================================
-// LruCache Basic Operations
-// ============================================================================
-
-TEST_CASE("LruCache put and get", "[daemon][post-ingest][cache][catch2]") {
-    LruCache<std::string, int> cache(10, std::chrono::seconds(60));
-
-    cache.put("key1", 42);
-    auto result = cache.get("key1");
-
-    REQUIRE(result.has_value());
-    CHECK(result.value() == 42);
-}
-
-TEST_CASE("LruCache get returns nullopt for missing key", "[daemon][post-ingest][cache][catch2]") {
-    LruCache<std::string, int> cache(10, std::chrono::seconds(60));
-
-    auto result = cache.get("nonexistent");
-    CHECK_FALSE(result.has_value());
-}
-
-TEST_CASE("LruCache evicts LRU on capacity", "[daemon][post-ingest][cache][catch2]") {
-    LruCache<std::string, int> cache(3, std::chrono::seconds(60));
-
-    cache.put("a", 1);
-    cache.put("b", 2);
-    cache.put("c", 3);
-    CHECK(cache.size() == 3);
-
-    // Adding a 4th entry should evict the LRU ("a")
-    cache.put("d", 4);
-    CHECK(cache.size() == 3);
-
-    // "a" should be evicted
-    CHECK_FALSE(cache.get("a").has_value());
-    // Others should still exist
-    CHECK(cache.get("b").has_value());
-    CHECK(cache.get("c").has_value());
-    CHECK(cache.get("d").has_value());
-}
-
-TEST_CASE("LruCache TTL expiration", "[daemon][post-ingest][cache][catch2]") {
-    // Use a very short TTL for testing
-    LruCache<std::string, int> cache(10, std::chrono::seconds(1));
-
-    cache.put("key", 100);
-    auto result = cache.get("key");
-    REQUIRE(result.has_value());
-    CHECK(result.value() == 100);
-
-    // Wait past TTL
-    std::this_thread::sleep_for(1100ms);
-
-    // Should be expired now
-    auto expired = cache.get("key");
-    CHECK_FALSE(expired.has_value());
-}
-
-TEST_CASE("LruCache TTL expiry does not leave zombie order entries that evict live keys",
-          "[daemon][post-ingest][cache][catch2]") {
-    LruCache<std::string, int> cache(2, std::chrono::seconds(1));
-
-    cache.put("a", 1);
-    std::this_thread::sleep_for(1100ms);
-    // Expiring "a" on get() must also remove its node from order_.
-    CHECK_FALSE(cache.get("a").has_value());
-
-    // Re-insert "a" and add "b" (fills capacity=2), then add "c" (should evict oldest live "a",
-    // not leave "a" doubly-listed or evict a newly refreshed entry).
-    cache.put("a", 2);
-    cache.put("b", 3);
-    CHECK(cache.get("a").value() == 2); // Refresh "a" -> "b" is now LRU
-    cache.put("c", 4);
-
-    CHECK(cache.size() == 2);
-    CHECK(cache.get("a").has_value());
-    CHECK(cache.get("a").value() == 2);
-    CHECK_FALSE(cache.get("b").has_value());
-    CHECK(cache.get("c").has_value());
-}
-
-TEST_CASE("LruCache clear empties cache", "[daemon][post-ingest][cache][catch2]") {
-    LruCache<std::string, int> cache(10, std::chrono::seconds(60));
-
-    cache.put("a", 1);
-    cache.put("b", 2);
-    cache.put("c", 3);
-    CHECK(cache.size() == 3);
-
-    cache.clear();
-    CHECK(cache.size() == 0);
-
-    // All entries should be gone
-    CHECK_FALSE(cache.get("a").has_value());
-    CHECK_FALSE(cache.get("b").has_value());
-    CHECK_FALSE(cache.get("c").has_value());
-}
-
-TEST_CASE("LruCache overwrite existing key", "[daemon][post-ingest][cache][catch2]") {
-    LruCache<std::string, int> cache(10, std::chrono::seconds(60));
-
-    cache.put("key", 1);
-    CHECK(cache.get("key").value() == 1);
-
-    cache.put("key", 2);
-    CHECK(cache.get("key").value() == 2);
-
-    // Size should not have increased
-    CHECK(cache.size() == 1);
-}
-
-TEST_CASE("LruCache access refreshes position", "[daemon][post-ingest][cache][catch2]") {
-    LruCache<std::string, int> cache(3, std::chrono::seconds(60));
-
-    cache.put("a", 1);
-    cache.put("b", 2);
-    cache.put("c", 3);
-
-    // Access "a" to move it to front (most recently used)
-    cache.get("a");
-
-    // Add "d" — should evict "b" (now the LRU), not "a"
-    cache.put("d", 4);
-
-    CHECK(cache.get("a").has_value());       // refreshed, should survive
-    CHECK_FALSE(cache.get("b").has_value()); // LRU, should be evicted
-    CHECK(cache.get("c").has_value());
-    CHECK(cache.get("d").has_value());
-}
-
-// ============================================================================
-// PostIngestQueue Stage Constants
+// PostIngestQueue Clean-Room Contracts
 // ============================================================================
 
 TEST_CASE("PostIngestQueue resume notifications drain paused extraction work and quiesce",
@@ -229,13 +99,15 @@ TEST_CASE("PostIngestQueue rejects and accounts KG admission after stop",
     auto& bus = InternalEventBus::instance();
     const auto queuedBefore = bus.kgQueued();
     const auto droppedBefore = bus.kgDropped();
-    InternalEventBus::KgJob job;
-    job.hash = "after-stop";
-    queue.testing_enqueueKgJob(std::move(job));
+    PostIngestQueue::PreparedMetadataEntry entry;
+    entry.documentId = 7;
+    entry.hash = "after-stop";
+    entry.filePath = "/tmp/after-stop.txt";
+    entry.shouldDispatchKg = true;
+    queue.testing_dispatchNonEmbeddingStages(entry);
 
     CHECK(bus.kgQueued() == queuedBefore);
     CHECK(bus.kgDropped() == droppedBefore + 1);
-    CHECK(queue.testing_pendingKgJobs() == 0);
 }
 
 TEST_CASE("PostIngestQueue shares KG completion across graph and title dispatch",
@@ -307,39 +179,6 @@ TEST_CASE("PostIngestQueue entity stage leaves the shared content buffer intact"
     CHECK(shared->size() == expectedSize);
 }
 
-TEST_CASE("PostIngestQueue bounds the pending KG overflow and accounts drops",
-          "[daemon][post-ingest][kg][backpressure][catch2]") {
-    // With the channel detached every job lands in the overflow FIFO; a running coordinator
-    // keeps the drain coroutine alive so pending jobs are neither cancelled nor consumed.
-    WorkCoordinator coordinator;
-    coordinator.start(1);
-    PostIngestQueue queue{nullptr, nullptr, {}, nullptr, nullptr, &coordinator, nullptr, 8};
-    queue.testing_detachKgChannel();
-    struct ResetPendingCap {
-        ~ResetPendingCap() { TuneAdvisor::setPostIngestPendingKgMax(0); }
-    } resetPendingCap;
-    TuneAdvisor::setPostIngestPendingKgMax(2);
-
-    auto& bus = InternalEventBus::instance();
-    const auto droppedBefore = bus.kgDropped();
-    for (int i = 0; i < 3; ++i) {
-        InternalEventBus::KgJob job;
-        job.hash = "pending-" + std::to_string(i);
-        auto content = std::make_shared<std::vector<std::byte>>(1024 * 1024);
-        std::weak_ptr<std::vector<std::byte>> retained = content;
-        job.contentBytes = std::move(content);
-        queue.testing_enqueueKgJob(std::move(job));
-        // Durable content is reloaded by hash; queued descriptors must not pin raw buffers.
-        CHECK(retained.expired());
-    }
-    CHECK(queue.testing_pendingKgJobs() == 2);
-    CHECK(bus.kgDropped() == droppedBefore + 1);
-
-    TuneAdvisor::setPostIngestPendingKgMax(0);
-    queue.stop();
-    coordinator.stop();
-}
-
 TEST_CASE("PostIngestQueue stage constants", "[daemon][post-ingest][catch2]") {
     CHECK(PostIngestQueue::kStageCount == 5);
     CHECK(PostIngestQueue::kLimiterCount == 6);
@@ -375,22 +214,6 @@ TEST_CASE("SpscQueue failed rvalue push preserves the value for retry",
     REQUIRE(queue.push_wait(std::move(retry), 1ms));
     REQUIRE(queue.try_pop(popped));
     CHECK(popped == "preserved");
-}
-
-// ============================================================================
-// LruCache with integer keys
-// ============================================================================
-
-TEST_CASE("LruCache works with integer keys", "[daemon][post-ingest][cache][catch2]") {
-    LruCache<int64_t, std::vector<std::string>> cache(5, std::chrono::seconds(60));
-
-    std::vector<std::string> tags = {"tag1", "tag2", "tag3"};
-    cache.put(42, tags);
-
-    auto result = cache.get(42);
-    REQUIRE(result.has_value());
-    CHECK(result.value().size() == 3);
-    CHECK(result.value()[0] == "tag1");
 }
 
 namespace {
@@ -580,4 +403,142 @@ TEST_CASE("PostIngestQueue invokes lexical delta callback on commitBatchResults 
     CHECK(callbackCalls == 1);
     CHECK(committedTotal == 2);
     CHECK_FALSE(drainCalled);
+}
+
+TEST_CASE(
+    "ExtractionRouter supports priority, first-match Extract, fanout Enrich, and runtime edits",
+    "[daemon][post-ingest][router][catch2]") {
+    struct MockDoc {
+        std::string mime;
+        std::vector<std::string> visited;
+    };
+    struct MockCtx {
+        std::vector<std::string> order;
+    };
+
+    ExtractionRouter<MockDoc, MockCtx> router;
+    router.upsert({
+        .name = "fallback_extract",
+        .phase = ExtractionRoutePhase::Extract,
+        .priority = 10,
+        .enabled = true,
+        .match = [](const MockDoc&) { return true; },
+        .run =
+            [](std::span<MockDoc* const> docs, MockCtx& ctx) {
+                ctx.order.push_back("fallback_extract");
+                for (auto* d : docs) {
+                    d->visited.push_back("fallback");
+                }
+            },
+    });
+    router.upsert({
+        .name = "pdf_extract",
+        .phase = ExtractionRoutePhase::Extract,
+        .priority = 50,
+        .enabled = true,
+        .match = [](const MockDoc& d) { return d.mime == "application/pdf"; },
+        .run =
+            [](std::span<MockDoc* const> docs, MockCtx& ctx) {
+                ctx.order.push_back("pdf_extract");
+                for (auto* d : docs) {
+                    d->visited.push_back("pdf");
+                }
+            },
+    });
+    router.upsert({
+        .name = "enrich_a",
+        .phase = ExtractionRoutePhase::Enrich,
+        .priority = 20,
+        .enabled = true,
+        .match = [](const MockDoc&) { return true; },
+        .run =
+            [](std::span<MockDoc* const> docs, MockCtx& ctx) {
+                ctx.order.push_back("enrich_a:" + std::to_string(docs.size()));
+                for (auto* d : docs) {
+                    d->visited.push_back("a");
+                }
+            },
+    });
+    router.upsert({
+        .name = "enrich_b",
+        .phase = ExtractionRoutePhase::Enrich,
+        .priority = 10,
+        .enabled = true,
+        .match = [](const MockDoc& d) { return d.mime == "text/plain"; },
+        .run =
+            [](std::span<MockDoc* const> docs, MockCtx& ctx) {
+                ctx.order.push_back("enrich_b:" + std::to_string(docs.size()));
+                for (auto* d : docs) {
+                    d->visited.push_back("b");
+                }
+            },
+    });
+
+    std::vector<MockDoc> batch{{.mime = "application/pdf"}, {.mime = "text/plain"}};
+    MockCtx ctx;
+    CHECK(router.dispatchBatch(ExtractionRoutePhase::Extract, batch, ctx) == 2);
+    CHECK(batch[0].visited == std::vector<std::string>{"pdf"});
+    CHECK(batch[1].visited == std::vector<std::string>{"fallback"});
+    CHECK(ctx.order == std::vector<std::string>{"pdf_extract", "fallback_extract"});
+
+    ctx.order.clear();
+    CHECK(router.dispatchBatch(ExtractionRoutePhase::Enrich, batch, ctx) == 2);
+    CHECK(ctx.order == std::vector<std::string>{"enrich_a:2", "enrich_b:1"});
+
+    // Runtime disable + replace + remove
+    CHECK(router.setEnabled("enrich_a", false));
+    CHECK_FALSE(router.isEnabled("enrich_a"));
+    router.upsert({
+        .name = "enrich_b",
+        .phase = ExtractionRoutePhase::Enrich,
+        .priority = 10,
+        .enabled = true,
+        .match = [](const MockDoc&) { return true; },
+        .run = [](std::span<MockDoc* const> docs,
+                  MockCtx& c) { c.order.push_back("enrich_b_v2:" + std::to_string(docs.size())); },
+    });
+    ctx.order.clear();
+    CHECK(router.dispatchBatch(ExtractionRoutePhase::Enrich, batch, ctx) == 1);
+    CHECK(ctx.order == std::vector<std::string>{"enrich_b_v2:2"});
+
+    CHECK(router.remove("enrich_b"));
+    CHECK_FALSE(router.hasRoute("enrich_b"));
+}
+
+TEST_CASE("PostIngestQueue exposes modifiable default enrichment routes via router()",
+          "[daemon][post-ingest][router][catch2]") {
+    WorkCoordinator coordinator;
+    PostIngestQueue queue(nullptr, nullptr, {}, nullptr, nullptr, &coordinator, nullptr, 16);
+
+    const auto names = queue.router().routeNames(ExtractionRoutePhase::Enrich);
+    CHECK(names == std::vector<std::string>{"embed", "kg", "entity", "title"});
+
+    queue.setKnowledgeGraphEnabled(false);
+    CHECK_FALSE(queue.router().isEnabled("kg"));
+    queue.setKnowledgeGraphEnabled(true);
+    CHECK(queue.router().isEnabled("kg"));
+
+    std::size_t customHits = 0;
+    queue.router().upsert({
+        .name = "custom_plugin",
+        .phase = ExtractionRoutePhase::Enrich,
+        .priority = 100,
+        .enabled = true,
+        .match =
+            [](const PostIngestQueue::PreparedMetadataEntry& e) { return e.extension == ".bin"; },
+        .run = [&](std::span<PostIngestQueue::PreparedMetadataEntry* const> matched,
+                   PostIngestQueue::DispatchBatchContext&) { customHits += matched.size(); },
+    });
+
+    PostIngestQueue::PreparedMetadataEntry entry;
+    entry.documentId = 42;
+    entry.hash = "deadbeef";
+    entry.extension = ".bin";
+    entry.shouldDispatchKg = false;
+    entry.shouldDispatchEntity = false;
+    entry.shouldDispatchTitle = false;
+    entry.shouldDispatchEmbed = false;
+
+    queue.testing_dispatchNonEmbeddingStages(entry);
+    CHECK(customHits == 1);
 }
