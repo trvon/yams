@@ -2,12 +2,16 @@
 #include <yams/daemon/components/db_recovery.h>
 #include <yams/daemon/components/db_salvage.h>
 #include <yams/daemon/components/MetadataWriteFacade.h>
+#include <yams/daemon/components/PostIngestQueue.h>
+#include <yams/daemon/components/repair/repair_plan_builder.h>
 #include <yams/daemon/components/RepairService.h>
+#include <yams/daemon/components/RepairServiceHost.h>
 #include <yams/daemon/components/thread_pool_naming.h>
 #include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/daemon/resource/plugin_content_extractor_adapter.h>
 #include <yams/manifest/manifest_manager.h>
 #include <yams/metadata/document_metadata.h>
+#include <yams/metadata/knowledge_graph_store.h>
 
 #include <yams/compat/thread_stop_compat.h>
 #include <yams/compression/compression_header.h>
@@ -27,7 +31,6 @@
 #include <yams/detection/file_type_detector.h>
 #include <yams/extraction/content_extractor.h>
 #include <yams/extraction/extraction_util.h>
-#include <yams/metadata/document_metadata.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/path_tree_repair.h>
 #include <yams/metadata/query_helpers.h>
@@ -48,6 +51,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/thread_pool.hpp>
+#include <boost/asio/use_future.hpp>
 
 #include <sqlite3.h>
 #include <algorithm>
@@ -264,14 +268,15 @@ queueWithBackoff(std::shared_ptr<SpscQueue<JobT>> queue, JobT&& job,
                  boost::asio::steady_timer& timer, std::atomic<bool>& running,
                  const std::string& jobTypeName, size_t jobSize, int initialDelayMs = 50,
                  int maxDelayMs = 1000, std::function<bool()> shouldStop = {},
-                 std::function<void()> onQueueFull = {}) {
+                 std::function<void()> onQueueFull = {}, int maxRetries = -1) {
     const auto queueStart = std::chrono::steady_clock::now();
     uint64_t totalWaitMs = 0;
     int retries = 0;
     // try_push moves `job` only when it returns true.
     // NOLINTNEXTLINE(bugprone-use-after-move)
     while (!queue->try_push(std::forward<JobT>(job))) {
-        if (!running.load(std::memory_order_relaxed) || (shouldStop && shouldStop()))
+        if (!running.load(std::memory_order_relaxed) || (shouldStop && shouldStop()) ||
+            (maxRetries >= 0 && retries >= maxRetries))
             co_return false;
         if (retries == 0 && onQueueFull)
             onQueueFull();
@@ -342,6 +347,7 @@ RepairService::RepairService(RepairServiceContext ctx, StateComponent* state,
     : ctx_(ctx), state_(state), activeConnFn_(activeConnFn), cfg_(cfg),
       shutdownState_(std::make_shared<ShutdownState>()) {
     coordinator_ = ctx_.vectorIndexCoordinator;
+    registerDefaultOperations();
 }
 
 RepairService::~RepairService() {
@@ -462,16 +468,100 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
     });
 
     bool initialScanEnqueued = false;
-    bool vectorCleanupDone = false;
-    bool snapshotBackfillDone = false;
-    auto nextSnapshotBackfill = std::chrono::steady_clock::now();
-    auto nextRecoveryArtifactSweep = std::chrono::steady_clock::now();
     std::uint32_t deferTicks = 0;
     const std::uint32_t minDeferTicks = shutdownState->config.initialScanDeferTicks;
 
-    auto nextVectorVacuum = std::chrono::steady_clock::now() + cfg_.maintenanceDelay;
-    nextPathTreeRepair_ = std::chrono::steady_clock::now() + cfg_.maintenanceDelay;
-    auto nextSessionExpiry = std::chrono::steady_clock::now() + cfg_.maintenanceDelay;
+    const auto startNow = PeriodicMaintenanceScheduler::Clock::now();
+    nextPathTreeRepair_ = startNow + cfg_.maintenanceDelay;
+
+    PeriodicMaintenanceScheduler maintenance;
+    maintenance.add({
+        .name = "vector_cleanup",
+        .usesScanSlot = false,
+        .nextDue = startNow,
+        .enabled = [this]() { return maintenanceAllowed(); },
+        .run = [this]() -> PeriodicMaintenanceScheduler::RunOutcome {
+            performVectorCleanup();
+            return {std::nullopt, true}; // one-shot
+        },
+    });
+    maintenance.add({
+        .name = "legacy_snapshot_backfill",
+        .usesScanSlot = true,
+        .nextDue = startNow,
+        .enabled =
+            [this]() {
+                return maintenanceAllowed() &&
+                       ResourceGovernor::instance().getPressureLevel() <
+                           ResourcePressureLevel::Warning &&
+                       ResourceGovernor::instance().admitDeferrable(DeferrableWork::RepairScan);
+            },
+        .run = [this]() -> PeriodicMaintenanceScheduler::RunOutcome {
+            if (backfillLegacySnapshotKeysBatch()) {
+                return {std::nullopt, true}; // backfill complete
+            }
+            return {std::chrono::milliseconds{200}, true};
+        },
+    });
+    maintenance.add({
+        .name = "path_tree_repair",
+        .usesScanSlot = true,
+        .nextDue = startNow + cfg_.maintenanceDelay,
+        .enabled =
+            [this]() {
+                return cfg_.pathTreeRepairInterval.count() > 0 &&
+                       PeriodicMaintenanceScheduler::Clock::now() >= nextPathTreeRepair_;
+            },
+        .run = [this]() -> PeriodicMaintenanceScheduler::RunOutcome {
+            const bool ran = runPathTreeRepairBatch().has_value();
+            if (!ran) {
+                return {std::chrono::milliseconds{0}, false};
+            }
+            const auto now = PeriodicMaintenanceScheduler::Clock::now();
+            const auto delay = (nextPathTreeRepair_ > now)
+                                   ? (nextPathTreeRepair_ - now)
+                                   : PeriodicMaintenanceScheduler::Duration{0};
+            return {delay, true};
+        },
+    });
+    maintenance.add({
+        .name = "recovery_artifacts",
+        .usesScanSlot = false,
+        .nextDue = startNow,
+        .enabled = [this]() { return maintenanceAllowed(); },
+        .run = [this, shutdownState]() -> PeriodicMaintenanceScheduler::RunOutcome {
+            (void)runRecoveryArtifactMaintenance();
+            return {shutdownState->config.recoveryArtifactSweepInterval, true};
+        },
+    });
+    maintenance.add({
+        .name = "vector_vacuum",
+        .usesScanSlot = true,
+        .nextDue = startNow + cfg_.maintenanceDelay,
+        .enabled =
+            [this]() {
+                return cfg_.vectorVacuumInterval.count() > 0 &&
+                       vectorVacuumAdmitted(collectVectorVacuumSignals());
+            },
+        .run = [this]() -> PeriodicMaintenanceScheduler::RunOutcome {
+            const auto outcome = runVectorVacuumMaintenance();
+            const bool yielded = outcome && (outcome->status == SqliteVacuumStatus::Busy ||
+                                             outcome->status == SqliteVacuumStatus::Interrupted);
+            return {yielded ? PeriodicMaintenanceScheduler::Duration(cfg_.maintenanceDelay)
+                            : PeriodicMaintenanceScheduler::Duration(cfg_.vectorVacuumInterval),
+                    true};
+        },
+    });
+    maintenance.add({
+        .name = "session_expiry",
+        .usesScanSlot = false,
+        .nextDue = startNow + cfg_.maintenanceDelay,
+        .enabled = [this]() { return cfg_.sessionExpiry.count() > 0 && maintenanceAllowed(); },
+        .run = [this]() -> PeriodicMaintenanceScheduler::RunOutcome {
+            (void)runSessionExpiryMaintenance();
+            return {std::chrono::hours{24}, true};
+        },
+    });
 
     while (running_.load(std::memory_order_relaxed) &&
            shutdownState_->running.load(std::memory_order_acquire)) {
@@ -497,61 +587,9 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
             co_await timer.async_wait(boost::asio::use_awaitable);
         }
 
-        if (!vectorCleanupDone && maintenanceAllowed()) {
-            performVectorCleanup();
-            vectorCleanupDone = true;
-        }
-
-        // Legacy snapshot history backfill (migration 42): small batches, paused between,
-        // and only while the daemon is not under resource pressure.
-        // RepairScan-class work (backfill, path-tree repair, VACUUM, startup scan) runs at most
-        // one job per tick, so their DB writes never stack up in one iteration.
-        bool repairScanWorkThisTick = false;
-        if (!snapshotBackfillDone && std::chrono::steady_clock::now() >= nextSnapshotBackfill &&
-            maintenanceAllowed() &&
-            ResourceGovernor::instance().getPressureLevel() < ResourcePressureLevel::Warning &&
-            ResourceGovernor::instance().admitDeferrable(DeferrableWork::RepairScan)) {
-            snapshotBackfillDone = backfillLegacySnapshotKeysBatch();
-            nextSnapshotBackfill = std::chrono::steady_clock::now() + 200ms;
-            repairScanWorkThisTick = true;
-        }
-
-        // Path-tree repair: documents whose path-tree upsert was lost get their nodes back.
-        // One bounded batch per tick, resumed from a cursor; idle until the next interval once
-        // a pass completes. runPathTreeRepairBatch checks admission and reschedules itself.
-        if (!repairScanWorkThisTick && cfg_.pathTreeRepairInterval.count() > 0 &&
-            std::chrono::steady_clock::now() >= nextPathTreeRepair_) {
-            repairScanWorkThisTick = runPathTreeRepairBatch().has_value();
-        }
-
-        // Retention cleanup of crash-recovery leftovers (corrupt DB copies, ...): owned here
-        // rather than by startup so it runs only when the daemon is idle and never races
-        // recovery itself.
-        if (std::chrono::steady_clock::now() >= nextRecoveryArtifactSweep && maintenanceAllowed()) {
-            (void)runRecoveryArtifactMaintenance();
-            nextRecoveryArtifactSweep = std::chrono::steady_clock::now() +
-                                        shutdownState->config.recoveryArtifactSweepInterval;
-        }
-
-        // vectors.db VACUUM: rare, idle-only, and yields to any writer that shows up.
-        if (!repairScanWorkThisTick && cfg_.vectorVacuumInterval.count() > 0 &&
-            std::chrono::steady_clock::now() >= nextVectorVacuum &&
-            vectorVacuumAdmitted(collectVectorVacuumSignals())) {
-            const auto outcome = runVectorVacuumMaintenance();
-            const bool yielded = outcome && (outcome->status == SqliteVacuumStatus::Busy ||
-                                             outcome->status == SqliteVacuumStatus::Interrupted);
-            using Wait = std::chrono::steady_clock::duration;
-            nextVectorVacuum =
-                std::chrono::steady_clock::now() +
-                (yielded ? Wait(cfg_.maintenanceDelay) : Wait(cfg_.vectorVacuumInterval));
-        }
-
-        // Session store expiry: a directory scan once a day, only while no client is connected.
-        if (cfg_.sessionExpiry.count() > 0 &&
-            std::chrono::steady_clock::now() >= nextSessionExpiry && maintenanceAllowed()) {
-            (void)runSessionExpiryMaintenance();
-            nextSessionExpiry = std::chrono::steady_clock::now() + std::chrono::hours(24);
-        }
+        // Run due periodic/one-shot maintenance tasks; at most one RepairScan-class task per tick.
+        const bool repairScanWorkThisTick =
+            maintenance.runDue(PeriodicMaintenanceScheduler::Clock::now());
 
         // Deferred initial scan
         bool queueEmpty = false;
@@ -1761,102 +1799,96 @@ RepairResponse RepairService::RepairRun::finish() {
     return std::move(response_);
 }
 
-std::vector<RepairService::OnDemandRepairOperation>
-RepairService::buildRepairPlan(const RepairRequest& request) {
-    std::vector<OnDemandRepairOperation> operations;
-    operations.reserve(13);
-    auto include = [&](bool enabled, OnDemandRepairOperation operation) {
-        if (enabled) {
-            operations.push_back(operation);
-        }
+void RepairService::registerDefaultOperations() {
+    auto add = [&](std::string name, int priority, OperationRegistry::MatchFn matches,
+                   OperationRegistry::SyncRunFn run,
+                   OperationRegistry::AsyncRunFn runAsync = nullptr) {
+        operationRegistry_.upsert(OperationRegistry::Entry{
+            .name = std::move(name),
+            .priority = priority,
+            .enabled = true,
+            .matches = std::move(matches),
+            .run = std::move(run),
+            .runAsync = std::move(runAsync),
+        });
     };
-    include(request.repairStuckDocs || request.repairAll, OnDemandRepairOperation::StuckDocuments);
-    include(request.repairOrphans || request.repairAll, OnDemandRepairOperation::Orphans);
-    include(request.repairMime || request.repairAll, OnDemandRepairOperation::Mime);
-    include(request.repairDownloads || request.repairAll, OnDemandRepairOperation::Downloads);
-    include(request.repairPathTree || request.repairAll, OnDemandRepairOperation::PathTree);
-    include(request.repairDedupe || request.repairAll, OnDemandRepairOperation::Dedupe);
-    include(request.repairChunks || request.repairAll, OnDemandRepairOperation::Chunks);
-    include(request.repairBlockRefs || request.repairAll, OnDemandRepairOperation::BlockReferences);
-    include(request.repairGraph || request.repairAll, OnDemandRepairOperation::Graph);
-    include(request.repairFts5 || request.repairAll, OnDemandRepairOperation::Fts5);
-    include(request.repairEmbeddings || request.repairAll, OnDemandRepairOperation::Embeddings);
-    include(request.repairTopology, OnDemandRepairOperation::Topology);
-    include(request.optimizeDb || request.repairAll, OnDemandRepairOperation::Optimize);
-    return operations;
-}
 
-std::string_view RepairService::repairOperationName(OnDemandRepairOperation operation) noexcept {
-    switch (operation) {
-        case OnDemandRepairOperation::StuckDocuments:
-            return "stuck_docs";
-        case OnDemandRepairOperation::Orphans:
-            return "orphans";
-        case OnDemandRepairOperation::Mime:
-            return "mime";
-        case OnDemandRepairOperation::Downloads:
-            return "downloads";
-        case OnDemandRepairOperation::PathTree:
-            return "path_tree";
-        case OnDemandRepairOperation::Dedupe:
-            return "dedupe";
-        case OnDemandRepairOperation::Chunks:
-            return "chunks";
-        case OnDemandRepairOperation::BlockReferences:
-            return "block_refs";
-        case OnDemandRepairOperation::Graph:
-            return "graph";
-        case OnDemandRepairOperation::Fts5:
-            return "fts5";
-        case OnDemandRepairOperation::Embeddings:
-            return "embeddings";
-        case OnDemandRepairOperation::Topology:
-            return "topology";
-        case OnDemandRepairOperation::Optimize:
-            return "optimize";
-    }
-    return "unknown";
-}
-
-RepairOperationResult RepairService::runRepairOperation(OnDemandRepairOperation operation,
-                                                        const RepairRequest& request,
-                                                        const ProgressFn& progress,
-                                                        std::atomic<bool>* cancelRequested) {
-    switch (operation) {
-        case OnDemandRepairOperation::StuckDocuments:
-            return recoverStuckDocuments(request, progress);
-        case OnDemandRepairOperation::Orphans:
-            return cleanOrphanedMetadata(request.dryRun, request.verbose, request.removeCorrupt,
-                                         progress);
-        case OnDemandRepairOperation::Mime:
-            return repairMimeTypes(request.dryRun, request.verbose, progress);
-        case OnDemandRepairOperation::Downloads:
-            return repairDownloads(request.dryRun, request.verbose, progress);
-        case OnDemandRepairOperation::PathTree:
-            return rebuildPathTree(request.dryRun, progress, cancelRequested);
-        case OnDemandRepairOperation::Dedupe:
-            return applySemanticDedupe(request, progress);
-        case OnDemandRepairOperation::Chunks:
-            return cleanOrphanedChunks(request.dryRun, request.verbose, progress);
-        case OnDemandRepairOperation::BlockReferences:
-            return repairBlockReferences(request.dryRun, request.verbose, progress,
-                                         cancelRequested);
-        case OnDemandRepairOperation::Graph:
-            return repairKnowledgeGraph(request, progress, cancelRequested);
-        case OnDemandRepairOperation::Fts5:
-            return rebuildFts5Index(request, progress, cancelRequested);
-        case OnDemandRepairOperation::Embeddings:
-            return generateMissingEmbeddings(request, progress, cancelRequested);
-        case OnDemandRepairOperation::Topology:
-            return rebuildTopologyArtifacts(request, progress);
-        case OnDemandRepairOperation::Optimize:
-            return optimizeDatabase(request.dryRun, request.verbose, progress, cancelRequested);
-    }
-    RepairOperationResult result;
-    result.operation = "unknown";
-    result.failed = 1;
-    result.message = "Unknown repair operation";
-    return result;
+    add(
+        "stuck_docs", 130, [](const RepairRequest& r) { return r.repairStuckDocs || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return recoverStuckDocuments(ctx.request, ctx.progress);
+        },
+        [this](RepairOperationContext& ctx) -> boost::asio::awaitable<RepairOperationResult> {
+            co_return co_await recoverStuckDocumentsAsync(ctx.request, ctx.progress,
+                                                          ctx.cancelRequested);
+        });
+    add(
+        "orphans", 120, [](const RepairRequest& r) { return r.repairOrphans || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return cleanOrphanedMetadata(ctx.request.dryRun, ctx.request.verbose,
+                                         ctx.request.removeCorrupt, ctx.progress);
+        });
+    add(
+        "mime", 110, [](const RepairRequest& r) { return r.repairMime || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return repairMimeTypes(ctx.request.dryRun, ctx.request.verbose, ctx.progress);
+        });
+    add(
+        "downloads", 100, [](const RepairRequest& r) { return r.repairDownloads || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return repairDownloads(ctx.request.dryRun, ctx.request.verbose, ctx.progress);
+        });
+    add(
+        "path_tree", 90, [](const RepairRequest& r) { return r.repairPathTree || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return rebuildPathTree(ctx.request.dryRun, ctx.progress, ctx.cancelRequested);
+        });
+    add(
+        "dedupe", 80, [](const RepairRequest& r) { return r.repairDedupe || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return applySemanticDedupe(ctx.request, ctx.progress);
+        });
+    add(
+        "chunks", 70, [](const RepairRequest& r) { return r.repairChunks || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return cleanOrphanedChunks(ctx.request.dryRun, ctx.request.verbose, ctx.progress);
+        });
+    add(
+        "block_refs", 60, [](const RepairRequest& r) { return r.repairBlockRefs || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return repairBlockReferences(ctx.request.dryRun, ctx.request.verbose, ctx.progress,
+                                         ctx.cancelRequested);
+        });
+    add(
+        "graph", 50, [](const RepairRequest& r) { return r.repairGraph || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return repairKnowledgeGraph(ctx.request, ctx.progress, ctx.cancelRequested);
+        });
+    add(
+        "fts5", 40, [](const RepairRequest& r) { return r.repairFts5 || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return rebuildFts5Index(ctx.request, ctx.progress, ctx.cancelRequested);
+        });
+    add(
+        "embeddings", 30, [](const RepairRequest& r) { return r.repairEmbeddings || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return generateMissingEmbeddings(ctx.request, ctx.progress, ctx.cancelRequested);
+        },
+        [this](RepairOperationContext& ctx) -> boost::asio::awaitable<RepairOperationResult> {
+            co_return co_await generateMissingEmbeddingsAsync(ctx.request, ctx.progress,
+                                                              ctx.cancelRequested);
+        });
+    add(
+        "topology", 20, [](const RepairRequest& r) { return r.repairTopology; },
+        [this](RepairOperationContext& ctx) {
+            return rebuildTopologyArtifacts(ctx.request, ctx.progress);
+        });
+    add(
+        "optimize", 10, [](const RepairRequest& r) { return r.optimizeDb || r.repairAll; },
+        [this](RepairOperationContext& ctx) {
+            return optimizeDatabase(ctx.request.dryRun, ctx.request.verbose, ctx.progress,
+                                    ctx.cancelRequested);
+        });
 }
 
 RepairResponse RepairService::executeRepair(const RepairRequest& request, ProgressFn progress,
@@ -1871,13 +1903,13 @@ RepairResponse RepairService::executeRepair(const RepairRequest& request, Progre
     }
 
     RepairRun run(*this, std::move(progress), cancelRequested);
-    for (const auto operation : buildRepairPlan(request)) {
-        const auto name = repairOperationName(operation);
-        if (!run.begin(name)) {
+    RepairOperationContext ctx{request, run.progress(), cancelRequested};
+    for (const auto& entry : operationRegistry_.plan(request)) {
+        if (!run.begin(entry->name)) {
             break;
         }
-        auto result = runRepairOperation(operation, request, run.progress(), cancelRequested);
-        if (!run.complete(name, std::move(result))) {
+        auto result = entry->run(ctx);
+        if (!run.complete(entry->name, std::move(result))) {
             break;
         }
     }
@@ -1897,23 +1929,18 @@ RepairService::executeRepairAsync(const RepairRequest& request, ProgressFn progr
     }
 
     RepairRun run(*this, std::move(progress), cancelRequested);
-    for (const auto operation : buildRepairPlan(request)) {
-        const auto name = repairOperationName(operation);
-        if (!run.begin(name)) {
+    RepairOperationContext ctx{request, run.progress(), cancelRequested};
+    for (const auto& entry : operationRegistry_.plan(request)) {
+        if (!run.begin(entry->name)) {
             break;
         }
-
         RepairOperationResult result;
-        if (!request.foreground && operation == OnDemandRepairOperation::StuckDocuments) {
-            result = co_await recoverStuckDocumentsAsync(request, run.progress(), cancelRequested);
-        } else if (!request.foreground && operation == OnDemandRepairOperation::Embeddings) {
-            result =
-                co_await generateMissingEmbeddingsAsync(request, run.progress(), cancelRequested);
+        if (!request.foreground && entry->runAsync) {
+            result = co_await entry->runAsync(ctx);
         } else {
-            result = runRepairOperation(operation, request, run.progress(), cancelRequested);
+            result = entry->run(ctx);
         }
-
-        if (!run.complete(name, std::move(result))) {
+        if (!run.complete(entry->name, std::move(result))) {
             break;
         }
     }
@@ -2009,7 +2036,7 @@ RepairService::detectStuckDocuments(int32_t maxRetries) {
 
 boost::asio::awaitable<RepairOperationResult>
 RepairService::recoverStuckDocumentsAsync(const RepairRequest& req, const ProgressFn& progress,
-                                          std::atomic<bool>* cancelRequested) {
+                                          std::atomic<bool>* cancelRequested, int maxQueueRetries) {
     RepairOperationResult result;
     result.operation = "stuck_docs";
 
@@ -2098,7 +2125,7 @@ RepairService::recoverStuckDocumentsAsync(const RepairRequest& req, const Progre
         const bool pushed =
             co_await queueWithBackoff(postIngestChannel, std::move(task), timer,
                                       shutdownState_ ? shutdownState_->running : running_, jobLabel,
-                                      1, 500, 500, isCanceled, notifyQueueFull);
+                                      1, 500, 500, isCanceled, notifyQueueFull, maxQueueRetries);
         if (pushed) {
             TuningManager::notifyWakeup();
             ++result.succeeded;
@@ -2136,115 +2163,12 @@ RepairService::recoverStuckDocumentsAsync(const RepairRequest& req, const Progre
 
 RepairOperationResult RepairService::recoverStuckDocuments(const RepairRequest& req,
                                                            const ProgressFn& progress) {
-    RepairOperationResult result;
-    result.operation = "stuck_docs";
-
-    auto meta = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr;
-    if (!meta) {
-        result.failed = 1;
-        result.message = "Metadata repository not available";
-        return result;
-    }
-
-    auto* wc = ctx_.getWriteCoordinator ? ctx_.getWriteCoordinator() : nullptr;
-    MetadataWriteFacade metaFacade(wc, meta.get());
-
-    auto stuckDocs = detectStuckDocuments(req.maxRetries);
-    result.processed = stuckDocs.size();
-
-    if (stuckDocs.empty()) {
-        result.message = "No stuck documents found";
-        return result;
-    }
-
-    spdlog::info("RepairService: found {} stuck documents", stuckDocs.size());
-
-    if (req.dryRun) {
-        result.message = "Would recover " + std::to_string(stuckDocs.size()) + " stuck documents";
-        result.skipped = stuckDocs.size();
-        return result;
-    }
-
-    // Re-enqueue stuck documents for re-extraction via a high-priority PostIngestQueue channel.
-    // Use back-pressure retries with drain polling to avoid channel overflow and silent doc loss.
-    const std::size_t rpcCapacity = static_cast<std::size_t>(TuneAdvisor::postIngestRpcQueueMax());
-    const bool useRpcChannel = (rpcCapacity > 0);
-    auto postIngestChannel =
-        InternalEventBus::instance().get_or_create_channel<InternalEventBus::PostIngestTask>(
-            useRpcChannel ? "post_ingest_rpc" : "post_ingest",
-            useRpcChannel ? rpcCapacity : std::size_t(4096));
-
-    constexpr int kMaxRetryRounds = 20; // 20 rounds × 500ms = 10s max wait per document
-    constexpr auto kDrainPollInterval = std::chrono::milliseconds(500);
-
-    for (size_t i = 0; i < stuckDocs.size(); ++i) {
-        const auto& s = stuckDocs[i];
-
-        // Reset status before enqueuing so a fast PostIngest worker cannot race ahead and have
-        // its ExtractionStatus::Success overwritten back to Pending.
-        {
-            auto docRes = meta->getDocument(s.docId);
-            if (docRes && docRes.value().has_value()) {
-                // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-                auto doc = docRes.value().value();
-                doc.repairAttempts = s.repairAttempts + 1;
-                doc.repairAttemptedAt = std::chrono::time_point_cast<std::chrono::seconds>(
-                    std::chrono::system_clock::now());
-                metadata::MetadataOpScope opScope("repair_attempt_update");
-                (void)meta->updateDocument(doc);
-            }
-            metaFacade.updateExtractionStatus(s.docId, false, metadata::ExtractionStatus::Pending,
-                                              "RepairService: recovery attempt");
-            metaFacade.flush();
-            submitRepairStatusUpdate(ctx_, meta, std::vector<std::string>{s.hash},
-                                     metadata::RepairStatus::Pending,
-                                     "RepairService::repairAttempt/reset");
-        }
-
-        // Re-enqueue for extraction
-        InternalEventBus::PostIngestTask task;
-        task.hash = s.hash;
-        task.mime = ""; // will be re-detected
-
-        // Attempt the push with back-pressure retries
-        bool pushed = postIngestChannel->try_push(task);
-        if (!pushed) {
-            // Channel full — wait for consumer to drain, then retry
-            for (int retry = 0; retry < kMaxRetryRounds && !pushed; ++retry) {
-                std::this_thread::sleep_for(kDrainPollInterval);
-                pushed = postIngestChannel->try_push(task);
-            }
-        }
-
-        if (pushed) {
-            TuningManager::notifyWakeup();
-            ++result.succeeded;
-        } else {
-            ++result.failed;
-            spdlog::warn("RepairService: PostIngest channel full after retries, could not "
-                         "re-enqueue {} (consider increasing YAMS_POST_INGEST_RPC_QUEUE_MAX)",
-                         s.hash.substr(0, 12));
-        }
-
-        if (progress && (i + 1) % 10 == 0) {
-            RepairEvent ev;
-            ev.phase = "repairing";
-            ev.operation = "stuck_docs";
-            ev.processed = i + 1;
-            ev.total = stuckDocs.size();
-            ev.succeeded = result.succeeded;
-            ev.failed = result.failed;
-            progress(ev);
-        }
-    }
-
-    result.message = "Recovered " + std::to_string(result.succeeded) + " stuck documents";
-    if (result.failed > 0) {
-        result.message += " (" + std::to_string(result.failed) +
-                          " could not be enqueued — re-run repair to retry)";
-    }
-    metaFacade.flush();
-    return result;
+    boost::asio::io_context io;
+    auto fut = boost::asio::co_spawn(
+        io, recoverStuckDocumentsAsync(req, progress, nullptr, /*maxQueueRetries=*/20),
+        boost::asio::use_future);
+    io.run();
+    return fut.get();
 }
 
 // ============================================================================
@@ -3895,22 +3819,47 @@ std::optional<std::string> embeddingProviderUnavailable(const RepairServiceConte
     spdlog::warn("RepairService: {}", message);
     return message;
 }
-} // namespace
 
-boost::asio::awaitable<RepairOperationResult>
-RepairService::generateMissingEmbeddingsAsync(const RepairRequest& req, const ProgressFn& progress,
-                                              std::atomic<bool>* cancelRequested) {
+struct PreparedEmbeddingRepair {
     RepairOperationResult result;
-    result.operation = "embeddings";
+    std::shared_ptr<metadata::IMetadataRepository> meta;
+    std::vector<std::string> hashes;
+    std::string modelName;
+    bool ready{false};
+};
 
-    auto isCanceled = [&]() {
-        return cancelRequested && cancelRequested->load(std::memory_order_relaxed);
+std::string resolveEmbeddingRepairModelName(const RepairServiceContext& ctx,
+                                            const std::string& requestedModel) {
+    std::string modelName = requestedModel;
+    auto tryResolve = [&](const char* label, const std::function<std::string()>& fn) {
+        if (!modelName.empty() || !fn) {
+            return;
+        }
+        try {
+            modelName = fn();
+        } catch (const std::exception& e) {
+            spdlog::debug("RepairService: {} failed: {}", label, e.what());
+        } catch (...) {
+            spdlog::debug("RepairService: {} failed", label);
+        }
     };
+    tryResolve("resolvePreferredModel", ctx.resolvePreferredModel);
+    tryResolve("getEmbeddingModelName", ctx.getEmbeddingModelName);
+    return modelName;
+}
 
-    auto meta = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr;
-    if (!meta) {
-        result.message = "Metadata not available";
-        co_return result;
+PreparedEmbeddingRepair prepareEmbeddingRepairCandidates(const RepairServiceContext& ctx,
+                                                         const RepairRequest& req,
+                                                         const RepairService::ProgressFn& progress,
+                                                         const std::function<bool()>& isCanceled,
+                                                         const char* logTag) {
+    PreparedEmbeddingRepair prepared;
+    prepared.result.operation = "embeddings";
+
+    prepared.meta = ctx.getMetadataRepo ? ctx.getMetadataRepo() : nullptr;
+    if (!prepared.meta) {
+        prepared.result.message = "Metadata not available";
+        return prepared;
     }
 
     if (progress) {
@@ -3922,74 +3871,84 @@ RepairService::generateMissingEmbeddingsAsync(const RepairRequest& req, const Pr
     }
 
     auto candidateScanResult =
-        repair::selectEmbeddingRepairCandidates(*meta, req.includeMime, req.force);
+        yams::repair::selectEmbeddingRepairCandidates(*prepared.meta, req.includeMime, req.force);
     if (!candidateScanResult) {
-        result.message = "Failed to query";
-        co_return result;
+        prepared.result.message = "Failed to query";
+        return prepared;
     }
     auto candidateScan = std::move(candidateScanResult.value());
-    const auto& hashes = candidateScan.documentHashes;
+    prepared.hashes = std::move(candidateScan.documentHashes);
 
-    spdlog::info("RepairService::generateMissingEmbeddingsAsync candidates: scanned={} eligible={} "
+    spdlog::info("RepairService::{} candidates: scanned={} eligible={} "
                  "eligible_by_mime={} eligible_by_extracted_text={} excluded_samples=[{}] "
                  "force={} missing_only_query={}",
-                 candidateScan.documentsScanned, hashes.size(), candidateScan.eligibleByMime,
-                 candidateScan.eligibleByExtractedText, candidateScan.excludedSamples.size(),
-                 req.force ? 1 : 0, req.force ? 0 : 1);
+                 logTag, candidateScan.documentsScanned, prepared.hashes.size(),
+                 candidateScan.eligibleByMime, candidateScan.eligibleByExtractedText,
+                 candidateScan.excludedSamples.size(), req.force ? 1 : 0, req.force ? 0 : 1);
 
     if (progress) {
         RepairEvent ev;
         ev.phase = "repairing";
         ev.operation = "embeddings";
-        ev.total = hashes.size();
-        ev.message =
-            "Found " + std::to_string(hashes.size()) + " eligible documents missing embeddings";
+        ev.total = prepared.hashes.size();
+        ev.message = "Found " + std::to_string(prepared.hashes.size()) +
+                     " eligible documents missing embeddings";
         progress(ev);
     }
 
-    result.processed = hashes.size();
-    result.skipped = 0;
+    prepared.result.processed = prepared.hashes.size();
+    prepared.result.skipped = 0;
 
-    if (hashes.empty()) {
-        result.message = "No eligible documents";
-        co_return result;
+    if (prepared.hashes.empty()) {
+        prepared.result.message = "No eligible documents";
+        return prepared;
     }
 
     if (req.dryRun) {
-        result.skipped += hashes.size();
-        result.message = "Would generate embeddings for " + std::to_string(hashes.size()) + " docs";
-        co_return result;
+        prepared.result.skipped += prepared.hashes.size();
+        prepared.result.message =
+            "Would generate embeddings for " + std::to_string(prepared.hashes.size()) + " docs";
+        return prepared;
     }
 
-    std::string modelName = req.embeddingModel;
-    if (modelName.empty() && ctx_.resolvePreferredModel) {
-        try {
-            modelName = ctx_.resolvePreferredModel();
-        } catch (const std::exception& e) {
-            spdlog::debug("RepairService: resolvePreferredModel failed: {}", e.what());
-        } catch (...) {
-            spdlog::debug("RepairService: resolvePreferredModel failed");
-        }
+    prepared.modelName = resolveEmbeddingRepairModelName(ctx, req.embeddingModel);
+    if (req.foreground && prepared.modelName.empty()) {
+        prepared.result.failed = prepared.hashes.size();
+        prepared.result.message = "No embedding model configured";
+        return prepared;
     }
-    if (modelName.empty() && ctx_.getEmbeddingModelName) {
-        try {
-            modelName = ctx_.getEmbeddingModelName();
-        } catch (const std::exception& e) {
-            spdlog::debug("RepairService: getEmbeddingModelName failed: {}", e.what());
-        } catch (...) {
-            spdlog::debug("RepairService: getEmbeddingModelName failed");
-        }
-    }
-    if (auto unavailable = embeddingProviderUnavailable(ctx_, hashes.size())) {
-        result.failed = hashes.size();
-        result.message = std::move(*unavailable);
-        co_return result;
+    if (auto unavailable = embeddingProviderUnavailable(ctx, prepared.hashes.size())) {
+        prepared.result.failed = prepared.hashes.size();
+        prepared.result.message = std::move(*unavailable);
+        return prepared;
     }
     if (isCanceled()) {
-        result.failed = hashes.size();
-        result.message = "Repair canceled";
-        co_return result;
+        prepared.result.failed = prepared.hashes.size();
+        prepared.result.message = "Repair canceled";
+        return prepared;
     }
+
+    prepared.ready = true;
+    return prepared;
+}
+} // namespace
+
+boost::asio::awaitable<RepairOperationResult>
+RepairService::generateMissingEmbeddingsAsync(const RepairRequest& req, const ProgressFn& progress,
+                                              std::atomic<bool>* cancelRequested) {
+    auto isCanceled = [&]() {
+        return cancelRequested && cancelRequested->load(std::memory_order_relaxed);
+    };
+
+    auto prepared = prepareEmbeddingRepairCandidates(ctx_, req, progress, isCanceled,
+                                                     "generateMissingEmbeddingsAsync");
+    if (!prepared.ready) {
+        co_return prepared.result;
+    }
+    auto& result = prepared.result;
+    auto& meta = prepared.meta;
+    const auto& hashes = prepared.hashes;
+    const auto& modelName = prepared.modelName;
 
     const uint32_t embedCap = TuneAdvisor::embedJobChannelCapacity();
     auto embedQ = InternalEventBus::instance().get_or_create_channel<InternalEventBus::EmbedJob>(
@@ -4068,123 +4027,39 @@ RepairService::generateMissingEmbeddingsAsync(const RepairRequest& req, const Pr
 RepairOperationResult RepairService::generateMissingEmbeddings(const RepairRequest& req,
                                                                const ProgressFn& progress,
                                                                std::atomic<bool>* cancelRequested) {
-    RepairOperationResult result;
-    result.operation = "embeddings";
+    if (!req.foreground) {
+        boost::asio::io_context io;
+        auto fut = boost::asio::co_spawn(
+            io, generateMissingEmbeddingsAsync(req, progress, cancelRequested),
+            boost::asio::use_future);
+        io.run();
+        return fut.get();
+    }
 
     auto isCanceled = [&]() {
         return cancelRequested && cancelRequested->load(std::memory_order_relaxed);
     };
 
-    auto meta = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr;
-    if (!meta) {
-        result.message = "Metadata not available";
-        return result;
+    auto prepared = prepareEmbeddingRepairCandidates(ctx_, req, progress, isCanceled,
+                                                     "generateMissingEmbeddings");
+    if (!prepared.ready) {
+        return prepared.result;
     }
-
-    if (progress) {
-        RepairEvent ev;
-        ev.phase = "repairing";
-        ev.operation = "embeddings";
-        ev.message = "Scanning metadata candidates for missing embeddings";
-        progress(ev);
-    }
-
-    auto candidateScanResult =
-        repair::selectEmbeddingRepairCandidates(*meta, req.includeMime, req.force);
-    if (!candidateScanResult) {
-        result.message = "Failed to query";
-        return result;
-    }
-    auto candidateScan = std::move(candidateScanResult.value());
-    const auto& hashes = candidateScan.documentHashes;
-
-    spdlog::info("RepairService::generateMissingEmbeddings candidates: scanned={} eligible={} "
-                 "eligible_by_mime={} eligible_by_extracted_text={} excluded_samples=[{}] "
-                 "force={} missing_only_query={}",
-                 candidateScan.documentsScanned, hashes.size(), candidateScan.eligibleByMime,
-                 candidateScan.eligibleByExtractedText, candidateScan.excludedSamples.size(),
-                 req.force ? 1 : 0, req.force ? 0 : 1);
-
-    if (progress) {
-        RepairEvent ev;
-        ev.phase = "repairing";
-        ev.operation = "embeddings";
-        ev.total = hashes.size();
-        ev.message =
-            "Found " + std::to_string(hashes.size()) + " eligible documents missing embeddings";
-        progress(ev);
-    }
-
-    size_t skippedExisting = 0;
-
-    result.processed = hashes.size() + skippedExisting;
-    result.skipped = skippedExisting;
-
-    if (hashes.empty()) {
-        if (skippedExisting > 0) {
-            result.message = "All " + std::to_string(skippedExisting) +
-                             " eligible documents already have embeddings";
-        } else {
-            result.message = "No eligible documents";
-        }
-        return result;
-    }
-
-    if (req.dryRun) {
-        result.skipped += hashes.size();
-        result.message = "Would generate embeddings for " + std::to_string(hashes.size()) + " docs";
-        if (skippedExisting > 0) {
-            result.message +=
-                " (" + std::to_string(skippedExisting) + " already embedded, skipped)";
-        }
-        return result;
-    }
-
-    std::string modelName = req.embeddingModel;
-    if (modelName.empty() && ctx_.resolvePreferredModel) {
-        try {
-            modelName = ctx_.resolvePreferredModel();
-        } catch (const std::exception& e) {
-            spdlog::debug("RepairService: resolvePreferredModel failed: {}", e.what());
-        } catch (...) {
-            spdlog::debug("RepairService: resolvePreferredModel failed");
-        }
-    }
-    if (modelName.empty() && ctx_.getEmbeddingModelName) {
-        try {
-            modelName = ctx_.getEmbeddingModelName();
-        } catch (const std::exception& e) {
-            spdlog::debug("RepairService: getEmbeddingModelName failed: {}", e.what());
-        } catch (...) {
-            spdlog::debug("RepairService: getEmbeddingModelName failed");
-        }
-    }
-    if (req.foreground && modelName.empty()) {
-        result.failed = hashes.size();
-        result.message = "No embedding model configured";
-        return result;
-    }
-    if (auto unavailable = embeddingProviderUnavailable(ctx_, hashes.size())) {
-        result.failed = hashes.size();
-        result.message = std::move(*unavailable);
-        return result;
-    }
-    if (isCanceled()) {
-        result.failed = hashes.size();
-        result.message = "Repair canceled";
-        return result;
-    }
+    auto& result = prepared.result;
+    auto& meta = prepared.meta;
+    const auto& hashes = prepared.hashes;
+    const auto& modelName = prepared.modelName;
 
     const uint32_t embedCap = TuneAdvisor::embedJobChannelCapacity();
     auto embedQ = InternalEventBus::instance().get_or_create_channel<InternalEventBus::EmbedJob>(
         "embed_jobs", embedCap);
 
     const std::size_t batchSize = std::max<std::size_t>(1u, cfg_.maxBatch);
-    const std::size_t totalDocs = hashes.size() + skippedExisting;
+    const std::size_t totalDocs = hashes.size();
     const std::size_t totalBatches = (hashes.size() + batchSize - 1) / batchSize;
     std::size_t completedDocs = 0;
     std::size_t failedDocs = 0;
-    std::size_t skippedDocs = skippedExisting;
+    std::size_t skippedDocs = 0;
 
     for (std::size_t i = 0; i < hashes.size(); i += batchSize) {
         if (isCanceled()) {
@@ -4201,13 +4076,10 @@ RepairOperationResult RepairService::generateMissingEmbeddings(const RepairReque
         submitRepairStatusUpdate(ctx_, meta, batch, metadata::RepairStatus::Processing,
                                  "RepairService::executeBatchMonitored/processing");
 
-        std::shared_ptr<InternalEventBus::EmbedJobMonitor> monitor;
-        if (req.foreground) {
-            monitor = std::make_shared<InternalEventBus::EmbedJobMonitor>();
-            monitor->totalDocs = batch.size();
-            monitor->phase = "queued";
-            monitor->detail = "queued daemon embed batch";
-        }
+        auto monitor = std::make_shared<InternalEventBus::EmbedJobMonitor>();
+        monitor->totalDocs = batch.size();
+        monitor->phase = "queued";
+        monitor->detail = "queued daemon embed batch";
 
         InternalEventBus::EmbedJob job{batch,
                                        static_cast<uint32_t>(batch.size()),
@@ -4251,30 +4123,12 @@ RepairOperationResult RepairService::generateMissingEmbeddings(const RepairReque
         InternalEventBus::instance().incEmbedQueued();
         TuningManager::notifyWakeup();
 
-        if (!req.foreground) {
-            result.succeeded += batch.size();
-            if (progress) {
-                RepairEvent ev;
-                ev.phase = "repairing";
-                ev.operation = "embeddings";
-                ev.processed = std::min(i + batchSize, hashes.size());
-                ev.total = hashes.size();
-                ev.succeeded = result.succeeded;
-                ev.failed = result.failed;
-                ev.skipped = result.skipped;
-                progress(ev);
-            }
-            continue;
-        }
-
         std::size_t lastReportedProcessed = static_cast<std::size_t>(-1);
         auto lastReport = std::chrono::steady_clock::time_point{};
         while (true) {
             if (isStopping()) {
-                if (monitor) {
-                    monitor->cancelRequested.store(true, std::memory_order_relaxed);
-                    monitor->cv.notify_all();
-                }
+                monitor->cancelRequested.store(true, std::memory_order_relaxed);
+                monitor->cv.notify_all();
                 result.message = "Repair canceled";
                 return result;
             }
@@ -4340,45 +4194,38 @@ RepairOperationResult RepairService::generateMissingEmbeddings(const RepairReque
         }
     }
 
-    if (req.foreground) {
-        // No explicit finalize needed — the coordinator manages the bulk window.
-        if (req.repairTopology && result.succeeded > 0 && ctx_.rebuildSemanticNeighborGraph) {
-            auto semanticResult =
-                ctx_.rebuildSemanticNeighborGraph("repair_service.embedding_batch", modelName);
-            if (!semanticResult) {
-                spdlog::warn("RepairService: deferred semantic neighbor rebuild failed: {}",
-                             semanticResult.error().message);
-            } else if (progress) {
-                RepairEvent ev;
-                ev.phase = "repairing";
-                ev.operation = "embeddings";
-                ev.processed = result.processed;
-                ev.total = totalDocs;
-                ev.succeeded = result.succeeded;
-                ev.failed = result.failed;
-                ev.skipped = result.skipped;
-                ev.message = "rebuilt semantic neighbor graph edges=" +
-                             std::to_string(semanticResult.value());
-                progress(ev);
-            }
+    // No explicit finalize needed — the coordinator manages the bulk window.
+    if (req.repairTopology && result.succeeded > 0 && ctx_.rebuildSemanticNeighborGraph) {
+        auto semanticResult =
+            ctx_.rebuildSemanticNeighborGraph("repair_service.embedding_batch", modelName);
+        if (!semanticResult) {
+            spdlog::warn("RepairService: deferred semantic neighbor rebuild failed: {}",
+                         semanticResult.error().message);
+        } else if (progress) {
+            RepairEvent ev;
+            ev.phase = "repairing";
+            ev.operation = "embeddings";
+            ev.processed = result.processed;
+            ev.total = totalDocs;
+            ev.succeeded = result.succeeded;
+            ev.failed = result.failed;
+            ev.skipped = result.skipped;
+            ev.message =
+                "rebuilt semantic neighbor graph edges=" + std::to_string(semanticResult.value());
+            progress(ev);
         }
-        result.message = "Generated " + std::to_string(result.succeeded) + " embeddings";
-        if (result.skipped > 0 || result.failed > 0) {
-            result.message += ", skipped=" + std::to_string(result.skipped) +
-                              ", failed=" + std::to_string(result.failed);
-        }
-        if (state_) {
-            // Add, not overwrite: background repair counts into the same field.
-            state_->stats.repairEmbeddingsGenerated.fetch_add(result.succeeded,
-                                                              std::memory_order_relaxed);
-            state_->stats.repairEmbeddingsSkipped.store(result.skipped, std::memory_order_relaxed);
-            state_->stats.repairFailedOperations.store(result.failed, std::memory_order_relaxed);
-        }
-    } else {
-        result.message = "Queued " + std::to_string(result.succeeded) + " docs for embedding";
-        if (result.skipped > 0) {
-            result.message += " (" + std::to_string(result.skipped) + " already embedded, skipped)";
-        }
+    }
+    result.message = "Generated " + std::to_string(result.succeeded) + " embeddings";
+    if (result.skipped > 0 || result.failed > 0) {
+        result.message += ", skipped=" + std::to_string(result.skipped) +
+                          ", failed=" + std::to_string(result.failed);
+    }
+    if (state_) {
+        // Add, not overwrite: background repair counts into the same field.
+        state_->stats.repairEmbeddingsGenerated.fetch_add(result.succeeded,
+                                                          std::memory_order_relaxed);
+        state_->stats.repairEmbeddingsSkipped.store(result.skipped, std::memory_order_relaxed);
+        state_->stats.repairFailedOperations.store(result.failed, std::memory_order_relaxed);
     }
     return result;
 }
@@ -4838,5 +4685,176 @@ RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
 
     return result;
 }
+
+// ============================================================================
+// Scheduling, Host Lifecycle, and Repair Plan Builder
+// ============================================================================
+
+bool RepairService::maintenanceAllowed() const {
+    YAMS_ZONE_SCOPED_N("RepairSched::maintenanceAllowed");
+    return activeConnFn_ && activeConnFn_() == 0;
+}
+
+std::shared_ptr<GraphComponent> RepairService::getGraphComponentForScheduling() const {
+    YAMS_ZONE_SCOPED_N("RepairSched::getGraphComponentForScheduling");
+    return ctx_.getGraphComponent ? ctx_.getGraphComponent() : nullptr;
+}
+
+std::shared_ptr<metadata::KnowledgeGraphStore> RepairService::getKgStoreForScheduling() const {
+    YAMS_ZONE_SCOPED_N("RepairSched::getKgStoreForScheduling");
+    return ctx_.getKgStore ? ctx_.getKgStore() : nullptr;
+}
+
+void RepairService::onDocumentAdded(const DocumentAddedEvent& event) {
+    YAMS_ZONE_SCOPED_N("RepairSched::onDocumentAdded");
+    if (!cfg_.enable || !running_) {
+        return;
+    }
+    if (ctx_.getPostIngestQueue) {
+        auto piq = ctx_.getPostIngestQueue();
+        if (piq && piq->started()) {
+            spdlog::debug("RepairService: skipping DocumentAdded {} -- handled by PostIngestQueue",
+                          event.hash);
+            return;
+        }
+    }
+    enqueueEmbeddingRepair(std::vector<std::string>{event.hash});
+}
+
+void RepairService::onDocumentRemoved(const DocumentRemovedEvent& event) {
+    YAMS_ZONE_SCOPED_N("RepairSched::onDocumentRemoved");
+    if (!cfg_.enable || !running_) {
+        return;
+    }
+    spdlog::debug("RepairService: document {} removed", event.hash);
+}
+
+void RepairService::enqueueEmbeddingRepair(const std::vector<std::string>& hashes) {
+    YAMS_ZONE_SCOPED_N("RepairSched::enqueueEmbeddingRepair");
+    if (!cfg_.enable || !running_ || hashes.empty()) {
+        return;
+    }
+    size_t enqueuedCount = 0;
+    size_t droppedAtCap = 0;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        for (const auto& hash : hashes) {
+            if (pendingSet_.find(hash) != pendingSet_.end()) {
+                continue;
+            }
+            if (cfg_.maxPendingRepairs > 0 && pendingDocuments_.size() >= cfg_.maxPendingRepairs) {
+                ++droppedAtCap;
+                continue;
+            }
+            pendingSet_.insert(hash);
+            pendingDocuments_.push(hash);
+            ++enqueuedCount;
+        }
+        if (state_) {
+            state_->stats.repairQueueDepth.store(static_cast<uint64_t>(pendingDocuments_.size()));
+        }
+    }
+    if (enqueuedCount > 0) {
+        queueCv_.notify_one();
+        spdlog::debug("RepairService: queued {} docs for embedding repair", enqueuedCount);
+    }
+    if (droppedAtCap > 0) {
+        spdlog::warn("RepairService: dropped {} embedding-repair hashes -- pending queue at cap {}",
+                     droppedAtCap, cfg_.maxPendingRepairs);
+    }
+}
+
+RepairServiceHost::RepairServiceHost() = default;
+
+RepairServiceHost::~RepairServiceHost() {
+    stop();
+}
+
+void RepairServiceHost::start(Config cfg, StateComponent* state,
+                              std::function<std::size_t()> activeConn, RepairServiceContext ctx) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (std::atomic_load_explicit(&service_, std::memory_order_acquire)) {
+        spdlog::debug("[RepairServiceHost] already started");
+        return;
+    }
+    RepairService::Config rcfg;
+    rcfg.enable = cfg.enable;
+    rcfg.dataDir = std::move(cfg.dataDir);
+    if (cfg.maxBatch > 0) {
+        rcfg.maxBatch = cfg.maxBatch;
+    }
+    rcfg.autoRebuildOnDimMismatch = cfg.autoRebuildOnDimMismatch;
+    rcfg.maxPendingRepairs = cfg.maxPendingRepairs;
+    rcfg.vectorVacuumInterval = cfg.vectorVacuumInterval;
+    rcfg.sessionExpiry = cfg.sessionExpiry;
+    rcfg.pathTreeRepairInterval = cfg.pathTreeRepairInterval;
+    rcfg.pathTreeRepairBatch = cfg.pathTreeRepairBatch;
+    auto rs = std::make_shared<RepairService>(std::move(ctx), state, std::move(activeConn), rcfg);
+    std::atomic_store_explicit(&service_, rs, std::memory_order_release);
+    rs->start();
+    spdlog::info("[RepairServiceHost] RepairService started");
+}
+
+void RepairServiceHost::stop() {
+    std::shared_ptr<RepairService> rs;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        rs = std::atomic_load_explicit(&service_, std::memory_order_acquire);
+        if (!rs) {
+            return;
+        }
+        std::atomic_store_explicit(&service_, std::shared_ptr<RepairService>{},
+                                   std::memory_order_release);
+    }
+    rs->stop();
+    spdlog::info("[RepairServiceHost] RepairService stopped");
+}
+
+namespace repair {
+
+RepairRequest RepairPlanBuilder::buildFast(const RepairHealthSnapshot& health) {
+    YAMS_ZONE_SCOPED_N("RepairPlan::buildFast");
+    RepairRequest req;
+    req.repairGraph = (!health.graphIntegrityOk || health.graphDocNodeGap > 0);
+    return req;
+}
+
+RepairRequest RepairPlanBuilder::buildWarm(const RepairHealthSnapshot& health, int32_t maxRetries) {
+    YAMS_ZONE_SCOPED_N("RepairPlan::buildWarm");
+    RepairRequest req;
+    (void)health.missingFts5;
+    (void)health.missingEmbeddings;
+    req.repairGraph = (!health.graphIntegrityOk || health.graphDocNodeGap > 0);
+    req.repairTopology = health.semanticNeighborEdgeGap > 0;
+    req.repairStuckDocs = true;
+    if (maxRetries > 0) {
+        req.maxRetries = maxRetries;
+    }
+    return req;
+}
+
+RepairRequest RepairPlanBuilder::buildCold() {
+    YAMS_ZONE_SCOPED_N("RepairPlan::buildCold");
+    RepairRequest req;
+    req.repairOrphans = true;
+    req.repairMime = true;
+    req.repairDownloads = true;
+    req.repairPathTree = true;
+    req.repairChunks = true;
+    req.repairBlockRefs = true;
+    req.optimizeDb = true;
+    return req;
+}
+
+bool RepairPlanBuilder::hasWork(const RepairRequest& request) {
+    YAMS_ZONE_SCOPED_N("RepairPlan::hasWork");
+    return request.repairOrphans || request.repairMime || request.repairDownloads ||
+           request.repairPathTree || request.repairChunks || request.repairBlockRefs ||
+           request.repairFts5 || request.repairEmbeddings || request.repairStuckDocs ||
+           request.repairGraph || request.repairTopology || request.repairDedupe ||
+           request.optimizeDb;
+}
+
+} // namespace repair
 
 } // namespace yams::daemon
