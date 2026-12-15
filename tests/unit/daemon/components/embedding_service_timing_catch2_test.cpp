@@ -2072,41 +2072,4 @@ TEST_CASE("InferBatchTracker tracks RAII sub-batch lifecycle and slow-batch warn
     CHECK(slowCallbacks == 0); // threshold 0 disabled, b2 < 1ms or fast
 }
 
-TEST_CASE("EmbedStagePipeline executes enabled stages by priority and short-circuits on failure",
-          "[daemon][embedding][pipeline][catch2]") {
-    struct Ctx {
-        std::vector<std::string> order;
-    };
-    EmbedStagePipeline<Ctx> pipeline;
-    pipeline.upsert({.name = "flush", .priority = 10, .run = [](Ctx& c) {
-                         c.order.push_back("flush");
-                         return true;
-                     }});
-    pipeline.upsert({.name = "prepare", .priority = 30, .run = [](Ctx& c) {
-                         c.order.push_back("prepare");
-                         return true;
-                     }});
-    pipeline.upsert({.name = "infer", .priority = 20, .run = [](Ctx& c) {
-                         c.order.push_back("infer");
-                         return false;
-                     }});
-
-    Ctx ctx;
-    std::vector<std::string> timed;
-    CHECK_FALSE(
-        pipeline.execute(ctx, [&](std::string_view name, auto) { timed.emplace_back(name); }));
-    REQUIRE(ctx.order.size() == 2u);
-    CHECK(ctx.order[0] == "prepare");
-    CHECK(ctx.order[1] == "infer");
-    CHECK(timed == ctx.order);
-
-    // Disabling the failing stage allows the remaining stages to complete.
-    CHECK(pipeline.setEnabled("infer", false));
-    ctx.order.clear();
-    CHECK(pipeline.execute(ctx));
-    REQUIRE(ctx.order.size() == 2u);
-    CHECK(ctx.order[0] == "prepare");
-    CHECK(ctx.order[1] == "flush");
-}
-
 } // namespace yams::daemon

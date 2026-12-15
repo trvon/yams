@@ -1,20 +1,15 @@
+// Copyright (c) 2025 YAMS Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright 2025 YAMS Contributors
 
 #pragma once
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <concepts>
 #include <cstdint>
 #include <functional>
 #include <mutex>
-#include <string>
-#include <string_view>
 #include <unordered_map>
 #include <utility>
-#include <vector>
 
 namespace yams::daemon {
 
@@ -152,78 +147,6 @@ private:
     std::atomic<std::uint64_t> warnCount_{0};
     mutable std::mutex mutex_;
     std::unordered_map<std::uint64_t, Clock::time_point> active_;
-};
-
-/// C++20/23 typed stage pipeline for dynamically extensible embedding execution stages.
-template <typename CtxT>
-requires std::is_object_v<CtxT>
-class EmbedStagePipeline {
-public:
-    using StageFn = std::function<bool(CtxT&)>;
-    using TimingFn = std::function<void(std::string_view, std::chrono::steady_clock::time_point)>;
-
-    struct Stage {
-        std::string name;
-        int priority{0};
-        bool enabled{true};
-        StageFn run;
-    };
-
-    void upsert(Stage stage) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto it = std::find_if(stages_.begin(), stages_.end(),
-                                     [&](const Stage& s) { return s.name == stage.name; });
-        if (it != stages_.end()) {
-            *it = std::move(stage);
-        } else {
-            stages_.push_back(std::move(stage));
-        }
-        std::stable_sort(stages_.begin(), stages_.end(),
-                         [](const Stage& a, const Stage& b) { return a.priority > b.priority; });
-    }
-
-    bool setEnabled(std::string_view name, bool enabled) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto it = std::find_if(stages_.begin(), stages_.end(),
-                                     [&](const Stage& s) { return s.name == name; });
-        if (it == stages_.end()) {
-            return false;
-        }
-        it->enabled = enabled;
-        return true;
-    }
-
-    /// Runs all enabled stages in descending priority order; stops if any stage returns false.
-    bool execute(CtxT& ctx, const TimingFn& onTiming = {}) const {
-        std::vector<Stage> snapshot;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            snapshot = stages_;
-        }
-        for (const auto& stage : snapshot) {
-            if (!stage.enabled || !stage.run) {
-                continue;
-            }
-            const auto t0 = std::chrono::steady_clock::now();
-            const bool ok = stage.run(ctx);
-            if (onTiming) {
-                onTiming(stage.name, t0);
-            }
-            if (!ok) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    [[nodiscard]] std::size_t size() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return stages_.size();
-    }
-
-private:
-    mutable std::mutex mutex_;
-    std::vector<Stage> stages_;
 };
 
 } // namespace yams::daemon

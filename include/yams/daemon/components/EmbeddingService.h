@@ -15,8 +15,8 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/strand.hpp>
 #include <yams/daemon/components/embedding_service_config.h>
-#include <yams/daemon/components/EmbedStagePipeline.h>
 #include <yams/daemon/components/IComponent.h>
+#include <yams/daemon/components/InferBatchTracker.h>
 #include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/ServiceManagerFsm.h>
 #include <yams/metadata/document_metadata.h>
