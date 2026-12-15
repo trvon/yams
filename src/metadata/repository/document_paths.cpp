@@ -1,5 +1,6 @@
 #include "document_paths.h"
 #include "result_helpers.hpp"
+#include "transaction_helpers.hpp"
 
 #include <sqlite3.h>
 #include <nlohmann/json.hpp>
@@ -14,6 +15,23 @@ namespace yams::metadata {
 namespace repository {
 
 namespace {
+
+template <typename Fn> Result<void> runImmediateTransaction(Database& db, Fn&& fn) {
+    YAMS_TRY(beginTransaction(db));
+    bool committed = false;
+    auto rollback = scope_exit([&] {
+        if (!committed) {
+            rollbackIgnoringErrors(db);
+        }
+    });
+    auto res = fn();
+    if (!res) {
+        return res.error();
+    }
+    YAMS_TRY(commitOrRollback(db));
+    committed = true;
+    return Result<void>{};
+}
 
 void appendJsonMetadataFilter(std::string& sql, std::vector<BindParam>& params,
                               std::string_view jsonExpr, const std::string& key,
@@ -462,7 +480,7 @@ MetadataRepository::recordDocumentPathsBatch(std::span<const DocumentPathRecordI
     }
 
     auto result = executeQuery<void>([&](Database& db) -> Result<void> {
-        return db.transaction([&]() -> Result<void> {
+        return repository::runImmediateTransaction(db, [&]() -> Result<void> {
             for (std::size_t i = 0; i < entries.size(); ++i) {
                 YAMS_TRY(repository::upsertDocumentPathHeadInTransaction(
                     db, *entries[i].info, entries[i].documentId, entries[i].metadata,
@@ -488,7 +506,7 @@ Result<void> MetadataRepository::retireDocumentPath(const std::string& path) {
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
     const auto& info = *document.value();
     auto result = executeQuery<void>([&](Database& db) -> Result<void> {
-        return db.transaction([&]() -> Result<void> {
+        return repository::runImmediateTransaction(db, [&]() -> Result<void> {
             const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
                                       std::chrono::system_clock::now().time_since_epoch())
                                       .count();
@@ -522,17 +540,15 @@ Result<void> MetadataRepository::retireDocumentPath(const std::string& path) {
                 }
             }
 
-            auto statement = db.prepare(R"(
+            YAMS_TRY_UNWRAP(statement, db.prepareCached(R"(
                 INSERT INTO document_path_heads
                     (file_path, document_id, file_name, file_extension, path_prefix, reverse_path,
                      path_hash, parent_hash, path_depth, revision, indexed_time, modified_time,
                      metadata_json, deleted)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, '{}', 1)
                 ON CONFLICT(file_path) DO UPDATE SET deleted = 1
-            )");
-            if (!statement)
-                return statement.error();
-            YAMS_TRY(statement.value().bindAll(
+            )"));
+            YAMS_TRY(statement->bindAll(
                 derived.normalizedPath, info.id,
                 info.fileName.empty()
                     ? std::filesystem::path(derived.normalizedPath).filename().string()
@@ -540,7 +556,7 @@ Result<void> MetadataRepository::retireDocumentPath(const std::string& path) {
                 info.fileExtension, derived.pathPrefix, derived.reversePath, derived.pathHash,
                 derived.parentHash, derived.pathDepth, info.indexedTime.time_since_epoch().count(),
                 info.modifiedTime.time_since_epoch().count()));
-            return statement.value().execute();
+            return statement->execute();
         });
     });
     if (result)
@@ -761,7 +777,7 @@ Result<void> MetadataRepository::applyDocumentPathMetadata(
     if (!hasDocumentPaths_ || changes.empty())
         return {};
     auto result = executeQuery<void>([&](Database& db) -> Result<void> {
-        return db.transaction([&]() -> Result<void> {
+        return repository::runImmediateTransaction(db, [&]() -> Result<void> {
             return repository::applyDocumentPathMetadataInTransaction(db, documentId, changes,
                                                                       hasExpiresAt_);
         });

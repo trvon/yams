@@ -546,6 +546,46 @@ public:
     }
 };
 
+Result<MetadataRepository::InlineContentBatchDelta>
+MetadataRepository::applyInlineContentEntriesInTransaction(
+    Database& db, const std::vector<BatchContentEntry>& entries) {
+    InlineContentBatchDelta out;
+    if (entries.empty()) {
+        return out;
+    }
+    ContentBatchOps::PhaseTimings phaseTimings;
+    auto preparedEntries = ContentBatchOps::prepareEntries(entries, phaseTimings, false);
+    if (preparedEntries.empty()) {
+        return out;
+    }
+    YAMS_TRY_UNWRAP(hasFts5, db.hasFTS5());
+    YAMS_TRY_UNWRAP(existingStates, ContentBatchOps::precheckExistingState(
+                                        db, preparedEntries, hasFts5, phaseTimings, false));
+    YAMS_TRY_UNWRAP(pendingWrites,
+                    ContentBatchOps::upsertContentAndFts(db, preparedEntries, existingStates,
+                                                         hasFts5, phaseTimings, false));
+    YAMS_TRY(ContentBatchOps::updateSharedStatus(db, pendingWrites.statusUpdateIds,
+                                                 pendingWrites.hasDuplicateStatusIds, phaseTimings,
+                                                 false));
+    out.newlyExtracted = pendingWrites.delta.newlyExtracted;
+    out.newlyIndexed = pendingWrites.delta.newlyIndexed;
+    out.invalidatedEmbeddings = pendingWrites.delta.invalidatedEmbeddings;
+    out.metadataWrites = pendingWrites.delta.metadataWrites;
+    out.indexedDocIds = std::move(pendingWrites.delta.indexedDocIds);
+    return out;
+}
+
+void MetadataRepository::applyInlineContentPostCommit(const InlineContentBatchDelta& delta) {
+    ContentBatchOps::Delta opsDelta;
+    opsDelta.newlyExtracted = delta.newlyExtracted;
+    opsDelta.newlyIndexed = delta.newlyIndexed;
+    opsDelta.invalidatedEmbeddings = delta.invalidatedEmbeddings;
+    opsDelta.metadataWrites = delta.metadataWrites;
+    opsDelta.indexedDocIds = delta.indexedDocIds;
+    ContentBatchOps::PhaseTimings phaseTimings;
+    ContentBatchOps::applyPostCommit(*this, opsDelta, phaseTimings, false);
+}
+
 // Document operations
 Result<void>
 MetadataRepository::batchInsertContentAndIndex(const std::vector<BatchContentEntry>& entries) {

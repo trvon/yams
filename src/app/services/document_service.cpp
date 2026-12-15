@@ -77,6 +77,11 @@ daemon::WriteBatchCoalescer& getKgSyncCoalescer() {
     return instance;
 }
 
+daemon::WriteBatchCoalescer& getSymSpellCoalescer() {
+    static daemon::WriteBatchCoalescer instance("doc_svc/symspell");
+    return instance;
+}
+
 std::mutex& pathVersioningMutexFor(const std::string& filePath) {
     static constexpr std::size_t kStripes = 64;
     static std::array<std::mutex, kStripes> stripes;
@@ -172,7 +177,7 @@ collectDocumentTermsForFuzzySearch(const metadata::DocumentInfo& info) {
 }
 
 inline void enqueueTermsForFuzzySearch(daemon::WriteCoordinator* writeCoordinator,
-                                       std::vector<std::string> terms) {
+                                       std::vector<std::string> terms, bool flushNow = false) {
     if (!writeCoordinator) {
         spdlog::debug("WriteCoordinator unavailable; skipping SymSpell terms");
         return;
@@ -182,10 +187,11 @@ inline void enqueueTermsForFuzzySearch(daemon::WriteCoordinator* writeCoordinato
         return;
     }
 
-    auto batch = std::make_unique<daemon::WriteBatch>();
-    batch->source = "doc_svc/symspell";
-    batch->ops.emplace_back(daemon::AddSymSpellTermsOp{std::move(terms)});
-    writeCoordinator->enqueue(std::move(batch));
+    auto& coalescer = getSymSpellCoalescer();
+    coalescer.addOp(daemon::AddSymSpellTermsOp{std::move(terms)}, *writeCoordinator);
+    if (flushNow) {
+        coalescer.flush(*writeCoordinator);
+    }
 }
 
 inline void addTagPairsToMap(const std::vector<std::string>& tags,
@@ -2030,13 +2036,15 @@ public:
                     return Error{ErrorCode::InternalError,
                                  "metadata insert writer unavailable in AppContext"};
                 }
+                auto inlineContent = prepareStoreInlineContent(req, info, usePath);
                 metadata::BatchDocumentInsert insertRecord{
                     .info = info,
                     .tags = tagPairs,
                     .snapshot = std::move(snapshotRecord),
                     .updatePathTreeInTransaction = req.combineMetadataPathTree,
                     .initializePathSeriesInTransaction = true,
-                    .recordPathHeadInTransaction = true};
+                    .recordPathHeadInTransaction = true,
+                    .inlineContent = std::move(inlineContent)};
                 auto ins = ctx_.metadataInsertWriter->submit(std::move(insertRecord)).get();
                 recordDocumentStorePhase("metadata_insert", repoInsertStart);
                 if (!ins) {
@@ -2076,7 +2084,9 @@ public:
                     applyStorePathTree(req, info, docId);
                     syncStoreKnowledgeGraph(info, snapshotId);
                     enqueueStoreFuzzyTerms(info);
-                    applyStoreInlineContentIndex(req, info, docId, usePath);
+                    if (!ins.value().inlineContentIndexed) {
+                        applyStoreInlineContentIndex(req, info, docId, usePath);
+                    }
                 }
             }
         }
@@ -2254,12 +2264,16 @@ public:
                 buildIngestSnapshotRecord(requests[item.requestIndex], info, item.snapshotId, now);
             recordDocumentStorePhase("metadata_prepare", metadataPrepareStart);
 
+            auto inlineContent =
+                prepareStoreInlineContent(requests[item.requestIndex], info, item.usePath);
             insertRecords.push_back(metadata::BatchDocumentInsert{
                 .info = info,
                 .tags = tagPairs,
                 .snapshot = std::move(snapshotRecord),
                 .updatePathTreeInTransaction = requests[item.requestIndex].combineMetadataPathTree,
-                .initializePathSeriesInTransaction = true});
+                .initializePathSeriesInTransaction = true,
+                .recordPathHeadInTransaction = true,
+                .inlineContent = std::move(inlineContent)});
             pendingMetadata.push_back({.requestIndex = item.requestIndex,
                                        .info = std::move(info),
                                        .snapshotId = item.snapshotId,
@@ -2347,20 +2361,23 @@ public:
             const auto normalizedPath =
                 metadata::computePathDerivedValues(pending.info.filePath).normalizedPath;
             const bool duplicatePathInBatch = batchPathCounts[normalizedPath] > 1;
-            bool pathRecordedInline = false;
-            if (!inserted.value().pathSeriesInitialized || duplicatePathInBatch) {
+            bool pathRecordedInline = inserted.value().pathHeadRecorded;
+            if (!inserted.value().pathSeriesInitialized ||
+                (!inserted.value().pathHeadRecorded && duplicatePathInBatch)) {
                 std::lock_guard<std::mutex> pathLock(pathVersioningMutexFor(pending.info.filePath));
                 if (!inserted.value().pathSeriesInitialized) {
                     applyStoreVersioning(pending.info, response.documentId,
                                          inserted.value().insertedNewDocument);
                 }
-                auto pathRes = ctx_.metadataRepo->recordDocumentPath(
-                    pending.info, response.documentId, pending.pathMetadata);
-                if (!pathRes) {
-                    outcomes[pending.requestIndex] = pathRes.error();
-                    continue;
+                if (!inserted.value().pathHeadRecorded) {
+                    auto pathRes = ctx_.metadataRepo->recordDocumentPath(
+                        pending.info, response.documentId, pending.pathMetadata);
+                    if (!pathRes) {
+                        outcomes[pending.requestIndex] = pathRes.error();
+                        continue;
+                    }
+                    pathRecordedInline = true;
                 }
-                pathRecordedInline = true;
             }
             if (!request.combineMetadataPathTree) {
                 pendingPathTreeRecords.emplace_back(&pending.info, response.documentId);
@@ -2371,8 +2388,10 @@ public:
                 batchFuzzyTerms.insert(batchFuzzyTerms.end(),
                                        std::make_move_iterator(documentTerms.begin()),
                                        std::make_move_iterator(documentTerms.end()));
-                applyStoreInlineContentIndex(request, pending.info, response.documentId,
-                                             pending.usePath);
+                if (!inserted.value().inlineContentIndexed) {
+                    applyStoreInlineContentIndex(request, pending.info, response.documentId,
+                                                 pending.usePath);
+                }
             } else {
                 pendingPathRecords.push_back({idx, response.documentId});
             }
@@ -2428,7 +2447,7 @@ public:
                                              pending.usePath);
             }
         }
-        enqueueStoreFuzzyTerms(std::move(batchFuzzyTerms), "document batch");
+        enqueueStoreFuzzyTerms(std::move(batchFuzzyTerms), "document batch", /*flushNow=*/true);
 
         recordDocumentStorePhase("store_total", storeTotalStart);
 
@@ -2793,16 +2812,49 @@ public:
         enqueueStoreFuzzyTerms(collectDocumentTermsForFuzzySearch(info), info.filePath);
     }
 
-    void enqueueStoreFuzzyTerms(std::vector<std::string> terms, std::string_view context) {
+    void enqueueStoreFuzzyTerms(std::vector<std::string> terms, std::string_view context,
+                                bool flushNow = false) {
         // Index document terms for fuzzy search through the centralized writer lane
         // (best-effort; lookup remains read-only).
         const auto fuzzyStart = std::chrono::steady_clock::now();
         try {
-            enqueueTermsForFuzzySearch(getWriteCoordinator(), std::move(terms));
+            enqueueTermsForFuzzySearch(getWriteCoordinator(), std::move(terms), flushNow);
         } catch (const std::exception& ex) {
             spdlog::debug("Failed to enqueue SymSpell terms for {}: {}", context, ex.what());
         }
         recordDocumentStorePhase("fuzzy_enqueue", fuzzyStart);
+    }
+
+    static std::optional<metadata::BatchContentEntry>
+    prepareStoreInlineContent(const StoreDocumentRequest& req, const metadata::DocumentInfo& info,
+                              const std::string& usePath) {
+        if (req.skipInlineContentIndexing || !isTextMime(info.mimeType)) {
+            return std::nullopt;
+        }
+        std::string extractedText;
+        std::string extractionMethod;
+        if (!req.content.empty()) {
+            extractedText = req.content;
+            extractionMethod = "inline_store_sync";
+        } else {
+            std::ifstream ifs(usePath, std::ios::binary);
+            if (!ifs.good()) {
+                return std::nullopt;
+            }
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            extractedText = oss.str();
+            extractionMethod = "text_store_sync";
+        }
+        if (extractedText.empty()) {
+            return std::nullopt;
+        }
+        metadata::BatchContentEntry entry;
+        entry.title = info.fileName;
+        entry.contentText = std::move(extractedText);
+        entry.mimeType = info.mimeType;
+        entry.extractionMethod = std::move(extractionMethod);
+        return entry;
     }
 
     void applyStoreInlineContentIndex(const StoreDocumentRequest& req,

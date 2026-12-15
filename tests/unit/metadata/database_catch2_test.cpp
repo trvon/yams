@@ -296,42 +296,6 @@ TEST_CASE("Database: WAL mode", "[unit][metadata][database]") {
     CHECK((stmt.getString(0) == "wal"));
 }
 
-TEST_CASE("Database: QueryBuilder", "[unit][metadata][database]") {
-    QueryBuilder qb;
-
-    SECTION("SELECT query") {
-        auto sql = qb.select({"id", "name", "value"})
-                       .from("users")
-                       .where("active = 1")
-                       .andWhere("age > ?")
-                       .orderBy("name", true)
-                       .limit(10)
-                       .build();
-
-        CHECK((sql == "SELECT id, name, value FROM users WHERE active = 1 AND age > ? ORDER BY "
-                      "name ASC LIMIT 10"));
-    }
-
-    SECTION("INSERT query") {
-        qb.reset();
-        auto sql = qb.insertInto("users").values({"name", "email", "age"}).build();
-
-        CHECK((sql == "INSERT INTO users (name, email, age) VALUES (?, ?, ?)"));
-    }
-
-    SECTION("UPDATE query") {
-        qb.reset();
-        auto sql = qb.update("users")
-                       .set("name", "?")
-                       .set("updated_at", "strftime('%s', 'now')")
-                       .where("id = ?")
-                       .build();
-
-        CHECK(
-            (sql == "UPDATE users SET name = ?, updated_at = strftime('%s', 'now') WHERE id = ?"));
-    }
-}
-
 TEST_CASE("Database: ConnectionPool", "[unit][metadata][database]") {
     DatabaseFixture fix;
 

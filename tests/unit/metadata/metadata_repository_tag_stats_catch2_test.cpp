@@ -634,4 +634,47 @@ TEST_CASE("Series add merges omitted prior metadata and tags on non-CAS and CAS 
         CHECK(v3Meta.value().at("owner").asString() == "bob");
         CHECK(v3Meta.value().at("phase").asString() == "complete");
     }
+
+    SECTION("single-txn batch insert atomically records path head, content, and FTS5") {
+        auto doc = makeDocumentWithPath("notes/atomic-inline.md", "hash-atomic-inline-1");
+        BatchContentEntry contentEntry;
+        contentEntry.title = doc.fileName;
+        contentEntry.contentText = "Quantum entanglement verification sentinel phrase";
+        contentEntry.mimeType = "text/markdown";
+        contentEntry.extractionMethod = "inline_store_sync";
+
+        std::vector<BatchDocumentInsert> batch;
+        batch.push_back(BatchDocumentInsert{
+            .info = doc,
+            .tags = {{"topic", MetadataValue("physics")}},
+            .updatePathTreeInTransaction = true,
+            .initializePathSeriesInTransaction = true,
+            .recordPathHeadInTransaction = true,
+            .inlineContent = std::move(contentEntry),
+        });
+        auto res = fix.repository->batchInsertDocumentsWithMetadata(batch);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value().size() == 1);
+        CHECK(res.value()[0].pathHeadRecorded);
+        CHECK(res.value()[0].inlineContentIndexed);
+
+        const int64_t docId = res.value()[0].documentId;
+        auto storedContent = fix.repository->getContent(docId);
+        REQUIRE(storedContent.has_value());
+        REQUIRE(storedContent.value().has_value());
+        CHECK(storedContent.value()->contentText ==
+              "Quantum entanglement verification sentinel phrase");
+
+        auto ftsRes = fix.repository->search("entanglement", 10);
+        REQUIRE(ftsRes.has_value());
+        REQUIRE(ftsRes.value().results.size() == 1);
+        CHECK(ftsRes.value().results[0].document.id == docId);
+
+        DocumentQueryOptions q;
+        q.metadataFilters.emplace_back("topic", "physics");
+        auto docs = fix.repository->queryDocuments(q);
+        REQUIRE(docs.has_value());
+        REQUIRE(docs.value().size() == 1);
+        CHECK(docs.value()[0].id == docId);
+    }
 }

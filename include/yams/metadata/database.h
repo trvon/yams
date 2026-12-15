@@ -466,56 +466,6 @@ inline CachedStatement& CachedStatement::operator=(CachedStatement&& other) noex
     return *this;
 }
 
-/**
- * @brief Query builder for constructing SQL queries
- */
-class QueryBuilder {
-public:
-    QueryBuilder() = default;
-
-    // SELECT
-    QueryBuilder& select(const std::vector<std::string>& columns = {});
-    QueryBuilder& from(const std::string& table);
-    QueryBuilder& where(const std::string& condition);
-    QueryBuilder& andWhere(const std::string& condition);
-    QueryBuilder& join(const std::string& table, const std::string& on);
-    QueryBuilder& orderBy(const std::string& column, bool ascending = true);
-    QueryBuilder& limit(int limit);
-    QueryBuilder& offset(int offset);
-    QueryBuilder& groupBy(const std::string& column);
-    QueryBuilder& having(const std::string& condition);
-
-    // INSERT
-    QueryBuilder& insertInto(const std::string& table);
-    QueryBuilder& values(const std::vector<std::string>& columns);
-
-    // UPDATE
-    QueryBuilder& update(const std::string& table);
-    QueryBuilder& set(const std::string& column, const std::string& placeholder = "?");
-
-    // Build final SQL
-    [[nodiscard]] std::string build() const;
-
-    // Reset builder
-    void reset();
-
-private:
-    enum class QueryType { None, Select, Insert, Update, Delete };
-
-    QueryType type_ = QueryType::None;
-    std::string table_;
-    std::vector<std::string> selectColumns_;
-    std::vector<std::string> insertColumns_;
-    std::vector<std::pair<std::string, std::string>> setClauses_;
-    std::vector<std::string> whereClauses_;
-    std::vector<std::string> joinClauses_;
-    std::string groupByClause_;
-    std::string havingClause_;
-    std::string orderByClause_;
-    int limit_ = -1;
-    int offset_ = -1;
-};
-
 #if defined(YAMS_TESTING)
 bool testing_isTransientIntegrityCheckMessage(std::string_view message);
 #endif

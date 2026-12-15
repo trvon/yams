@@ -25,18 +25,22 @@ Result<bool> mutateContent(Database& db, int64_t documentId, Mutation&& mutation
     const auto ready = [&]() -> Result<bool> {
         YAMS_TRY_UNWRAP(
             stmt,
-            db.prepare(
+            db.prepareCached(
                 "SELECT has_embedding FROM document_embeddings_status WHERE document_id = ?"));
-        YAMS_TRY(stmt.bind(1, documentId));
-        YAMS_TRY_UNWRAP(found, stmt.step());
-        return found && stmt.getInt(0) != 0;
+        YAMS_TRY(stmt->bind(1, documentId));
+        YAMS_TRY_UNWRAP(found, stmt->step());
+        return found && stmt->getInt(0) != 0;
     };
     YAMS_TRY_UNWRAP(wasReady, ready());
     YAMS_TRY(mutation());
-    YAMS_TRY_UNWRAP(isReady, ready());
+    bool invalidated = false;
+    if (wasReady) {
+        YAMS_TRY_UNWRAP(isReady, ready());
+        invalidated = !isReady;
+    }
     YAMS_TRY(repository::commitOrRollback(db));
     rollback.dismiss();
-    return wasReady && !isReady;
+    return invalidated;
 }
 
 // A same-length tail edit past byte 2048 on a legacy (content_encoding = 0) row transitioning
