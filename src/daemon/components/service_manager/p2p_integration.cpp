@@ -2,14 +2,12 @@
 #include <yams/daemon/components/ServiceManager.h>
 
 #include <algorithm>
-#include <array>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,11 +32,13 @@
 #include <yams/memory_sync/memory_sync_service.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/search/search_engine.h>
+#include <yams/search/search_execution_context.h>
 #include <yams/storage/storage_runtime_resolver.h>
 
 #ifdef _WIN32
 #include <aclapi.h>
 #include <io.h>
+#include <limits>
 #include <windows.h>
 #define getpid _getpid
 #else
@@ -648,9 +648,13 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
     const std::vector<std::string> queryTags = policy.queryTags;
     const std::vector<std::string> publishTags = policy.publishTags;
 
-    auto onRemoteSearch = [this, extractDocumentTags, matchesAnyTag, visibleTags, truncateUtf8,
-                           queryTags,
-                           publishTags](const nlohmann::json& req) -> Result<nlohmann::json> {
+    auto onRemoteSearch =
+        [this, extractDocumentTags, matchesAnyTag, visibleTags, truncateUtf8, queryTags,
+         publishTags](const nlohmann::json& req,
+                      const p2p::P2pQueryContext& context) -> Result<nlohmann::json> {
+        if (context.cancelled()) {
+            return Error{ErrorCode::OperationCancelled, "remote search deadline exceeded"};
+        }
         const std::string query = req.value("query", std::string{});
         const std::size_t limit =
             std::clamp<std::size_t>(req.value("limit", std::size_t{20}), 1U, 50U);
@@ -726,7 +730,15 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
             params.tags = queryTags;
             params.matchAllTags = false;
             params.semanticOnly = (searchType == "semantic");
+            auto execContext = search::defaultSearchExecutionContext();
+            execContext.cancellationSignal = context.cancellationSignal;
+            execContext.concurrencyLimit = 1;
+            execContext.recommendedWorkers = 1;
+            search::SearchExecutionContextGuard executionGuard(execContext);
             auto res = searchEngine->search(query, params);
+            if (context.cancelled()) {
+                return Error{ErrorCode::OperationCancelled, "remote search deadline exceeded"};
+            }
             if (res) {
                 usedEngine = true;
                 for (const auto& hit : res.value()) {
@@ -754,6 +766,9 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
             }
         }
 
+        if (context.cancelled()) {
+            return Error{ErrorCode::OperationCancelled, "remote search deadline exceeded"};
+        }
         nlohmann::json out{
             {"type", "remote_search_result"},
             {"ok", true},
@@ -768,8 +783,12 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
     };
 
     auto onRemoteFetch = [this, extractDocumentTags, matchesAnyTag, visibleTags, truncateUtf8,
-                          queryTags, publishTags](const nlohmann::json& req)
+                          queryTags, publishTags](const nlohmann::json& req,
+                                                  const p2p::P2pQueryContext& context)
         -> Result<std::pair<nlohmann::json, std::vector<std::byte>>> {
+        if (context.cancelled()) {
+            return Error{ErrorCode::OperationCancelled, "remote fetch deadline exceeded"};
+        }
         auto repo = getMetadataRepo();
         auto store = getContentStore();
         if (!repo || !store) {
@@ -799,6 +818,9 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
         auto bytesRes = store->retrieveBytesPrefix(hash, maxBytes + 1U);
         if (!bytesRes) {
             return bytesRes.error();
+        }
+        if (context.cancelled()) {
+            return Error{ErrorCode::OperationCancelled, "remote fetch deadline exceeded"};
         }
         if (bytesRes.value().size() > maxBytes) {
             return Error{ErrorCode::InvalidArgument, "document payload exceeds max_bytes limit"};
