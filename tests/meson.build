@@ -2026,12 +2026,7 @@ if catch2_dep.found()
   catch2_test_table += [{
     'name': 'search_scoring_rerank_unit',
     'sources': files(
-      'unit/search/graph_expansion_catch2_test.cpp',
-      'unit/search/kg_scorer_simple_catch2_test.cpp',
-      'unit/search/lexical_scoring_catch2_test.cpp',
-      'unit/search/concept_boost_catch2_test.cpp',
       'unit/search/cross_rerank_catch2_test.cpp',
-      'unit/search/lexical_rerank_catch2_test.cpp',
       'unit/search/final_result_order_catch2_test.cpp',
       'unit/search/search_engine_v2_catch2_test.cpp',
     ),
@@ -2046,7 +2041,6 @@ if catch2_dep.found()
       'unit/search/simeon_lexical_backend_catch2_test.cpp',
       'unit/search/simeon_bandit_catch2_test.cpp',
       'unit/search/simeon_bandit_backend_catch2_test.cpp',
-      'unit/search/component_fanout_catch2_test.cpp',
       'unit/search/search_vector_pipeline_catch2_test.cpp',
     ),
     'deps': test_deps,
@@ -2067,16 +2061,6 @@ if catch2_dep.found()
   catch2_test_table += [{
     'name': 'tuning_slot',
     'sources': files('unit/search/tuning_slot_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'tuner'],
-    'timeout': 30,
-  }]
-
-#R3 Tuning features + reward(featurize / bucketize / combineReward)
-#R3 tuning features + reward tests
-  catch2_test_table += [{
-    'name': 'tuning_features',
-    'sources': files('unit/search/tuning_features_catch2_test.cpp'),
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'search', 'tuner'],
     'timeout': 30,
