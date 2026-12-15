@@ -608,7 +608,8 @@ private:
                                                 const ProgressFn& progress);
     boost::asio::awaitable<RepairOperationResult>
     recoverStuckDocumentsAsync(const RepairRequest& req, const ProgressFn& progress,
-                               std::atomic<bool>* cancelRequested = nullptr);
+                               std::atomic<bool>* cancelRequested = nullptr,
+                               int maxQueueRetries = -1);
 
     struct StuckDocumentInfo {
         enum Category { FailedExtraction, GhostSuccess, StalledPending, StalledProcessing };

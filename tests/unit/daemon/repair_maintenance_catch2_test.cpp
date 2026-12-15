@@ -978,25 +978,32 @@ TEST_CASE("PeriodicMaintenanceScheduler enforces single scan slot and one-shot r
                .usesScanSlot = false,
                .nextDue = t0,
                .enabled = []() { return true; },
-               .run = [&]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+               .run = [&]() -> PeriodicMaintenanceScheduler::RunOutcome {
                    ++oneShotRuns;
-                   return std::nullopt;
+                   return {std::nullopt, true};
+               }});
+    sched.add({.name = "scan_noop",
+               .usesScanSlot = true,
+               .nextDue = t0,
+               .enabled = []() { return true; },
+               .run = []() -> PeriodicMaintenanceScheduler::RunOutcome {
+                   return {std::chrono::hours{1}, false};
                }});
     sched.add({.name = "scan_a",
                .usesScanSlot = true,
                .nextDue = t0,
                .enabled = []() { return true; },
-               .run = [&]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+               .run = [&]() -> PeriodicMaintenanceScheduler::RunOutcome {
                    ++scanARuns;
-                   return std::chrono::hours{1};
+                   return {std::chrono::hours{1}, true};
                }});
     sched.add({.name = "scan_b",
                .usesScanSlot = true,
                .nextDue = t0,
                .enabled = []() { return true; },
-               .run = [&]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+               .run = [&]() -> PeriodicMaintenanceScheduler::RunOutcome {
                    ++scanBRuns;
-                   return std::chrono::hours{1};
+                   return {std::chrono::hours{1}, true};
                }});
 
     // First tick: oneshot + scan_a run; scan_b is deferred because scan slot is already taken.

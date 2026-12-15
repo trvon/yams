@@ -123,19 +123,25 @@ public:
     using Duration = Clock::duration;
     using TimePoint = Clock::time_point;
 
+    struct RunOutcome {
+        /// Next wait duration, or std::nullopt when the task is permanently done.
+        std::optional<Duration> nextDelay;
+        /// Whether the task actually performed scan/maintenance work (controls scan-slot budget).
+        bool didWork{true};
+    };
+
     struct Task {
         std::string name;
         bool usesScanSlot{false};
         TimePoint nextDue{Clock::now()};
         std::function<bool()> enabled;
-        /// Returns next delay, or std::nullopt when the task is permanently done.
-        std::function<std::optional<Duration>()> run;
+        std::function<RunOutcome()> run;
         bool retired{false};
     };
 
     void add(Task task) { tasks_.push_back(std::move(task)); }
 
-    /// Runs all due, enabled tasks. Returns true if any `usesScanSlot` task ran.
+    /// Runs all due, enabled tasks. Returns true if any `usesScanSlot` task performed work.
     bool runDue(TimePoint now) {
         bool scanSlotUsed = false;
         for (auto& task : tasks_) {
@@ -151,13 +157,13 @@ public:
             if (task.enabled && !task.enabled()) {
                 continue;
             }
-            auto nextDelay = task.run ? task.run() : std::optional<Duration>{std::nullopt};
-            if (!nextDelay.has_value()) {
+            auto outcome = task.run ? task.run() : RunOutcome{std::nullopt, false};
+            if (!outcome.nextDelay.has_value()) {
                 task.retired = true;
             } else {
-                task.nextDue = Clock::now() + *nextDelay;
+                task.nextDue = now + *outcome.nextDelay;
             }
-            if (task.usesScanSlot) {
+            if (task.usesScanSlot && outcome.didWork) {
                 scanSlotUsed = true;
             }
         }

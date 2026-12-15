@@ -268,14 +268,15 @@ queueWithBackoff(std::shared_ptr<SpscQueue<JobT>> queue, JobT&& job,
                  boost::asio::steady_timer& timer, std::atomic<bool>& running,
                  const std::string& jobTypeName, size_t jobSize, int initialDelayMs = 50,
                  int maxDelayMs = 1000, std::function<bool()> shouldStop = {},
-                 std::function<void()> onQueueFull = {}) {
+                 std::function<void()> onQueueFull = {}, int maxRetries = -1) {
     const auto queueStart = std::chrono::steady_clock::now();
     uint64_t totalWaitMs = 0;
     int retries = 0;
     // try_push moves `job` only when it returns true.
     // NOLINTNEXTLINE(bugprone-use-after-move)
     while (!queue->try_push(std::forward<JobT>(job))) {
-        if (!running.load(std::memory_order_relaxed) || (shouldStop && shouldStop()))
+        if (!running.load(std::memory_order_relaxed) || (shouldStop && shouldStop()) ||
+            (maxRetries >= 0 && retries >= maxRetries))
             co_return false;
         if (retries == 0 && onQueueFull)
             onQueueFull();
@@ -479,9 +480,9 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
         .usesScanSlot = false,
         .nextDue = startNow,
         .enabled = [this]() { return maintenanceAllowed(); },
-        .run = [this]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+        .run = [this]() -> PeriodicMaintenanceScheduler::RunOutcome {
             performVectorCleanup();
-            return std::nullopt; // one-shot
+            return {std::nullopt, true}; // one-shot
         },
     });
     maintenance.add({
@@ -495,11 +496,11 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
                            ResourcePressureLevel::Warning &&
                        ResourceGovernor::instance().admitDeferrable(DeferrableWork::RepairScan);
             },
-        .run = [this]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+        .run = [this]() -> PeriodicMaintenanceScheduler::RunOutcome {
             if (backfillLegacySnapshotKeysBatch()) {
-                return std::nullopt; // backfill complete
+                return {std::nullopt, true}; // backfill complete
             }
-            return std::chrono::milliseconds{200};
+            return {std::chrono::milliseconds{200}, true};
         },
     });
     maintenance.add({
@@ -511,14 +512,16 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
                 return cfg_.pathTreeRepairInterval.count() > 0 &&
                        PeriodicMaintenanceScheduler::Clock::now() >= nextPathTreeRepair_;
             },
-        .run = [this]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+        .run = [this]() -> PeriodicMaintenanceScheduler::RunOutcome {
             const bool ran = runPathTreeRepairBatch().has_value();
             if (!ran) {
-                return std::chrono::milliseconds{0};
+                return {std::chrono::milliseconds{0}, false};
             }
             const auto now = PeriodicMaintenanceScheduler::Clock::now();
-            return (nextPathTreeRepair_ > now) ? (nextPathTreeRepair_ - now)
-                                               : PeriodicMaintenanceScheduler::Duration{0};
+            const auto delay = (nextPathTreeRepair_ > now)
+                                   ? (nextPathTreeRepair_ - now)
+                                   : PeriodicMaintenanceScheduler::Duration{0};
+            return {delay, true};
         },
     });
     maintenance.add({
@@ -526,9 +529,9 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
         .usesScanSlot = false,
         .nextDue = startNow,
         .enabled = [this]() { return maintenanceAllowed(); },
-        .run = [this, shutdownState]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+        .run = [this, shutdownState]() -> PeriodicMaintenanceScheduler::RunOutcome {
             (void)runRecoveryArtifactMaintenance();
-            return shutdownState->config.recoveryArtifactSweepInterval;
+            return {shutdownState->config.recoveryArtifactSweepInterval, true};
         },
     });
     maintenance.add({
@@ -540,12 +543,13 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
                 return cfg_.vectorVacuumInterval.count() > 0 &&
                        vectorVacuumAdmitted(collectVectorVacuumSignals());
             },
-        .run = [this]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+        .run = [this]() -> PeriodicMaintenanceScheduler::RunOutcome {
             const auto outcome = runVectorVacuumMaintenance();
             const bool yielded = outcome && (outcome->status == SqliteVacuumStatus::Busy ||
                                              outcome->status == SqliteVacuumStatus::Interrupted);
-            return yielded ? PeriodicMaintenanceScheduler::Duration(cfg_.maintenanceDelay)
-                           : PeriodicMaintenanceScheduler::Duration(cfg_.vectorVacuumInterval);
+            return {yielded ? PeriodicMaintenanceScheduler::Duration(cfg_.maintenanceDelay)
+                            : PeriodicMaintenanceScheduler::Duration(cfg_.vectorVacuumInterval),
+                    true};
         },
     });
     maintenance.add({
@@ -2032,7 +2036,7 @@ RepairService::detectStuckDocuments(int32_t maxRetries) {
 
 boost::asio::awaitable<RepairOperationResult>
 RepairService::recoverStuckDocumentsAsync(const RepairRequest& req, const ProgressFn& progress,
-                                          std::atomic<bool>* cancelRequested) {
+                                          std::atomic<bool>* cancelRequested, int maxQueueRetries) {
     RepairOperationResult result;
     result.operation = "stuck_docs";
 
@@ -2121,7 +2125,7 @@ RepairService::recoverStuckDocumentsAsync(const RepairRequest& req, const Progre
         const bool pushed =
             co_await queueWithBackoff(postIngestChannel, std::move(task), timer,
                                       shutdownState_ ? shutdownState_->running : running_, jobLabel,
-                                      1, 500, 500, isCanceled, notifyQueueFull);
+                                      1, 500, 500, isCanceled, notifyQueueFull, maxQueueRetries);
         if (pushed) {
             TuningManager::notifyWakeup();
             ++result.succeeded;
@@ -2160,8 +2164,9 @@ RepairService::recoverStuckDocumentsAsync(const RepairRequest& req, const Progre
 RepairOperationResult RepairService::recoverStuckDocuments(const RepairRequest& req,
                                                            const ProgressFn& progress) {
     boost::asio::io_context io;
-    auto fut = boost::asio::co_spawn(io, recoverStuckDocumentsAsync(req, progress, nullptr),
-                                     boost::asio::use_future);
+    auto fut = boost::asio::co_spawn(
+        io, recoverStuckDocumentsAsync(req, progress, nullptr, /*maxQueueRetries=*/20),
+        boost::asio::use_future);
     io.run();
     return fut.get();
 }
