@@ -7,7 +7,7 @@
 namespace yams::ingest {
 
 namespace {
-constexpr size_t kMaxTextToPersistInMetadataBytes = 16ULL * 1024 * 1024; // 16 MiB (best-effort)
+constexpr size_t kMaxLanguageDetectSampleBytes = 64ULL * 1024;
 }
 
 Result<void> persist_content_and_index(metadata::IMetadataRepository& meta, int64_t docId,
@@ -18,16 +18,15 @@ Result<void> persist_content_and_index(metadata::IMetadataRepository& meta, int6
         metadata::BatchContentEntry entry;
         entry.documentId = docId;
         entry.title = title;
-        if (text.size() > kMaxTextToPersistInMetadataBytes) {
-            entry.contentText = text.substr(0, kMaxTextToPersistInMetadataBytes);
-        } else {
-            entry.contentText = text;
-        }
+        entry.contentText = text;
         entry.mimeType = mime;
         entry.extractionMethod = method;
         double langConfidence = 0.0;
+        const std::string langSample = text.size() > kMaxLanguageDetectSampleBytes
+                                           ? text.substr(0, kMaxLanguageDetectSampleBytes)
+                                           : text;
         entry.language =
-            yams::extraction::LanguageDetector::detectLanguage(entry.contentText, &langConfidence);
+            yams::extraction::LanguageDetector::detectLanguage(langSample, &langConfidence);
 
         // Single atomic BEGIN IMMEDIATE transaction covering document_content, documents_fts,
         // and extraction_status (replaces 3 separate write-pool transactions).

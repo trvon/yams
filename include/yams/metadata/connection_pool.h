@@ -35,7 +35,6 @@ struct ConnectionPoolConfig {
     float reservedConnectionsPct = 0.20f;
     std::chrono::seconds idleTimeout{300};
     std::chrono::seconds maxConnectionAge{3600};
-    std::chrono::seconds healthCheckInterval{30};
     std::chrono::seconds connectTimeout{2};
     std::chrono::milliseconds busyTimeout{100};
     bool enableWAL = true;
@@ -50,6 +49,8 @@ struct ConnectionPoolConfig {
     std::optional<int> walAutocheckpointPages;
     /// Optional SQLite journal_size_limit in bytes.
     std::optional<int64_t> journalSizeLimitBytes;
+    /// Minimum age between acquire()-time SELECT 1 health probes (0 disables caching).
+    std::chrono::seconds healthCheckInterval{30};
 };
 
 /**

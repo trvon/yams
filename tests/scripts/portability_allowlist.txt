@@ -27,7 +27,7 @@ include/yams/daemon/resource/gpu_info.h:370:portability/env-read # reviewed raw 
 include/yams/daemon/resource/gpu_info.h:387:portability/env-read # reviewed raw environment read
 include/yams/daemon/resource/gpu_info.h:441:portability/env-read # reviewed raw environment read
 include/yams/mcp/tool_registry.h:32:portability/env-read # reviewed raw environment read
-include/yams/metadata/connection_pool.h:318:portability/jthread # feature-test guarded std::jthread
+include/yams/metadata/connection_pool.h:319:portability/jthread # feature-test guarded std::jthread
 plugins/glint/gliner_session.cpp:37:portability/env-read # reviewed raw environment read
 plugins/onnx/model_provider.cpp:90:portability/env-read # reviewed raw environment read
 plugins/onnx/model_provider.cpp:101:portability/env-read # reviewed raw environment read
