@@ -177,6 +177,11 @@ public:
     [[nodiscard]] size_t testing_bytes_sent() const {
         return stats_.bytes_sent.load(std::memory_order_relaxed);
     }
+
+    [[nodiscard]] std::shared_ptr<RequestContext>
+    testing_find_request_context(uint64_t request_id) {
+        return find_request_context(request_id);
+    }
 #endif
 
 private:

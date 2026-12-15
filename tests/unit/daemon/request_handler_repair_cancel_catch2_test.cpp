@@ -5,6 +5,7 @@
 #include <yams/daemon/components/RequestDispatcher.h>
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/components/StateComponent.h>
+#include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/ipc/message_framing.h>
 #include <yams/daemon/ipc/request_context_registry.h>
 #include <yams/daemon/ipc/request_handler.h>
@@ -320,4 +321,191 @@ TEST_CASE("RequestHandler: RepairRequest streaming writes refresh connection act
     REQUIRE(baseline >= 1);
     REQUIRE(waitForCondition(
         2s, [&] { return activityCount.load(std::memory_order_relaxed) > baseline; }));
+}
+
+TEST_CASE("RequestHandler: duplicate live request_id is rejected without clobbering active context",
+          "[daemon][ipc][repair][mux][request-id]") {
+#ifdef _WIN32
+    SKIP("Unix domain socket tests skipped on Windows");
+#endif
+
+    DaemonConfig config;
+    StateComponent state;
+    DaemonLifecycleFsm lifecycle;
+    ServiceManager serviceManager(config, state, lifecycle);
+
+    auto repo = std::make_shared<BlockingRepairMetadataRepository>();
+    serviceManager.__test_setMetadataRepo(repo);
+    serviceManager.startRepairService([] { return size_t{0}; });
+    ScopeExit stopRepair([&] { serviceManager.stopRepairService(); });
+    ScopeExit releaseRepo([&] { repo->release(); });
+
+    RequestDispatcher dispatcher(nullptr, &serviceManager, &state);
+    boost::asio::io_context io;
+
+    RequestHandler::Config handlerConfig;
+    handlerConfig.enable_multiplexing = true;
+    handlerConfig.enable_streaming = true;
+    handlerConfig.stream_chunk_timeout = 500ms;
+    auto handler = std::make_shared<RequestHandler>(&dispatcher, handlerConfig);
+
+    boost::asio::local::stream_protocol::socket clientSock(io);
+    boost::asio::local::stream_protocol::socket serverSock(io);
+    boost::asio::local::connect_pair(clientSock, serverSock);
+
+    yams::compat::stop_source stopSource;
+    auto serverSockPtr =
+        std::make_shared<boost::asio::local::stream_protocol::socket>(std::move(serverSock));
+    boost::asio::co_spawn(
+        io,
+        [handler, serverSockPtr, token = stopSource.get_token()]() -> boost::asio::awaitable<void> {
+            co_await handler->handle_connection(serverSockPtr, token, 1);
+            co_return;
+        },
+        boost::asio::detached);
+
+    auto work = boost::asio::make_work_guard(io);
+    std::thread ioThread([&io]() { io.run(); });
+    ScopeExit stopIo([&] {
+        stopSource.request_stop();
+        boost::system::error_code ec;
+        clientSock.close(ec);
+        work.reset();
+        if (ioThread.joinable()) {
+            ioThread.join();
+        }
+    });
+
+    constexpr uint64_t kRequestId = 79;
+    RepairRequest repairReq;
+    repairReq.repairDownloads = true;
+
+    Message firstReq;
+    firstReq.version = 1;
+    firstReq.requestId = kRequestId;
+    firstReq.expectsStreamingResponse = true;
+    firstReq.payload = Request{std::in_place_type<RepairRequest>, repairReq};
+
+    MessageFramer framer(1024 * 1024);
+    std::vector<uint8_t> frame;
+    REQUIRE(framer.frame_message_into(firstReq, frame));
+    boost::asio::write(clientSock, boost::asio::buffer(frame));
+
+    auto headerMessage = readMessageWithTimeout(clientSock, framer, 2s);
+    REQUIRE(headerMessage.has_value());
+    CHECK(headerMessage->requestId == kRequestId);
+    REQUIRE(repo->waitUntilEntered(2s));
+
+    // Send a second request reusing the live request_id; handler must reject it cleanly
+    // without overwriting the active RequestContext for the in-flight repair stream.
+    Message dupReq;
+    dupReq.version = 1;
+    dupReq.requestId = kRequestId;
+    dupReq.expectsStreamingResponse = false;
+    dupReq.payload = Request{PingRequest{}};
+    frame.clear();
+    REQUIRE(framer.frame_message_into(dupReq, frame));
+    boost::asio::write(clientSock, boost::asio::buffer(frame));
+
+    auto dupResp = readMessageWithTimeout(clientSock, framer, 2s);
+    REQUIRE(dupResp.has_value());
+    CHECK(dupResp->requestId == kRequestId);
+    auto* respPayload = std::get_if<Response>(&dupResp->payload);
+    REQUIRE(respPayload != nullptr);
+    auto* err = std::get_if<ErrorResponse>(respPayload);
+    REQUIRE(err != nullptr);
+    CHECK(err->code == ErrorCode::InvalidArgument);
+
+    // Original live context must still be registered and cancellable.
+    REQUIRE(RequestContextRegistry::instance().cancel(kRequestId));
+}
+
+TEST_CASE("RequestHandler: producer stream write failure aborts and cancels producer on open "
+          "connection",
+          "[daemon][ipc][repair][embed][write-error][cancel]") {
+#ifdef _WIN32
+    SKIP("Unix domain socket tests skipped on Windows");
+#endif
+
+    DaemonConfig config;
+    StateComponent state;
+    DaemonLifecycleFsm lifecycle;
+    ServiceManager serviceManager(config, state, lifecycle);
+
+    auto repo = std::make_shared<BlockingRepairMetadataRepository>();
+    serviceManager.__test_setMetadataRepo(repo);
+    serviceManager.startRepairService([] { return size_t{0}; });
+    ScopeExit stopRepair([&] { serviceManager.stopRepairService(); });
+    ScopeExit releaseRepo([&] { repo->release(); });
+
+    RequestDispatcher dispatcher(nullptr, &serviceManager, &state);
+    boost::asio::io_context io;
+
+    RequestHandler::Config handlerConfig;
+    handlerConfig.enable_multiplexing = true;
+    handlerConfig.enable_streaming = true;
+    handlerConfig.stream_chunk_timeout = 25ms;
+    auto handler = std::make_shared<RequestHandler>(&dispatcher, handlerConfig);
+
+    boost::asio::local::stream_protocol::socket clientSock(io);
+    boost::asio::local::stream_protocol::socket serverSock(io);
+    boost::asio::local::connect_pair(clientSock, serverSock);
+
+    yams::compat::stop_source stopSource;
+    auto serverSockPtr =
+        std::make_shared<boost::asio::local::stream_protocol::socket>(std::move(serverSock));
+    boost::asio::co_spawn(
+        io,
+        [handler, serverSockPtr, token = stopSource.get_token()]() -> boost::asio::awaitable<void> {
+            co_await handler->handle_connection(serverSockPtr, token, 1);
+            co_return;
+        },
+        boost::asio::detached);
+
+    auto work = boost::asio::make_work_guard(io);
+    std::thread ioThread([&io]() { io.run(); });
+    ScopeExit stopIo([&] {
+        stopSource.request_stop();
+        boost::system::error_code ec;
+        clientSock.close(ec);
+        work.reset();
+        if (ioThread.joinable()) {
+            ioThread.join();
+        }
+    });
+
+    constexpr uint64_t kRequestId = 80;
+    RepairRequest repairReq;
+    repairReq.repairDownloads = true;
+
+    Message request;
+    request.version = 1;
+    request.requestId = kRequestId;
+    request.expectsStreamingResponse = true;
+    request.payload = Request{std::in_place_type<RepairRequest>, repairReq};
+
+    MessageFramer framer(1024 * 1024);
+    std::vector<uint8_t> frame;
+    REQUIRE(framer.frame_message_into(request, frame));
+    boost::asio::write(clientSock, boost::asio::buffer(frame));
+
+    auto headerMessage = readMessageWithTimeout(clientSock, framer, 2s);
+    REQUIRE(headerMessage.has_value());
+    CHECK(headerMessage->requestId == kRequestId);
+    REQUIRE(repo->waitUntilEntered(2s));
+
+    auto ctx = handler->testing_find_request_context(kRequestId);
+    REQUIRE(ctx != nullptr);
+    REQUIRE_FALSE(ctx->canceled.load(std::memory_order_relaxed));
+
+    // Saturate FairWriter's per_request_queue_cap for kRequestId while keeping the connection open
+    // so the next keepalive chunk write fails with ResourceExhausted, exercising
+    // ProducerEventStream::abort() without a socket disconnect.
+    const auto frameCap = TuneAdvisor::serverQueueFramesCap();
+    for (size_t i = 0; i < frameCap; ++i) {
+        auto sat = handler->testing_enqueue_frame_sync(kRequestId, std::vector<uint8_t>{1}, false);
+        REQUIRE(sat.has_value());
+    }
+
+    REQUIRE(waitForCondition(2s, [&] { return ctx->canceled.load(std::memory_order_relaxed); }));
 }

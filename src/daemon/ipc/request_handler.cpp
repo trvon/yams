@@ -868,6 +868,11 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                             (void)co_await send_error_response(
                                 *sock, ErrorCode::ResourceExhausted, "Too many in-flight requests",
                                 message.requestId, std::nullopt, &fsm);
+                        } else if (find_request_context(message.requestId) != nullptr) {
+                            completed_requests->fetch_add(1, std::memory_order_release);
+                            (void)co_await send_error_response(
+                                *sock, ErrorCode::InvalidArgument, "Duplicate live request_id",
+                                message.requestId, std::nullopt, &fsm);
                         } else {
                             inflight_.fetch_add(1, std::memory_order_relaxed);
                             auto request_id = message.requestId;
