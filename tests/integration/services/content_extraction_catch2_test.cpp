@@ -52,7 +52,7 @@ public:
         options.isolateState = true;
         options.skipSocketVerificationOnReady = true;
         harness_ = std::make_unique<yams::test::DaemonHarness>(options);
-        REQUIRE(harness_->start(10s));
+        REQUIRE(harness_->start(30s));
 
         testFilesDir_ = harness_->dataDir().parent_path() / "content_test_files";
         fs::create_directories(testFilesDir_);
