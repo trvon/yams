@@ -104,6 +104,126 @@ uint64_t repairOperationCode(std::string_view operation) {
     return metrics::repairOperationCodeForName(operation);
 }
 
+inline void emitRepairProgress(const RepairService::ProgressFn& progress, const char* operation,
+                               std::string phase, std::uint64_t processed, std::uint64_t total,
+                               std::uint64_t succeeded, std::uint64_t failed, std::uint64_t skipped,
+                               std::string message) {
+    if (!progress) {
+        return;
+    }
+    RepairEvent ev;
+    ev.phase = std::move(phase);
+    ev.operation = operation;
+    ev.processed = processed;
+    ev.total = total;
+    ev.succeeded = succeeded;
+    ev.failed = failed;
+    ev.skipped = skipped;
+    ev.message = std::move(message);
+    progress(ev);
+}
+
+/// RAII SQLite handle for bounded live-safe maintenance operations (optimize / refs prune).
+class SqliteMaintenanceHandle {
+public:
+    SqliteMaintenanceHandle() = default;
+    ~SqliteMaintenanceHandle() { close(); }
+    SqliteMaintenanceHandle(const SqliteMaintenanceHandle&) = delete;
+    SqliteMaintenanceHandle& operator=(const SqliteMaintenanceHandle&) = delete;
+
+    bool open(const std::filesystem::path& path, const char* label, std::string& failMsg) {
+        if (sqlite3_open_v2(path.string().c_str(), &db_, SQLITE_OPEN_READWRITE, nullptr) !=
+            SQLITE_OK) {
+            failMsg += std::string(label) + ": failed to open; ";
+            close();
+            return false;
+        }
+        sqlite3_busy_timeout(db_, 5000);
+        return true;
+    }
+
+    void close() {
+        if (db_) {
+            sqlite3_progress_handler(db_, 0, nullptr, nullptr);
+            sqlite3_close_v2(db_);
+            db_ = nullptr;
+        }
+    }
+
+    [[nodiscard]] sqlite3* get() const noexcept { return db_; }
+
+    std::optional<std::int64_t> queryInt64(const char* sql) const {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+            return std::nullopt;
+        }
+        std::optional<std::int64_t> out;
+        if (sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) != SQLITE_NULL) {
+            out = sqlite3_column_int64(stmt, 0);
+        }
+        sqlite3_finalize(stmt);
+        return out;
+    }
+
+    bool tableExists(const char* name) const {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_,
+                               "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+                               -1, &stmt, nullptr) != SQLITE_OK) {
+            return false;
+        }
+        sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC);
+        const bool exists = (sqlite3_step(stmt) == SQLITE_ROW);
+        sqlite3_finalize(stmt);
+        return exists;
+    }
+
+    bool hasAnyRow(const char* sql) const {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+            return false;
+        }
+        const bool found = (sqlite3_step(stmt) == SQLITE_ROW);
+        sqlite3_finalize(stmt);
+        return found;
+    }
+
+    bool exec(const char* sql, const char* label, std::string& failMsg, bool recordFailure = true,
+              const char* errLabel = nullptr) const {
+        char* errMsg = nullptr;
+        if (sqlite3_exec(db_, sql, nullptr, nullptr, &errMsg) == SQLITE_OK) {
+            return true;
+        }
+        std::string error = errMsg ? errMsg : sqlite3_errmsg(db_);
+        sqlite3_free(errMsg);
+        if (recordFailure) {
+            failMsg += std::string(label) + ": " + (errLabel ? errLabel : sql) +
+                       " failed: " + error + "; ";
+        }
+        return false;
+    }
+
+    void checkpointWalPassive(const char* label) const {
+        int walLog = 0;
+        int walCkpt = 0;
+        sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_PASSIVE, &walLog, &walCkpt);
+        spdlog::info("[Optimize] {} WAL checkpoint: log={} checkpointed={}", label, walLog,
+                     walCkpt);
+    }
+
+    bool runPragmaOptimize(const char* label, std::string& failMsg) const {
+        const bool ok = exec("PRAGMA analysis_limit=1000", label, failMsg) &&
+                        exec("PRAGMA optimize", label, failMsg);
+        if (ok) {
+            spdlog::info("[Optimize] {} PRAGMA optimize completed", label);
+        }
+        return ok;
+    }
+
+private:
+    sqlite3* db_{nullptr};
+};
+
 // Check the shared vector compatibility policy used by search and initialization.
 bool vectorsDisabledByEnv() {
     return !yams::config::resolve_vector_environment().enabled;
@@ -3167,14 +3287,9 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
         }
     }
 
-    if (progress) {
-        RepairEvent ev;
-        ev.phase = "repairing";
-        ev.operation = "chunks";
-        ev.message = "Loaded " + std::to_string(referencedHashes.size()) +
-                     " referenced hashes, scanning manifests...";
-        progress(ev);
-    }
+    emitRepairProgress(progress, "chunks", "repairing", 0, 0, 0, 0, 0,
+                       "Loaded " + std::to_string(referencedHashes.size()) +
+                           " referenced hashes, scanning manifests...");
 
     // Every manifest is a reference to its chunks (and to the whole-file object), even when
     // refs.db has drifted. Manifests live under storage/manifests; older stores kept some next to
@@ -3257,12 +3372,9 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
                 continue;
             ++dirsScanned;
             // Emit progress every 64 prefix dirs to keep the stream alive
-            if (progress && dirsScanned % 64 == 0) {
-                RepairEvent ev;
-                ev.phase = "repairing";
-                ev.operation = "chunks";
-                ev.message = "Scanning directory " + std::to_string(dirsScanned) + "...";
-                progress(ev);
+            if (dirsScanned % 64 == 0) {
+                emitRepairProgress(progress, "chunks", "repairing", 0, 0, 0, 0, 0,
+                                   "Scanning directory " + std::to_string(dirsScanned) + "...");
             }
             std::string dirName = dirEntry.path().filename().string();
             for (const auto& fileEntry : fs::directory_iterator(dirEntry.path())) {
@@ -3576,16 +3688,9 @@ RepairOperationResult RepairService::rebuildFts5Index(const RepairRequest& req,
 
     // Cursor pagination avoids materializing the full corpus and gives the daemon
     // regular scheduling/progress boundaries during large FTS5 repairs.
-    if (progress) {
-        RepairEvent ev;
-        ev.phase = "repairing";
-        ev.operation = "fts5";
-        ev.processed = 0;
-        ev.total = 0;
-        ev.message =
-            "Rebuilding FTS5 index in slices (batch=" + std::to_string(budget.maxDocuments) + ")";
-        progress(ev);
-    }
+    emitRepairProgress(
+        progress, "fts5", "repairing", 0, 0, 0, 0, 0,
+        "Rebuilding FTS5 index in slices (batch=" + std::to_string(budget.maxDocuments) + ")");
 
     while (!finished) {
         if (isCanceled()) {
@@ -3644,17 +3749,11 @@ RepairOperationResult RepairService::rebuildFts5Index(const RepairRequest& req,
 
                 // Emit progress frequently so the streaming layer has events to send
                 // (prevents client read timeouts during large rebuilds).
-                if (progress && docsSeen % 25 == 0) {
-                    RepairEvent ev;
-                    ev.phase = "repairing";
-                    ev.operation = "fts5";
-                    ev.processed = docsSeen;
-                    ev.total = 0;
-                    ev.succeeded = result.succeeded;
-                    ev.failed = result.failed;
-                    ev.skipped = result.skipped;
-                    ev.message = "Rebuilding FTS5 index (scanned " + std::to_string(docsSeen) + ")";
-                    progress(ev);
+                if (docsSeen % 25 == 0) {
+                    emitRepairProgress(progress, "fts5", "repairing", docsSeen, 0, result.succeeded,
+                                       result.failed, result.skipped,
+                                       "Rebuilding FTS5 index (scanned " +
+                                           std::to_string(docsSeen) + ")");
                 }
 
                 auto extractionStatus = d.extractionStatus;
@@ -3862,13 +3961,8 @@ PreparedEmbeddingRepair prepareEmbeddingRepairCandidates(const RepairServiceCont
         return prepared;
     }
 
-    if (progress) {
-        RepairEvent ev;
-        ev.phase = "repairing";
-        ev.operation = "embeddings";
-        ev.message = "Scanning metadata candidates for missing embeddings";
-        progress(ev);
-    }
+    emitRepairProgress(progress, "embeddings", "repairing", 0, 0, 0, 0, 0,
+                       "Scanning metadata candidates for missing embeddings");
 
     auto candidateScanResult =
         yams::repair::selectEmbeddingRepairCandidates(*prepared.meta, req.includeMime, req.force);
@@ -3886,15 +3980,9 @@ PreparedEmbeddingRepair prepareEmbeddingRepairCandidates(const RepairServiceCont
                  candidateScan.eligibleByMime, candidateScan.eligibleByExtractedText,
                  candidateScan.excludedSamples.size(), req.force ? 1 : 0, req.force ? 0 : 1);
 
-    if (progress) {
-        RepairEvent ev;
-        ev.phase = "repairing";
-        ev.operation = "embeddings";
-        ev.total = prepared.hashes.size();
-        ev.message = "Found " + std::to_string(prepared.hashes.size()) +
-                     " eligible documents missing embeddings";
-        progress(ev);
-    }
+    emitRepairProgress(progress, "embeddings", "repairing", 0, prepared.hashes.size(), 0, 0, 0,
+                       "Found " + std::to_string(prepared.hashes.size()) +
+                           " eligible documents missing embeddings");
 
     prepared.result.processed = prepared.hashes.size();
     prepared.result.skipped = 0;
@@ -4005,19 +4093,10 @@ RepairService::generateMissingEmbeddingsAsync(const RepairRequest& req, const Pr
         result.succeeded += batch.size();
         result.processed = result.succeeded + result.failed + result.skipped;
 
-        if (progress) {
-            RepairEvent ev;
-            ev.phase = "repairing";
-            ev.operation = "embeddings";
-            ev.processed = std::min(end, hashes.size());
-            ev.total = hashes.size();
-            ev.succeeded = result.succeeded;
-            ev.failed = result.failed;
-            ev.skipped = result.skipped;
-            ev.message = "queued daemon embed batch " + std::to_string(batchIndex) + "/" +
-                         std::to_string(totalBatches);
-            progress(ev);
-        }
+        emitRepairProgress(progress, "embeddings", "repairing", std::min(end, hashes.size()),
+                           hashes.size(), result.succeeded, result.failed, result.skipped,
+                           "queued daemon embed batch " + std::to_string(batchIndex) + "/" +
+                               std::to_string(totalBatches));
     }
 
     result.message = "Queued " + std::to_string(result.succeeded) + " docs for embedding";
@@ -4269,164 +4348,58 @@ RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
     // Helper: run live-safe SQLite maintenance for a single database.
     //
     // Avoid VACUUM here. `repair` runs inside the daemon while the same process owns long-lived
-    // metadata/vector connections. A full VACUUM needs heavyweight locks and can create a large
-    // transient database copy; on large stores this can stall repair streaming or exhaust disk/RSS,
-    // surfacing to the CLI as `[ipc:eof]` if the daemon disconnects. Keep daemon repair maintenance
-    // bounded: checkpoint opportunistically and let SQLite's PRAGMA optimize choose cheap work.
+    // metadata/vector connections. Keep daemon repair maintenance bounded: checkpoint
+    // opportunistically and let SQLite's PRAGMA optimize choose cheap work.
+    auto emitOpt = [&](const char* label, std::string message) {
+        emitRepairProgress(progress, "optimize", "repairing", result.processed, 0, succeeded,
+                           result.failed, 0, std::string(label) + ": " + std::move(message));
+    };
+
     auto optimizeOne = [&](const fs::path& path, const char* label) {
-        sqlite3* db = nullptr;
-        if (sqlite3_open_v2(path.string().c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) !=
-            SQLITE_OK) {
-            failMsg += std::string(label) + ": failed to open; ";
-            if (db)
-                sqlite3_close(db);
+        SqliteMaintenanceHandle conn;
+        if (!conn.open(path, label, failMsg)) {
             return false;
         }
-        sqlite3_busy_timeout(db, 5000);
-
-        auto emit = [&](std::string phase, std::string message) {
-            if (!progress)
-                return;
-            RepairEvent ev;
-            ev.operation = "optimize";
-            ev.phase = std::move(phase);
-            ev.processed = result.processed;
-            ev.succeeded = succeeded;
-            ev.failed = result.failed;
-            ev.message = std::string(label) + ": " + message;
-            progress(ev);
-        };
-
-        emit("repairing", "checkpointing WAL");
-        int walLog = 0, walCkpt = 0;
-        sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_PASSIVE, &walLog, &walCkpt);
-        spdlog::info("[Optimize] {} WAL checkpoint: log={} checkpointed={}", label, walLog,
-                     walCkpt);
-
-        auto exec = [&](const char* sql) -> bool {
-            char* errMsg = nullptr;
-            const int rc = sqlite3_exec(db, sql, nullptr, nullptr, &errMsg);
-            if (rc == SQLITE_OK)
-                return true;
-            std::string error = errMsg ? errMsg : sqlite3_errmsg(db);
-            sqlite3_free(errMsg);
-            failMsg += std::string(label) + ": " + sql + " failed: " + error + "; ";
-            return false;
-        };
-
-        emit("repairing", "running PRAGMA optimize");
-        bool ok = exec("PRAGMA analysis_limit=1000") && exec("PRAGMA optimize");
+        emitOpt(label, "checkpointing WAL");
+        conn.checkpointWalPassive(label);
+        emitOpt(label, "running PRAGMA optimize");
+        const bool ok = conn.runPragmaOptimize(label, failMsg);
         if (ok) {
-            spdlog::info("[Optimize] {} PRAGMA optimize completed", label);
-            emit("repairing", "optimized");
+            emitOpt(label, "optimized");
         }
-        sqlite3_close(db);
         return ok;
     };
 
     auto optimizeRefsDb = [&](const fs::path& path) {
         constexpr const char* label = "storage/refs.db";
-        sqlite3* db = nullptr;
-        if (sqlite3_open_v2(path.string().c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) !=
-            SQLITE_OK) {
-            failMsg += std::string(label) + ": failed to open; ";
-            if (db)
-                sqlite3_close(db);
+        SqliteMaintenanceHandle conn;
+        if (!conn.open(path, label, failMsg)) {
             return false;
         }
-        struct DbGuard {
-            sqlite3* handle;
-            ~DbGuard() {
-                if (handle) {
-                    sqlite3_progress_handler(handle, 0, nullptr, nullptr);
-                    sqlite3_close_v2(handle);
-                }
-            }
-        } dbGuard{db};
-        sqlite3_busy_timeout(db, 5000);
-
-        auto emit = [&](std::string phase, std::string message) {
-            if (!progress)
-                return;
-            RepairEvent ev;
-            ev.operation = "optimize";
-            ev.phase = std::move(phase);
-            ev.processed = result.processed;
-            ev.succeeded = succeeded;
-            ev.failed = result.failed;
-            ev.message = std::string(label) + ": " + message;
-            progress(ev);
-        };
-
-        auto queryInt64 = [&](const char* sql) -> std::optional<std::int64_t> {
-            sqlite3_stmt* stmt = nullptr;
-            if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-                return std::nullopt;
-            }
-            std::optional<std::int64_t> out;
-            if (sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) != SQLITE_NULL) {
-                out = sqlite3_column_int64(stmt, 0);
-            }
-            sqlite3_finalize(stmt);
-            return out;
-        };
-
-        auto tableExists = [&](const char* name) -> bool {
-            sqlite3_stmt* stmt = nullptr;
-            if (sqlite3_prepare_v2(
-                    db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", -1,
-                    &stmt, nullptr) != SQLITE_OK) {
-                return false;
-            }
-            sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC);
-            const bool exists = (sqlite3_step(stmt) == SQLITE_ROW);
-            sqlite3_finalize(stmt);
-            return exists;
-        };
-
-        auto hasAnyRow = [&](const char* sql) -> bool {
-            sqlite3_stmt* stmt = nullptr;
-            if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-                return false;
-            }
-            const bool found = (sqlite3_step(stmt) == SQLITE_ROW);
-            sqlite3_finalize(stmt);
-            return found;
-        };
-
         auto execSql = [&](const char* sql, bool recordFailure = true,
-                           const char* errLabel = nullptr) -> bool {
-            char* errMsg = nullptr;
-            const int rc = sqlite3_exec(db, sql, nullptr, nullptr, &errMsg);
-            if (rc == SQLITE_OK) {
-                return true;
-            }
-            std::string error = errMsg ? errMsg : sqlite3_errmsg(db);
-            sqlite3_free(errMsg);
-            if (recordFailure) {
-                failMsg += std::string(label) + ": " + (errLabel ? errLabel : sql) +
-                           " failed: " + error + "; ";
-            }
-            return false;
+                           const char* errLabel = nullptr) {
+            return conn.exec(sql, label, failMsg, recordFailure, errLabel);
         };
 
         // 1. Prune bloated ref_audit_log and committed ref_transaction_ops/ref_transactions
         //    via DROP+CREATE inside a transaction (never DELETE over millions of rows).
-        const bool hasAuditLog = tableExists("ref_audit_log");
-        const bool hasTxns = tableExists("ref_transactions");
-        const bool hasTxnOps = tableExists("ref_transaction_ops");
+        const bool hasAuditLog = conn.tableExists("ref_audit_log");
+        const bool hasTxns = conn.tableExists("ref_transactions");
+        const bool hasTxnOps = conn.tableExists("ref_transaction_ops");
 
-        const bool preHasAudit = hasAuditLog && hasAnyRow("SELECT 1 FROM ref_audit_log LIMIT 1");
-        const bool preHasTxns = hasTxns && hasAnyRow("SELECT 1 FROM ref_transactions LIMIT 1");
-        const bool preHasOps = hasTxnOps && hasAnyRow("SELECT 1 FROM ref_transaction_ops LIMIT 1");
+        const bool preHasAudit =
+            hasAuditLog && conn.hasAnyRow("SELECT 1 FROM ref_audit_log LIMIT 1");
+        const bool preHasTxns = hasTxns && conn.hasAnyRow("SELECT 1 FROM ref_transactions LIMIT 1");
+        const bool preHasOps =
+            hasTxnOps && conn.hasAnyRow("SELECT 1 FROM ref_transaction_ops LIMIT 1");
         const bool preHasPending =
             preHasTxns &&
-            hasAnyRow("SELECT 1 FROM ref_transactions WHERE state = 'PENDING' LIMIT 1");
+            conn.hasAnyRow("SELECT 1 FROM ref_transactions WHERE state = 'PENDING' LIMIT 1");
 
         bool pruneOk = true;
         if (preHasAudit || (!preHasPending && (preHasTxns || preHasOps))) {
-            emit("repairing", "pruning audit and transaction logs");
-            const bool fkWasOn = queryInt64("PRAGMA foreign_keys").value_or(1) != 0;
+            emitOpt(label, "pruning audit and transaction logs");
+            const bool fkWasOn = conn.queryInt64("PRAGMA foreign_keys").value_or(1) != 0;
             struct ForeignKeysRestore {
                 sqlite3* handle;
                 bool restore;
@@ -4435,7 +4408,7 @@ RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
                         sqlite3_exec(handle, "PRAGMA foreign_keys = ON", nullptr, nullptr, nullptr);
                     }
                 }
-            } fkRestore{db, fkWasOn};
+            } fkRestore{conn.get(), fkWasOn};
 
             if (fkWasOn) {
                 execSql("PRAGMA foreign_keys = OFF", false);
@@ -4445,7 +4418,7 @@ RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
                 bool prunedAudit = false;
                 bool prunedTxns = false;
 
-                if (hasAuditLog && hasAnyRow("SELECT 1 FROM ref_audit_log LIMIT 1")) {
+                if (hasAuditLog && conn.hasAnyRow("SELECT 1 FROM ref_audit_log LIMIT 1")) {
                     pruneOk = execSql(
                         R"(
                             DROP TABLE IF EXISTS ref_audit_log;
@@ -4470,12 +4443,13 @@ RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
 
                 if (pruneOk && (hasTxns || hasTxnOps)) {
                     const bool txnNonEmpty =
-                        hasTxns && hasAnyRow("SELECT 1 FROM ref_transactions LIMIT 1");
+                        hasTxns && conn.hasAnyRow("SELECT 1 FROM ref_transactions LIMIT 1");
                     const bool opsNonEmpty =
-                        hasTxnOps && hasAnyRow("SELECT 1 FROM ref_transaction_ops LIMIT 1");
+                        hasTxnOps && conn.hasAnyRow("SELECT 1 FROM ref_transaction_ops LIMIT 1");
                     const bool hasPending =
                         txnNonEmpty &&
-                        hasAnyRow("SELECT 1 FROM ref_transactions WHERE state = 'PENDING' LIMIT 1");
+                        conn.hasAnyRow(
+                            "SELECT 1 FROM ref_transactions WHERE state = 'PENDING' LIMIT 1");
                     if (!hasPending && (txnNonEmpty || opsNonEmpty)) {
                         pruneOk = execSql(
                             R"(
@@ -4510,18 +4484,14 @@ RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
                     }
                 }
 
-                if (pruneOk) {
-                    if (execSql("COMMIT", true, "commit prune transaction")) {
-                        spdlog::info("[Optimize] {} pruned audit_log={} transaction_logs={}", label,
-                                     prunedAudit, prunedTxns);
-                    } else {
-                        if (sqlite3_get_autocommit(db) == 0) {
-                            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
-                        }
-                        pruneOk = false;
+                if (pruneOk && execSql("COMMIT", true, "commit prune transaction")) {
+                    spdlog::info("[Optimize] {} pruned audit_log={} transaction_logs={}", label,
+                                 prunedAudit, prunedTxns);
+                } else {
+                    if (sqlite3_get_autocommit(conn.get()) == 0) {
+                        sqlite3_exec(conn.get(), "ROLLBACK", nullptr, nullptr, nullptr);
                     }
-                } else if (sqlite3_get_autocommit(db) == 0) {
-                    sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+                    pruneOk = false;
                 }
             } else {
                 pruneOk = false;
@@ -4530,18 +4500,18 @@ RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
 
         // 2. Reclaim freed space: incremental_vacuum when auto_vacuum == INCREMENTAL (2);
         //    otherwise upgrade to INCREMENTAL + VACUUM when shouldVacuumSqlite & space checks pass.
-        const auto autoVacuum = queryInt64("PRAGMA auto_vacuum").value_or(0);
+        const auto autoVacuum = conn.queryInt64("PRAGMA auto_vacuum").value_or(0);
         if (autoVacuum == 2) {
-            emit("repairing", "reclaiming free pages (incremental_vacuum)");
+            emitOpt(label, "reclaiming free pages (incremental_vacuum)");
             execSql("PRAGMA incremental_vacuum(4096)", false);
             execSql("PRAGMA wal_checkpoint(TRUNCATE)", false);
             spdlog::info("[Optimize] {} incremental_vacuum + WAL truncate completed", label);
         } else {
             std::error_code sizeEc;
             const auto fileBytes = static_cast<std::uint64_t>(fs::file_size(path, sizeEc));
-            const auto pageCount = queryInt64("PRAGMA page_count");
-            const auto freePageCount = queryInt64("PRAGMA freelist_count");
-            const auto pageSize = queryInt64("PRAGMA page_size");
+            const auto pageCount = conn.queryInt64("PRAGMA page_count");
+            const auto freePageCount = conn.queryInt64("PRAGMA freelist_count");
+            const auto pageSize = conn.queryInt64("PRAGMA page_size");
             const bool canCheckVacuum = !sizeEc && pageCount && freePageCount && pageSize &&
                                         *pageCount > 0 && *freePageCount >= 0 && *pageSize > 0;
             bool vacuumed = false;
@@ -4564,7 +4534,7 @@ RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
 
                 if (hasSpaceForSqliteVacuum(fileBytes, availableBytes) &&
                     tempAvailable > liveBytes) {
-                    emit("repairing", "enabling incremental auto_vacuum and compacting");
+                    emitOpt(label, "enabling incremental auto_vacuum and compacting");
                     execSql("PRAGMA temp_store = FILE", false);
                     execSql("PRAGMA auto_vacuum = INCREMENTAL", false);
 
@@ -4581,7 +4551,7 @@ RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
                     } abortCtx{&shouldAbort, &aborted};
 
                     sqlite3_progress_handler(
-                        db, 1000,
+                        conn.get(), 1000,
                         [](void* raw) -> int {
                             auto* ctx = static_cast<AbortContext*>(raw);
                             if ((*ctx->shouldAbortFn)()) {
@@ -4593,8 +4563,8 @@ RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
                         &abortCtx);
 
                     char* errMsg = nullptr;
-                    const int rc = sqlite3_exec(db, "VACUUM", nullptr, nullptr, &errMsg);
-                    sqlite3_progress_handler(db, 0, nullptr, nullptr);
+                    const int rc = sqlite3_exec(conn.get(), "VACUUM", nullptr, nullptr, &errMsg);
+                    sqlite3_progress_handler(conn.get(), 0, nullptr, nullptr);
                     if (rc == SQLITE_OK) {
                         vacuumed = true;
                         execSql("PRAGMA wal_checkpoint(TRUNCATE)", false);
@@ -4602,7 +4572,7 @@ RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
                                      "compacted",
                                      label);
                     } else {
-                        std::string error = errMsg ? errMsg : sqlite3_errmsg(db);
+                        std::string error = errMsg ? errMsg : sqlite3_errmsg(conn.get());
                         sqlite3_free(errMsg);
                         if (aborted || rc == SQLITE_INTERRUPT) {
                             spdlog::info("[Optimize] {} VACUUM interrupted by cancellation", label);
@@ -4616,37 +4586,22 @@ RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
                 }
             }
             if (!vacuumed) {
-                emit("repairing", "checkpointing WAL");
-                int walLog = 0, walCkpt = 0;
-                sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_PASSIVE, &walLog,
-                                          &walCkpt);
-                spdlog::info("[Optimize] {} WAL checkpoint: log={} checkpointed={}", label, walLog,
-                             walCkpt);
+                emitOpt(label, "checkpointing WAL");
+                conn.checkpointWalPassive(label);
             }
         }
 
-        emit("repairing", "running PRAGMA optimize");
-        const bool ok =
-            pruneOk && execSql("PRAGMA analysis_limit=1000") && execSql("PRAGMA optimize");
+        emitOpt(label, "running PRAGMA optimize");
+        const bool ok = pruneOk && conn.runPragmaOptimize(label, failMsg);
         if (ok) {
-            spdlog::info("[Optimize] {} PRAGMA optimize completed", label);
-            emit("repairing", "optimized");
+            emitOpt(label, "optimized");
         }
         return ok;
     };
 
     if (fs::exists(dbPath)) {
         if (auto metaRepo = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr) {
-            if (progress) {
-                RepairEvent ev;
-                ev.operation = "optimize";
-                ev.phase = "repairing";
-                ev.processed = result.processed;
-                ev.succeeded = succeeded;
-                ev.failed = result.failed;
-                ev.message = "yams.db: compressing legacy document_content rows";
-                progress(ev);
-            }
+            emitOpt("yams.db", "compressing legacy document_content rows");
             const auto shouldCancel = [this, cancelRequested]() {
                 return (cancelRequested && cancelRequested->load(std::memory_order_relaxed)) ||
                        (shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire));
@@ -4853,6 +4808,127 @@ bool RepairPlanBuilder::hasWork(const RepairRequest& request) {
            request.repairFts5 || request.repairEmbeddings || request.repairStuckDocs ||
            request.repairGraph || request.repairTopology || request.repairDedupe ||
            request.optimizeDb;
+}
+
+RepairHealthProbe::RepairHealthProbe(std::shared_ptr<metadata::IMetadataRepository> meta,
+                                     std::shared_ptr<vector::VectorDatabase> vectorDb,
+                                     std::shared_ptr<metadata::KnowledgeGraphStore> kgStore)
+    : meta_(std::move(meta)), vectorDb_(std::move(vectorDb)), kgStore_(std::move(kgStore)) {}
+
+bool RepairHealthProbe::vectorsDisabledByEnv() {
+    YAMS_ZONE_SCOPED_N("RepairHealth::vectorsDisabledByEnv");
+    return !yams::config::resolve_vector_environment().enabled;
+}
+
+RepairHealthSnapshot RepairHealthProbe::probe(const RepairHealthOptions& options) const {
+    YAMS_ZONE_SCOPED_N("RepairHealth::probe");
+    RepairHealthSnapshot snapshot;
+    if (!meta_) {
+        snapshot.issues.push_back("Metadata repository not available");
+        return snapshot;
+    }
+
+    bool checkFts5 = options.checkFts5;
+    bool checkEmbeddings = options.checkEmbeddings;
+    bool checkGraph = options.checkGraph;
+
+    std::unordered_set<int64_t> ftsRowIds;
+    if (checkFts5) {
+        auto ftsRes = meta_->getFts5IndexedRowIdSet();
+        if (!ftsRes) {
+            snapshot.issues.push_back("FTS5 index probe failed: " + ftsRes.error().message);
+            checkFts5 = false;
+        } else {
+            ftsRowIds = std::move(ftsRes.value());
+        }
+    }
+
+    std::unordered_set<std::string> embeddedHashes;
+    if (checkEmbeddings) {
+        if (vectorsDisabledByEnv()) {
+            snapshot.issues.push_back("Embeddings disabled by environment");
+            checkEmbeddings = false;
+        } else if (!vectorDb_) {
+            snapshot.issues.push_back("Vector database not available");
+            checkEmbeddings = false;
+        } else {
+            embeddedHashes = vectorDb_->getEmbeddedDocumentHashes();
+        }
+    }
+
+    if (checkGraph) {
+        if (!kgStore_) {
+            snapshot.graphIntegrityOk = false;
+            snapshot.issues.push_back("KnowledgeGraphStore not available");
+        } else if (auto countRes = kgStore_->countNodesByType("document"); !countRes) {
+            snapshot.graphIntegrityOk = false;
+            snapshot.issues.push_back("KG node count failed: " + countRes.error().message);
+        } else {
+            snapshot.graphDocNodes = static_cast<uint64_t>(countRes.value());
+        }
+    }
+
+    if (checkGraph && snapshot.graphIntegrityOk && kgStore_ &&
+        options.semanticNeighborGapProbeLimit > 0) {
+        if (auto missing = kgStore_->findNodesLackingOutboundEdges(
+                std::string_view{"document"}, std::string_view{"semantic_neighbor"},
+                options.semanticNeighborGapProbeLimit)) {
+            snapshot.semanticNeighborEdgeGap = static_cast<std::uint64_t>(missing.value().size());
+        }
+    }
+
+    if (!checkFts5 && !checkEmbeddings && !(checkGraph && options.scanDocuments)) {
+        return snapshot;
+    }
+
+    auto isEmbeddable = [](const std::string& m) -> bool {
+        return m.rfind("text/", 0) == 0 || m == "application/json" || m == "application/xml" ||
+               m == "application/x-yaml" || m == "application/yaml";
+    };
+
+    constexpr std::size_t kBatchSize = 500;
+    std::size_t offset = 0;
+    while (true) {
+        metadata::DocumentQueryOptions opts;
+        opts.limit = static_cast<int>(kBatchSize);
+        opts.offset = static_cast<int>(offset);
+
+        auto docsRes = meta_->queryDocuments(opts);
+        if (!docsRes) {
+            snapshot.issues.push_back("Document scan failed: " + docsRes.error().message);
+            break;
+        }
+        const auto& docs = docsRes.value();
+        if (docs.empty()) {
+            break;
+        }
+        for (const auto& d : docs) {
+            ++snapshot.documentsScanned;
+            if (checkFts5 && d.contentExtracted &&
+                d.extractionStatus == metadata::ExtractionStatus::Success) {
+                ++snapshot.fts5EligibleDocs;
+                if (ftsRowIds.count(d.id) == 0) {
+                    ++snapshot.missingFts5;
+                }
+            }
+            if (checkEmbeddings && isEmbeddable(d.mimeType)) {
+                ++snapshot.embeddableDocs;
+                if (!d.sha256Hash.empty() && embeddedHashes.count(d.sha256Hash) == 0) {
+                    ++snapshot.missingEmbeddings;
+                }
+            }
+        }
+        offset += docs.size();
+        if (docs.size() < kBatchSize) {
+            break;
+        }
+    }
+
+    if (checkGraph && snapshot.graphIntegrityOk &&
+        snapshot.documentsScanned > snapshot.graphDocNodes) {
+        snapshot.graphDocNodeGap = snapshot.documentsScanned - snapshot.graphDocNodes;
+    }
+    return snapshot;
 }
 
 } // namespace repair
