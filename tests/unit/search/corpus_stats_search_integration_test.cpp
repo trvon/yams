@@ -781,6 +781,7 @@ TEST_CASE("corpus adaptive engine: scientific query classifies intent and record
     const auto& debug = result.value().debugStats;
     REQUIRE(debug.count("v2_corpus_kind") > 0);
     REQUIRE(debug.count("v2_intent") > 0);
+    CHECK(debug.at("v2_intent") == "prose");
     REQUIRE(debug.count("v2_alpha_prior") > 0);
     REQUIRE(debug.count("v2_alpha_effective") > 0);
 }

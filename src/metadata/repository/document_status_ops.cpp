@@ -1160,15 +1160,10 @@ Result<void> MetadataRepository::updateDocumentExtractionStatus(int64_t document
     if (delta.newlyUnextracted > 0) {
         core::saturating_sub(cachedExtractedCount_, delta.newlyUnextracted);
     }
-    // A concurrent deleteDocument() can decrement cachedDocumentCount_ between our SQLite commit
-    // and the relaxed atomic fetch_add above. Clamp cachedExtractedCount_ to the current document
-    // count so the counter cannot drift above total documents under concurrent deletes.
-    auto extracted = cachedExtractedCount_.load(std::memory_order_relaxed);
-    auto totalDocs = cachedDocumentCount_.load(std::memory_order_relaxed);
-    while (extracted > totalDocs && !cachedExtractedCount_.compare_exchange_weak(
-                                        extracted, totalDocs, std::memory_order_relaxed)) {
-        totalDocs = cachedDocumentCount_.load(std::memory_order_relaxed);
-    }
+    // Note: cachedExtractedCount_ and cachedDocumentCount_ are independent relaxed atomics
+    // updated outside a shared lock; a concurrent deleteDocument() decrements
+    // cachedDocumentCount_ before cachedExtractedCount_, so a pointwise cross-atomic check
+    // or clamp here would either false-fire or undercount.
     if (delta.rowsUpdated > 0) {
         bumpChangeSequence(1);
         signalCorpusStatsStale();
@@ -1340,15 +1335,10 @@ Result<void> MetadataRepository::batchUpdateDocumentExtractionStatuses(
     if (delta.newlyUnextracted > 0) {
         core::saturating_sub(cachedExtractedCount_, delta.newlyUnextracted);
     }
-    // A concurrent deleteDocument() can decrement cachedDocumentCount_ between our SQLite commit
-    // and the relaxed atomic fetch_add above. Clamp cachedExtractedCount_ to the current document
-    // count so the counter cannot drift above total documents under concurrent deletes.
-    auto extracted = cachedExtractedCount_.load(std::memory_order_relaxed);
-    auto totalDocs = cachedDocumentCount_.load(std::memory_order_relaxed);
-    while (extracted > totalDocs && !cachedExtractedCount_.compare_exchange_weak(
-                                        extracted, totalDocs, std::memory_order_relaxed)) {
-        totalDocs = cachedDocumentCount_.load(std::memory_order_relaxed);
-    }
+    // Note: cachedExtractedCount_ and cachedDocumentCount_ are independent relaxed atomics
+    // updated outside a shared lock; a concurrent deleteDocument() decrements
+    // cachedDocumentCount_ before cachedExtractedCount_, so a pointwise cross-atomic check
+    // or clamp here would either false-fire or undercount.
     if (delta.rowsUpdated > 0) {
         bumpChangeSequence(1);
         signalCorpusStatsStale();
