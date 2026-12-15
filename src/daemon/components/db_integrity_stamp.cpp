@@ -591,35 +591,23 @@ Result<void> clearDbCleanShutdownSidecars(const std::string& dbPath) {
     const std::string walPath = dbPath + "-wal";
     const std::string shmPath = dbPath + "-shm";
     std::error_code ec;
+    // SQLite automatically unlinks both -wal and -shm when the last connection closes cleanly.
+    // If either sidecar still exists on disk, another connection (in-process or cross-process)
+    // still holds the database open; manually unlinking -wal or -shm risks split-brain WAL-index
+    // corruption. Refuse to unlink and let the caller skip the clean-shutdown stamp.
     if (pathExists(walPath, ec)) {
-        const auto walSize = pathFileSize(walPath, ec);
-        if (ec) {
-            return Error{ErrorCode::IOError, "cannot read SQLite WAL sidecar: " + ec.message()};
-        }
-        if (walSize != 0) {
-            return Error{ErrorCode::InvalidState,
-                         "non-empty SQLite WAL prevents clean-shutdown stamp"};
-        }
-        removePath(walPath, ec);
-        if (ec) {
-            return Error{ErrorCode::IOError,
-                         "cannot remove empty SQLite WAL sidecar: " + ec.message()};
-        }
-    } else if (ec) {
+        return Error{ErrorCode::InvalidState,
+                     "SQLite WAL sidecar still exists after close; refusing to unlink"};
+    }
+    if (ec) {
         return Error{ErrorCode::IOError, "cannot inspect SQLite WAL sidecar: " + ec.message()};
     }
 
     if (pathExists(shmPath, ec)) {
-        // SQLite SHM is fixed-size coordination metadata and may remain non-empty after every
-        // handle is closed. Once the WAL is empty and the caller has proven quiescence, it is
-        // safe for the database owner to remove the orphaned SHM sidecar.
-        removePath(shmPath, ec);
-        if (ec) {
-            return Error{ErrorCode::IOError,
-                         "cannot remove SQLite SHM sidecar after clean checkpoint: " +
-                             ec.message()};
-        }
-    } else if (ec) {
+        return Error{ErrorCode::InvalidState,
+                     "SQLite SHM sidecar still exists after close; refusing to unlink"};
+    }
+    if (ec) {
         return Error{ErrorCode::IOError, "cannot inspect SQLite SHM sidecar: " + ec.message()};
     }
     return {};

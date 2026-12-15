@@ -180,7 +180,7 @@ TEST_CASE("clean shutdown stamp publication refuses SQLite sidecars",
     fs::remove_all(dir, ec);
 }
 
-TEST_CASE("clean sidecar cleanup removes orphaned shared-memory state after quiescence",
+TEST_CASE("clean sidecar cleanup refuses to unlink remaining WAL or SHM sidecars",
           "[unit][daemon][db_recovery][integrity_stamp]") {
     auto dir = makeScratchDir("yams_db_nonempty_shm");
     auto dbPath = dir / "yams.db";
@@ -188,8 +188,10 @@ TEST_CASE("clean sidecar cleanup removes orphaned shared-memory state after quie
     const fs::path shmPath(dbPath.string() + "-shm");
     writeFile(shmPath, "active-shared-memory");
 
-    REQUIRE(yams::daemon::clearDbCleanShutdownSidecars(dbPath));
-    CHECK_FALSE(fs::exists(shmPath));
+    auto res = yams::daemon::clearDbCleanShutdownSidecars(dbPath);
+    CHECK_FALSE(res.has_value());
+    CHECK(res.error().code == yams::ErrorCode::InvalidState);
+    CHECK(fs::exists(shmPath));
 
     std::error_code ec;
     fs::remove_all(dir, ec);

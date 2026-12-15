@@ -126,6 +126,13 @@ inline constexpr std::string_view kLockedKeysMetadataKey = "yams:locked_keys";
     return key.starts_with(kReservedMetadataPrefix);
 }
 
+[[nodiscard]] inline bool isNonInheritableSeriesMetadataKey(std::string_view key) noexcept {
+    return isReservedMetadataKey(key) || key == "version" || key == "is_latest" ||
+           key == "series_key" || key == "content_hash" || key == "snapshot_id" ||
+           key == "snapshot_time" || key == "snapshot_label" || key == "mime_type" ||
+           key == "no_embeddings";
+}
+
 [[nodiscard]] inline bool isValidLockMetaKey(std::string_view key) noexcept {
     if (key.empty() || isReservedMetadataKey(key)) {
         return false;

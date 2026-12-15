@@ -1082,6 +1082,24 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
                                                     MetadataValue(encodedLocked));
                     }
                 }
+
+                // Preserve prior active series metadata & tags when omitted on a new version.
+                if (liveMetaObj.is_object()) {
+                    std::unordered_set<std::string> incomingKeys;
+                    incomingKeys.reserve(effectivePathTags.size());
+                    for (const auto& [k, _] : effectivePathTags) {
+                        incomingKeys.insert(k);
+                    }
+                    for (const auto& [key, val] : liveMetaObj.items()) {
+                        if (!val.is_string() || isNonInheritableSeriesMetadataKey(key) ||
+                            incomingKeys.contains(key)) {
+                            continue;
+                        }
+                        MetadataValue inheritedVal(val.get<std::string>());
+                        effectivePathTags.emplace_back(key, inheritedVal);
+                        metadataWrites.emplace_back(0, key, std::move(inheritedVal));
+                    }
+                }
             }
 
             if (!expectHash.empty()) {
@@ -1495,83 +1513,106 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
             perDoc.reserve(items.size());
             std::unordered_set<std::string> seenBatchPaths;
             seenBatchPaths.reserve(items.size());
+            std::unordered_map<std::string, nlohmann::json> batchPathMeta;
+            batchPathMeta.reserve(items.size());
 
             for (auto& item : items) {
                 const auto itemDerived = computePathDerivedValues(item.info.filePath);
                 std::vector<std::string> inheritedLockedKeys;
+                nlohmann::json inheritedSeriesMeta = nlohmann::json::object();
                 if (hasDocumentPaths_ && !itemDerived.normalizedPath.empty()) {
-                    const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
-                                              std::chrono::system_clock::now().time_since_epoch())
-                                              .count();
-                    const char* headProtSql =
-                        hasExpiresAt_ ? "SELECT h.deleted, h.metadata_json, d.expires_at "
-                                        "FROM document_path_heads h "
-                                        "LEFT JOIN main.documents d ON d.id = h.document_id "
-                                        "WHERE h.file_path = ? LIMIT 1"
-                                      : "SELECT h.deleted, h.metadata_json, NULL "
-                                        "FROM document_path_heads h WHERE h.file_path = ? LIMIT 1";
-                    YAMS_TRY_UNWRAP(protStmt, db.prepareCached(headProtSql));
-                    YAMS_TRY(protStmt->reset());
-                    YAMS_TRY(protStmt->clearBindings());
-                    YAMS_TRY(protStmt->bind(1, itemDerived.normalizedPath));
-                    YAMS_TRY_UNWRAP(hasHead, protStmt->step());
-                    if (hasHead && protStmt->getInt(0) == 0) {
-                        const bool expired = hasExpiresAt_ && !protStmt->isNull(2) &&
-                                             protStmt->getInt64(2) <= nowEpoch;
-                        if (!expired && !protStmt->isNull(1)) {
-                            const auto prevJson =
-                                nlohmann::json::parse(protStmt->getString(1), nullptr, false);
-                            if (prevJson.is_object()) {
-                                auto immIt = prevJson.find(std::string(kImmutableMetadataKey));
-                                if (immIt != prevJson.end() && immIt->is_string() &&
-                                    immIt->get<std::string>() == "1") {
-                                    return Error{
-                                        ErrorCode::PermissionDenied,
-                                        "Path '" + itemDerived.normalizedPath +
-                                            "' is immutable and cannot be overwritten while "
-                                            "active"};
-                                }
-                                auto lockIt = prevJson.find(std::string(kLockedKeysMetadataKey));
-                                if (lockIt != prevJson.end() && lockIt->is_string()) {
-                                    const auto existingLocked =
-                                        parseLockedMetadataKeys(lockIt->get<std::string>());
-                                    for (const auto& lockedKey : existingLocked) {
-                                        std::optional<std::string> incomingVal;
-                                        for (const auto& [k, v] : item.tags) {
-                                            if (k == lockedKey) {
-                                                incomingVal = v.asString();
-                                            }
-                                        }
-                                        auto prevValIt = prevJson.find(lockedKey);
-                                        if (prevValIt == prevJson.end() ||
-                                            !prevValIt->is_string()) {
-                                            if (incomingVal.has_value()) {
-                                                return Error{ErrorCode::PermissionDenied,
-                                                             "Locked metadata key '" + lockedKey +
-                                                                 "' cannot be added when "
-                                                                 "overwriting '" +
-                                                                 itemDerived.normalizedPath + "'"};
-                                            }
-                                            continue;
-                                        }
-                                        const std::string prevVal = prevValIt->get<std::string>();
-                                        if (!incomingVal.has_value() || *incomingVal != prevVal) {
-                                            return Error{ErrorCode::PermissionDenied,
-                                                         "Locked metadata key '" + lockedKey +
-                                                             "' cannot be modified or omitted when "
-                                                             "overwriting '" +
-                                                             itemDerived.normalizedPath + "'"};
-                                        }
+                    nlohmann::json prevJson;
+                    if (auto batchIt = batchPathMeta.find(itemDerived.normalizedPath);
+                        batchIt != batchPathMeta.end()) {
+                        prevJson = batchIt->second;
+                    } else {
+                        const auto nowEpoch =
+                            std::chrono::duration_cast<std::chrono::seconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count();
+                        const char* headProtSql =
+                            hasExpiresAt_ ? "SELECT h.deleted, h.metadata_json, d.expires_at "
+                                            "FROM document_path_heads h "
+                                            "LEFT JOIN main.documents d ON d.id = h.document_id "
+                                            "WHERE h.file_path = ? LIMIT 1"
+                                          : "SELECT h.deleted, h.metadata_json, NULL "
+                                            "FROM document_path_heads h WHERE h.file_path = ? "
+                                            "LIMIT 1";
+                        YAMS_TRY_UNWRAP(protStmt, db.prepareCached(headProtSql));
+                        YAMS_TRY(protStmt->reset());
+                        YAMS_TRY(protStmt->clearBindings());
+                        YAMS_TRY(protStmt->bind(1, itemDerived.normalizedPath));
+                        YAMS_TRY_UNWRAP(hasHead, protStmt->step());
+                        if (hasHead && protStmt->getInt(0) == 0) {
+                            const bool expired = hasExpiresAt_ && !protStmt->isNull(2) &&
+                                                 protStmt->getInt64(2) <= nowEpoch;
+                            if (!expired && !protStmt->isNull(1)) {
+                                prevJson =
+                                    nlohmann::json::parse(protStmt->getString(1), nullptr, false);
+                            }
+                        }
+                    }
+                    if (prevJson.is_object()) {
+                        inheritedSeriesMeta = prevJson;
+                        auto immIt = prevJson.find(std::string(kImmutableMetadataKey));
+                        if (immIt != prevJson.end() && immIt->is_string() &&
+                            immIt->get<std::string>() == "1") {
+                            return Error{ErrorCode::PermissionDenied,
+                                         "Path '" + itemDerived.normalizedPath +
+                                             "' is immutable and cannot be overwritten while "
+                                             "active"};
+                        }
+                        auto lockIt = prevJson.find(std::string(kLockedKeysMetadataKey));
+                        if (lockIt != prevJson.end() && lockIt->is_string()) {
+                            const auto existingLocked =
+                                parseLockedMetadataKeys(lockIt->get<std::string>());
+                            for (const auto& lockedKey : existingLocked) {
+                                std::optional<std::string> incomingVal;
+                                for (const auto& [k, v] : item.tags) {
+                                    if (k == lockedKey) {
+                                        incomingVal = v.asString();
                                     }
-                                    inheritedLockedKeys = existingLocked;
+                                }
+                                auto prevValIt = prevJson.find(lockedKey);
+                                if (prevValIt == prevJson.end() || !prevValIt->is_string()) {
+                                    if (incomingVal.has_value()) {
+                                        return Error{ErrorCode::PermissionDenied,
+                                                     "Locked metadata key '" + lockedKey +
+                                                         "' cannot be added when overwriting '" +
+                                                         itemDerived.normalizedPath + "'"};
+                                    }
+                                    continue;
+                                }
+                                const std::string prevVal = prevValIt->get<std::string>();
+                                if (!incomingVal.has_value() || *incomingVal != prevVal) {
+                                    return Error{ErrorCode::PermissionDenied,
+                                                 "Locked metadata key '" + lockedKey +
+                                                     "' cannot be modified or omitted when "
+                                                     "overwriting '" +
+                                                     itemDerived.normalizedPath + "'"};
                                 }
                             }
+                            inheritedLockedKeys = existingLocked;
                         }
                     }
                 }
 
                 std::vector<repository::MetadataWriteEntry> metadataWrites;
-                metadataWrites.reserve(item.tags.size() + 4);
+                metadataWrites.reserve(item.tags.size() + inheritedSeriesMeta.size() + 4);
+                if (inheritedSeriesMeta.is_object() && !inheritedSeriesMeta.empty()) {
+                    std::unordered_set<std::string> incomingKeys;
+                    incomingKeys.reserve(item.tags.size());
+                    for (const auto& [k, _] : item.tags) {
+                        incomingKeys.insert(k);
+                    }
+                    for (const auto& [key, val] : inheritedSeriesMeta.items()) {
+                        if (!val.is_string() || isNonInheritableSeriesMetadataKey(key) ||
+                            incomingKeys.contains(key)) {
+                            continue;
+                        }
+                        metadataWrites.emplace_back(0, key, MetadataValue(val.get<std::string>()));
+                    }
+                }
                 for (const auto& [key, value] : item.tags) {
                     metadataWrites.emplace_back(0, key, value);
                 }
@@ -1587,6 +1628,13 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                         encodeLockedMetadataKeys(std::move(mergedLocked));
                     metadataWrites.emplace_back(0, std::string(kLockedKeysMetadataKey),
                                                 MetadataValue(encodedLocked));
+                }
+                if (hasDocumentPaths_ && !itemDerived.normalizedPath.empty()) {
+                    nlohmann::json effectiveMeta = nlohmann::json::object();
+                    for (const auto& entry : metadataWrites) {
+                        effectiveMeta[std::get<1>(entry)] = std::get<2>(entry).asString();
+                    }
+                    batchPathMeta[itemDerived.normalizedPath] = std::move(effectiveMeta);
                 }
 
                 YAMS_TRY_UNWRAP(inserted, insertOrLookupDocumentRow(db, item.info, hasPathIndexing_,
