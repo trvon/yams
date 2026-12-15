@@ -84,7 +84,6 @@ src/metadata/repository/search_ops.cpp:123:portability/env-read # reviewed raw e
 src/metadata/repository/search_ops.cpp:140:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:157:portability/env-read # reviewed raw environment read
 src/metadata/versioning_util.cpp:395:portability/env-read # reviewed raw environment read
-src/search/search_lexical_pipeline.cpp:595:portability/env-read # reviewed raw environment read
 src/storage/reference_counter.cpp:215:portability/env-read # reviewed raw environment read
 src/storage/reference_counter.cpp:272:portability/env-read # reviewed raw environment read
 src/storage/reference_db.cpp:357:portability/path-cstr # std::string filename, not filesystem::path
@@ -277,7 +276,6 @@ tests/unit/repair/embedding_repair_scan_catch2_test.cpp:121:portability/env-read
 tests/unit/repair/embedding_repair_scan_catch2_test.cpp:187:portability/env-read # reviewed raw environment read
 tests/unit/repair/embedding_repair_scan_catch2_test.cpp:229:portability/env-read # reviewed raw environment read
 tests/unit/search/hybrid_search_comprehensive_test.cpp:272:portability/env-read # reviewed raw environment read
-tests/unit/search/kg_scorer_simple_catch2_test.cpp:38:portability/env-read # reviewed raw environment read
 tests/unit/search/simeon_bandit_backend_catch2_test.cpp:30:portability/env-read # reviewed raw environment read
 tests/unit/search/simeon_lexical_backend_catch2_test.cpp:29:portability/env-read # reviewed raw environment read
 tests/unit/search/topology_search_test_support.h:40:portability/env-read # reviewed raw environment read
