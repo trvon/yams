@@ -241,10 +241,12 @@ void PostIngestQueue::initializeChannels() {
     auto& bus = InternalEventBus::instance();
     const std::size_t cap = resolveChannelCapacity();
     const auto boundedStageCap = [cap](std::size_t maxCap) -> std::size_t {
-        return std::max<std::size_t>(1u, std::min(cap, maxCap));
+        return std::max<std::size_t>(2u, std::min(cap, maxCap));
     };
     postIngestChannel_ =
         bus.get_or_create_channel<InternalEventBus::PostIngestTask>("post_ingest", cap);
+    capacity_.store(postIngestChannel_ ? postIngestChannel_->capacity() : cap,
+                    std::memory_order_release);
     postIngestRpcChannel_ = bus.get_or_create_channel<InternalEventBus::PostIngestTask>(
         "post_ingest_rpc", std::max<std::size_t>(64u, TuneAdvisor::postIngestRpcQueueMax()));
     kgChannel_ =
@@ -262,8 +264,8 @@ std::size_t PostIngestQueue::resolveChannelCapacity() const {
     if (cap == 0) {
         cap = static_cast<std::size_t>(TuneAdvisor::postIngestQueueMax());
     }
-    if (cap == 0) {
-        cap = 1;
+    if (cap < 2u) {
+        cap = 2u;
     }
     return cap;
 }
@@ -423,6 +425,9 @@ void PostIngestQueue::notifyLifecycle() {
 void PostIngestQueue::stop() {
     if (stop_.exchange(true, std::memory_order_acq_rel)) {
         return;
+    }
+    for (std::size_t i = 0; i < kStageCount; ++i) {
+        publishStageActivity(i, false);
     }
     cancelPendingKgJobs(/*countAsDrop=*/false, "shutdown");
     signalAllWakes();
@@ -954,8 +959,8 @@ PostIngestQueue::runStageLoop(Stage stage, boost::asio::any_io_executor workerEx
             continue;
         }
 
-        const std::size_t maxConc = std::max<std::size_t>(1u, maxConcurrentFn());
-        if (stageInFlight_[idx].load(std::memory_order_acquire) >= maxConc) {
+        const std::size_t maxConc = maxConcurrentFn();
+        if (maxConc == 0 || stageInFlight_[idx].load(std::memory_order_acquire) >= maxConc) {
             timer->expires_after(std::chrono::milliseconds(10));
             auto [ec] =
                 co_await timer->async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
@@ -1337,28 +1342,26 @@ void PostIngestQueue::cancelPendingKgJobs(bool countAsDrop, const char* /*reason
 boost::asio::awaitable<void> PostIngestQueue::drainPendingKgJobs() {
     auto exec = co_await boost::asio::this_coro::executor;
     boost::asio::steady_timer retryTimer(exec);
-    while (!stop_.load(std::memory_order_acquire) &&
-           knowledgeGraphEnabled_.load(std::memory_order_acquire)) {
-        InternalEventBus::KgJob job;
+    while (!stop_.load(std::memory_order_acquire)) {
+        bool pushed = false;
+        bool done = false;
         {
             std::lock_guard<std::mutex> lock(pendingKgMutex_);
-            if (pendingKgJobs_.empty()) {
-                break;
+            if (!knowledgeGraphEnabled_.load(std::memory_order_acquire) || pendingKgJobs_.empty()) {
+                done = true;
+            } else if (kgChannel_ && kgChannel_->try_push(pendingKgJobs_.front())) {
+                pendingKgJobs_.pop_front();
+                pushed = true;
             }
-            job = std::move(pendingKgJobs_.front());
-            pendingKgJobs_.pop_front();
         }
-        if (kgChannel_ && kgChannel_->try_push(job)) {
+        if (done) {
+            break;
+        }
+        if (pushed) {
             InternalEventBus::instance().incKgQueued();
             TuningManager::notifyWakeup();
             signalWake(Stage::KnowledgeGraph);
             continue;
-        }
-        // Put job back at front and wait briefly before retrying so WorkCoordinator stays
-        // responsive.
-        {
-            std::lock_guard<std::mutex> lock(pendingKgMutex_);
-            pendingKgJobs_.push_front(std::move(job));
         }
         retryTimer.expires_after(std::chrono::milliseconds(10));
         auto [ec] =

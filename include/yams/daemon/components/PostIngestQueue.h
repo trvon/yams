@@ -226,9 +226,7 @@ public:
     static constexpr double latencyMsEma() noexcept { return 0.0; }
     static constexpr double ratePerSecEma() noexcept { return 0.0; }
 
-    std::size_t capacity() const {
-        return postIngestChannel_ ? postIngestChannel_->capacity() : resolveChannelCapacity();
-    }
+    std::size_t capacity() const { return capacity_.load(std::memory_order_acquire); }
     MetricsSnapshot metricsSnapshot() const;
     void resetMetrics();
 
