@@ -187,19 +187,22 @@ void DatabaseManager::shutdown() {
         }
     }
 
+    bool primaryClosed = true;
     if (database) {
         try {
             database->close();
         } catch (const std::exception& e) {
             checkpointCompleted = false;
+            primaryClosed = false;
             spdlog::debug("[DatabaseManager] database close failed: {}", e.what());
         } catch (...) {
             checkpointCompleted = false;
+            primaryClosed = false;
             spdlog::debug("[DatabaseManager] database close failed: unknown exception");
         }
     }
 
-    if (!dbPath.empty() && checkpointCompleted && poolsQuiesced) {
+    if (!dbPath.empty() && checkpointCompleted && poolsQuiesced && primaryClosed) {
         auto sidecarsCleared = clearDbCleanShutdownSidecars(dbPath);
         if (!sidecarsCleared) {
             checkpointCompleted = false;
@@ -209,9 +212,12 @@ void DatabaseManager::shutdown() {
     }
 
     if (quarantineMalformedSidecars && !dbPath.empty()) {
-        if (!poolsQuiesced) {
-            spdlog::warn("[DatabaseManager] Skipping malformed SQLite sidecar quarantine because "
-                         "connection pools did not quiesce; leaving WAL/SHM intact");
+        if (!poolsQuiesced || !primaryClosed) {
+            spdlog::warn(
+                "[DatabaseManager] Skipping malformed SQLite sidecar quarantine because "
+                "database handles did not fully close (poolsQuiesced={}, primaryClosed={}); "
+                "leaving WAL/SHM intact",
+                poolsQuiesced, primaryClosed);
         } else {
             // Pools quiesced and primary handle closed. Keep sidecars rather than deleting: the
             // WAL may hold committed transactions that never reached the DB.

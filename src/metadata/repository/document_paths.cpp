@@ -311,8 +311,7 @@ Result<void> upsertDocumentPathHeadInTransaction(
     nlohmann::json values = nlohmann::json::object();
     if (inheritedMeta.is_object()) {
         for (const auto& [key, val] : inheritedMeta.items()) {
-            if (!val.is_string() || key == "version" || key == "is_latest" || key == "series_key" ||
-                key == "content_hash") {
+            if (!val.is_string() || isNonInheritableSeriesMetadataKey(key)) {
                 continue;
             }
             values[key] = val.get<std::string>();

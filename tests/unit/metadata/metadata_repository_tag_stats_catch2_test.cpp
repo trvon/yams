@@ -569,4 +569,69 @@ TEST_CASE("Series add merges omitted prior metadata and tags on non-CAS and CAS 
         REQUIRE(docs.value().size() == 1);
         CHECK(docs.value()[0].sha256Hash == "hash-cas-v2");
     }
+
+    SECTION("auto-managed metadata keys are not inherited across versions") {
+        auto v1 = makeDocumentWithPath("notes/auto-managed.md", "hash-auto-v1");
+        std::vector<std::pair<std::string, MetadataValue>> tags1 = {
+            {"task", MetadataValue("pbi-101")},
+            {"snapshot_id", MetadataValue("snap-1")},
+            {"snapshot_time", MetadataValue("1700000000")},
+            {"snapshot_label", MetadataValue("nightly")},
+            {"mime_type", MetadataValue("text/plain")},
+            {"no_embeddings", MetadataValue("1")},
+        };
+        auto cas1 = fix.repository->insertDocumentWithMetadataCas(v1, tags1, "none");
+        REQUIRE(cas1.has_value());
+
+        auto v2 = makeDocumentWithPath("notes/auto-managed.md", "hash-auto-v2");
+        std::vector<std::pair<std::string, MetadataValue>> tags2 = {
+            {"phase", MetadataValue("complete")},
+        };
+        auto cas2 = fix.repository->insertDocumentWithMetadataCas(v2, tags2, "hash-auto-v1");
+        REQUIRE(cas2.has_value());
+
+        auto metaRes = fix.repository->getAllMetadata(cas2.value());
+        REQUIRE(metaRes.has_value());
+        CHECK(metaRes.value().at("task").asString() == "pbi-101");
+        CHECK(metaRes.value().at("phase").asString() == "complete");
+        CHECK_FALSE(metaRes.value().contains("snapshot_id"));
+        CHECK_FALSE(metaRes.value().contains("snapshot_time"));
+        CHECK_FALSE(metaRes.value().contains("snapshot_label"));
+        CHECK_FALSE(metaRes.value().contains("mime_type"));
+        CHECK_FALSE(metaRes.value().contains("no_embeddings"));
+    }
+
+    SECTION("multi-version same-path batch carries forward metadata within the batch") {
+        auto v1 = makeDocumentWithPath("notes/batch-series.md", "hash-batch-v1");
+        std::vector<BatchDocumentInsert> seedBatch;
+        seedBatch.push_back(BatchDocumentInsert{
+            .info = v1,
+            .tags = {{"task", MetadataValue("pbi-102")}},
+        });
+        auto r1 = fix.repository->batchInsertDocumentsWithMetadata(seedBatch);
+        REQUIRE(r1.has_value());
+        REQUIRE(fix.repository->recordDocumentPath(v1, r1.value()[0].documentId, seedBatch[0].tags)
+                    .has_value());
+
+        auto v2 = makeDocumentWithPath("notes/batch-series.md", "hash-batch-v2");
+        auto v3 = makeDocumentWithPath("notes/batch-series.md", "hash-batch-v3");
+        std::vector<BatchDocumentInsert> multiBatch;
+        multiBatch.push_back(BatchDocumentInsert{
+            .info = v2,
+            .tags = {{"owner", MetadataValue("bob")}},
+        });
+        multiBatch.push_back(BatchDocumentInsert{
+            .info = v3,
+            .tags = {{"phase", MetadataValue("complete")}},
+        });
+        auto r23 = fix.repository->batchInsertDocumentsWithMetadata(multiBatch);
+        REQUIRE(r23.has_value());
+        REQUIRE(r23.value().size() == 2);
+
+        auto v3Meta = fix.repository->getAllMetadata(r23.value()[1].documentId);
+        REQUIRE(v3Meta.has_value());
+        CHECK(v3Meta.value().at("task").asString() == "pbi-102");
+        CHECK(v3Meta.value().at("owner").asString() == "bob");
+        CHECK(v3Meta.value().at("phase").asString() == "complete");
+    }
 }
