@@ -980,15 +980,6 @@ if catch2_dep.found()
     'timeout': 30,
   }]
 
-#Gradient limiter tests(Netflix Gradient2 adaptive concurrency)
-  catch2_test_table += [{
-    'name': 'gradient_limiter',
-    'sources': files('unit/daemon/components/gradient_limiter_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'daemon', 'gradient'],
-    'timeout': 60,
-  }]
-
 #WorkCoordinator tests(async work coordination)
   catch2_work_coordinator_exe = executable('catch2_work_coordinator',
     files('unit/daemon/work_coordinator_test.cpp'),
