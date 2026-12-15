@@ -705,7 +705,8 @@ jobs:
             $ARCH_PREFIX meson compile -C build/debug -j "$MESON_COMPILE_JOBS" \
               yams_mobile \
               catch2_mobile_abi \
-              catch2_mobile_export_document
+              catch2_mobile_export_document \
+              catch2_mobile_sync_e2e
           else
             if [ -n "$MESON_COMPILE_JOBS" ]; then
               $ARCH_PREFIX meson compile -C build/debug -j "$MESON_COMPILE_JOBS"
