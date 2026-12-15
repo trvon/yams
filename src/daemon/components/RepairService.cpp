@@ -557,9 +557,9 @@ boost::asio::awaitable<void> RepairService::backgroundLoop(ShutdownState* shutdo
         .usesScanSlot = false,
         .nextDue = startNow + cfg_.maintenanceDelay,
         .enabled = [this]() { return cfg_.sessionExpiry.count() > 0 && maintenanceAllowed(); },
-        .run = [this]() -> std::optional<PeriodicMaintenanceScheduler::Duration> {
+        .run = [this]() -> PeriodicMaintenanceScheduler::RunOutcome {
             (void)runSessionExpiryMaintenance();
-            return std::chrono::hours{24};
+            return {std::chrono::hours{24}, true};
         },
     });
 
