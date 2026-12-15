@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -329,6 +330,9 @@ public:
         dispatchViaRouter(one, /*allowEmbed=*/false);
     }
     void testing_detachKgChannel() { kgChannel_.reset(); }
+    void testing_deferKgJob(InternalEventBus::KgJob job) { deferKgJob(std::move(job)); }
+    void testing_schedulePendingKgDrain() { schedulePendingKgDrain(); }
+    std::size_t testing_pendingKgJobs() const { return pendingKgJobCount(); }
 #endif
 
 private:
@@ -410,6 +414,13 @@ private:
 
     void publishStageActivity(std::size_t index, bool active);
     void checkDrainAndSignal();
+    void notifyLifecycle();
+
+    void deferKgJob(InternalEventBus::KgJob job);
+    void schedulePendingKgDrain();
+    boost::asio::awaitable<void> drainPendingKgJobs();
+    void cancelPendingKgJobs(bool countAsDrop, const char* reason);
+    std::size_t pendingKgJobCount() const;
 
     bool anyStageStarted() const noexcept;
     bool allStagesStopped() const noexcept;
@@ -504,6 +515,11 @@ private:
     // Event-driven wake timers (one per stage, cleared on coroutine exit)
     mutable std::mutex wakeTimerMutex_;
     std::array<std::shared_ptr<boost::asio::steady_timer>, kStageCount> wakeTimers_{};
+
+    // Bounded deferred KG jobs retained when kg_jobs channel is saturated
+    mutable std::mutex pendingKgMutex_;
+    std::deque<InternalEventBus::KgJob> pendingKgJobs_;
+    std::atomic<bool> pendingKgDrainScheduled_{false};
 
     // Cached EventBus channels (resolved once in constructor / start)
     std::shared_ptr<SpscQueue<InternalEventBus::PostIngestTask>> postIngestChannel_;

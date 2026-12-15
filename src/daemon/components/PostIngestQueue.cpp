@@ -365,9 +365,8 @@ void PostIngestQueue::start() {
         }
         publishStageActivity(idx, true);
         auto strand = coordinator_->makeStrand();
-        boost::asio::co_spawn(
-            strand,
-            [this, idx, loopFn = std::move(loopFn)]() -> boost::asio::awaitable<void> {
+        coordinator_->spawnDetached(
+            strand, [this, idx, loopFn = std::move(loopFn)]() -> boost::asio::awaitable<void> {
                 struct ExitGuard {
                     PostIngestQueue* self;
                     std::size_t idx;
@@ -375,16 +374,15 @@ void PostIngestQueue::start() {
                         self->clearWakeTimer(static_cast<Stage>(idx));
                         self->stageStarted_[idx].store(false, std::memory_order_release);
                         self->publishStageActivity(idx, false);
-                        self->lifecycleCv_.notify_all();
+                        self->notifyLifecycle();
                     }
                 } guard{this, idx};
                 co_await loopFn();
-            },
-            boost::asio::detached);
+            });
     };
 
     launch(Stage::Extraction, [this]() { return extractionLoop(); });
-    if (graphComponent_ && knowledgeGraphEnabled_.load(std::memory_order_acquire)) {
+    if (graphComponent_) {
         launch(Stage::KnowledgeGraph, [this]() { return kgLoop(); });
     }
     {
@@ -398,15 +396,40 @@ void PostIngestQueue::start() {
     }
 }
 
+void PostIngestQueue::notifyLifecycle() {
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    lifecycleCv_.notify_all();
+}
+
 void PostIngestQueue::stop() {
     if (stop_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    cancelPendingKgJobs(/*countAsDrop=*/false, "shutdown");
     signalAllWakes();
     {
         std::unique_lock<std::mutex> lock(lifecycleMutex_);
-        lifecycleCv_.wait_for(lock, std::chrono::milliseconds(2000),
-                              [this]() { return shutdownQuiesced(); });
+        std::size_t waitRounds = 0;
+        while (!shutdownQuiesced()) {
+            if (lifecycleCv_.wait_for(lock, std::chrono::milliseconds(500),
+                                      [this]() { return shutdownQuiesced(); })) {
+                break;
+            }
+            lock.unlock();
+            signalAllWakes();
+            lock.lock();
+            ++waitRounds;
+            if (waitRounds % 4 == 0) {
+                spdlog::warn("[PostIngestQueue] Waiting for in-flight stage work to quiesce "
+                             "(inFlight={}, callbacks={})",
+                             totalInFlight(), callbacksInFlight_.load(std::memory_order_acquire));
+            }
+            if (coordinator_ && !coordinator_->isRunning() && waitRounds >= 4) {
+                spdlog::warn("[PostIngestQueue] WorkCoordinator already stopped before "
+                             "PostIngestQueue quiesced; exiting stop()");
+                break;
+            }
+        }
     }
     if (contentIndexWriter_) {
         // ContentIndexWriter has no background thread to stop.
@@ -437,9 +460,13 @@ void PostIngestQueue::setKnowledgeGraphEnabled(bool enabled) {
     knowledgeGraphEnabled_.store(enabled, std::memory_order_release);
     router_.setEnabled("kg", enabled);
     if (!enabled) {
+        cancelPendingKgJobs(/*countAsDrop=*/false, "KG disabled");
         pauseStage(Stage::KnowledgeGraph);
     } else {
         resumeStage(Stage::KnowledgeGraph);
+        if (pendingKgJobCount() > 0) {
+            schedulePendingKgDrain();
+        }
     }
 }
 
@@ -499,15 +526,77 @@ bool PostIngestQueue::hasTitleExtractor() const {
 }
 
 void PostIngestQueue::requeueMissedEntityExtractions() {
-    // Best-effort no-op if repo or providers unavailable; preserves startup hook contract.
+    if (!meta_) {
+        return;
+    }
+    std::vector<std::shared_ptr<ExternalEntityProviderAdapter>> providers;
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        providers = entityProviders_;
+    }
+    if (providers.empty()) {
+        return;
+    }
+
+    metadata::DocumentQueryOptions opts;
+    auto result = meta_->queryDocuments(opts);
+    if (!result) {
+        spdlog::warn("[PostIngestQueue] Failed to query documents for entity re-queue: {}",
+                     result.error().message);
+        return;
+    }
+
+    std::size_t dispatched = 0;
+    for (const auto& doc : result.value()) {
+        bool supported = false;
+        for (const auto& prov : providers) {
+            if (prov && prov->supports(doc.fileExtension)) {
+                supported = true;
+                break;
+            }
+        }
+        if (supported) {
+            dispatchToEntityChannel(doc.sha256Hash, doc.id, doc.filePath, doc.fileExtension,
+                                    nullptr);
+            ++dispatched;
+        }
+    }
+    if (dispatched > 0) {
+        spdlog::info(
+            "[PostIngestQueue] Re-queued {} already-indexed documents for entity extraction",
+            dispatched);
+    }
 }
 
 void PostIngestQueue::enqueue(Task t) {
-    if (stop_.load(std::memory_order_acquire)) {
+    if (stop_.load(std::memory_order_acquire) || !postIngestChannel_) {
         return;
     }
-    if (!tryEnqueue(std::move(t))) {
-        backpressureRejects_.fetch_add(1, std::memory_order_relaxed);
+    InternalEventBus::PostIngestTask item;
+    item.hash = std::move(t.hash);
+    item.mime = std::move(t.mime);
+    item.documentId = t.documentId;
+    item.filePath = std::move(t.filePath);
+    item.noEmbeddings = t.noEmbeddings;
+
+    std::size_t attempts = 0;
+    while (!stop_.load(std::memory_order_acquire)) {
+        if (postIngestChannel_->try_push(item)) {
+            wasActive_.store(true, std::memory_order_release);
+            InternalEventBus::instance().incPostQueued();
+            TuningManager::notifyWakeup();
+            signalWake(Stage::Extraction);
+            return;
+        }
+        if (attempts == 0) {
+            backpressureRejects_.fetch_add(1, std::memory_order_relaxed);
+        }
+        ++attempts;
+        if (attempts < 4) {
+            std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 }
 
@@ -534,10 +623,21 @@ void PostIngestQueue::enqueueBatchToChannel(
         item.documentId = t.documentId;
         item.filePath = std::move(t.filePath);
         item.noEmbeddings = t.noEmbeddings;
-        if (channel->try_push(std::move(item))) {
-            ++pushed;
-        } else {
-            backpressureRejects_.fetch_add(1, std::memory_order_relaxed);
+        std::size_t attempts = 0;
+        while (!stop_.load(std::memory_order_acquire)) {
+            if (channel->try_push(item)) {
+                ++pushed;
+                break;
+            }
+            if (attempts == 0) {
+                backpressureRejects_.fetch_add(1, std::memory_order_relaxed);
+            }
+            ++attempts;
+            if (attempts < 4) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
     }
     if (pushed > 0) {
@@ -556,6 +656,10 @@ bool PostIngestQueue::tryEnqueue(const Task& t) {
 
 bool PostIngestQueue::tryEnqueue(Task&& t) {
     if (stop_.load(std::memory_order_acquire) || !postIngestChannel_) {
+        return false;
+    }
+    if (pendingKgJobCount() > 0) {
+        backpressureRejects_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     InternalEventBus::PostIngestTask item;
@@ -582,7 +686,8 @@ std::size_t PostIngestQueue::size() const {
 }
 
 std::size_t PostIngestQueue::kgQueueDepth() const {
-    return kgChannel_ ? kgChannel_->size_approx() : 0;
+    const std::size_t chDepth = kgChannel_ ? kgChannel_->size_approx() : 0;
+    return chDepth + pendingKgJobCount();
 }
 
 std::size_t PostIngestQueue::entityQueueDepth() const {
@@ -752,7 +857,7 @@ void PostIngestQueue::checkDrainAndSignal() {
             spdlog::warn("[PostIngestQueue] drainCallback threw: {}", e.what());
         }
         callbacksInFlight_.fetch_sub(1, std::memory_order_acq_rel);
-        lifecycleCv_.notify_all();
+        notifyLifecycle();
     }
 }
 
@@ -829,15 +934,16 @@ PostIngestQueue::runStageLoop(Stage stage, boost::asio::any_io_executor workerEx
 
         idleDelay = std::chrono::milliseconds(5);
         stageInFlight_[idx].fetch_add(1, std::memory_order_acq_rel);
-        boost::asio::post(
-            workerExecutor, [this, idx, stage, processBatch, jobs = std::move(batch)]() mutable {
+        try {
+            boost::asio::post(workerExecutor, [this, idx, stage, processBatch,
+                                               jobs = std::move(batch)]() mutable {
                 struct InFlightGuard {
                     PostIngestQueue* self;
                     std::size_t idx;
                     Stage stage;
                     ~InFlightGuard() {
                         self->stageInFlight_[idx].fetch_sub(1, std::memory_order_acq_rel);
-                        self->lifecycleCv_.notify_all();
+                        self->notifyLifecycle();
                         self->signalWake(stage);
                     }
                 } guard{this, idx, stage};
@@ -848,6 +954,17 @@ PostIngestQueue::runStageLoop(Stage stage, boost::asio::any_io_executor workerEx
                                   e.what());
                 }
             });
+        } catch (const std::exception& e) {
+            stageInFlight_[idx].fetch_sub(1, std::memory_order_acq_rel);
+            notifyLifecycle();
+            spdlog::error("[PostIngestQueue] Failed to post Stage {} batch: {}", kStageNames[idx],
+                          e.what());
+        } catch (...) {
+            stageInFlight_[idx].fetch_sub(1, std::memory_order_acq_rel);
+            notifyLifecycle();
+            spdlog::error("[PostIngestQueue] Failed to post Stage {} batch (unknown error)",
+                          kStageNames[idx]);
+        }
     }
 }
 
@@ -856,10 +973,13 @@ boost::asio::awaitable<void> PostIngestQueue::extractionLoop() {
         std::vector<InternalEventBus::PostIngestTask> batch;
         batch.reserve(limit);
         InternalEventBus::PostIngestTask item;
-        // Priority intake: drain RPC channel before bulk channel.
+        // Priority intake: drain RPC channel before bulk channel using the interactive quota.
         while (batch.size() < limit && postIngestRpcChannel_ &&
                postIngestRpcChannel_->try_pop(item)) {
             batch.push_back(std::move(item));
+        }
+        if (!batch.empty()) {
+            return batch;
         }
         while (batch.size() < limit && postIngestChannel_ && postIngestChannel_->try_pop(item)) {
             batch.push_back(std::move(item));
@@ -867,8 +987,11 @@ boost::asio::awaitable<void> PostIngestQueue::extractionLoop() {
         return batch;
     };
     auto batchSizeFn = [this]() -> std::size_t {
-        const std::size_t tuned = std::max<std::size_t>(4u, TuneAdvisor::postIngestBatchSize());
-        return adaptiveBatchSize(size(), tuned, 64u);
+        const std::size_t tuned = std::max<std::size_t>(1u, TuneAdvisor::postIngestBatchSize());
+        if (postIngestRpcChannel_ && postIngestRpcChannel_->size_approx() > 0) {
+            return std::max<std::size_t>(1u, tuned / 2u);
+        }
+        return tuned;
     };
     co_await runStageLoop<InternalEventBus::PostIngestTask>(
         Stage::Extraction, coordinator_->getExecutor(), &maxExtractionConcurrent, batchSizeFn,
@@ -1093,6 +1216,117 @@ void PostIngestQueue::dispatchViaRouter(std::vector<PreparedMetadataEntry>& entr
         });
 }
 
+std::size_t PostIngestQueue::pendingKgJobCount() const {
+    std::lock_guard<std::mutex> lock(pendingKgMutex_);
+    return pendingKgJobs_.size();
+}
+
+void PostIngestQueue::deferKgJob(InternalEventBus::KgJob job) {
+    std::lock_guard<std::mutex> lock(pendingKgMutex_);
+    pendingKgJobs_.push_back(std::move(job));
+}
+
+void PostIngestQueue::cancelPendingKgJobs(bool countAsDrop, const char* /*reason*/) {
+    std::deque<InternalEventBus::KgJob> cancelled;
+    {
+        std::lock_guard<std::mutex> lock(pendingKgMutex_);
+        cancelled.swap(pendingKgJobs_);
+    }
+    for (auto& job : cancelled) {
+        if (countAsDrop) {
+            InternalEventBus::instance().incKgDropped();
+        }
+        if (job.knowledgeGraphCompletion && !job.knowledgeGraphToken.empty() && writeCoordinator_) {
+            auto batch = std::make_unique<WriteBatch>();
+            batch->source = "PostIngestQueue::kgDispatch/cancelAcknowledgement";
+            batch->ops.emplace_back(AcknowledgeKnowledgeGraphOp{
+                job.documentId, job.knowledgeGraphToken, job.knowledgeGraphCompletion});
+            enqueueWriteBatch(*writeCoordinator_, std::move(batch), "KG cancel acknowledgement",
+                              stop_);
+        }
+    }
+}
+
+boost::asio::awaitable<void> PostIngestQueue::drainPendingKgJobs() {
+    auto exec = co_await boost::asio::this_coro::executor;
+    boost::asio::steady_timer retryTimer(exec);
+    while (!stop_.load(std::memory_order_acquire) &&
+           knowledgeGraphEnabled_.load(std::memory_order_acquire)) {
+        InternalEventBus::KgJob job;
+        {
+            std::lock_guard<std::mutex> lock(pendingKgMutex_);
+            if (pendingKgJobs_.empty()) {
+                break;
+            }
+            job = std::move(pendingKgJobs_.front());
+            pendingKgJobs_.pop_front();
+        }
+        if (kgChannel_ && kgChannel_->try_push(job)) {
+            InternalEventBus::instance().incKgQueued();
+            TuningManager::notifyWakeup();
+            signalWake(Stage::KnowledgeGraph);
+            continue;
+        }
+        // Put job back at front and wait briefly before retrying so WorkCoordinator stays
+        // responsive.
+        {
+            std::lock_guard<std::mutex> lock(pendingKgMutex_);
+            pendingKgJobs_.push_front(std::move(job));
+        }
+        retryTimer.expires_after(std::chrono::milliseconds(10));
+        auto [ec] =
+            co_await retryTimer.async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+        if (ec) {
+            break;
+        }
+    }
+}
+
+void PostIngestQueue::schedulePendingKgDrain() {
+    if (!coordinator_ || !coordinator_->isRunning()) {
+        const bool countAsDrop = knowledgeGraphEnabled_.load(std::memory_order_acquire);
+        cancelPendingKgJobs(countAsDrop, "KG drain scheduler unavailable");
+        return;
+    }
+    bool expected = false;
+    if (!pendingKgDrainScheduled_.compare_exchange_strong(expected, true,
+                                                          std::memory_order_acq_rel)) {
+        return;
+    }
+    callbacksInFlight_.fetch_add(1, std::memory_order_acq_rel);
+    try {
+        boost::asio::co_spawn(
+            coordinator_->getExecutor(), drainPendingKgJobs(), [this](std::exception_ptr error) {
+                pendingKgDrainScheduled_.store(false, std::memory_order_release);
+                if (error) {
+                    try {
+                        std::rethrow_exception(error);
+                    } catch (const std::exception& ex) {
+                        spdlog::error("[PostIngestQueue] pending KG drain failed: {}", ex.what());
+                    } catch (...) {
+                        spdlog::error(
+                            "[PostIngestQueue] pending KG drain failed with unknown exception");
+                    }
+                }
+                if (pendingKgJobCount() > 0 && !stop_.load(std::memory_order_acquire) &&
+                    knowledgeGraphEnabled_.load(std::memory_order_acquire)) {
+                    schedulePendingKgDrain();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+                    callbacksInFlight_.fetch_sub(1, std::memory_order_acq_rel);
+                    lifecycleCv_.notify_all();
+                }
+            });
+    } catch (...) {
+        pendingKgDrainScheduled_.store(false, std::memory_order_release);
+        cancelPendingKgJobs(knowledgeGraphEnabled_.load(std::memory_order_acquire),
+                            "KG drain scheduling failure");
+        callbacksInFlight_.fetch_sub(1, std::memory_order_acq_rel);
+        notifyLifecycle();
+    }
+}
+
 void PostIngestQueue::dispatchToKgChannel(
     const std::string& hash, int64_t docId, const std::string& filePath,
     std::vector<std::string> tags, std::shared_ptr<std::vector<std::byte>> contentBytes,
@@ -1108,8 +1342,8 @@ void PostIngestQueue::dispatchToKgChannel(
     job.knowledgeGraphToken = knowledgeGraphToken;
     job.knowledgeGraphCompletion = knowledgeGraphCompletion;
 
-    if (stop_.load(std::memory_order_acquire) || !kgChannel_ ||
-        !kgChannel_->try_push(std::move(job))) {
+    if (stop_.load(std::memory_order_acquire) ||
+        !knowledgeGraphEnabled_.load(std::memory_order_acquire) || !kgChannel_) {
         InternalEventBus::instance().incKgDropped();
         if (knowledgeGraphCompletion && !knowledgeGraphToken.empty() && writeCoordinator_) {
             auto batch = std::make_unique<WriteBatch>();
@@ -1119,6 +1353,12 @@ void PostIngestQueue::dispatchToKgChannel(
             enqueueWriteBatch(*writeCoordinator_, std::move(batch), "KG drop acknowledgement",
                               stop_);
         }
+        return;
+    }
+
+    if (!kgChannel_->try_push(job)) {
+        deferKgJob(std::move(job));
+        schedulePendingKgDrain();
         return;
     }
     InternalEventBus::instance().incKgQueued();
@@ -1365,7 +1605,7 @@ PostIngestQueue::prepareMetadataEntry(
     }
 
     // Determine dispatch flags that depend only on document metadata (not extracted text).
-    prepared.shouldDispatchKg = (info.id >= 0);
+    prepared.shouldDispatchKg = (graphComponent_ != nullptr) && (info.id >= 0);
 
     // Entity extraction via binary provider (Ghidra, Zyp). For text-based
     // documents, the title extraction stage already runs GLiNER which
