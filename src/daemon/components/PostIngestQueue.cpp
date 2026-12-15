@@ -190,14 +190,28 @@ std::size_t PostIngestQueue::maxExtractionConcurrent() {
 }
 
 std::size_t PostIngestQueue::maxKgConcurrent() {
+    const uint32_t mask = TuneAdvisor::postIngestStageActiveMask();
+    if ((mask & (1u << yams::features::to_underlying(
+                     TuneAdvisor::PostIngestStage::KnowledgeGraph))) == 0u) {
+        return 0;
+    }
     return std::max<std::size_t>(1u, TuneAdvisor::postKgConcurrent());
 }
 
 std::size_t PostIngestQueue::maxEntityConcurrent() {
+    const uint32_t mask = TuneAdvisor::postIngestStageActiveMask();
+    if ((mask & (1u << yams::features::to_underlying(TuneAdvisor::PostIngestStage::Entity))) ==
+        0u) {
+        return 0;
+    }
     return std::max<std::size_t>(1u, TuneAdvisor::postEntityConcurrent());
 }
 
 std::size_t PostIngestQueue::maxTitleConcurrent() {
+    const uint32_t mask = TuneAdvisor::postIngestStageActiveMask();
+    if ((mask & (1u << yams::features::to_underlying(TuneAdvisor::PostIngestStage::Title))) == 0u) {
+        return 0;
+    }
     return std::max<std::size_t>(1u, TuneAdvisor::postTitleConcurrent());
 }
 
@@ -210,12 +224,13 @@ PostIngestQueue::PostIngestQueue(
     : store_(std::move(store)), meta_(std::move(meta)), kg_(std::move(kg)),
       graphComponent_(std::move(graphComponent)), coordinator_(coordinator),
       entityCoordinator_(entityCoordinator), extractors_(std::move(extractors)) {
-    capacity_.store(std::max<std::size_t>(16u, capacity), std::memory_order_relaxed);
+    capacity_.store(capacity ? capacity : 1000u, std::memory_order_relaxed);
     if (meta_) {
         contentIndexWriter_ = std::make_unique<metadata::ContentIndexWriter>(meta_);
     }
     initializeChannels();
     registerDefaultRoutes();
+    refreshStageAvailability();
 }
 
 PostIngestQueue::~PostIngestQueue() {
@@ -226,10 +241,12 @@ void PostIngestQueue::initializeChannels() {
     auto& bus = InternalEventBus::instance();
     const std::size_t cap = resolveChannelCapacity();
     const auto boundedStageCap = [cap](std::size_t maxCap) -> std::size_t {
-        return std::max<std::size_t>(64u, std::min(cap, maxCap));
+        return std::max<std::size_t>(2u, std::min(cap, maxCap));
     };
     postIngestChannel_ =
         bus.get_or_create_channel<InternalEventBus::PostIngestTask>("post_ingest", cap);
+    capacity_.store(postIngestChannel_ ? postIngestChannel_->capacity() : cap,
+                    std::memory_order_release);
     postIngestRpcChannel_ = bus.get_or_create_channel<InternalEventBus::PostIngestTask>(
         "post_ingest_rpc", std::max<std::size_t>(64u, TuneAdvisor::postIngestRpcQueueMax()));
     kgChannel_ =
@@ -243,9 +260,14 @@ void PostIngestQueue::initializeChannels() {
 }
 
 std::size_t PostIngestQueue::resolveChannelCapacity() const {
-    const std::size_t configured = capacity_.load(std::memory_order_relaxed);
-    const std::size_t tuned = TuneAdvisor::postIngestQueueMax();
-    return std::max<std::size_t>(64u, std::max(configured, tuned));
+    std::size_t cap = capacity_.load(std::memory_order_relaxed);
+    if (cap == 0) {
+        cap = static_cast<std::size_t>(TuneAdvisor::postIngestQueueMax());
+    }
+    if (cap < 2u) {
+        cap = 2u;
+    }
+    return cap;
 }
 
 bool PostIngestQueue::anyStageStarted() const noexcept {
@@ -363,7 +385,6 @@ void PostIngestQueue::start() {
                                                         std::memory_order_acq_rel)) {
             return;
         }
-        publishStageActivity(idx, true);
         auto strand = coordinator_->makeStrand();
         coordinator_->spawnDetached(
             strand, [this, idx, loopFn = std::move(loopFn)]() -> boost::asio::awaitable<void> {
@@ -405,6 +426,9 @@ void PostIngestQueue::stop() {
     if (stop_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    for (std::size_t i = 0; i < kStageCount; ++i) {
+        publishStageActivity(i, false);
+    }
     cancelPendingKgJobs(/*countAsDrop=*/false, "shutdown");
     signalAllWakes();
     {
@@ -440,6 +464,7 @@ void PostIngestQueue::pauseStage(Stage stage) {
     const auto idx = static_cast<std::size_t>(stage);
     if (idx < kStageCount) {
         stagePaused_[idx].store(true, std::memory_order_release);
+        refreshStageAvailability();
     }
 }
 
@@ -447,6 +472,7 @@ void PostIngestQueue::resumeStage(Stage stage) {
     const auto idx = static_cast<std::size_t>(stage);
     if (idx < kStageCount) {
         stagePaused_[idx].store(false, std::memory_order_release);
+        refreshStageAvailability();
         signalWake(stage);
     }
 }
@@ -457,13 +483,29 @@ bool PostIngestQueue::isStagePaused(Stage stage) const {
 }
 
 void PostIngestQueue::setKnowledgeGraphEnabled(bool enabled) {
-    knowledgeGraphEnabled_.store(enabled, std::memory_order_release);
+    bool wasEnabled = false;
+    std::deque<InternalEventBus::KgJob> cancelled;
+    {
+        std::lock_guard<std::mutex> lock(pendingKgMutex_);
+        wasEnabled = knowledgeGraphEnabled_.exchange(enabled, std::memory_order_acq_rel);
+        if (!enabled) {
+            cancelled.swap(pendingKgJobs_);
+        }
+    }
     router_.setEnabled("kg", enabled);
-    if (!enabled) {
-        cancelPendingKgJobs(/*countAsDrop=*/false, "KG disabled");
-        pauseStage(Stage::KnowledgeGraph);
-    } else {
-        resumeStage(Stage::KnowledgeGraph);
+    for (auto& job : cancelled) {
+        if (job.knowledgeGraphCompletion && !job.knowledgeGraphToken.empty() && writeCoordinator_) {
+            auto batch = std::make_unique<WriteBatch>();
+            batch->source = "PostIngestQueue::kgDispatch/disableAcknowledgement";
+            batch->ops.emplace_back(AcknowledgeKnowledgeGraphOp{
+                job.documentId, job.knowledgeGraphToken, job.knowledgeGraphCompletion});
+            enqueueWriteBatch(*writeCoordinator_, std::move(batch), "KG disable acknowledgement",
+                              stop_);
+        }
+    }
+    refreshStageAvailability();
+    if (enabled && !wasEnabled) {
+        signalWake(Stage::KnowledgeGraph);
         if (pendingKgJobCount() > 0) {
             schedulePendingKgDrain();
         }
@@ -474,13 +516,40 @@ void PostIngestQueue::pauseAll() {
     for (std::size_t i = 0; i < kStageCount; ++i) {
         stagePaused_[i].store(true, std::memory_order_release);
     }
+    refreshStageAvailability();
 }
 
 void PostIngestQueue::resumeAll() {
     for (std::size_t i = 0; i < kStageCount; ++i) {
         stagePaused_[i].store(false, std::memory_order_release);
     }
+    refreshStageAvailability();
     signalAllWakes();
+}
+
+void PostIngestQueue::refreshStageAvailability() {
+    const bool extractionActive = !stagePaused_[0].load(std::memory_order_acquire);
+    publishStageActivity(0, extractionActive);
+
+    const bool kgActive = graphComponent_ != nullptr &&
+                          knowledgeGraphEnabled_.load(std::memory_order_acquire) &&
+                          !stagePaused_[1].load(std::memory_order_acquire);
+    publishStageActivity(1, kgActive);
+
+    // The symbol stage was retired in v0.20; its slot stays so stage indices remain stable.
+    publishStageActivity(2, false);
+
+    bool entityCapable = false;
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        entityCapable = !entityProviders_.empty();
+    }
+    const bool entityActive = entityCapable && !stagePaused_[3].load(std::memory_order_acquire);
+    publishStageActivity(3, entityActive);
+
+    const bool titleActive =
+        hasTitleExtractor() && !stagePaused_[4].load(std::memory_order_acquire);
+    publishStageActivity(4, titleActive);
 }
 
 void PostIngestQueue::setEntityProviders(
@@ -491,6 +560,7 @@ void PostIngestQueue::setEntityProviders(
         entityProviders_ = std::move(providers);
         hasProviders = !entityProviders_.empty();
     }
+    refreshStageAvailability();
     if (hasProviders && coordinator_ && !stop_.load(std::memory_order_acquire) &&
         !stageStarted_[static_cast<std::size_t>(Stage::Entity)].load(std::memory_order_acquire) &&
         anyStageStarted()) {
@@ -508,6 +578,7 @@ void PostIngestQueue::setTitleExtractor(search::EntityExtractionFunc extractor) 
         titleExtractor_ = std::move(extractor);
         hasExtractor = static_cast<bool>(titleExtractor_);
     }
+    refreshStageAvailability();
     if (hasExtractor && coordinator_ && !stop_.load(std::memory_order_acquire) &&
         !stageStarted_[static_cast<std::size_t>(Stage::Title)].load(std::memory_order_acquire) &&
         anyStageStarted()) {
@@ -658,7 +729,7 @@ bool PostIngestQueue::tryEnqueue(Task&& t) {
     if (stop_.load(std::memory_order_acquire) || !postIngestChannel_) {
         return false;
     }
-    if (pendingKgJobCount() > 0) {
+    if (isKgChannelBackpressured()) {
         backpressureRejects_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -711,6 +782,9 @@ double PostIngestQueue::kgChannelFillRatio(std::size_t* depthOut, std::size_t* c
 }
 
 bool PostIngestQueue::isKgChannelBackpressured() const {
+    if (!knowledgeGraphEnabled_.load(std::memory_order_acquire)) {
+        return false;
+    }
     return kgChannelFillRatio() >= kKgBackpressureThreshold;
 }
 
@@ -885,8 +959,8 @@ PostIngestQueue::runStageLoop(Stage stage, boost::asio::any_io_executor workerEx
             continue;
         }
 
-        const std::size_t maxConc = std::max<std::size_t>(1u, maxConcurrentFn());
-        if (stageInFlight_[idx].load(std::memory_order_acquire) >= maxConc) {
+        const std::size_t maxConc = maxConcurrentFn();
+        if (maxConc == 0 || stageInFlight_[idx].load(std::memory_order_acquire) >= maxConc) {
             timer->expires_after(std::chrono::milliseconds(10));
             auto [ec] =
                 co_await timer->async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
@@ -895,8 +969,26 @@ PostIngestQueue::runStageLoop(Stage stage, boost::asio::any_io_executor workerEx
         }
 
         const std::size_t batchCap = std::max<std::size_t>(1u, batchSizeFn());
+        // Reserve in-flight BEFORE popping so no concurrent stage can observe
+        // (channel empty && totalInFlight == 0) in the gap between pop and post/coalesce.
+        struct InFlightLease {
+            PostIngestQueue* self;
+            std::size_t idx;
+            bool active{true};
+            ~InFlightLease() {
+                if (active) {
+                    self->stageInFlight_[idx].fetch_sub(1, std::memory_order_acq_rel);
+                    self->notifyLifecycle();
+                }
+            }
+            void release() noexcept { active = false; }
+        };
+        stageInFlight_[idx].fetch_add(1, std::memory_order_acq_rel);
+        InFlightLease lease{this, idx};
         std::vector<Job> batch = popBatch(batchCap);
         if (batch.empty()) {
+            lease.release();
+            stageInFlight_[idx].fetch_sub(1, std::memory_order_acq_rel);
             // Signal drain BEFORE arming the idle sleep timer so callers reacting to
             // drainCallback (e.g. pauseAll() + tryEnqueue()) cannot race ahead of the loop's
             // top-of-iteration stagePaused_ check.
@@ -937,7 +1029,6 @@ PostIngestQueue::runStageLoop(Stage stage, boost::asio::any_io_executor workerEx
         }
 
         idleDelay = std::chrono::milliseconds(5);
-        stageInFlight_[idx].fetch_add(1, std::memory_order_acq_rel);
         try {
             boost::asio::post(workerExecutor, [this, idx, stage, processBatch,
                                                jobs = std::move(batch)]() mutable {
@@ -958,14 +1049,11 @@ PostIngestQueue::runStageLoop(Stage stage, boost::asio::any_io_executor workerEx
                                   e.what());
                 }
             });
+            lease.release();
         } catch (const std::exception& e) {
-            stageInFlight_[idx].fetch_sub(1, std::memory_order_acq_rel);
-            notifyLifecycle();
             spdlog::error("[PostIngestQueue] Failed to post Stage {} batch: {}", kStageNames[idx],
                           e.what());
         } catch (...) {
-            stageInFlight_[idx].fetch_sub(1, std::memory_order_acq_rel);
-            notifyLifecycle();
             spdlog::error("[PostIngestQueue] Failed to post Stage {} batch (unknown error)",
                           kStageNames[idx]);
         }
@@ -1254,28 +1342,26 @@ void PostIngestQueue::cancelPendingKgJobs(bool countAsDrop, const char* /*reason
 boost::asio::awaitable<void> PostIngestQueue::drainPendingKgJobs() {
     auto exec = co_await boost::asio::this_coro::executor;
     boost::asio::steady_timer retryTimer(exec);
-    while (!stop_.load(std::memory_order_acquire) &&
-           knowledgeGraphEnabled_.load(std::memory_order_acquire)) {
-        InternalEventBus::KgJob job;
+    while (!stop_.load(std::memory_order_acquire)) {
+        bool pushed = false;
+        bool done = false;
         {
             std::lock_guard<std::mutex> lock(pendingKgMutex_);
-            if (pendingKgJobs_.empty()) {
-                break;
+            if (!knowledgeGraphEnabled_.load(std::memory_order_acquire) || pendingKgJobs_.empty()) {
+                done = true;
+            } else if (kgChannel_ && kgChannel_->try_push(pendingKgJobs_.front())) {
+                pendingKgJobs_.pop_front();
+                pushed = true;
             }
-            job = std::move(pendingKgJobs_.front());
-            pendingKgJobs_.pop_front();
         }
-        if (kgChannel_ && kgChannel_->try_push(job)) {
+        if (done) {
+            break;
+        }
+        if (pushed) {
             InternalEventBus::instance().incKgQueued();
             TuningManager::notifyWakeup();
             signalWake(Stage::KnowledgeGraph);
             continue;
-        }
-        // Put job back at front and wait briefly before retrying so WorkCoordinator stays
-        // responsive.
-        {
-            std::lock_guard<std::mutex> lock(pendingKgMutex_);
-            pendingKgJobs_.push_front(std::move(job));
         }
         retryTimer.expires_after(std::chrono::milliseconds(10));
         auto [ec] =
@@ -1346,8 +1432,19 @@ void PostIngestQueue::dispatchToKgChannel(
     job.knowledgeGraphToken = knowledgeGraphToken;
     job.knowledgeGraphCompletion = knowledgeGraphCompletion;
 
-    if (stop_.load(std::memory_order_acquire) ||
-        !knowledgeGraphEnabled_.load(std::memory_order_acquire) || !kgChannel_) {
+    if (!knowledgeGraphEnabled_.load(std::memory_order_acquire)) {
+        if (knowledgeGraphCompletion && !knowledgeGraphToken.empty() && writeCoordinator_) {
+            auto batch = std::make_unique<WriteBatch>();
+            batch->source = "PostIngestQueue::kgDispatch/disableAcknowledgement";
+            batch->ops.emplace_back(
+                AcknowledgeKnowledgeGraphOp{docId, knowledgeGraphToken, knowledgeGraphCompletion});
+            enqueueWriteBatch(*writeCoordinator_, std::move(batch), "KG disable acknowledgement",
+                              stop_);
+        }
+        return;
+    }
+
+    if (stop_.load(std::memory_order_acquire) || !kgChannel_) {
         InternalEventBus::instance().incKgDropped();
         if (knowledgeGraphCompletion && !knowledgeGraphToken.empty() && writeCoordinator_) {
             auto batch = std::make_unique<WriteBatch>();
@@ -1360,14 +1457,28 @@ void PostIngestQueue::dispatchToKgChannel(
         return;
     }
 
-    if (!kgChannel_->try_push(job)) {
-        deferKgJob(std::move(job));
-        schedulePendingKgDrain();
-        return;
+    {
+        std::lock_guard<std::mutex> lock(pendingKgMutex_);
+        if (!knowledgeGraphEnabled_.load(std::memory_order_acquire)) {
+            if (knowledgeGraphCompletion && !knowledgeGraphToken.empty() && writeCoordinator_) {
+                auto batch = std::make_unique<WriteBatch>();
+                batch->source = "PostIngestQueue::kgDispatch/disableAcknowledgement";
+                batch->ops.emplace_back(AcknowledgeKnowledgeGraphOp{docId, knowledgeGraphToken,
+                                                                    knowledgeGraphCompletion});
+                enqueueWriteBatch(*writeCoordinator_, std::move(batch),
+                                  "KG disable acknowledgement", stop_);
+            }
+            return;
+        }
+        if (pendingKgJobs_.empty() && kgChannel_->try_push(job)) {
+            InternalEventBus::instance().incKgQueued();
+            TuningManager::notifyWakeup();
+            signalWake(Stage::KnowledgeGraph);
+            return;
+        }
+        pendingKgJobs_.push_back(std::move(job));
     }
-    InternalEventBus::instance().incKgQueued();
-    TuningManager::notifyWakeup();
-    signalWake(Stage::KnowledgeGraph);
+    schedulePendingKgDrain();
 }
 
 void PostIngestQueue::dispatchToEntityChannel(
