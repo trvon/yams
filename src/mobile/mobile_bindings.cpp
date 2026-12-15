@@ -114,7 +114,7 @@ void set_last_error(const std::string& message) noexcept;
 void set_last_error_nothrow(const char* message) noexcept;
 
 constexpr std::size_t kMaxRequestArrayCount = 4096U;
-constexpr std::uint64_t kMaxPdfFileBytes = 64U * 1024U * 1024U;
+constexpr std::uint64_t kMaxPdfFileBytes = std::uint64_t{64} * 1024 * 1024;
 
 std::string safe_json_dump(const nlohmann::json& j) {
     return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
@@ -129,7 +129,7 @@ template <typename Fn> yams_mobile_status ffi_guard(Fn&& fn) noexcept {
     } catch (const std::exception& ex) {
         set_last_error_nothrow(ex.what());
         return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
-    } catch (...) {
+    } catch (...) { // NOLINT(bugprone-empty-catch)
         set_last_error_nothrow("unexpected internal error");
         return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
     }
@@ -144,7 +144,7 @@ template <typename Fn> yams_mobile_string_view ffi_guard_view(Fn&& fn) noexcept 
     } catch (const std::exception& ex) {
         set_last_error_nothrow(ex.what());
         return {nullptr, 0};
-    } catch (...) {
+    } catch (...) { // NOLINT(bugprone-empty-catch)
         set_last_error_nothrow("unexpected internal error");
         return {nullptr, 0};
     }
@@ -153,11 +153,12 @@ template <typename Fn> yams_mobile_string_view ffi_guard_view(Fn&& fn) noexcept 
 template <typename Fn> void ffi_guard_void(Fn&& fn) noexcept {
     try {
         fn();
-    } catch (...) {
+    } catch (...) { // NOLINT(bugprone-empty-catch)
     }
 }
 
-bool validate_array_count(std::size_t count, const void* ptr, const char* field_name) {
+template <typename Pointer>
+bool validate_array_count(std::size_t count, Pointer ptr, const char* field_name) {
     if (count > kMaxRequestArrayCount) {
         set_last_error(std::string(field_name) + " exceeds maximum allowed count");
         return false;
@@ -290,14 +291,14 @@ thread_local std::string g_last_hash;
 void set_last_error(const std::string& message) noexcept {
     try {
         g_last_error = message;
-    } catch (...) {
+    } catch (...) { // NOLINT(bugprone-empty-catch)
     }
 }
 
 void set_last_error_nothrow(const char* message) noexcept {
     try {
         g_last_error = message ? message : "";
-    } catch (...) {
+    } catch (...) { // NOLINT(bugprone-empty-catch)
     }
 }
 
@@ -359,7 +360,7 @@ nlohmann::json parse_corpus_stats_or_default(const std::string* serialized) {
         if (parsed.is_object()) {
             return parsed;
         }
-    } catch (...) {
+    } catch (...) { // NOLINT(bugprone-empty-catch)
     }
 
     return make_empty_corpus_stats_json();
@@ -675,7 +676,7 @@ nlohmann::json daemon_list_response_to_json(const yams::daemon::ListResponse& re
         it != resp.listStats.end()) {
         try {
             root["executionTimeMs"] = std::stoll(it->second);
-        } catch (...) {
+        } catch (...) { // NOLINT(bugprone-empty-catch)
         }
     }
     if (!resp.queryInfo.empty())
@@ -787,6 +788,7 @@ yams_mobile_status map_error_code(ErrorCode code) {
         case ErrorCode::Success:
             return YAMS_MOBILE_STATUS_OK;
         case ErrorCode::InvalidArgument:
+        case ErrorCode::ValidationError:
             return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
         case ErrorCode::NotInitialized:
             return YAMS_MOBILE_STATUS_NOT_INITIALIZED;
@@ -798,6 +800,7 @@ yams_mobile_status map_error_code(ErrorCode code) {
         case ErrorCode::OperationInProgress:
         case ErrorCode::OperationCancelled:
         case ErrorCode::NotSupported:
+        case ErrorCode::Unauthorized:
             return YAMS_MOBILE_STATUS_UNAVAILABLE;
         default:
             return YAMS_MOBILE_STATUS_INTERNAL_ERROR;
@@ -921,26 +924,26 @@ void shutdown_state(MobileState& state) noexcept {
     if (state.daemon_client) {
         try {
             state.daemon_client->disconnect();
-        } catch (...) {
+        } catch (...) { // NOLINT(bugprone-empty-catch)
         }
         try {
             state.daemon_client.reset();
-        } catch (...) {
+        } catch (...) { // NOLINT(bugprone-empty-catch)
         }
     }
     if (state.worker_pool) {
         try {
             state.worker_pool->join();
-        } catch (...) {
+        } catch (...) { // NOLINT(bugprone-empty-catch)
         }
         try {
             state.worker_pool.reset();
-        } catch (...) {
+        } catch (...) { // NOLINT(bugprone-empty-catch)
         }
     }
     try {
         owned_string_views().releaseAllForOwner(&state);
-    } catch (...) {
+    } catch (...) { // NOLINT(bugprone-empty-catch)
     }
 }
 
@@ -962,10 +965,10 @@ Result<yams::daemon::ResponseOfT<Req>> daemon_call(MobileState& state, Req req) 
             try {
                 auto result = co_await client->call<Req>(req);
                 promise->set_value(std::move(result));
-            } catch (...) {
+            } catch (...) { // NOLINT(bugprone-empty-catch)
                 try {
                     promise->set_exception(std::current_exception());
-                } catch (...) {
+                } catch (...) { // NOLINT(bugprone-empty-catch)
                 }
             }
             co_return;
@@ -999,10 +1002,10 @@ Result<yams::daemon::ResponseOfT<Req>> daemon_call(MobileState& state, Req req) 
             try {
                 auto retryResult = co_await client->call<Req>(req);
                 retryPromise->set_value(std::move(retryResult));
-            } catch (...) {
+            } catch (...) { // NOLINT(bugprone-empty-catch)
                 try {
                     retryPromise->set_exception(std::current_exception());
-                } catch (...) {
+                } catch (...) { // NOLINT(bugprone-empty-catch)
                 }
             }
             co_return;
@@ -1028,10 +1031,10 @@ Result<void> daemon_connect(MobileState& state) {
             try {
                 auto result = co_await client->connect();
                 promise->set_value(std::move(result));
-            } catch (...) {
+            } catch (...) { // NOLINT(bugprone-empty-catch)
                 try {
                     promise->set_exception(std::current_exception());
-                } catch (...) {
+                } catch (...) { // NOLINT(bugprone-empty-catch)
                 }
             }
             co_return;
@@ -1678,10 +1681,10 @@ yams_mobile_search_execute(yams_mobile_context_t* ctx, const yams_mobile_search_
                 try {
                     auto result = co_await svc->search(req);
                     promise->set_value(std::move(result));
-                } catch (...) {
+                } catch (...) { // NOLINT(bugprone-empty-catch)
                     try {
                         promise->set_exception(std::current_exception());
-                    } catch (...) {
+                    } catch (...) { // NOLINT(bugprone-empty-catch)
                     }
                 }
                 co_return;
@@ -1835,7 +1838,7 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_store_document(
                         in.read(text.data(), static_cast<std::streamsize>(kMaxEmbedBytes));
                         text.resize(static_cast<size_t>(in.gcount()));
                         const size_t probeLen = std::min<size_t>(text.size(), 1024);
-                        if (std::memchr(text.data(), '\0', probeLen) != nullptr) {
+                        if (text.find('\0', 0) < probeLen) {
                             text.clear(); // Skip binary files
                         }
                     }
@@ -3499,7 +3502,7 @@ Result<std::string> retrieve_document_bytes(yams::app::services::IDocumentServic
 }
 
 // PDF text indexed for search; persist_content_and_index caps what it stores.
-constexpr std::size_t kMaxPdfIndexTextBytes = 16U * 1024U * 1024U;
+constexpr std::size_t kMaxPdfIndexTextBytes = std::size_t{16} * 1024 * 1024;
 
 bool is_pdf_document(const yams::metadata::DocumentInfo& doc) {
     std::string ext = doc.fileExtension;
