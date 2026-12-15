@@ -980,15 +980,6 @@ if catch2_dep.found()
     'timeout': 30,
   }]
 
-#Gradient limiter tests(Netflix Gradient2 adaptive concurrency)
-  catch2_test_table += [{
-    'name': 'gradient_limiter',
-    'sources': files('unit/daemon/components/gradient_limiter_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'daemon', 'gradient'],
-    'timeout': 60,
-  }]
-
 #WorkCoordinator tests(async work coordination)
   catch2_work_coordinator_exe = executable('catch2_work_coordinator',
     files('unit/daemon/work_coordinator_test.cpp'),
@@ -1023,15 +1014,6 @@ if catch2_dep.found()
     'sources': files('unit/daemon/resource_governor_memory_catch2_test.cpp'),
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'daemon', 'governor'],
-    'timeout': 30,
-  }]
-
-#PressureLimitedPoller shutdown unit tests(capability - sleep / stop paths)
-  catch2_test_table += [{
-    'name': 'pressure_limited_poller',
-    'sources': files('unit/daemon/components/pressure_limited_poller_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'daemon', 'poller', 'concurrency'],
     'timeout': 30,
   }]
 

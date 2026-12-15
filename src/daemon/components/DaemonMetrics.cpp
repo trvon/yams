@@ -1632,24 +1632,7 @@ void DaemonMetrics::populateWorkerPipelineSnapshot(MetricsSnapshot& out) const {
                     TuneAdvisor::postEntityConcurrent() + TuneAdvisor::postTitleConcurrent();
                 out.enrichInflight = pq->entityInFlight() + pq->titleInFlight();
                 out.enrichQueueDepth = pq->entityQueueDepth() + pq->titleQueueDepth();
-
-                // Gradient limiter per-stage metrics
-                out.gradientLimitersEnabled = TuneAdvisor::enableGradientLimiters();
-                if (out.gradientLimitersEnabled) {
-                    auto readLimiter =
-                        [](GradientLimiter* lim) -> MetricsSnapshot::GradientLimiterMetrics {
-                        if (!lim)
-                            return {};
-                        auto m = lim->metrics();
-                        return {m.limit,    m.smoothedRtt,  m.gradient,
-                                m.inFlight, m.acquireCount, m.rejectCount};
-                    };
-                    out.glExtraction = readLimiter(pq->extractionLimiter());
-                    out.glKg = readLimiter(pq->kgLimiter());
-                    out.glEntity = readLimiter(pq->entityLimiter());
-                    out.glTitle = readLimiter(pq->titleLimiter());
-                    out.glEmbed = readLimiter(pq->embedLimiter());
-                }
+                out.gradientLimitersEnabled = false;
             }
             auto& bus = InternalEventBus::instance();
             out.kgQueued = bus.kgQueued();

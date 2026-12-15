@@ -1,3 +1,6 @@
+// Copyright 2026 The YAMS Authors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #pragma once
 
 #include <algorithm>
@@ -9,18 +12,19 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <variant>
 #include <vector>
+
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/steady_timer.hpp>
-#include <yams/daemon/components/GradientLimiter.h>
+#include <yams/daemon/components/ExtractionRouter.h>
 #include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/knowledge_graph_completion.h>
 #include <yams/metadata/document_metadata.h>
@@ -40,114 +44,28 @@ namespace yams::extraction {
 class IContentExtractor;
 }
 
-namespace yams::vector {
-class VectorDatabase;
-}
-
 namespace yams::daemon {
-template <typename Task> struct PressureLimitedPollerConfig;
+
 class ExternalEntityProviderAdapter;
-class IModelProvider;
-class WorkCoordinator;
 class GraphComponent;
+class WorkCoordinator;
 struct WriteBatch;
 class WriteCoordinator;
 
-// Simple LRU cache for metadata lookups
-// Template parameters: Key type, Value type
-template <typename K, typename V> class LruCache {
-public:
-    explicit LruCache(size_t maxSize = 1000, std::chrono::seconds ttl = std::chrono::seconds(5))
-        : maxSize_(maxSize), ttl_(ttl) {}
-
-    std::optional<V> get(const K& key) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = map_.find(key);
-        if (it == map_.end()) {
-            return std::nullopt;
-        }
-
-        // Check TTL
-        auto now = Clock::now();
-        if (now - it->second.timestamp > ttl_) {
-            order_.erase(it->second.orderIt);
-            map_.erase(it);
-            return std::nullopt;
-        }
-
-        // Move to front (most recently used)
-        touch(it);
-        return it->second.value;
-    }
-
-    void put(const K& key, V value) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = map_.find(key);
-        if (it != map_.end()) {
-            it->second.value = std::move(value);
-            it->second.timestamp = std::chrono::steady_clock::now();
-            touch(it);
-        } else {
-            if (map_.size() >= maxSize_) {
-                evict_lru();
-            }
-            auto now = Clock::now();
-            order_.push_front(key);
-            map_.emplace(key, CacheEntry{std::move(value), now, order_.begin()});
-        }
-    }
-
-    void clear() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        map_.clear();
-        order_.clear();
-    }
-
-    size_t size() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return map_.size();
-    }
-
-private:
-    using Clock = std::chrono::steady_clock;
-    using Timestamp = Clock::time_point;
-    using OrderIterator = typename std::list<K>::iterator;
-
-    struct CacheEntry {
-        V value;
-        Timestamp timestamp;
-        OrderIterator orderIt;
-    };
-
-    mutable std::mutex mutex_;
-    std::unordered_map<K, CacheEntry> map_;
-    std::list<K> order_;
-    size_t maxSize_;
-    std::chrono::seconds ttl_;
-
-    void touch(typename std::unordered_map<K, CacheEntry>::iterator it) {
-        order_.erase(it->second.orderIt);
-        order_.push_front(it->first);
-        it->second.orderIt = order_.begin();
-    }
-
-    void evict_lru() {
-        if (!order_.empty()) {
-            map_.erase(order_.back());
-            order_.pop_back();
-        }
-    }
-};
-
-// Metadata cache structures
-struct MetadataCache {
-    static constexpr size_t kMaxEntries = 1000;
-    static constexpr std::chrono::seconds kTtl{5};
-
-    LruCache<std::string, metadata::DocumentInfo> infoCache{kMaxEntries, kTtl};
-    LruCache<int64_t, std::vector<std::string>> tagsCache{kMaxEntries, kTtl};
-};
-
+/// Clean-room staged post-ingestion pipeline:
+///   Stage 0 (Extraction): priority RPC/bulk intake -> batch SQLite metadata+tags fetch ->
+///                         content extraction -> ContentIndexWriter FTS5 commit -> downstream
+///                         fanout (Embed, KG, Entity, Title).
+///   Stage 1 (KnowledgeGraph): graph batch ingest + KG completion barrier.
+///   Stage 2 (Symbol): retired in v0.20 (slot retained for stable enum/metrics indices).
+///   Stage 3 (Entity): binary entity providers reading shared content buffer in place.
+///   Stage 4 (Title): GLiNER title + NL entity graph construction.
+///
+/// Design invariants:
+/// - Event-driven cancellable wake timers per stage (woken on enqueue, completion, resume, stop).
+/// - Zero hot-path mutexes (lock-free atomic timing array, lock-free atomic in-flight bounds).
+/// - Zero worker-thread sleep_for loops and zero leaked shutdown timers.
+/// - ResourceGovernor admission checked on every stage dispatch.
 class PostIngestQueue {
 public:
     static constexpr double kKgBackpressureThreshold = 0.85;
@@ -191,16 +109,14 @@ public:
         bool noEmbeddings{false};
     };
 
-    /// Result of successful text extraction, ready for batch DB insertion.
     struct PreparedMetadataEntry {
         int64_t documentId = 0;
         std::string hash;
         std::string knowledgeGraphToken;
         std::string fileName;
-        std::string filePath; // Full path for KG node creation
+        std::string filePath;
         std::string title;
         std::string extractedText;
-        std::string abstract; // IMRAD-detected abstract section
         std::string mimeType;
         std::string extension;
         std::vector<std::string> tags;
@@ -209,23 +125,46 @@ public:
         bool priorContentExtracted = false;
         metadata::ExtractionStatus priorExtractionStatus = metadata::ExtractionStatus::Pending;
 
-        // Dispatch flags (determined during preparation)
         bool shouldDispatchKg = true;
         bool shouldDispatchEntity = false;
         bool shouldDispatchTitle = false;
         bool preserveTitle = false;
         bool shouldDispatchEmbed = true;
-        std::string titleTextSnippet; // First N chars for async GLiNER title extraction
-        std::vector<std::string> fallbackEntities; // ScientificAdapter entities for bulk write
-        std::vector<std::string> fallbackAliases;  // ScientificAdapter aliases for bulk write
+        std::string titleTextSnippet;
     };
 
-    /// Result of failed text extraction, requires status update.
     struct ExtractionFailure {
         int64_t documentId = 0;
         std::string hash;
         std::string errorMessage;
     };
+
+    struct DispatchBatchContext {
+        std::unordered_map<std::string, std::shared_ptr<std::vector<std::byte>>> contentByHash;
+        std::unordered_map<const PreparedMetadataEntry*, std::shared_ptr<KnowledgeGraphCompletion>>
+            kgCompletions;
+        bool allowEmbed{true};
+    };
+
+    using Router = ExtractionRouter<PreparedMetadataEntry, DispatchBatchContext>;
+
+    /// Runtime-modifiable dynamic router governing enrichment stage dispatch.
+    /// Callers and plugins may upsert, replace, remove, or toggle routes without locks on the
+    /// hot path (RCU immutable snapshots).
+    Router& router() noexcept { return router_; }
+    const Router& router() const noexcept { return router_; }
+
+    enum class Stage : std::uint8_t {
+        Extraction = 0,
+        KnowledgeGraph,
+        Symbol, // Retired in v0.20; slot kept for stable indices
+        Entity,
+        Title
+    };
+    static constexpr std::size_t kStageCount = 5;
+    static constexpr std::size_t kLimiterCount = 6;
+    static constexpr std::array<const char*, kStageCount> kStageNames = {
+        "Extraction", "KnowledgeGraph", "Symbol", "Entity", "Title"};
 
     PostIngestQueue(std::shared_ptr<api::IContentStore> store,
                     std::shared_ptr<metadata::MetadataRepository> meta,
@@ -245,8 +184,9 @@ public:
     bool tryEnqueue(Task&& t);
 
     std::size_t size() const;
-    std::size_t processed() const { return processed_.load(); }
-    std::size_t failed() const { return failed_.load(); }
+    std::size_t processed() const { return processed_.load(std::memory_order_relaxed); }
+    std::size_t failed() const { return failed_.load(std::memory_order_relaxed); }
+
     std::uint64_t titleNlDocsProcessed() const {
         return titleNlDocsProcessed_.load(std::memory_order_relaxed);
     }
@@ -278,13 +218,14 @@ public:
         return bodyEntitySegmentEdgesCreated_.load(std::memory_order_relaxed);
     }
 
-    // File/directory add tracking
-    std::uint64_t filesAdded() const { return filesAdded_.load(); }
-    std::uint64_t directoriesAdded() const { return directoriesAdded_.load(); }
-    std::uint64_t filesProcessed() const { return filesProcessed_.load(); }
-    std::uint64_t directoriesProcessed() const { return directoriesProcessed_.load(); }
-    double latencyMsEma() const { return latencyMsEma_.load(); }
-    double ratePerSecEma() const { return ratePerSecEma_.load(); }
+    // Legacy compatibility accessors (retired counters).
+    static constexpr std::uint64_t filesAdded() noexcept { return 0; }
+    static constexpr std::uint64_t directoriesAdded() noexcept { return 0; }
+    static constexpr std::uint64_t filesProcessed() noexcept { return 0; }
+    static constexpr std::uint64_t directoriesProcessed() noexcept { return 0; }
+    static constexpr double latencyMsEma() noexcept { return 0.0; }
+    static constexpr double ratePerSecEma() noexcept { return 0.0; }
+
     std::size_t capacity() const { return capacity_.load(std::memory_order_relaxed); }
     MetricsSnapshot metricsSnapshot() const;
     void resetMetrics();
@@ -294,7 +235,6 @@ public:
     static void testing_resetPreparedEmbedBatchPayloadBytes();
 #endif
 
-    // Backpressure observability
     std::uint64_t backpressureRejects() const {
         return backpressureRejects_.load(std::memory_order_relaxed);
     }
@@ -304,39 +244,30 @@ public:
 
     [[nodiscard]] bool started() const { return anyStageStarted(); }
 
-    // Per-stage inflight counts
-    std::size_t extractionInFlight() const { return stageInFlight_[0].load(); }
-    std::size_t kgInFlight() const { return stageInFlight_[1].load(); }
-    std::size_t symbolInFlight() const { return stageInFlight_[2].load(); }
-    std::size_t entityInFlight() const { return stageInFlight_[3].load(); }
-    std::size_t titleInFlight() const { return stageInFlight_[4].load(); }
+    std::size_t extractionInFlight() const {
+        return stageInFlight_[0].load(std::memory_order_relaxed);
+    }
+    std::size_t kgInFlight() const { return stageInFlight_[1].load(std::memory_order_relaxed); }
+    std::size_t symbolInFlight() const { return 0; }
+    std::size_t entityInFlight() const { return stageInFlight_[3].load(std::memory_order_relaxed); }
+    std::size_t titleInFlight() const { return stageInFlight_[4].load(std::memory_order_relaxed); }
     std::size_t totalInFlight() const {
         std::size_t total = 0;
         for (std::size_t i = 0; i < kStageCount; ++i) {
-            total += stageInFlight_[i].load();
+            total += stageInFlight_[i].load(std::memory_order_relaxed);
         }
         return total;
     }
 
-    // Per-stage queue depths (approximate, from channel sizes)
     std::size_t kgQueueDepth() const;
-    std::size_t symbolQueueDepth() const;
+    std::size_t symbolQueueDepth() const { return 0; }
     std::size_t entityQueueDepth() const;
     std::size_t titleQueueDepth() const;
 
-    // Stage concurrency limits (dynamic via TuneAdvisor)
     static std::size_t maxExtractionConcurrent();
     static std::size_t maxKgConcurrent();
     static std::size_t maxEntityConcurrent();
     static std::size_t maxTitleConcurrent();
-
-    // Gradient-based adaptive limiter accessors (for TuningManager)
-    GradientLimiter* extractionLimiter() const;
-    GradientLimiter* kgLimiter() const;
-    GradientLimiter* symbolLimiter() const;
-    GradientLimiter* entityLimiter() const;
-    GradientLimiter* titleLimiter() const;
-    GradientLimiter* embedLimiter() const;
 
     void setBatchCoalesceWindow(std::chrono::milliseconds window) {
         constexpr auto kMaxWindow = std::chrono::milliseconds{20};
@@ -345,72 +276,30 @@ public:
                                std::memory_order_relaxed);
     }
 
-    // ========================================================================
-    // Pause/Resume Support (for ResourceGovernor pressure response)
-    // ========================================================================
-
-    /// Post-ingest processing stages (for pause/resume control)
-    enum class Stage : std::uint8_t {
-        Extraction = 0, // Text/content extraction
-        KnowledgeGraph, // KG triple generation
-        Symbol,         // Retired in v0.20 (symbol extraction); slot kept for stable indices
-        Entity,         // Entity extraction (binary analysis)
-        Title           // Title extraction (GLiNER)
-    };
-    static constexpr std::size_t kStageCount = 5;
-    static constexpr std::size_t kLimiterCount = 6; // 5 stages + embed
-    static constexpr std::array<const char*, kStageCount> kStageNames = {
-        "Extraction", "KnowledgeGraph", "Symbol", "Entity", "Title"};
-
-    /// Pause a specific processing stage
-    /// @param stage The stage to pause
     void pauseStage(Stage stage);
-
-    /// Resume a specific processing stage
-    /// @param stage The stage to resume
     void resumeStage(Stage stage);
-
-    /// Check if a stage is paused
-    /// @param stage The stage to check
-    /// @return true if the stage is paused
     [[nodiscard]] bool isStagePaused(Stage stage) const;
-
-    /// Explicitly enable or disable KG dispatch. Unlike pauseStage(), disabling dispatch marks
-    /// KG as outside the active pipeline contract; temporary pauses continue buffering work.
     void setKnowledgeGraphEnabled(bool enabled);
-
-    /// Pause all processing stages (emergency shutdown)
     void pauseAll();
-
-    /// Resume all processing stages (return to normal operation)
     void resumeAll();
 
-    // Update extractors after plugins are loaded (called by ServiceManager)
     void setExtractors(std::vector<std::shared_ptr<extraction::IContentExtractor>> extractors) {
+        std::lock_guard<std::mutex> lock(configMutex_);
         extractors_ = std::move(extractors);
     }
-
-    // Set entity providers for binary entity extraction
     void setEntityProviders(std::vector<std::shared_ptr<ExternalEntityProviderAdapter>> providers);
-
-    // Set title extractor (GLiNER-backed) for deriving better FTS titles.
     void setTitleExtractor(search::EntityExtractionFunc extractor);
-
     void setWriteCoordinator(WriteCoordinator* coord) { writeCoordinator_ = coord; }
 
-    /// Set callback to be invoked when the queue drains (all stages become idle).
-    /// Used by ServiceManager to trigger search engine rebuild.
     using DrainCallback = std::function<void()>;
     void setDrainCallback(DrainCallback callback) {
-        std::lock_guard<std::mutex> lock(drainCallbackMutex_);
+        std::lock_guard<std::mutex> lock(configMutex_);
         drainCallback_ = std::move(callback);
     }
 
-    /// Set callback to be invoked after each extraction/content-index batch commits (or records
-    /// extraction failures), independent of slower async KG/entity/title enrichment stages.
     using LexicalDeltaCommittedCallback = std::function<void(std::size_t)>;
     void setLexicalDeltaCommittedCallback(LexicalDeltaCommittedCallback callback) {
-        std::lock_guard<std::mutex> lock(drainCallbackMutex_);
+        std::lock_guard<std::mutex> lock(configMutex_);
         lexicalDeltaCommittedCallback_ = std::move(callback);
     }
 
@@ -418,30 +307,15 @@ public:
     [[nodiscard]] bool hasTitleExtractor() const;
 
 #ifdef YAMS_TESTING
-    void testing_deferKgJob(InternalEventBus::KgJob job) {
-        std::lock_guard<std::mutex> lock(pendingKgMutex_);
-        pendingKgJobs_.push_back(std::move(job));
-    }
-    void testing_schedulePendingKgDrain() { schedulePendingKgDrain(); }
-    void testing_enqueueKgJob(InternalEventBus::KgJob job) { enqueueKgJob(std::move(job)); }
     bool testing_commitAndDispatchKg(std::vector<PreparedMetadataEntry>& entries) {
         std::vector<ExtractionFailure> failures;
         commitBatchResults(entries, failures);
-        for (const auto& entry : entries) {
-            DispatchTimingSet timings;
-            dispatchNonEmbeddingStages(entry, buildDispatchPlan(entry, false, false),
-                                       entry.contentBytes, timings);
-        }
+        dispatchViaRouter(entries, /*allowEmbed=*/false);
         return failures.empty();
     }
     void testing_commitBatchResults(std::vector<PreparedMetadataEntry>& entries,
                                     std::vector<ExtractionFailure>& failures) {
         commitBatchResults(entries, failures);
-    }
-    // Route every KG job to the pending FIFO, as a full channel does in production.
-    void testing_detachKgChannel() {
-        std::lock_guard<std::mutex> lock(pendingKgMutex_);
-        kgChannel_.reset();
     }
     void testing_processEntityExtractionBatch(
         std::vector<InternalEventBus::EntityExtractionJob>&& jobs) {
@@ -452,339 +326,214 @@ public:
         processTitleExtractionBatch(std::move(jobs));
     }
     void testing_dispatchNonEmbeddingStages(const PreparedMetadataEntry& entry) {
-        DispatchTimingSet timings;
-        dispatchNonEmbeddingStages(entry, buildDispatchPlan(entry, false, false),
-                                   entry.contentBytes, timings);
+        std::vector<PreparedMetadataEntry> one{entry};
+        dispatchViaRouter(one, /*allowEmbed=*/false);
     }
-    [[nodiscard]] std::size_t testing_pendingKgJobs() const {
-        std::lock_guard<std::mutex> lock(pendingKgMutex_);
-        return pendingKgJobs_.size();
-    }
+    void testing_detachKgChannel() { kgChannel_.reset(); }
+    void testing_deferKgJob(InternalEventBus::KgJob job) { deferKgJob(std::move(job)); }
+    void testing_schedulePendingKgDrain() { schedulePendingKgDrain(); }
+    std::size_t testing_pendingKgJobs() const { return pendingKgJobCount(); }
 #endif
 
 private:
-    template <typename Job>
-    PressureLimitedPollerConfig<Job> makePollerConfig(
-        Stage stage, std::string stageName, std::function<GradientLimiter*()> getLimiter,
-        std::function<std::size_t()> maxConcurrent, boost::asio::any_io_executor executor,
-        std::function<std::string(const Job&)> getHash,
-        std::shared_ptr<boost::asio::steady_timer> wakeTimer);
-
-    boost::asio::awaitable<void> channelPoller();
-    boost::asio::awaitable<void> kgPoller();
-    boost::asio::awaitable<void> entityPoller();
-    boost::asio::awaitable<void> titlePoller();
-
-    /// Prepare metadata for batch insertion (extraction only, no DB writes).
-    /// Returns PreparedMetadataEntry on success, ExtractionFailure on failure.
-    std::variant<PreparedMetadataEntry, ExtractionFailure> prepareMetadataEntry(
-        const std::string& hash, const std::string& mime, const metadata::DocumentInfo& info,
-        const std::vector<std::string>& tags,
-        const std::vector<std::shared_ptr<ExternalEntityProviderAdapter>>& entityProviders);
-
-    void processKnowledgeGraphBatch(std::vector<InternalEventBus::KgJob>&& jobs);
-    void processEntityExtractionBatch(std::vector<InternalEventBus::EntityExtractionJob>&& jobs);
-    void processTitleExtractionBatch(std::vector<InternalEventBus::TitleExtractionJob>&& jobs);
-    void dispatchToKgChannel(const std::string& hash, int64_t docId, const std::string& filePath,
-                             std::vector<std::string> tags,
-                             std::shared_ptr<std::vector<std::byte>> contentBytes,
-                             const std::string& knowledgeGraphToken,
-                             std::shared_ptr<KnowledgeGraphCompletion> knowledgeGraphCompletion);
-    void enqueueKgJob(InternalEventBus::KgJob job);
-    void schedulePendingKgDrain();
-    boost::asio::awaitable<void> drainPendingKgJobs();
-    std::size_t cancelPendingKgJobs(bool countAsDrop, const char* reason) noexcept;
-    void dispatchToEntityChannel(const std::string& hash, int64_t docId,
-                                 const std::string& filePath, const std::string& extension,
-                                 std::shared_ptr<std::vector<std::byte>> contentBytes);
-    // contentBytes may alias a buffer shared with the KG channel; the stage
-    // reads it in place and must never move out of it.
-    void processEntityExtractionStage(const std::string& hash, int64_t docId,
-                                      const std::string& filePath, const std::string& extension,
-                                      const std::vector<std::byte>* contentBytes);
-    void dispatchToTitleChannel(const std::string& hash, int64_t docId,
-                                const std::string& textSnippet, const std::string& fallbackTitle,
-                                const std::string& filePath, const std::string& language,
-                                const std::string& mimeType, bool preserveTitle,
-                                const std::string& knowledgeGraphToken,
-                                std::shared_ptr<KnowledgeGraphCompletion> knowledgeGraphCompletion);
-    void processTitleExtractionStage(
-        const std::string& hash, int64_t docId, const std::string& textSnippet,
-        const std::string& fallbackTitle, const std::string& filePath, const std::string& language,
-        const std::string& mimeType, bool preserveTitle, const std::string& knowledgeGraphToken,
-        const std::shared_ptr<KnowledgeGraphCompletion>& knowledgeGraphCompletion,
-        std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>>*
-            pendingTitleUpdates = nullptr,
-        WriteBatch* pendingBatch = nullptr);
-    std::size_t resolveChannelCapacity() const;
-    std::size_t boundedStageChannelCapacity(std::size_t defaultCap) const;
-
-    struct BackpressureStatus {
-        std::size_t kgDepth{0};
-        std::size_t kgCapacity{0};
-        double kgFillRatio{0.0};
-        double threshold{0.0};
+    enum class TimingPhase : std::size_t {
+        ProcessBatch = 0,
+        PrepareMetadata,
+        CommitBatchResults,
+        CommitContentIndex,
+        CommitFailures,
+        DispatchSuccesses,
+        DispatchSetupConfig,
+        DispatchSetupChunker,
+        DispatchEmbedPrepare,
+        DispatchEmbedEnqueue,
+        DispatchContentLoad,
+        DispatchKgEnqueue,
+        DispatchEntityEnqueue,
+        DispatchTitleEnqueue,
+        KgQueueWait,
+        KgMarkConsumed,
+        KgBuildContexts,
+        KgGraphComponent,
+        KgProcessBatch,
+        TitleProcess,
+        TitleGlinerInfer,
+        Count
     };
-    std::size_t adaptiveExtractionBatchSize(std::size_t baseBatchSize) const;
-    std::size_t adaptiveStageBatchSize(std::size_t queueDepth, std::size_t baseBatchSize,
-                                       std::size_t batchCap) const;
-    double kgChannelFillRatio(std::size_t* depthOut = nullptr,
-                              std::size_t* capacityOut = nullptr) const;
-    [[nodiscard]] bool isKgChannelBackpressured() const;
-    BackpressureStatus getBackpressureStatus() const;
-
-    void checkDrainAndSignal(); // Check if drained and signal corpus stats stale
-    std::string deriveTitle(const std::string& text, const std::string& fileName,
-                            const std::string& mimeType, const std::string& extension) const;
-    void publishStageActivity(std::size_t index, bool active);
-    void refreshStageAvailability();
-    void logStageAvailabilitySnapshot() const;
-    void requeueMissedEntityExtractions();
-
-    std::shared_ptr<api::IContentStore> store_;
-    std::shared_ptr<metadata::MetadataRepository> meta_;
-    std::unique_ptr<metadata::ContentIndexWriter> contentIndexWriter_;
-    std::vector<std::shared_ptr<extraction::IContentExtractor>> extractors_;
-    std::shared_ptr<metadata::KnowledgeGraphStore> kg_;
-    std::shared_ptr<GraphComponent> graphComponent_;
-    WorkCoordinator* coordinator_;
-    WorkCoordinator* entityCoordinator_;
-
-    std::atomic<bool> stop_{false};
-    std::atomic<bool> startGuard_{false};
-
-    // Poller lifecycle state shared with the poller frames. A frame abandoned by a stopped
-    // io_context is destroyed only with that io_context, possibly after this object; its exit
-    // guard clears its started flag and notifies through this heap object, never through
-    // `this` (lt-safety A2.2). The reference members keep the existing names.
-    struct StageLifecycle {
-        std::array<std::atomic<bool>, kStageCount> started{};
-        std::mutex mutex;
-        std::condition_variable cv;
-        void notify() {
-            std::lock_guard<std::mutex> lock(mutex);
-            cv.notify_all();
-        }
+    static constexpr std::size_t kTimingPhaseCount = static_cast<std::size_t>(TimingPhase::Count);
+    static constexpr std::array<const char*, kTimingPhaseCount> kTimingPhaseNames = {
+        "process_batch",           "prepare_metadata",       "commit_batch_results",
+        "commit_content_index",    "commit_failures",        "dispatch_successes",
+        "dispatch_setup_config",   "dispatch_setup_chunker", "dispatch_embed_prepare",
+        "dispatch_embed_enqueue",  "dispatch_content_load",  "dispatch_kg_enqueue",
+        "dispatch_entity_enqueue", "dispatch_title_enqueue", "kg_queue_wait",
+        "kg_mark_consumed",        "kg_build_contexts",      "kg_graph_component",
+        "kg_process_batch",        "title_process",          "title_gliner_infer",
     };
-    std::shared_ptr<StageLifecycle> lifecycle_ = std::make_shared<StageLifecycle>();
 
-    // Per-stage arrays indexed by Stage enum (0..4)
-    std::array<std::atomic<bool>, kStageCount>& stageStarted_ = lifecycle_->started;
-    std::array<std::atomic<bool>, kStageCount> stageSpawned_{};
-    std::array<std::atomic<bool>, kStageCount> stagePaused_{};
-    std::mutex stageActivityMutex_;
-    std::array<bool, kStageCount> stageActivityPublished_{};
-    std::array<std::uint64_t, kStageCount> stageActivityTokens_{};
-    std::array<std::atomic<std::size_t>, kStageCount> stageInFlight_{};
-    std::atomic<bool> knowledgeGraphEnabled_{true};
-    std::atomic<std::size_t> callbacksInFlight_{0};
+    struct AtomicTiming {
+        std::atomic<std::uint64_t> calls{0};
+        std::atomic<std::uint64_t> totalUs{0};
+        std::atomic<std::uint64_t> maxUs{0};
+        std::atomic<std::int64_t> firstStartMs{0};
+        std::atomic<std::int64_t> lastEndMs{0};
+    };
 
-    [[nodiscard]] bool anyStageStarted() const {
-        for (std::size_t i = 0; i < kStageCount; ++i) {
-            if (stageStarted_[i].load(std::memory_order_acquire)) {
-                return true;
-            }
-        }
-        return false;
-    }
+    void registerDefaultRoutes();
+    void dispatchEmbedRoute(std::span<PreparedMetadataEntry* const> matched,
+                            DispatchBatchContext& ctx);
+    void dispatchViaRouter(std::vector<PreparedMetadataEntry>& entries, bool allowEmbed);
 
-    [[nodiscard]] bool allStagesStopped() const {
-        for (std::size_t i = 0; i < kStageCount; ++i) {
-            if (stageStarted_[i].load(std::memory_order_acquire)) {
-                return false;
-            }
-        }
-        return true;
-    }
+    void recordTiming(TimingPhase phase, std::chrono::steady_clock::time_point start) noexcept;
+    void recordTimingDuration(TimingPhase phase,
+                              std::chrono::steady_clock::duration elapsed) noexcept;
+    void recordTimingAggregate(TimingPhase phase, std::uint64_t calls, std::uint64_t totalUs,
+                               std::uint64_t maxUs) noexcept;
 
-    [[nodiscard]] bool shutdownQuiesced() const {
-        if (!allStagesStopped() || totalInFlight() != 0 ||
-            callbacksInFlight_.load(std::memory_order_acquire) != 0) {
-            return false;
-        }
-        std::lock_guard<std::mutex> lock(pendingKgMutex_);
-        return pendingKgJobs_.empty() && !pendingKgDrainScheduled_.load(std::memory_order_acquire);
-    }
-
-    std::mutex& lifecycleMutex_ = lifecycle_->mutex;
-    std::condition_variable& lifecycleCv_ = lifecycle_->cv;
-    void notifyLifecycle() { lifecycle_->notify(); }
-
-    std::atomic<std::size_t> processed_{0};
-    std::atomic<std::size_t> failed_{0};
-    std::atomic<std::uint64_t> titleNlDocsProcessed_{0};
-    std::atomic<std::uint64_t> titleNlDocsWithEntities_{0};
-    std::atomic<std::uint64_t> titleNlEntitiesExtracted_{0};
-    std::atomic<std::uint64_t> deferredDocEntitiesQueued_{0};
-    std::atomic<std::uint64_t> deferredDocEntityQueueFailures_{0};
-    std::atomic<std::uint64_t> segmentNodesCreated_{0};
-    std::atomic<std::uint64_t> segmentEdgesCreated_{0};
-    std::atomic<std::uint64_t> entitySegmentEdgesCreated_{0};
-    std::atomic<std::uint64_t> bodySegmentNodesCreated_{0};
-    std::atomic<std::uint64_t> bodyEntitySegmentEdgesCreated_{0};
-    // File/directory add tracking
-    std::atomic<std::uint64_t> filesAdded_{0};
-    std::atomic<std::uint64_t> directoriesAdded_{0};
-    std::atomic<std::uint64_t> filesProcessed_{0};
-    std::atomic<std::uint64_t> directoriesProcessed_{0};
-    std::atomic<double> latencyMsEma_{0.0};
-    std::atomic<double> ratePerSecEma_{0.0};
-    std::atomic<std::size_t> capacity_{1000};
-    std::atomic<std::uint32_t> batchCoalesceMs_{0};
-    // Concurrency limits now dynamic via TuneAdvisor (PBI-05a)
-
-    // Drain detection: signals corpus stats stale once per drain cycle
-    std::atomic<bool> wasActive_{false}; // True if we had work since last drain
-
-    static constexpr double kAlpha_ = 0.2;
-
-    mutable std::mutex entityMutex_;
-    std::vector<std::shared_ptr<ExternalEntityProviderAdapter>> entityProviders_;
-
-    mutable std::mutex drainCallbackMutex_;
-    DrainCallback drainCallback_;
-    LexicalDeltaCommittedCallback lexicalDeltaCommittedCallback_;
-
-    mutable std::mutex titleExtractorMutex_;
-    search::EntityExtractionFunc titleExtractor_;
-    WriteCoordinator* writeCoordinator_{nullptr};
-
-    // Cached EventBus channel pointers — resolved once in start(), avoids
-    // per-call mutex + unordered_map<string> lookups on every enqueue/dispatch/depth query.
-    std::shared_ptr<SpscQueue<InternalEventBus::PostIngestTask>> postIngestChannel_;
-    std::shared_ptr<SpscQueue<InternalEventBus::PostIngestTask>> postIngestRpcChannel_;
-    std::shared_ptr<SpscQueue<InternalEventBus::KgJob>> kgChannel_;
-    mutable std::mutex pendingKgMutex_;
-    std::deque<InternalEventBus::KgJob> pendingKgJobs_;
-    std::atomic<std::uint64_t> pendingKgDropped_{0};
-    std::atomic<bool> pendingKgDrainScheduled_{false};
-    std::shared_ptr<SpscQueue<InternalEventBus::EntityExtractionJob>> entityChannel_;
-    std::shared_ptr<SpscQueue<InternalEventBus::TitleExtractionJob>> titleChannel_;
-    std::shared_ptr<SpscQueue<InternalEventBus::EmbedJob>> embedChannel_;
-
-    // Event-driven wake timers: the enqueuer signals the timer's strand to
-    // cancel the wait and immediately wake the corresponding poller coroutine.
-    // Access to the shared_ptr holders is synchronized here because enqueue and
-    // shutdown happen from arbitrary threads while the pollers own the timers.
-    mutable std::mutex wakeTimerMutex_;
-    std::shared_ptr<boost::asio::steady_timer> extractionWakeTimer_;
-    std::shared_ptr<boost::asio::steady_timer> kgWakeTimer_;
-    std::shared_ptr<boost::asio::steady_timer> entityWakeTimer_;
-    std::shared_ptr<boost::asio::steady_timer> titleWakeTimer_;
-    void setWakeTimer(Stage stage, std::shared_ptr<boost::asio::steady_timer> timer);
-    void signalWakeTimer(Stage stage);
-    void signalAllWakeTimers();
-    void clearWakeTimers();
-
-    /// Initialize cached channel pointers from InternalEventBus
     void initializeChannels();
     void enqueueBatchToChannel(
         std::vector<Task> tasks,
         const std::shared_ptr<SpscQueue<InternalEventBus::PostIngestTask>>& channel,
         const char* operation);
 
-    // Gradient-based adaptive concurrency limiters (Netflix Gradient2 algorithm)
-    // Index 0-4 = stages (Extraction..Title), index 5 = Embed
-    // limiters_ owns the instances. limiterPtrs_ mirrors the raw pointers for
-    // lock-free hot-path reads. Writes to both happen only in
-    // initializeGradientLimiters() (guarded by limiterMutex_).
-    std::array<std::unique_ptr<GradientLimiter>, kLimiterCount> limiters_;
-    std::array<std::atomic<GradientLimiter*>, kLimiterCount> limiterPtrs_{};
-    mutable std::mutex limiterMutex_;
+    template <typename Job, typename PopFn, typename ProcessFn>
+    boost::asio::awaitable<void>
+    runStageLoop(Stage stage, boost::asio::any_io_executor workerExecutor,
+                 std::function<std::size_t()> maxConcurrentFn,
+                 std::function<std::size_t()> batchSizeFn, PopFn popBatch, ProcessFn processBatch);
 
-    // Job tracking for latency measurement
-    struct ActiveJob {
-        std::chrono::steady_clock::time_point startTime;
-        std::chrono::steady_clock::time_point enqueueTime;
-        GradientLimiter* limiter;
-        std::string stage;
-    };
-    std::unordered_map<std::string, ActiveJob> activeJobs_;
-    mutable std::mutex activeJobsMutex_;
-    std::atomic<uint64_t> nextJobId_{0};
+    boost::asio::awaitable<void> extractionLoop();
+    boost::asio::awaitable<void> kgLoop();
+    boost::asio::awaitable<void> entityLoop();
+    boost::asio::awaitable<void> titleLoop();
 
-    /// Initialize gradient limiters
-    void initializeGradientLimiters();
+    void registerWakeTimer(Stage stage, std::shared_ptr<boost::asio::steady_timer> timer);
+    void clearWakeTimer(Stage stage);
+    void signalWake(Stage stage);
+    void signalAllWakes();
 
-    /// Complete a tracked job and report latency to its limiter
-    void completeJob(const std::string& jobId, bool success);
+    void publishStageActivity(std::size_t index, bool active);
+    void checkDrainAndSignal();
+    void notifyLifecycle();
 
-    /// Try to acquire a slot from a limiter
-    bool tryAcquireLimiterSlot(GradientLimiter* limiter, const std::string& jobId,
-                               const std::string& stage);
+    void deferKgJob(InternalEventBus::KgJob job);
+    void schedulePendingKgDrain();
+    boost::asio::awaitable<void> drainPendingKgJobs();
+    void cancelPendingKgJobs(bool countAsDrop, const char* reason);
+    std::size_t pendingKgJobCount() const;
 
-    // =========================================================================
-    // Parallel Processing & Caching (PBI-05a optimizations)
-    // =========================================================================
+    bool anyStageStarted() const noexcept;
+    bool allStagesStopped() const noexcept;
+    bool shutdownQuiesced() const noexcept;
+    std::size_t resolveChannelCapacity() const;
+    double kgChannelFillRatio(std::size_t* depthOut = nullptr,
+                              std::size_t* capacityOut = nullptr) const;
+    bool isKgChannelBackpressured() const;
 
-    /// Process batch with work-stealing parallelization (default)
-    void processBatch(std::vector<InternalEventBus::PostIngestTask>&& tasks);
-    void recordTiming(const std::string& name, std::chrono::steady_clock::time_point start);
-    void recordTimingAggregate(const std::string& name, std::uint64_t calls, std::uint64_t totalUs,
-                               std::uint64_t maxUs);
+    std::variant<PreparedMetadataEntry, ExtractionFailure> prepareMetadataEntry(
+        const std::string& hash, const std::string& mime, const metadata::DocumentInfo& info,
+        const std::vector<std::string>& tags,
+        const std::vector<std::shared_ptr<ExternalEntityProviderAdapter>>& entityProviders);
 
-    struct DispatchTimingAccumulator {
-        std::uint64_t calls{0};
-        std::uint64_t totalUs{0};
-        std::uint64_t maxUs{0};
-
-        void add(std::chrono::steady_clock::duration elapsed);
-    };
-
-    struct DispatchTimingSet {
-        DispatchTimingAccumulator setupConfig;
-        DispatchTimingAccumulator setupChunker;
-        DispatchTimingAccumulator postConsumed;
-        DispatchTimingAccumulator embedPrepare;
-        DispatchTimingAccumulator embedEnqueue;
-        DispatchTimingAccumulator contentLoad;
-        DispatchTimingAccumulator kgDispatch;
-        DispatchTimingAccumulator entityDispatch;
-        DispatchTimingAccumulator titleDispatch;
-    };
-
-    struct PreparedDispatchPlan {
-        bool dispatchKg{false};
-        bool dispatchEntity{false};
-        bool dispatchTitle{false};
-        bool dispatchEmbed{false};
-        bool loadContentForNonEmbedding{false};
-    };
-
-    PreparedDispatchPlan buildDispatchPlan(const PreparedMetadataEntry& prepared,
-                                           bool embedStageActive, bool hasEmbedQueue) const;
-    void recordDispatchTimingSet(const DispatchTimingSet& timings);
+    void processExtractionBatch(std::vector<InternalEventBus::PostIngestTask>&& tasks);
+    void commitBatchResults(std::vector<PreparedMetadataEntry>& successes,
+                            std::vector<ExtractionFailure>& failures);
+    void dispatchSuccesses(std::vector<PreparedMetadataEntry>& successes);
     std::shared_ptr<std::vector<std::byte>> getOrLoadDispatchContent(
         const std::string& hash,
         std::unordered_map<std::string, std::shared_ptr<std::vector<std::byte>>>& contentByHash);
-    void dispatchNonEmbeddingStages(const PreparedMetadataEntry& prepared,
-                                    const PreparedDispatchPlan& plan,
-                                    std::shared_ptr<std::vector<std::byte>> contentBytes,
-                                    DispatchTimingSet& timings);
 
-    /// Snapshot stage config under locks (entity providers)
-    struct StageConfigSnapshot {
-        std::vector<std::shared_ptr<ExternalEntityProviderAdapter>> entityProviders;
-    };
-    StageConfigSnapshot snapshotStageConfig();
+    void dispatchToKgChannel(const std::string& hash, int64_t docId, const std::string& filePath,
+                             std::vector<std::string> tags,
+                             std::shared_ptr<std::vector<std::byte>> contentBytes,
+                             const std::string& knowledgeGraphToken,
+                             std::shared_ptr<KnowledgeGraphCompletion> knowledgeGraphCompletion);
+    void dispatchToEntityChannel(const std::string& hash, int64_t docId,
+                                 const std::string& filePath, const std::string& extension,
+                                 std::shared_ptr<std::vector<std::byte>> contentBytes);
+    void dispatchToTitleChannel(const std::string& hash, int64_t docId,
+                                const std::string& textSnippet, const std::string& fallbackTitle,
+                                const std::string& filePath, const std::string& language,
+                                const std::string& mimeType, bool preserveTitle,
+                                const std::string& knowledgeGraphToken,
+                                std::shared_ptr<KnowledgeGraphCompletion> knowledgeGraphCompletion);
 
-    /// Commit batch results: DB write, failure status updates
-    void commitBatchResults(std::vector<PreparedMetadataEntry>& successes,
-                            std::vector<ExtractionFailure>& failures);
+    void processKnowledgeGraphBatch(std::vector<InternalEventBus::KgJob>&& jobs);
+    void processEntityExtractionBatch(std::vector<InternalEventBus::EntityExtractionJob>&& jobs);
+    void processEntityExtractionStage(const std::string& hash, int64_t docId,
+                                      const std::string& filePath, const std::string& extension,
+                                      const std::vector<std::byte>* contentBytes);
+    void processTitleExtractionBatch(std::vector<InternalEventBus::TitleExtractionJob>&& jobs);
+    void processTitleExtractionStage(
+        const std::string& hash, int64_t docId, const std::string& textSnippet,
+        const std::string& fallbackTitle, const std::string& filePath, const std::string& language,
+        const std::string& mimeType, bool preserveTitle, const std::string& knowledgeGraphToken,
+        const std::shared_ptr<KnowledgeGraphCompletion>& knowledgeGraphCompletion,
+        std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>>* pendingTitleUpdates,
+        WriteBatch* pendingBatch);
+    std::string deriveTitle(const std::string& text, const std::string& fileName,
+                            const std::string& mimeType, const std::string& language) const;
 
-    /// Dispatch successes to downstream channels (KG, entity, title)
-    void dispatchSuccesses(const std::vector<PreparedMetadataEntry>& successes);
+    void requeueMissedEntityExtractions();
 
-    /// Get document info from cache or DB
-    std::optional<metadata::DocumentInfo> getCachedDocumentInfo(const std::string& hash);
+    std::shared_ptr<api::IContentStore> store_;
+    std::shared_ptr<metadata::MetadataRepository> meta_;
+    std::unique_ptr<metadata::ContentIndexWriter> contentIndexWriter_;
+    std::shared_ptr<metadata::KnowledgeGraphStore> kg_;
+    std::shared_ptr<GraphComponent> graphComponent_;
+    WorkCoordinator* coordinator_{nullptr};
+    WorkCoordinator* entityCoordinator_{nullptr};
+    WriteCoordinator* writeCoordinator_{nullptr};
 
-    /// Get document tags from cache or DB
-    std::optional<std::vector<std::string>> getCachedDocumentTags(int64_t docId);
+    // Dynamic RCU extraction/enrichment router
+    Router router_;
 
-    /// Cache for metadata lookups
-    MetadataCache metadataCache_;
-    mutable std::mutex metricsMutex_;
-    std::unordered_map<std::string, Timing> timings_;
+    // Cold-path config mutex (entityProviders_, extractors_, titleExtractor_, callbacks)
+    mutable std::mutex configMutex_;
+    std::vector<std::shared_ptr<extraction::IContentExtractor>> extractors_;
+    std::vector<std::shared_ptr<ExternalEntityProviderAdapter>> entityProviders_;
+    search::EntityExtractionFunc titleExtractor_;
+    DrainCallback drainCallback_;
+    LexicalDeltaCommittedCallback lexicalDeltaCommittedCallback_;
+
+    // Lifecycle & stage state
+    mutable std::mutex lifecycleMutex_;
+    std::condition_variable lifecycleCv_;
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> knowledgeGraphEnabled_{true};
+    std::atomic<bool> wasActive_{false};
+    std::atomic<std::size_t> capacity_{1000};
+    std::atomic<std::uint32_t> batchCoalesceMs_{0};
+    std::atomic<std::size_t> callbacksInFlight_{0};
+
+    std::array<std::atomic<bool>, kStageCount> stageStarted_{};
+    std::array<std::atomic<bool>, kStageCount> stagePaused_{};
+    std::array<std::atomic<std::size_t>, kStageCount> stageInFlight_{};
+    std::array<std::uint64_t, kStageCount> stageActivityTokens_{};
+    std::array<bool, kStageCount> stageActivityPublished_{};
+
+    // Event-driven wake timers (one per stage, cleared on coroutine exit)
+    mutable std::mutex wakeTimerMutex_;
+    std::array<std::shared_ptr<boost::asio::steady_timer>, kStageCount> wakeTimers_{};
+
+    // Bounded deferred KG jobs retained when kg_jobs channel is saturated
+    mutable std::mutex pendingKgMutex_;
+    std::deque<InternalEventBus::KgJob> pendingKgJobs_;
+    std::atomic<bool> pendingKgDrainScheduled_{false};
+
+    // Cached EventBus channels (resolved once in constructor / start)
+    std::shared_ptr<SpscQueue<InternalEventBus::PostIngestTask>> postIngestChannel_;
+    std::shared_ptr<SpscQueue<InternalEventBus::PostIngestTask>> postIngestRpcChannel_;
+    std::shared_ptr<SpscQueue<InternalEventBus::KgJob>> kgChannel_;
+    std::shared_ptr<SpscQueue<InternalEventBus::EntityExtractionJob>> entityChannel_;
+    std::shared_ptr<SpscQueue<InternalEventBus::TitleExtractionJob>> titleChannel_;
+    std::shared_ptr<SpscQueue<InternalEventBus::EmbedJob>> embedChannel_;
+
+    // Lock-free metrics & atomic timing array
+    std::array<AtomicTiming, kTimingPhaseCount> timings_{};
+    std::atomic<std::size_t> processed_{0};
+    std::atomic<std::size_t> failed_{0};
+    std::atomic<std::uint64_t> backpressureRejects_{0};
     std::atomic<std::uint64_t> extractionBatches_{0};
     std::atomic<std::uint64_t> extractionTasks_{0};
     std::atomic<std::uint64_t> extractionSuccesses_{0};
@@ -798,18 +547,16 @@ private:
     std::atomic<std::uint64_t> contentIndexChunks_{0};
     std::atomic<std::uint64_t> contentIndexMaxEntries_{0};
     std::atomic<std::uint64_t> contentIndexMaxChunkEntries_{0};
-
-    // Backpressure metrics
-    std::atomic<std::uint64_t> backpressureRejects_{0};
-
-    // Graph-construction diagnostics (for tracing entity extraction → edge creation)
-    std::atomic<std::uint64_t> gs_processed_{0};
-    std::atomic<std::uint64_t> gs_totalEntities_{0};
-    std::atomic<std::uint64_t> gs_highValueEntities_{0};
-    std::atomic<std::uint64_t> gs_totalEdges_{0};
-    std::atomic<std::uint64_t> gs_totalPrimaryTopicEdges_{0};
-
-    // Entity dispatch diagnostics
+    std::atomic<std::uint64_t> titleNlDocsProcessed_{0};
+    std::atomic<std::uint64_t> titleNlDocsWithEntities_{0};
+    std::atomic<std::uint64_t> titleNlEntitiesExtracted_{0};
+    std::atomic<std::uint64_t> deferredDocEntitiesQueued_{0};
+    std::atomic<std::uint64_t> deferredDocEntityQueueFailures_{0};
+    std::atomic<std::uint64_t> segmentNodesCreated_{0};
+    std::atomic<std::uint64_t> segmentEdgesCreated_{0};
+    std::atomic<std::uint64_t> entitySegmentEdgesCreated_{0};
+    std::atomic<std::uint64_t> bodySegmentNodesCreated_{0};
+    std::atomic<std::uint64_t> bodyEntitySegmentEdgesCreated_{0};
     std::atomic<std::uint64_t> entityDispatched_{0};
 };
 

@@ -14,7 +14,6 @@
 #include "../../common/test_helpers_catch2.h"
 #include <catch2/catch_test_macros.hpp>
 #include <yams/compat/unistd.h>
-#include <yams/daemon/components/GradientLimiter.h>
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/components/TuningManager.h>
@@ -666,108 +665,6 @@ TEST_CASE("Post-ingest scale test mode isolates zero-target policy",
         CHECK(TuningManager::testing_shouldAllowZeroPostIngestTargets(true, true));
         CHECK(TuningManager::testing_shouldAllowZeroPostIngestTargets(false, true));
     }
-}
-
-// =============================================================================
-// Group E: Deterministic tuning simulation with GradientLimiter
-// =============================================================================
-
-TEST_CASE("Embed tuning simulation improves queue control with gradient limiter",
-          "[daemon][tune][reconciliation][gradient][sim][!benchmark]") {
-    struct SimResult {
-        std::size_t peakQueue{0};
-        std::size_t finalQueue{0};
-        std::size_t totalProcessed{0};
-        double avgTarget{0.0};
-    };
-
-    auto runSim = [&](bool useDynamicBias) -> SimResult {
-        GradientLimiter::Config cfg;
-        cfg.initialLimit = 4.0;
-        cfg.minLimit = 1.0;
-        cfg.maxLimit = 32.0;
-        cfg.warmupSamples = 3;
-        cfg.smoothingAlpha = 0.5;
-        cfg.longWindowAlpha = 0.1;
-        cfg.tolerance = 1.5;
-        GradientLimiter limiter("embed-sim", cfg);
-
-        constexpr std::size_t kTicks = 180;
-        constexpr uint32_t kBaseTarget = 2;
-        constexpr std::size_t kPerWorkerRate = 22;
-        constexpr std::size_t kDropThreshold = 1100;
-
-        std::size_t queue = 0;
-        std::size_t peakQueue = 0;
-        std::size_t totalProcessed = 0;
-        std::size_t targetAccumulator = 0;
-
-        for (std::size_t tick = 0; tick < kTicks; ++tick) {
-            std::size_t arrivals = 0;
-            if (tick < 40) {
-                arrivals = 35; // warm ramp
-            } else if (tick < 110) {
-                arrivals = 70; // sustained burst
-            } else {
-                arrivals = 18; // recovery tail
-            }
-
-            const uint64_t droppedDelta =
-                queue > kDropThreshold ? static_cast<uint64_t>((queue - kDropThreshold) / 60) : 0u;
-            const std::size_t inFlightHint = queue > 0 ? 1u : 0u;
-
-            const uint32_t bias = useDynamicBias ? TuningManager::testing_computeEmbedScaleBias(
-                                                       queue, droppedDelta, queue, inFlightHint)
-                                                 : 0u;
-            const uint32_t target = kBaseTarget + bias;
-            targetAccumulator += target;
-
-            const uint32_t limiterSlots = std::max<uint32_t>(1u, limiter.effectiveLimit());
-            const uint32_t workers = std::min(target, limiterSlots);
-
-            const std::size_t demand = queue + arrivals;
-            const std::size_t capacity = static_cast<std::size_t>(workers) * kPerWorkerRate;
-            const std::size_t processed = std::min(demand, capacity);
-            totalProcessed += processed;
-            queue = demand - processed;
-            peakQueue = std::max(peakQueue, queue);
-
-            // Drive gradient limiter using queue-correlated RTTs.
-            const uint32_t simulatedRttMs =
-                static_cast<uint32_t>(8 + std::min<std::size_t>(120, queue / 35));
-            const uint32_t inflightForLimiter = std::max<uint32_t>(1u, workers);
-            uint32_t acquired = 0;
-            for (uint32_t i = 0; i < inflightForLimiter; ++i) {
-                if (limiter.tryAcquire()) {
-                    ++acquired;
-                }
-            }
-            for (uint32_t i = 0; i < acquired; ++i) {
-                limiter.onJobComplete(std::chrono::milliseconds(simulatedRttMs), true);
-            }
-        }
-
-        SimResult out;
-        out.peakQueue = peakQueue;
-        out.finalQueue = queue;
-        out.totalProcessed = totalProcessed;
-        out.avgTarget = static_cast<double>(targetAccumulator) / static_cast<double>(kTicks);
-        return out;
-    };
-
-    const SimResult baseline = runSim(false);
-    const SimResult dynamic = runSim(true);
-
-    INFO("baseline peak=" << baseline.peakQueue << " final=" << baseline.finalQueue << " processed="
-                          << baseline.totalProcessed << " avgTarget=" << baseline.avgTarget);
-    INFO("dynamic  peak=" << dynamic.peakQueue << " final=" << dynamic.finalQueue << " processed="
-                          << dynamic.totalProcessed << " avgTarget=" << dynamic.avgTarget);
-
-    // Dynamic bias should improve drain behavior under the same gradient limiter.
-    CHECK(dynamic.totalProcessed >= baseline.totalProcessed);
-    CHECK(dynamic.peakQueue <= baseline.peakQueue);
-    CHECK(dynamic.finalQueue <= baseline.finalQueue);
-    CHECK(dynamic.avgTarget >= baseline.avgTarget);
 }
 
 // =============================================================================

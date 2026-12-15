@@ -248,7 +248,6 @@ TEST_CASE("PostIngestQueue: rejected KG dispatch retains durable pending intent"
     TuneAdvisor::setPostIngestPendingKgMax(1);
     PostIngestQueue queue({}, meta, {}, fix.kg, graph, nullptr, nullptr, 8);
     queue.testing_detachKgChannel();
-    queue.testing_deferKgJob(InternalEventBus::KgJob{}); // Full synchronously; no worker needed.
     PostIngestQueue::PreparedMetadataEntry prepared;
     prepared.documentId = id.value();
     prepared.hash = doc.sha256Hash;

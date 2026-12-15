@@ -950,50 +950,6 @@ void TuningManager::tunePostIngestConcurrency(ResourceGovernor& governor,
                 titleFloor = 4;
             }
 
-            // Override with gradient limiter values if enabled
-            if (TuneAdvisor::enableGradientLimiters()) {
-                const auto budget = TuneAdvisor::postIngestBudgetAll(/*includeDynamicCaps=*/true);
-                auto refreshLimiterMax = [](GradientLimiter* lim, uint32_t cap) {
-                    if (lim && cap > 0)
-                        lim->setMaxLimit(static_cast<double>(cap));
-                };
-                refreshLimiterMax(pq->extractionLimiter(), budget.extraction);
-                refreshLimiterMax(pq->kgLimiter(), budget.kg);
-                refreshLimiterMax(pq->symbolLimiter(), budget.symbol);
-                refreshLimiterMax(pq->entityLimiter(), budget.entity);
-                refreshLimiterMax(pq->titleLimiter(), budget.title);
-
-                // Propagate governor pressure to limiters before reading
-                const auto pressureLevel = yams::features::to_underlying(govSnap.level);
-                auto applyPressureToLimiter = [pressureLevel](GradientLimiter* lim) {
-                    if (lim)
-                        lim->applyPressure(pressureLevel);
-                };
-                applyPressureToLimiter(pq->extractionLimiter());
-                applyPressureToLimiter(pq->kgLimiter());
-                applyPressureToLimiter(pq->symbolLimiter());
-                applyPressureToLimiter(pq->entityLimiter());
-                applyPressureToLimiter(pq->titleLimiter());
-
-                if (auto* extractionLimiter = pq->extractionLimiter()) {
-                    extractionTarget = extractionLimiter->effectiveLimit();
-                }
-                if (auto* kgLimiter = pq->kgLimiter()) {
-                    kgTarget = kgLimiter->effectiveLimit();
-                }
-                if (auto* symbolLimiter = pq->symbolLimiter()) {
-                    symbolTarget = symbolLimiter->effectiveLimit();
-                }
-                if (auto* entityLimiter = pq->entityLimiter()) {
-                    entityTarget = entityLimiter->effectiveLimit();
-                }
-                if (auto* titleLimiter = pq->titleLimiter()) {
-                    titleTarget = titleLimiter->effectiveLimit();
-                }
-                // Embed limiter is not currently driven by embed job RTT/completions, so
-                // keep embed target derived from budget/governor instead of stale limiter state.
-            }
-
             if (dbLockErrors > static_cast<std::uint64_t>(lockThreshold) * 2ULL) {
                 kgTarget = std::min<uint32_t>(kgTarget, 2);
                 embedTarget = std::min<uint32_t>(embedTarget, 1);
