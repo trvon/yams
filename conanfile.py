@@ -83,6 +83,10 @@ class YamsConan(ConanFile):
         "libarchive/*:with_acl": False,  # Avoid libacl link issues on Linux CI
         "taglib/*:shared": False,
         "spdlog/*:header_only": False,
+        # ipc_envelope.proto compiles with LITE_RUNTIME (--cpp_out=lite:);
+        # building libprotobuf-lite avoids linking the full descriptor/reflection
+        # runtime into yams-daemon, yams CLI, and libyams_mobile.
+        "protobuf/*:lite": True,
         # YAMS uses Boost.Asio (header-only) plus the linked system/thread
         # modules on every platform. Disable the unrelated compiled Boost
         # libraries everywhere: desktop builds no longer compile ~20 unused
@@ -130,7 +134,7 @@ class YamsConan(ConanFile):
             self.requires("libarchive/3.8.7")
         self.requires("openssl/3.5.10")
         self.requires("libcurl/8.24.0")
-        self.requires("protobuf/3.21.12")
+        self.requires("protobuf/7.36.2")
         if self.settings.os not in ["iOS", "Android"]:  # type: ignore
             self.requires("taglib/2.0")
         self.requires("boost/1.85.0")
@@ -171,7 +175,7 @@ class YamsConan(ConanFile):
 
         if cross_building(self):
             # Cross-builds still need a build-machine protoc for Meson codegen.
-            self.tool_requires("protobuf/3.21.12")
+            self.tool_requires("protobuf/7.36.2")
 
         if self.options.build_benchmarks:  # type: ignore
             self.requires("benchmark/1.8.3")
