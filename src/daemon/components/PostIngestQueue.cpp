@@ -897,6 +897,10 @@ PostIngestQueue::runStageLoop(Stage stage, boost::asio::any_io_executor workerEx
         const std::size_t batchCap = std::max<std::size_t>(1u, batchSizeFn());
         std::vector<Job> batch = popBatch(batchCap);
         if (batch.empty()) {
+            // Signal drain BEFORE arming the idle sleep timer so callers reacting to
+            // drainCallback (e.g. pauseAll() + tryEnqueue()) cannot race ahead of the loop's
+            // top-of-iteration stagePaused_ check.
+            checkDrainAndSignal();
             timer->expires_after(idleDelay);
             auto [ec] =
                 co_await timer->async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
