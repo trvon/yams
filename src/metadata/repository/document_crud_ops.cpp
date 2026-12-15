@@ -239,6 +239,7 @@ struct InsertDocumentWithMetadataResult {
     MetadataTagDelta metadataTagDelta{};
     uint64_t metadataWriteCount{0};
     bool expiryModified{false};
+    bool pathHeadRecorded{false};
 };
 
 struct DeleteDocumentResult {
@@ -1697,6 +1698,20 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                                                        dedupedMetadataWrites));
                 }
 
+                bool pathHeadRecorded = false;
+                if (item.recordPathHeadInTransaction && hasDocumentPaths_ &&
+                    !itemDerived.normalizedPath.empty()) {
+                    std::vector<std::pair<std::string, MetadataValue>> headTags;
+                    headTags.reserve(dedupedMetadataWrites.size());
+                    for (const auto& entry : dedupedMetadataWrites) {
+                        headTags.emplace_back(std::get<1>(entry), std::get<2>(entry));
+                    }
+                    YAMS_TRY(repository::upsertDocumentPathHeadInTransaction(
+                        db, item.info, docId, &headTags, itemDerived, /*knownHead=*/nullptr,
+                        /*skipLegacyVersionLookup=*/pathSeriesInitialized, hasExpiresAt_));
+                    pathHeadRecorded = true;
+                }
+
                 if (item.updatePathTreeInTransaction) {
                     YAMS_TRY(db.execute("SAVEPOINT yams_inline_path_tree"));
                     auto pathTreeResult =
@@ -1713,7 +1728,7 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
 
                 perDoc.push_back(InsertDocumentWithMetadataResult{
                     docId, insertedNewDocument, pathSeriesInitialized, metadataTagDelta,
-                    metadataWriteCount, expiryModified});
+                    metadataWriteCount, expiryModified, pathHeadRecorded});
             }
 
             const auto commitStart = std::chrono::steady_clock::now();
@@ -1735,7 +1750,8 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
         const auto& info = items[i].info;
         outcomes.push_back({.documentId = update.docId,
                             .insertedNewDocument = update.insertedNewDocument,
-                            .pathSeriesInitialized = update.pathSeriesInitialized});
+                            .pathSeriesInitialized = update.pathSeriesInitialized,
+                            .pathHeadRecorded = update.pathHeadRecorded});
         if (update.insertedNewDocument) {
             cachedDocumentCount_.fetch_add(1, std::memory_order_relaxed);
             cachedTotalSizeBytes_.fetch_add(

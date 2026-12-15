@@ -106,6 +106,7 @@ private:
     std::thread worker_;
     bool stopping_{false};
     bool accepting_{true};
+    std::size_t lastBatchSize_{0};
     std::uint64_t nextSequence_{1};
     std::uint64_t completedSequence_{0};
     AtomicMetrics metrics_;

@@ -112,12 +112,17 @@ MetadataInsertWriter::takeBatch(std::unique_lock<std::mutex>& lock) {
         return {};
     }
 
-    if (options_.maxDelay.count() > 0 && queue_.size() < options_.maxBatchCount && !stopping_) {
+    // Adaptive coalescing: avoid burning maxDelay on purely serial 1-doc calls; coalesce
+    // whenever concurrent submissions are present (queue > 1 or previous batch > 1).
+    const bool shouldCoalesce = (queue_.size() > 1 || lastBatchSize_ > 1);
+    if (shouldCoalesce && options_.maxDelay.count() > 0 && queue_.size() < options_.maxBatchCount &&
+        !stopping_) {
         cv_.wait_for(lock, options_.maxDelay,
                      [&] { return stopping_ || queue_.size() >= options_.maxBatchCount; });
     }
 
     const auto count = std::min(options_.maxBatchCount, queue_.size());
+    lastBatchSize_ = count;
     std::vector<QueueItem> items;
     items.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {

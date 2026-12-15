@@ -199,12 +199,14 @@ struct BatchDocumentInsert {
     std::optional<TreeSnapshotRecord> snapshot;
     bool updatePathTreeInTransaction = false;
     bool initializePathSeriesInTransaction = false;
+    bool recordPathHeadInTransaction = false;
 };
 
 struct DocumentInsertOutcome {
     int64_t documentId{0};
     bool insertedNewDocument{false};
     bool pathSeriesInitialized{false};
+    bool pathHeadRecorded{false};
 };
 
 /**

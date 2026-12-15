@@ -35,6 +35,7 @@ struct ConnectionPoolConfig {
     float reservedConnectionsPct = 0.20f;
     std::chrono::seconds idleTimeout{300};
     std::chrono::seconds maxConnectionAge{3600};
+    std::chrono::seconds healthCheckInterval{30};
     std::chrono::seconds connectTimeout{2};
     std::chrono::milliseconds busyTimeout{100};
     bool enableWAL = true;

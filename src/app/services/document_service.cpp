@@ -2035,7 +2035,8 @@ public:
                     .tags = tagPairs,
                     .snapshot = std::move(snapshotRecord),
                     .updatePathTreeInTransaction = req.combineMetadataPathTree,
-                    .initializePathSeriesInTransaction = true};
+                    .initializePathSeriesInTransaction = true,
+                    .recordPathHeadInTransaction = true};
                 auto ins = ctx_.metadataInsertWriter->submit(std::move(insertRecord)).get();
                 recordDocumentStorePhase("metadata_insert", repoInsertStart);
                 if (!ins) {
@@ -2048,26 +2049,28 @@ public:
                     const int64_t docId = ins.value().documentId;
                     out.documentId = docId;
 
-                    {
+                    if (!ins.value().pathSeriesInitialized || !ins.value().pathHeadRecorded) {
                         // Serialize non-CAS head read, version metadata update, and path head
-                        // update per logical path so concurrent stores cannot interleave and
-                        // produce duplicate version numbers or duplicate is_latest=true rows.
+                        // update per logical path when not already completed atomically in the
+                        // insert transaction.
                         std::lock_guard<std::mutex> pathLock(pathVersioningMutexFor(info.filePath));
                         if (!ins.value().pathSeriesInitialized) {
                             applyStoreVersioning(info, docId, ins.value().insertedNewDocument);
                         }
-                        auto pathStored =
-                            ctx_.metadataRepo->recordDocumentPath(info, docId, tagPairs);
-                        if (!pathStored) {
-                            if (ins.value().insertedNewDocument) {
-                                if (auto deleted = ctx_.metadataRepo->deleteDocument(docId);
-                                    deleted) {
-                                    if (out.bytesStored > 0 && out.bytesDeduped == 0) {
-                                        (void)ctx_.store->remove(out.hash);
+                        if (!ins.value().pathHeadRecorded) {
+                            auto pathStored =
+                                ctx_.metadataRepo->recordDocumentPath(info, docId, tagPairs);
+                            if (!pathStored) {
+                                if (ins.value().insertedNewDocument) {
+                                    if (auto deleted = ctx_.metadataRepo->deleteDocument(docId);
+                                        deleted) {
+                                        if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                                            (void)ctx_.store->remove(out.hash);
+                                        }
                                     }
                                 }
+                                return pathStored.error();
                             }
-                            return pathStored.error();
                         }
                     }
                     applyStorePathTree(req, info, docId);
