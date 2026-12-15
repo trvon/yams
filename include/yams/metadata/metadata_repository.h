@@ -1423,6 +1423,7 @@ public:
 private:
     friend struct MetadataRepositoryTestAccess;
     class ContentBatchOps;
+    class DocumentCommitPipeline;
     struct InlineContentBatchDelta {
         uint64_t newlyExtracted{0};
         uint64_t newlyIndexed{0};
