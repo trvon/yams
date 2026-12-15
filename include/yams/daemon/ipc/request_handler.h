@@ -177,6 +177,11 @@ public:
     [[nodiscard]] size_t testing_bytes_sent() const {
         return stats_.bytes_sent.load(std::memory_order_relaxed);
     }
+
+    [[nodiscard]] std::shared_ptr<RequestContext>
+    testing_find_request_context(uint64_t request_id) {
+        return find_request_context(request_id);
+    }
 #endif
 
 private:
@@ -274,6 +279,11 @@ private:
     maybe_write_canceled_stream_response(boost::asio::local::stream_protocol::socket& socket,
                                          uint64_t request_id, std::function<void()> abort_stream,
                                          ConnectionFsm* fsm);
+
+    void record_request_latency(std::chrono::steady_clock::time_point start_time) noexcept;
+
+    std::shared_ptr<RequestContext> register_request_context(uint64_t request_id, Request& request);
+    void release_request_context(uint64_t request_id) noexcept;
 
     std::shared_ptr<RequestProcessor> processor_;
     std::shared_ptr<RequestProcessor> dispatcherAdapter_; // Cached adapter for dispatcher_

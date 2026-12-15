@@ -1,20 +1,95 @@
 // ProtoSerializer roundtrip tests: encode → decode for top message types
 #include <catch2/catch_test_macros.hpp>
-#include <google/protobuf/descriptor.pb.h>
-#include <google/protobuf/dynamic_message.h>
 
 #include <yams/daemon/components/AdmissionPolicy.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
 #include <yams/daemon/ipc/ipc_protocol_envelope.h>
 #include <yams/daemon/ipc/proto_serializer.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace yams::daemon::test {
+
+namespace {
+
+// Minimal protobuf wire-format scanner that extracts top-level field numbers
+// without linking full libprotobuf reflection/descriptors (LITE_RUNTIME compatible).
+std::optional<std::vector<uint32_t>> topLevelWireFieldNumbers(std::span<const uint8_t> bytes) {
+    auto readVarint = [&](size_t& pos) -> std::optional<uint64_t> {
+        uint64_t value = 0;
+        unsigned shift = 0;
+        while (pos < bytes.size() && shift < 64) {
+            const uint8_t b = bytes[pos++];
+            value |= static_cast<uint64_t>(b & 0x7Fu) << shift;
+            if ((b & 0x80u) == 0) {
+                return value;
+            }
+            shift += 7;
+        }
+        return std::nullopt;
+    };
+
+    std::vector<uint32_t> fields;
+    size_t pos = 0;
+    while (pos < bytes.size()) {
+        const auto tag = readVarint(pos);
+        if (!tag.has_value()) {
+            return std::nullopt;
+        }
+        const uint32_t fieldNumber = static_cast<uint32_t>(*tag >> 3);
+        const uint32_t wireType = static_cast<uint32_t>(*tag & 0x7u);
+        if (fieldNumber == 0) {
+            return std::nullopt;
+        }
+        fields.push_back(fieldNumber);
+        switch (wireType) {
+            case 0: // varint
+                if (!readVarint(pos).has_value()) {
+                    return std::nullopt;
+                }
+                break;
+            case 1: // 64-bit
+                if (bytes.size() - pos < 8) {
+                    return std::nullopt;
+                }
+                pos += 8;
+                break;
+            case 2: { // length-delimited
+                const auto len = readVarint(pos);
+                if (!len.has_value() || *len > bytes.size() - pos) {
+                    return std::nullopt;
+                }
+                pos += static_cast<size_t>(*len);
+                break;
+            }
+            case 5: // 32-bit
+                if (bytes.size() - pos < 4) {
+                    return std::nullopt;
+                }
+                pos += 4;
+                break;
+            default:
+                return std::nullopt;
+        }
+    }
+    return fields;
+}
+
+bool wireHasTopLevelField(std::span<const uint8_t> bytes, uint32_t fieldNumber) {
+    const auto fields = topLevelWireFieldNumbers(bytes);
+    REQUIRE(fields.has_value());
+    return std::find(fields->begin(), fields->end(), fieldNumber) != fields->end();
+}
+
+} // namespace
 
 TEST_CASE("ProtoSerializer grep preserves immutable content identity",
           "[proto][serializer][grep]") {
@@ -79,30 +154,9 @@ TEST_CASE("ProtoSerializer unlink is a distinct exact-path operation",
 
 TEST_CASE("A legacy delete schema cannot interpret a path unlink as deletion",
           "[proto][serializer][unlink-path][compat]") {
-    // Minimal legacy schema: recognize the real old delete carrier and skip everything else.
-    google::protobuf::FileDescriptorProto schema;
-    schema.set_name("legacy_unlink_guard.proto");
-    schema.set_syntax("proto3");
-    schema.add_message_type()->set_name("LegacyDelete");
-    auto* envelope = schema.add_message_type();
-    envelope->set_name("LegacyEnvelope");
-    auto* deletion = envelope->add_field();
-    deletion->set_name("delete_request");
-    deletion->set_number(17);
-    deletion->set_label(google::protobuf::FieldDescriptorProto::LABEL_OPTIONAL);
-    deletion->set_type(google::protobuf::FieldDescriptorProto::TYPE_MESSAGE);
-    deletion->set_type_name(".LegacyDelete");
-    google::protobuf::DescriptorPool pool;
-    const auto* file = pool.BuildFile(schema);
-    REQUIRE(file != nullptr);
-    const auto* descriptor = file->FindMessageTypeByName("LegacyEnvelope");
-    REQUIRE(descriptor != nullptr);
-    const auto* deleteField = descriptor->FindFieldByName("delete_request");
-    REQUIRE(deleteField != nullptr);
-    google::protobuf::DynamicMessageFactory factory(&pool);
-    const auto* prototype = factory.GetPrototype(descriptor);
-    REQUIRE(prototype != nullptr);
-    std::unique_ptr<google::protobuf::Message> legacy{prototype->New()};
+    // Field 17 on Envelope is delete_request; a legacy daemon only recognizing field 17
+    // must see DeleteRequest on field 17 and must NOT see UnlinkPathRequest on field 17.
+    constexpr uint32_t kDeleteRequestFieldNumber = 17;
 
     DeleteRequest hashDelete;
     hashDelete.hash = std::string(64, 'a');
@@ -110,19 +164,14 @@ TEST_CASE("A legacy delete schema cannot interpret a path unlink as deletion",
     message.payload = Request{hashDelete};
     const auto oldWire = ProtoSerializer::encode_payload(message);
     REQUIRE(oldWire.has_value());
-    REQUIRE(
-        legacy->ParseFromArray(oldWire.value().data(), static_cast<int>(oldWire.value().size())));
-    CHECK(legacy->GetReflection()->HasField(*legacy, deleteField));
+    CHECK(wireHasTopLevelField(oldWire.value(), kDeleteRequestFieldNumber));
 
-    legacy->Clear();
     UnlinkPathRequest unlink;
     unlink.path = "/worktree/retired.txt";
     message.payload = Request{unlink};
     const auto newWire = ProtoSerializer::encode_payload(message);
     REQUIRE(newWire.has_value());
-    REQUIRE(
-        legacy->ParseFromArray(newWire.value().data(), static_cast<int>(newWire.value().size())));
-    CHECK_FALSE(legacy->GetReflection()->HasField(*legacy, deleteField));
+    CHECK_FALSE(wireHasTopLevelField(newWire.value(), kDeleteRequestFieldNumber));
 }
 
 TEST_CASE("Status explicitly advertises path unlink support and defaults to unsupported",
@@ -632,32 +681,12 @@ TEST_CASE("Graph removal is a distinct, admitted write operation",
     CHECK(decodedResponse.refused);
 
     // An older daemon only knows kg_ingest_request (54); it must not see removal as ingest.
-    google::protobuf::FileDescriptorProto schema;
-    schema.set_name("legacy_kg_remove_guard.proto");
-    schema.set_syntax("proto3");
-    schema.add_message_type()->set_name("LegacyIngest");
-    auto* envelope = schema.add_message_type();
-    envelope->set_name("LegacyEnvelope");
-    auto* ingest = envelope->add_field();
-    ingest->set_name("kg_ingest_request");
-    ingest->set_number(54);
-    ingest->set_label(google::protobuf::FieldDescriptorProto::LABEL_OPTIONAL);
-    ingest->set_type(google::protobuf::FieldDescriptorProto::TYPE_MESSAGE);
-    ingest->set_type_name(".LegacyIngest");
-    google::protobuf::DescriptorPool pool;
-    const auto* file = pool.BuildFile(schema);
-    REQUIRE(file != nullptr);
-    const auto* descriptor = file->FindMessageTypeByName("LegacyEnvelope");
-    REQUIRE(descriptor != nullptr);
-    google::protobuf::DynamicMessageFactory factory(&pool);
-    std::unique_ptr<google::protobuf::Message> legacy{factory.GetPrototype(descriptor)->New()};
+    constexpr uint32_t kKgIngestRequestFieldNumber = 54;
     Message message{};
     message.payload = request;
     const auto wire = ProtoSerializer::encode_payload(message);
     REQUIRE(wire.has_value());
-    REQUIRE(legacy->ParseFromArray(wire.value().data(), static_cast<int>(wire.value().size())));
-    CHECK_FALSE(legacy->GetReflection()->HasField(
-        *legacy, descriptor->FindFieldByName("kg_ingest_request")));
+    CHECK_FALSE(wireHasTopLevelField(wire.value(), kKgIngestRequestFieldNumber));
 }
 
 TEST_CASE("ProtoSerializer ErrorResponse round-trips structured conflict detailsJson",

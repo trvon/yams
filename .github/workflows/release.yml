@@ -984,7 +984,7 @@ jobs:
             pdfium/95.0.4629 \
             onnxruntime/1.18.1 \
             icu/74.1 \
-            libarchive/3.7.6; do
+            libarchive/3.8.7; do
             echo "Prefetching $ref ..." || true
             conan download "$ref" -r=conancenter || true
           done

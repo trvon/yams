@@ -98,14 +98,70 @@ TopologyInputKind inputKindFromString(std::string_view value) {
     return TopologyInputKind::Hybrid;
 }
 
-DocumentClusterMembership membershipFromJson(const json& j) {
+Result<uint64_t> jsonUnsigned(const json& obj, const char* key) {
+    auto it = obj.find(key);
+    if (it == obj.end()) {
+        return uint64_t{0};
+    }
+    if (it->is_number_unsigned()) {
+        return it->get<uint64_t>();
+    }
+    if (it->is_number_integer()) {
+        const auto signedVal = it->get<int64_t>();
+        if (signedVal >= 0) {
+            return static_cast<uint64_t>(signedVal);
+        }
+    }
+    return Error{ErrorCode::InvalidData,
+                 std::string("Topology JSON field '") + key + "' must be a non-negative integer"};
+}
+
+Result<std::size_t> jsonSizeT(const json& obj, const char* key) {
+    auto val = jsonUnsigned(obj, key);
+    if (!val) {
+        return val.error();
+    }
+    if (val.value() > std::numeric_limits<std::size_t>::max()) {
+        return Error{ErrorCode::InvalidData,
+                     std::string("Topology JSON field '") + key + "' exceeds size_t range"};
+    }
+    return static_cast<std::size_t>(val.value());
+}
+
+Result<std::vector<float>> jsonFloatArray(const json& arr, const char* key) {
+    std::vector<float> out;
+    out.reserve(arr.size());
+    for (const auto& elem : arr) {
+        if (!elem.is_number()) {
+            return Error{ErrorCode::InvalidData,
+                         std::string("Topology JSON array '") + key + "' element must be numeric"};
+        }
+        const double d = elem.get<double>();
+        if (!std::isfinite(d) ||
+            std::fabs(d) > static_cast<double>(std::numeric_limits<float>::max())) {
+            return Error{ErrorCode::InvalidData,
+                         std::string("Topology JSON array '") + key + "' value out of float range"};
+        }
+        out.push_back(static_cast<float>(d));
+    }
+    return out;
+}
+
+Result<DocumentClusterMembership> membershipFromJson(const json& j) {
+    if (!j.is_object()) {
+        return Error{ErrorCode::InvalidData, "topology membership JSON must be an object"};
+    }
     DocumentClusterMembership membership;
     membership.documentHash = j.value("document_hash", "");
     membership.clusterId = j.value("cluster_id", "");
     if (j.contains("parent_cluster_id") && !j["parent_cluster_id"].is_null()) {
         membership.parentClusterId = j["parent_cluster_id"].get<std::string>();
     }
-    membership.clusterLevel = j.value("cluster_level", std::size_t{0});
+    auto clusterLevel = jsonSizeT(j, "cluster_level");
+    if (!clusterLevel) {
+        return clusterLevel.error();
+    }
+    membership.clusterLevel = clusterLevel.value();
     membership.persistenceScore = j.value("persistence_score", 0.0);
     membership.cohesionScore = j.value("cohesion_score", 0.0);
     membership.bridgeScore = j.value("bridge_score", 0.0);
@@ -125,29 +181,52 @@ ClusterRepresentative representativeFromJson(const json& j) {
     return representative;
 }
 
-ClusterRoutingRepresentative routingRepresentativeFromJson(const json& j) {
+Result<ClusterRoutingRepresentative> routingRepresentativeFromJson(const json& j) {
     ClusterRoutingRepresentative representative;
     representative.documentHash = j.value("document_hash", "");
     if (j.contains("embedding") && j["embedding"].is_array()) {
-        representative.embedding = j["embedding"].get<std::vector<float>>();
+        auto emb = jsonFloatArray(j["embedding"], "embedding");
+        if (!emb) {
+            return emb.error();
+        }
+        representative.embedding = std::move(emb.value());
     }
     return representative;
 }
 
-ClusterArtifact clusterFromJson(const json& j) {
+Result<ClusterArtifact> clusterFromJson(const json& j) {
+    if (!j.is_object()) {
+        return Error{ErrorCode::InvalidData, "topology cluster JSON must be an object"};
+    }
     ClusterArtifact cluster;
     cluster.clusterId = j.value("cluster_id", "");
     if (j.contains("parent_cluster_id") && !j["parent_cluster_id"].is_null()) {
         cluster.parentClusterId = j["parent_cluster_id"].get<std::string>();
     }
-    cluster.level = j.value("level", std::size_t{0});
-    cluster.memberCount = j.value("member_count", std::size_t{0});
+    auto level = jsonSizeT(j, "level");
+    if (!level) {
+        return level.error();
+    }
+    cluster.level = level.value();
+    auto memberCount = jsonSizeT(j, "member_count");
+    if (!memberCount) {
+        return memberCount.error();
+    }
+    cluster.memberCount = memberCount.value();
     cluster.persistenceScore = j.value("persistence_score", 0.0);
     cluster.cohesionScore = j.value("cohesion_score", 0.0);
     cluster.densityScore = j.value("density_score", 0.0);
     cluster.bridgeMass = j.value("bridge_mass", 0.0);
-    cluster.protectedPairCount = j.value("protected_pair_count", std::size_t{0});
-    cluster.preservedProtectedPairCount = j.value("preserved_protected_pair_count", std::size_t{0});
+    auto protectedPairCount = jsonSizeT(j, "protected_pair_count");
+    if (!protectedPairCount) {
+        return protectedPairCount.error();
+    }
+    cluster.protectedPairCount = protectedPairCount.value();
+    auto preservedProtectedPairCount = jsonSizeT(j, "preserved_protected_pair_count");
+    if (!preservedProtectedPairCount) {
+        return preservedProtectedPairCount.error();
+    }
+    cluster.preservedProtectedPairCount = preservedProtectedPairCount.value();
     if (j.contains("medoid") && j["medoid"].is_object()) {
         cluster.medoid = representativeFromJson(j["medoid"]);
     }
@@ -158,13 +237,20 @@ ClusterArtifact clusterFromJson(const json& j) {
         cluster.overlapClusterIds = j["overlap_cluster_ids"].get<std::vector<std::string>>();
     }
     if (j.contains("centroid_embedding") && j["centroid_embedding"].is_array()) {
-        cluster.centroidEmbedding = j["centroid_embedding"].get<std::vector<float>>();
+        auto centroid = jsonFloatArray(j["centroid_embedding"], "centroid_embedding");
+        if (!centroid) {
+            return centroid.error();
+        }
+        cluster.centroidEmbedding = std::move(centroid.value());
     }
     if (j.contains("routing_representatives") && j["routing_representatives"].is_array()) {
         for (const auto& representative : j["routing_representatives"]) {
             if (representative.is_object()) {
-                cluster.routingRepresentatives.push_back(
-                    routingRepresentativeFromJson(representative));
+                auto rep = routingRepresentativeFromJson(representative);
+                if (!rep) {
+                    return rep.error();
+                }
+                cluster.routingRepresentatives.push_back(std::move(rep.value()));
             }
         }
     }
@@ -184,16 +270,32 @@ Result<TopologyArtifactBatch> legacyBatchFromJson(const json& j) {
             .value_or(RepresentativeRule::Degree);
     batch.embeddingSpaceIdentity = j.value("embedding_space_identity", "");
     batch.protectedRelationIdentity = j.value("protected_relation_identity", "");
-    batch.generatedAtUnixSeconds = j.value("generated_at_unix_seconds", uint64_t{0});
-    batch.topologyEpoch = j.value("topology_epoch", uint64_t{0});
+    auto generatedAt = jsonUnsigned(j, "generated_at_unix_seconds");
+    if (!generatedAt) {
+        return generatedAt.error();
+    }
+    batch.generatedAtUnixSeconds = generatedAt.value();
+    auto topologyEpoch = jsonUnsigned(j, "topology_epoch");
+    if (!topologyEpoch) {
+        return topologyEpoch.error();
+    }
+    batch.topologyEpoch = topologyEpoch.value();
     if (j.contains("clusters") && j["clusters"].is_array()) {
         for (const auto& clusterJson : j["clusters"]) {
-            batch.clusters.push_back(clusterFromJson(clusterJson));
+            auto cluster = clusterFromJson(clusterJson);
+            if (!cluster) {
+                return cluster.error();
+            }
+            batch.clusters.push_back(std::move(cluster.value()));
         }
     }
     if (j.contains("memberships") && j["memberships"].is_array()) {
         for (const auto& membershipJson : j["memberships"]) {
-            batch.memberships.push_back(membershipFromJson(membershipJson));
+            auto membership = membershipFromJson(membershipJson);
+            if (!membership) {
+                return membership.error();
+            }
+            batch.memberships.push_back(std::move(membership.value()));
         }
     }
     return batch;
