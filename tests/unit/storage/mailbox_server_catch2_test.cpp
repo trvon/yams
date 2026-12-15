@@ -13,6 +13,7 @@
 #include <yams/storage/mailbox_server.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <future>
@@ -21,6 +22,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -111,7 +113,7 @@ private:
 
 MailboxConfig makeDefaultConfig(std::string mailboxId, std::string_view readTok,
                                 std::string_view writeTok, std::string_view ownerTok,
-                                std::uint64_t quotaBytes = 1024 * 1024) {
+                                std::uint64_t quotaBytes = std::uint64_t{1024} * 1024) {
     MailboxConfig cfg;
     cfg.mailboxId = std::move(mailboxId);
     cfg.readTokenSha256Hex = MailboxService::hashToken(readTok);
@@ -792,6 +794,6 @@ TEST_CASE("MailboxHttpServer clean teardown with in-flight connection",
     }
 
     boost::system::error_code closeEc;
-    slowClient.close(closeEc);
+    [[maybe_unused]] const auto ignoredCloseEc = slowClient.close(closeEc);
     SUCCEED("MailboxHttpServer destroyed cleanly with active connection");
 }
