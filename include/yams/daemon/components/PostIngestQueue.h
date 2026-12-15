@@ -226,7 +226,9 @@ public:
     static constexpr double latencyMsEma() noexcept { return 0.0; }
     static constexpr double ratePerSecEma() noexcept { return 0.0; }
 
-    std::size_t capacity() const { return capacity_.load(std::memory_order_relaxed); }
+    std::size_t capacity() const {
+        return postIngestChannel_ ? postIngestChannel_->capacity() : resolveChannelCapacity();
+    }
     MetricsSnapshot metricsSnapshot() const;
     void resetMetrics();
 
@@ -413,6 +415,7 @@ private:
     void signalAllWakes();
 
     void publishStageActivity(std::size_t index, bool active);
+    void refreshStageAvailability();
     void checkDrainAndSignal();
     void notifyLifecycle();
 
