@@ -1026,15 +1026,6 @@ if catch2_dep.found()
     'timeout': 30,
   }]
 
-#PressureLimitedPoller shutdown unit tests(capability - sleep / stop paths)
-  catch2_test_table += [{
-    'name': 'pressure_limited_poller',
-    'sources': files('unit/daemon/components/pressure_limited_poller_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'daemon', 'poller', 'concurrency'],
-    'timeout': 30,
-  }]
-
 #Assertion validation tests(fork - based death tests for YAMS_ASSERT / YAMS_PRECONDITION)
   catch2_assert_val_exe = executable('catch2_assert_val',
     files('unit/core/assert_catch2_test.cpp'),

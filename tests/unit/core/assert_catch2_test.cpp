@@ -30,7 +30,6 @@
 #include <yams/core/assert.hpp>
 #include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/WorkCoordinator.h>
-#include <yams/daemon/pressure_limited_poller.h>
 #include <yams/storage/reference_counter.h>
 
 using namespace yams::daemon;
@@ -86,111 +85,6 @@ TEST_CASE("assertion test harness detects clean exit", "[assert][harness]") {
 }
 
 } // namespace
-
-// ==========================================================================
-// PressureLimitedPoller — YAMS_ASSERT on invalid required config
-// ==========================================================================
-
-namespace {
-
-void runPollerConfigUntilAssertion(std::shared_ptr<SpscQueue<int>> channel,
-                                   PressureLimitedPollerConfig<int> cfg) {
-    boost::asio::io_context ioc;
-    boost::asio::co_spawn(ioc, pressureLimitedPoll<int>(channel, cfg), boost::asio::detached);
-    auto deadline = std::chrono::steady_clock::now() + 500ms;
-    while (std::chrono::steady_clock::now() < deadline) {
-        ioc.poll_one();
-    }
-}
-
-PressureLimitedPollerConfig<int> makeMinimalValidPollerConfig(std::atomic<bool>& startedFlag,
-                                                              std::atomic<bool>& stopFlag,
-                                                              std::atomic<bool>& pauseFlag,
-                                                              std::atomic<bool>& wasActiveFlag,
-                                                              std::atomic<std::size_t>& inFlight) {
-    PressureLimitedPollerConfig<int> cfg;
-    cfg.stageName = "assert-test";
-    cfg.stopFlag = &stopFlag;
-    cfg.startedFlag = &startedFlag;
-    cfg.pauseFlag = &pauseFlag;
-    cfg.wasActiveFlag = &wasActiveFlag;
-    cfg.inFlightCounter = &inFlight;
-    cfg.maxConcurrentFn = []() -> std::size_t { return 1; };
-    cfg.tryAcquireFn = [](GradientLimiter*, const std::string&, const std::string&) {
-        return false;
-    };
-    cfg.getHashFn = [](const int&) -> std::string { return ""; };
-    cfg.completeJobFn = [](const std::string&, bool) {};
-    cfg.processFn = [](int&) {};
-    return cfg;
-}
-
-} // namespace
-
-TEST_CASE("YAMS_ASSERT fires when PressureLimitedPoller has null channel", "[assert][poller]") {
-#ifdef _WIN32
-    SKIP("fork() not available on Windows");
-#else
-    bool fired = assertionFires([]() {
-        std::atomic<bool> sf{false}, stf{false}, pf{false}, waf{false};
-        std::atomic<std::size_t> inFlight{0};
-        auto cfg = makeMinimalValidPollerConfig(sf, stf, pf, waf, inFlight);
-        runPollerConfigUntilAssertion(nullptr, cfg);
-    });
-    CHECK(fired);
-#endif
-}
-
-TEST_CASE("YAMS_ASSERT fires when PressureLimitedPoller has null startedFlag", "[assert][poller]") {
-#ifdef _WIN32
-    SKIP("fork() not available on Windows");
-#else
-    bool fired = assertionFires([]() {
-        std::atomic<bool> sf{false}, stf{false}, pf{false}, waf{false};
-        std::atomic<std::size_t> inFlight{0};
-        auto cfg = makeMinimalValidPollerConfig(sf, stf, pf, waf, inFlight);
-        cfg.startedFlag = nullptr;
-        auto ch = std::make_shared<SpscQueue<int>>(16);
-        runPollerConfigUntilAssertion(ch, cfg);
-    });
-    CHECK(fired);
-#endif
-}
-
-TEST_CASE("YAMS_ASSERT fires when PressureLimitedPoller has null inFlightCounter",
-          "[assert][poller]") {
-#ifdef _WIN32
-    SKIP("fork() not available on Windows");
-#else
-    bool fired = assertionFires([]() {
-        std::atomic<bool> sf{false}, stf{false}, pf{false}, waf{false};
-        std::atomic<std::size_t> inFlight{0};
-        auto cfg = makeMinimalValidPollerConfig(sf, stf, pf, waf, inFlight);
-        cfg.inFlightCounter = nullptr;
-        auto ch = std::make_shared<SpscQueue<int>>(16);
-        runPollerConfigUntilAssertion(ch, cfg);
-    });
-    CHECK(fired);
-#endif
-}
-
-TEST_CASE("YAMS_ASSERT fires when batch PressureLimitedPoller has null batchProcessFn",
-          "[assert][poller]") {
-#ifdef _WIN32
-    SKIP("fork() not available on Windows");
-#else
-    bool fired = assertionFires([]() {
-        std::atomic<bool> sf{false}, stf{false}, pf{false}, waf{false};
-        std::atomic<std::size_t> inFlight{0};
-        auto cfg = makeMinimalValidPollerConfig(sf, stf, pf, waf, inFlight);
-        cfg.batchMode = true;
-        cfg.batchProcessFn = {};
-        auto ch = std::make_shared<SpscQueue<int>>(16);
-        runPollerConfigUntilAssertion(ch, cfg);
-    });
-    CHECK(fired);
-#endif
-}
 
 // ==========================================================================
 // YAMS_POSTCONDITION — always-on postcondition check

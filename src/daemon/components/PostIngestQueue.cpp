@@ -225,17 +225,21 @@ PostIngestQueue::~PostIngestQueue() {
 void PostIngestQueue::initializeChannels() {
     auto& bus = InternalEventBus::instance();
     const std::size_t cap = resolveChannelCapacity();
+    const auto boundedStageCap = [cap](std::size_t maxCap) -> std::size_t {
+        return std::max<std::size_t>(64u, std::min(cap, maxCap));
+    };
     postIngestChannel_ =
         bus.get_or_create_channel<InternalEventBus::PostIngestTask>("post_ingest", cap);
     postIngestRpcChannel_ = bus.get_or_create_channel<InternalEventBus::PostIngestTask>(
         "post_ingest_rpc", std::max<std::size_t>(64u, TuneAdvisor::postIngestRpcQueueMax()));
-    kgChannel_ = bus.get_or_create_channel<InternalEventBus::KgJob>("kg_jobs", cap);
-    entityChannel_ =
-        bus.get_or_create_channel<InternalEventBus::EntityExtractionJob>("entity_extraction", cap);
-    titleChannel_ =
-        bus.get_or_create_channel<InternalEventBus::TitleExtractionJob>("title_extraction", cap);
+    kgChannel_ =
+        bus.get_or_create_channel<InternalEventBus::KgJob>("kg_jobs", boundedStageCap(16384u));
+    entityChannel_ = bus.get_or_create_channel<InternalEventBus::EntityExtractionJob>(
+        "entity_extraction", boundedStageCap(4096u));
+    titleChannel_ = bus.get_or_create_channel<InternalEventBus::TitleExtractionJob>(
+        "title_extraction", boundedStageCap(4096u));
     embedChannel_ = bus.get_or_create_channel<InternalEventBus::EmbedJob>(
-        "embed_jobs", std::max<std::size_t>(cap, TuneAdvisor::embedChannelCapacity()));
+        "embed_jobs", std::max<std::size_t>(64u, TuneAdvisor::embedJobChannelCapacity()));
 }
 
 std::size_t PostIngestQueue::resolveChannelCapacity() const {
@@ -788,24 +792,33 @@ PostIngestQueue::runStageLoop(Stage stage, boost::asio::any_io_executor workerEx
         const std::size_t batchCap = std::max<std::size_t>(1u, batchSizeFn());
         std::vector<Job> batch = popBatch(batchCap);
         if (batch.empty()) {
-            checkDrainAndSignal();
             timer->expires_after(idleDelay);
             auto [ec] =
                 co_await timer->async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
             if (ec == boost::asio::error::operation_aborted) {
                 idleDelay = std::chrono::milliseconds(5);
-            } else if (idleDelay < kMaxIdleDelay) {
-                idleDelay = std::min(kMaxIdleDelay, idleDelay * 2);
+            } else {
+                checkDrainAndSignal();
+                if (idleDelay < kMaxIdleDelay) {
+                    idleDelay = std::min(kMaxIdleDelay, idleDelay * 2);
+                }
             }
             continue;
         }
 
-        // Optional short coalesce window to fill partial batches under bursty RPC ingest.
-        const auto coalesceMs = batchCoalesceMs_.load(std::memory_order_relaxed);
-        if (coalesceMs > 0 && batch.size() < batchCap) {
-            timer->expires_after(std::chrono::milliseconds(coalesceMs));
-            auto [ec] =
-                co_await timer->async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+        // Optional short coalesce window to fill partial batches under bursty ingest.
+        // Use a dedicated local timer so incoming signalWake() calls do not abort coalescing
+        // prematurely and force 1-doc SQLite write transactions.
+        const auto baseCoalesceMs = batchCoalesceMs_.load(std::memory_order_relaxed);
+        const auto coalesceMs =
+            (baseCoalesceMs > 0)
+                ? std::max<std::uint32_t>(baseCoalesceMs, stage == Stage::Extraction ? 12u : 16u)
+                : 0u;
+        if (coalesceMs > 0 && batch.size() < batchCap && !stop_.load(std::memory_order_acquire)) {
+            boost::asio::steady_timer coalesceTimer(co_await boost::asio::this_coro::executor);
+            coalesceTimer.expires_after(std::chrono::milliseconds(coalesceMs));
+            auto [ec] = co_await coalesceTimer.async_wait(
+                boost::asio::as_tuple(boost::asio::use_awaitable));
             (void)ec;
             auto extra = popBatch(batchCap - batch.size());
             if (!extra.empty()) {
@@ -826,7 +839,6 @@ PostIngestQueue::runStageLoop(Stage stage, boost::asio::any_io_executor workerEx
                         self->stageInFlight_[idx].fetch_sub(1, std::memory_order_acq_rel);
                         self->lifecycleCv_.notify_all();
                         self->signalWake(stage);
-                        self->checkDrainAndSignal();
                     }
                 } guard{this, idx, stage};
                 try {
@@ -1092,6 +1104,7 @@ void PostIngestQueue::dispatchToKgChannel(
     job.filePath = filePath;
     job.tags = std::move(tags);
     job.contentBytes = std::move(contentBytes);
+    job.enqueuedAt = std::chrono::steady_clock::now();
     job.knowledgeGraphToken = knowledgeGraphToken;
     job.knowledgeGraphCompletion = knowledgeGraphCompletion;
 
@@ -1203,27 +1216,47 @@ void PostIngestQueue::processExtractionBatch(
         entityProvidersSnapshot = entityProviders_;
     }
 
-    // Two batch SQLite queries replace per-doc LRU + per-doc SQLite lookups.
-    std::vector<std::string> batchHashes;
-    batchHashes.reserve(tasks.size());
-    for (const auto& task : tasks) {
-        batchHashes.push_back(task.hash);
-    }
+    // Single-task fast path uses cached prepared statements; multi-task batches use IN(?) queries.
     std::unordered_map<std::string, metadata::DocumentInfo> docsByHash;
-    if (auto batchRes = meta_->batchGetDocumentsByHash(batchHashes); batchRes) {
-        docsByHash = std::move(batchRes.value());
-    }
-    std::vector<int64_t> docIds;
-    docIds.reserve(docsByHash.size());
-    for (const auto& [_, doc] : docsByHash) {
-        if (doc.id > 0) {
-            docIds.push_back(doc.id);
-        }
-    }
     std::unordered_map<int64_t, std::vector<std::string>> tagsByDocId;
-    if (!docIds.empty()) {
-        if (auto tagsRes = meta_->batchGetDocumentTags(docIds); tagsRes) {
-            tagsByDocId = std::move(tagsRes.value());
+    if (tasks.size() == 1) {
+        if (auto docRes = meta_->getDocumentByHash(tasks[0].hash); docRes && docRes.value()) {
+            const auto id = docRes.value()->id;
+            docsByHash.emplace(tasks[0].hash, std::move(*docRes.value()));
+            if (id > 0) {
+                if (auto metaRes = meta_->getAllMetadata(id); metaRes) {
+                    std::vector<std::string> tags;
+                    for (const auto& [k, v] : metaRes.value()) {
+                        if (k.starts_with("tag:")) {
+                            tags.push_back(k.substr(4));
+                        }
+                    }
+                    if (!tags.empty()) {
+                        tagsByDocId.emplace(id, std::move(tags));
+                    }
+                }
+            }
+        }
+    } else {
+        std::vector<std::string> batchHashes;
+        batchHashes.reserve(tasks.size());
+        for (const auto& task : tasks) {
+            batchHashes.push_back(task.hash);
+        }
+        if (auto batchRes = meta_->batchGetDocumentsByHash(batchHashes); batchRes) {
+            docsByHash = std::move(batchRes.value());
+        }
+        std::vector<int64_t> docIds;
+        docIds.reserve(docsByHash.size());
+        for (const auto& [_, doc] : docsByHash) {
+            if (doc.id > 0) {
+                docIds.push_back(doc.id);
+            }
+        }
+        if (!docIds.empty()) {
+            if (auto tagsRes = meta_->batchGetDocumentTags(docIds); tagsRes) {
+                tagsByDocId = std::move(tagsRes.value());
+            }
         }
     }
 
@@ -1256,6 +1289,15 @@ void PostIngestQueue::processExtractionBatch(
         }
     }
     recordTiming(TimingPhase::PrepareMetadata, prepareStart);
+
+    // Allow custom runtime-registered Extract routes (e.g. plugin overrides) to transform or
+    // enrich extracted text before FTS5 commit and downstream fanout.
+    if (!allSuccesses.empty()) {
+        DispatchBatchContext extractCtx;
+        extractCtx.allowEmbed = false;
+        router_.dispatchBatch(ExtractionRoutePhase::Extract,
+                              std::span<PreparedMetadataEntry>(allSuccesses), extractCtx);
+    }
 
     processed_.fetch_add(allSuccesses.size(), std::memory_order_relaxed);
     failed_.fetch_add(allFailures.size(), std::memory_order_relaxed);

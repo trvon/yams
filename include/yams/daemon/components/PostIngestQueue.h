@@ -46,7 +46,6 @@ class IContentExtractor;
 namespace yams::daemon {
 
 class ExternalEntityProviderAdapter;
-class GradientLimiter;
 class GraphComponent;
 class WorkCoordinator;
 struct WriteBatch;
@@ -268,15 +267,6 @@ public:
     static std::size_t maxKgConcurrent();
     static std::size_t maxEntityConcurrent();
     static std::size_t maxTitleConcurrent();
-
-    // Limiters retired in clean-room rewrite (concurrency bounded directly by TuneAdvisor +
-    // ResourceGovernor). Accessors return nullptr; callers null-check.
-    GradientLimiter* extractionLimiter() const noexcept { return nullptr; }
-    GradientLimiter* kgLimiter() const noexcept { return nullptr; }
-    GradientLimiter* symbolLimiter() const noexcept { return nullptr; }
-    GradientLimiter* entityLimiter() const noexcept { return nullptr; }
-    GradientLimiter* titleLimiter() const noexcept { return nullptr; }
-    GradientLimiter* embedLimiter() const noexcept { return nullptr; }
 
     void setBatchCoalesceWindow(std::chrono::milliseconds window) {
         constexpr auto kMaxWindow = std::chrono::milliseconds{20};
