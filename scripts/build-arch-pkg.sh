@@ -299,13 +299,13 @@ build_main() {
 	export CC=clang
 	export CXX=clang++
 
-	# Arch's toolchain (Clang 23, libstdc++ 16.1, CMake 4.5) breaks CMake's IPO check while Conan
-	# builds oneTBB from source: check_ipo_supported fails with "Cannot find source file:
-	# /include/c++/16.1.1/bits/std.cc". The onetbb recipe writes TBB_ENABLE_IPO itself from its
-	# interprocedural_optimization option (default True), so a toolchain variable cannot override
-	# it; the recipe option has to. oneTBB is then built without link-time optimization, and
-	# YAMS's own build is unchanged.
-	export YAMS_CONAN_EXTRA_OPTIONS="${YAMS_CONAN_EXTRA_OPTIONS:-} -o onetbb/*:interprocedural_optimization=False"
+	# Arch's toolchain (Clang 23, libstdc++ 16.1, CMake 4.5) breaks CMake's IPO and C++20/23
+	# module-scan checks while Conan builds oneTBB/fmt from source: check_ipo_supported and
+	# check_cxx_compiler_flag fail with "Cannot find source file: /include/c++/16.1.1/bits/std.cc".
+	# The onetbb recipe writes TBB_ENABLE_IPO itself from its interprocedural_optimization option
+	# (default True), and disabling CMAKE_CXX_SCAN_FOR_MODULES avoids CMake's try_compile module
+	# scan in newer CMake policies (e.g., fmt/12.1.0). YAMS's own build is unchanged.
+	export YAMS_CONAN_EXTRA_OPTIONS="${YAMS_CONAN_EXTRA_OPTIONS:-} -o onetbb/*:interprocedural_optimization=False -c tools.cmake.cmaketoolchain:extra_variables={'CMAKE_CXX_SCAN_FOR_MODULES':'OFF','CMAKE_CXX_MODULE_STD':'OFF'}"
 
 	# ONNX Runtime is opt-in in setup.sh; the Arch packages keep shipping the ONNX plugin
 	# (and ONNX-backed Glint) like the other release targets.

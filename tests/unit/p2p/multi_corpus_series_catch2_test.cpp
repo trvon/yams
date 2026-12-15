@@ -402,13 +402,19 @@ TEST_CASE("MultiCorpusRouter supports concurrent routing and reentrant handler q
           "[p2p][multi_corpus_router][concurrency]") {
     MultiCorpusRouter router;
     std::atomic<int> dispatched{0};
+    std::atomic<bool> callbackOk{true};
+    std::atomic<bool> routeOk{true};
 
     REQUIRE(router
                 .registerCorpus("collab-mt", RingPolicy::forKind(RingKind::Collaborative),
                                 [&](const InboundSyncEnvelope& env) -> Result<void> {
                                     // Reentrant read must not deadlock (lock released before call).
-                                    CHECK(router.hasCorpus(env.corpusId));
-                                    CHECK(router.policyFor(env.corpusId).has_value());
+                                    // Avoid Catch2 assertions on worker threads (OutputRedirect is
+                                    // not thread-safe in Catch2 3.16+).
+                                    if (!router.hasCorpus(env.corpusId) ||
+                                        !router.policyFor(env.corpusId).has_value()) {
+                                        callbackOk.store(false, std::memory_order_relaxed);
+                                    }
                                     dispatched.fetch_add(1, std::memory_order_relaxed);
                                     return {};
                                 })
@@ -431,7 +437,9 @@ TEST_CASE("MultiCorpusRouter supports concurrent routing and reentrant handler q
                     .kind = SyncFrameKind::Write,
                     .payload = "msg-" + std::to_string(i),
                 });
-                CHECK(res.has_value());
+                if (!res.has_value()) {
+                    routeOk.store(false, std::memory_order_relaxed);
+                }
             }
         });
     }
@@ -439,6 +447,8 @@ TEST_CASE("MultiCorpusRouter supports concurrent routing and reentrant handler q
         w.join();
     }
 
+    CHECK(callbackOk.load(std::memory_order_relaxed));
+    CHECK(routeOk.load(std::memory_order_relaxed));
     CHECK(dispatched.load(std::memory_order_relaxed) == kThreads * kIters);
 }
 

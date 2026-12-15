@@ -664,8 +664,9 @@ TEST_CASE_METHOD(VersioningFixture,
     REQUIRE(pool_->initialize());
     repo_ = std::make_shared<MetadataRepository>(*pool_);
 
-    // Seed enough rows that full-table vs index costs are unmistakable.
-    for (int i = 0; i < 60; ++i) {
+    // Seed enough rows that full-table vs index costs are unmistakable even after ANALYZE
+    // (SQLite 3.55+ can prefer a Bloom-filtered table scan on <=60-row tables).
+    for (int i = 0; i < 200; ++i) {
         const std::string p = "/corpus/doc_" + std::to_string(i) + ".txt";
         auto doc = makeDocInfo(p, "qp_seed_hash_" + std::to_string(i),
                                "doc_" + std::to_string(i) + ".txt");

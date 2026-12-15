@@ -131,6 +131,21 @@ void clearCallbacks(CLI::App& app) {
     }
 }
 
+class YamsCliFormatter final : public CLI::Formatter {
+public:
+    std::string make_usage(const CLI::App* app, std::string name) const override {
+        std::string out = CLI::Formatter::make_usage(app, name);
+        const std::string prefix = get_label("Usage") + ":";
+        if (!name.empty() && out.find(prefix) == std::string::npos) {
+            const auto firstNonNl = out.find_first_not_of('\n');
+            if (firstNonNl != std::string::npos) {
+                out.insert(firstNonNl, prefix + " ");
+            }
+        }
+        return out;
+    }
+};
+
 } // namespace
 
 std::string YamsCLI::closestCommandName(std::string_view typed) {
@@ -213,6 +228,7 @@ YamsCLI::YamsCLI(boost::asio::any_io_executor executor) : executor_(std::move(ex
     }
 
     app_ = std::make_unique<CLI::App>("YAMS", "yams");
+    app_->formatter(std::make_shared<YamsCliFormatter>());
     // Fallthrough lets global options follow a subcommand (`yams get X --json`).
     app_->fallthrough();
     // A later token that happens to name a command is an argument to the selected

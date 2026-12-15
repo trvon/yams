@@ -156,7 +156,7 @@ std::vector<std::vector<std::string>> helpListedCommandNames(const std::string& 
     std::string line;
     bool inSubcommands = false;
     while (std::getline(in, line)) {
-        if (line.rfind("Subcommands:", 0) == 0) {
+        if (line.rfind("Subcommands:", 0) == 0 || line.rfind("SUBCOMMANDS:", 0) == 0) {
             inSubcommands = true;
             continue;
         }

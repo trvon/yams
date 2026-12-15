@@ -5395,8 +5395,8 @@ TEST_CASE("MetadataInsertWriter fallback preserves single-document insert outcom
 
     {
         MetadataInsertWriter writer(
-            repo, MetadataInsertWriter::Options{.maxBatchCount = 2,
-                                                .maxDelay = std::chrono::milliseconds{50}});
+            repo,
+            MetadataInsertWriter::Options{.maxBatchCount = 2, .maxDelay = std::chrono::seconds{5}});
         auto cleanFuture = writer.submit(clean);
         auto poisonFuture = writer.submit(poison);
 

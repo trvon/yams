@@ -49,7 +49,11 @@ class RunnerValidationTests(unittest.TestCase):
             validate_xml(path, CASE, EXPRESSION)
 
     def test_accepts_only_matching_ordinary_red_assertion(self) -> None:
-        validate_execution(returncode=1, timed_out=False, stdout="", stderr="[rusage] ok")
+        for code in (1, 42):
+            with self.subTest(returncode=code):
+                validate_execution(
+                    returncode=code, timed_out=False, stdout="", stderr="[rusage] ok"
+                )
         self.validate_report(report())
 
     def test_rejects_unexpected_pass_exit_signal_and_timeout(self) -> None:

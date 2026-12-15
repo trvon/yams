@@ -154,7 +154,7 @@ if enable_asan
   # Check if compiler supports ASan
   if cpp.has_argument('-fsanitize=address')
     # Use additional flags for better stack traces (sanitizer is set via b_sanitize option)
-    asan_extra_flags = ['-fno-omit-frame-pointer']
+    asan_extra_flags = ['-fno-omit-frame-pointer', '-DPROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT']
     add_project_arguments(asan_extra_flags, language: 'cpp')
     add_project_arguments(asan_extra_flags, language: 'c')
     message('AddressSanitizer enabled - memory errors will fail fast')
@@ -371,7 +371,7 @@ if get_option('build-fuzzers') and not wasi_enabled
     _fuzz_instrument_args = ['-fsanitize=fuzzer-no-link', '-fno-omit-frame-pointer']
     if '@0@'.format(get_option('b_sanitize')) in ['none', '[]']
       _fuzz_sanitizers = '-fsanitize=address,undefined'
-      _fuzz_instrument_args += [_fuzz_sanitizers, '-fno-sanitize-recover=undefined']
+      _fuzz_instrument_args += [_fuzz_sanitizers, '-fno-sanitize-recover=undefined', '-DPROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT']
       add_project_link_arguments(_fuzz_sanitizers, language: ['cpp', 'c'])
     endif
     add_project_arguments(_fuzz_instrument_args, language: ['cpp', 'c'])

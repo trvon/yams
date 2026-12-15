@@ -1342,7 +1342,8 @@ MemorySyncLoop::createAdapterIndex(const std::filesystem::path& directory, std::
 #endif
             root = std::filesystem::temp_directory_path() / name;
         }
-        auto store = SweepStore::create(root, maxBytes, {}, 1, maxRowBytes, cooperate);
+        auto store = SweepStore::create(root, maxBytes, {}, 1, maxRowBytes, cooperate,
+                                        /*openTransaction=*/false);
         if (!store) {
             return store.error();
         }

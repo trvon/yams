@@ -66,7 +66,8 @@ def validate_execution(
         raise ValidationError("Catch2 process did not produce an exit status")
     if returncode < 0:
         raise ValidationError(f"Catch2 case terminated by signal {-returncode}")
-    if returncode != 1:
+    # Catch2 <3.12 exits 1 on ordinary assertion failure; Catch2 >=3.12 exits 42.
+    if returncode not in (1, 42):
         reason = "unexpectedly passed" if returncode == 0 else "unexpected exit status"
         raise ValidationError(f"Catch2 case {reason}: {returncode}")
     diagnostics = "\n".join((stdout, stderr))
