@@ -126,6 +126,19 @@ Result<void> enforcePeerHistory(memory_sync::MemorySyncService& service, const s
     return Error{ErrorCode::InvalidData, "authenticated peer writer history commitment mismatch"};
 }
 
+Result<void> writeQueryJson(detail::FrameSource& frames, const nlohmann::json& json,
+                            std::chrono::milliseconds timeout) {
+    try {
+        const std::string text =
+            json.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        return frames.writeFrame(std::span<const std::byte>(
+                                     reinterpret_cast<const std::byte*>(text.data()), text.size()),
+                                 timeout, kP2pMaxControlFrameBytes);
+    } catch (const std::exception& error) {
+        return Error{ErrorCode::SerializationError, error.what()};
+    }
+}
+
 detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames,
                                                      const detail::ChannelIdentity& identity,
                                                      memory_sync::MemorySyncService& service,
@@ -153,6 +166,8 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
     if (!accepted) {
         return {.stage = Stage::Handshake, .result = accepted.error()};
     }
+
+    std::size_t sessionPayloadBytes = 0;
 
     for (std::size_t op = 0; op < kMaxP2pQueryOpsPerSession; ++op) {
         const auto now = std::chrono::steady_clock::now();
@@ -187,9 +202,20 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
             return {.stage = Stage::Query, .result = {}};
         }
 
+        if (type == "remote_search" || type == "remote_fetch") {
+            if (!admitP2pWork(options.canAdmitInbound)) {
+                const char* replyType =
+                    type == "remote_search" ? "remote_search_result" : "remote_fetch_meta";
+                (void)writeQueryJson(
+                    frames, nlohmann::json{{"type", replyType}, {"ok", false}, {"error", "busy"}},
+                    opTimeout);
+                continue;
+            }
+        }
+
         if (type == "remote_search") {
             if (!options.onRemoteSearch) {
-                (void)detail::writeJson(
+                (void)writeQueryJson(
                     frames,
                     nlohmann::json{{"type", "remote_search_result"},
                                    {"ok", false},
@@ -201,7 +227,7 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
             if (queryIt == req.end() || !queryIt->is_string() ||
                 queryIt->get_ref<const std::string&>().empty() ||
                 queryIt->get_ref<const std::string&>().size() > kMaxP2pRemoteSearchQueryBytes) {
-                (void)detail::writeJson(
+                (void)writeQueryJson(
                     frames,
                     nlohmann::json{{"type", "remote_search_result"},
                                    {"ok", false},
@@ -212,7 +238,7 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
             std::size_t limit = 20;
             if (const auto limitIt = req.find("limit"); limitIt != req.end()) {
                 if (!limitIt->is_number_unsigned()) {
-                    (void)detail::writeJson(
+                    (void)writeQueryJson(
                         frames,
                         nlohmann::json{{"type", "remote_search_result"},
                                        {"ok", false},
@@ -227,7 +253,7 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
             nlohmann::json tagsArr = nlohmann::json::array();
             if (const auto tagsIt = req.find("tags"); tagsIt != req.end()) {
                 if (!tagsIt->is_array() || tagsIt->size() > kMaxP2pRemoteSearchTags) {
-                    (void)detail::writeJson(
+                    (void)writeQueryJson(
                         frames,
                         nlohmann::json{{"type", "remote_search_result"},
                                        {"ok", false},
@@ -245,7 +271,7 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
                     tagsArr.push_back(entry);
                 }
                 if (!tagsValid) {
-                    (void)detail::writeJson(
+                    (void)writeQueryJson(
                         frames,
                         nlohmann::json{{"type", "remote_search_result"},
                                        {"ok", false},
@@ -256,16 +282,27 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
             }
             std::string searchType = "hybrid";
             if (const auto stIt = req.find("search_type"); stIt != req.end()) {
-                if (!stIt->is_string() || stIt->get_ref<const std::string&>().size() > 32U) {
-                    (void)detail::writeJson(
-                        frames,
-                        nlohmann::json{{"type", "remote_search_result"},
-                                       {"ok", false},
-                                       {"error", "search_type must be a short string"}},
-                        opTimeout);
+                if (!stIt->is_string()) {
+                    (void)writeQueryJson(frames,
+                                         nlohmann::json{{"type", "remote_search_result"},
+                                                        {"ok", false},
+                                                        {"error", "search_type must be a string"}},
+                                         opTimeout);
                     continue;
                 }
-                searchType = stIt->get<std::string>();
+                const auto& rawType = stIt->get_ref<const std::string&>();
+                if (!rawType.empty() && rawType != "hybrid" && rawType != "semantic" &&
+                    rawType != "fts") {
+                    (void)writeQueryJson(frames,
+                                         nlohmann::json{{"type", "remote_search_result"},
+                                                        {"ok", false},
+                                                        {"error", "unsupported search_type"}},
+                                         opTimeout);
+                    continue;
+                }
+                if (!rawType.empty()) {
+                    searchType = rawType;
+                }
             }
             nlohmann::json sanitized{
                 {"query", queryIt->get_ref<const std::string&>()},
@@ -286,8 +323,28 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
                 }
                 response["type"] = "remote_search_result";
                 response["ok"] = true;
+                if (response.contains("results") && response["results"].is_array()) {
+                    auto& resultsArr = response["results"];
+                    auto serializedLen =
+                        response.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)
+                            .size();
+                    bool truncated = response.value("truncated", false);
+                    while (serializedLen > kMaxP2pQueryResultBytes && !resultsArr.empty()) {
+                        resultsArr.erase(resultsArr.end() - 1);
+                        truncated = true;
+                        response["truncated"] = true;
+                        response["total"] = resultsArr.size();
+                        serializedLen =
+                            response.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)
+                                .size();
+                    }
+                    if (truncated) {
+                        response["truncated"] = true;
+                        response["total"] = resultsArr.size();
+                    }
+                }
             }
-            if (auto written = detail::writeJson(frames, response, opTimeout); !written) {
+            if (auto written = writeQueryJson(frames, response, opTimeout); !written) {
                 frames.close();
                 return {.stage = Stage::Query, .result = written.error()};
             }
@@ -296,7 +353,7 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
 
         if (type == "remote_fetch") {
             if (!options.onRemoteFetch) {
-                (void)detail::writeJson(
+                (void)writeQueryJson(
                     frames,
                     nlohmann::json{{"type", "remote_fetch_meta"},
                                    {"ok", false},
@@ -307,7 +364,7 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
             const auto hashIt = req.find("hash");
             if (hashIt == req.end() || !hashIt->is_string() ||
                 !memory_sync::isSha256Digest(hashIt->get_ref<const std::string&>())) {
-                (void)detail::writeJson(
+                (void)writeQueryJson(
                     frames,
                     nlohmann::json{{"type", "remote_fetch_meta"},
                                    {"ok", false},
@@ -318,7 +375,7 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
             std::size_t maxBytes = kP2pMaxValuePayloadBytes;
             if (const auto maxIt = req.find("max_bytes"); maxIt != req.end()) {
                 if (!maxIt->is_number_unsigned()) {
-                    (void)detail::writeJson(
+                    (void)writeQueryJson(
                         frames,
                         nlohmann::json{{"type", "remote_fetch_meta"},
                                        {"ok", false},
@@ -328,11 +385,11 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
                 }
                 const auto rawMax = maxIt->get<std::uint64_t>();
                 if (rawMax == 0) {
-                    (void)detail::writeJson(frames,
-                                            nlohmann::json{{"type", "remote_fetch_meta"},
-                                                           {"ok", false},
-                                                           {"error", "max_bytes must be positive"}},
-                                            opTimeout);
+                    (void)writeQueryJson(frames,
+                                         nlohmann::json{{"type", "remote_fetch_meta"},
+                                                        {"ok", false},
+                                                        {"error", "max_bytes must be positive"}},
+                                         opTimeout);
                     continue;
                 }
                 maxBytes = static_cast<std::size_t>(
@@ -345,11 +402,11 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
             auto fetched = options.onRemoteFetch(sanitized);
             if (!fetched) {
                 if (auto written =
-                        detail::writeJson(frames,
-                                          nlohmann::json{{"type", "remote_fetch_meta"},
-                                                         {"ok", false},
-                                                         {"error", fetched.error().message}},
-                                          opTimeout);
+                        writeQueryJson(frames,
+                                       nlohmann::json{{"type", "remote_fetch_meta"},
+                                                      {"ok", false},
+                                                      {"error", fetched.error().message}},
+                                       opTimeout);
                     !written) {
                     frames.close();
                     return {.stage = Stage::Query, .result = written.error()};
@@ -358,7 +415,7 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
             }
             auto& [meta, payload] = fetched.value();
             if (payload.size() > maxBytes || payload.size() > kP2pMaxValuePayloadBytes) {
-                if (auto written = detail::writeJson(
+                if (auto written = writeQueryJson(
                         frames,
                         nlohmann::json{{"type", "remote_fetch_meta"},
                                        {"ok", false},
@@ -370,13 +427,27 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
                 }
                 continue;
             }
+            if (sessionPayloadBytes >= kMaxP2pQuerySessionBytes ||
+                payload.size() > kMaxP2pQuerySessionBytes - sessionPayloadBytes) {
+                if (auto written = writeQueryJson(frames,
+                                                  nlohmann::json{{"type", "remote_fetch_meta"},
+                                                                 {"ok", false},
+                                                                 {"error", "session_byte_limit"}},
+                                                  opTimeout);
+                    !written) {
+                    frames.close();
+                    return {.stage = Stage::Query, .result = written.error()};
+                }
+                continue;
+            }
+            sessionPayloadBytes += payload.size();
             if (!meta.is_object()) {
                 meta = nlohmann::json::object();
             }
             meta["type"] = "remote_fetch_meta";
             meta["ok"] = true;
             meta["size"] = payload.size();
-            if (auto written = detail::writeJson(frames, meta, opTimeout); !written) {
+            if (auto written = writeQueryJson(frames, meta, opTimeout); !written) {
                 frames.close();
                 return {.stage = Stage::Query, .result = written.error()};
             }
@@ -1002,6 +1073,7 @@ private:
                                           .allowFirstContact = options_.allowFirstContact,
                                           .timeout = options_.timeout,
                                           .sessionTimeout = options_.sessionTimeout,
+                                          .canAdmitInbound = options_.canAdmitInbound,
                                           .onRemoteSearch = options_.onRemoteSearch,
                                           .onRemoteFetch = options_.onRemoteFetch});
         // The outcome used to be discarded, so a rejected or failed inbound peer left no trace.

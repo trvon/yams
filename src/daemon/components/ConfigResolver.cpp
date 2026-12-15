@@ -2282,8 +2282,7 @@ bool ConfigResolver::applyMemorySync(const ConfigSections& sections, DaemonConfi
         // pi-lens-ignore: clang:no_member -- daemon policy field is defined in daemon.h.
         policy.writerAuthManifestPath = it->second;
     }
-    if (const auto it = section->second.find("publish_tags"); it != section->second.end()) {
-        std::string raw = it->second;
+    auto parseTagList = [](std::string_view raw) -> std::vector<std::string> {
         auto trimWs = [](std::string_view sv) -> std::string_view {
             while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
                 sv.remove_prefix(1);
@@ -2298,7 +2297,7 @@ bool ConfigResolver::applyMemorySync(const ConfigSections& sections, DaemonConfi
             view.remove_prefix(1);
             view.remove_suffix(1);
         }
-        policy.publishTags.clear();
+        std::vector<std::string> out;
         std::size_t pos = 0;
         while (pos <= view.size()) {
             const std::size_t comma = view.find(',', pos);
@@ -2312,12 +2311,9 @@ bool ConfigResolver::applyMemorySync(const ConfigSections& sections, DaemonConfi
                 token = trimWs(token);
             }
             if (!token.empty()) {
-                std::string lowered(token);
-                std::ranges::transform(lowered, lowered.begin(), [](unsigned char ch) {
-                    return static_cast<char>(std::tolower(ch));
-                });
-                if (std::ranges::find(policy.publishTags, lowered) == policy.publishTags.end()) {
-                    policy.publishTags.push_back(std::move(lowered));
+                std::string entry(token);
+                if (std::ranges::find(out, entry) == out.end()) {
+                    out.push_back(std::move(entry));
                 }
             }
             if (comma == std::string_view::npos) {
@@ -2325,6 +2321,13 @@ bool ConfigResolver::applyMemorySync(const ConfigSections& sections, DaemonConfi
             }
             pos = comma + 1;
         }
+        return out;
+    };
+    if (const auto it = section->second.find("publish_tags"); it != section->second.end()) {
+        policy.publishTags = parseTagList(it->second);
+    }
+    if (const auto it = section->second.find("query_tags"); it != section->second.end()) {
+        policy.queryTags = parseTagList(it->second);
     }
     if (const auto it = section->second.find("temporary_session_ttl_ms");
         it != section->second.end()) {

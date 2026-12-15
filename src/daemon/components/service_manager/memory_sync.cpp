@@ -976,6 +976,19 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
 
     const auto& publishTags = config_.memorySync.publishTags;
     const bool selectivePublish = !publishTags.empty();
+    std::string publishTagsSig;
+    if (selectivePublish) {
+        std::vector<std::string> sortedTags = publishTags;
+        std::ranges::sort(sortedTags);
+        for (const auto& tag : sortedTags) {
+            publishTagsSig.append(tag);
+            publishTagsSig.push_back('\0');
+        }
+    }
+    if (state.publishTagsSignature != publishTagsSig) {
+        state.publishTagsSignature = std::move(publishTagsSig);
+        state.documentIdCursor = 0;
+    }
     const auto isDocumentPublishedInSync = [&](const std::string& docHash) -> bool {
         if (docHash.empty()) {
             return false;
@@ -997,9 +1010,16 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
         options.limit = 1;
         options.orderByIdAsc = true;
         if (selectivePublish) {
-            options.metadataAnyFilters.reserve(publishTags.size());
+            options.metadataAnyFilters.reserve(publishTags.size() * 2U);
             for (const auto& tag : publishTags) {
                 options.metadataAnyFilters.emplace_back("tag:" + tag, tag);
+                std::string lowered = tag;
+                std::ranges::transform(lowered, lowered.begin(), [](unsigned char ch) {
+                    return static_cast<char>(std::tolower(ch));
+                });
+                if (lowered != tag) {
+                    options.metadataAnyFilters.emplace_back("tag:" + lowered, lowered);
+                }
             }
         }
         auto documents = repository->queryDocuments(options);
@@ -1007,6 +1027,11 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
             throw std::runtime_error(documents.error().message);
         }
         if (documents.value().empty()) {
+            // In selective tag mode, reset the cursor after each full sweep so documents
+            // tagged later are discovered on the next backfill cycle.
+            if (selectivePublish && state.documentIdCursor > 0) {
+                state.documentIdCursor = 0;
+            }
             return false;
         }
 
