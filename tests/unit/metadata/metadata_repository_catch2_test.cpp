@@ -5397,16 +5397,16 @@ TEST_CASE("MetadataInsertWriter fallback preserves single-document insert outcom
         MetadataInsertWriter writer(
             repo,
             MetadataInsertWriter::Options{.maxBatchCount = 2, .maxDelay = std::chrono::seconds{5}});
-        auto cleanFuture = writer.submit(clean);
-        auto poisonFuture = writer.submit(poison);
+        auto futures = writer.submitBatch({clean, poison});
+        REQUIRE(futures.size() == 2);
 
-        auto cleanResult = cleanFuture.get();
+        auto cleanResult = futures[0].get();
         REQUIRE((cleanResult.has_value()));
         CHECK((cleanResult.value().documentId > 0));
         CHECK(cleanResult.value().insertedNewDocument);
         CHECK(cleanResult.value().pathSeriesInitialized);
 
-        auto poisonResult = poisonFuture.get();
+        auto poisonResult = futures[1].get();
         REQUIRE_FALSE((poisonResult.has_value()));
 
         REQUIRE(writer.flush());

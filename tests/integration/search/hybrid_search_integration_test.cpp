@@ -5,6 +5,7 @@
 #include "tests/integration/daemon/test_daemon_harness.h"
 #include <catch2/catch_test_macros.hpp>
 #include <yams/daemon/client/daemon_client.h>
+#include <yams/daemon/components/PostIngestQueue.h>
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/daemon.h>
 #include <yams/metadata/metadata_repository.h>
@@ -118,6 +119,32 @@ public:
     }
     const std::filesystem::path& dataDir() const { return harness_.dataDir(); }
 
+    // Wait for asynchronous post-ingest extraction/indexing (including FTS5 writes) to drain so
+    // subsequent searches observe a stable index instead of racing background commits.
+    bool waitForPostIngestQuiescent(std::chrono::milliseconds timeout = 10s) {
+        auto* serviceManager = daemonServiceManager();
+        auto queue = serviceManager ? serviceManager->getPostIngestQueue() : nullptr;
+        if (!queue) {
+            return true;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        int quietPolls = 0;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const bool quiet = queue->size() == 0 && queue->totalInFlight() == 0 &&
+                               queue->kgQueueDepth() == 0 && queue->entityQueueDepth() == 0 &&
+                               queue->titleQueueDepth() == 0;
+            if (quiet) {
+                if (++quietPolls >= 2) {
+                    return true;
+                }
+            } else {
+                quietPolls = 0;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        return false;
+    }
+
     std::vector<SeededDocument> seedModelFreeHybridCorpus() {
         struct FixtureSpec {
             std::string name;
@@ -181,6 +208,7 @@ public:
             REQUIRE(document.filePath == expectedPath);
             seeded.push_back({addResult.value().hash, expectedPath});
         }
+        REQUIRE(waitForPostIngestQuiescent());
         return seeded;
     }
 
@@ -480,6 +508,7 @@ TEST_CASE("HybridSearch - workspace scope filters engine and path-pattern result
                                            "text/plain")
                     .has_value());
     }
+    REQUIRE(fixture.waitForPostIngestQuiescent());
     const auto canonicalScope = std::filesystem::canonical(inScope).string();
 
     SearchRequest request;
