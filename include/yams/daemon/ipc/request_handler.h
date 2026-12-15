@@ -275,6 +275,11 @@ private:
                                          uint64_t request_id, std::function<void()> abort_stream,
                                          ConnectionFsm* fsm);
 
+    void record_request_latency(std::chrono::steady_clock::time_point start_time) noexcept;
+
+    std::shared_ptr<RequestContext> register_request_context(uint64_t request_id, Request& request);
+    void release_request_context(uint64_t request_id) noexcept;
+
     std::shared_ptr<RequestProcessor> processor_;
     std::shared_ptr<RequestProcessor> dispatcherAdapter_; // Cached adapter for dispatcher_
     RequestDispatcher* dispatcher_ = nullptr;             // Alternative to processor_
