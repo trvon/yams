@@ -282,7 +282,10 @@ TEST_CASE("Daemon shutdown with in-flight operations", "[daemon][shutdown][opera
             });
         }
 
-        std::this_thread::sleep_for(100ms);
+        const auto readyDeadline = std::chrono::steady_clock::now() + 5s;
+        while (completedOps.load() < 1 && std::chrono::steady_clock::now() < readyDeadline) {
+            std::this_thread::sleep_for(10ms);
+        }
 
         auto shutdownResult = yams::cli::run_sync(client.shutdown(true), 5s);
         REQUIRE(shutdownResult.has_value());

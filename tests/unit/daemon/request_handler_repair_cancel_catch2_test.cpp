@@ -500,11 +500,16 @@ TEST_CASE("RequestHandler: producer stream write failure aborts and cancels prod
 
     // Saturate FairWriter's per_request_queue_cap for kRequestId while keeping the connection open
     // so the next keepalive chunk write fails with ResourceExhausted, exercising
-    // ProducerEventStream::abort() without a socket disconnect.
+    // ProducerEventStream::abort() without a socket disconnect. Keepalive frames emitted on
+    // stream_chunk_timeout may also consume slots concurrently, so stop as soon as the queue
+    // reports ResourceExhausted.
     const auto frameCap = TuneAdvisor::serverQueueFramesCap();
     for (size_t i = 0; i < frameCap; ++i) {
         auto sat = handler->testing_enqueue_frame_sync(kRequestId, std::vector<uint8_t>{1}, false);
-        REQUIRE(sat.has_value());
+        if (!sat.has_value()) {
+            REQUIRE(sat.error().code == ErrorCode::ResourceExhausted);
+            break;
+        }
     }
 
     REQUIRE(waitForCondition(2s, [&] { return ctx->canceled.load(std::memory_order_relaxed); }));
