@@ -736,6 +736,68 @@ bool pathMatchesLeasePrefix(std::string_view filePath, std::string_view normaliz
 }
 } // namespace
 
+class MetadataRepository::DocumentCommitPipeline {
+public:
+    static Result<void> upsertPathTreeSavepoint(Database& db, const DocumentInfo& info,
+                                                int64_t docId) {
+        YAMS_TRY(db.execute("SAVEPOINT yams_inline_path_tree"));
+        auto pathTreeResult = upsertPathTreeForDocumentInTransaction(db, info, docId);
+        if (pathTreeResult) {
+            YAMS_TRY(db.execute("RELEASE SAVEPOINT yams_inline_path_tree"));
+        } else {
+            (void)db.execute("ROLLBACK TO SAVEPOINT yams_inline_path_tree");
+            (void)db.execute("RELEASE SAVEPOINT yams_inline_path_tree");
+            spdlog::debug("Failed to update path tree for {}: {}", info.filePath,
+                          pathTreeResult.error().message);
+        }
+        return {};
+    }
+
+    static void applyPostCommit(MetadataRepository& repo, const DocumentInfo& info,
+                                const InsertDocumentWithMetadataResult& update,
+                                bool treatPathHeadAsMetadataWrite) {
+        if (update.insertedNewDocument) {
+            repo.cachedDocumentCount_.fetch_add(1, std::memory_order_relaxed);
+            repo.cachedTotalSizeBytes_.fetch_add(
+                static_cast<uint64_t>(std::max<int64_t>(info.fileSize, 0)),
+                std::memory_order_relaxed);
+            applyExtensionStatsDelta(repo.cachedCodeDocCount_, repo.cachedProseDocCount_,
+                                     repo.cachedBinaryDocCount_, info.fileExtension, 1);
+            repo.cachedPathDepthSum_.fetch_add(static_cast<uint64_t>(std::max(info.pathDepth, 0)),
+                                               std::memory_order_relaxed);
+            updateCachedPathDepthMax(repo.cachedPathDepthMax_,
+                                     static_cast<uint64_t>(std::max(info.pathDepth, 0)));
+            {
+                std::lock_guard<std::mutex> lock(repo.extensionStatsMutex_);
+                updateExtensionCountMap(repo.cachedExtensionCounts_, info.fileExtension, 1);
+            }
+            if (info.contentExtracted) {
+                repo.cachedExtractedCount_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (repo.hasExpiresAt_) {
+            repo.noteDocumentExpiry(info.expiresAt);
+        }
+        if (update.metadataWriteCount > 0 ||
+            (treatPathHeadAsMetadataWrite && repo.hasDocumentPaths_)) {
+            repo.signalCorpusStatsStale();
+            if (update.metadataTagDelta.tagCountDelta > 0) {
+                repo.cachedTagCount_.fetch_add(
+                    static_cast<uint64_t>(update.metadataTagDelta.tagCountDelta),
+                    std::memory_order_relaxed);
+            }
+            if (update.metadataTagDelta.docsWithTagsDelta > 0) {
+                repo.cachedDocsWithTags_.fetch_add(
+                    static_cast<uint64_t>(update.metadataTagDelta.docsWithTagsDelta),
+                    std::memory_order_relaxed);
+            }
+            repo.bumpChangeSequence(std::max<uint64_t>(update.metadataWriteCount, 1));
+        } else if (update.insertedNewDocument || update.expiryModified) {
+            repo.bumpChangeSequence(1);
+        }
+    }
+};
+
 Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
     const DocumentInfo& info, const std::vector<std::pair<std::string, MetadataValue>>& tags,
     const std::string& expectHash, TreeSnapshotRecord* snapshot, bool updatePathTreeInTransaction,
@@ -1229,16 +1291,7 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
             }
 
             if (updatePathTreeInTransaction) {
-                YAMS_TRY(db.execute("SAVEPOINT yams_inline_path_tree"));
-                auto pathTreeResult = upsertPathTreeForDocumentInTransaction(db, info, docId);
-                if (pathTreeResult) {
-                    YAMS_TRY(db.execute("RELEASE SAVEPOINT yams_inline_path_tree"));
-                } else {
-                    (void)db.execute("ROLLBACK TO SAVEPOINT yams_inline_path_tree");
-                    (void)db.execute("RELEASE SAVEPOINT yams_inline_path_tree");
-                    spdlog::debug("Failed to update path tree for {}: {}", info.filePath,
-                                  pathTreeResult.error().message);
-                }
+                YAMS_TRY(DocumentCommitPipeline::upsertPathTreeSavepoint(db, info, docId));
             }
 
             if (hasDocumentPaths_) {
@@ -1263,42 +1316,8 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
     }
 
     const auto& update = result.value();
-    if (update.insertedNewDocument) {
-        cachedDocumentCount_.fetch_add(1, std::memory_order_relaxed);
-        cachedTotalSizeBytes_.fetch_add(static_cast<uint64_t>(std::max<int64_t>(info.fileSize, 0)),
-                                        std::memory_order_relaxed);
-        applyExtensionStatsDelta(cachedCodeDocCount_, cachedProseDocCount_, cachedBinaryDocCount_,
-                                 info.fileExtension, 1);
-        cachedPathDepthSum_.fetch_add(static_cast<uint64_t>(std::max(info.pathDepth, 0)),
-                                      std::memory_order_relaxed);
-        updateCachedPathDepthMax(cachedPathDepthMax_,
-                                 static_cast<uint64_t>(std::max(info.pathDepth, 0)));
-        {
-            std::lock_guard<std::mutex> lock(extensionStatsMutex_);
-            updateExtensionCountMap(cachedExtensionCounts_, info.fileExtension, 1);
-        }
-        if (info.contentExtracted) {
-            cachedExtractedCount_.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-    if (hasExpiresAt_) {
-        noteDocumentExpiry(info.expiresAt);
-    }
-    if (update.metadataWriteCount > 0 || hasDocumentPaths_) {
-        signalCorpusStatsStale();
-        if (update.metadataTagDelta.tagCountDelta > 0) {
-            cachedTagCount_.fetch_add(static_cast<uint64_t>(update.metadataTagDelta.tagCountDelta),
-                                      std::memory_order_relaxed);
-        }
-        if (update.metadataTagDelta.docsWithTagsDelta > 0) {
-            cachedDocsWithTags_.fetch_add(
-                static_cast<uint64_t>(update.metadataTagDelta.docsWithTagsDelta),
-                std::memory_order_relaxed);
-        }
-        bumpChangeSequence(std::max<uint64_t>(update.metadataWriteCount, 1));
-    } else if (update.insertedNewDocument || update.expiryModified) {
-        bumpChangeSequence(1);
-    }
+    DocumentCommitPipeline::applyPostCommit(*this, info, update,
+                                            /*treatPathHeadAsMetadataWrite=*/true);
     invalidatePathCache(derived.normalizedPath);
     return update.docId;
 }
@@ -1488,16 +1507,7 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
             }
 
             if (item.updatePathTreeInTransaction) {
-                YAMS_TRY(db.execute("SAVEPOINT yams_inline_path_tree"));
-                auto pathTreeResult = upsertPathTreeForDocumentInTransaction(db, item.info, docId);
-                if (pathTreeResult) {
-                    YAMS_TRY(db.execute("RELEASE SAVEPOINT yams_inline_path_tree"));
-                } else {
-                    (void)db.execute("ROLLBACK TO SAVEPOINT yams_inline_path_tree");
-                    (void)db.execute("RELEASE SAVEPOINT yams_inline_path_tree");
-                    spdlog::debug("Failed to update path tree for {}: {}", item.info.filePath,
-                                  pathTreeResult.error().message);
-                }
+                YAMS_TRY(DocumentCommitPipeline::upsertPathTreeSavepoint(db, item.info, docId));
             }
 
             bool inlineContentIndexed = false;
@@ -1546,44 +1556,8 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                             .pathSeriesInitialized = update.pathSeriesInitialized,
                             .pathHeadRecorded = update.pathHeadRecorded,
                             .inlineContentIndexed = update.inlineContentIndexed});
-        if (update.insertedNewDocument) {
-            cachedDocumentCount_.fetch_add(1, std::memory_order_relaxed);
-            cachedTotalSizeBytes_.fetch_add(
-                static_cast<uint64_t>(std::max<int64_t>(info.fileSize, 0)),
-                std::memory_order_relaxed);
-            applyExtensionStatsDelta(cachedCodeDocCount_, cachedProseDocCount_,
-                                     cachedBinaryDocCount_, info.fileExtension, 1);
-            cachedPathDepthSum_.fetch_add(static_cast<uint64_t>(std::max(info.pathDepth, 0)),
-                                          std::memory_order_relaxed);
-            updateCachedPathDepthMax(cachedPathDepthMax_,
-                                     static_cast<uint64_t>(std::max(info.pathDepth, 0)));
-            {
-                std::lock_guard<std::mutex> lock(extensionStatsMutex_);
-                updateExtensionCountMap(cachedExtensionCounts_, info.fileExtension, 1);
-            }
-            if (info.contentExtracted) {
-                cachedExtractedCount_.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-        if (hasExpiresAt_) {
-            noteDocumentExpiry(info.expiresAt);
-        }
-        if (update.metadataWriteCount > 0) {
-            signalCorpusStatsStale();
-            if (update.metadataTagDelta.tagCountDelta > 0) {
-                cachedTagCount_.fetch_add(
-                    static_cast<uint64_t>(update.metadataTagDelta.tagCountDelta),
-                    std::memory_order_relaxed);
-            }
-            if (update.metadataTagDelta.docsWithTagsDelta > 0) {
-                cachedDocsWithTags_.fetch_add(
-                    static_cast<uint64_t>(update.metadataTagDelta.docsWithTagsDelta),
-                    std::memory_order_relaxed);
-            }
-            bumpChangeSequence(update.metadataWriteCount);
-        } else if (update.insertedNewDocument || update.expiryModified) {
-            bumpChangeSequence(1);
-        }
+        DocumentCommitPipeline::applyPostCommit(*this, info, update,
+                                                /*treatPathHeadAsMetadataWrite=*/false);
     }
     return outcomes;
 }
@@ -1655,15 +1629,16 @@ Result<void> MetadataRepository::replaceDocumentAndMetadata(
             }
         });
 
-        YAMS_TRY_UNWRAP(priorStmt, db.prepare("SELECT file_path FROM documents WHERE id = ?"));
-        YAMS_TRY(priorStmt.bind(1, info.id));
-        YAMS_TRY_UNWRAP(hasPrior, priorStmt.step());
+        YAMS_TRY_UNWRAP(priorStmt,
+                        db.prepareCached("SELECT file_path FROM documents WHERE id = ?"));
+        YAMS_TRY(priorStmt->bind(1, info.id));
+        YAMS_TRY_UNWRAP(hasPrior, priorStmt->step());
         if (!hasPrior) {
             return Error{ErrorCode::NotFound, "sync-selected document no longer exists"};
         }
-        priorFilePath = priorStmt.getString(0);
+        priorFilePath = priorStmt->getString(0);
 
-        YAMS_TRY_UNWRAP(updateStmt, db.prepare(R"(
+        YAMS_TRY_UNWRAP(updateStmt, db.prepareCached(R"(
             UPDATE documents SET
                 file_path = ?, file_name = ?, file_extension = ?,
                 file_size = ?, sha256_hash = ?, mime_type = ?,
@@ -1672,28 +1647,28 @@ Result<void> MetadataRepository::replaceDocumentAndMetadata(
                 path_hash = ?, parent_hash = ?, path_depth = ?
             WHERE id = ?
         )"));
-        YAMS_TRY(updateStmt.bindAll(
+        YAMS_TRY(updateStmt->bindAll(
             info.filePath, info.fileName, info.fileExtension, info.fileSize, info.sha256Hash,
             info.mimeType, info.createdTime, info.modifiedTime, info.indexedTime, info.pathPrefix,
             info.reversePath, info.pathHash, info.parentHash, info.pathDepth, info.id));
-        YAMS_TRY(updateStmt.execute());
+        YAMS_TRY(updateStmt->execute());
 
-        YAMS_TRY_UNWRAP(deleteStmt, db.prepare("DELETE FROM metadata WHERE document_id = ? "
-                                               "AND key != 'yams:kg_enrichment'"));
-        YAMS_TRY(deleteStmt.bind(1, info.id));
-        YAMS_TRY(deleteStmt.execute());
+        YAMS_TRY_UNWRAP(deleteStmt, db.prepareCached("DELETE FROM metadata WHERE document_id = ? "
+                                                     "AND key != 'yams:kg_enrichment'"));
+        YAMS_TRY(deleteStmt->bind(1, info.id));
+        YAMS_TRY(deleteStmt->execute());
 
-        YAMS_TRY_UNWRAP(insertStmt, db.prepare("INSERT INTO metadata "
-                                               "(document_id, key, value, value_type) "
-                                               "VALUES (?, ?, ?, ?)"));
+        YAMS_TRY_UNWRAP(insertStmt, db.prepareCached("INSERT INTO metadata "
+                                                     "(document_id, key, value, value_type) "
+                                                     "VALUES (?, ?, ?, ?)"));
         for (const auto& [key, value] : metadata) {
             if (key == "yams:kg_enrichment")
                 continue;
-            YAMS_TRY(insertStmt.reset());
-            YAMS_TRY(insertStmt.clearBindings());
-            YAMS_TRY(insertStmt.bindAll(info.id, key, value.value,
-                                        MetadataValueTypeUtils::toString(value.type)));
-            YAMS_TRY(insertStmt.execute());
+            YAMS_TRY(insertStmt->reset());
+            YAMS_TRY(insertStmt->clearBindings());
+            YAMS_TRY(insertStmt->bindAll(info.id, key, value.value,
+                                         MetadataValueTypeUtils::toString(value.type)));
+            YAMS_TRY(insertStmt->execute());
         }
 
         YAMS_TRY(commitOrRollback(db));

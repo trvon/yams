@@ -591,7 +591,7 @@ Result<Statement> Database::prepare(const std::string& sql) {
     }
 }
 
-Result<CachedStatement> Database::prepareCached(const std::string& sql) {
+Result<CachedStatement> Database::prepareCached(std::string_view sql) {
     if (!db_) {
         return Error{ErrorCode::InvalidState, "Database not open"};
     }
@@ -600,45 +600,21 @@ Result<CachedStatement> Database::prepareCached(const std::string& sql) {
     // (CachedStatement destructor may be called from different threads)
     std::lock_guard<std::mutex> lock(cacheMutex_);
 
-    // Check if statement is in cache
+    // Transparent lookup avoids allocating a std::string key on cache hits.
+    // Statements in statementCache_ were already reset and cleared by returnToCache().
     auto it = statementCache_.find(sql);
     if (it != statementCache_.end()) {
-        // Cache hit - extract node to reuse the key string without copying
         cacheHits_++;
         auto node = statementCache_.extract(it);
-        Statement stmt = std::move(node.mapped());
-        std::string cachedSql = std::move(node.key());
-
-        // Reset the statement for reuse
-        auto resetResult = stmt.reset();
-        if (!resetResult) {
-            // Statement is invalid, create a new one
-            try {
-                Statement fresh(db_, cachedSql);
-                return CachedStatement(std::move(fresh), this, std::move(cachedSql));
-            } catch (const std::exception& e) {
-                return Error{ErrorCode::DatabaseError, e.what()};
-            }
-        }
-
-        auto clearResult = stmt.clearBindings();
-        if (!clearResult) {
-            // Statement is invalid, create a new one
-            try {
-                Statement fresh(db_, cachedSql);
-                return CachedStatement(std::move(fresh), this, std::move(cachedSql));
-            } catch (const std::exception& e) {
-                return Error{ErrorCode::DatabaseError, e.what()};
-            }
-        }
-
-        return CachedStatement(std::move(stmt), this, std::move(cachedSql));
+        return CachedStatement(std::move(node.mapped()), this, std::move(node.key()));
     }
 
     // Cache miss - create new statement
     cacheMisses_++;
     try {
-        return CachedStatement(Statement(db_, sql), this, sql);
+        std::string sqlCopy(sql);
+        Statement stmt(db_, sqlCopy);
+        return CachedStatement(std::move(stmt), this, std::move(sqlCopy));
     } catch (const std::exception& e) {
         return Error{ErrorCode::DatabaseError, e.what()};
     }

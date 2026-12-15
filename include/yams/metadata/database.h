@@ -267,7 +267,7 @@ public:
      * @param sql The SQL query string (used as cache key)
      * @return CachedStatement wrapper that returns to cache on destruction
      */
-    Result<CachedStatement> prepareCached(const std::string& sql);
+    Result<CachedStatement> prepareCached(std::string_view sql);
 
     /**
      * @brief Clear the statement cache
