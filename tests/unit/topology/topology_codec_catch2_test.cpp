@@ -453,4 +453,25 @@ TEST_CASE("Topology compressed envelope rejects malformed fields without throwin
             R"({"snapshot_id": "s", "clusters": [{"cluster_id": "c", "member_document_hashes": [1, 2]}]})");
         CHECK(!res);
     }
+
+    SECTION("Legacy JSON rejects out-of-range float and negative unsigned fields (fuzz repro)") {
+        // Exact crash-fe64d3f3cbd2862fe97f1ae1aee2cddb8f3d7eb3 reproducer: 86-digit negative number
+        // parsed by nlohmann::json as double (-6.66667e+85) caused UBSan float-cast-overflow.
+        const std::string hugeNeg =
+            std::string(R"({"topology_epoch":-)") + std::string(85, '6') + "2}";
+        CHECK(!deserializeTopologyBatchCompressed(hugeNeg));
+        CHECK(!deserializeTopologyBatchCompressed(R"({"topology_epoch": -1})"));
+        CHECK(!deserializeTopologyBatchCompressed(R"({"topology_epoch": 1.5})"));
+        CHECK(!deserializeTopologyBatchCompressed(R"({"generated_at_unix_seconds": 1e85})"));
+        CHECK(!deserializeTopologyBatchCompressed(
+            R"({"clusters": [{"cluster_id": "c", "level": -5}]})"));
+        CHECK(!deserializeTopologyBatchCompressed(
+            R"({"clusters": [{"cluster_id": "c", "member_count": 1e40}]})"));
+        CHECK(!deserializeTopologyBatchCompressed(
+            R"({"clusters": [{"cluster_id": "c", "protected_pair_count": -2}]})"));
+        CHECK(!deserializeTopologyBatchCompressed(
+            R"({"clusters": [{"cluster_id": "c", "centroid_embedding": [1e100]}]})"));
+        CHECK(!deserializeTopologyBatchCompressed(
+            R"({"memberships": [{"document_hash": "h", "cluster_level": -1}]})"));
+    }
 }
