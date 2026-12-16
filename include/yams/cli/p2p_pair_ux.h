@@ -18,7 +18,7 @@
 namespace yams::cli {
 
 /// Parsed representation of a `yams://` pairing URI:
-/// `yams://host:port?ring=<corpus>&epoch=<N>&node=<uuid>&pin=<spki>&wk=<pubkey>&tok=<token>&role=writer|reader[&mbox=<url>]`
+/// `yams://host:port?ring=<corpus>&epoch=<N>&node=<uuid>&pin=<spki>&wk=<pubkey>&tok=<token>&role=writer|reader`
 struct PairingUri {
     std::string host;
     std::uint16_t port{0};
@@ -29,7 +29,6 @@ struct PairingUri {
     std::string writerPubKey;
     std::string inviteToken;
     memory_sync::SyncRole role{memory_sync::SyncRole::Writer};
-    std::string mailboxUrl;
 };
 
 /// Result of toggling `memory_sync.enabled` in `config.toml`.

@@ -376,7 +376,6 @@ public:
                              ->default_val(SignedInviteRequest::kDefaultTtlSeconds)
                              ->check(CLI::Range(SignedInviteRequest::kMinTtlSeconds,
                                                 SignedInviteRequest::kMaxTtlSeconds));
-        pair->add_option("--mailbox", pairMailbox_, "Optional mailbox relay URL");
         pairWatchOption_ =
             pair->add_flag("--watch,!--no-watch", pairWatch_,
                            "Watch for an incoming peer connection and sync completion "
@@ -677,7 +676,6 @@ private:
         uri.nodeId = idPayload.value().value("node_id", idResp.value().nodeId);
         uri.spkiPin = idPayload.value().value("spki_pin", std::string{});
         uri.role = role.value();
-        uri.mailboxUrl = pairMailbox_;
 
         std::int64_t expiresAtUnixSec = 0;
         SignedInviteRequest inviteReq;
@@ -753,9 +751,6 @@ private:
                 out["token"] = uri.inviteToken;
                 out["expires_at"] = expiresAtUnixSec;
             }
-            if (!uri.mailboxUrl.empty()) {
-                out["mailbox"] = uri.mailboxUrl;
-            }
             std::cout << out.dump(2) << '\n';
             return {};
         }
@@ -764,9 +759,6 @@ private:
         std::cout << "SAS Code:    " << sas << "\n";
         std::cout << "Ring:        " << uri.ring << " (epoch " << uri.epoch
                   << ", role=" << memory_sync::syncRoleToString(uri.role) << ")\n";
-        if (!uri.mailboxUrl.empty()) {
-            std::cout << "Mailbox:     " << uri.mailboxUrl << "\n";
-        }
         if (!pairNoQr_) {
             auto qr = renderTerminalQrUtf8(built.value());
             if (qr) {
@@ -929,9 +921,6 @@ private:
             std::cout << "Ring:        " << uri.ring << " (epoch " << uri.epoch << ")\n";
             std::cout << "Role:        " << memory_sync::syncRoleToString(uri.role) << "\n";
             std::cout << "SPKI Pin:    " << uri.spkiPin << "\n";
-            if (!uri.mailboxUrl.empty()) {
-                std::cout << "Mailbox:     " << uri.mailboxUrl << "\n";
-            }
             std::cout << "SAS Code:    " << sas << "\n";
         }
 
@@ -1068,7 +1057,6 @@ private:
     std::string pairRole_{"writer"};
     std::uint32_t pairTtlSeconds_{SignedInviteRequest::kDefaultTtlSeconds};
     CLI::Option* pairTtlOption_{nullptr};
-    std::string pairMailbox_;
     std::string syncConfigPath_;
     bool pairAssumeYes_{false};
     bool pairNoQr_{false};

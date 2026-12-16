@@ -775,14 +775,6 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
-    'name': 'multi_corpus_series',
-    'sources': files('unit/p2p/multi_corpus_series_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'daemon', 'p2p'],
-    'timeout': 60,
-  }]
-
-  catch2_test_table += [{
     'name': 'admission_policy',
     'sources': files('unit/daemon/admission_policy_catch2_test.cpp'),
     'deps': test_deps,
@@ -1789,32 +1781,6 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
-    'name': 'sealed_backend',
-    'sources': files(
-      'unit/storage/sealed_backend_catch2_test.cpp',
-    ),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'storage', 'sealed', 'mailbox'],
-    'timeout': 60,
-  }]
-
-  catch2_test_table += [{
-    'name': 'mailbox_server',
-    'sources': files(
-      'unit/storage/mailbox_server_catch2_test.cpp',
-    ),
-    'deps': [
-      dependency('yams_storage_engine'),
-      dependency('yams_crypto'),
-      dependency('yams_core'),
-      dependency('nlohmann_json'),
-      dependency('boost'),
-    ],
-    'suite': ['catch2', 'unit', 'storage'],
-    'timeout': 60,
-  }]
-
-  catch2_test_table += [{
     'name': 'version_vector',
     'sources': files('unit/memory_sync/version_vector_catch2_test.cpp'),
     'deps': [dependency('nlohmann_json')],
@@ -1849,24 +1815,6 @@ if catch2_dep.found()
 
   catch2_memory_sync_exe = executable('catch2_memory_sync',
     files('unit/memory_sync/memory_sync_catch2_test.cpp'),
-    include_directories: incs,
-    dependencies: [
-      catch2_dep,
-      catch2_main_dep,
-      dependency('nlohmann_json'),
-      dependency('OpenSSL'),
-      dependency('yams_storage_engine'),
-      dependency('yams_crypto'),
-      dependency('yams_memory_sync'),
-      dependency('yams_core'),
-    ],
-    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
-    build_rpath: ':'.join(_test_rpaths),
-    install: false,
-  )
-
-  catch2_mailbox_bridge_exe = executable('catch2_mailbox_bridge',
-    files('unit/memory_sync/mailbox_bridge_catch2_test.cpp'),
     include_directories: incs,
     dependencies: [
       catch2_dep,
@@ -3830,12 +3778,6 @@ if catch2_dep.found()
   )
 
   test('memory_sync', catch2_memory_sync_exe,
-    suite: ['catch2', 'unit', 'memory-sync'],
-    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
-    timeout: 60
-  )
-
-  test('mailbox_bridge', catch2_mailbox_bridge_exe,
     suite: ['catch2', 'unit', 'memory-sync'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 60

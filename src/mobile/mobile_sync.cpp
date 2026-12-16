@@ -14,7 +14,6 @@
 #include <yams/daemon/p2p/p2p_protocol.h>
 #include <yams/daemon/p2p/p2p_transport.h>
 #include <yams/memory_sync/content_blob_sync.h>
-#include <yams/memory_sync/mailbox_bridge.h>
 #include <yams/memory_sync/memory_sync.h>
 #include <yams/memory_sync/memory_sync_service.h>
 #include <yams/memory_sync/pairing_uri.h>
@@ -23,7 +22,6 @@
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/metadata_sync_adapter.h>
 #include <yams/metadata/path_utils.h>
-#include <yams/storage/mailbox_http_backend.h>
 #include <yams/storage/storage_backend.h>
 
 #include <nlohmann/json.hpp>
@@ -173,7 +171,6 @@ struct PeerRecord {
     std::uint16_t port = kDefaultPort;
     std::string corpusId;
     std::uint64_t epoch = 1;
-    std::string mailboxUrl;
     std::int64_t enrolledAtUnixSec = 0;
     bool revoked = false;
     std::uint64_t revokedAfterCounter = 0;
@@ -230,17 +227,11 @@ void pruneExpiredInvites(PersistedSyncState& state, std::int64_t now) {
 
 nlohmann::json peerToJson(const PeerRecord& peer) {
     return nlohmann::json{
-        {"nodeId", peer.nodeId},
-        {"publicKeyPem", peer.publicKeyPem},
-        {"role", peer.role},
-        {"host", peer.host},
-        {"port", peer.port},
-        {"corpusId", peer.corpusId},
-        {"epoch", peer.epoch},
-        {"mailboxUrl", peer.mailboxUrl},
-        {"enrolledAtUnixSec", peer.enrolledAtUnixSec},
-        {"revoked", peer.revoked},
-        {"revokedAfterCounter", peer.revokedAfterCounter},
+        {"nodeId", peer.nodeId},   {"publicKeyPem", peer.publicKeyPem},
+        {"role", peer.role},       {"host", peer.host},
+        {"port", peer.port},       {"corpusId", peer.corpusId},
+        {"epoch", peer.epoch},     {"enrolledAtUnixSec", peer.enrolledAtUnixSec},
+        {"revoked", peer.revoked}, {"revokedAfterCounter", peer.revokedAfterCounter},
     };
 }
 
@@ -349,7 +340,8 @@ Result<PersistedSyncState> loadOrInitState(const std::filesystem::path& path) {
                     entry.value("port", static_cast<std::uint32_t>(kDefaultPort)));
                 peer.corpusId = entry.value("corpusId", state.corpusId);
                 peer.epoch = entry.value("epoch", std::uint64_t{1});
-                peer.mailboxUrl = entry.value("mailboxUrl", std::string{});
+                // Legacy "mailboxUrl" / "mailbox_url" keys in persisted sync_state.json are
+                // silently ignored for backwards compatibility.
                 peer.enrolledAtUnixSec = entry.value("enrolledAtUnixSec", std::int64_t{0});
                 peer.revoked = entry.value("revoked", false);
                 peer.revokedAfterCounter = entry.value("revokedAfterCounter", std::uint64_t{0});
@@ -490,21 +482,6 @@ buildRuntimeTrustStore(const PersistedSyncState& state) {
         }
     }
     return store;
-}
-
-bool isHttpUrl(std::string_view url) {
-    return url.starts_with("http://") || url.starts_with("https://");
-}
-
-std::optional<std::filesystem::path> parseFileMailboxPath(std::string_view url) {
-    constexpr std::string_view kFilePrefix = "file://";
-    if (url.starts_with(kFilePrefix)) {
-        const auto rest = url.substr(kFilePrefix.size());
-        if (!rest.empty()) {
-            return std::filesystem::path(rest);
-        }
-    }
-    return std::nullopt;
 }
 
 std::string formatLanConnectionString(const PeerRecord& peer, const std::string& corpusId,
@@ -1062,14 +1039,6 @@ Result<std::string> MobileSyncStore::generateInviteJson(std::string_view request
         }
     }
 
-    std::string mailboxUrl;
-    if (req.contains("mailboxUrl")) {
-        if (!req["mailboxUrl"].is_string()) {
-            return Error{ErrorCode::InvalidArgument, "mailboxUrl must be a string"};
-        }
-        mailboxUrl = req["mailboxUrl"].get<std::string>();
-    }
-
     std::lock_guard<std::mutex> lock(mutex_);
     auto stateRes = loadOrInitState(statePath_);
     if (!stateRes) {
@@ -1139,7 +1108,6 @@ Result<std::string> MobileSyncStore::generateInviteJson(std::string_view request
     pairingUri.nodeId = state.localNodeId;
     pairingUri.token = token;
     pairingUri.role = syncRole;
-    pairingUri.mailboxUrl = mailboxUrl;
 
     auto uriRes = yams::memory_sync::formatPairingUri(pairingUri);
     if (!uriRes) {
@@ -1275,7 +1243,6 @@ Result<std::string> MobileSyncStore::acceptInviteJson(std::string_view requestJs
         peer.port = parsedUri.port;
         peer.corpusId = token.corpusId;
         peer.epoch = token.epoch;
-        peer.mailboxUrl = parsedUri.mailboxUrl;
         peer.enrolledAtUnixSec = now;
         peer.revoked = false;
         peer.revokedAfterCounter = 0;
@@ -1373,8 +1340,8 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
             return Error{ErrorCode::InvalidArgument, "mode must be a string"};
         }
         mode = req["mode"].get<std::string>();
-        if (mode != "auto" && mode != "lan" && mode != "mailbox") {
-            return Error{ErrorCode::InvalidArgument, "mode must be 'auto', 'lan', or 'mailbox'"};
+        if (mode != "auto" && mode != "lan") {
+            return Error{ErrorCode::InvalidArgument, "mode must be 'auto' or 'lan'"};
         }
     }
 
@@ -1395,43 +1362,6 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
             onDeviceOnlyReq = onDeviceOnlyReq || req[key].get<bool>();
         }
     }
-
-    std::string reqMailboxUrl;
-    for (const char* key : {"mailbox_url", "mailboxUrl"}) {
-        if (req.contains(key)) {
-            if (!req[key].is_string()) {
-                return Error{ErrorCode::InvalidArgument, std::string(key) + " must be a string"};
-            }
-            if (reqMailboxUrl.empty()) {
-                reqMailboxUrl = req[key].get<std::string>();
-            }
-        }
-    }
-
-    std::string reqMailboxDir;
-    for (const char* key : {"mailbox_dir", "mailboxDir"}) {
-        if (req.contains(key)) {
-            if (!req[key].is_string()) {
-                return Error{ErrorCode::InvalidArgument, std::string(key) + " must be a string"};
-            }
-            if (reqMailboxDir.empty()) {
-                reqMailboxDir = req[key].get<std::string>();
-            }
-        }
-    }
-
-    std::string reqBearerToken;
-    for (const char* key : {"bearer_token", "bearerToken"}) {
-        if (req.contains(key)) {
-            if (!req[key].is_string()) {
-                return Error{ErrorCode::InvalidArgument, std::string(key) + " must be a string"};
-            }
-            if (reqBearerToken.empty()) {
-                reqBearerToken = req[key].get<std::string>();
-            }
-        }
-    }
-    yams::crypto::ScopedCleanse cleanseBearerToken(reqBearerToken);
 
     std::int64_t timeoutMs = kDefaultSyncTimeoutMs;
     for (const char* key : {"timeout_ms", "timeoutMs"}) {
@@ -1480,11 +1410,7 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
             continue;
         }
         activePeers.push_back(peer);
-        if (mode == "mailbox") {
-            if (!peer.mailboxUrl.empty()) {
-                ++peerCount;
-            }
-        } else if (mode == "lan") {
+        if (mode == "lan") {
             if (!peer.host.empty() && peer.port > 0) {
                 ++peerCount;
             }
@@ -1512,81 +1438,14 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
     const auto localRole = yams::memory_sync::parseSyncRole(state.localRole)
                                .value_or(yams::memory_sync::SyncRole::Writer);
 
-    struct MailboxTarget {
-        std::optional<std::filesystem::path> dirPath;
-        std::string httpUrl;
-        std::string corpusId;
-        std::uint64_t epoch{1};
-    };
-
-    // Resolve mailbox target(s): explicit request overrides peer metadata; otherwise use each
-    // mailbox-configured peer's own (corpusId, epoch).
-    std::vector<MailboxTarget> mailboxTargets;
-    if (mode == "mailbox" || mode == "auto") {
-        if (!reqMailboxDir.empty()) {
-            mailboxTargets.push_back(MailboxTarget{
-                .dirPath = std::filesystem::path(reqMailboxDir),
-                .httpUrl = {},
-                .corpusId = primaryCorpusId,
-                .epoch = primaryEpoch,
-            });
-        } else if (!reqMailboxUrl.empty()) {
-            if (auto localPath = parseFileMailboxPath(reqMailboxUrl)) {
-                mailboxTargets.push_back(MailboxTarget{
-                    .dirPath = std::move(localPath),
-                    .httpUrl = {},
-                    .corpusId = primaryCorpusId,
-                    .epoch = primaryEpoch,
-                });
-            } else if (isHttpUrl(reqMailboxUrl)) {
-                mailboxTargets.push_back(MailboxTarget{
-                    .dirPath = std::nullopt,
-                    .httpUrl = reqMailboxUrl,
-                    .corpusId = primaryCorpusId,
-                    .epoch = primaryEpoch,
-                });
-            } else {
-                return Error{ErrorCode::InvalidArgument,
-                             "mailbox_url must use http://, https://, or file:// scheme"};
-            }
-        } else {
-            for (const auto& peer : activePeers) {
-                if (peer.mailboxUrl.empty()) {
-                    continue;
-                }
-                const std::string peerCorpus =
-                    peer.corpusId.empty() ? primaryCorpusId : peer.corpusId;
-                const std::uint64_t peerEpoch = peer.epoch > 0 ? peer.epoch : primaryEpoch;
-                if (auto localPath = parseFileMailboxPath(peer.mailboxUrl)) {
-                    mailboxTargets.push_back(MailboxTarget{
-                        .dirPath = std::move(localPath),
-                        .httpUrl = {},
-                        .corpusId = peerCorpus,
-                        .epoch = peerEpoch,
-                    });
-                } else if (isHttpUrl(peer.mailboxUrl)) {
-                    mailboxTargets.push_back(MailboxTarget{
-                        .dirPath = std::nullopt,
-                        .httpUrl = peer.mailboxUrl,
-                        .corpusId = peerCorpus,
-                        .epoch = peerEpoch,
-                    });
-                }
-            }
-        }
-    }
-
     std::vector<PeerRecord> lanPeers;
-    if (mode == "lan" || mode == "auto") {
-        for (const auto& peer : activePeers) {
-            if (!peer.host.empty() && peer.port > 0) {
-                lanPeers.push_back(peer);
-            }
+    for (const auto& peer : activePeers) {
+        if (!peer.host.empty() && peer.port > 0) {
+            lanPeers.push_back(peer);
         }
     }
 
-    const bool hasMailboxTarget = !mailboxTargets.empty();
-    if (!hasMailboxTarget && lanPeers.empty()) {
+    if (lanPeers.empty()) {
         nlohmann::json out{
             {"triggered", false},
             {"dryRun", false},
@@ -1631,209 +1490,8 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
     }
     const auto trustStore = std::move(trustStoreRes).value();
 
-    // 1. Live Mailbox transport (HTTP Bearer or local directory/file://), routed per-peer
-    //    (corpusId, epoch) with isolated op-store directories.
-    if (hasMailboxTarget) {
-        std::size_t syncedMailboxes = 0;
-        std::size_t mbPushed = 0;
-        std::size_t mbPulled = 0;
-        std::size_t mbApplied = 0;
-        std::size_t mbReplayed = 0;
-        std::size_t mbQuarantined = 0;
-        std::size_t mbPublishedDocs = 0;
-        std::size_t mbAppliedDocs = 0;
-        std::string mbLastError;
-        std::string mbLastStage = "mailbox";
-
-        for (const auto& target : mailboxTargets) {
-            auto mbWriterAuthRes = buildWriterAuthenticator(state, target.corpusId, target.epoch);
-            if (!mbWriterAuthRes) {
-                mbLastError = mbWriterAuthRes.error().message;
-                mbLastStage = "writer_auth";
-                continue;
-            }
-            const auto mbWriterAuth = std::move(mbWriterAuthRes).value();
-
-            const std::filesystem::path mbStorePath = resolveCorpusSyncStorePath(
-                dataDir_, target.corpusId, target.epoch, primaryCorpusId, primaryEpoch);
-            {
-                std::error_code ec;
-                std::filesystem::create_directories(mbStorePath, ec);
-                if (ec) {
-                    mbLastError = "failed to create mobile sync store directory: " + ec.message();
-                    mbLastStage = "store_init";
-                    continue;
-                }
-            }
-
-            // Outbound publish into local op-store before mailbox push.
-            if (contentStore && metadataRepo && localRole == yams::memory_sync::SyncRole::Writer) {
-                auto pubBackend = std::make_unique<yams::storage::FilesystemBackend>();
-                yams::storage::BackendConfig pubCfg;
-                pubCfg.type = "filesystem";
-                pubCfg.localPath = mbStorePath;
-                if (auto init = pubBackend->initialize(pubCfg); init) {
-                    yams::memory_sync::MemorySyncConfig syncCfg(
-                        state.localNodeId, 5000, target.corpusId, target.epoch, {}, false,
-                        mbWriterAuth, target.corpusId + ":" + std::to_string(target.epoch));
-                    syncCfg.exclusiveBackend = true;
-                    yams::memory_sync::MemorySyncService pubSvc(std::move(pubBackend),
-                                                                std::move(syncCfg), {}, false);
-                    pubSvc.setRuntimeTrust(trustStore, localRole);
-                    if (auto rec = pubSvc.syncFully(); rec) {
-                        if (auto pubRes = publishLocalDocumentsToService(
-                                *contentStore, *metadataRepo, pubSvc, target.corpusId);
-                            pubRes) {
-                            mbPublishedDocs += pubRes.value();
-                        }
-                    }
-                }
-            }
-
-            bool mailboxOk = false;
-            {
-                yams::storage::FilesystemBackend localStore;
-                yams::storage::BackendConfig localCfg;
-                localCfg.type = "filesystem";
-                localCfg.localPath = mbStorePath;
-                if (auto init = localStore.initialize(localCfg); !init) {
-                    mbLastError = init.error().message;
-                    mbLastStage = "store_init";
-                    continue;
-                }
-
-                yams::memory_sync::MemorySyncControl ctrl;
-                ctrl.exclusiveBackend = true;
-                yams::memory_sync::MemorySyncLoop localLoop(
-                    localStore, state.localNodeId, target.corpusId, target.epoch,
-                    /*allowLegacyUnbound=*/false, {}, std::move(ctrl), {}, mbWriterAuth,
-                    target.corpusId + ":" + std::to_string(target.epoch));
-                localLoop.setRuntimeTrust(trustStore, localRole);
-
-                if (auto recovered = localLoop.sync(); !recovered) {
-                    mbLastError = recovered.error().message;
-                    mbLastStage = "local_recover";
-                    continue;
-                }
-
-                std::shared_ptr<yams::storage::IStorageBackend> mailboxBackend;
-                if (target.dirPath.has_value()) {
-                    std::error_code ec;
-                    std::filesystem::create_directories(*target.dirPath, ec);
-                    if (ec) {
-                        mbLastError = "failed to access mailbox directory: " + ec.message();
-                        mbLastStage = "mailbox";
-                        continue;
-                    }
-                    auto fsMailbox = std::make_shared<yams::storage::FilesystemBackend>();
-                    yams::storage::BackendConfig mbCfg;
-                    mbCfg.type = "filesystem";
-                    mbCfg.localPath = *target.dirPath;
-                    if (auto init = fsMailbox->initialize(mbCfg); !init) {
-                        mbLastError = init.error().message;
-                        mbLastStage = "mailbox";
-                        continue;
-                    }
-                    mailboxBackend = std::move(fsMailbox);
-                } else {
-                    yams::storage::MailboxHttpBackend::Config httpCfg;
-                    httpCfg.mode = yams::storage::MailboxHttpBackend::Mode::BearerHttp;
-                    httpCfg.endpoint = target.httpUrl;
-                    httpCfg.secretKey = reqBearerToken;
-                    httpCfg.timeoutMs = static_cast<long>(timeoutMs);
-                    mailboxBackend =
-                        std::make_shared<yams::storage::MailboxHttpBackend>(std::move(httpCfg));
-                }
-
-                yams::memory_sync::MailboxBridge bridge(localLoop, std::move(mailboxBackend));
-                auto syncRes = bridge.syncOnce();
-                if (syncRes) {
-                    const auto& stats = syncRes.value();
-                    ++syncedMailboxes;
-                    mbPushed += stats.push.deltasUploaded;
-                    mbPulled += stats.pull.deltasFetched;
-                    mbApplied += stats.pull.deltasApplied;
-                    mbReplayed += stats.pull.deltasReplayed;
-                    mbQuarantined += stats.pull.deltasQuarantined;
-                    mailboxOk = true;
-                } else {
-                    mbLastError = syncRes.error().message;
-                    mbLastStage = "mailbox";
-                }
-            }
-
-            // Inbound materialization after mailbox pull (localLoop released above).
-            if (mailboxOk && contentStore && metadataRepo) {
-                auto matBackend = std::make_unique<yams::storage::FilesystemBackend>();
-                yams::storage::BackendConfig matCfg;
-                matCfg.type = "filesystem";
-                matCfg.localPath = mbStorePath;
-                if (auto init = matBackend->initialize(matCfg); init) {
-                    yams::memory_sync::MemorySyncConfig syncCfg(
-                        state.localNodeId, 5000, target.corpusId, target.epoch, {}, false,
-                        mbWriterAuth, target.corpusId + ":" + std::to_string(target.epoch));
-                    syncCfg.exclusiveBackend = true;
-                    yams::memory_sync::MemorySyncService matSvc(std::move(matBackend),
-                                                                std::move(syncCfg), {}, false);
-                    matSvc.setRuntimeTrust(trustStore, localRole);
-                    if (auto rec = matSvc.syncFully(); rec) {
-                        auto matRes = materializeServiceToLocal(*contentStore, *metadataRepo,
-                                                                matSvc, target.corpusId);
-                        if (matRes) {
-                            mbAppliedDocs += matRes.value();
-                        } else {
-                            mbLastError = matRes.error().message;
-                            mbLastStage = "materialize";
-                        }
-                    }
-                }
-            }
-        }
-
-        if (syncedMailboxes > 0) {
-            const std::int64_t syncedAt = nowUnixSec();
-            if (auto saved = persistSyncSuccess(syncedAt); !saved) {
-                return saved.error();
-            }
-            nlohmann::json out{
-                {"triggered", true},
-                {"dryRun", false},
-                {"mode", mode},
-                {"transport", "mailbox"},
-                {"reachable", true},
-                {"pushed_deltas", mbPushed},
-                {"pulled_deltas", mbPulled},
-                {"applied_deltas", mbApplied},
-                {"replayed_deltas", mbReplayed},
-                {"quarantined_deltas", mbQuarantined},
-                {"publishedDocs", mbPublishedDocs},
-                {"appliedDocs", mbAppliedDocs},
-                {"syncedAtUnixSec", syncedAt},
-                {"last_sync_unix_sec", syncedAt},
-            };
-            return out.dump();
-        }
-
-        if (mode == "mailbox" || lanPeers.empty()) {
-            persistSyncError(mbLastStage, mbLastError);
-            nlohmann::json out{
-                {"triggered", false},
-                {"dryRun", false},
-                {"mode", mode},
-                {"transport", "mailbox"},
-                {"reachable", false},
-                {"reason", "mailbox_unreachable"},
-                {"stage", mbLastStage},
-                {"error", mbLastError},
-                {"syncedAtUnixSec", nowUnixSec()},
-                {"last_sync_unix_sec", state.lastSyncUnixSec},
-            };
-            return out.dump();
-        }
-    }
-
-    // 2. Live LAN client-only transport (short-lived EmbeddedSyncClient per (corpusId, epoch)
-    //    group, never listens).
+    // Live LAN client-only transport (short-lived EmbeddedSyncClient per (corpusId, epoch)
+    // group, never listens).
     std::map<std::pair<std::string, std::uint64_t>, std::vector<PeerRecord>> lanGroups;
     for (const auto& peer : lanPeers) {
         const std::string peerCorpus = peer.corpusId.empty() ? primaryCorpusId : peer.corpusId;

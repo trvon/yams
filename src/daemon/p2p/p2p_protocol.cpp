@@ -4,8 +4,8 @@
 // pi-lens-ignore: fatal error
 #include <yams/daemon/p2p/p2p_protocol.h>
 
-#include "p2p_fuzz.h"
 #include "p2p_json.h"
+#include "p2p_session_internal.h"
 
 #include <algorithm>
 #include <cctype>

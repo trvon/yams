@@ -215,7 +215,6 @@ TEST_CASE("mintSignedInviteToken signs verifiable yams-invite-v1 tokens and roun
     uri.spkiPin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     uri.inviteToken = minted.value().tokenString;
     uri.role = req.role;
-    uri.mailboxUrl = "https://relay.example.com:8443/v1/mailbox";
 
     const auto builtUri = yams::cli::buildPairingUri(uri);
     REQUIRE(builtUri.has_value());
@@ -255,7 +254,7 @@ TEST_CASE("mintSignedInviteToken signs verifiable yams-invite-v1 tokens and roun
     std::filesystem::remove_all(dir);
 }
 
-TEST_CASE("buildPairingUri and parsePairingUri round-trip with mailbox and roles",
+TEST_CASE("buildPairingUri and parsePairingUri round-trip with roles and legacy query params",
           "[cli][p2p][uri]") {
     yams::cli::PairingUri input;
     input.host = "sync.example.local";
@@ -267,14 +266,12 @@ TEST_CASE("buildPairingUri and parsePairingUri round-trip with mailbox and roles
     input.writerPubKey = "ed25519-pub+key/test==";
     input.inviteToken = "yams-invite-v1:eyJ2IjoxfQ";
     input.role = yams::memory_sync::SyncRole::Reader;
-    input.mailboxUrl = "https://relay.example.com:8443/v1/mailbox?tenant=alpha";
 
     const auto built = yams::cli::buildPairingUri(input);
     REQUIRE(built.has_value());
     CHECK(built.value().starts_with("yams://sync.example.local:9721?"));
     CHECK(built.value().find("ring=team-memory") != std::string::npos);
     CHECK(built.value().find("role=reader") != std::string::npos);
-    CHECK(built.value().find("mbox=https%3A%2F%2Frelay.example.com") != std::string::npos);
 
     const auto parsed = yams::cli::parsePairingUri(built.value());
     REQUIRE(parsed.has_value());
@@ -288,7 +285,12 @@ TEST_CASE("buildPairingUri and parsePairingUri round-trip with mailbox and roles
     CHECK(parsed.value().writerPubKey == input.writerPubKey);
     CHECK(parsed.value().inviteToken == input.inviteToken);
     CHECK(parsed.value().role == yams::memory_sync::SyncRole::Reader);
-    CHECK(parsed.value().mailboxUrl == input.mailboxUrl);
+
+    // Legacy URIs carrying an optional mbox parameter still parse cleanly.
+    const auto legacyParsed =
+        yams::cli::parsePairingUri(built.value() + "&mbox=https%3A%2F%2Frelay.example.com%2Fmb");
+    REQUIRE(legacyParsed.has_value());
+    CHECK(legacyParsed.value().host == input.host);
 
     const auto connectUri = yams::cli::toDaemonConnectUri(parsed.value());
     REQUIRE(connectUri.has_value());
