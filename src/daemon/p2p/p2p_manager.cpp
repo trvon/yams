@@ -147,6 +147,9 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
                                                      const nlohmann::json& helloJson) {
     using Stage = detail::InboundSessionStage;
     const auto sessionDeadline = std::chrono::steady_clock::now() + options.sessionTimeout;
+    P2pQueryContext queryContext;
+    queryContext.deadline = sessionDeadline;
+    queryContext.isCancelled = options.isCancelled;
 
     PeerHandshakeConfig queryConfig;
     queryConfig.nodeId = options.nodeId;
@@ -171,10 +174,14 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
 
     for (std::size_t op = 0; op < kMaxP2pQueryOpsPerSession; ++op) {
         const auto now = std::chrono::steady_clock::now();
-        if (now >= sessionDeadline) {
+        const bool hostCancelled = options.isCancelled && options.isCancelled();
+        if (hostCancelled || now >= sessionDeadline) {
             frames.close();
             return {.stage = Stage::Query,
-                    .result = Error{ErrorCode::Timeout, "p2p query session timed out"}};
+                    .result =
+                        Error{hostCancelled ? ErrorCode::OperationCancelled : ErrorCode::Timeout,
+                              hostCancelled ? "p2p query session cancelled"
+                                            : "p2p query session timed out"}};
         }
         const auto remainingMs =
             std::chrono::duration_cast<std::chrono::milliseconds>(sessionDeadline - now);
@@ -196,7 +203,16 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
             return {.stage = Stage::Query,
                     .result = Error{ErrorCode::ValidationError, "p2p query frame must be object"}};
         }
-        const std::string type = req.value("type", std::string{});
+        std::string type;
+        if (const auto typeIt = req.find("type"); typeIt != req.end()) {
+            if (!typeIt->is_string()) {
+                frames.close();
+                return {.stage = Stage::Query,
+                        .result =
+                            Error{ErrorCode::ValidationError, "p2p query type must be a string"}};
+            }
+            type = typeIt->get<std::string>();
+        }
         if (type == "bye") {
             frames.close();
             return {.stage = Stage::Query, .result = {}};
@@ -310,7 +326,7 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
                 {"tags", std::move(tagsArr)},
                 {"search_type", std::move(searchType)},
             };
-            auto result = options.onRemoteSearch(sanitized);
+            auto result = options.onRemoteSearch(sanitized, queryContext);
             nlohmann::json response;
             if (!result) {
                 response = {{"type", "remote_search_result"},
@@ -328,7 +344,11 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
                     auto serializedLen =
                         response.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)
                             .size();
-                    bool truncated = response.value("truncated", false);
+                    bool truncated = false;
+                    if (const auto truncatedIt = response.find("truncated");
+                        truncatedIt != response.end() && truncatedIt->is_boolean()) {
+                        truncated = truncatedIt->get<bool>();
+                    }
                     while (serializedLen > kMaxP2pQueryResultBytes && !resultsArr.empty()) {
                         resultsArr.erase(resultsArr.end() - 1);
                         truncated = true;
@@ -395,11 +415,24 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
                 maxBytes = static_cast<std::size_t>(
                     std::min<std::uint64_t>(rawMax, kP2pMaxValuePayloadBytes));
             }
+            if (sessionPayloadBytes >= kMaxP2pQuerySessionBytes) {
+                if (auto written = writeQueryJson(frames,
+                                                  nlohmann::json{{"type", "remote_fetch_meta"},
+                                                                 {"ok", false},
+                                                                 {"error", "session_byte_limit"}},
+                                                  opTimeout);
+                    !written) {
+                    frames.close();
+                    return {.stage = Stage::Query, .result = written.error()};
+                }
+                continue;
+            }
+            maxBytes = std::min(maxBytes, kMaxP2pQuerySessionBytes - sessionPayloadBytes);
             nlohmann::json sanitized{
                 {"hash", hashIt->get_ref<const std::string&>()},
                 {"max_bytes", maxBytes},
             };
-            auto fetched = options.onRemoteFetch(sanitized);
+            auto fetched = options.onRemoteFetch(sanitized, queryContext);
             if (!fetched) {
                 if (auto written =
                         writeQueryJson(frames,
@@ -1074,6 +1107,7 @@ private:
                                           .timeout = options_.timeout,
                                           .sessionTimeout = options_.sessionTimeout,
                                           .canAdmitInbound = options_.canAdmitInbound,
+                                          .isCancelled = options_.isCancelled,
                                           .onRemoteSearch = options_.onRemoteSearch,
                                           .onRemoteFetch = options_.onRemoteFetch});
         // The outcome used to be discarded, so a rejected or failed inbound peer left no trace.

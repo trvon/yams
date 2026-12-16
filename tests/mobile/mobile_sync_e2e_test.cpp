@@ -659,7 +659,9 @@ TEST_CASE("P2P mode=query E2E: authenticated remote_search, remote_fetch SHA-256
 
     bool tamperNextFetch = false;
     auto onRemoteSearch =
-        [&desktopStorage](const nlohmann::json& req) -> yams::Result<nlohmann::json> {
+        [&desktopStorage](
+            const nlohmann::json& req,
+            const yams::daemon::p2p::P2pQueryContext& /*context*/) -> yams::Result<nlohmann::json> {
         const std::string query = req.value("query", std::string{});
         const int limit = static_cast<int>(req.value("limit", std::size_t{20}));
         auto res = desktopStorage.repo->search(query, limit, 0);
@@ -697,7 +699,9 @@ TEST_CASE("P2P mode=query E2E: authenticated remote_search, remote_fetch SHA-256
         };
     };
 
-    auto onRemoteFetch = [&desktopStorage, &tamperNextFetch](const nlohmann::json& req)
+    auto onRemoteFetch = [&desktopStorage,
+                          &tamperNextFetch](const nlohmann::json& req,
+                                            const yams::daemon::p2p::P2pQueryContext& /*context*/)
         -> yams::Result<std::pair<nlohmann::json, std::vector<std::byte>>> {
         const std::string hash = req.value("hash", std::string{});
         auto docRes = desktopStorage.repo->getDocumentByHash(hash);
@@ -1175,7 +1179,9 @@ TEST_CASE("P2P mode=query hardening: legacy hello_ack without mode, >400 KiB sea
             return false;
         };
 
-        auto onRemoteSearch = [&](const nlohmann::json& req) -> yams::Result<nlohmann::json> {
+        auto onRemoteSearch = [&](const nlohmann::json& req,
+                                  const yams::daemon::p2p::P2pQueryContext& /*context*/)
+            -> yams::Result<nlohmann::json> {
             const std::string query = req.value("query", std::string{});
             if (query == "__oversized__") {
                 // Emit ~600 KiB of results to verify runInboundQuerySession truncates <= 400 KiB.
@@ -1232,7 +1238,8 @@ TEST_CASE("P2P mode=query hardening: legacy hello_ack without mode, >400 KiB sea
             };
         };
 
-        auto onRemoteFetch = [&](const nlohmann::json& req)
+        auto onRemoteFetch = [&](const nlohmann::json& req,
+                                 const yams::daemon::p2p::P2pQueryContext& /*context*/)
             -> yams::Result<std::pair<nlohmann::json, std::vector<std::byte>>> {
             const std::string hash = req.value("hash", std::string{});
             auto docRes = desktopStorage.repo->getDocumentByHash(hash);

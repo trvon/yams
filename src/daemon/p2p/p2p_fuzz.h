@@ -138,9 +138,11 @@ struct InboundSessionOptions {
     std::chrono::milliseconds timeout{std::chrono::seconds(10)};
     std::chrono::milliseconds sessionTimeout{std::chrono::seconds(30)};
     P2pAdmissionCallback canAdmitInbound{};
-    std::function<Result<nlohmann::json>(const nlohmann::json& req)> onRemoteSearch{};
+    std::function<bool()> isCancelled{};
+    std::function<Result<nlohmann::json>(const nlohmann::json& req, const P2pQueryContext& context)>
+        onRemoteSearch{};
     std::function<Result<std::pair<nlohmann::json, std::vector<std::byte>>>(
-        const nlohmann::json& req)>
+        const nlohmann::json& req, const P2pQueryContext& context)>
         onRemoteFetch{};
 };
 

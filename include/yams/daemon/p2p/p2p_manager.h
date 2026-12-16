@@ -80,9 +80,10 @@ struct P2pManagerOptions {
     /// Null preserves single-corpus legacy behavior.
     std::shared_ptr<MultiCorpusRouter> multiCorpusRouter;
     /// Optional read-only remote query callbacks for `mode: "query"` inbound sessions.
-    std::function<Result<nlohmann::json>(const nlohmann::json& req)> onRemoteSearch{};
+    std::function<Result<nlohmann::json>(const nlohmann::json& req, const P2pQueryContext& context)>
+        onRemoteSearch{};
     std::function<Result<std::pair<nlohmann::json, std::vector<std::byte>>>(
-        const nlohmann::json& req)>
+        const nlohmann::json& req, const P2pQueryContext& context)>
         onRemoteFetch{};
 };
 

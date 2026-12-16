@@ -8,11 +8,13 @@
 #include <yams/daemon/p2p/p2p_transport.h>
 #include <yams/memory_sync/memory_sync.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -38,6 +40,30 @@ inline constexpr std::size_t kMaxP2pRemoteSearchTags = 32;
 [[nodiscard]] inline bool isValidP2pSessionMode(std::string_view mode) noexcept {
     return mode == "sync" || mode == "query";
 }
+
+/// Deadline and cancellation state propagated into read-only remote query handlers.
+struct P2pQueryContext {
+    std::chrono::steady_clock::time_point deadline{};
+    std::shared_ptr<const std::atomic<bool>> cancellationSignal{};
+    std::function<bool()> isCancelled{};
+
+    [[nodiscard]] bool cancelled() const noexcept {
+        if (cancellationSignal && cancellationSignal->load(std::memory_order_acquire)) {
+            return true;
+        }
+        if (isCancelled) {
+            try {
+                if (isCancelled()) {
+                    return true;
+                }
+            } catch (...) {
+                return true;
+            }
+        }
+        return deadline != std::chrono::steady_clock::time_point{} &&
+               std::chrono::steady_clock::now() >= deadline;
+    }
+};
 
 struct PeerTrustDecision {
     bool firstContactPinned{false};
