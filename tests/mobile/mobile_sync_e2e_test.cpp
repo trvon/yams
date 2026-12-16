@@ -7,6 +7,7 @@
 #include "../../src/mobile/mobile_sync.h"
 
 #include <yams/api/content_store_builder.h>
+#include <yams/api/mobile_bindings.h>
 #include <yams/config/config_migration.h>
 #include <yams/crypto/ed25519.h>
 #include <yams/crypto/encoding.h>
@@ -1385,4 +1386,392 @@ TEST_CASE("P2P mode=query hardening: legacy hello_ack without mode, >400 KiB sea
 
         responder.stop();
     }
+}
+
+namespace {
+
+class FailingTagMetadataRepository final : public yams::metadata::MetadataRepository {
+public:
+    using yams::metadata::MetadataRepository::MetadataRepository;
+
+    std::string failOnKey;
+
+    yams::Result<void> setMetadata(int64_t documentId, const std::string& key,
+                                   const yams::metadata::MetadataValue& value) override {
+        if (!failOnKey.empty() && key == failOnKey) {
+            return yams::Error{yams::ErrorCode::WriteError, "injected tag write failure"};
+        }
+        return yams::metadata::MetadataRepository::setMetadata(documentId, key, value);
+    }
+};
+
+} // namespace
+
+TEST_CASE("Mobile sync C ABI remote search/fetch, mixed-case tags, and existing-doc offline "
+          "save rollback",
+          "[mobile][sync][p2p][abi][offline]") {
+    TempDirGuard guard(makeUniqueTempDir("yams-mobile-audit-fixes"));
+    const auto& tempRoot = guard.path;
+
+    const std::string corpusId = "audit-corpus";
+    const std::uint64_t corpusEpoch = 1;
+    const std::string desktopNodeId = "desktop-audit-node";
+
+    // 1. Desktop storage with a mixed-case tagged document.
+    LocalStorageHarness desktopStorage(tempRoot / "desktop");
+    const std::string docBody = "mixed case beacon payload for c abi and offline rollback";
+    const auto desktopDoc = desktopStorage.insertNote("mixed.md", docBody);
+    REQUIRE(desktopStorage.repo
+                ->indexDocumentContent(desktopDoc.id, desktopDoc.fileName, docBody, "text/plain")
+                .has_value());
+    REQUIRE(desktopStorage.repo
+                ->setMetadata(desktopDoc.id, "tag:Mobile", yams::metadata::MetadataValue("Mobile"))
+                .has_value());
+    REQUIRE(desktopStorage.repo
+                ->setMetadata(desktopDoc.id, "tag:Review", yams::metadata::MetadataValue("Review"))
+                .has_value());
+
+    // Verify metadataAnyTags SQL matches mixed-case tags case-insensitively.
+    {
+        yams::metadata::DocumentQueryOptions opts;
+        opts.metadataAnyTags = {"mObIlE"};
+        auto res = desktopStorage.repo->queryDocuments(opts);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value().size() == 1U);
+        CHECK(res.value().front().sha256Hash == desktopDoc.sha256Hash);
+    }
+
+    auto desktopKpRes = yams::crypto::generateEd25519KeyPairPem();
+    REQUIRE(desktopKpRes.has_value());
+    const auto& desktopKp = desktopKpRes.value();
+
+    yams::memory_sync::WriterAuthConfig desktopAuthCfg;
+    desktopAuthCfg.required = true;
+    desktopAuthCfg.localWriterId = desktopNodeId;
+    desktopAuthCfg.localKeyId = "desktop-k1";
+    desktopAuthCfg.localPrivateKeyPem = desktopKp.privateKeyPem;
+    desktopAuthCfg.trustedKeys.push_back(yams::memory_sync::TrustedWriterKey{
+        .writerId = desktopNodeId,
+        .keyId = "desktop-k1",
+        .publicKeyPem = desktopKp.publicKeyPem,
+        .revoked = false,
+    });
+    auto desktopWriterAuth = yams::memory_sync::WriterAuthenticator::create(
+        std::move(desktopAuthCfg), corpusId, corpusEpoch);
+    REQUIRE(desktopWriterAuth.has_value());
+
+    const auto desktopOpStore = tempRoot / "desktop_ops";
+    std::filesystem::create_directories(desktopOpStore);
+    auto desktopBackend = std::make_unique<yams::storage::FilesystemBackend>();
+    yams::storage::BackendConfig desktopCfg;
+    desktopCfg.type = "filesystem";
+    desktopCfg.localPath = desktopOpStore;
+    REQUIRE(desktopBackend->initialize(desktopCfg).has_value());
+    yams::memory_sync::MemorySyncConfig desktopSyncCfg(desktopNodeId, 60'000, corpusId, corpusEpoch,
+                                                       {}, false, desktopWriterAuth.value(),
+                                                       "desktop-audit-gen");
+    desktopSyncCfg.exclusiveBackend = true;
+    yams::memory_sync::MemorySyncService desktopSync(std::move(desktopBackend),
+                                                     std::move(desktopSyncCfg), {}, false);
+    REQUIRE(desktopSync.syncFully().has_value());
+
+    const auto asciiLower = [](std::string_view value) {
+        std::string out(value);
+        std::ranges::transform(
+            out, out.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        return out;
+    };
+    const auto containsTagCi = [&](const std::vector<std::string>& tags, std::string_view needle) {
+        const std::string lowered = asciiLower(needle);
+        return std::ranges::any_of(tags,
+                                   [&](const std::string& t) { return asciiLower(t) == lowered; });
+    };
+
+    const std::vector<std::string> queryTags = {"MOBILE"};
+    auto onRemoteSearch =
+        [&](const nlohmann::json& req,
+            const yams::daemon::p2p::P2pQueryContext&) -> yams::Result<nlohmann::json> {
+        std::vector<std::string> filterTags;
+        if (const auto it = req.find("tags"); it != req.end() && it->is_array()) {
+            for (const auto& t : *it) {
+                if (t.is_string() && !t.get_ref<const std::string&>().empty()) {
+                    filterTags.push_back(t.get<std::string>());
+                }
+            }
+        }
+        auto tagsRes = desktopStorage.repo->batchGetDocumentTags(
+            std::span<const std::int64_t>(&desktopDoc.id, 1));
+        REQUIRE(tagsRes.has_value());
+        const auto docTags = tagsRes.value().at(desktopDoc.id);
+        nlohmann::json results = nlohmann::json::array();
+        const bool queryOk = std::ranges::any_of(
+            docTags, [&](const std::string& t) { return containsTagCi(queryTags, t); });
+        const bool filterOk =
+            filterTags.empty() || std::ranges::any_of(docTags, [&](const std::string& t) {
+                return containsTagCi(filterTags, t);
+            });
+        if (queryOk && filterOk) {
+            results.push_back(nlohmann::json{
+                {"hash", desktopDoc.sha256Hash},
+                {"title", desktopDoc.fileName},
+                {"path", desktopDoc.filePath},
+                {"mime_type", desktopDoc.mimeType},
+                {"size", static_cast<std::uint64_t>(desktopDoc.fileSize)},
+                {"score", 1.0},
+                {"snippet", docBody},
+                {"tags", nlohmann::json::array({"Mobile", "FailingTag"})},
+                {"modified_unix_sec", std::uint64_t{1700000000}},
+            });
+        }
+        return nlohmann::json{
+            {"type", "remote_search_result"},
+            {"ok", true},
+            {"query", req.value("query", std::string{})},
+            {"total", results.size()},
+            {"results", std::move(results)},
+        };
+    };
+    auto onRemoteFetch = [&](const nlohmann::json& req, const yams::daemon::p2p::P2pQueryContext&)
+        -> yams::Result<std::pair<nlohmann::json, std::vector<std::byte>>> {
+        const std::string hash = req.value("hash", std::string{});
+        if (hash != desktopDoc.sha256Hash) {
+            return yams::Error{yams::ErrorCode::NotFound, "not found"};
+        }
+        auto bytesRes = desktopStorage.store->retrieveBytes(hash);
+        if (!bytesRes) {
+            return bytesRes.error();
+        }
+        nlohmann::json meta{
+            {"type", "remote_fetch_meta"},
+            {"ok", true},
+            {"hash", desktopDoc.sha256Hash},
+            {"title", desktopDoc.fileName},
+            {"path", desktopDoc.filePath},
+            {"mime_type", desktopDoc.mimeType},
+            {"size", bytesRes.value().size()},
+            {"tags", nlohmann::json::array({"Mobile", "FailingTag"})},
+            {"modified_unix_sec", std::uint64_t{1700000000}},
+        };
+        return std::make_pair(std::move(meta), std::move(bytesRes.value()));
+    };
+
+    yams::daemon::p2p::P2pManagerOptions responderOpts{
+        .nodeId = desktopNodeId,
+        .corpusId = corpusId,
+        .corpusEpoch = corpusEpoch,
+        .privateKeyPem = desktopKp.privateKeyPem,
+        .databasePath = tempRoot / "desktop_p2p.db",
+        .listenHost = "127.0.0.1",
+        .listenPort = 0,
+        .allowFirstContact = false,
+        .timeout = std::chrono::seconds(10),
+        .sessionTimeout = std::chrono::seconds(30),
+        .roleMode = yams::daemon::p2p::P2pRoleMode::Hub,
+        .onRemoteSearch = std::move(onRemoteSearch),
+        .onRemoteFetch = std::move(onRemoteFetch),
+    };
+    auto responderRes =
+        yams::daemon::p2p::P2pManager::create(std::move(responderOpts), desktopSync);
+    REQUIRE(responderRes.has_value());
+    auto& responder = *responderRes.value();
+    REQUIRE(responder.start().has_value());
+
+    // 2. C ABI coverage for yams_mobile_sync_remote_search & yams_mobile_sync_remote_fetch.
+    {
+        const auto abiDir = tempRoot / "mobile_abi";
+        std::filesystem::create_directories(abiDir);
+        const std::string abiDirStr = abiDir.string();
+
+        yams_mobile_context_config cfg = yams_mobile_context_config_default();
+        cfg.working_directory = abiDirStr.c_str();
+        cfg.cache_directory = abiDirStr.c_str();
+        yams_mobile_context_t* ctx = nullptr;
+        REQUIRE(yams_mobile_context_create(&cfg, &ctx) == YAMS_MOBILE_STATUS_OK);
+        REQUIRE(ctx != nullptr);
+
+        // Reject null arguments cleanly.
+        yams_mobile_string_view outView{};
+        CHECK(yams_mobile_sync_remote_search(nullptr, "{}", &outView) ==
+              YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(yams_mobile_sync_remote_fetch(nullptr, "{}", &outView) ==
+              YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+
+        // Fetch local node identity via C ABI status and enroll it on the desktop responder.
+        yams_mobile_string_view statusView{};
+        REQUIRE(yams_mobile_sync_status(ctx, &statusView) == YAMS_MOBILE_STATUS_OK);
+        const auto statusJson =
+            nlohmann::json::parse(std::string(statusView.data, statusView.length));
+        yams_mobile_string_view_destroy(&statusView);
+        const std::string abiNodeId = statusJson.at("localNodeId").get<std::string>();
+        std::string abiPrivKeyPem;
+        {
+            std::ifstream in(abiDir / "sync_state.json");
+            if (!in.is_open()) {
+                in.open(abiDir / "sync" / "sync_state.json");
+            }
+            REQUIRE(in.is_open());
+            abiPrivKeyPem = nlohmann::json::parse(in).at("localPrivateKeyPem").get<std::string>();
+        }
+        const std::string abiSpkiPin =
+            yams::daemon::p2p::TlsIdentity::fromPrivateKeyPem(abiNodeId, abiPrivKeyPem)
+                .value()
+                .spkiPin();
+        REQUIRE(responder.enrollPeer(abiNodeId, abiSpkiPin).has_value());
+
+        const std::string liveUri =
+            buildSignedInviteUri("127.0.0.1", responder.boundPort(), corpusId, corpusEpoch,
+                                 desktopNodeId, desktopKp.privateKeyPem, desktopKp.publicKeyPem);
+        yams_mobile_string_view previewView{};
+        const std::string previewReq = nlohmann::json{{"uri", liveUri}, {"confirm", false}}.dump();
+        REQUIRE(yams_mobile_sync_accept_invite(ctx, previewReq.c_str(), &previewView) ==
+                YAMS_MOBILE_STATUS_OK);
+        const auto previewJson =
+            nlohmann::json::parse(std::string(previewView.data, previewView.length));
+        yams_mobile_string_view_destroy(&previewView);
+        const std::string sas = previewJson.at("sasCode").get<std::string>();
+
+        yams_mobile_string_view enrollView{};
+        const std::string enrollReq =
+            nlohmann::json{{"uri", liveUri}, {"confirm", true}, {"confirmedSas", sas}}.dump();
+        REQUIRE(yams_mobile_sync_accept_invite(ctx, enrollReq.c_str(), &enrollView) ==
+                YAMS_MOBILE_STATUS_OK);
+        yams_mobile_string_view_destroy(&enrollView);
+
+        // C ABI remote search with mixed-case tag filter ("rEvIeW" matches "Review").
+        yams_mobile_string_view searchView{};
+        const std::string searchReq =
+            nlohmann::json{{"query", "beacon"}, {"tags", nlohmann::json::array({"rEvIeW"})}}.dump();
+        REQUIRE(yams_mobile_sync_remote_search(ctx, searchReq.c_str(), &searchView) ==
+                YAMS_MOBILE_STATUS_OK);
+        const auto searchJson =
+            nlohmann::json::parse(std::string(searchView.data, searchView.length));
+        yams_mobile_string_view_destroy(&searchView);
+        REQUIRE(searchJson.at("results").size() == 1U);
+        CHECK(searchJson.at("results")[0].at("hash") == desktopDoc.sha256Hash);
+
+        // C ABI remote fetch.
+        yams_mobile_string_view fetchView{};
+        const std::string fetchReq =
+            nlohmann::json{{"hash", desktopDoc.sha256Hash}, {"saveOffline", false}}.dump();
+        REQUIRE(yams_mobile_sync_remote_fetch(ctx, fetchReq.c_str(), &fetchView) ==
+                YAMS_MOBILE_STATUS_OK);
+        const auto fetchJson = nlohmann::json::parse(std::string(fetchView.data, fetchView.length));
+        yams_mobile_string_view_destroy(&fetchView);
+        CHECK(fetchJson.at("hash") == desktopDoc.sha256Hash);
+        CHECK(fetchJson.at("text") == docBody);
+        CHECK(fetchJson.at("savedOffline") == false);
+
+        yams_mobile_context_destroy(ctx);
+    }
+
+    // 3. Existing-document offline save rollback & duplicate-content refcount hygiene.
+    {
+        const auto mobileDir = tempRoot / "mobile_rollback";
+        std::filesystem::create_directories(mobileDir);
+        auto pool =
+            std::make_shared<yams::metadata::ConnectionPool>((mobileDir / "yams.db").string());
+        REQUIRE(pool->initialize().has_value());
+        {
+            auto initRes =
+                pool->withConnection([](yams::metadata::Database& db) -> yams::Result<void> {
+                    yams::metadata::MigrationManager mm(db);
+                    if (auto r = mm.initialize(); !r) {
+                        return r.error();
+                    }
+                    mm.registerMigrations(
+                        yams::metadata::YamsMetadataMigrations::getAllMigrations());
+                    return mm.migrate();
+                });
+            REQUIRE(initRes.has_value());
+        }
+        auto failingRepo = std::make_shared<FailingTagMetadataRepository>(*pool);
+        auto storeRes = yams::api::ContentStoreBuilder::createDefault(mobileDir / "storage");
+        REQUIRE(storeRes.has_value());
+        std::shared_ptr<yams::api::IContentStore> mobileStore(std::move(storeRes).value());
+
+        // Pre-populate an existing document with identical hash and an existing tag.
+        const auto bodyBytes = std::as_bytes(std::span<const char>(docBody.data(), docBody.size()));
+        REQUIRE(mobileStore->storeBytes(bodyBytes).has_value());
+        yams::metadata::DocumentInfo existingDoc;
+        existingDoc.filePath = "/local/existing.md";
+        existingDoc.fileName = "existing.md";
+        existingDoc.fileExtension = ".md";
+        existingDoc.fileSize = static_cast<std::int64_t>(docBody.size());
+        existingDoc.sha256Hash = desktopDoc.sha256Hash;
+        existingDoc.mimeType = "text/markdown";
+        const auto nowSec =
+            std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+        existingDoc.createdTime = nowSec;
+        existingDoc.modifiedTime = nowSec;
+        existingDoc.indexedTime = nowSec;
+        yams::metadata::populatePathDerivedFields(existingDoc);
+        auto inserted = failingRepo->insertDocument(existingDoc);
+        REQUIRE(inserted.has_value());
+        const std::int64_t existingDocId = inserted.value();
+        REQUIRE(
+            failingRepo
+                ->setMetadata(existingDocId, "tag:KeepMe", yams::metadata::MetadataValue("KeepMe"))
+                .has_value());
+
+        yams::mobile::sync::MobileSyncStore mobileSync(mobileDir / "sync", mobileStore,
+                                                       failingRepo);
+        auto statusRes = mobileSync.statusJson();
+        REQUIRE(statusRes.has_value());
+        const auto statusJson = nlohmann::json::parse(statusRes.value());
+        const std::string mNodeId = statusJson.at("localNodeId").get<std::string>();
+        std::string mPrivKeyPem;
+        {
+            std::ifstream in(mobileDir / "sync" / "sync_state.json");
+            REQUIRE(in.is_open());
+            mPrivKeyPem = nlohmann::json::parse(in).at("localPrivateKeyPem").get<std::string>();
+        }
+        const std::string mSpkiPin =
+            yams::daemon::p2p::TlsIdentity::fromPrivateKeyPem(mNodeId, mPrivKeyPem)
+                .value()
+                .spkiPin();
+        REQUIRE(responder.enrollPeer(mNodeId, mSpkiPin).has_value());
+
+        const std::string liveUri =
+            buildSignedInviteUri("127.0.0.1", responder.boundPort(), corpusId, corpusEpoch,
+                                 desktopNodeId, desktopKp.privateKeyPem, desktopKp.publicKeyPem);
+        auto prevRes = mobileSync.acceptInviteJson(
+            nlohmann::json{{"uri", liveUri}, {"confirm", false}}.dump());
+        REQUIRE(prevRes.has_value());
+        const auto sas = nlohmann::json::parse(prevRes.value()).at("sasCode").get<std::string>();
+        REQUIRE(mobileSync
+                    .acceptInviteJson(
+                        nlohmann::json{{"uri", liveUri}, {"confirm", true}, {"confirmedSas", sas}}
+                            .dump())
+                    .has_value());
+
+        // Inject failure on the second tag ("tag:FailingTag"): offline save must fail,
+        // keep the existing document intact, NOT delete it, and roll back "tag:Mobile".
+        failingRepo->failOnKey = "tag:FailingTag";
+        auto failedSave = mobileSync.remoteFetchJson(
+            nlohmann::json{{"hash", desktopDoc.sha256Hash}, {"saveOffline", true}}.dump());
+        CHECK_FALSE(failedSave.has_value());
+
+        auto stillThere = failingRepo->getDocumentByHash(desktopDoc.sha256Hash);
+        REQUIRE(stillThere.has_value());
+        REQUIRE(stillThere.value().has_value());
+        CHECK(stillThere.value()->id == existingDocId);
+
+        auto keepTag = failingRepo->getMetadata(existingDocId, "tag:KeepMe");
+        REQUIRE(keepTag.has_value());
+        CHECK(keepTag.value().has_value());
+        auto rolledBackTag = failingRepo->getMetadata(existingDocId, "tag:Mobile");
+        REQUIRE(rolledBackTag.has_value());
+        CHECK_FALSE(rolledBackTag.value().has_value());
+
+        // Content blob was NOT refcount-leaked: a single remove() cleanly deletes it.
+        auto existsBefore = mobileStore->exists(desktopDoc.sha256Hash);
+        REQUIRE(existsBefore.has_value());
+        CHECK(existsBefore.value());
+        REQUIRE(mobileStore->remove(desktopDoc.sha256Hash).has_value());
+        auto existsAfter = mobileStore->exists(desktopDoc.sha256Hash);
+        REQUIRE(existsAfter.has_value());
+        CHECK_FALSE(existsAfter.value());
+    }
+
+    responder.stop();
 }

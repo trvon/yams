@@ -979,6 +979,7 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
     const bool selectivePublish = config_.memorySync.publishTagsConfigured || !publishTags.empty();
     std::string publishTagsSig;
     if (selectivePublish) {
+        publishTagsSig = "selective:";
         std::vector<std::string> sortedTags = publishTags;
         std::ranges::sort(sortedTags);
         for (const auto& tag : sortedTags) {

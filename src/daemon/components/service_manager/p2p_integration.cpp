@@ -2,6 +2,7 @@
 #include <yams/daemon/components/ServiceManager.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -621,8 +622,17 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
         return tags;
     };
 
-    const auto containsTag = [](const std::vector<std::string>& tags, const std::string& tag) {
-        return std::ranges::find(tags, tag) != tags.end();
+    const auto asciiLower = [](std::string_view value) {
+        std::string out(value);
+        std::ranges::transform(
+            out, out.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        return out;
+    };
+    const auto containsTag = [asciiLower](const std::vector<std::string>& tags,
+                                          std::string_view tag) {
+        const std::string needle = asciiLower(tag);
+        return std::ranges::any_of(
+            tags, [&](const std::string& candidate) { return asciiLower(candidate) == needle; });
     };
     auto matchesAnyTag = [containsTag](const std::vector<std::string>& docTags,
                                        const std::vector<std::string>& allowedTags) -> bool {
@@ -633,12 +643,10 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
             docTags, [&](const std::string& tag) { return containsTag(allowedTags, tag); });
     };
     auto visibleTags = [containsTag](const std::vector<std::string>& docTags,
-                                     const std::vector<std::string>& queryTags,
-                                     const std::vector<std::string>& publishTags) {
+                                     const std::vector<std::string>& queryTags) {
         std::vector<std::string> out;
         for (const auto& tag : docTags) {
-            if ((containsTag(queryTags, tag) || containsTag(publishTags, tag)) &&
-                std::ranges::find(out, tag) == out.end()) {
+            if ((queryTags.empty() || containsTag(queryTags, tag)) && !containsTag(out, tag)) {
                 out.push_back(tag);
             }
         }
@@ -646,12 +654,11 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
     };
 
     const std::vector<std::string> queryTags = policy.queryTags;
-    const std::vector<std::string> publishTags = policy.publishTags;
 
     auto onRemoteSearch =
-        [this, extractDocumentTags, matchesAnyTag, visibleTags, truncateUtf8, queryTags,
-         publishTags](const nlohmann::json& req,
-                      const p2p::P2pQueryContext& context) -> Result<nlohmann::json> {
+        [this, extractDocumentTags, matchesAnyTag, visibleTags, truncateUtf8,
+         queryTags](const nlohmann::json& req,
+                    const p2p::P2pQueryContext& context) -> Result<nlohmann::json> {
         if (context.cancelled()) {
             return Error{ErrorCode::OperationCancelled, "remote search deadline exceeded"};
         }
@@ -675,16 +682,18 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
         bool truncated = false;
 
         auto appendResult = [&](const metadata::SearchResult& hit) -> bool {
+            if (context.cancelled()) {
+                return false;
+            }
             if (resultsArr.size() >= limit) {
                 return false;
             }
             const auto docTags = extractDocumentTags(repo, hit.document.id);
-            if (!matchesAnyTag(docTags, queryTags) ||
-                (!publishTags.empty() && !matchesAnyTag(docTags, publishTags)) ||
+            if ((!queryTags.empty() && !matchesAnyTag(docTags, queryTags)) ||
                 (!filterTags.empty() && !matchesAnyTag(docTags, filterTags))) {
                 return true;
             }
-            const auto responseTags = visibleTags(docTags, queryTags, publishTags);
+            const auto responseTags = visibleTags(docTags, queryTags);
             const auto modifiedSec = static_cast<std::uint64_t>(
                 std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::seconds>(
                                               hit.document.modifiedTime.time_since_epoch())
@@ -783,8 +792,7 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
     };
 
     auto onRemoteFetch = [this, extractDocumentTags, matchesAnyTag, visibleTags, truncateUtf8,
-                          queryTags, publishTags](const nlohmann::json& req,
-                                                  const p2p::P2pQueryContext& context)
+                          queryTags](const nlohmann::json& req, const p2p::P2pQueryContext& context)
         -> Result<std::pair<nlohmann::json, std::vector<std::byte>>> {
         if (context.cancelled()) {
             return Error{ErrorCode::OperationCancelled, "remote fetch deadline exceeded"};
@@ -806,8 +814,7 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
         }
         const auto& doc = *docRes.value();
         const auto docTags = extractDocumentTags(repo, doc.id);
-        if (!matchesAnyTag(docTags, queryTags) ||
-            (!publishTags.empty() && !matchesAnyTag(docTags, publishTags))) {
+        if (!queryTags.empty() && !matchesAnyTag(docTags, queryTags)) {
             return Error{ErrorCode::Unauthorized, "document is outside allowed query_tags scope"};
         }
         if (doc.fileSize > 0 && static_cast<std::uint64_t>(doc.fileSize) > maxBytes) {
@@ -831,7 +838,7 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
         const std::string title =
             truncateUtf8(!doc.fileName.empty() ? doc.fileName : doc.filePath, 256U);
         const std::string boundedPath = truncateUtf8(doc.filePath, 512U);
-        const auto responseTags = visibleTags(docTags, queryTags, publishTags);
+        const auto responseTags = visibleTags(docTags, queryTags);
         nlohmann::json meta{
             {"type", "remote_fetch_meta"},
             {"ok", true},
@@ -846,6 +853,7 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
         return std::make_pair(std::move(meta), std::move(bytesRes.value()));
     };
 
+    p2pCancelSignal_->store(false, std::memory_order_release);
     p2p::P2pManagerOptions managerOptions{
         .nodeId = policy.nodeId,
         .corpusId = policy.corpusId,
@@ -860,12 +868,16 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
         .timeout = std::chrono::seconds(10),
         .canAdmitWork = p2p::makeDaemonOutboundAdmission(),
         .canAdmitInbound = p2p::makeDaemonInboundAdmission(),
+        .isCancelled = [signal = p2pCancelSignal_]() -> bool {
+            return signal && signal->load(std::memory_order_acquire);
+        },
+        .cancellationSignal = p2pCancelSignal_,
+        // Empty query_tags searches the full corpus for operator-pinned peers; non-empty
+        // query_tags restricts remote search/fetch to those tags (publish_tags scopes
+        // automatic replication only).
+        .onRemoteSearch = std::move(onRemoteSearch),
+        .onRemoteFetch = std::move(onRemoteFetch),
     };
-    // Fail closed: query handlers are only exposed when an explicit query tag scope is configured.
-    if (!queryTags.empty()) {
-        managerOptions.onRemoteSearch = std::move(onRemoteSearch);
-        managerOptions.onRemoteFetch = std::move(onRemoteFetch);
-    }
     auto manager = p2p::P2pManager::create(std::move(managerOptions), *memorySync_);
     if (!manager) {
         return manager.error();
@@ -983,6 +995,9 @@ void ServiceManager::startDirectP2pRecovery(std::filesystem::path dataDir) {
 }
 
 void ServiceManager::stopDirectP2pRecovery() noexcept {
+    if (p2pCancelSignal_) {
+        p2pCancelSignal_->store(true, std::memory_order_release);
+    }
     {
         std::lock_guard lock(p2pRecoveryMutex_);
         p2pRecoveryStop_ = true;

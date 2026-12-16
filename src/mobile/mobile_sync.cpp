@@ -465,8 +465,9 @@ buildWriterAuthenticator(const PersistedSyncState& state, const std::string& cor
 Result<std::shared_ptr<yams::memory_sync::RuntimeTrustStore>>
 buildRuntimeTrustStore(const PersistedSyncState& state) {
     auto store = std::make_shared<yams::memory_sync::RuntimeTrustStore>();
-    if (auto enrolled = store->enrollPeer(state.localNodeId, state.localPublicKeyPem,
-                                          yams::memory_sync::SyncRole::Writer);
+    const auto localRole = yams::memory_sync::parseSyncRole(state.localRole)
+                               .value_or(yams::memory_sync::SyncRole::Reader);
+    if (auto enrolled = store->enrollPeer(state.localNodeId, state.localPublicKeyPem, localRole);
         !enrolled) {
         return enrolled.error();
     }
@@ -474,10 +475,11 @@ buildRuntimeTrustStore(const PersistedSyncState& state) {
         if (peer.publicKeyPem.empty()) {
             continue;
         }
-        // Enrolled inviter/hub peers are authorized corpus writers; counter-bounded revocations
-        // are enforced via revokePeer below.
-        if (auto enrolled = store->enrollPeer(peer.nodeId, peer.publicKeyPem,
-                                              yams::memory_sync::SyncRole::Writer);
+        // Preserve each enrolled peer's persisted role (reader vs writer), failing closed to
+        // Reader on unrecognized values; counter-bounded revocations are enforced below.
+        const auto peerRole = yams::memory_sync::parseSyncRole(peer.role).value_or(
+            yams::memory_sync::SyncRole::Reader);
+        if (auto enrolled = store->enrollPeer(peer.nodeId, peer.publicKeyPem, peerRole);
             !enrolled) {
             return enrolled.error();
         }
@@ -795,69 +797,108 @@ Result<yams::daemon::p2p::P2pConnection> connectQuerySession(const PersistedSync
     return conn;
 }
 
+bool hasForeignCorpusProvenance(
+    const std::unordered_map<std::string, metadata::MetadataValue>& meta,
+    std::string_view targetCorpusId) {
+    if (targetCorpusId.empty()) {
+        return false;
+    }
+    for (const char* key : {"sync:corpus_id", "corpus_id", "source_corpus"}) {
+        const auto it = meta.find(key);
+        if (it == meta.end()) {
+            continue;
+        }
+        const std::string& provenance = it->second.asString();
+        if (!provenance.empty() && provenance != targetCorpusId) {
+            return true;
+        }
+    }
+    return false;
+}
+
 Result<std::size_t> publishLocalDocumentsToService(api::IContentStore& contentStore,
                                                    metadata::MetadataRepository& metadataRepo,
-                                                   memory_sync::MemorySyncService& syncService) {
-    metadata::DocumentQueryOptions queryOpts;
-    queryOpts.limit = static_cast<int>(kMaxOutboundPublishDocsPerCycle);
-    auto docsRes = metadataRepo.queryDocuments(queryOpts);
-    if (!docsRes) {
-        return docsRes.error();
-    }
-
+                                                   memory_sync::MemorySyncService& syncService,
+                                                   std::string_view targetCorpusId) {
     memory_sync::ContentBlobSyncAdapter contentAdapter{contentStore, syncService};
     metadata::MetadataSyncAdapter metadataAdapter{metadataRepo, syncService};
     const std::uint64_t publishLimit = syncService.maxPublishValueBytes();
 
     std::size_t publishedDocs = 0;
-    for (const auto& doc : docsRes.value()) {
-        if (!memory_sync::isSha256Digest(doc.sha256Hash)) {
-            continue;
+    std::int64_t lastDocId = 0;
+    while (true) {
+        metadata::DocumentQueryOptions queryOpts;
+        queryOpts.idGreaterThan = lastDocId;
+        queryOpts.orderByIdAsc = true;
+        queryOpts.limit = static_cast<int>(kMaxOutboundPublishDocsPerCycle);
+        auto docsRes = metadataRepo.queryDocuments(queryOpts);
+        if (!docsRes) {
+            return docsRes.error();
         }
-        if (doc.fileSize > 0 && static_cast<std::uint64_t>(doc.fileSize) > publishLimit) {
-            continue;
+        if (docsRes.value().empty()) {
+            break;
         }
 
-        const std::string docKey = "document/" + doc.sha256Hash;
-        const bool alreadyPublished = syncService.readCommitted(docKey).has_value();
-
-        auto blobRes = contentAdapter.publishExisting(doc.sha256Hash);
-        if (!blobRes) {
-            // Skip missing/corrupt individual blobs rather than aborting the whole sync pass.
-            if (blobRes.error().code == ErrorCode::NotFound ||
-                blobRes.error().code == ErrorCode::ChunkNotFound ||
-                blobRes.error().code == ErrorCode::HashMismatch ||
-                blobRes.error().code == ErrorCode::InvalidData ||
-                blobRes.error().code == ErrorCode::InvalidArgument) {
+        for (const auto& doc : docsRes.value()) {
+            if (doc.id > lastDocId) {
+                lastDocId = doc.id;
+            }
+            if (!memory_sync::isSha256Digest(doc.sha256Hash)) {
                 continue;
             }
-            return blobRes.error();
-        }
-
-        auto metaRes = metadataRepo.getAllMetadata(doc.id);
-        if (!metaRes) {
-            return metaRes.error();
-        }
-        std::vector<std::pair<std::string, metadata::MetadataValue>> tags;
-        tags.reserve(metaRes.value().size());
-        for (const auto& [k, v] : metaRes.value()) {
-            tags.emplace_back(k, v);
-        }
-
-        if (metadata::MetadataSyncAdapter::serializedRecordBytes(doc, tags) > publishLimit) {
-            continue;
-        }
-        auto docPub = metadataAdapter.publish(doc, tags);
-        if (!docPub) {
-            if (docPub.error().code == ErrorCode::InvalidArgument ||
-                docPub.error().code == ErrorCode::InvalidData) {
+            if (doc.fileSize > 0 && static_cast<std::uint64_t>(doc.fileSize) > publishLimit) {
                 continue;
             }
-            return docPub.error();
+
+            auto metaRes = metadataRepo.getAllMetadata(doc.id);
+            if (!metaRes) {
+                return metaRes.error();
+            }
+            if (hasForeignCorpusProvenance(metaRes.value(), targetCorpusId)) {
+                continue;
+            }
+
+            const std::string docKey = "document/" + doc.sha256Hash;
+            const bool alreadyPublished = syncService.readCommitted(docKey).has_value();
+
+            auto blobRes = contentAdapter.publishExisting(doc.sha256Hash);
+            if (!blobRes) {
+                // Skip missing/corrupt individual blobs rather than aborting the whole sync pass.
+                if (blobRes.error().code == ErrorCode::NotFound ||
+                    blobRes.error().code == ErrorCode::ChunkNotFound ||
+                    blobRes.error().code == ErrorCode::HashMismatch ||
+                    blobRes.error().code == ErrorCode::InvalidData ||
+                    blobRes.error().code == ErrorCode::InvalidArgument) {
+                    continue;
+                }
+                return blobRes.error();
+            }
+
+            std::vector<std::pair<std::string, metadata::MetadataValue>> tags;
+            tags.reserve(metaRes.value().size());
+            for (const auto& [k, v] : metaRes.value()) {
+                tags.emplace_back(k, v);
+            }
+
+            if (metadata::MetadataSyncAdapter::serializedRecordBytes(doc, tags) > publishLimit) {
+                continue;
+            }
+            auto docPub = metadataAdapter.publish(doc, tags);
+            if (!docPub) {
+                if (docPub.error().code == ErrorCode::InvalidArgument ||
+                    docPub.error().code == ErrorCode::InvalidData) {
+                    continue;
+                }
+                return docPub.error();
+            }
+
+            if (!alreadyPublished || blobRes.value()) {
+                ++publishedDocs;
+            }
         }
 
-        if (!alreadyPublished || blobRes.value()) {
-            ++publishedDocs;
+        if (docsRes.value().size() < kMaxOutboundPublishDocsPerCycle) {
+            break;
         }
     }
     return publishedDocs;
@@ -865,7 +906,8 @@ Result<std::size_t> publishLocalDocumentsToService(api::IContentStore& contentSt
 
 Result<std::size_t> materializeServiceToLocal(api::IContentStore& contentStore,
                                               metadata::MetadataRepository& metadataRepo,
-                                              memory_sync::MemorySyncService& syncService) {
+                                              memory_sync::MemorySyncService& syncService,
+                                              std::string_view sourceCorpusId) {
     // Quarantine boundary: MemorySyncLoop excludes records from quarantined, revoked, or
     // unauthorized writers before they ever enter the committed winner snapshot (`AdapterView`).
     // Both adapters below only read committed winners, so quarantined writers' records are never
@@ -882,10 +924,20 @@ Result<std::size_t> materializeServiceToLocal(api::IContentStore& contentStore,
     auto contentExistsCb = [&contentStore](std::string_view hash) -> Result<bool> {
         return contentStore.exists(std::string(hash));
     };
-    auto postIngestCb = [&contentStore, &metadataRepo](const metadata::DocumentInfo& doc) {
+    const std::string provenanceCorpus(sourceCorpusId);
+    auto postIngestCb = [&contentStore, &metadataRepo,
+                         provenanceCorpus](const metadata::DocumentInfo& doc) {
         auto storedDoc = metadataRepo.getDocumentByHash(doc.sha256Hash);
         if (!storedDoc || !storedDoc.value().has_value()) {
             return;
+        }
+        if (!provenanceCorpus.empty()) {
+            auto existingProvenance =
+                metadataRepo.getMetadata(storedDoc.value()->id, "sync:corpus_id");
+            if (existingProvenance && !existingProvenance.value().has_value()) {
+                (void)metadataRepo.setMetadata(storedDoc.value()->id, "sync:corpus_id",
+                                               metadata::MetadataValue(provenanceCorpus));
+            }
         }
         auto bytesRes = contentStore.retrieveBytes(doc.sha256Hash);
         if (!bytesRes || !isTextLikeForFts(doc.mimeType, bytesRes.value())) {
@@ -1629,8 +1681,8 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
                                                                 std::move(syncCfg), {}, false);
                     pubSvc.setRuntimeTrust(trustStore, localRole);
                     if (auto rec = pubSvc.syncFully(); rec) {
-                        if (auto pubRes = publishLocalDocumentsToService(*contentStore,
-                                                                         *metadataRepo, pubSvc);
+                        if (auto pubRes = publishLocalDocumentsToService(
+                                *contentStore, *metadataRepo, pubSvc, target.corpusId);
                             pubRes) {
                             mbPublishedDocs += pubRes.value();
                         }
@@ -1725,8 +1777,8 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
                                                                 std::move(syncCfg), {}, false);
                     matSvc.setRuntimeTrust(trustStore, localRole);
                     if (auto rec = matSvc.syncFully(); rec) {
-                        auto matRes =
-                            materializeServiceToLocal(*contentStore, *metadataRepo, matSvc);
+                        auto matRes = materializeServiceToLocal(*contentStore, *metadataRepo,
+                                                                matSvc, target.corpusId);
                         if (matRes) {
                             mbAppliedDocs += matRes.value();
                         } else {
@@ -1847,8 +1899,8 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
         // Outbound publish pass: push local mobile documents into the sync op-store before
         // connecting to peers so mobile-created notes replicate outbound.
         if (contentStore && metadataRepo && localRole == yams::memory_sync::SyncRole::Writer) {
-            auto pubRes =
-                publishLocalDocumentsToService(*contentStore, *metadataRepo, client.syncService());
+            auto pubRes = publishLocalDocumentsToService(*contentStore, *metadataRepo,
+                                                         client.syncService(), groupCorpusId);
             if (pubRes) {
                 publishedDocs += pubRes.value();
             } else {
@@ -1884,8 +1936,8 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
         // Inbound materialization pass: apply pulled blobs + document metadata into local
         // ContentStore and MetadataRepository so synced documents are immediately queryable.
         if (groupConnected > 0 && contentStore && metadataRepo) {
-            auto matRes =
-                materializeServiceToLocal(*contentStore, *metadataRepo, client.syncService());
+            auto matRes = materializeServiceToLocal(*contentStore, *metadataRepo,
+                                                    client.syncService(), groupCorpusId);
             if (matRes) {
                 appliedDocs += matRes.value();
             } else {
@@ -2376,12 +2428,12 @@ Result<std::string> MobileSyncStore::remoteFetchJson(std::string_view requestJso
         }
         const bool newDocument = !existingDoc.value().has_value();
         bool storedContentNow = false;
-        if (newDocument || !contentExists.value()) {
+        if (!contentExists.value()) {
             auto storeRes = contentStore->storeBytes(std::span<const std::byte>(payload));
             if (!storeRes) {
                 return storeRes.error();
             }
-            storedContentNow = !contentExists.value();
+            storedContentNow = true;
         }
         std::int64_t docId = newDocument ? 0 : existingDoc.value()->id;
         const std::string candidateName = !title.empty() ? title : path;
@@ -2414,22 +2466,57 @@ Result<std::string> MobileSyncStore::remoteFetchJson(std::string_view requestJso
             }
             docId = inserted.value();
         }
-        const auto rollbackNewDocument = [&]() {
-            if (newDocument && docId > 0) {
-                (void)metadataRepo->deleteDocument(docId);
+        std::vector<std::pair<std::string, std::optional<metadata::MetadataValue>>>
+            priorMetadataForRollback;
+        const auto rollbackOfflineSave = [&]() {
+            if (newDocument) {
+                if (docId > 0) {
+                    (void)metadataRepo->deleteDocument(docId);
+                }
+            } else if (docId > 0) {
+                for (auto it = priorMetadataForRollback.rbegin();
+                     it != priorMetadataForRollback.rend(); ++it) {
+                    if (it->second.has_value()) {
+                        (void)metadataRepo->setMetadata(docId, it->first, *it->second);
+                    } else {
+                        (void)metadataRepo->removeMetadata(docId, it->first);
+                    }
+                }
             }
             if (storedContentNow) {
                 (void)contentStore->remove(requestedHash);
             }
         };
+        if (newDocument && !peer.corpusId.empty()) {
+            auto provRes = metadataRepo->setMetadata(docId, "sync:corpus_id",
+                                                     metadata::MetadataValue(peer.corpusId));
+            if (!provRes) {
+                spdlog::error(
+                    "[mobile_sync] failed to persist corpus provenance for offline doc {}: {}",
+                    requestedHash, provRes.error().message);
+                rollbackOfflineSave();
+                return provRes.error();
+            }
+        }
         for (const auto& tagEntry : tagsArr) {
             const auto& tag = tagEntry.get_ref<const std::string&>();
-            auto tagRes =
-                metadataRepo->setMetadata(docId, "tag:" + tag, metadata::MetadataValue(tag));
+            const std::string metaKey = "tag:" + tag;
+            if (!newDocument) {
+                auto prevRes = metadataRepo->getMetadata(docId, metaKey);
+                if (!prevRes) {
+                    spdlog::error(
+                        "[mobile_sync] failed to read prior tag '{}' for offline doc {}: {}", tag,
+                        requestedHash, prevRes.error().message);
+                    rollbackOfflineSave();
+                    return prevRes.error();
+                }
+                priorMetadataForRollback.emplace_back(metaKey, std::move(prevRes).value());
+            }
+            auto tagRes = metadataRepo->setMetadata(docId, metaKey, metadata::MetadataValue(tag));
             if (!tagRes) {
                 spdlog::error("[mobile_sync] failed to persist tag '{}' for offline doc {}: {}",
                               tag, requestedHash, tagRes.error().message);
-                rollbackNewDocument();
+                rollbackOfflineSave();
                 return tagRes.error();
             }
         }
@@ -2439,7 +2526,7 @@ Result<std::string> MobileSyncStore::remoteFetchJson(std::string_view requestJso
             if (!ftsRes) {
                 spdlog::error("[mobile_sync] failed to FTS-index offline doc {}: {}", requestedHash,
                               ftsRes.error().message);
-                rollbackNewDocument();
+                rollbackOfflineSave();
                 return ftsRes.error();
             }
         }

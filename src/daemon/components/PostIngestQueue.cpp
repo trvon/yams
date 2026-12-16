@@ -341,8 +341,10 @@ void PostIngestQueue::signalWake(Stage stage) {
     }
     try {
         boost::asio::post(timer->get_executor(), [timer = std::move(timer)]() {
-            boost::system::error_code ec;
-            timer->cancel(ec);
+            try {
+                timer->cancel();
+            } catch (...) {
+            }
         });
     } catch (...) {
     }
@@ -360,8 +362,10 @@ void PostIngestQueue::signalAllWakes() {
         }
         try {
             boost::asio::post(timer->get_executor(), [timer = std::move(timer)]() {
-                boost::system::error_code ec;
-                timer->cancel(ec);
+                try {
+                    timer->cancel();
+                } catch (...) {
+                }
             });
         } catch (...) {
         }

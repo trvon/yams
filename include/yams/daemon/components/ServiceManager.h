@@ -1130,6 +1130,7 @@ private:
     std::mutex p2pRecoveryMutex_;
     std::condition_variable p2pRecoveryCv_;
     bool p2pRecoveryStop_{false}; // guarded by p2pRecoveryMutex_
+    std::shared_ptr<std::atomic<bool>> p2pCancelSignal_{std::make_shared<std::atomic<bool>>(false)};
     mutable std::mutex memorySyncDeleteOutboxMutex_;
     mutable std::mutex memorySyncDeleteOutboxObserverMutex_;
     std::function<void(std::string_view)> memorySyncDeleteOutboxObserver_;

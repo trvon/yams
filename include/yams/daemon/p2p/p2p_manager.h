@@ -76,6 +76,9 @@ struct P2pManagerOptions {
     P2pAdmissionCallback canAdmitInbound{};
     /// Optional cancellation check invoked before opening any outbound socket.
     std::function<bool()> isCancelled{};
+    /// Optional atomic cancellation signal propagated into inbound query contexts
+    /// (for example SearchExecutionContext::cancellationSignal).
+    std::shared_ptr<const std::atomic<bool>> cancellationSignal{};
     /// Optional multi-corpus router for per-ring routing, role gating, and tombstone policy.
     /// Null preserves single-corpus legacy behavior.
     std::shared_ptr<MultiCorpusRouter> multiCorpusRouter;
