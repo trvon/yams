@@ -52,6 +52,41 @@ bool verifyEd25519(EVP_PKEY* publicKey, std::string_view payload, std::string_vi
     return yams::crypto::verifyEd25519Hex(publicKey, payload, sigHex);
 }
 
+std::optional<std::uint64_t> readStrictUint64(const nlohmann::json& val) {
+    if (val.is_number_unsigned()) {
+        return val.get<std::uint64_t>();
+    }
+    if (val.is_number_integer()) {
+        const auto signedVal = val.get<std::int64_t>();
+        if (signedVal >= 0) {
+            return static_cast<std::uint64_t>(signedVal);
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::uint32_t> readStrictUint32(const nlohmann::json& val) {
+    const auto u64 = readStrictUint64(val);
+    if (!u64 || *u64 > std::numeric_limits<std::uint32_t>::max()) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(*u64);
+}
+
+std::optional<std::int64_t> readStrictInt64(const nlohmann::json& val) {
+    if (val.is_number_integer()) {
+        if (val.is_number_unsigned()) {
+            const auto u64 = val.get<std::uint64_t>();
+            if (u64 > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                return std::nullopt;
+            }
+            return static_cast<std::int64_t>(u64);
+        }
+        return val.get<std::int64_t>();
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
 std::string SyncInviteToken::canonicalPayload() const {
@@ -104,12 +139,17 @@ Result<SyncInviteToken> SyncInviteToken::fromTokenString(std::string_view encode
             return Error{ErrorCode::InvalidData, "invite token payload must be a JSON object"};
         }
         SyncInviteToken token;
-        token.version = json.at("v").get<std::uint32_t>();
-        if (token.version != kCurrentVersion) {
+        const auto parsedVersion = readStrictUint32(json.at("v"));
+        if (!parsedVersion || *parsedVersion != kCurrentVersion) {
             return Error{ErrorCode::InvalidData, "unsupported invite token version"};
         }
+        token.version = *parsedVersion;
         token.corpusId = json.at("corpus_id").get<std::string>();
-        token.epoch = json.at("epoch").get<std::uint64_t>();
+        const auto parsedEpoch = readStrictUint64(json.at("epoch"));
+        if (!parsedEpoch) {
+            return Error{ErrorCode::InvalidData, "invite token epoch must be an unsigned integer"};
+        }
+        token.epoch = *parsedEpoch;
         const auto parsedRole = parseSyncRole(json.at("role").get<std::string>());
         if (!parsedRole) {
             return Error{ErrorCode::InvalidData, "invite token has unknown role"};
@@ -117,7 +157,12 @@ Result<SyncInviteToken> SyncInviteToken::fromTokenString(std::string_view encode
         token.role = *parsedRole;
         token.inviterNodeId = json.at("inviter_node_id").get<std::string>();
         token.inviterPubKey = json.at("inviter_pub_key").get<std::string>();
-        token.expiresAtUnixSec = json.at("expires_at").get<std::int64_t>();
+        const auto parsedExpires = readStrictInt64(json.at("expires_at"));
+        if (!parsedExpires) {
+            return Error{ErrorCode::InvalidData,
+                         "invite token expires_at must be a 64-bit integer"};
+        }
+        token.expiresAtUnixSec = *parsedExpires;
         const auto nonceBytes =
             yams::crypto::hexDecode(json.at("nonce").get<std::string>(), /*allowUppercase=*/false);
         if (!nonceBytes || nonceBytes->size() != token.nonce.size()) {
@@ -533,8 +578,11 @@ nlohmann::json RuntimeTrustStore::toJson() const {
 
 Result<RuntimeTrustStore> RuntimeTrustStore::fromJson(const nlohmann::json& json) {
     try {
-        if (!json.is_object() ||
-            json.at("schema_version").get<std::uint32_t>() != kJsonSchemaVersion) {
+        if (!json.is_object() || !json.contains("schema_version")) {
+            return Error{ErrorCode::InvalidData, "unsupported runtime trust store schema version"};
+        }
+        const auto schemaVersion = readStrictUint32(json.at("schema_version"));
+        if (!schemaVersion || *schemaVersion != kJsonSchemaVersion) {
             return Error{ErrorCode::InvalidData, "unsupported runtime trust store schema version"};
         }
         const auto& peersJson = json.at("peers");
@@ -544,6 +592,10 @@ Result<RuntimeTrustStore> RuntimeTrustStore::fromJson(const nlohmann::json& json
         }
         RuntimeTrustStore store;
         for (const auto& entry : peersJson) {
+            if (!entry.is_object()) {
+                return Error{ErrorCode::InvalidData,
+                             "runtime trust store entry must be a JSON object"};
+            }
             const auto nodeId = entry.at("node_id").get<std::string>();
             const auto pubKey = entry.at("public_key_pem").get<std::string>();
             const auto roleStr = entry.at("role").get<std::string>();
@@ -554,8 +606,25 @@ Result<RuntimeTrustStore> RuntimeTrustStore::fromJson(const nlohmann::json& json
             if (auto enrolled = store.enrollPeer(nodeId, pubKey, *role); !enrolled) {
                 return enrolled.error();
             }
-            if (entry.value("revoked", false)) {
-                const auto revokedAfter = entry.value("revoked_after_counter", std::uint64_t{0});
+            bool revokedFlag = false;
+            if (const auto revokedIt = entry.find("revoked"); revokedIt != entry.end()) {
+                if (!revokedIt->is_boolean()) {
+                    return Error{ErrorCode::InvalidData,
+                                 "runtime trust store revoked field must be boolean"};
+                }
+                revokedFlag = revokedIt->get<bool>();
+            }
+            if (revokedFlag) {
+                std::uint64_t revokedAfter = 0;
+                if (const auto counterIt = entry.find("revoked_after_counter");
+                    counterIt != entry.end()) {
+                    const auto parsedCounter = readStrictUint64(*counterIt);
+                    if (!parsedCounter) {
+                        return Error{ErrorCode::InvalidData,
+                                     "runtime trust store revoked_after_counter must be unsigned"};
+                    }
+                    revokedAfter = *parsedCounter;
+                }
                 if (auto revoked = store.revokePeer(nodeId, revokedAfter); !revoked) {
                     return revoked.error();
                 }
