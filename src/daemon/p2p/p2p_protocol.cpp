@@ -1082,11 +1082,16 @@ detail::acceptQueryHandshakeWithHello(FrameSource& frames, const ChannelIdentity
         !validPeer) {
         return reject(validPeer.error());
     }
-    // Strictly require an already-pinned peer: never allow first-contact TOFU on query sessions.
+    // Strictly require an operator-pinned peer: never allow first-contact TOFU or legacy
+    // sync-only pins to authorize read-only query access.
     auto trust = trustStore.verifyOrPin(hello.value().nodeId, identity.peerSpkiPin,
                                         /*allowFirstContact=*/false);
     if (!trust) {
         return reject(trust.error());
+    }
+    if (!trust.value().pinnedByOperator || trust.value().firstContactPinned) {
+        return reject(
+            Error{ErrorCode::Unauthorized, "query sessions require an operator-pinned peer"});
     }
     if (peerQuarantined) {
         return reject(Error{ErrorCode::Unauthorized, "peer writer is durably quarantined"});
