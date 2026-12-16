@@ -14,13 +14,18 @@
 
 #include "p2p_frame_source.h"
 
+#include <nlohmann/json.hpp>
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace yams::daemon::p2p {
 
@@ -67,6 +72,19 @@ Result<PeerHandshakeResult> acceptPeerHandshake(FrameSource& frames,
                                                 const ChannelIdentity& identity,
                                                 const PeerHandshakeConfig& config,
                                                 IPeerTrustStore& trustStore);
+Result<PeerHandshakeResult> acceptPeerHandshakeWithHello(FrameSource& frames,
+                                                         const ChannelIdentity& identity,
+                                                         const PeerHandshakeConfig& config,
+                                                         IPeerTrustStore& trustStore,
+                                                         const nlohmann::json& helloJson);
+/// Validate a read-only `mode: "query"` hello frame against strict peer pinning
+/// (always ignoring `allowFirstContact`) and send `hello_ack`. Returns the authenticated
+/// peer node id on acceptance.
+Result<std::string>
+acceptQueryHandshakeWithHello(FrameSource& frames, const ChannelIdentity& identity,
+                              const PeerHandshakeConfig& config, IPeerTrustStore& trustStore,
+                              const nlohmann::json& helloJson, bool handlersConfigured,
+                              bool peerQuarantined = false);
 
 // --- Delta exchange --------------------------------------------------------------------------
 
@@ -118,11 +136,18 @@ struct InboundSessionOptions {
     std::uint64_t corpusEpoch{0};
     bool allowFirstContact{false};
     std::chrono::milliseconds timeout{std::chrono::seconds(10)};
+    std::chrono::milliseconds sessionTimeout{std::chrono::seconds(30)};
+    P2pAdmissionCallback canAdmitInbound{};
+    std::function<Result<nlohmann::json>(const nlohmann::json& req)> onRemoteSearch{};
+    std::function<Result<std::pair<nlohmann::json, std::vector<std::byte>>>(
+        const nlohmann::json& req)>
+        onRemoteFetch{};
 };
 
 /// Stage an inbound session reached before returning.
 enum class InboundSessionStage : std::uint8_t {
     Handshake,
+    Query,
     PeerHistory,
     DeltaExchange,
     PostExchangeHistory,
@@ -133,6 +158,8 @@ constexpr std::string_view inboundStageName(InboundSessionStage stage) noexcept 
     switch (stage) {
         case InboundSessionStage::Handshake:
             return "handshake";
+        case InboundSessionStage::Query:
+            return "query";
         case InboundSessionStage::PeerHistory:
             return "peer_history";
         case InboundSessionStage::DeltaExchange:

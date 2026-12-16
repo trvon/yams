@@ -4425,3 +4425,53 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_trigger(yams_mobile_context_
         return YAMS_MOBILE_STATUS_OK;
     });
 }
+
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_remote_search(
+    yams_mobile_context_t* ctx, const char* request_json, yams_mobile_string_view* out_json) {
+    return ffi_guard([&]() -> yams_mobile_status {
+        YAMS_ZONE_SCOPED_N("mobile::sync_remote_search");
+        if (out_json)
+            *out_json = yams_mobile_string_view{nullptr, 0};
+        if (!ctx || !request_json || !out_json) {
+            set_last_error_nothrow("ctx, request_json, and out_json must be non-null");
+            return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+        }
+        if (!ctx->state.sync_store) {
+            set_last_error_nothrow("sync store not initialized");
+            return YAMS_MOBILE_STATUS_NOT_INITIALIZED;
+        }
+        auto result = ctx->state.sync_store->remoteSearchJson(request_json);
+        if (!result) {
+            set_last_error(result.error().message);
+            return map_error_code(result.error().code);
+        }
+        *out_json = owned_string_views().allocate(&ctx->state, result.value());
+        set_last_error_nothrow("");
+        return YAMS_MOBILE_STATUS_OK;
+    });
+}
+
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_remote_fetch(
+    yams_mobile_context_t* ctx, const char* request_json, yams_mobile_string_view* out_json) {
+    return ffi_guard([&]() -> yams_mobile_status {
+        YAMS_ZONE_SCOPED_N("mobile::sync_remote_fetch");
+        if (out_json)
+            *out_json = yams_mobile_string_view{nullptr, 0};
+        if (!ctx || !request_json || !out_json) {
+            set_last_error_nothrow("ctx, request_json, and out_json must be non-null");
+            return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+        }
+        if (!ctx->state.sync_store) {
+            set_last_error_nothrow("sync store not initialized");
+            return YAMS_MOBILE_STATUS_NOT_INITIALIZED;
+        }
+        auto result = ctx->state.sync_store->remoteFetchJson(request_json);
+        if (!result) {
+            set_last_error(result.error().message);
+            return map_error_code(result.error().code);
+        }
+        *out_json = owned_string_views().allocate(&ctx->state, result.value());
+        set_last_error_nothrow("");
+        return YAMS_MOBILE_STATUS_OK;
+    });
+}

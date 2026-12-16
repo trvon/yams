@@ -29,6 +29,7 @@ struct WireHello {
     std::uint64_t corpusEpoch{0};
     std::size_t maxWriterAdvance{0};
     std::size_t maxWriterWindowBytes{0};
+    std::string mode{"sync"};
 };
 
 struct WireState {
@@ -69,6 +70,9 @@ Result<void> validateConfig(const PeerHandshakeConfig& config) {
         return Error{ErrorCode::InvalidArgument,
                      "p2p handshake timeout or writer-window bound is invalid"};
     }
+    if (!isValidP2pSessionMode(config.mode)) {
+        return Error{ErrorCode::InvalidArgument, "p2p handshake mode must be sync or query"};
+    }
     if (config.localVersion.get(config.nodeId) != 0 && !config.resolveLocalWindow) {
         return Error{ErrorCode::InvalidArgument,
                      "p2p local writer requires a bounded window resolver"};
@@ -89,20 +93,34 @@ Result<void> validateConfig(const PeerHandshakeConfig& config) {
 }
 
 Json helloJson(const PeerHandshakeConfig& config) {
-    return {{"type", "hello"},
-            {"protocol", kP2pProtocolVersion},
-            {"schema_version", kP2pEnvelopeSchemaVersion},
-            {"node_id", config.nodeId},
-            {"corpus_id", config.corpusId},
-            {"corpus_epoch", config.corpusEpoch},
-            {"max_writer_advance", config.maxWriterAdvance},
-            {"max_writer_window_bytes", config.maxWriterWindowBytes}};
+    Json json{{"type", "hello"},
+              {"protocol", kP2pProtocolVersion},
+              {"schema_version", kP2pEnvelopeSchemaVersion},
+              {"node_id", config.nodeId},
+              {"corpus_id", config.corpusId},
+              {"corpus_epoch", config.corpusEpoch},
+              {"max_writer_advance", config.maxWriterAdvance},
+              {"max_writer_window_bytes", config.maxWriterWindowBytes}};
+    if (!config.mode.empty() && config.mode != "sync") {
+        json["mode"] = config.mode;
+    }
+    return json;
 }
 
 Result<WireHello> parseHello(const Json& json, std::string_view expectedType) {
     try {
         if (!json.is_object() || json.value("type", std::string{}) != expectedType) {
             return Error{ErrorCode::ValidationError, "unexpected p2p handshake message type"};
+        }
+        std::string mode = "sync";
+        if (const auto modeIt = json.find("mode"); modeIt != json.end()) {
+            if (!modeIt->is_string()) {
+                return Error{ErrorCode::ValidationError, "p2p hello mode must be a string"};
+            }
+            mode = modeIt->get<std::string>();
+        }
+        if (!isValidP2pSessionMode(mode)) {
+            return Error{ErrorCode::ValidationError, "unsupported p2p hello mode"};
         }
         return WireHello{
             .protocol = detail::unsignedField<std::uint32_t>(json, "protocol"),
@@ -112,7 +130,8 @@ Result<WireHello> parseHello(const Json& json, std::string_view expectedType) {
             .corpusEpoch = detail::unsignedField<std::uint64_t>(json, "corpus_epoch"),
             .maxWriterAdvance = detail::unsignedField<std::size_t>(json, "max_writer_advance"),
             .maxWriterWindowBytes =
-                detail::unsignedField<std::size_t>(json, "max_writer_window_bytes")};
+                detail::unsignedField<std::size_t>(json, "max_writer_window_bytes"),
+            .mode = std::move(mode)};
     } catch (const std::exception& error) {
         return Error{ErrorCode::ValidationError, std::string("invalid p2p hello: ") + error.what()};
     }
@@ -125,6 +144,9 @@ Result<void> validatePeerHello(const WireHello& peer, const PeerHandshakeConfig&
     }
     if (peer.schemaVersion != kP2pEnvelopeSchemaVersion) {
         return Error{ErrorCode::NotSupported, "p2p envelope schema version mismatch"};
+    }
+    if (!isValidP2pSessionMode(peer.mode)) {
+        return Error{ErrorCode::ValidationError, "unsupported p2p hello mode"};
     }
     if (peer.nodeId.empty() || peer.nodeId.size() > kMaxP2pIdentityBytes ||
         peer.corpusId.size() > kMaxP2pIdentityBytes || peer.nodeId != peerCertCn ||
@@ -142,7 +164,7 @@ Result<void> validatePeerHello(const WireHello& peer, const PeerHandshakeConfig&
 }
 
 Json acknowledgementJson(const PeerHandshakeConfig& config, bool accepted,
-                         std::string_view reason = {}) {
+                         std::string_view reason = {}, std::string_view modeOverride = {}) {
     Json json{{"type", "hello_ack"},
               {"accepted", accepted},
               {"protocol", kP2pProtocolVersion},
@@ -152,8 +174,16 @@ Json acknowledgementJson(const PeerHandshakeConfig& config, bool accepted,
               {"corpus_epoch", config.corpusEpoch},
               {"max_writer_advance", config.maxWriterAdvance},
               {"max_writer_window_bytes", config.maxWriterWindowBytes}};
+    const std::string_view effectiveMode =
+        !modeOverride.empty() ? modeOverride : std::string_view(config.mode);
+    if (!effectiveMode.empty() && effectiveMode != "sync") {
+        json["mode"] = std::string(effectiveMode);
+    }
     if (!reason.empty()) {
         json["reason"] = reason;
+        if (!accepted) {
+            json["error"] = reason;
+        }
     }
     return json;
 }
@@ -936,10 +966,11 @@ Result<PeerHandshakeResult> detail::initiatePeerHandshake(FrameSource& frames,
                                peerProof.value(), trust.value());
 }
 
-Result<PeerHandshakeResult> detail::acceptPeerHandshake(FrameSource& frames,
-                                                        const ChannelIdentity& identity,
-                                                        const PeerHandshakeConfig& config,
-                                                        IPeerTrustStore& trustStore) {
+Result<PeerHandshakeResult> detail::acceptPeerHandshakeWithHello(FrameSource& frames,
+                                                                 const ChannelIdentity& identity,
+                                                                 const PeerHandshakeConfig& config,
+                                                                 IPeerTrustStore& trustStore,
+                                                                 const nlohmann::json& helloJson) {
     const auto fail = [&](Error error) -> Result<PeerHandshakeResult> {
         frames.close();
         return error;
@@ -951,13 +982,12 @@ Result<PeerHandshakeResult> detail::acceptPeerHandshake(FrameSource& frames,
     if (auto valid = validateLocalHandshake(identity, config); !valid) {
         return fail(valid.error());
     }
-    auto helloJsonValue = readJson(frames, config.timeout);
-    if (!helloJsonValue) {
-        return fail(helloJsonValue.error());
-    }
-    auto hello = parseHello(helloJsonValue.value(), "hello");
+    auto hello = parseHello(helloJson, "hello");
     if (!hello) {
         return reject(hello.error());
+    }
+    if (hello.value().mode != "sync") {
+        return reject(Error{ErrorCode::ValidationError, "unexpected p2p hello mode for sync"});
     }
     auto pendingTrust = validatePeerAndPreflightTrust(trustStore, identity, config, hello.value());
     if (!pendingTrust) {
@@ -1022,6 +1052,67 @@ Result<PeerHandshakeResult> detail::acceptPeerHandshake(FrameSource& frames,
     }
     return makeHandshakeResult(identity, std::move(boundedLocal), std::move(boundedPeer.value()),
                                peerProof.value(), trust.value());
+}
+
+Result<std::string>
+detail::acceptQueryHandshakeWithHello(FrameSource& frames, const ChannelIdentity& identity,
+                                      const PeerHandshakeConfig& config,
+                                      IPeerTrustStore& trustStore, const nlohmann::json& helloJson,
+                                      bool handlersConfigured, bool peerQuarantined) {
+    const auto fail = [&](Error error) -> Result<std::string> {
+        frames.close();
+        return error;
+    };
+    const auto reject = [&](Error error) -> Result<std::string> {
+        (void)writeJson(frames, acknowledgementJson(config, false, error.message, "query"),
+                        config.timeout);
+        return fail(std::move(error));
+    };
+    if (auto valid = validateLocalHandshake(identity, config); !valid) {
+        return fail(valid.error());
+    }
+    auto hello = parseHello(helloJson, "hello");
+    if (!hello) {
+        return reject(hello.error());
+    }
+    if (hello.value().mode != "query") {
+        return reject(Error{ErrorCode::ValidationError, "expected p2p query session mode"});
+    }
+    if (auto validPeer = validatePeerHello(hello.value(), config, identity.peerCertCn);
+        !validPeer) {
+        return reject(validPeer.error());
+    }
+    // Strictly require an already-pinned peer: never allow first-contact TOFU on query sessions.
+    auto trust = trustStore.verifyOrPin(hello.value().nodeId, identity.peerSpkiPin,
+                                        /*allowFirstContact=*/false);
+    if (!trust) {
+        return reject(trust.error());
+    }
+    if (peerQuarantined) {
+        return reject(Error{ErrorCode::Unauthorized, "peer writer is durably quarantined"});
+    }
+    if (!handlersConfigured) {
+        return reject(Error{ErrorCode::NotSupported, "remote query handlers are not configured"});
+    }
+    if (auto written =
+            writeJson(frames, acknowledgementJson(config, true, {}, "query"), config.timeout);
+        !written) {
+        return fail(written.error());
+    }
+    return hello.value().nodeId;
+}
+
+Result<PeerHandshakeResult> detail::acceptPeerHandshake(FrameSource& frames,
+                                                        const ChannelIdentity& identity,
+                                                        const PeerHandshakeConfig& config,
+                                                        IPeerTrustStore& trustStore) {
+    auto helloJsonValue = readJson(frames, config.timeout);
+    if (!helloJsonValue) {
+        frames.close();
+        return helloJsonValue.error();
+    }
+    return acceptPeerHandshakeWithHello(frames, identity, config, trustStore,
+                                        helloJsonValue.value());
 }
 
 Result<PeerHandshakeResult> initiatePeerHandshake(P2pConnection& connection,

@@ -35,6 +35,8 @@ public:
     Result<std::string> acceptInviteJson(std::string_view requestJson);
     Result<std::string> revokePeerJson(std::string_view requestJson);
     Result<std::string> triggerJson(std::string_view requestJson);
+    Result<std::string> remoteSearchJson(std::string_view requestJson);
+    Result<std::string> remoteFetchJson(std::string_view requestJson);
 
 private:
     std::filesystem::path dataDir_;

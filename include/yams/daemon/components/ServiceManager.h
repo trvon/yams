@@ -1183,6 +1183,7 @@ private:
         };
 
         std::int64_t documentIdCursor{0};
+        std::string publishTagsSignature;
         // The committed document being published and the last of its chunks already published.
         std::string committedVectorDocument;
         std::string committedVectorChunkCursor;

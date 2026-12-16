@@ -167,6 +167,8 @@ struct DaemonConfig {
         std::uint32_t temporarySessionTtlMs{0};
         bool writerAuthRequired{false};
         std::string writerAuthManifestPath;
+        std::vector<std::string> publishTags{};
+        std::vector<std::string> queryTags{};
     } memorySync;
 
     struct DownloadPolicy {
