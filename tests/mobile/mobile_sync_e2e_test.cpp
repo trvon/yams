@@ -31,6 +31,7 @@
 #include <yams/storage/storage_backend.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstddef>
@@ -657,7 +658,7 @@ TEST_CASE("P2P mode=query E2E: authenticated remote_search, remote_fetch SHA-256
                                                      std::move(desktopSyncCfg), {}, false);
     REQUIRE(desktopSync.syncFully().has_value());
 
-    bool tamperNextFetch = false;
+    std::atomic<bool> tamperNextFetch{false};
     auto onRemoteSearch =
         [&desktopStorage](
             const nlohmann::json& req,
@@ -714,9 +715,8 @@ TEST_CASE("P2P mode=query E2E: authenticated remote_search, remote_fetch SHA-256
             return bytesRes.error();
         }
         auto payload = std::move(bytesRes.value());
-        if (tamperNextFetch && !payload.empty()) {
+        if (tamperNextFetch.exchange(false, std::memory_order_acq_rel) && !payload.empty()) {
             payload[0] ^= std::byte{0xFF};
-            tamperNextFetch = false;
         }
         nlohmann::json tagsArr = nlohmann::json::array();
         if (auto allMeta = desktopStorage.repo->getAllMetadata(doc.id); allMeta) {
@@ -829,7 +829,7 @@ TEST_CASE("P2P mode=query E2E: authenticated remote_search, remote_fetch SHA-256
 
     // 7. remoteFetchJson with tampered payload MUST fail SHA-256 verification with InvalidData.
     {
-        tamperNextFetch = true;
+        tamperNextFetch.store(true, std::memory_order_release);
         auto tamperedRes = mobileSync.remoteFetchJson(
             nlohmann::json{{"hash", archiveDoc.sha256Hash}, {"saveOffline", true}}.dump());
         CHECK_FALSE(tamperedRes.has_value());
@@ -867,6 +867,46 @@ TEST_CASE("P2P mode=query E2E: authenticated remote_search, remote_fetch SHA-256
             nlohmann::json{{"hash", quantumDoc.sha256Hash}, {"onDeviceOnly", true}}.dump());
         CHECK_FALSE(blockedFetch.has_value());
         CHECK(blockedFetch.error().code == yams::ErrorCode::Unauthorized);
+
+        auto blockedSearchAlias = mobileSync.remoteSearchJson(
+            nlohmann::json{{"query", "quantum"}, {"on_device_only", true}}.dump());
+        CHECK_FALSE(blockedSearchAlias.has_value());
+        CHECK(blockedSearchAlias.error().code == yams::ErrorCode::Unauthorized);
+
+        auto blockedFetchAlias = mobileSync.remoteFetchJson(
+            nlohmann::json{{"hash", quantumDoc.sha256Hash}, {"on_device_only", true}}.dump());
+        CHECK_FALSE(blockedFetchAlias.has_value());
+        CHECK(blockedFetchAlias.error().code == yams::ErrorCode::Unauthorized);
+
+        // Invalid option types and values fail with InvalidArgument before any network I/O.
+        auto badSearch =
+            mobileSync.remoteSearchJson(nlohmann::json{{"query", "quantum"}, {"limit", 0}}.dump());
+        CHECK_FALSE(badSearch.has_value());
+        CHECK(badSearch.error().code == yams::ErrorCode::InvalidArgument);
+
+        auto badSearchType = mobileSync.remoteSearchJson(
+            nlohmann::json{{"query", "quantum"}, {"searchType", "bogus"}}.dump());
+        CHECK_FALSE(badSearchType.has_value());
+        CHECK(badSearchType.error().code == yams::ErrorCode::InvalidArgument);
+
+        auto badBoolAlias = mobileSync.remoteSearchJson(
+            nlohmann::json{{"query", "quantum"}, {"on_device_only", "true"}}.dump());
+        CHECK_FALSE(badBoolAlias.has_value());
+        CHECK(badBoolAlias.error().code == yams::ErrorCode::InvalidArgument);
+
+        auto badSaveOffline = mobileSync.remoteFetchJson(
+            nlohmann::json{{"hash", quantumDoc.sha256Hash}, {"saveOffline", "true"}}.dump());
+        CHECK_FALSE(badSaveOffline.has_value());
+        CHECK(badSaveOffline.error().code == yams::ErrorCode::InvalidArgument);
+    }
+
+    // Daemon-backed contexts have no local storage: saveOffline must fail before connecting.
+    {
+        yams::mobile::sync::MobileSyncStore noStorage(tempRoot / "no_storage_sync");
+        auto noStorageRes = noStorage.remoteFetchJson(
+            nlohmann::json{{"hash", quantumDoc.sha256Hash}, {"saveOffline", true}}.dump());
+        CHECK_FALSE(noStorageRes.has_value());
+        CHECK(noStorageRes.error().code == yams::ErrorCode::NotInitialized);
     }
 
     responder.stop();
@@ -1339,7 +1379,8 @@ TEST_CASE("P2P mode=query hardening: legacy hello_ack without mode, >400 KiB sea
             auto badTypeRes = mobileSync.remoteSearchJson(
                 nlohmann::json{{"query", "alpha"}, {"searchType", "bogus_mode"}}.dump());
             CHECK_FALSE(badTypeRes.has_value());
-            CHECK(badTypeRes.error().message.find("unsupported search_type") != std::string::npos);
+            CHECK(badTypeRes.error().code == yams::ErrorCode::InvalidArgument);
+            CHECK(badTypeRes.error().message.find("searchType") != std::string::npos);
         }
 
         responder.stop();
