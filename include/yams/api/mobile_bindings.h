@@ -544,7 +544,7 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_status(yams_mobile_context_t
 
 /* Generate a single-use pairing invite and yams:// URI.
  * request_json: {"host":"...","port":8443,"corpusId":"...","epoch":1,
- *                "role":"writer|reader","ttlSec":600,"mailboxUrl":""}
+ *                "role":"writer|reader","ttlSec":600}
  * out_json: {"uri":"yams://...","token":"...","nonceHex":"...",
  *            "expiresAtUnixSec":...,"role":"...","corpusId":"...","epoch":...}
  * Free out_json with yams_mobile_string_view_destroy. */
@@ -568,9 +568,9 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_revoke_peer(yams_mobile_cont
                                                                 const char* request_json,
                                                                 yams_mobile_string_view* out_json);
 
-/* Trigger a sync cycle (auto, lan, or mailbox). Returns UNAVAILABLE when
+/* Trigger a sync cycle (auto or lan). Returns UNAVAILABLE when
  * onDeviceOnly is active.
- * request_json: {"mode":"auto|lan|mailbox","dryRun":true|false}
+ * request_json: {"mode":"auto|lan","dryRun":true|false}
  * out_json: {"triggered":true,"mode":"...","peerCount":N,"syncedAtUnixSec":...}
  * Free out_json with yams_mobile_string_view_destroy. */
 YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_trigger(yams_mobile_context_t* ctx,

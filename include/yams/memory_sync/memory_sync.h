@@ -466,8 +466,8 @@ public:
     }
 #endif
 
-    /// Canonical object-store key and envelope serialization helpers shared by
-    /// transport bridges (such as MailboxBridge) to avoid format drift.
+    /// Canonical object-store key and envelope serialization helpers shared across
+    /// sync transports to avoid format drift.
     static std::string blobKey(std::string_view hash);
     static std::string indexKey(std::string_view logicalKey, std::string_view hash);
     static std::string logicalKeyFromIndexKey(std::string_view key);

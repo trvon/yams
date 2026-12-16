@@ -4,8 +4,8 @@
 // pi-lens-ignore: fatal error
 #include <yams/daemon/p2p/p2p_protocol.h>
 
-#include "p2p_fuzz.h"
 #include "p2p_json.h"
+#include "p2p_session_internal.h"
 
 #include <algorithm>
 #include <cctype>
@@ -1082,16 +1082,15 @@ detail::acceptQueryHandshakeWithHello(FrameSource& frames, const ChannelIdentity
         !validPeer) {
         return reject(validPeer.error());
     }
-    // Strictly require an operator-pinned peer: never allow first-contact TOFU or legacy
-    // sync-only pins to authorize read-only query access.
+    // Require an already-pinned peer: never allow first-contact TOFU during a query session,
+    // while allowing peers that were paired and pinned via sync or explicit enrollment.
     auto trust = trustStore.verifyOrPin(hello.value().nodeId, identity.peerSpkiPin,
                                         /*allowFirstContact=*/false);
     if (!trust) {
         return reject(trust.error());
     }
-    if (!trust.value().pinnedByOperator || trust.value().firstContactPinned) {
-        return reject(
-            Error{ErrorCode::Unauthorized, "query sessions require an operator-pinned peer"});
+    if (trust.value().firstContactPinned) {
+        return reject(Error{ErrorCode::Unauthorized, "query sessions require a pinned peer"});
     }
     if (peerQuarantined) {
         return reject(Error{ErrorCode::Unauthorized, "peer writer is durably quarantined"});

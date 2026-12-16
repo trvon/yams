@@ -904,7 +904,6 @@ Result<std::string> buildPairingUri(const PairingUri& uri) {
     canonical.writerPubKey = uri.writerPubKey;
     canonical.token = uri.inviteToken;
     canonical.role = uri.role;
-    canonical.mailboxUrl = uri.mailboxUrl;
     return memory_sync::formatPairingUri(canonical);
 }
 
@@ -963,7 +962,6 @@ Result<PairingUri> parsePairingUri(std::string_view uri) {
     parsed.writerPubKey = canonical.writerPubKey;
     parsed.inviteToken = canonical.token;
     parsed.role = canonical.role;
-    parsed.mailboxUrl = canonical.mailboxUrl;
     return parsed;
 }
 

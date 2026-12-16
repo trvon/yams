@@ -6,7 +6,6 @@
 #include <yams/core/types.h>
 // pi-lens-ignore: fatal error
 #include <yams/daemon/components/test_hooks.h>
-#include <yams/daemon/p2p/multi_corpus_router.h>
 #include <yams/daemon/p2p/p2p_admission.h>
 #include <yams/daemon/p2p/peer_registry.h>
 
@@ -79,9 +78,6 @@ struct P2pManagerOptions {
     /// Optional atomic cancellation signal propagated into inbound query contexts
     /// (for example SearchExecutionContext::cancellationSignal).
     std::shared_ptr<const std::atomic<bool>> cancellationSignal{};
-    /// Optional multi-corpus router for per-ring routing, role gating, and tombstone policy.
-    /// Null preserves single-corpus legacy behavior.
-    std::shared_ptr<MultiCorpusRouter> multiCorpusRouter;
     /// Optional read-only remote query callbacks for `mode: "query"` inbound sessions.
     std::function<Result<nlohmann::json>(const nlohmann::json& req, const P2pQueryContext& context)>
         onRemoteSearch{};
@@ -150,14 +146,6 @@ public:
     Result<std::vector<PeerRegistryRecord>> peers() const;
     [[nodiscard]] P2pInboundStats inboundStats() const;
     [[nodiscard]] P2pOutboundStats outboundStats() const;
-
-    /// Route an inbound sync envelope through the attached MultiCorpusRouter (if any).
-    /// Returns RouteDisposition::Dispatched in single-corpus legacy mode when no router is set.
-    Result<RouteDisposition> routeInboundEnvelope(const InboundSyncEnvelope& envelope) const;
-
-    /// Returns whether a local tombstone for `corpusId` should be propagated to peers.
-    /// Returns true in single-corpus legacy mode when no router is set.
-    [[nodiscard]] bool shouldPropagateTombstone(std::string_view corpusId) const;
 
 #if YAMS_DAEMON_TEST_HOOKS_ENABLED
     /// Inject a reconnect-loop action for deterministic thread-boundary tests.

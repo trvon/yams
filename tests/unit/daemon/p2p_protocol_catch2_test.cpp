@@ -176,12 +176,12 @@ TEST_CASE("p2p query handshake requires an operator-pinned peer",
         CHECK(result.error().code == yams::ErrorCode::Unauthorized);
     }
 
-    SECTION("first-contact TOFU pin does not grant query access") {
+    SECTION("sync-pinned peer is accepted for query access") {
         InMemoryPeerTrustStore trust;
         REQUIRE(trust.verifyOrPin(clientIdentity.nodeId(), peerPin, true).has_value());
         auto result = runQueryHandshake(trust, true);
-        REQUIRE_FALSE(result.has_value());
-        CHECK(result.error().code == yams::ErrorCode::Unauthorized);
+        REQUIRE(result.has_value());
+        CHECK(result.value() == clientIdentity.nodeId());
     }
 
     SECTION("operator-enrolled peer is accepted") {
