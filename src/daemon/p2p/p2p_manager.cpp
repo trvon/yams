@@ -147,9 +147,21 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
                                                      const nlohmann::json& helloJson) {
     using Stage = detail::InboundSessionStage;
     const auto sessionDeadline = std::chrono::steady_clock::now() + options.sessionTimeout;
+    auto sessionCancelSignal = std::make_shared<std::atomic<bool>>(false);
     P2pQueryContext queryContext;
     queryContext.deadline = sessionDeadline;
-    queryContext.isCancelled = options.isCancelled;
+    queryContext.cancellationSignal =
+        options.cancellationSignal ? options.cancellationSignal : sessionCancelSignal;
+    queryContext.isCancelled = [cb = options.isCancelled, external = options.cancellationSignal,
+                                local = sessionCancelSignal]() -> bool {
+        if (local && local->load(std::memory_order_acquire)) {
+            return true;
+        }
+        if (external && external->load(std::memory_order_acquire)) {
+            return true;
+        }
+        return cb && cb();
+    };
 
     PeerHandshakeConfig queryConfig;
     queryConfig.nodeId = options.nodeId;
@@ -174,8 +186,11 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
 
     for (std::size_t op = 0; op < kMaxP2pQueryOpsPerSession; ++op) {
         const auto now = std::chrono::steady_clock::now();
-        const bool hostCancelled = options.isCancelled && options.isCancelled();
+        const bool hostCancelled = (options.cancellationSignal &&
+                                    options.cancellationSignal->load(std::memory_order_acquire)) ||
+                                   (options.isCancelled && options.isCancelled());
         if (hostCancelled || now >= sessionDeadline) {
+            sessionCancelSignal->store(true, std::memory_order_release);
             frames.close();
             return {.stage = Stage::Query,
                     .result =
@@ -558,22 +573,10 @@ detail::InboundSessionOutcome detail::runInboundSession(FrameSource& frames,
     if (auto history = enforcePeerHistory(service, options.nodeId, handshake.value()); !history) {
         return {.stage = Stage::PostExchangeHistory, .result = history.error()};
     }
-    std::string endpoint;
-    bool remembered = false;
-    auto records = registry.listPeers();
-    if (records) {
-        for (const auto& peer : records.value()) {
-            if (peer.nodeId == handshake.value().peerNodeId) {
-                endpoint = peer.endpoint;
-                remembered = peer.remembered;
-                break;
-            }
-        }
-    }
     return {.stage = Stage::RegistryUpdate,
-            .result = registry.updatePeerState(handshake.value().peerNodeId, options.corpusId,
-                                               options.corpusEpoch, service.currentVersion(),
-                                               unixTimeMs(), endpoint, remembered)};
+            .result = registry.updateInboundPeerState(handshake.value().peerNodeId,
+                                                      options.corpusId, options.corpusEpoch,
+                                                      service.currentVersion(), unixTimeMs())};
 }
 
 std::string P2pConnectionSpec::endpoint() const {
@@ -743,10 +746,12 @@ public:
     }
 
     Result<void> startImpl() {
-        std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
+        std::unique_lock<std::mutex> lifecycleLock(lifecycleMutex_);
+        stopCompleteCv_.wait(lifecycleLock, [this] { return activeStops_ == 0; });
         if (started_) {
             return Result<void>();
         }
+        cancelSignal_->store(false, std::memory_order_release);
         if (!isClientOnly()) {
             auto identity = TlsIdentity::fromPrivateKeyPem(options_.nodeId, options_.privateKeyPem);
             if (!identity) {
@@ -802,23 +807,55 @@ public:
     }
 
     void stop() noexcept {
-        std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
-        if (!started_ && !listener_ && !reconnectThread_.joinable()) {
-            return;
-        }
+        std::unique_ptr<P2pListener> listenerToStop;
+        std::thread threadToJoin;
         {
-            std::lock_guard<std::mutex> waitLock(reconnectMutex_);
-            stopRequested_ = true;
+            std::unique_lock<std::mutex> lifecycleLock(lifecycleMutex_);
+            const bool onReconnectThread = reconnectThread_.joinable() &&
+                                           reconnectThread_.get_id() == std::this_thread::get_id();
+            const bool onInboundThread = (currentInboundHandlerOwner() == this);
+            if (onReconnectThread || onInboundThread) {
+                {
+                    std::lock_guard<std::mutex> waitLock(reconnectMutex_);
+                    stopRequested_.store(true, std::memory_order_release);
+                }
+                cancelSignal_->store(true, std::memory_order_release);
+                started_.store(false, std::memory_order_release);
+                reconnectCv_.notify_all();
+                return;
+            }
+            if (!started_ && !listener_ && !reconnectThread_.joinable() && activeStops_ == 0) {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> waitLock(reconnectMutex_);
+                stopRequested_.store(true, std::memory_order_release);
+            }
+            cancelSignal_->store(true, std::memory_order_release);
+            started_.store(false, std::memory_order_release);
+            listenerToStop = std::move(listener_);
+            if (reconnectThread_.joinable()) {
+                threadToJoin = std::move(reconnectThread_);
+            }
+            if (!listenerToStop && !threadToJoin.joinable()) {
+                stopCompleteCv_.wait(lifecycleLock, [this] { return activeStops_ == 0; });
+                return;
+            }
+            ++activeStops_;
         }
         reconnectCv_.notify_all();
-        if (listener_) {
-            listener_->stop();
+        if (listenerToStop) {
+            listenerToStop->stop();
+            listenerToStop.reset();
         }
-        if (reconnectThread_.joinable()) {
-            reconnectThread_.join();
+        if (threadToJoin.joinable()) {
+            threadToJoin.join();
         }
-        listener_.reset();
-        started_ = false;
+        {
+            std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
+            --activeStops_;
+        }
+        stopCompleteCv_.notify_all();
     }
 
     Result<P2pSyncResult> connect(std::string_view connectionString) {
@@ -1097,7 +1134,22 @@ private:
     }
 
     void handleInbound(P2pConnection connection) {
+        struct InboundOwnerGuard {
+            const Impl* previous;
+            explicit InboundOwnerGuard(const Impl* owner) : previous(currentInboundHandlerOwner()) {
+                currentInboundHandlerOwner() = owner;
+            }
+            ~InboundOwnerGuard() { currentInboundHandlerOwner() = previous; }
+        } ownerGuard(this);
+
         detail::ConnectionFrameSource frames(connection);
+        auto combinedCancelled = [this]() -> bool {
+            return stopRequested_.load(std::memory_order_acquire) ||
+                   (cancelSignal_ && cancelSignal_->load(std::memory_order_acquire)) ||
+                   (options_.cancellationSignal &&
+                    options_.cancellationSignal->load(std::memory_order_acquire)) ||
+                   (options_.isCancelled && options_.isCancelled());
+        };
         auto outcome = detail::runInboundSession(
             frames, detail::channelIdentity(connection), service_, *registry_,
             detail::InboundSessionOptions{.nodeId = options_.nodeId,
@@ -1107,7 +1159,10 @@ private:
                                           .timeout = options_.timeout,
                                           .sessionTimeout = options_.sessionTimeout,
                                           .canAdmitInbound = options_.canAdmitInbound,
-                                          .isCancelled = options_.isCancelled,
+                                          .isCancelled = std::move(combinedCancelled),
+                                          .cancellationSignal = options_.cancellationSignal
+                                                                    ? options_.cancellationSignal
+                                                                    : cancelSignal_,
                                           .onRemoteSearch = options_.onRemoteSearch,
                                           .onRemoteFetch = options_.onRemoteFetch});
         // The outcome used to be discarded, so a rejected or failed inbound peer left no trace.
@@ -1205,10 +1260,17 @@ private:
         }
     }
 
+    static const Impl*& currentInboundHandlerOwner() noexcept {
+        thread_local const Impl* owner = nullptr;
+        return owner;
+    }
+
     P2pManagerOptions options_;
     memory_sync::MemorySyncService& service_;
     std::unique_ptr<PeerRegistry> registry_;
     mutable std::mutex lifecycleMutex_;
+    std::condition_variable stopCompleteCv_;
+    std::size_t activeStops_{0};
     mutable std::mutex inboundMutex_;
     mutable std::mutex outboundMutex_;
     P2pInboundStats inbound_;
@@ -1217,6 +1279,7 @@ private:
     std::condition_variable reconnectCv_;
     std::unique_ptr<P2pListener> listener_;
     std::thread reconnectThread_;
+    std::shared_ptr<std::atomic<bool>> cancelSignal_{std::make_shared<std::atomic<bool>>(false)};
     std::atomic<bool> started_{false};
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> onDeviceOnly_{false};

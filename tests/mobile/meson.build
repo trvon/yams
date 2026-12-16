@@ -43,6 +43,7 @@ if mobile_dep.found() and catch2_dep.found() and catch2_main_dep.found()
     include_directories: incs,
     dependencies: [
       catch2_dep, catch2_main_dep,
+      mobile_dep,
       dependency('yams_core'),
       dependency('yams_crypto'),
       dependency('yams_api'),

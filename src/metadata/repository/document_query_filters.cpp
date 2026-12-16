@@ -326,11 +326,12 @@ void appendCommonDocumentFilters(const DocumentQueryOptions& options, bool joinF
                                                          std::string("tag:") + tag, tag, params));
             continue;
         }
-        conditions.emplace_back(
-            "EXISTS (SELECT 1 FROM metadata " + std::string(flavor.tagMetadataAlias) + " WHERE " +
-            std::string(flavor.tagMetadataAlias) + ".document_id = " + "documents.id" + " AND " +
-            std::string(flavor.tagMetadataAlias) + ".key = ? AND " +
-            std::string(flavor.tagMetadataAlias) + ".value = ?)");
+        conditions.emplace_back("EXISTS (SELECT 1 FROM metadata " +
+                                std::string(flavor.tagMetadataAlias) + " WHERE " +
+                                std::string(flavor.tagMetadataAlias) +
+                                ".document_id = " + std::string(flavor.outerDocumentIdExpr) +
+                                " AND " + std::string(flavor.tagMetadataAlias) + ".key = ? AND " +
+                                std::string(flavor.tagMetadataAlias) + ".value = ?)");
         addTextParam(params, std::string("tag:") + tag);
         addTextParam(params, tag);
     }
