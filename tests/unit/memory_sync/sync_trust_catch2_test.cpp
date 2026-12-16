@@ -16,6 +16,7 @@
 #include <string_view>
 #include <vector>
 
+#include <yams/crypto/encoding.h>
 #include <yams/memory_sync/memory_sync.h>
 #include <yams/memory_sync/sync_trust.h>
 #include <yams/memory_sync/writer_auth.h>
@@ -489,4 +490,64 @@ TEST_CASE("WriterAuthenticator::sign leaves record untouched on failure and sign
     auto digestRes = auth.signDigest(badDomain, validSha256);
     REQUIRE_FALSE(digestRes.has_value());
     CHECK(digestRes.error().code == ErrorCode::InvalidArgument);
+}
+
+TEST_CASE("sync_trust rejects oversized JSON floats and out-of-range integers without UB",
+          "[memory_sync][sync_trust][fuzz_regression]") {
+    const auto writerKey = makeKeyPair();
+    const NodeId writerId = "11111111-1111-4111-8111-111111111111";
+
+    // Exact fuzz_p2p_invite_trust reproducer: oversized double in schema_version (1.66667e+112).
+    const std::string badSchemaText = R"({"schema_version":1.66667e+112,"peers":[]})";
+    auto badSchemaRes = RuntimeTrustStore::fromJsonString(badSchemaText);
+    REQUIRE_FALSE(badSchemaRes.has_value());
+    CHECK(badSchemaRes.error().code == ErrorCode::InvalidData);
+
+    // Negative and >UINT32_MAX schema_version values must also be rejected cleanly.
+    CHECK_FALSE(
+        RuntimeTrustStore::fromJsonString(R"({"schema_version":-1,"peers":[]})").has_value());
+    CHECK_FALSE(RuntimeTrustStore::fromJsonString(R"({"schema_version":4294967296,"peers":[]})")
+                    .has_value());
+
+    // Oversized double and negative integer in revoked_after_counter.
+    const nlohmann::json badCounterJson{
+        {"schema_version", 1},
+        {"peers", nlohmann::json::array({{
+                      {"node_id", writerId},
+                      {"public_key_pem", writerKey.publicKeyPem},
+                      {"role", "writer"},
+                      {"revoked", true},
+                      {"revoked_after_counter", 1.66667e+112},
+                  }})},
+    };
+    CHECK_FALSE(RuntimeTrustStore::fromJson(badCounterJson).has_value());
+
+    auto negCounterJson = badCounterJson;
+    negCounterJson["peers"][0]["revoked_after_counter"] = -5;
+    CHECK_FALSE(RuntimeTrustStore::fromJson(negCounterJson).has_value());
+
+    // Oversized doubles in SyncInviteToken::fromTokenString (v, epoch, expires_at).
+    const auto encodeTokenJson = [](const std::string& rawJson) {
+        return std::string(SyncInviteToken::kWirePrefix) + yams::crypto::base64UrlEncode(rawJson);
+    };
+    const std::string baseFields =
+        R"("corpus_id":"c","role":"writer","inviter_node_id":"n","inviter_pub_key":"p","nonce":")" +
+        std::string(32, 'a') + R"(","sig":")" + std::string(128, 'b') + R"(")";
+
+    CHECK_FALSE(
+        SyncInviteToken::fromTokenString(
+            encodeTokenJson(R"({"v":1.66667e+112,"epoch":1,"expires_at":100,)" + baseFields + "}"))
+            .has_value());
+    CHECK_FALSE(
+        SyncInviteToken::fromTokenString(
+            encodeTokenJson(R"({"v":1,"epoch":1.66667e+112,"expires_at":100,)" + baseFields + "}"))
+            .has_value());
+    CHECK_FALSE(
+        SyncInviteToken::fromTokenString(
+            encodeTokenJson(R"({"v":1,"epoch":1,"expires_at":1.66667e+112,)" + baseFields + "}"))
+            .has_value());
+    CHECK_FALSE(SyncInviteToken::fromTokenString(
+                    encodeTokenJson(R"({"v":1,"epoch":1,"expires_at":18446744073709551615,)" +
+                                    baseFields + "}"))
+                    .has_value());
 }
