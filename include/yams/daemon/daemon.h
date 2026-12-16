@@ -168,7 +168,9 @@ struct DaemonConfig {
         bool writerAuthRequired{false};
         std::string writerAuthManifestPath;
         std::vector<std::string> publishTags{};
+        bool publishTagsConfigured{false};
         std::vector<std::string> queryTags{};
+        bool queryTagsConfigured{false};
     } memorySync;
 
     struct DownloadPolicy {

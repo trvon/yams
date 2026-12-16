@@ -2282,7 +2282,7 @@ bool ConfigResolver::applyMemorySync(const ConfigSections& sections, DaemonConfi
         // pi-lens-ignore: clang:no_member -- daemon policy field is defined in daemon.h.
         policy.writerAuthManifestPath = it->second;
     }
-    auto parseTagList = [](std::string_view raw) -> std::vector<std::string> {
+    auto parseTagList = [](std::string_view raw) -> std::optional<std::vector<std::string>> {
         auto trimWs = [](std::string_view sv) -> std::string_view {
             while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
                 sv.remove_prefix(1);
@@ -2293,41 +2293,129 @@ bool ConfigResolver::applyMemorySync(const ConfigSections& sections, DaemonConfi
             return sv;
         };
         std::string_view view = trimWs(raw);
-        if (view.size() >= 2 && view.front() == '[' && view.back() == ']') {
-            view.remove_prefix(1);
-            view.remove_suffix(1);
+        if (view.empty()) {
+            return std::vector<std::string>{};
         }
-        std::vector<std::string> out;
-        std::size_t pos = 0;
-        while (pos <= view.size()) {
-            const std::size_t comma = view.find(',', pos);
-            std::string_view token =
-                comma == std::string_view::npos ? view.substr(pos) : view.substr(pos, comma - pos);
-            token = trimWs(token);
-            if (token.size() >= 2 && ((token.front() == '"' && token.back() == '"') ||
-                                      (token.front() == '\'' && token.back() == '\''))) {
-                token.remove_prefix(1);
-                token.remove_suffix(1);
-                token = trimWs(token);
+        if (view.front() == '[') {
+            if (view.size() < 2 || view.back() != ']') {
+                return std::nullopt;
             }
-            if (!token.empty()) {
-                std::string entry(token);
-                if (std::ranges::find(out, entry) == out.end()) {
-                    out.push_back(std::move(entry));
+            view = trimWs(view.substr(1, view.size() - 2));
+            if (view.empty()) {
+                return std::vector<std::string>{};
+            }
+        }
+        auto parseItem = [&](std::string_view item, std::string& out) -> bool {
+            item = trimWs(item);
+            if (item.empty()) {
+                return true;
+            }
+            const char first = item.front();
+            if (first == '"' || first == '\'') {
+                if (item.size() < 2 || item.back() != first) {
+                    return false;
+                }
+                out.clear();
+                for (std::size_t i = 1; i + 1 < item.size(); ++i) {
+                    const char c = item[i];
+                    if (first == '"' && c == '\\') {
+                        if (i + 1 >= item.size() - 1) {
+                            return false;
+                        }
+                        const char next = item[++i];
+                        switch (next) {
+                            case 'n':
+                                out.push_back('\n');
+                                break;
+                            case 't':
+                                out.push_back('\t');
+                                break;
+                            case 'r':
+                                out.push_back('\r');
+                                break;
+                            default:
+                                out.push_back(next);
+                                break;
+                        }
+                    } else if (c == first) {
+                        return false;
+                    } else {
+                        out.push_back(c);
+                    }
+                }
+                auto trimmed = std::string(trimWs(out));
+                out = std::move(trimmed);
+                return true;
+            }
+            if (item.find_first_of("\"'") != std::string_view::npos) {
+                return false;
+            }
+            out.assign(item);
+            return true;
+        };
+        std::vector<std::string> out;
+        std::size_t start = 0;
+        bool inQuote = false;
+        char quote = '\0';
+        bool escape = false;
+        for (std::size_t i = 0; i <= view.size(); ++i) {
+            const char c = i < view.size() ? view[i] : ',';
+            if (escape) {
+                escape = false;
+                continue;
+            }
+            if (inQuote) {
+                if (quote == '"' && c == '\\') {
+                    escape = true;
+                } else if (c == quote) {
+                    inQuote = false;
+                }
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                inQuote = true;
+                quote = c;
+                continue;
+            }
+            if (c == ',') {
+                const auto token = trimWs(view.substr(start, i - start));
+                start = i + 1;
+                if (token.empty()) {
+                    continue;
+                }
+                std::string value;
+                if (!parseItem(token, value)) {
+                    return std::nullopt;
+                }
+                if (!value.empty() && std::ranges::find(out, value) == out.end()) {
+                    out.push_back(std::move(value));
                 }
             }
-            if (comma == std::string_view::npos) {
-                break;
-            }
-            pos = comma + 1;
+        }
+        if (inQuote) {
+            return std::nullopt;
         }
         return out;
     };
     if (const auto it = section->second.find("publish_tags"); it != section->second.end()) {
-        policy.publishTags = parseTagList(it->second);
+        auto parsed = parseTagList(it->second);
+        if (!parsed) {
+            spdlog::warn("Config: invalid memory_sync; publish_tags must be a valid tag list");
+            config.memorySync.enabled = false;
+            return false;
+        }
+        policy.publishTags = std::move(*parsed);
+        policy.publishTagsConfigured = true;
     }
     if (const auto it = section->second.find("query_tags"); it != section->second.end()) {
-        policy.queryTags = parseTagList(it->second);
+        auto parsed = parseTagList(it->second);
+        if (!parsed) {
+            spdlog::warn("Config: invalid memory_sync; query_tags must be a valid tag list");
+            config.memorySync.enabled = false;
+            return false;
+        }
+        policy.queryTags = std::move(*parsed);
+        policy.queryTagsConfigured = true;
     }
     if (const auto it = section->second.find("temporary_session_ttl_ms");
         it != section->second.end()) {

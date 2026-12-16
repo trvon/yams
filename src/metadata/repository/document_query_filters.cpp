@@ -326,12 +326,11 @@ void appendCommonDocumentFilters(const DocumentQueryOptions& options, bool joinF
                                                          std::string("tag:") + tag, tag, params));
             continue;
         }
-        conditions.emplace_back("EXISTS (SELECT 1 FROM metadata " +
-                                std::string(flavor.tagMetadataAlias) + " WHERE " +
-                                std::string(flavor.tagMetadataAlias) +
-                                ".document_id = " + std::string(flavor.outerDocumentIdExpr) +
-                                " AND " + std::string(flavor.tagMetadataAlias) + ".key = ? AND " +
-                                std::string(flavor.tagMetadataAlias) + ".value = ?)");
+        conditions.emplace_back(
+            "EXISTS (SELECT 1 FROM metadata " + std::string(flavor.tagMetadataAlias) + " WHERE " +
+            std::string(flavor.tagMetadataAlias) + ".document_id = " + "documents.id" + " AND " +
+            std::string(flavor.tagMetadataAlias) + ".key = ? AND " +
+            std::string(flavor.tagMetadataAlias) + ".value = ?)");
         addTextParam(params, std::string("tag:") + tag);
         addTextParam(params, tag);
     }
@@ -373,6 +372,25 @@ void appendDocumentQueryFilters(const DocumentQueryOptions& options, bool joinFt
             condition += appendMetadataPredicate(options.usePathLocations, "documents.id",
                                                  options.metadataAnyFilters[i].first,
                                                  options.metadataAnyFilters[i].second, params);
+        }
+        condition += ')';
+        conditions.push_back(std::move(condition));
+    }
+
+    if (!options.metadataAnyTags.empty()) {
+        std::string condition = "(";
+        for (std::size_t i = 0; i < options.metadataAnyTags.size(); ++i) {
+            if (i > 0) {
+                condition += " OR ";
+            }
+            condition += "EXISTS (SELECT 1 FROM metadata tag_filter_meta WHERE "
+                         "tag_filter_meta.document_id = documents.id AND "
+                         "((tag_filter_meta.key LIKE 'tag:%' AND "
+                         "lower(substr(tag_filter_meta.key, 5)) = lower(?)) OR "
+                         "(tag_filter_meta.key = 'tag' AND "
+                         "lower(tag_filter_meta.value) = lower(?))))";
+            addTextParam(params, options.metadataAnyTags[i]);
+            addTextParam(params, options.metadataAnyTags[i]);
         }
         condition += ')';
         conditions.push_back(std::move(condition));

@@ -19,6 +19,7 @@
 
 #include <array>
 #include <optional>
+#include <span>
 #include <system_error>
 
 #include <nlohmann/json.hpp>
@@ -975,7 +976,7 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
     std::size_t skippedVectors = 0;
 
     const auto& publishTags = config_.memorySync.publishTags;
-    const bool selectivePublish = !publishTags.empty();
+    const bool selectivePublish = config_.memorySync.publishTagsConfigured || !publishTags.empty();
     std::string publishTagsSig;
     if (selectivePublish) {
         std::vector<std::string> sortedTags = publishTags;
@@ -988,6 +989,12 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
     if (state.publishTagsSignature != publishTagsSig) {
         state.publishTagsSignature = std::move(publishTagsSig);
         state.documentIdCursor = 0;
+        state.selectiveRescanCursor = 0;
+        state.selectiveRescanPending = false;
+        state.lastSelectiveRescan = {};
+        if (repository) {
+            state.selectiveChangeSequence = repository->getChangeSequence();
+        }
     }
     const auto isDocumentPublishedInSync = [&](const std::string& docHash) -> bool {
         if (docHash.empty()) {
@@ -1001,32 +1008,110 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
                !winners.front().second.isTombstone();
     };
 
+    enum class VectorGate { Eligible, Unselected, SelectedUnpublished };
+    const auto documentMatchesPublishTags = [&](std::int64_t docId) -> bool {
+        if (!selectivePublish) {
+            return true;
+        }
+        if (publishTags.empty() || !repository || docId <= 0) {
+            return false;
+        }
+        const std::int64_t id = docId;
+        auto tagsRes = repository->batchGetDocumentTags(std::span<const std::int64_t>(&id, 1));
+        if (!tagsRes) {
+            return false;
+        }
+        const auto it = tagsRes.value().find(docId);
+        if (it == tagsRes.value().end()) {
+            return false;
+        }
+        const auto lower = [](std::string_view tag) {
+            std::string out(tag);
+            std::ranges::transform(out, out.begin(), [](unsigned char ch) {
+                return static_cast<char>(std::tolower(ch));
+            });
+            return out;
+        };
+        for (const auto& docTag : it->second) {
+            const auto docLower = lower(docTag);
+            for (const auto& allowed : publishTags) {
+                if (docLower == lower(allowed)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    const auto vectorGateForHash = [&](const std::string& docHash) -> VectorGate {
+        if (!selectivePublish) {
+            return VectorGate::Eligible;
+        }
+        if (!repository || docHash.empty()) {
+            return VectorGate::Unselected;
+        }
+        auto docRes = repository->getDocumentByHash(docHash);
+        if (!docRes || !docRes.value().has_value() ||
+            !documentMatchesPublishTags(docRes.value()->id)) {
+            return VectorGate::Unselected;
+        }
+        return isDocumentPublishedInSync(docHash) ? VectorGate::Eligible
+                                                  : VectorGate::SelectedUnpublished;
+    };
+
     const auto publishDocument = [&]() -> bool {
         if (!repository || !contentStore) {
             return false;
         }
-        metadata::DocumentQueryOptions options;
-        options.idGreaterThan = state.documentIdCursor;
-        options.limit = 1;
-        options.orderByIdAsc = true;
-        if (selectivePublish) {
-            options.metadataAnyFilters.reserve(publishTags.size() * 2U);
-            for (const auto& tag : publishTags) {
-                options.metadataAnyFilters.emplace_back("tag:" + tag, tag);
-                std::string lowered = tag;
-                std::ranges::transform(lowered, lowered.begin(), [](unsigned char ch) {
-                    return static_cast<char>(std::tolower(ch));
-                });
-                if (lowered != tag) {
-                    options.metadataAnyFilters.emplace_back("tag:" + lowered, lowered);
-                }
+        // Configured but empty publish_tags is a fail-closed selection: publish nothing.
+        if (selectivePublish && publishTags.empty()) {
+            return false;
+        }
+        const auto runDocumentQuery =
+            [&](std::int64_t cursor) -> std::optional<metadata::DocumentInfo> {
+            metadata::DocumentQueryOptions options;
+            options.idGreaterThan = cursor;
+            options.limit = 1;
+            options.orderByIdAsc = true;
+            if (selectivePublish) {
+                options.metadataAnyTags = publishTags;
+            }
+            auto documents = repository->queryDocuments(options);
+            if (!documents) {
+                throw std::runtime_error(documents.error().message);
+            }
+            if (documents.value().empty()) {
+                return std::nullopt;
+            }
+            return documents.value().front();
+        };
+
+        if (selectivePublish && !state.selectiveRescanPending) {
+            const auto currentSequence = repository->getChangeSequence();
+            const auto now = std::chrono::steady_clock::now();
+            if (currentSequence != state.selectiveChangeSequence &&
+                (state.lastSelectiveRescan.time_since_epoch().count() == 0 ||
+                 now - state.lastSelectiveRescan >= std::chrono::seconds{5})) {
+                state.selectiveChangeSequence = currentSequence;
+                state.selectiveRescanPending = true;
+                state.selectiveRescanCursor = 0;
+                state.lastSelectiveRescan = now;
             }
         }
-        auto documents = repository->queryDocuments(options);
-        if (!documents) {
-            throw std::runtime_error(documents.error().message);
-        }
-        if (documents.value().empty()) {
+        bool isRescan = selectivePublish && state.selectiveRescanPending;
+        std::optional<metadata::DocumentInfo> selectedDocument;
+        while (true) {
+            auto found =
+                runDocumentQuery(isRescan ? state.selectiveRescanCursor : state.documentIdCursor);
+            if (found) {
+                selectedDocument = std::move(found);
+                break;
+            }
+            if (isRescan) {
+                state.selectiveRescanPending = false;
+                state.selectiveRescanCursor = 0;
+                isRescan = false;
+                continue;
+            }
             // In selective tag mode, reset the cursor after each full sweep so documents
             // tagged later are discovered on the next backfill cycle.
             if (selectivePublish && state.documentIdCursor > 0) {
@@ -1035,7 +1120,14 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
             return false;
         }
 
-        const auto& document = documents.value().front();
+        const auto& document = *selectedDocument;
+        const auto advanceDocumentCursor = [&](std::int64_t id) {
+            if (isRescan) {
+                state.selectiveRescanCursor = std::max(state.selectiveRescanCursor, id);
+            } else {
+                state.documentIdCursor = std::max(state.documentIdCursor, id);
+            }
+        };
         auto metadataValues = repository->getAllMetadata(document.id);
         if (!metadataValues) {
             throw std::runtime_error(metadataValues.error().message);
@@ -1057,7 +1149,7 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
                 spdlog::warn("[ServiceManager] memory_sync backfill skipping document {} "
                              "(content {} bytes exceeds the {}-byte resident publish limit)",
                              document.id, document.fileSize, publishLimit);
-                state.documentIdCursor = std::max(state.documentIdCursor, document.id);
+                advanceDocumentCursor(document.id);
                 ++skippedDocuments;
                 notifyMemorySyncStage("backfill.skip_document");
                 return true;
@@ -1072,7 +1164,7 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
                     spdlog::warn("[ServiceManager] memory_sync backfill skipping document {} "
                                  "(blob {} unrecoverable): {}",
                                  document.id, document.sha256Hash, published.error().message);
-                    state.documentIdCursor = std::max(state.documentIdCursor, document.id);
+                    advanceDocumentCursor(document.id);
                     ++skippedDocuments;
                     notifyMemorySyncStage("backfill.skip_document");
                     return true;
@@ -1097,7 +1189,7 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
                 spdlog::warn("[ServiceManager] memory_sync backfill skipping document {} "
                              "(record exceeds the resident publish limit): {}",
                              document.id, published.error().message);
-                state.documentIdCursor = std::max(state.documentIdCursor, document.id);
+                advanceDocumentCursor(document.id);
                 ++skippedDocuments;
                 notifyMemorySyncStage("backfill.skip_document");
                 return true;
@@ -1106,14 +1198,18 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
                 spdlog::warn("[ServiceManager] memory_sync backfill skipping document {} "
                              "(record unrecoverable): {}",
                              document.id, published.error().message);
-                state.documentIdCursor = std::max(state.documentIdCursor, document.id);
+                advanceDocumentCursor(document.id);
                 ++skippedDocuments;
                 notifyMemorySyncStage("backfill.skip_document");
                 return true;
             }
             throw std::runtime_error(published.error().message);
         }
-        state.documentIdCursor = std::max(state.documentIdCursor, document.id);
+        advanceDocumentCursor(document.id);
+        if (selectivePublish && !document.sha256Hash.empty()) {
+            // The document is now committed in sync; publish any vectors that were waiting for it.
+            notifyMemorySyncEmbeddingsCommitted({document.sha256Hash});
+        }
         ++documentsPublished;
         notifyMemorySyncStage("backfill.after_document");
         return true;
@@ -1156,6 +1252,19 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
         notifyMemorySyncStage("backfill.after_vector");
     };
 
+    const auto requeueCommittedVector = [&](std::string hash) {
+        if (hash.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(memorySyncCommittedVectorsMutex_);
+        if (memorySyncCommittedVectorDocumentSet_.contains(hash) ||
+            memorySyncCommittedVectorDocuments_.size() >= kMemorySyncCommittedVectorDocumentsCap) {
+            return;
+        }
+        memorySyncCommittedVectorDocumentSet_.insert(hash);
+        memorySyncCommittedVectorDocuments_.push_back(std::move(hash));
+    };
+
     // Vectors an embedding job committed, one row per item, document by document, so a new or
     // re-embedded vector reaches peers on the next cycle wherever the sweep happens to be.
     const auto publishCommittedVector = [&]() -> bool {
@@ -1171,10 +1280,20 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
                 state.committedVectorDocument = std::move(*next);
                 state.committedVectorChunkCursor.clear();
             }
-            if (selectivePublish && !isDocumentPublishedInSync(state.committedVectorDocument)) {
-                state.committedVectorDocument.clear();
-                state.committedVectorChunkCursor.clear();
-                continue;
+            if (selectivePublish) {
+                const auto gate = vectorGateForHash(state.committedVectorDocument);
+                if (gate == VectorGate::Unselected) {
+                    state.committedVectorDocument.clear();
+                    state.committedVectorChunkCursor.clear();
+                    continue;
+                }
+                if (gate == VectorGate::SelectedUnpublished) {
+                    auto pendingDocument = std::move(state.committedVectorDocument);
+                    state.committedVectorDocument.clear();
+                    state.committedVectorChunkCursor.clear();
+                    requeueCommittedVector(std::move(pendingDocument));
+                    return false;
+                }
             }
             auto records = vectorDatabase->getVectorsPage(state.committedVectorDocument,
                                                           state.committedVectorChunkCursor, 1);
@@ -1200,6 +1319,7 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
         if (!vectorDatabase || !state.vectorSweep.begin(vectorDatabase->changeGeneration())) {
             return false;
         }
+        bool pendingUnpublishedSelected = false;
         while (!shouldStop()) {
             auto records = vectorDatabase->getVectorsPage(state.vectorDocumentHashCursor,
                                                           state.vectorChunkIdCursor, 1);
@@ -1209,21 +1329,38 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
             if (records.value().empty()) {
                 // Pass complete. The next one starts from the beginning once the store has changed,
                 // so vectors added or re-embedded behind the cursor are published by it.
-                if (!state.vectorDocumentHashCursor.empty()) {
+                if (!state.vectorDocumentHashCursor.empty() && !pendingUnpublishedSelected) {
                     ++state.vectorSweepPasses;
                 }
                 state.vectorDocumentHashCursor.clear();
                 state.vectorChunkIdCursor.clear();
+                if (pendingUnpublishedSelected) {
+                    // Keep the pass running so vectors of selected documents whose document
+                    // record is not committed yet are retried after publication.
+                    return false;
+                }
                 state.vectorSweep.complete();
                 return false;
             }
             const auto& record = records.value().front();
-            state.vectorDocumentHashCursor = record.document_hash;
-            state.vectorChunkIdCursor = record.chunk_id;
-            if (selectivePublish && !isDocumentPublishedInSync(record.document_hash)) {
-                continue;
+            if (selectivePublish) {
+                const auto gate = vectorGateForHash(record.document_hash);
+                if (gate == VectorGate::Unselected) {
+                    // Deliberate filtered skip: advance past vectors outside the publish tag scope.
+                    state.vectorDocumentHashCursor = record.document_hash;
+                    state.vectorChunkIdCursor = record.chunk_id;
+                    continue;
+                }
+                if (gate == VectorGate::SelectedUnpublished) {
+                    state.vectorDocumentHashCursor = record.document_hash;
+                    state.vectorChunkIdCursor = record.chunk_id;
+                    pendingUnpublishedSelected = true;
+                    continue;
+                }
             }
             publishVectorRecord(record, /*reportSkip=*/state.vectorSweepPasses == 0);
+            state.vectorDocumentHashCursor = record.document_hash;
+            state.vectorChunkIdCursor = record.chunk_id;
             return true;
         }
         return false;
@@ -1337,14 +1474,15 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
                         return false;
                     }
                     const auto& [key, winner] = winners.front();
-                    state.topologyRetractionKeyCursor = key;
                     if (winner.isTombstone() || winner.origin != memorySync_->localNodeId()) {
+                        state.topologyRetractionKeyCursor = key;
                         continue;
                     }
                     auto retracted = adapter.retractIfLocallyAbsent(key, winner);
                     if (!retracted) {
                         throw std::runtime_error(retracted.error().message);
                     }
+                    state.topologyRetractionKeyCursor = key;
                     if (retracted.value()) {
                         ++recordsRetracted;
                         notifyMemorySyncStage("backfill.after_retraction");
