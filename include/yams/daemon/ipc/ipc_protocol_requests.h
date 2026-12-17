@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 
 namespace yams::daemon {
 
@@ -349,6 +350,9 @@ struct GrepRequest {
     bool invertMatch = false;
     int contextLines = 0;  // Combined context (overrides before/after if > 0)
     size_t maxMatches = 0; // 0 = unlimited per file
+    // Cap on match records returned across all files. Unset: the daemon's default window (20).
+    // 0: no cap.
+    std::optional<size_t> resultLimit;
 
     // Additional fields for feature parity
     std::vector<std::string> includePatterns; // File patterns to include

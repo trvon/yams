@@ -2007,8 +2007,9 @@ boost::asio::awaitable<Response> RequestDispatcher::handleGrepRequest(const Grep
             constexpr std::size_t kDefaultResultWindow = 20;
             const bool applyDefaultWindow =
                 !(req.countOnly || req.filesOnly || req.filesWithoutMatch || req.pathsOnly);
-            auto selection = grep_result_window::select(
-                serviceResp.results, applyDefaultWindow ? kDefaultResultWindow : 0);
+            const std::size_t window =
+                applyDefaultWindow ? req.resultLimit.value_or(kDefaultResultWindow) : 0;
+            auto selection = grep_result_window::select(serviceResp.results, window);
             GrepResponse response;
             response.filesSearched = serviceResp.filesSearched;
             response.matches = std::move(selection.matches);
@@ -2035,8 +2036,7 @@ boost::asio::awaitable<Response> RequestDispatcher::handleGrepRequest(const Grep
                 std::to_string(selection.stats.inputMatches - selection.stats.uniqueMatches);
             response.searchStats["result_window_truncated"] =
                 std::to_string(selection.stats.uniqueMatches - selection.stats.emittedMatches);
-            response.searchStats["result_window_limit"] =
-                std::to_string(applyDefaultWindow ? kDefaultResultWindow : 0);
+            response.searchStats["result_window_limit"] = std::to_string(window);
             response.filesWith = serviceResp.filesWith;
             response.filesWithout = serviceResp.filesWithout;
             response.pathsOnly = serviceResp.pathsOnly;

@@ -1050,6 +1050,9 @@ template <> struct ProtoBinding<GrepRequest> {
         o->set_after_context(r.afterContext);
         o->set_show_diff(r.showDiff);
         o->set_scope_path_prefix(yams::common::sanitizeUtf8(r.scopePathPrefix));
+        if (r.resultLimit) {
+            o->set_result_limit(static_cast<uint64_t>(*r.resultLimit));
+        }
         if (r.useSession && !r.sessionName.empty()) {
             o->set_session_id(yams::common::sanitizeUtf8(r.sessionName));
         }
@@ -1087,6 +1090,9 @@ template <> struct ProtoBinding<GrepRequest> {
         r.afterContext = i.after_context();
         r.showDiff = i.show_diff();
         r.scopePathPrefix = i.scope_path_prefix();
+        if (i.has_result_limit()) {
+            r.resultLimit = static_cast<size_t>(i.result_limit());
+        }
         if (!i.session_id().empty()) {
             r.useSession = true;
             r.sessionName = i.session_id();

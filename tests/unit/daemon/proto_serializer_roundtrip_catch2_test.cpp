@@ -896,6 +896,13 @@ TEST_CASE("ProtoSerializer roundtrip: Search and Grep requests and responses",
         CHECK(reqOut.useSession == true);
         CHECK(reqOut.sessionName == "sess-grep");
         CHECK(reqOut.instanceId == "inst-grep");
+        CHECK_FALSE(reqOut.resultLimit.has_value());
+
+        // An explicit 0 (no cap) must stay distinct from unset (daemon default window).
+        req.resultLimit = 0;
+        CHECK(roundtripRequest(req).resultLimit == std::optional<size_t>{0});
+        req.resultLimit = 75;
+        CHECK(roundtripRequest(req).resultLimit == std::optional<size_t>{75});
 
         GrepResponse resp{};
         GrepMatch m{};

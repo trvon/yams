@@ -274,6 +274,8 @@ message GrepRequest {
   int32 after_context = 25;
   bool show_diff = 26;
   string scope_path_prefix = 27; // Workspace root for daemon-owned cwd scoping
+  // Cap on match records across all files; unset uses the daemon default window, 0 is no cap.
+  optional uint64 result_limit = 28;
   string session_id = 99;
   string instance_id = 100;
 }
