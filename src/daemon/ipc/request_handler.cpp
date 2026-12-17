@@ -32,6 +32,9 @@
 #include <boost/asio/associated_executor.hpp>
 #include <boost/asio/async_result.hpp>
 #include <boost/asio/awaitable.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/bind_executor.hpp>
+#include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/local/stream_protocol.hpp>
@@ -160,6 +163,79 @@ await_with_timeout(Executor executor, std::chrono::milliseconds timeout, StartOp
                     });
                 }
             });
+        },
+        boost::asio::use_awaitable);
+}
+
+struct TimedReadOutcome {
+    boost::system::error_code ec;
+    std::size_t bytes{0};
+    bool timed_out{false};
+};
+
+// Read with an idle deadline. On timeout the pending async_read is explicitly cancelled and
+// awaited, so a timed-out read can never remain pending and consume (and discard) the next
+// frame that arrives on the persistent connection. All state transitions run on the
+// connection executor so timer cancellation and cancellation_signal::emit() are race-free.
+boost::asio::awaitable<TimedReadOutcome>
+read_with_timeout(boost::asio::local::stream_protocol::socket& socket,
+                  boost::asio::mutable_buffer buffer, std::chrono::milliseconds timeout) {
+    auto caller_exec = co_await boost::asio::this_coro::executor;
+    co_return co_await boost::asio::async_initiate<decltype(boost::asio::use_awaitable),
+                                                   void(std::exception_ptr, TimedReadOutcome)>(
+        [&socket, buffer, caller_exec, timeout](auto handler) mutable {
+            using HandlerT = std::decay_t<decltype(handler)>;
+            struct State {
+                boost::asio::steady_timer timer;
+                boost::asio::cancellation_signal cancel_sig;
+                std::optional<HandlerT> handler;
+                boost::asio::any_io_executor completion_exec;
+                bool done{false};
+                bool timed_out{false};
+
+                State(boost::asio::any_io_executor ex, HandlerT&& h,
+                      boost::asio::any_io_executor comp_ex)
+                    : timer(ex), handler(std::move(h)), completion_exec(std::move(comp_ex)) {}
+            };
+
+            auto completion_exec = boost::asio::get_associated_executor(handler, caller_exec);
+            auto state = std::make_shared<State>(caller_exec, std::move(handler),
+                                                 std::move(completion_exec));
+
+            boost::asio::async_read(
+                socket, buffer, boost::asio::transfer_at_least(1),
+                boost::asio::bind_cancellation_slot(
+                    state->cancel_sig.slot(),
+                    boost::asio::bind_executor(caller_exec, [state](
+                                                                const boost::system::error_code& ec,
+                                                                std::size_t bytes) mutable {
+                        if (state->done) {
+                            return;
+                        }
+                        state->done = true;
+                        state->timer.cancel();
+                        // If bytes arrived before cancellation took effect, report them
+                        // (ec == success) instead of dropping them as a timeout.
+                        const bool timed_out =
+                            state->timed_out && ec == boost::asio::error::operation_aborted;
+                        auto exec = std::move(state->completion_exec);
+                        auto h = std::move(*state->handler);
+                        state->handler.reset();
+                        boost::asio::post(exec, [h = std::move(h), ec, bytes, timed_out]() mutable {
+                            std::move(h)(std::exception_ptr{},
+                                         TimedReadOutcome{ec, bytes, timed_out});
+                        });
+                    })));
+
+            state->timer.expires_after(timeout);
+            state->timer.async_wait(boost::asio::bind_executor(
+                caller_exec, [state](const boost::system::error_code& timer_ec) mutable {
+                    if (timer_ec == boost::asio::error::operation_aborted || state->done) {
+                        return;
+                    }
+                    state->timed_out = true;
+                    state->cancel_sig.emit(boost::asio::cancellation_type::terminal);
+                }));
         },
         boost::asio::use_awaitable);
 }
@@ -656,17 +732,8 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
             const std::uint32_t idle_timeout_budget =
                 single_use_reuse_probe ? 1u : kMaxIdleTimeouts;
 
-            auto executor = co_await boost::asio::this_coro::executor;
-            using ReadResult = std::tuple<boost::system::error_code, std::size_t>;
-            auto read_or_timeout = co_await await_with_timeout<ReadResult>(
-                executor, read_timeout, [sock, &buf](auto finish) mutable {
-                    boost::asio::async_read(
-                        *sock, boost::asio::buffer(buf), boost::asio::transfer_at_least(1),
-                        [finish = std::move(finish)](const boost::system::error_code& ec,
-                                                     std::size_t bytes) mutable {
-                            finish(ReadResult{ec, bytes});
-                        });
-                });
+            auto read_result =
+                co_await read_with_timeout(*sock, boost::asio::buffer(buf), read_timeout);
 
             if (connection_closing_.load(std::memory_order_acquire)) {
                 spdlog::debug("Closing connection: writer latched connection_closing_");
@@ -675,7 +742,7 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
             }
 
             size_t bytes_read = 0;
-            if (read_or_timeout.index() == 1) {
+            if (read_result.timed_out) {
                 const uint64_t sock_fd = sock && sock->is_open()
                                              ? static_cast<uint64_t>(sock->native_handle())
                                              : static_cast<uint64_t>(-1);
@@ -704,14 +771,14 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                 continue;
             } else {
                 // Header/payload bytes became available
-                const auto [read_ec, read_bytes] = std::get<0>(read_or_timeout);
+                const auto& read_ec = read_result.ec;
                 if (read_ec) {
                     spdlog::debug("Closing connection: read error {} ({})", read_ec.message(),
                                   read_ec.value());
                     close_connection_socket();
                     break;
                 }
-                bytes_read = read_bytes;
+                bytes_read = read_result.bytes;
                 spdlog::debug("socket.async_read returned {} bytes", bytes_read);
                 consecutive_idle_timeouts = 0; // traffic observed, reset idle counter
                 if (on_activity && bytes_read > 0) {
