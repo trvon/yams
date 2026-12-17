@@ -923,7 +923,8 @@ message GraphLinkRequest {
   string src = 1;
   string dst = 2;
   string relation = 3;
-  float weight = 4;
+  // Unset means 1.0; explicit presence keeps a requested weight of 0 distinct from unset.
+  optional float weight = 4;
   string ns = 5;
   string note = 6;
   repeated KvPair properties = 7;

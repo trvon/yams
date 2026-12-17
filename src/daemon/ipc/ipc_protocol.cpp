@@ -418,9 +418,9 @@ static constexpr MessageType kRequestTypeMap[] = {
     MessageType::KgIngestRequest,            // 45
     MessageType::MetadataValueCountsRequest, // 46
     MessageType::MemorySyncRequest,          // 47
-    MessageType::RepairRequest_MsgType,      // 56 (RepairRequest)
-    MessageType::UnlinkPathRequest,          // 48
-    MessageType::KgRemoveRequest,            // 49
+    MessageType::RepairRequest_MsgType,      // 48 (RepairRequest)
+    MessageType::UnlinkPathRequest,          // 49
+    MessageType::KgRemoveRequest,            // 50
     MessageType::GraphLinkRequest,           // 51
     MessageType::GraphUnlinkRequest          // 52
 };

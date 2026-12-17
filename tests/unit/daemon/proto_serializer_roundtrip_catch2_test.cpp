@@ -6,6 +6,7 @@
 #include <yams/daemon/ipc/ipc_protocol.h>
 #include <yams/daemon/ipc/proto_serializer.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -1378,6 +1379,28 @@ TEST_CASE("ProtoSerializer roundtrip: Graph, KG, Metadata, Snapshots, Restore, R
         CHECK(linkReqOut.properties[0].first == "source");
         CHECK(linkReqOut.properties[0].second == "ci");
         CHECK(linkReqOut.cwd == "/workspace");
+
+        GraphLinkRequest zeroWeight{};
+        zeroWeight.weight = 0.0f;
+        CHECK(roundtripRequest(zeroWeight).weight == 0.0f);
+
+        // A client that leaves weight unset gets 1.0, not proto3's implicit 0.
+        GraphLinkRequest weightOnly{};
+        weightOnly.weight = 0.5f;
+        auto encoded = ProtoSerializer::encode_payload(makeRequestMsg(weightOnly, 7));
+        REQUIRE(encoded.has_value());
+        auto bytes = encoded.value();
+        // graph_link_request (field 193, length 5) holding only weight (field 4, fixed32).
+        const std::vector<uint8_t> weightField{0x8A, 0x0C, 0x05, 0x25};
+        auto at = std::search(bytes.begin(), bytes.end(), weightField.begin(), weightField.end());
+        REQUIRE(at != bytes.end());
+        at[2] = 0x00;
+        bytes.erase(at + 3, at + 8);
+        auto decoded = ProtoSerializer::decode_payload(std::span<const uint8_t>{bytes});
+        REQUIRE(decoded.has_value());
+        const auto& unsetReq = std::get<Request>(decoded.value().payload);
+        REQUIRE(std::holds_alternative<GraphLinkRequest>(unsetReq));
+        CHECK(std::get<GraphLinkRequest>(unsetReq).weight == 1.0f);
 
         GraphLinkResponse linkResp{};
         linkResp.srcNodeKey = "doc:aaa";

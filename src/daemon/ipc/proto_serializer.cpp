@@ -2834,7 +2834,7 @@ template <> struct ProtoBinding<GraphLinkRequest> {
         r.src = i.src();
         r.dst = i.dst();
         r.relation = i.relation();
-        r.weight = i.weight();
+        r.weight = i.has_weight() ? i.weight() : 1.0f;
         r.ns = i.ns();
         r.note = i.note();
         reserve_from_proto_size(r.properties, i.properties_size());

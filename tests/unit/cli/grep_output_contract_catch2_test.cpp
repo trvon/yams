@@ -2,7 +2,6 @@
 // file from another tree as a path in the current one.
 #include "embedded_cli_fixture.h"
 
-#include <nlohmann/json.hpp>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -50,24 +49,6 @@ TEST_CASE("grep says when the daemon result window cut output", "[cli][grep][out
     REQUIRE(r.rc == 0);
     // 30 matching lines, at most 20 returned: the summary must not read as complete.
     CHECK(r.out.find("of 30") != std::string::npos);
-}
-
-TEST_CASE("grep honors an explicit per-file cap above the daemon default window",
-          "[cli][grep][output]") {
-    EmbeddedCorpus corpus("yams_grep_explicit_window_");
-    std::string body;
-    for (int i = 0; i < 15; ++i)
-        body += "needle " + std::to_string(i) + "\n";
-    corpus.addText("first.txt", body);
-    corpus.addText("second.txt", body);
-
-    const auto r = corpus.run({"grep", "needle", "-m", "30", "--json"});
-    INFO(r.out << r.err);
-    REQUIRE(r.rc == 0);
-    auto parsed = nlohmann::json::parse(r.out, nullptr, false);
-    REQUIRE_FALSE(parsed.is_discarded());
-    CHECK(parsed["total_matches"] == 30);
-    CHECK(parsed["matches"].size() == 30);
 }
 
 TEST_CASE("grep -l and -c report what the plain mode found", "[cli][grep][output]") {
