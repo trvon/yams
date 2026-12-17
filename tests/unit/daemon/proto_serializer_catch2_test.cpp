@@ -689,6 +689,30 @@ TEST_CASE("Graph removal is a distinct, admitted write operation",
     CHECK_FALSE(wireHasTopLevelField(wire.value(), kKgIngestRequestFieldNumber));
 }
 
+TEST_CASE("GraphLink and GraphUnlink are distinct, admitted operations",
+          "[proto][serializer][graph-link]") {
+    CHECK(AdmissionPolicy::classify(Request{GraphLinkRequest{}}) == CommandClass::write);
+    CHECK(AdmissionPolicy::classify(Request{GraphUnlinkRequest{}}) == CommandClass::write);
+
+    GraphLinkRequest link{"paper:a", "paper:b", "cites", 0.5f, "pb", "note", {{"k", "v"}}, "/cwd"};
+    Request linkRequest{link};
+    CHECK(getMessageType(linkRequest) == MessageType::GraphLinkRequest);
+    CHECK(getRequestName(linkRequest) == "GraphLink");
+    CHECK(getMessageType(Response{GraphLinkResponse{}}) == MessageType::GraphLinkResponse);
+
+    GraphUnlinkRequest unlink{"paper:a", "paper:b", "cites", "pb", true, "/cwd"};
+    Request unlinkRequest{unlink};
+    CHECK(getMessageType(unlinkRequest) == MessageType::GraphUnlinkRequest);
+    CHECK(getRequestName(unlinkRequest) == "GraphUnlink");
+    CHECK(getMessageType(Response{GraphUnlinkResponse{}}) == MessageType::GraphUnlinkResponse);
+
+    Message message{};
+    message.payload = linkRequest;
+    const auto wire = ProtoSerializer::encode_payload(message);
+    REQUIRE(wire.has_value());
+    CHECK_FALSE(wireHasTopLevelField(wire.value(), 54)); // kg_ingest_request
+}
+
 TEST_CASE("ProtoSerializer ErrorResponse round-trips structured conflict detailsJson",
           "[proto][serializer][error][conflict]") {
     SECTION("with conflict detailsJson populated") {

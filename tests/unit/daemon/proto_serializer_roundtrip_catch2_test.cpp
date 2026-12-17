@@ -1357,6 +1357,82 @@ TEST_CASE("ProtoSerializer roundtrip: Graph, KG, Metadata, Snapshots, Restore, R
         CHECK(remRespOut.refused == false);
     }
 
+    SECTION("GraphLink and GraphUnlink requests/responses") {
+        GraphLinkRequest linkReq{};
+        linkReq.src = "findings/security/f-1.md";
+        linkReq.dst = "tasks/t-1.json";
+        linkReq.relation = "SUPPORTS";
+        linkReq.weight = 0.75f;
+        linkReq.ns = "opencode-blackboard";
+        linkReq.note = "verified";
+        linkReq.properties = {{"source", "ci"}, {"tier", "1"}};
+        linkReq.cwd = "/workspace";
+        auto linkReqOut = roundtripRequest(linkReq);
+        CHECK(linkReqOut.src == linkReq.src);
+        CHECK(linkReqOut.dst == linkReq.dst);
+        CHECK(linkReqOut.relation == linkReq.relation);
+        CHECK(linkReqOut.weight == Catch::Approx(0.75f));
+        CHECK(linkReqOut.ns == "opencode-blackboard");
+        CHECK(linkReqOut.note == "verified");
+        REQUIRE(linkReqOut.properties.size() == 2);
+        CHECK(linkReqOut.properties[0].first == "source");
+        CHECK(linkReqOut.properties[0].second == "ci");
+        CHECK(linkReqOut.cwd == "/workspace");
+
+        GraphLinkResponse linkResp{};
+        linkResp.srcNodeKey = "doc:aaa";
+        linkResp.dstNodeKey = "doc:bbb";
+        linkResp.relation = "supports";
+        linkResp.weight = 0.75f;
+        linkResp.ns = "opencode-blackboard";
+        linkResp.success = true;
+        linkResp.inserted = true;
+        linkResp.nodesInserted = 2;
+        linkResp.propertiesJson = R"({"ns":"opencode-blackboard","note":"verified"})";
+        auto linkRespOut = roundtripResponse(linkResp);
+        CHECK(linkRespOut.srcNodeKey == "doc:aaa");
+        CHECK(linkRespOut.dstNodeKey == "doc:bbb");
+        CHECK(linkRespOut.relation == "supports");
+        CHECK(linkRespOut.weight == Catch::Approx(0.75f));
+        CHECK(linkRespOut.ns == "opencode-blackboard");
+        CHECK(linkRespOut.success);
+        CHECK(linkRespOut.inserted);
+        CHECK(linkRespOut.nodesInserted == 2);
+        CHECK(linkRespOut.propertiesJson == linkResp.propertiesJson);
+
+        GraphUnlinkRequest unlinkReq{};
+        unlinkReq.src = "doc:aaa";
+        unlinkReq.dst = "doc:bbb";
+        unlinkReq.relation = "supports";
+        unlinkReq.ns = "opencode-blackboard";
+        unlinkReq.dryRun = true;
+        unlinkReq.cwd = "/workspace";
+        auto unlinkReqOut = roundtripRequest(unlinkReq);
+        CHECK(unlinkReqOut.src == "doc:aaa");
+        CHECK(unlinkReqOut.dst == "doc:bbb");
+        CHECK(unlinkReqOut.relation == "supports");
+        CHECK(unlinkReqOut.ns == "opencode-blackboard");
+        CHECK(unlinkReqOut.dryRun);
+        CHECK(unlinkReqOut.cwd == "/workspace");
+
+        GraphUnlinkResponse unlinkResp{};
+        unlinkResp.srcNodeKey = "doc:aaa";
+        unlinkResp.dstNodeKey = "doc:bbb";
+        unlinkResp.relation = "supports";
+        unlinkResp.ns = "opencode-blackboard";
+        unlinkResp.matched = true;
+        unlinkResp.removed = true;
+        unlinkResp.refused = false;
+        auto unlinkRespOut = roundtripResponse(unlinkResp);
+        CHECK(unlinkRespOut.srcNodeKey == "doc:aaa");
+        CHECK(unlinkRespOut.dstNodeKey == "doc:bbb");
+        CHECK(unlinkRespOut.relation == "supports");
+        CHECK(unlinkRespOut.ns == "opencode-blackboard");
+        CHECK(unlinkRespOut.matched);
+        CHECK(unlinkRespOut.removed);
+        CHECK_FALSE(unlinkRespOut.refused);
+    }
+
     SECTION("GraphQueryRequest and GraphQueryResponse") {
         GraphQueryRequest req{};
         req.documentHash = "dh";

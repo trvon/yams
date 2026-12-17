@@ -240,6 +240,14 @@ template <typename T> struct GraphOpCompletion {
 };
 using GraphIngestCompletion = GraphOpCompletion<GraphIngestOutcome>;
 using GraphRemoveCompletion = GraphOpCompletion<metadata::NamespaceRemovalResult>;
+struct GraphUnlinkOutcome {
+    bool matched = false;
+    bool removed = false;
+    bool refused = false;
+    std::string refuseReason;
+    bool dryRun = false;
+};
+using GraphUnlinkCompletion = GraphOpCompletion<GraphUnlinkOutcome>;
 
 struct IngestGraphOp {
     std::vector<metadata::KGNode> nodes;
@@ -259,6 +267,15 @@ struct DeleteGraphNamespaceOp {
     bool includeForeignEdges = false;
     std::shared_ptr<GraphRemoveCompletion> completion;
 };
+// Removes one edge identified by endpoints + relation, only when its properties.ns equals op.ns.
+struct DeleteGraphEdgeOp {
+    std::string srcNodeKey;
+    std::string dstNodeKey;
+    std::string relation;
+    std::string ns;
+    bool dryRun = false;
+    std::shared_ptr<GraphUnlinkCompletion> completion;
+};
 struct AcknowledgeKnowledgeGraphOp {
     std::int64_t documentId{0};
     std::string token;
@@ -274,7 +291,8 @@ using WriteOp =
                  UpsertTreeSnapshotOp, SetMetadataBatchOp, UpdateExtractionStatusOp,
                  UpdateEmbeddingStatusByHashOp, UpdateEmbeddingStatusByHashesOp,
                  CompleteDocumentEmbeddingsByHashesOp, InsertRelationshipOp, AddSymSpellTermsOp,
-                 AcknowledgeKnowledgeGraphOp, IngestGraphOp, DeleteGraphNamespaceOp>;
+                 AcknowledgeKnowledgeGraphOp, IngestGraphOp, DeleteGraphNamespaceOp,
+                 DeleteGraphEdgeOp>;
 
 struct WriteBatch {
     struct KnowledgeGraphCompletionRecord {
@@ -490,6 +508,7 @@ private:
                          std::unordered_map<std::string, std::int64_t>& nodeKeyToId);
     Result<void> applyOp(metadata::KnowledgeGraphStore::WriteBatch& kgBatch,
                          DeleteGraphNamespaceOp& op);
+    Result<void> applyOp(metadata::KnowledgeGraphStore::WriteBatch& kgBatch, DeleteGraphEdgeOp& op);
     Result<void> applyMetadataOp(UpdateRepairStatusOp& op);
     Result<void> applyMetadataOp(UpsertTreeSnapshotOp& op);
     Result<void> applyMetadataOp(SetMetadataBatchOp& op);

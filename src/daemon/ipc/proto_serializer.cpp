@@ -2810,6 +2810,165 @@ template <> struct ProtoBinding<KgRemoveResponse> {
     }
 };
 
+template <> struct ProtoBinding<GraphLinkRequest> {
+    static constexpr Envelope::PayloadCase case_v = Envelope::kGraphLinkRequest;
+    static void set(Envelope& env, const GraphLinkRequest& r) {
+        auto* o = env.mutable_graph_link_request();
+        o->set_src(yams::common::sanitizeUtf8(r.src));
+        o->set_dst(yams::common::sanitizeUtf8(r.dst));
+        o->set_relation(yams::common::sanitizeUtf8(r.relation));
+        o->set_weight(r.weight);
+        o->set_ns(yams::common::sanitizeUtf8(r.ns));
+        o->set_note(yams::common::sanitizeUtf8(r.note));
+        o->mutable_properties()->Reserve(static_cast<int>(r.properties.size()));
+        for (const auto& [key, value] : r.properties) {
+            auto* kv = o->add_properties();
+            kv->set_key(yams::common::sanitizeUtf8(key));
+            kv->set_value(yams::common::sanitizeUtf8(value));
+        }
+        o->set_cwd(yams::common::sanitizeUtf8(r.cwd));
+    }
+    static GraphLinkRequest get(const Envelope& env) {
+        const auto& i = env.graph_link_request();
+        GraphLinkRequest r{};
+        r.src = i.src();
+        r.dst = i.dst();
+        r.relation = i.relation();
+        r.weight = i.weight();
+        r.ns = i.ns();
+        r.note = i.note();
+        reserve_from_proto_size(r.properties, i.properties_size());
+        for (const auto& kv : i.properties()) {
+            r.properties.emplace_back(kv.key(), kv.value());
+        }
+        r.cwd = i.cwd();
+        return r;
+    }
+};
+
+template <> struct ProtoBinding<GraphLinkResponse> {
+    static constexpr Envelope::PayloadCase case_v = Envelope::kGraphLinkResponse;
+    static void set(Envelope& env, const GraphLinkResponse& r) {
+        auto* o = env.mutable_graph_link_response();
+        o->set_src_node_key(yams::common::sanitizeUtf8(r.srcNodeKey));
+        o->set_dst_node_key(yams::common::sanitizeUtf8(r.dstNodeKey));
+        o->set_relation(yams::common::sanitizeUtf8(r.relation));
+        o->set_weight(r.weight);
+        o->set_ns(yams::common::sanitizeUtf8(r.ns));
+        o->set_success(r.success);
+        o->set_inserted(r.inserted);
+        o->set_updated(r.updated);
+        o->set_skipped(r.skipped);
+        o->set_nodes_inserted(r.nodesInserted);
+        o->set_nodes_updated(r.nodesUpdated);
+        o->set_nodes_skipped(r.nodesSkipped);
+        for (const auto& c : r.nsConflicts) {
+            auto* wire = o->add_ns_conflicts();
+            wire->set_kind(yams::common::sanitizeUtf8(c.kind));
+            wire->set_node_key(yams::common::sanitizeUtf8(c.nodeKey));
+            wire->set_src_node_key(yams::common::sanitizeUtf8(c.srcNodeKey));
+            wire->set_dst_node_key(yams::common::sanitizeUtf8(c.dstNodeKey));
+            wire->set_relation(yams::common::sanitizeUtf8(c.relation));
+            wire->set_existing_ns(yams::common::sanitizeUtf8(c.existingNs));
+            wire->set_requested_ns(yams::common::sanitizeUtf8(c.requestedNs));
+            wire->set_reason(yams::common::sanitizeUtf8(c.reason));
+        }
+        for (const auto& edge : r.unresolvedEdges) {
+            auto* wire = o->add_unresolved_edges();
+            wire->set_src_node_key(yams::common::sanitizeUtf8(edge.srcNodeKey));
+            wire->set_dst_node_key(yams::common::sanitizeUtf8(edge.dstNodeKey));
+            wire->set_relation(yams::common::sanitizeUtf8(edge.relation));
+            wire->set_src_missing(edge.srcMissing);
+            wire->set_dst_missing(edge.dstMissing);
+        }
+        o->set_properties_json(yams::common::sanitizeUtf8(r.propertiesJson));
+    }
+    static GraphLinkResponse get(const Envelope& env) {
+        const auto& i = env.graph_link_response();
+        GraphLinkResponse r{};
+        r.srcNodeKey = i.src_node_key();
+        r.dstNodeKey = i.dst_node_key();
+        r.relation = i.relation();
+        r.weight = i.weight();
+        r.ns = i.ns();
+        r.success = i.success();
+        r.inserted = i.inserted();
+        r.updated = i.updated();
+        r.skipped = i.skipped();
+        r.nodesInserted = i.nodes_inserted();
+        r.nodesUpdated = i.nodes_updated();
+        r.nodesSkipped = i.nodes_skipped();
+        reserve_from_proto_size(r.nsConflicts, i.ns_conflicts_size());
+        for (const auto& c : i.ns_conflicts()) {
+            r.nsConflicts.push_back(
+                KgIngestNsConflict{c.kind(), c.node_key(), c.src_node_key(), c.dst_node_key(),
+                                   c.relation(), c.existing_ns(), c.requested_ns(), c.reason()});
+        }
+        reserve_from_proto_size(r.unresolvedEdges, i.unresolved_edges_size());
+        for (const auto& edge : i.unresolved_edges()) {
+            r.unresolvedEdges.push_back(
+                KgIngestUnresolvedEdge{edge.src_node_key(), edge.dst_node_key(), edge.relation(),
+                                       edge.src_missing(), edge.dst_missing()});
+        }
+        r.propertiesJson = i.properties_json();
+        return r;
+    }
+};
+
+template <> struct ProtoBinding<GraphUnlinkRequest> {
+    static constexpr Envelope::PayloadCase case_v = Envelope::kGraphUnlinkRequest;
+    static void set(Envelope& env, const GraphUnlinkRequest& r) {
+        auto* o = env.mutable_graph_unlink_request();
+        o->set_src(yams::common::sanitizeUtf8(r.src));
+        o->set_dst(yams::common::sanitizeUtf8(r.dst));
+        o->set_relation(yams::common::sanitizeUtf8(r.relation));
+        o->set_ns(yams::common::sanitizeUtf8(r.ns));
+        o->set_dry_run(r.dryRun);
+        o->set_cwd(yams::common::sanitizeUtf8(r.cwd));
+    }
+    static GraphUnlinkRequest get(const Envelope& env) {
+        const auto& i = env.graph_unlink_request();
+        GraphUnlinkRequest r{};
+        r.src = i.src();
+        r.dst = i.dst();
+        r.relation = i.relation();
+        r.ns = i.ns();
+        r.dryRun = i.dry_run();
+        r.cwd = i.cwd();
+        return r;
+    }
+};
+
+template <> struct ProtoBinding<GraphUnlinkResponse> {
+    static constexpr Envelope::PayloadCase case_v = Envelope::kGraphUnlinkResponse;
+    static void set(Envelope& env, const GraphUnlinkResponse& r) {
+        auto* o = env.mutable_graph_unlink_response();
+        o->set_src_node_key(yams::common::sanitizeUtf8(r.srcNodeKey));
+        o->set_dst_node_key(yams::common::sanitizeUtf8(r.dstNodeKey));
+        o->set_relation(yams::common::sanitizeUtf8(r.relation));
+        o->set_ns(yams::common::sanitizeUtf8(r.ns));
+        o->set_matched(r.matched);
+        o->set_removed(r.removed);
+        o->set_refused(r.refused);
+        o->set_refuse_reason(yams::common::sanitizeUtf8(r.refuseReason));
+        o->set_dry_run(r.dryRun);
+    }
+    static GraphUnlinkResponse get(const Envelope& env) {
+        const auto& i = env.graph_unlink_response();
+        GraphUnlinkResponse r{};
+        r.srcNodeKey = i.src_node_key();
+        r.dstNodeKey = i.dst_node_key();
+        r.relation = i.relation();
+        r.ns = i.ns();
+        r.matched = i.matched();
+        r.removed = i.removed();
+        r.refused = i.refused();
+        r.refuseReason = i.refuse_reason();
+        r.dryRun = i.dry_run();
+        return r;
+    }
+};
+
 template <> struct ProtoBinding<GraphValidateRequest> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kGraphValidateRequest;
     static void set(Envelope& env, const GraphValidateRequest& /*r*/) {

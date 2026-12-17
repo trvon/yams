@@ -61,44 +61,6 @@ fetchDocumentByNameCandidates(yams::daemon::DaemonClient& client, yams::daemon::
     co_return result;
 }
 
-boost::asio::awaitable<Result<bool>> graphNodeExists(yams::daemon::DaemonClient& client,
-                                                     std::string_view nodeKey) {
-    yams::daemon::GraphQueryRequest req;
-    req.nodeKey = std::string(nodeKey);
-    req.maxDepth = 0;
-    req.maxResults = 0;
-    req.maxResultsPerDepth = 0;
-    req.limit = 0;
-    auto res = co_await client.call(req);
-    if (!res) {
-        if (res.error().code == ErrorCode::NotFound) {
-            co_return false;
-        }
-        co_return res.error();
-    }
-    if (!res.value().kgAvailable) {
-        co_return Error{ErrorCode::NotInitialized, "Knowledge graph not available"};
-    }
-    co_return !res.value().originNode.nodeKey.empty() || res.value().originNode.nodeId > 0;
-}
-
-Result<GraphLinkResolvedEndpoint> makeDocumentEndpoint(const yams::daemon::GetResponse& doc,
-                                                       std::string_view endpointLabel,
-                                                       std::string_view ref) {
-    if (doc.hash.empty()) {
-        return Error{ErrorCode::InvalidData, "Resolved link " + std::string(endpointLabel) + " '" +
-                                                 std::string(ref) + "' has no content hash"};
-    }
-    GraphLinkResolvedEndpoint endpoint;
-    endpoint.nodeKey = "doc:" + doc.hash;
-    yams::daemon::KgIngestNode node;
-    node.nodeKey = endpoint.nodeKey;
-    node.label = !doc.path.empty() ? doc.path : (!doc.name.empty() ? doc.name : doc.fileName);
-    node.type = "document";
-    endpoint.ensureDocumentNode = std::move(node);
-    return endpoint;
-}
-
 } // namespace
 
 boost::asio::awaitable<Result<yams::daemon::GraphQueryResponse>>
@@ -250,89 +212,6 @@ executeDocumentGraphLookup(yams::daemon::DaemonClient& client,
     }
 
     co_return docResp;
-}
-
-boost::asio::awaitable<Result<GraphLinkResolvedEndpoint>>
-resolveGraphLinkEndpoint(yams::daemon::DaemonClient& client, std::string_view ref,
-                         std::string_view endpointLabel, const std::filesystem::path& cwd) {
-    if (ref.empty()) {
-        co_return Error{ErrorCode::InvalidArgument,
-                        "Link " + std::string(endpointLabel) + " endpoint must not be empty"};
-    }
-
-    const auto kind = classifyGraphLinkEndpoint(ref);
-
-    if (kind == GraphLinkRefKind::KnownNodeKey) {
-        auto exists = co_await graphNodeExists(client, ref);
-        if (!exists) {
-            co_return exists.error();
-        }
-        if (exists.value()) {
-            co_return GraphLinkResolvedEndpoint{.nodeKey = std::string(ref),
-                                                .ensureDocumentNode = std::nullopt};
-        }
-        if (ref.starts_with("doc:")) {
-            yams::daemon::GetRequest docReq;
-            docReq.hash = std::string(ref.substr(4));
-            docReq.metadataOnly = true;
-            auto docRes = co_await client.get(docReq);
-            if (docRes) {
-                co_return makeDocumentEndpoint(docRes.value(), endpointLabel, ref);
-            }
-            if (docRes.error().code != ErrorCode::NotFound) {
-                co_return Error{docRes.error().code,
-                                "Failed to resolve link " + std::string(endpointLabel) + " '" +
-                                    std::string(ref) + "': " + docRes.error().message};
-            }
-        }
-        co_return Error{ErrorCode::NotFound, "Link " + std::string(endpointLabel) +
-                                                 " endpoint not found in knowledge graph: '" +
-                                                 std::string(ref) + "'"};
-    }
-
-    if (kind == GraphLinkRefKind::HashCandidate) {
-        yams::daemon::GetRequest docReq;
-        docReq.hash = std::string(ref);
-        docReq.metadataOnly = true;
-        auto docRes = co_await client.get(docReq);
-        if (docRes) {
-            co_return makeDocumentEndpoint(docRes.value(), endpointLabel, ref);
-        }
-        if (docRes.error().code != ErrorCode::NotFound) {
-            co_return Error{docRes.error().code,
-                            "Failed to resolve link " + std::string(endpointLabel) + " '" +
-                                std::string(ref) + "': " + docRes.error().message};
-        }
-        // NotFound as hash: fall through to logical document name / path lookup.
-    }
-
-    yams::daemon::GetRequest nameReq;
-    nameReq.metadataOnly = true;
-    auto nameRes = co_await fetchDocumentByNameCandidates(client, nameReq, std::string(ref), cwd);
-    if (nameRes) {
-        co_return makeDocumentEndpoint(nameRes.value(), endpointLabel, ref);
-    }
-    if (nameRes.error().code != ErrorCode::NotFound) {
-        co_return Error{nameRes.error().code,
-                        "Failed to resolve link " + std::string(endpointLabel) + " '" +
-                            std::string(ref) + "': " + nameRes.error().message};
-    }
-
-    if (isFallbackGraphNodeKeyCandidate(ref)) {
-        auto exists = co_await graphNodeExists(client, ref);
-        if (!exists) {
-            co_return exists.error();
-        }
-        if (exists.value()) {
-            co_return GraphLinkResolvedEndpoint{.nodeKey = std::string(ref),
-                                                .ensureDocumentNode = std::nullopt};
-        }
-    }
-
-    co_return Error{ErrorCode::NotFound,
-                    "Link " + std::string(endpointLabel) + " endpoint not found: '" +
-                        std::string(ref) +
-                        "' (provide a stored document name/path/hash or an existing KG node key)"};
 }
 
 } // namespace yams::cli
