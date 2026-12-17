@@ -499,6 +499,9 @@ public:
                 dreq.matchAllTags = matchAllTags_;
                 dreq.colorMode = colorMode_;
                 dreq.maxMatches = maxCount_;
+                if (maxResults_) {
+                    dreq.resultLimit = *maxResults_;
+                }
 
                 // Session scoping: enable hot path optimization only when session is active
                 bool hasActiveSession = !noSession_ && !sessionPatterns_.empty();
