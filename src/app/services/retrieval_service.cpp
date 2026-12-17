@@ -87,6 +87,7 @@ static yams::daemon::GrepRequest makeGrepRequest(const GrepOptions& req_opts) {
     req.invertMatch = req_opts.invertMatch;
     req.contextLines = req_opts.contextLines;
     req.maxMatches = req_opts.maxMatches;
+    req.resultLimit = req_opts.resultLimit;
     req.includePatterns = req_opts.includePatterns;
     req.recursive = req_opts.recursive;
     req.wholeWord = req_opts.wholeWord;

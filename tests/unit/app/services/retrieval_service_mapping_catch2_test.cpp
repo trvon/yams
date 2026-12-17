@@ -106,6 +106,7 @@ TEST_CASE("RetrievalService testing helpers map Grep options", "[retrieval][serv
     in.invertMatch = true;
     in.contextLines = 2;
     in.maxMatches = 7;
+    in.resultLimit = 0;
     in.includePatterns = {"*.cpp"};
     in.recursive = false;
     in.wholeWord = true;
@@ -137,6 +138,7 @@ TEST_CASE("RetrievalService testing helpers map Grep options", "[retrieval][serv
     CHECK(out.invertMatch == in.invertMatch);
     CHECK(out.contextLines == in.contextLines);
     CHECK(out.maxMatches == in.maxMatches);
+    CHECK(out.resultLimit == in.resultLimit);
     CHECK(out.includePatterns == in.includePatterns);
     CHECK(out.recursive == in.recursive);
     CHECK(out.wholeWord == in.wholeWord);

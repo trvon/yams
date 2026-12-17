@@ -74,6 +74,9 @@ struct GrepOptions {
     bool invertMatch = false;
     int contextLines = 0;
     size_t maxMatches = 0;
+    // Cap on match records returned across all files. Unset: daemon default window (20).
+    // 0: no cap.
+    std::optional<size_t> resultLimit;
     std::vector<std::string> includePatterns;
     bool recursive = true;
     bool wholeWord = false;
