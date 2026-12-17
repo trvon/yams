@@ -1,6 +1,7 @@
 #pragma once
 
 #include <nlohmann/json.hpp>
+#include <yams/app/services/graph_link_service.hpp>
 #include <yams/core/types.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
 
@@ -67,55 +68,15 @@ nlohmann::json graphIngestProgressToJson(const GraphIngestProgress& progress);
 nlohmann::json graphRemoveResponseToJson(const daemon::KgRemoveResponse& response,
                                          std::string_view ns, std::string_view relation);
 
-// Endpoint classification for `yams graph link <src> --rel <relation> <dst>`.
-enum class GraphLinkRefKind {
-    KnownNodeKey,
-    HashCandidate,
-    DocumentNameOrPath,
-};
-
-// True for Windows drive-letter paths like "C:\foo", "c:/foo", or "C:".
-bool isWindowsDrivePath(std::string_view value);
-
-// True when `ref` starts with a known YAMS KG node key prefix (doc:, blob:, path:, tag:, entity:,
-// nl_entity:, topology:, segment:) with a non-empty suffix, and is not a Windows drive path.
-bool hasKnownGraphNodeKeyPrefix(std::string_view ref);
-
-// True when `ref` looks like an arbitrary `<prefix>:<suffix>` KG node key suitable for fallback
-// lookup after document resolution returns NotFound (guards Windows drive paths and path strings).
-bool isFallbackGraphNodeKeyCandidate(std::string_view ref);
-
-GraphLinkRefKind classifyGraphLinkEndpoint(std::string_view ref);
-
-// Normalize a relation via yams::metadata::normalizeRelationName; fails when empty.
-Result<std::string> normalizeGraphLinkRelation(std::string_view relation);
-
-// Validate that an edge weight is finite and non-negative (>= 0.0).
-Result<float> validateGraphLinkWeight(float weight);
-
-// Build edge properties JSON from optional --ns, --note, and repeatable --prop key=value flags.
-// Returns empty string when no properties are present (keeping the edge un-namespaced).
-Result<std::string> buildGraphLinkPropertiesJson(std::string_view ns, std::string_view note,
-                                                 const std::vector<std::string>& propPairs);
-
-struct GraphLinkResolvedEndpoint {
-    std::string nodeKey;
-    // Un-namespaced `doc:<hash>` node to upsert with skipExistingNodes=true when the endpoint
-    // resolved to a stored document, so pre-existing docs without a KG doc node link cleanly.
-    std::optional<daemon::KgIngestNode> ensureDocumentNode;
-};
-
-struct GraphLinkRequestOptions {
-    GraphLinkResolvedEndpoint src;
-    GraphLinkResolvedEndpoint dst;
-    std::string relation;
-    float weight{1.0f};
-    std::string ns;
-    std::string note;
-    std::vector<std::string> props;
-};
-
-Result<daemon::KgIngestRequest> buildGraphLinkIngestRequest(const GraphLinkRequestOptions& options);
+// Endpoint classification and validation are shared with the daemon GraphLink/GraphUnlink RPCs.
+using app::services::buildGraphLinkPropertiesJson;
+using app::services::classifyGraphLinkEndpoint;
+using app::services::GraphLinkRefKind;
+using app::services::hasKnownGraphNodeKeyPrefix;
+using app::services::isFallbackGraphNodeKeyCandidate;
+using app::services::isWindowsDrivePath;
+using app::services::normalizeGraphLinkRelation;
+using app::services::validateGraphLinkWeight;
 
 struct GraphLinkJsonSummary {
     std::string srcNodeKey;

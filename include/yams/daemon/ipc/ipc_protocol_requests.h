@@ -754,6 +754,30 @@ struct KgRemoveRequest {
     bool includeForeignEdges{false};
 };
 
+// Typed document/KG link resolved daemon-side. `properties` are key=value pairs; `ns` is applied
+// to the edge properties. Empty ns keeps the edge un-namespaced (CLI compatibility).
+struct GraphLinkRequest {
+    std::string src;
+    std::string dst;
+    std::string relation;
+    float weight{1.0f};
+    std::string ns;
+    std::string note;
+    std::vector<std::pair<std::string, std::string>> properties;
+    std::string cwd;
+};
+
+// Removes one owned edge by endpoints + relation. `ns` is required and must match the edge's
+// properties.ns; namespace ownership is enforced transactionally in WriteCoordinator.
+struct GraphUnlinkRequest {
+    std::string src;
+    std::string dst;
+    std::string relation;
+    std::string ns;
+    bool dryRun{false};
+    std::string cwd;
+};
+
 // Variant type for all requests
 using Request = std::variant<
     SearchRequest, GetRequest, GetInitRequest, GetChunkRequest, GetEndRequest, DeleteRequest,
@@ -767,6 +791,6 @@ using Request = std::variant<
     RestoreCollectionRequest, RestoreSnapshotRequest, GraphQueryRequest, GraphExploreRequest,
     GraphSymbolLookupRequest, GraphTraceRequest, GraphRepairRequest, GraphValidateRequest,
     KgIngestRequest, MetadataValueCountsRequest, MemorySyncRequest, RepairRequest,
-    UnlinkPathRequest, KgRemoveRequest>;
+    UnlinkPathRequest, KgRemoveRequest, GraphLinkRequest, GraphUnlinkRequest>;
 
 } // namespace yams::daemon

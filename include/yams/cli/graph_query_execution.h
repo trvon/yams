@@ -1,6 +1,5 @@
 #pragma once
 
-#include <yams/cli/graph_ingest_support.h>
 #include <yams/core/types.h>
 #include <yams/daemon/ipc/ipc_protocol_responses.h>
 
@@ -75,9 +74,5 @@ executeGraphTraversalByNode(yams::daemon::DaemonClient& client,
 boost::asio::awaitable<Result<yams::daemon::GetResponse>>
 executeDocumentGraphLookup(yams::daemon::DaemonClient& client,
                            const DocumentGraphLookupOptions& options);
-
-boost::asio::awaitable<Result<GraphLinkResolvedEndpoint>>
-resolveGraphLinkEndpoint(yams::daemon::DaemonClient& client, std::string_view ref,
-                         std::string_view endpointLabel, const std::filesystem::path& cwd);
 
 } // namespace yams::cli

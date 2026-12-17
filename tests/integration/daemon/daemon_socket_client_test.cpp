@@ -679,6 +679,53 @@ TEST_CASE("Daemon client request execution", "[daemon][socket][requests]") {
         CHECK(removed.value().edgesRemoved == 1);
     }
 
+    SECTION("graph link and unlink cross the socket with namespace ownership") {
+        KgIngestRequest seed;
+        seed.nodes.push_back(KgIngestNode{"paper:link-sock:a", "A", "paper", ""});
+        seed.nodes.push_back(KgIngestNode{"paper:link-sock:b", "B", "paper", ""});
+        auto seeded = yams::cli::run_sync(client.call<KgIngestRequest>(seed), 10s);
+        REQUIRE(seeded.has_value());
+        REQUIRE(seeded.value().success);
+
+        GraphLinkRequest link;
+        link.src = "paper:link-sock:a";
+        link.dst = "paper:link-sock:b";
+        link.relation = "supports";
+        link.weight = 0.5f;
+        link.ns = "opencode-blackboard";
+        link.note = "socket test";
+        link.properties = {{"source", "integration"}};
+        auto linked = yams::cli::run_sync(client.call<GraphLinkRequest>(link), 10s);
+        INFO("link error: " << (linked ? std::string{} : linked.error().message));
+        REQUIRE(linked.has_value());
+        CHECK(linked.value().success);
+        CHECK(linked.value().inserted);
+        CHECK(linked.value().srcNodeKey == "paper:link-sock:a");
+        CHECK(linked.value().dstNodeKey == "paper:link-sock:b");
+
+        GraphUnlinkRequest wrongNs;
+        wrongNs.src = link.src;
+        wrongNs.dst = link.dst;
+        wrongNs.relation = link.relation;
+        wrongNs.ns = "other-owner";
+        auto refused = yams::cli::run_sync(client.call<GraphUnlinkRequest>(wrongNs), 10s);
+        REQUIRE(refused.has_value());
+        CHECK(refused.value().matched);
+        CHECK(refused.value().refused);
+        CHECK(refused.value().refuseReason == "ns_mismatch");
+
+        GraphUnlinkRequest unlink;
+        unlink.src = link.src;
+        unlink.dst = link.dst;
+        unlink.relation = link.relation;
+        unlink.ns = link.ns;
+        auto removed = yams::cli::run_sync(client.call<GraphUnlinkRequest>(unlink), 10s);
+        REQUIRE(removed.has_value());
+        CHECK(removed.value().matched);
+        CHECK(removed.value().removed);
+        CHECK_FALSE(removed.value().refused);
+    }
+
     SECTION("prepare session request succeeds") {
         PrepareSessionRequest req;
         req.sessionName = "default";

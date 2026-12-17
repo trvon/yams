@@ -917,6 +917,59 @@ message KgRemoveResponse {
   bool refused = 5;
 }
 
+// First-class typed document/KG link operations. Endpoints are resolved daemon-side so CLI and
+// direct IPC clients share one ownership-safe path through WriteCoordinator.
+message GraphLinkRequest {
+  string src = 1;
+  string dst = 2;
+  string relation = 3;
+  // Unset means 1.0; explicit presence keeps a requested weight of 0 distinct from unset.
+  optional float weight = 4;
+  string ns = 5;
+  string note = 6;
+  repeated KvPair properties = 7;
+  string cwd = 8;
+}
+
+message GraphLinkResponse {
+  string src_node_key = 1;
+  string dst_node_key = 2;
+  string relation = 3;
+  float weight = 4;
+  string ns = 5;
+  bool success = 6;
+  bool inserted = 7;
+  bool updated = 8;
+  bool skipped = 9;
+  uint64 nodes_inserted = 10;
+  uint64 nodes_updated = 11;
+  uint64 nodes_skipped = 12;
+  repeated KgIngestNsConflict ns_conflicts = 13;
+  repeated KgIngestUnresolvedEdge unresolved_edges = 14;
+  string properties_json = 15;
+}
+
+message GraphUnlinkRequest {
+  string src = 1;
+  string dst = 2;
+  string relation = 3;
+  string ns = 4;
+  bool dry_run = 5;
+  string cwd = 6;
+}
+
+message GraphUnlinkResponse {
+  string src_node_key = 1;
+  string dst_node_key = 2;
+  string relation = 3;
+  string ns = 4;
+  bool matched = 5;
+  bool removed = 6;
+  bool refused = 7;
+  string refuse_reason = 8;
+  bool dry_run = 9;
+}
+
 // Generic metadata value counts query (MCP client mode)
 message MetadataValueCount {
   string value = 1;
@@ -1334,6 +1387,8 @@ message Envelope {
     // KG Ingest request (PBI-093)
     KgIngestRequest kg_ingest_request = 54;
     KgRemoveRequest kg_remove_request = 191;
+    GraphLinkRequest graph_link_request = 193;
+    GraphUnlinkRequest graph_unlink_request = 194;
     // Graph query requests
     GraphQueryRequest graph_query_request = 55;
     GraphExploreRequest graph_explore_request = 62;
@@ -1390,6 +1445,8 @@ message Envelope {
     // KG Ingest response (PBI-093)
     KgIngestResponse kg_ingest_response = 139;
     KgRemoveResponse kg_remove_response = 192;
+    GraphLinkResponse graph_link_response = 195;
+    GraphUnlinkResponse graph_unlink_response = 196;
     // Graph query responses
     GraphQueryResponse graph_query_response = 140;
     GraphExploreResponse graph_explore_response = 148;

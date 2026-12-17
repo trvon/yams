@@ -719,6 +719,36 @@ struct KgIngestResponse {
     std::vector<KgIngestNsConflict> nsConflicts; // Rows refused to protect row ownership
 };
 
+struct GraphLinkResponse {
+    std::string srcNodeKey;
+    std::string dstNodeKey;
+    std::string relation;
+    float weight{1.0f};
+    std::string ns;
+    bool success{false};
+    bool inserted{false};
+    bool updated{false};
+    bool skipped{false};
+    uint64_t nodesInserted{0};
+    uint64_t nodesUpdated{0};
+    uint64_t nodesSkipped{0};
+    std::vector<KgIngestNsConflict> nsConflicts;
+    std::vector<KgIngestUnresolvedEdge> unresolvedEdges;
+    std::string propertiesJson;
+};
+
+struct GraphUnlinkResponse {
+    std::string srcNodeKey;
+    std::string dstNodeKey;
+    std::string relation;
+    std::string ns;
+    bool matched{false};
+    bool removed{false};
+    bool refused{false};
+    std::string refuseReason;
+    bool dryRun{false};
+};
+
 /**
  * Response for scoped KG removal (KgRemoveRequest).
  */
@@ -911,6 +941,6 @@ using Response = std::variant<
     // Streaming events (progress/heartbeats)
     EmbeddingEvent, ModelLoadEvent,
     // Repair service responses
-    RepairResponse, RepairEvent, KgRemoveResponse>;
+    RepairResponse, RepairEvent, KgRemoveResponse, GraphLinkResponse, GraphUnlinkResponse>;
 
 } // namespace yams::daemon
