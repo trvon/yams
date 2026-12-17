@@ -2,6 +2,9 @@
 
 #include <yams/cli/graph_ingest_support.h>
 
+#include <yams/app/services/graph_link_service.hpp>
+
+#include <filesystem>
 #include <limits>
 
 using nlohmann::json;
@@ -275,42 +278,27 @@ TEST_CASE("graph link validates relation, weight, properties and builds KgIngest
     CHECK_FALSE(buildGraphLinkPropertiesJson("a", "", {"ns=b"}).has_value());
     CHECK_FALSE(buildGraphLinkPropertiesJson("", "x", {"note=y"}).has_value());
 
-    GraphLinkRequestOptions opts;
-    opts.src.nodeKey = "doc:aaa";
-    opts.src.ensureDocumentNode =
-        daemon::KgIngestNode{"doc:aaa", "/docs/spec.md", "document", R"({"ns":"should_clear"})"};
-    opts.dst.nodeKey = "doc:bbb";
-    opts.dst.ensureDocumentNode =
-        daemon::KgIngestNode{"doc:bbb", "/docs/result.md", "document", ""};
-    opts.relation = "Supports";
-    opts.weight = 0.8f;
-    opts.ns = "audit";
-    opts.note = "strong match";
-
-    auto reqRes = buildGraphLinkIngestRequest(opts);
-    REQUIRE(reqRes.has_value());
-    const auto& req = reqRes.value();
-    CHECK(req.skipExistingNodes);
-    CHECK_FALSE(req.skipExistingEdges);
-    CHECK(req.ns == "audit");
-    REQUIRE(req.nodes.size() == 2);
-    CHECK(req.nodes[0].nodeKey == "doc:aaa");
-    CHECK(req.nodes[0].properties.empty()); // doc: nodes stay un-namespaced
-    CHECK(req.nodes[1].nodeKey == "doc:bbb");
-    REQUIRE(req.edges.size() == 1);
-    CHECK(req.edges[0].srcNodeKey == "doc:aaa");
-    CHECK(req.edges[0].dstNodeKey == "doc:bbb");
-    CHECK(req.edges[0].relation == "supports");
-    CHECK(req.edges[0].weight == 0.8f);
-    const auto edgeProps = json::parse(req.edges[0].properties);
+    auto edgePropsRes = buildGraphLinkPropertiesJson("audit", "strong match", {});
+    REQUIRE(edgePropsRes.has_value());
+    const auto edgeProps = json::parse(edgePropsRes.value());
     CHECK(edgeProps["ns"] == "audit");
     CHECK(edgeProps["note"] == "strong match");
 
-    // Self-link deduplicates ensured document node.
-    opts.dst = opts.src;
-    auto selfReq = buildGraphLinkIngestRequest(opts);
-    REQUIRE(selfReq.has_value());
-    CHECK(selfReq.value().nodes.size() == 1);
+    auto effectiveNs = app::services::effectiveGraphLinkNamespace("", edgePropsRes.value());
+    REQUIRE(effectiveNs.has_value());
+    CHECK(effectiveNs.value() == "audit");
+    auto explicitNs = app::services::effectiveGraphLinkNamespace("other", edgePropsRes.value());
+    REQUIRE(explicitNs.has_value());
+    CHECK(explicitNs.value() == "other");
+    auto noNs = app::services::effectiveGraphLinkNamespace("", "");
+    REQUIRE(noNs.has_value());
+    CHECK(noNs.value().empty());
+
+    // With no cwd, a relative bare name is not resolved against the daemon's process cwd.
+    const auto noCwdCandidates =
+        app::services::buildGraphDocumentNameCandidates("notes.md", std::filesystem::path{});
+    REQUIRE(noCwdCandidates.size() == 1);
+    CHECK(noCwdCandidates[0] == "notes.md");
 
     GraphLinkJsonSummary summary;
     summary.srcNodeKey = "doc:aaa";
@@ -318,7 +306,7 @@ TEST_CASE("graph link validates relation, weight, properties and builds KgIngest
     summary.relation = "supports";
     summary.weight = 0.8f;
     summary.ns = "audit";
-    summary.propertiesJson = req.edges[0].properties;
+    summary.propertiesJson = edgePropsRes.value();
     summary.ingest.success = true;
     summary.ingest.nodesInserted = 1;
     summary.ingest.edgesInserted = 1;

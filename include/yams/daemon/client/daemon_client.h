@@ -427,6 +427,7 @@ boost::asio::awaitable<Result<ResponseOfT<Req>>> DaemonClient::call(const Req& r
             std::is_same<Req, GraphSymbolLookupRequest>, std::is_same<Req, GraphTraceRequest>,
             // KG ingest and scoped removal operations
             std::is_same<Req, KgIngestRequest>, std::is_same<Req, KgRemoveRequest>,
+            std::is_same<Req, GraphLinkRequest>, std::is_same<Req, GraphUnlinkRequest>,
             // Cat operations
             std::is_same<Req, CatRequest>,
             // Generic metadata value counts query (MCP client mode)

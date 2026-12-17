@@ -51,6 +51,28 @@ TEST_CASE("grep says when the daemon result window cut output", "[cli][grep][out
     CHECK(r.out.find("of 30") != std::string::npos);
 }
 
+TEST_CASE("grep --max-results sets the daemon result window; -m stays per file",
+          "[cli][grep][output]") {
+    EmbeddedCorpus corpus("yams_grep_max_results_");
+    std::string body;
+    for (int i = 0; i < 15; ++i)
+        body += "needle " + std::to_string(i) + "\n";
+    corpus.addText("first.txt", body);
+    corpus.addText("second.txt", body);
+
+    const auto wide = corpus.run({"grep", "needle", "--max-results", "30"});
+    INFO(wide.out << wide.err);
+    REQUIRE(wide.rc == 0);
+    CHECK(wide.out.find("30 matches") != std::string::npos);
+    CHECK(wide.out.find("showing the first") == std::string::npos);
+
+    // A larger per-file cap does not widen the cross-file window.
+    const auto perFile = corpus.run({"grep", "needle", "-m", "30"});
+    INFO(perFile.out << perFile.err);
+    REQUIRE(perFile.rc == 0);
+    CHECK(perFile.out.find("of 30") != std::string::npos);
+}
+
 TEST_CASE("grep -l and -c report what the plain mode found", "[cli][grep][output]") {
     EmbeddedCorpus corpus("yams_grep_modes_");
     // Two matching lines, one of which holds the pattern twice.

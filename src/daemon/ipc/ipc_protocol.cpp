@@ -40,6 +40,14 @@ template <> struct MessageTypeTraits<KgRemoveRequest> {
     static constexpr MessageType value = MessageType::KgRemoveRequest;
     static constexpr const char* name = "KgRemove";
 };
+template <> struct MessageTypeTraits<GraphLinkRequest> {
+    static constexpr MessageType value = MessageType::GraphLinkRequest;
+    static constexpr const char* name = "GraphLink";
+};
+template <> struct MessageTypeTraits<GraphUnlinkRequest> {
+    static constexpr MessageType value = MessageType::GraphUnlinkRequest;
+    static constexpr const char* name = "GraphUnlink";
+};
 template <> struct MessageTypeTraits<ListRequest> {
     static constexpr MessageType value = MessageType::ListRequest;
     static constexpr const char* name = "List";
@@ -342,6 +350,12 @@ template <> struct MessageTypeTraits<KgIngestResponse> {
 template <> struct MessageTypeTraits<KgRemoveResponse> {
     static constexpr MessageType value = MessageType::KgRemoveResponse;
 };
+template <> struct MessageTypeTraits<GraphLinkResponse> {
+    static constexpr MessageType value = MessageType::GraphLinkResponse;
+};
+template <> struct MessageTypeTraits<GraphUnlinkResponse> {
+    static constexpr MessageType value = MessageType::GraphUnlinkResponse;
+};
 template <> struct MessageTypeTraits<MetadataValueCountsResponse> {
     static constexpr MessageType value = MessageType::MetadataValueCountsResponse;
 };
@@ -404,10 +418,13 @@ static constexpr MessageType kRequestTypeMap[] = {
     MessageType::KgIngestRequest,            // 45
     MessageType::MetadataValueCountsRequest, // 46
     MessageType::MemorySyncRequest,          // 47
-    MessageType::RepairRequest_MsgType,      // 56 (RepairRequest)
-    MessageType::UnlinkPathRequest,          // 48
-    MessageType::KgRemoveRequest             // 49
+    MessageType::RepairRequest_MsgType,      // 48 (RepairRequest)
+    MessageType::UnlinkPathRequest,          // 49
+    MessageType::KgRemoveRequest,            // 50
+    MessageType::GraphLinkRequest,           // 51
+    MessageType::GraphUnlinkRequest          // 52
 };
+static_assert(std::size(kRequestTypeMap) == std::variant_size_v<Request>);
 
 // MUST MATCH Request std::variant order in ipc_protocol.h
 static constexpr const char* kRequestNameMap[] = {
@@ -461,8 +478,11 @@ static constexpr const char* kRequestNameMap[] = {
     "MemorySync",          // 47
     "Repair",              // 48
     "UnlinkPath",          // 49
-    "KgRemove"             // 50
+    "KgRemove",            // 50
+    "GraphLink",           // 51
+    "GraphUnlink"          // 52
 };
+static_assert(std::size(kRequestNameMap) == std::variant_size_v<Request>);
 
 // MUST MATCH Response std::variant order in ipc_protocol.h
 static constexpr MessageType kResponseTypeMap[] = {
@@ -511,11 +531,14 @@ static constexpr MessageType kResponseTypeMap[] = {
     MessageType::ModelLoadEvent,              // 42
     MessageType::RepairResponse_MsgType,      // 43
     MessageType::RepairEvent_MsgType,         // 44
-    MessageType::KgRemoveResponse             // 45
+    MessageType::KgRemoveResponse,            // 45
+    MessageType::GraphLinkResponse,           // 46
+    MessageType::GraphUnlinkResponse          // 47
 };
+static_assert(std::size(kResponseTypeMap) == std::variant_size_v<Response>);
 
 // MUST MATCH Response std::variant order in ipc_protocol_responses.h
-static constexpr std::array<const char*, 46> kResponseNameMap = {
+static constexpr std::array<const char*, 48> kResponseNameMap = {
     "SearchResponse",              // 0
     "AddResponse",                 // 1
     "GetResponse",                 // 2
@@ -561,7 +584,9 @@ static constexpr std::array<const char*, 46> kResponseNameMap = {
     "ModelLoadEvent",              // 42
     "RepairResponse",              // 43
     "RepairEvent",                 // 44
-    "KgRemoveResponse"             // 45
+    "KgRemoveResponse",            // 45
+    "GraphLinkResponse",           // 46
+    "GraphUnlinkResponse"          // 47
 };
 
 static_assert(std::size(kResponseNameMap) == std::variant_size_v<Response>);

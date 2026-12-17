@@ -97,6 +97,8 @@ void settleGraphCompletions(WriteBatch& batch, const Error* batchError) noexcept
             settle(ingest->completion);
         } else if (auto* removal = std::get_if<DeleteGraphNamespaceOp>(&op)) {
             settle(removal->completion);
+        } else if (auto* unlink = std::get_if<DeleteGraphEdgeOp>(&op)) {
+            settle(unlink->completion);
         }
     }
 }
@@ -758,7 +760,8 @@ Result<void> WriteCoordinator::applyBatches(std::vector<std::unique_ptr<WriteBat
                                              std::is_same_v<T, DeleteEdgesByRelationOp> ||
                                              std::is_same_v<T, DeleteOrphanedEdgesOp> ||
                                              std::is_same_v<T, DeleteOrphanedDocEntitiesOp> ||
-                                             std::is_same_v<T, DeleteGraphNamespaceOp>) {
+                                             std::is_same_v<T, DeleteGraphNamespaceOp> ||
+                                             std::is_same_v<T, DeleteGraphEdgeOp>) {
                             r = drainEdgeBuffer();
                             if (r) {
                                 r = applyOp(kgBatch, concrete);
@@ -781,7 +784,8 @@ Result<void> WriteCoordinator::applyBatches(std::vector<std::unique_ptr<WriteBat
                         // surface in another caller's flush().
                         bool containedGraphFailure = false;
                         if constexpr (std::is_same_v<T, IngestGraphOp> ||
-                                      std::is_same_v<T, DeleteGraphNamespaceOp>) {
+                                      std::is_same_v<T, DeleteGraphNamespaceOp> ||
+                                      std::is_same_v<T, DeleteGraphEdgeOp>) {
                             if (concrete.completion) {
                                 if (concrete.completion->rollbackFailed) {
                                     abortApply = true;
@@ -1922,6 +1926,90 @@ Result<void> WriteCoordinator::applyOp(metadata::KnowledgeGraphStore::WriteBatch
         stats_.edgesDeleted += static_cast<std::uint64_t>(removed.value().edgesDeleted);
     }
     completion.staged = removed.value();
+    completion.applied = true;
+    return Result<void>();
+}
+
+Result<void> WriteCoordinator::applyOp(metadata::KnowledgeGraphStore::WriteBatch& kgBatch,
+                                       DeleteGraphEdgeOp& op) {
+    if (!op.completion) {
+        op.completion = std::make_shared<GraphUnlinkCompletion>();
+    }
+    auto& completion = *op.completion;
+    completion.staged = GraphUnlinkOutcome{};
+    completion.opError.reset();
+    completion.applied = false;
+    completion.contained = false;
+    completion.rollbackFailed = false;
+    if (op.ns.empty()) {
+        completion.opError = Error{ErrorCode::InvalidArgument, "Graph unlink requires a namespace"};
+        completion.contained = true;
+        return *completion.opError;
+    }
+    if (op.relation.empty()) {
+        completion.opError = Error{ErrorCode::InvalidArgument, "Graph unlink requires a relation"};
+        completion.contained = true;
+        return *completion.opError;
+    }
+    if (auto opened = kgBatch.beginSavepoint(); !opened) {
+        completion.opError = opened.error();
+        completion.contained = true;
+        return opened.error();
+    }
+    const auto fail = [&](Error error) -> Result<void> {
+        if (auto undone = kgBatch.rollbackToSavepoint(); !undone) {
+            spdlog::error("[WriteCoordinator] graph unlink savepoint rollback failed: {}",
+                          undone.error().message);
+            completion.rollbackFailed = true;
+        } else {
+            completion.contained = true;
+        }
+        completion.opError = error;
+        return error;
+    };
+
+    auto src = kgBatch.getNodeByKey(op.srcNodeKey);
+    if (!src) {
+        return fail(src.error());
+    }
+    auto dst = kgBatch.getNodeByKey(op.dstNodeKey);
+    if (!dst) {
+        return fail(dst.error());
+    }
+
+    GraphUnlinkOutcome outcome;
+    outcome.dryRun = op.dryRun;
+    if (src.value() && dst.value()) {
+        auto edge = kgBatch.getEdgeByEndpoints(src.value()->id, dst.value()->id, op.relation);
+        if (!edge) {
+            return fail(edge.error());
+        }
+        if (edge.value()) {
+            outcome.matched = true;
+            const auto owner = storedNamespaceOf(edge.value()->properties);
+            const RowNamespace requested{RowNamespace::Kind::Valid, op.ns};
+            if (!(owner == requested)) {
+                outcome.refused = true;
+                outcome.refuseReason =
+                    owner.kind == RowNamespace::Kind::Absent ? "unowned" : "ns_mismatch";
+            } else if (!op.dryRun) {
+                if (auto removed = kgBatch.removeEdgeById(edge.value()->id); !removed) {
+                    return fail(removed.error());
+                }
+                outcome.removed = true;
+            }
+        }
+    }
+    if (auto released = kgBatch.releaseSavepoint(); !released) {
+        completion.opError = released.error();
+        completion.rollbackFailed = true;
+        return released.error();
+    }
+    if (outcome.removed) {
+        std::lock_guard<std::mutex> lock(statsMutex_);
+        stats_.edgesDeleted += 1;
+    }
+    completion.staged = outcome;
     completion.applied = true;
     return Result<void>();
 }

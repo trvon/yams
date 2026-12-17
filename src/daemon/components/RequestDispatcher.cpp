@@ -140,6 +140,8 @@ DEFINE_REQUEST_HANDLER(GraphRepairRequest, handleGraphRepairRequest);
 DEFINE_REQUEST_HANDLER(GraphValidateRequest, handleGraphValidateRequest);
 DEFINE_REQUEST_HANDLER(KgIngestRequest, handleKgIngestRequest);
 DEFINE_REQUEST_HANDLER(KgRemoveRequest, handleKgRemoveRequest);
+DEFINE_REQUEST_HANDLER(GraphLinkRequest, handleGraphLinkRequest);
+DEFINE_REQUEST_HANDLER(GraphUnlinkRequest, handleGraphUnlinkRequest);
 DEFINE_REQUEST_HANDLER(MetadataValueCountsRequest, handleMetadataValueCountsRequest);
 DEFINE_REQUEST_HANDLER(MemorySyncRequest, handleMemorySyncRequest);
 template <> struct RequestHandlerTraits<RepairRequest> {
