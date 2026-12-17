@@ -5977,6 +5977,155 @@ TEST_CASE("RequestDispatcher: graph query and ingest handlers cover dispatcher b
         CHECK(siblingDocs.connectedNodes.empty());
     }
 
+    SECTION("graph link and unlink enforce namespace ownership") {
+        fixture.initMetadata();
+        fixture.upsertNode("paper:link-a", "A", "paper");
+        fixture.upsertNode("paper:link-b", "B", "paper");
+
+        GraphLinkRequest link;
+        link.src = "paper:link-a";
+        link.dst = "paper:link-b";
+        link.relation = "SUPPORTS";
+        link.weight = 0.75f;
+        link.ns = "opencode-blackboard";
+        link.note = "verified";
+        link.properties = {{"source", "ci"}};
+        auto linked = dispatchRequest(*fixture.dispatcher, Request{link});
+        REQUIRE(std::holds_alternative<GraphLinkResponse>(linked));
+        const auto& linkResp = std::get<GraphLinkResponse>(linked);
+        CHECK(linkResp.success);
+        CHECK(linkResp.inserted);
+        CHECK(linkResp.relation == "supports");
+        CHECK(linkResp.ns == "opencode-blackboard");
+        CHECK(linkResp.srcNodeKey == "paper:link-a");
+        CHECK(linkResp.dstNodeKey == "paper:link-b");
+        CHECK(linkResp.propertiesJson.find("source") != std::string::npos);
+
+        GraphUnlinkRequest wrongNs;
+        wrongNs.src = "paper:link-a";
+        wrongNs.dst = "paper:link-b";
+        wrongNs.relation = "supports";
+        wrongNs.ns = "other";
+        auto refused = dispatchRequest(*fixture.dispatcher, Request{wrongNs});
+        REQUIRE(std::holds_alternative<GraphUnlinkResponse>(refused));
+        CHECK(std::get<GraphUnlinkResponse>(refused).matched);
+        CHECK(std::get<GraphUnlinkResponse>(refused).refused);
+        CHECK(std::get<GraphUnlinkResponse>(refused).refuseReason == "ns_mismatch");
+
+        GraphUnlinkRequest dry;
+        dry.src = "paper:link-a";
+        dry.dst = "paper:link-b";
+        dry.relation = "supports";
+        dry.ns = "opencode-blackboard";
+        dry.dryRun = true;
+        auto dryResp = dispatchRequest(*fixture.dispatcher, Request{dry});
+        REQUIRE(std::holds_alternative<GraphUnlinkResponse>(dryResp));
+        CHECK(std::get<GraphUnlinkResponse>(dryResp).matched);
+        CHECK_FALSE(std::get<GraphUnlinkResponse>(dryResp).removed);
+        CHECK(std::get<GraphUnlinkResponse>(dryResp).dryRun);
+
+        GraphUnlinkRequest unlink = dry;
+        unlink.dryRun = false;
+        auto removed = dispatchRequest(*fixture.dispatcher, Request{unlink});
+        REQUIRE(std::holds_alternative<GraphUnlinkResponse>(removed));
+        CHECK(std::get<GraphUnlinkResponse>(removed).removed);
+        CHECK_FALSE(std::get<GraphUnlinkResponse>(removed).refused);
+
+        auto again = dispatchRequest(*fixture.dispatcher, Request{unlink});
+        REQUIRE(std::holds_alternative<GraphUnlinkResponse>(again));
+        CHECK_FALSE(std::get<GraphUnlinkResponse>(again).matched);
+
+        GraphUnlinkRequest missingNs = unlink;
+        missingNs.ns.clear();
+        auto bad = dispatchRequest(*fixture.dispatcher, Request{missingNs});
+        REQUIRE(std::holds_alternative<ErrorResponse>(bad));
+        CHECK(std::get<ErrorResponse>(bad).code == ErrorCode::InvalidArgument);
+    }
+
+    SECTION("graph link resolves documents, rejects ambiguous hashes, and preserves namespaces") {
+        fixture.initMetadata();
+        const auto specPath = fixture.testDir / "spec.md";
+        const auto resultPath = fixture.testDir / "result.md";
+        {
+            std::ofstream out(specPath);
+            out << "spec body";
+        }
+        {
+            std::ofstream out(resultPath);
+            out << "result body";
+        }
+        const std::string hashA = "abc123" + std::string(58, 'a');
+        const std::string hashB = "abc123" + std::string(58, 'b');
+        REQUIRE(
+            fixture.repo->insertDocument(makeGraphDispatcherDocument(specPath, hashA)).has_value());
+        REQUIRE(fixture.repo->insertDocument(makeGraphDispatcherDocument(resultPath, hashB))
+                    .has_value());
+
+        GraphLinkRequest link;
+        link.src = hashA;
+        link.dst = "result.md";
+        link.relation = "supports";
+        link.properties = {{"ns", "audit"}, {"source", "ci"}};
+        auto linked = dispatchRequest(*fixture.dispatcher, Request{link});
+        REQUIRE(std::holds_alternative<GraphLinkResponse>(linked));
+        const auto& linkResp = std::get<GraphLinkResponse>(linked);
+        CHECK(linkResp.success);
+        CHECK(linkResp.inserted);
+        CHECK(linkResp.ns == "audit");
+        CHECK(linkResp.srcNodeKey == "doc:" + hashA);
+        CHECK(linkResp.dstNodeKey == "doc:" + hashB);
+        CHECK(linkResp.propertiesJson.find("\"ns\":\"audit\"") != std::string::npos);
+        auto docNode = fixture.kgStore->getNodeByKey("doc:" + hashA);
+        REQUIRE(docNode.has_value());
+        REQUIRE(docNode.value().has_value());
+        CHECK_FALSE(docNode.value()->properties.has_value());
+
+        GraphLinkRequest conflict = link;
+        conflict.properties = {{"ns", "other"}};
+        auto conflictResp = dispatchRequest(*fixture.dispatcher, Request{conflict});
+        REQUIRE(std::holds_alternative<GraphLinkResponse>(conflictResp));
+        CHECK_FALSE(std::get<GraphLinkResponse>(conflictResp).success);
+        REQUIRE_FALSE(std::get<GraphLinkResponse>(conflictResp).nsConflicts.empty());
+
+        GraphLinkRequest ambiguous = link;
+        ambiguous.src = "abc123";
+        auto ambiguousResp = dispatchRequest(*fixture.dispatcher, Request{ambiguous});
+        REQUIRE(std::holds_alternative<ErrorResponse>(ambiguousResp));
+        CHECK(std::get<ErrorResponse>(ambiguousResp).code == ErrorCode::InvalidOperation);
+
+        for (const auto* bad : {"doc:%", "doc:a"}) {
+            GraphLinkRequest invalid = link;
+            invalid.src = bad;
+            auto resp = dispatchRequest(*fixture.dispatcher, Request{invalid});
+            REQUIRE(std::holds_alternative<ErrorResponse>(resp));
+            CHECK(std::get<ErrorResponse>(resp).code == ErrorCode::NotFound);
+        }
+
+        // Explicit cwd resolves a relative document name without relying on daemon cwd.
+        GraphLinkRequest relative = link;
+        relative.src = "spec.md";
+        relative.dst = hashB;
+        relative.relation = "refines";
+        relative.cwd = fixture.testDir.string();
+        auto relativeResp = dispatchRequest(*fixture.dispatcher, Request{relative});
+        REQUIRE(std::holds_alternative<GraphLinkResponse>(relativeResp));
+        CHECK(std::get<GraphLinkResponse>(relativeResp).success);
+
+        auto u1 = fixture.upsertNode("paper:unowned-a", "A", "paper");
+        auto u2 = fixture.upsertNode("paper:unowned-b", "B", "paper");
+        fixture.addEdge(u1, u2, "mentions");
+        GraphUnlinkRequest unowned;
+        unowned.src = "paper:unowned-a";
+        unowned.dst = "paper:unowned-b";
+        unowned.relation = "mentions";
+        unowned.ns = "audit";
+        auto unownedResp = dispatchRequest(*fixture.dispatcher, Request{unowned});
+        REQUIRE(std::holds_alternative<GraphUnlinkResponse>(unownedResp));
+        CHECK(std::get<GraphUnlinkResponse>(unownedResp).matched);
+        CHECK(std::get<GraphUnlinkResponse>(unownedResp).refused);
+        CHECK(std::get<GraphUnlinkResponse>(unownedResp).refuseReason == "unowned");
+    }
+
     SECTION("graph query list by type reports store errors") {
         fixture.initMetadata();
         fixture.execSql("ALTER TABLE kg_nodes RENAME TO kg_nodes_broken");

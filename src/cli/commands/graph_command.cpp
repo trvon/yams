@@ -498,47 +498,32 @@ private:
         printFallbackNoticeIfNeeded(leaseHandle.plan);
         auto& client = **leaseHandle.lease;
 
-        auto srcRes = co_await resolveGraphLinkEndpoint(client, linkSrc_, "source", invocationCwd_);
-        if (!srcRes) {
-            co_return srcRes.error();
-        }
-        auto dstRes =
-            co_await resolveGraphLinkEndpoint(client, linkDst_, "destination", invocationCwd_);
-        if (!dstRes) {
-            co_return dstRes.error();
+        yams::daemon::GraphLinkRequest request;
+        request.src = linkSrc_;
+        request.dst = linkDst_;
+        request.relation = normalizedRelation.value();
+        request.weight = validatedWeight.value();
+        request.ns = linkNs_;
+        request.note = linkNote_;
+        request.cwd = invocationCwd_.string();
+        for (const auto& pair : linkProps_) {
+            const auto eq = pair.find('=');
+            if (eq != std::string::npos && eq > 0) {
+                request.properties.emplace_back(pair.substr(0, eq), pair.substr(eq + 1));
+            }
         }
 
-        GraphLinkRequestOptions reqOptions;
-        reqOptions.src = std::move(srcRes.value());
-        reqOptions.dst = std::move(dstRes.value());
-        reqOptions.relation = normalizedRelation.value();
-        reqOptions.weight = validatedWeight.value();
-        reqOptions.ns = linkNs_;
-        reqOptions.note = linkNote_;
-        reqOptions.props = linkProps_;
-
-        auto requestRes = buildGraphLinkIngestRequest(reqOptions);
-        if (!requestRes) {
-            co_return requestRes.error();
-        }
-        const auto& request = requestRes.value();
-
-        auto r = co_await client.call<yams::daemon::KgIngestRequest>(request);
+        auto r = co_await client.call<yams::daemon::GraphLinkRequest>(request);
         if (!r) {
             co_return Error{r.error().code, "Graph link failed: " + r.error().message};
         }
         const auto& resp = r.value();
-        if (!resp.success) {
-            const std::string detail =
-                resp.errors.empty() ? std::string("ingest did not commit") : resp.errors.back();
-            co_return Error{ErrorCode::WriteError, "Graph link failed: " + detail};
-        }
         if (!resp.nsConflicts.empty()) {
             const auto& conflict = resp.nsConflicts.front();
             co_return Error{ErrorCode::InvalidOperation, "Namespace conflict (" + conflict.reason +
-                                                             ") linking " + reqOptions.src.nodeKey +
+                                                             ") linking " + resp.srcNodeKey +
                                                              " -[" + normalizedRelation.value() +
-                                                             "]-> " + reqOptions.dst.nodeKey};
+                                                             "]-> " + resp.dstNodeKey};
         }
         if (!resp.unresolvedEdges.empty()) {
             const auto& unresolved = resp.unresolvedEdges.front();
@@ -550,22 +535,31 @@ private:
                                                      " endpoint: " + unresolved.srcNodeKey +
                                                      " -> " + unresolved.dstNodeKey};
         }
+        if (!resp.success) {
+            co_return Error{ErrorCode::WriteError, "Graph link failed: link did not commit"};
+        }
 
         GraphLinkJsonSummary summary;
-        summary.srcNodeKey = reqOptions.src.nodeKey;
-        summary.dstNodeKey = reqOptions.dst.nodeKey;
-        summary.relation = normalizedRelation.value();
-        summary.weight = validatedWeight.value();
-        summary.ns = request.ns;
-        summary.propertiesJson = propertiesJson.value();
-        summary.ingest = resp;
+        summary.srcNodeKey = resp.srcNodeKey;
+        summary.dstNodeKey = resp.dstNodeKey;
+        summary.relation = resp.relation;
+        summary.weight = resp.weight;
+        summary.ns = resp.ns;
+        summary.propertiesJson = resp.propertiesJson;
+        summary.ingest = yams::daemon::KgIngestResponse{};
+        summary.ingest.success = resp.success;
+        summary.ingest.edgesInserted = resp.inserted ? 1 : 0;
+        summary.ingest.edgesUpdated = resp.updated ? 1 : 0;
+        summary.ingest.edgesSkipped = resp.skipped ? 1 : 0;
+        summary.ingest.nodesInserted = resp.nodesInserted;
+        summary.ingest.nodesUpdated = resp.nodesUpdated;
+        summary.ingest.nodesSkipped = resp.nodesSkipped;
+        summary.ingest.nsConflicts = resp.nsConflicts;
 
         if (wantsJsonOutput()) {
             std::cout << graphLinkResponseToJson(summary).dump(2) << "\n";
         } else {
-            const char* verb = resp.edgesInserted > 0  ? "Linked"
-                               : resp.edgesUpdated > 0 ? "Updated"
-                                                       : "Unchanged";
+            const char* verb = resp.inserted ? "Linked" : resp.updated ? "Updated" : "Unchanged";
             std::cout << verb << " " << summary.srcNodeKey << " -[" << summary.relation << "]-> "
                       << summary.dstNodeKey << " (weight=" << summary.weight;
             if (!summary.ns.empty()) {

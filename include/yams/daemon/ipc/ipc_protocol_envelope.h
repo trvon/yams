@@ -104,6 +104,8 @@ enum class MessageType : uint8_t {
     UnlinkPathRequest = 79,
     // Scoped KG removal by caller namespace.
     KgRemoveRequest = 80,
+    GraphLinkRequest = 81,
+    GraphUnlinkRequest = 82,
 
     // Responses
     SearchResponse = 128,
@@ -158,6 +160,8 @@ enum class MessageType : uint8_t {
     KgIngestRequest = 70,
     KgIngestResponse = 168,
     KgRemoveResponse = 184,
+    GraphLinkResponse = 185,
+    GraphUnlinkResponse = 186,
     // Generic metadata value counts query (MCP client mode)
     MetadataValueCountsRequest = 71,
     // Batch request (Track B: Communication Overhead Reduction)

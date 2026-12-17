@@ -155,6 +155,12 @@ template <> struct ResponseOf<KgIngestRequest> {
 template <> struct ResponseOf<KgRemoveRequest> {
     using type = KgRemoveResponse;
 };
+template <> struct ResponseOf<GraphLinkRequest> {
+    using type = GraphLinkResponse;
+};
+template <> struct ResponseOf<GraphUnlinkRequest> {
+    using type = GraphUnlinkResponse;
+};
 
 // Cat operations
 template <> struct ResponseOf<CatRequest> {

@@ -6,6 +6,7 @@
 #include <yams/daemon/ipc/ipc_protocol.h>
 #include <yams/daemon/ipc/proto_serializer.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -1362,6 +1363,104 @@ TEST_CASE("ProtoSerializer roundtrip: Graph, KG, Metadata, Snapshots, Restore, R
         CHECK(remRespOut.dryRun == true);
         CHECK(remRespOut.foreignEdgesRemoved == 2);
         CHECK(remRespOut.refused == false);
+    }
+
+    SECTION("GraphLink and GraphUnlink requests/responses") {
+        GraphLinkRequest linkReq{};
+        linkReq.src = "findings/security/f-1.md";
+        linkReq.dst = "tasks/t-1.json";
+        linkReq.relation = "SUPPORTS";
+        linkReq.weight = 0.75f;
+        linkReq.ns = "opencode-blackboard";
+        linkReq.note = "verified";
+        linkReq.properties = {{"source", "ci"}, {"tier", "1"}};
+        linkReq.cwd = "/workspace";
+        auto linkReqOut = roundtripRequest(linkReq);
+        CHECK(linkReqOut.src == linkReq.src);
+        CHECK(linkReqOut.dst == linkReq.dst);
+        CHECK(linkReqOut.relation == linkReq.relation);
+        CHECK(linkReqOut.weight == Catch::Approx(0.75f));
+        CHECK(linkReqOut.ns == "opencode-blackboard");
+        CHECK(linkReqOut.note == "verified");
+        REQUIRE(linkReqOut.properties.size() == 2);
+        CHECK(linkReqOut.properties[0].first == "source");
+        CHECK(linkReqOut.properties[0].second == "ci");
+        CHECK(linkReqOut.cwd == "/workspace");
+
+        GraphLinkRequest zeroWeight{};
+        zeroWeight.weight = 0.0f;
+        CHECK(roundtripRequest(zeroWeight).weight == 0.0f);
+
+        // A client that leaves weight unset gets 1.0, not proto3's implicit 0.
+        GraphLinkRequest weightOnly{};
+        weightOnly.weight = 0.5f;
+        auto encoded = ProtoSerializer::encode_payload(makeRequestMsg(weightOnly, 7));
+        REQUIRE(encoded.has_value());
+        auto bytes = encoded.value();
+        // graph_link_request (field 193, length 5) holding only weight (field 4, fixed32).
+        const std::vector<uint8_t> weightField{0x8A, 0x0C, 0x05, 0x25};
+        auto at = std::search(bytes.begin(), bytes.end(), weightField.begin(), weightField.end());
+        REQUIRE(at != bytes.end());
+        at[2] = 0x00;
+        bytes.erase(at + 3, at + 8);
+        auto decoded = ProtoSerializer::decode_payload(std::span<const uint8_t>{bytes});
+        REQUIRE(decoded.has_value());
+        const auto& unsetReq = std::get<Request>(decoded.value().payload);
+        REQUIRE(std::holds_alternative<GraphLinkRequest>(unsetReq));
+        CHECK(std::get<GraphLinkRequest>(unsetReq).weight == 1.0f);
+
+        GraphLinkResponse linkResp{};
+        linkResp.srcNodeKey = "doc:aaa";
+        linkResp.dstNodeKey = "doc:bbb";
+        linkResp.relation = "supports";
+        linkResp.weight = 0.75f;
+        linkResp.ns = "opencode-blackboard";
+        linkResp.success = true;
+        linkResp.inserted = true;
+        linkResp.nodesInserted = 2;
+        linkResp.propertiesJson = R"({"ns":"opencode-blackboard","note":"verified"})";
+        auto linkRespOut = roundtripResponse(linkResp);
+        CHECK(linkRespOut.srcNodeKey == "doc:aaa");
+        CHECK(linkRespOut.dstNodeKey == "doc:bbb");
+        CHECK(linkRespOut.relation == "supports");
+        CHECK(linkRespOut.weight == Catch::Approx(0.75f));
+        CHECK(linkRespOut.ns == "opencode-blackboard");
+        CHECK(linkRespOut.success);
+        CHECK(linkRespOut.inserted);
+        CHECK(linkRespOut.nodesInserted == 2);
+        CHECK(linkRespOut.propertiesJson == linkResp.propertiesJson);
+
+        GraphUnlinkRequest unlinkReq{};
+        unlinkReq.src = "doc:aaa";
+        unlinkReq.dst = "doc:bbb";
+        unlinkReq.relation = "supports";
+        unlinkReq.ns = "opencode-blackboard";
+        unlinkReq.dryRun = true;
+        unlinkReq.cwd = "/workspace";
+        auto unlinkReqOut = roundtripRequest(unlinkReq);
+        CHECK(unlinkReqOut.src == "doc:aaa");
+        CHECK(unlinkReqOut.dst == "doc:bbb");
+        CHECK(unlinkReqOut.relation == "supports");
+        CHECK(unlinkReqOut.ns == "opencode-blackboard");
+        CHECK(unlinkReqOut.dryRun);
+        CHECK(unlinkReqOut.cwd == "/workspace");
+
+        GraphUnlinkResponse unlinkResp{};
+        unlinkResp.srcNodeKey = "doc:aaa";
+        unlinkResp.dstNodeKey = "doc:bbb";
+        unlinkResp.relation = "supports";
+        unlinkResp.ns = "opencode-blackboard";
+        unlinkResp.matched = true;
+        unlinkResp.removed = true;
+        unlinkResp.refused = false;
+        auto unlinkRespOut = roundtripResponse(unlinkResp);
+        CHECK(unlinkRespOut.srcNodeKey == "doc:aaa");
+        CHECK(unlinkRespOut.dstNodeKey == "doc:bbb");
+        CHECK(unlinkRespOut.relation == "supports");
+        CHECK(unlinkRespOut.ns == "opencode-blackboard");
+        CHECK(unlinkRespOut.matched);
+        CHECK(unlinkRespOut.removed);
+        CHECK_FALSE(unlinkRespOut.refused);
     }
 
     SECTION("GraphQueryRequest and GraphQueryResponse") {
