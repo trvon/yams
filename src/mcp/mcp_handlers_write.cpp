@@ -77,6 +77,15 @@ makeUpdateMetadataResponse(const yams::daemon::UpdateDocumentResponse& ur) {
     return out;
 }
 
+MCPUpdateMetadataResponse makeDryRunUpdateMetadataResponse(std::size_t matched) {
+    MCPUpdateMetadataResponse out;
+    out.success = true;
+    out.matched = matched;
+    out.updated = 0;
+    out.message = "Dry-run: would update " + std::to_string(matched) + " document(s)";
+    return out;
+}
+
 json makeSnapshotJson(const yams::daemon::SnapshotInfo& snap) {
     return json{{"id", snap.id},
                 {"label", snap.label},
@@ -478,6 +487,20 @@ MCPServer::handleUpdateMetadata(const MCPUpdateMetadataRequest& req) {
     // Fast path: explicit single-hash update goes through daemon (if available)
     if (!req.hash.empty() && req.name.empty() && req.path.empty() && req.pattern.empty() &&
         req.names.empty()) {
+        auto updateClientRes = requireDaemonClient();
+        if (!updateClientRes)
+            co_return updateClientRes.error();
+        if (req.dryRun) {
+            daemon::GetRequest probe;
+            probe.hash = req.hash;
+            probe.byName = false;
+            probe.metadataOnly = true;
+            probe.includeContent = false;
+            auto gres = co_await updateClientRes.value()->get(probe);
+            if (!gres)
+                co_return gres.error();
+            co_return makeDryRunUpdateMetadataResponse(1);
+        }
         daemon::UpdateDocumentRequest daemon_req;
         daemon_req.hash = req.hash;
         daemon_req.name = req.name;
@@ -489,9 +512,6 @@ MCPServer::handleUpdateMetadata(const MCPUpdateMetadataRequest& req) {
             else
                 daemon_req.metadata[key] = value.dump();
         }
-        auto updateClientRes = requireDaemonClient();
-        if (!updateClientRes)
-            co_return updateClientRes.error();
         auto dres = co_await updateClientRes.value()->updateDocument(daemon_req);
         if (!dres)
             co_return dres.error();
@@ -551,6 +571,9 @@ MCPServer::handleUpdateMetadata(const MCPUpdateMetadataRequest& req) {
         // must not update the closest-looking document.
         if (!grr) {
             co_return grr.error();
+        }
+        if (req.dryRun) {
+            co_return makeDryRunUpdateMetadataResponse(1);
         }
 
         const auto& gr = grr.value();
@@ -642,10 +665,7 @@ MCPServer::handleUpdateMetadata(const MCPUpdateMetadataRequest& req) {
     }
 
     if (req.dryRun) {
-        out.success = true;
-        out.updated = 0;
-        out.message = "Dry-run: would update " + std::to_string(out.matched) + " document(s)";
-        co_return out;
+        co_return makeDryRunUpdateMetadataResponse(out.matched);
     }
 
     std::size_t updated = 0;
