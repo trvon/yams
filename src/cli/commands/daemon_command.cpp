@@ -219,11 +219,14 @@ public:
 
         // Log subcommand
         auto* log = daemon->add_subcommand("log", "View daemon logs");
+        log->add_option("--socket", socketPath_, "Socket path for daemon communication");
         log->add_option("-n,--lines", logLines_, "Number of lines to show (default: 50)")
-            ->default_val(50);
+            ->default_val(50)
+            ->check(CLI::PositiveNumber);
         log->add_flag("-f,--follow", logFollow_, "Follow log output (like tail -f)");
-        log->add_option("--level", logFilterLevel_,
-                        "Filter by log level (trace, debug, info, warn, error)");
+        log->add_option("--level,--log-level", logFilterLevel_,
+                        "Filter by log level (trace, debug, info, warn, error)")
+            ->check(CLI::IsMember({"trace", "debug", "info", "warn", "error"}, CLI::ignore_case));
         log->callback([this]() { showLog(); });
 
         // Install/uninstall systemd service (user scope by default when not root)
@@ -1164,13 +1167,11 @@ private:
             }
             if (!result) {
                 spdlog::error("Failed to start daemon: {}", result.error().message);
-                std::cerr << formatErrorWithHint(result.error().code, "Failed to start daemon: " +
-                                                                          result.error().message)
+                std::cerr << formatErrorWithHint(
+                                 result.error().code,
+                                 "Failed to start daemon: " + result.error().message, "daemon")
                           << "\n";
-                std::cerr << "  💡 Hint: Check if another daemon is already running\n";
-                std::cerr << "  📋 Try: yams daemon stop && yams daemon start\n";
-                // NOLINTNEXTLINE(concurrency-mt-unsafe): CLI exit path
-                std::exit(1);
+                throw CLI::RuntimeError(1);
             }
 
             if (!startNoWait_ && startReadyTimeoutSec_ > 0) {
@@ -1292,8 +1293,10 @@ private:
             return pid > 0 && kill(pid, 0) == 0;
         };
 
-        // First try graceful shutdown via socket
-        if (daemonRunning) {
+        // First try graceful shutdown via socket only when IPC is actually responsive.
+        // Skipping IPC shutdown on unresponsive/orphaned daemons avoids a 120s idle wait
+        // before falling through to PID-based SIGTERM.
+        if (daemonRunning && ipcResponsive) {
             daemon::ShutdownRequest sreq;
             sreq.graceful = !force_;
             yams::daemon::ClientConfig cfg;
@@ -1314,21 +1317,24 @@ private:
                     spdlog::info("Daemon shutdown requested; waiting for process to exit");
                 }
             } else {
-                // Treat common peer-closure/transient errors as potentially-successful if the
-                // daemon disappears shortly after the request.
+                // Only wait the full graceful drain budget when the disconnect looks like
+                // the daemon closed the socket while shutting down; otherwise proceed straight
+                // to PID-based SIGTERM.
                 const auto& shutdownMessage = shutdownResult.error().message;
                 if (isExpectedShutdownDisconnect(shutdownMessage)) {
                     spdlog::debug("Shutdown request disconnected during daemon exit: {}",
                                   shutdownMessage);
+                    const auto waitTimeout =
+                        force_ ? std::chrono::seconds(8)
+                               : yams::daemon::shutdown_budget::kDefaultGracefulShutdownWaitTimeout;
+                    stopped = waitForDaemonStop(effectiveSocket, pidFile_, waitTimeout, initialPid);
+                    if (stopped) {
+                        spdlog::info("Daemon stopped successfully after shutdown disconnect");
+                    }
                 } else {
-                    spdlog::debug("Socket shutdown encountered: {}", shutdownMessage);
-                }
-                const auto waitTimeout =
-                    force_ ? std::chrono::seconds(8)
-                           : yams::daemon::shutdown_budget::kDefaultGracefulShutdownWaitTimeout;
-                stopped = waitForDaemonStop(effectiveSocket, pidFile_, waitTimeout, initialPid);
-                if (stopped) {
-                    spdlog::info("Daemon stopped successfully after shutdown disconnect");
+                    spdlog::debug("Socket shutdown encountered non-exit error ({}); "
+                                  "proceeding to PID termination",
+                                  shutdownMessage);
                 }
             }
         }
@@ -1542,8 +1548,10 @@ private:
                           << "\n";
                 // Fetch detailed readiness and show a short Waiting on: summary
                 try {
+                    yams::daemon::ClientConfig cfg;
+                    cfg.socketPath = effectiveSocket;
                     auto sres = runDaemonClient(
-                        {}, [](yams::daemon::DaemonClient& client) { return client.status(true); },
+                        cfg, [](yams::daemon::DaemonClient& client) { return client.status(true); },
                         std::chrono::seconds(2));
                     if (sres) {
                         const auto& s = sres.value();
@@ -1689,6 +1697,7 @@ private:
             } else {
                 std::cout << "  Socket: "
                           << yams::cli::ui::colorize("STALE", yams::cli::ui::Ansi::YELLOW) << "\n";
+                bool removed = false;
                 if (confirm("Remove stale socket file?")) {
                     std::error_code ec;
                     fs::remove(effectiveSocket, ec);
@@ -1696,7 +1705,13 @@ private:
                         std::cout << "    [FAIL] " << ec.message() << "\n";
                     } else {
                         std::cout << "    [OK] Removed\n";
+                        removed = true;
                     }
+                }
+                if (!removed) {
+                    ok = false;
+                    hints.push_back("Stale socket present at " + effectiveSocket +
+                                    " - run `yams daemon stop` or remove it");
                 }
             }
         } else {
@@ -1720,6 +1735,7 @@ private:
             std::cout << "  PID " << pid << ": RUNNING\n";
         } else if (pid > 0) {
             std::cout << "  PID " << pid << ": STALE\n";
+            bool removed = false;
             if (confirm("  Remove stale PID file?")) {
                 std::error_code ec;
                 fs::remove(pidFile_, ec);
@@ -1727,7 +1743,13 @@ private:
                     std::cout << "    [FAIL] " << ec.message() << "\n";
                 } else {
                     std::cout << "    [OK] Removed\n";
+                    removed = true;
                 }
+            }
+            if (!removed) {
+                ok = false;
+                hints.push_back("Stale PID file present at " + pidFile_ +
+                                " - run `yams daemon stop` or remove it");
             }
         } else {
             // Try fallback path in /tmp
@@ -1787,6 +1809,9 @@ private:
             if (!ok && hints.empty()) {
                 std::cout
                     << "  • Check failed - set YAMS_DAEMON_SOCKET=/tmp/yams-daemon-$(id -u).sock\n";
+            }
+            if (!ok) {
+                throw CLI::RuntimeError(1);
             }
         } else {
             std::cout << "\n" << ui::status_ok("All checks passed") << "\n";
@@ -2200,8 +2225,14 @@ private:
         // does not report one.
         fs::path logPath;
         try {
+            yams::daemon::ClientConfig cfg;
+            if (!socketPath_.empty()) {
+                cfg.socketPath = fs::path(socketPath_);
+            } else {
+                cfg.socketPath = fs::path(resolveConfiguredSocketPath());
+            }
             auto statusRes = runDaemonClient(
-                {}, [](yams::daemon::DaemonClient& client) { return client.status(true); },
+                cfg, [](yams::daemon::DaemonClient& client) { return client.status(true); },
                 std::chrono::seconds(2));
             if (statusRes && !statusRes.value().logFile.empty()) {
                 const fs::path reported(statusRes.value().logFile);
@@ -2216,6 +2247,11 @@ private:
         if (logPath.empty()) {
             // Determine log file path - mirrors YamsDaemon::resolvePath(PathType::LogFile)
             std::vector<fs::path> candidates;
+            if (auto dir = targetDataDir(); dir && !dir->empty()) {
+                candidates.push_back(*dir / "daemon.log");
+            } else if (cli_ && !cli_->getDataPath().empty()) {
+                candidates.push_back(cli_->getDataPath() / "daemon.log");
+            }
 
 #ifdef _WIN32
             if (const auto localAppData = yams::config::getenv_nonempty("LOCALAPPDATA")) {
@@ -2247,11 +2283,12 @@ private:
             }
 
             if (logPath.empty()) {
-                std::cerr << "Daemon log file not found. Checked:" << std::endl;
+                std::cerr << "error: Daemon log file not found. Checked:" << std::endl;
                 for (const auto& c : candidates) {
                     std::cerr << "  - " << c.string() << std::endl;
                 }
-                return;
+                std::cerr << "hint: start the daemon first with `yams daemon start`\n";
+                throw CLI::RuntimeError(1);
             }
         }
 
@@ -2293,8 +2330,8 @@ private:
             std::cout << "Following " << logPath.string() << " (Ctrl+C to stop)..." << std::endl;
             std::ifstream file(logPath, std::ios::ate);
             if (!file) {
-                std::cerr << "Failed to open log file" << std::endl;
-                return;
+                std::cerr << "error: Failed to open log file: " << logPath.string() << std::endl;
+                throw CLI::RuntimeError(1);
             }
 
             // Show last N lines first
@@ -2349,8 +2386,8 @@ private:
             // Show last N lines
             std::ifstream file(logPath);
             if (!file) {
-                std::cerr << "Failed to open log file: " << logPath.string() << std::endl;
-                return;
+                std::cerr << "error: Failed to open log file: " << logPath.string() << std::endl;
+                throw CLI::RuntimeError(1);
             }
 
             // Read all matching lines into a deque, keeping last N
@@ -2443,17 +2480,18 @@ private:
 #endif
     }
 
-    static std::string shellQuote(const std::string& value) {
-        // Minimal single-quote escaping for the shell command we build below.
+    static std::string systemdQuote(const std::string& value) {
         std::string out;
+        out.reserve(value.size() + 2);
+        out.push_back('"');
         for (const char ch : value) {
-            if (ch == '\'') {
-                out += "'\\''";
-            } else {
-                out.push_back(ch);
+            if (ch == '"' || ch == '\\') {
+                out.push_back('\\');
             }
+            out.push_back(ch);
         }
-        return "'" + out + "'";
+        out.push_back('"');
+        return out;
     }
 
     static std::string systemctlPath() {
@@ -2461,6 +2499,12 @@ private:
     }
 
     void installDaemonService() {
+#if !defined(__linux__)
+        std::cerr << "error: `yams daemon install` manages Linux systemd units and is not "
+                     "supported on this platform\n"
+                  << "hint: run `yams daemon start` (or `brew services start yams` on macOS)\n";
+        throw CLI::RuntimeError(1);
+#else
         namespace fs = std::filesystem;
         const bool userScope = installUserScope_ || !isRootUser();
 
@@ -2474,8 +2518,9 @@ private:
                              "unit\n"
                           << "[INFO] Keep it running after logout with: loginctl enable-linger\n";
             } else {
-                std::cout << "[WARN] systemctl --user enable --now yams-daemon.service failed; "
+                std::cerr << "error: systemctl --user enable --now yams-daemon.service failed; "
                              "is a user systemd manager running for this session?\n";
+                throw CLI::RuntimeError(1);
             }
             return;
         }
@@ -2483,7 +2528,8 @@ private:
         const std::string binPath = resolveDaemonBinaryForUnit();
         const std::string socketPath =
             socketPath_.empty() ? resolveConfiguredSocketPath() : socketPath_;
-        const std::string dataDir = dataDir_.empty() ? cli_->getDataPath().string() : dataDir_;
+        const std::string dataDir =
+            !dataDir_.empty() ? dataDir_ : (cli_ ? cli_->getDataPath().string() : std::string{});
         const std::string configPath = startConfigPath_;
 
         std::string home;
@@ -2504,18 +2550,18 @@ private:
              << "[Service]\n"
              << "Type=simple\n";
         if (!configPath.empty()) {
-            unit << "Environment=YAMS_CONFIG=" << configPath << "\n"
-                 << "Environment=YAMS_CONFIG_PATH=" << configPath << "\n";
+            unit << "Environment=" << systemdQuote("YAMS_CONFIG=" + configPath) << "\n"
+                 << "Environment=" << systemdQuote("YAMS_CONFIG_PATH=" + configPath) << "\n";
         }
-        unit << "Environment=YAMS_DAEMON_SOCKET=" << socketPath << "\n"
-             << "Environment=YAMS_DATA_DIR=" << dataDir << "\n"
-             << "WorkingDirectory=" << dataDir << "\n"
-             << "ExecStart=" << binPath << " --foreground --data-dir " << dataDir << " --socket "
-             << socketPath;
+        unit << "Environment=" << systemdQuote("YAMS_DAEMON_SOCKET=" + socketPath) << "\n"
+             << "Environment=" << systemdQuote("YAMS_DATA_DIR=" + dataDir) << "\n"
+             << "WorkingDirectory=" << systemdQuote(dataDir) << "\n"
+             << "ExecStart=" << systemdQuote(binPath) << " --foreground --data-dir "
+             << systemdQuote(dataDir) << " --socket " << systemdQuote(socketPath);
         if (!configPath.empty()) {
-            unit << " --config " << configPath;
+            unit << " --config " << systemdQuote(configPath);
         }
-        unit << " --log-file " << dataDir << "/daemon.log --log-level info\n"
+        unit << " --log-file " << systemdQuote(dataDir + "/daemon.log") << " --log-level info\n"
              << "Restart=on-failure\n"
              << "RestartSec=2\n";
         if (userScope) {
@@ -2535,26 +2581,23 @@ private:
         std::error_code ec;
         fs::create_directories(unitDir, ec);
         if (ec) {
-            std::cerr << "[FAIL] Cannot create unit directory " << unitDir.string() << ": "
+            std::cerr << "error: Cannot create unit directory " << unitDir.string() << ": "
                       << ec.message() << "\n";
-            // NOLINTNEXTLINE(concurrency-mt-unsafe): CLI exit path
-            std::exit(1);
+            throw CLI::RuntimeError(1);
         }
         // The unit's WorkingDirectory= is the data directory: systemd fails the start with
         // 200/CHDIR (and restarts forever) if it does not exist yet, as on a fresh account.
         fs::create_directories(dataDir, ec);
         if (ec) {
-            std::cerr << "[FAIL] Cannot create data directory " << dataDir << ": " << ec.message()
+            std::cerr << "error: Cannot create data directory " << dataDir << ": " << ec.message()
                       << "\n";
-            // NOLINTNEXTLINE(concurrency-mt-unsafe): CLI exit path
-            std::exit(1);
+            throw CLI::RuntimeError(1);
         }
         {
             std::ofstream out(unitPath, std::ios::trunc);
             if (!out) {
-                std::cerr << "[FAIL] Cannot write " << unitPath.string() << "\n";
-                // NOLINTNEXTLINE(concurrency-mt-unsafe): CLI exit path
-                std::exit(1);
+                std::cerr << "error: Cannot write " << unitPath.string() << "\n";
+                throw CLI::RuntimeError(1);
             }
             out << unit.str();
         }
@@ -2582,13 +2625,21 @@ private:
             std::cout << "[OK] yams-daemon.service " << (userScope ? "(user)" : "(system)")
                       << " enabled and started.\n";
         } else {
-            std::cout << "[WARN] systemctl start returned " << startRc
-                      << "; review the unit with 'systemctl" << scope
-                      << " status yams-daemon.service' (log file: " << dataDir << "/daemon.log)\n";
+            std::cerr << "error: systemctl start failed (status " << startRc << ")\n"
+                      << "hint: review with `systemctl" << scope
+                      << " status yams-daemon.service` (log file: " << dataDir << "/daemon.log)\n";
+            throw CLI::RuntimeError(1);
         }
+#endif
     }
 
     void uninstallDaemonService() {
+#if !defined(__linux__)
+        std::cerr << "error: `yams daemon uninstall` manages Linux systemd units and is not "
+                     "supported on this platform\n"
+                  << "hint: run `yams daemon stop` (or `brew services stop yams` on macOS)\n";
+        throw CLI::RuntimeError(1);
+#else
         namespace fs = std::filesystem;
         const bool userScope = installUserScope_ || !isRootUser();
 
@@ -2608,24 +2659,27 @@ private:
         (void)std::system((ctl + scope + " stop yams-daemon.service 2>&1").c_str());
         // NOLINTNEXTLINE(concurrency-mt-unsafe): fixed systemctl command
         (void)std::system((ctl + scope + " disable yams-daemon.service 2>&1").c_str());
-        // NOLINTNEXTLINE(concurrency-mt-unsafe): fixed systemctl command
-        (void)std::system((ctl + scope + " daemon-reload 2>&1").c_str());
         std::error_code ec;
         if (fs::exists(unitPath, ec)) {
             fs::remove(unitPath, ec);
-            std::cout << (fs::exists(unitPath, ec) ? "[WARN] Could not remove " : "[OK] Removed ")
-                      << unitPath.string() << "\n";
-            // NOLINTNEXTLINE(concurrency-mt-unsafe): fixed systemctl command
-            (void)std::system((ctl + scope + " daemon-reload 2>&1").c_str());
+            if (ec) {
+                std::cerr << "error: Could not remove " << unitPath.string() << ": " << ec.message()
+                          << "\n";
+                throw CLI::RuntimeError(1);
+            }
+            std::cout << "[OK] Removed " << unitPath.string() << "\n";
         } else {
             std::cout << "[OK] Disabled yams-daemon.service" << (userScope ? " (user)" : "")
                       << "\n";
         }
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): fixed systemctl command
+        (void)std::system((ctl + scope + " daemon-reload 2>&1").c_str());
         if (userScope && packagedUserUnitInstalled()) {
             std::cout << "[INFO] The packaged unit is enabled for all users by the package's "
                          "user preset; keep it off for your account with: systemctl --user "
                          "mask yams-daemon.service\n";
         }
+#endif
     }
 
     static bool isDaemonCoreReady(const daemon::StatusResponse& status) {

@@ -146,6 +146,13 @@ inline ErrorHint getErrorHint(ErrorCode code, std::string_view message,
     }
 
     // Pattern-based hints (check message content first for specificity)
+    if (message.find("fts5: syntax error") != std::string_view::npos ||
+        message.find("FTS5 syntax error") != std::string_view::npos) {
+        hint.hint = "Query contains FTS5 syntax characters; retry with -F/--literal-text";
+        hint.command = "";
+        return hint;
+    }
+
     if (message.find("FTS5") != std::string_view::npos ||
         message.find("tokenize") != std::string_view::npos ||
         message.find("fts_") != std::string_view::npos) {
@@ -158,15 +165,20 @@ inline ErrorHint getErrorHint(ErrorCode code, std::string_view message,
         message.find("vector") != std::string_view::npos ||
         message.find("dimension mismatch") != std::string_view::npos) {
         hint.hint = "Embedding model or vector index issue detected";
-        hint.command = "yams doctor --check-embeddings";
+        hint.command = "yams doctor";
         return hint;
     }
 
     if (message.find("daemon") != std::string_view::npos ||
         message.find("socket") != std::string_view::npos ||
         message.find("connection refused") != std::string_view::npos) {
-        hint.hint = "Daemon connection issue detected";
-        hint.command = "yams daemon start";
+        if (command == "daemon") {
+            hint.hint = "Check daemon logs or run diagnostics";
+            hint.command = "yams daemon doctor";
+        } else {
+            hint.hint = "Daemon connection issue detected";
+            hint.command = "yams daemon start";
+        }
         return hint;
     }
 
@@ -179,8 +191,8 @@ inline ErrorHint getErrorHint(ErrorCode code, std::string_view message,
 
     if (message.find("no such table") != std::string_view::npos ||
         message.find("table not found") != std::string_view::npos) {
-        hint.hint = "Database schema may need migration";
-        hint.command = "yams migrate";
+        hint.hint = "Database schema may need repair or migration";
+        hint.command = "yams doctor --fix";
         return hint;
     }
 
@@ -188,7 +200,7 @@ inline ErrorHint getErrorHint(ErrorCode code, std::string_view message,
         message.find("SQLITE_BUSY") != std::string_view::npos ||
         message.find("database is locked") != std::string_view::npos) {
         hint.hint = "Database is locked by another process";
-        hint.command = "yams daemon stop && yams daemon start";
+        hint.command = "yams daemon restart";
         return hint;
     }
 
@@ -204,7 +216,7 @@ inline ErrorHint getErrorHint(ErrorCode code, std::string_view message,
         (message.find("not found") != std::string_view::npos ||
          message.find("load") != std::string_view::npos)) {
         hint.hint = "Embedding model may need to be downloaded";
-        hint.command = "yams init --download-model";
+        hint.command = "yams model --download";
         return hint;
     }
 

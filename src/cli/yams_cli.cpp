@@ -406,19 +406,50 @@ YamsCLI::buildRunParsePlan(int argc, char* argv[],
     static std::string queryFlag = std::string("--query");
     static std::string statusStr = std::string("status");
 
+    int daemonCmdIndex = -1;
     bool injectDaemonStatus = false;
-    if (argc > 1 && argv[1] && std::string_view(argv[1]) == "daemon") {
-        bool hasSub = false;
-        for (int i = 2; i < argc; ++i) {
+    {
+        auto isGlobalValueFlag = [](std::string_view tok) {
+            return tok == "--data-dir" || tok == "--storage" || tok == "--config" ||
+                   tok == "--log-level" || tok == "--socket";
+        };
+        for (int i = 1; i < argc; ++i) {
             if (argv[i] == nullptr)
                 continue;
-            if (!isFlag(argv[i])) {
-                hasSub = true;
-                break;
+            const std::string_view tok(argv[i]);
+            if (isGlobalValueFlag(tok)) {
+                ++i;
+                continue;
+            }
+            if (isFlag(argv[i]))
+                continue;
+            if (tok == "daemon") {
+                daemonCmdIndex = i;
+            }
+            break;
+        }
+        if (daemonCmdIndex > 0) {
+            static const std::array<std::string_view, 8> kDaemonSubcmds = {
+                "start", "stop", "status", "restart", "doctor", "log", "install", "uninstall"};
+            bool hasSubOrHelp = false;
+            for (int i = daemonCmdIndex + 1; i < argc; ++i) {
+                if (argv[i] == nullptr)
+                    continue;
+                const std::string_view tok(argv[i]);
+                if (tok == "-h" || tok == "--help") {
+                    hasSubOrHelp = true;
+                    break;
+                }
+                if (std::find(kDaemonSubcmds.begin(), kDaemonSubcmds.end(), tok) !=
+                    kDaemonSubcmds.end()) {
+                    hasSubOrHelp = true;
+                    break;
+                }
+            }
+            if (!hasSubOrHelp) {
+                injectDaemonStatus = true;
             }
         }
-        if (!hasSub)
-            injectDaemonStatus = true;
     }
 
     bool needsSearchQueryRewrite = false;
@@ -426,10 +457,64 @@ YamsCLI::buildRunParsePlan(int argc, char* argv[],
 
     if (argc > 2 && argv[1] && std::string_view(argv[1]) == "search" && !hasArg("-q") &&
         !hasArg("--query") && !hasArg("--stdin") && !hasArg("--query-file")) {
+        auto searchFlagTakesValue = [](std::string_view tok) {
+            if (tok.find('=') != std::string_view::npos)
+                return false;
+            static const std::array<std::string_view, 36> kValueFlags = {"-l",
+                                                                         "--limit",
+                                                                         "-t",
+                                                                         "--type",
+                                                                         "--similarity",
+                                                                         "--path",
+                                                                         "--include",
+                                                                         "--collection",
+                                                                         "--session",
+                                                                         "--tags",
+                                                                         "--tag",
+                                                                         "--ext",
+                                                                         "--extension",
+                                                                         "--mime",
+                                                                         "--mime-type",
+                                                                         "--file-type",
+                                                                         "--format",
+                                                                         "--versions",
+                                                                         "--versions-topk",
+                                                                         "--versions-sort",
+                                                                         "--worktree",
+                                                                         "--hash",
+                                                                         "--data-dir",
+                                                                         "--storage",
+                                                                         "--config",
+                                                                         "--log-level",
+                                                                         "--budget-chars",
+                                                                         "-A",
+                                                                         "-B",
+                                                                         "-C",
+                                                                         "--after",
+                                                                         "--before",
+                                                                         "--context",
+                                                                         "--header-timeout",
+                                                                         "--body-timeout",
+                                                                         "--chunk-size"};
+            if (tok.starts_with("--created-") || tok.starts_with("--modified-") ||
+                tok.starts_with("--indexed-")) {
+                return true;
+            }
+            return std::find(kValueFlags.begin(), kValueFlags.end(), tok) != kValueFlags.end();
+        };
         for (int i = 2; i < argc; ++i) {
-            if (argv[i] == nullptr || isFlag(argv[i]))
+            if (argv[i] == nullptr)
                 continue;
-            std::string_view token = argv[i];
+            const std::string_view token = argv[i];
+            if (token == "--") {
+                break;
+            }
+            if (isFlag(argv[i])) {
+                if (searchFlagTakesValue(token)) {
+                    ++i;
+                }
+                continue;
+            }
             auto it =
                 std::find(topLevelCommands.begin(), topLevelCommands.end(), std::string(token));
             if (it != topLevelCommands.end()) {
@@ -483,11 +568,13 @@ YamsCLI::buildRunParsePlan(int argc, char* argv[],
         plan.argv.push_back(nullptr);
         plan.argc = static_cast<int>(plan.argv.size() - 1);
         plan.perfLabel = "alias_rewrite";
-    } else if (injectDaemonStatus) {
-        plan.argv.reserve(argCount + 1);
-        for (int i = 0; i < argc; ++i)
+    } else if (injectDaemonStatus && daemonCmdIndex > 0) {
+        plan.argv.reserve(argCount + 2);
+        for (int i = 0; i <= daemonCmdIndex; ++i)
             plan.argv.push_back(argv[i]);
         plan.argv.push_back(const_cast<char*>(statusStr.c_str()));
+        for (int i = daemonCmdIndex + 1; i < argc; ++i)
+            plan.argv.push_back(argv[i]);
         plan.argv.push_back(nullptr);
         plan.argc = static_cast<int>(plan.argv.size() - 1);
         plan.perfLabel = "daemon_status_injected";
@@ -638,8 +725,9 @@ int YamsCLI::runPendingCommand() {
 }
 
 void YamsCLI::printCommandError(const Error& error) const {
+    const std::string cmdName = pendingCommand_ ? pendingCommand_->getName() : std::string{};
     if (errorHint_.empty()) {
-        std::cerr << formatErrorWithHint(error.code, error.message) << "\n";
+        std::cerr << formatErrorWithHint(error.code, error.message, cmdName) << "\n";
     } else {
         std::cerr << "error: " << error.message << "\nhint: " << errorHint_ << "\n";
     }
@@ -831,7 +919,9 @@ int YamsCLI::run(int argc, char* argv[]) {
                     continue;
                 }
                 const std::string_view arg(argv[i]);
-                if (arg == "--json" || arg == "--format=json") {
+                if (arg == "--json" || arg == "--format=json" ||
+                    (arg == "--format" && i + 1 < argc && argv[i + 1] != nullptr &&
+                     std::string_view(argv[i + 1]) == "json")) {
                     jsonArgPresent = true;
                     break;
                 }
@@ -1555,48 +1645,42 @@ YamsCLI::fastMetadataValueCounts(const std::vector<std::string>& keys, int limit
             return openResult.error();
         }
 
-        // Build query
-        std::string sql = "SELECT key, value, count FROM metadata_value_counts WHERE key IN (";
-        for (size_t i = 0; i < keys.size(); ++i) {
-            if (i > 0)
-                sql += ",";
-            sql += "?";
-        }
-        sql += ") ORDER BY count DESC, value ASC";
+        // Query each key independently so `limit` applies per key (matching --metadata-values-limit
+        // docs) instead of letting high-cardinality keys starve subsequent keys.
+        std::string sql =
+            "SELECT value, count FROM metadata_value_counts WHERE key = ? ORDER BY count DESC, "
+            "value ASC";
         if (limit > 0) {
             sql += " LIMIT " + std::to_string(limit);
         }
 
-        // Prepare and execute
         auto stmtResult = db.prepare(sql);
         if (!stmtResult) {
             return stmtResult.error();
         }
-
         auto stmt = std::move(stmtResult).value();
-        for (size_t i = 0; i < keys.size(); ++i) {
-            auto bindResult = stmt.bind(static_cast<int>(i + 1), keys[i]);
+
+        std::unordered_map<std::string, std::vector<metadata::MetadataValueCount>> result;
+        for (const auto& key : keys) {
+            stmt.reset();
+            auto bindResult = stmt.bind(1, key);
             if (!bindResult) {
                 return bindResult.error();
             }
-        }
-
-        // Collect results
-        std::unordered_map<std::string, std::vector<metadata::MetadataValueCount>> result;
-        while (true) {
-            auto stepResult = stmt.step();
-            if (!stepResult) {
-                return stepResult.error();
+            auto& bucket = result[key];
+            while (true) {
+                auto stepResult = stmt.step();
+                if (!stepResult) {
+                    return stepResult.error();
+                }
+                if (!stepResult.value()) {
+                    break;
+                }
+                metadata::MetadataValueCount row;
+                row.value = stmt.getString(0);
+                row.count = stmt.getInt64(1);
+                bucket.push_back(std::move(row));
             }
-            if (!stepResult.value()) {
-                break;
-            }
-
-            metadata::MetadataValueCount row;
-            row.value = stmt.getString(1);
-            row.count = stmt.getInt64(2);
-            const std::string& key = stmt.getString(0);
-            result[key].push_back(std::move(row));
         }
 
         return result;
