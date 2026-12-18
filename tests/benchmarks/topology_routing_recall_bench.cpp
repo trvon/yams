@@ -43,7 +43,7 @@
 // relevance: it isolates the router from embedding quality.
 //
 // Run (BEIR layout: corpus.jsonl, queries.jsonl):
-//   topology_routing_recall_bench --dataset build/benchmarks/data/scifact \
+//   topology_routing_recall_bench --dataset build/benchmarks/data/scifact
 //       [--engine kmeans|connected] [--clusters 0] [--max-docs 0] [--max-train 3000]
 //       [--max-doc-chars 0]
 //       [--out routing_recall.jsonl]

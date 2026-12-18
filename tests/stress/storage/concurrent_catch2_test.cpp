@@ -5,6 +5,7 @@
 #include <yams/metadata/database.h>
 #include <yams/storage/storage_engine.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <barrier>
