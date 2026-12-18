@@ -155,7 +155,6 @@ private:
         std::vector<std::string> contextAfter;
         std::string prefixText;
         const char* prefixColor{nullptr};
-        bool leadingGapSeparator{false};
     };
 
     struct RichFileMatches {
@@ -401,16 +400,13 @@ public:
                     }
                 }
             }
-            if (!noSession_) {
+            if (!noSession_ && sessionOverride_.has_value()) {
                 auto sessionPatterns =
                     yams::cli::session_store::active_include_patterns(sessionOverride_);
                 if (shouldApplySessionPatterns(sessionPatterns)) {
                     sessionPatterns_ = std::move(sessionPatterns);
                 } else {
                     sessionPatterns_.clear();
-                    if (!sessionPatterns.empty()) {
-                        spdlog::debug("[CLI] Skipping session include patterns outside CWD");
-                    }
                 }
             } else {
                 sessionPatterns_.clear();
@@ -580,16 +576,20 @@ public:
                                                   ui::Ansi::DIM)
                                   << std::endl;
                     }
+                    const bool skipRelations = compact_ || pathsOnly_ || minimalMode_ ||
+                                               liveFallback_ || staleIndex_ ||
+                                               (cli_ && cli_->getQuiet());
                     std::set<std::string> relationFiles;
-                    for (const auto& match : resp.matches) {
-                        if (!match.file.empty()) {
-                            relationFiles.insert(match.file);
+                    if (!skipRelations) {
+                        for (const auto& match : resp.matches) {
+                            if (!match.file.empty()) {
+                                relationFiles.insert(match.file);
+                            }
                         }
                     }
-                    const auto relationSummaries =
-                        (compact_ || pathsOnly_ || (cli_ && cli_->getQuiet()))
-                            ? RelationSummaryMap{}
-                            : buildRelationSummaryMap(relationFiles);
+                    const auto relationSummaries = skipRelations
+                                                       ? RelationSummaryMap{}
+                                                       : buildRelationSummaryMap(relationFiles);
 
                     // The scan stops at a time budget on large stores. Say so on stderr in
                     // every output mode, JSON included: a partial answer must not read as a
@@ -869,25 +869,6 @@ public:
     }
 
 private:
-    // Helper to get relative time description
-    std::string getRelativeTime(const std::chrono::system_clock::time_point& tp) const {
-        auto now = std::chrono::system_clock::now();
-        auto diff = std::chrono::duration_cast<std::chrono::hours>(now - tp);
-
-        if (diff.count() < 1) {
-            auto mins = std::chrono::duration_cast<std::chrono::minutes>(now - tp);
-            return std::to_string(mins.count()) + "m ago";
-        } else if (diff.count() < 24) {
-            return std::to_string(diff.count()) + "h ago";
-        } else if (diff.count() < 168) { // 7 days
-            return std::to_string(diff.count() / 24) + "d ago";
-        } else if (diff.count() < 720) { // 30 days
-            return std::to_string(diff.count() / 168) + "w ago";
-        } else {
-            return std::to_string(diff.count() / 720) + "mo ago";
-        }
-    }
-
     bool patternLooksIntentionallyRegex() const {
         return pattern_.find('|') != std::string::npos ||
                pattern_.find(".*") != std::string::npos ||
@@ -1224,10 +1205,6 @@ private:
         }
 
         for (const auto& match : group.matches) {
-            if (match.leadingGapSeparator) {
-                std::cout << ui::colorize("  ...", ui::Ansi::DIM) << std::endl;
-            }
-
             for (const auto& ctx : match.contextBefore) {
                 std::cout << ui::colorize("     - ", ui::Ansi::DIM)
                           << ui::colorize(ctx, ui::Ansi::DIM) << std::endl;
@@ -1255,13 +1232,13 @@ private:
     std::vector<RichFileMatches>
     buildDaemonRichFileMatches(const std::vector<daemon::GrepMatch>& matches,
                                const RelationSummaryMap& relationSummaries) const {
-        size_t semanticCount = 0;
+        bool hasSemanticMatches = false;
         std::map<std::string, std::vector<const daemon::GrepMatch*>> fileGroups;
 
         for (const auto& match : matches) {
             fileGroups[match.file].push_back(&match);
             if (match.matchType == "semantic") {
-                semanticCount++;
+                hasSemanticMatches = true;
             }
         }
 
@@ -1292,7 +1269,7 @@ private:
                     if (match->matchType == "hybrid") {
                         rendered.prefixText = "[H]";
                         rendered.prefixColor = ui::Ansi::YELLOW;
-                    } else if (semanticCount > 0) {
+                    } else if (hasSemanticMatches) {
                         rendered.prefixText = "[R]";
                         rendered.prefixColor = ui::Ansi::GREEN;
                     }
