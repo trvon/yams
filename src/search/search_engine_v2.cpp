@@ -3,6 +3,7 @@
 
 #include <yams/search/search_engine_v2.h>
 
+#include "directory_prior_internal.h"
 #include "final_result_order_internal.h"
 #include "search_vector_pipeline_internal.h"
 
@@ -334,7 +335,8 @@ Result<SearchResponse> executeSearchV2(
     SimeonLexicalBackend* simeonLexical,
     const std::function<Result<std::vector<float>>(const std::string&,
                                                    const std::vector<std::string>&)>& crossReranker,
-    const std::string& query, const SearchEngineConfig& config, const SearchParams& params) {
+    const std::string& query, const SearchEngineConfig& config, const SearchParams& params,
+    const std::shared_ptr<const detail::DirectoryPriorIndex>& directoryPrior) {
     const auto startTime = std::chrono::steady_clock::now();
     SearchResponse response;
     response.debugStats["pipeline_name"] = "v2";
@@ -348,9 +350,14 @@ Result<SearchResponse> executeSearchV2(
 
     // Derive corpus-adaptive profile from cached CorpusStats (O(1) read, 60s TTL).
     CorpusSearchProfile profile;
-    if (cfg.autoTuneFromCorpus && metadataRepo) {
+    int64_t corpusTotalDocs = 0;
+    if (metadataRepo && (cfg.autoTuneFromCorpus ||
+                         (!params.tags.empty() && config.enableSelectiveFilterPushdown))) {
         if (auto statsRes = metadataRepo->getCorpusStats(); statsRes.has_value()) {
-            profile = CorpusAutoTuner::deriveProfile(statsRes.value());
+            corpusTotalDocs = statsRes.value().docCount;
+            if (cfg.autoTuneFromCorpus) {
+                profile = CorpusAutoTuner::deriveProfile(statsRes.value());
+            }
         }
     }
 
@@ -361,6 +368,7 @@ Result<SearchResponse> executeSearchV2(
     // Pre-filter by tags when requested so direct SearchEngine callers receive filtered results
     // and empty tag intersections short-circuit before running retrieval legs.
     std::optional<std::unordered_set<std::string>> allowedTagHashes;
+    std::vector<std::int64_t> allowedTagDocIds;
     if (!params.tags.empty() && metadataRepo) {
         auto taggedRes = metadataRepo->findDocumentsByTags(params.tags, params.matchAllTags);
         if (taggedRes) {
@@ -373,9 +381,13 @@ Result<SearchResponse> executeSearchV2(
             }
             allowedTagHashes.emplace();
             allowedTagHashes->reserve(taggedRes.value().size());
+            allowedTagDocIds.reserve(taggedRes.value().size());
             for (const auto& doc : taggedRes.value()) {
                 if (!doc.sha256Hash.empty()) {
                     allowedTagHashes->insert(doc.sha256Hash);
+                }
+                if (doc.id > 0) {
+                    allowedTagDocIds.push_back(doc.id);
                 }
             }
             response.debugStats["v2_tag_filter_matched"] = std::to_string(allowedTagHashes->size());
@@ -401,6 +413,18 @@ Result<SearchResponse> executeSearchV2(
         poolLimit = std::min(std::max(poolLimit * 4, kFilteredMinPool), kFilteredMaxPool);
     }
 
+    // Selectivity-gated pushdown: on corpora larger than poolLimit where the tag/directory
+    // filter is selective (< poolLimit docs), push the allowed IDs into FTS5 and vector ANN so
+    // matching documents cannot be buried beneath global top-poolLimit hits. On small corpora or
+    // broad filters, keep the zero-overhead post-filter path.
+    const bool pushdownTagFilter = config.enableSelectiveFilterPushdown &&
+                                   allowedTagHashes.has_value() && !allowedTagDocIds.empty() &&
+                                   corpusTotalDocs > static_cast<int64_t>(poolLimit) &&
+                                   allowedTagDocIds.size() < poolLimit;
+    if (allowedTagHashes.has_value()) {
+        response.debugStats["tag_filter_pushdown"] = pushdownTagFilter ? "1" : "0";
+    }
+
     std::unordered_map<std::int64_t, std::pair<metadata::DocumentInfo, std::string>> docCache;
     std::vector<SearchLegCandidate> ftsCandidates;
     std::vector<SearchLegCandidate> simeonCandidates;
@@ -410,8 +434,12 @@ Result<SearchResponse> executeSearchV2(
     if (!params.semanticOnly && metadataRepo) {
         const auto t0 = std::chrono::steady_clock::now();
         const bool useNlOrFallback = !isCodeLike;
+        std::optional<std::vector<std::int64_t>> ftsDocFilter;
+        if (pushdownTagFilter) {
+            ftsDocFilter = allowedTagDocIds;
+        }
         auto ftsRes = metadataRepo->searchCandidates(trimmed, static_cast<int>(poolLimit), 0,
-                                                     std::nullopt, useNlOrFallback);
+                                                     ftsDocFilter, useNlOrFallback);
         response.componentTimingMicros["text"] =
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
                                                                   t0)
@@ -500,8 +528,12 @@ Result<SearchResponse> executeSearchV2(
         const auto t0 = std::chrono::steady_clock::now();
         auto embedding = embeddingGen->generateEmbedding(trimmed);
         if (!embedding.empty()) {
-            auto vecRes = detail::queryVectorIndexPipeline(metadataRepo, vectorDb, embedding,
-                                                           config, poolLimit);
+            auto vecRes = pushdownTagFilter
+                              ? detail::queryVectorIndexPipeline(
+                                    metadataRepo, vectorDb, embedding, config, poolLimit,
+                                    *allowedTagHashes, vector::CandidateFilterMode::BackendDefault)
+                              : detail::queryVectorIndexPipeline(metadataRepo, vectorDb, embedding,
+                                                                 config, poolLimit);
             if (vecRes) {
                 const auto& comps = vecRes.value();
                 std::vector<std::int64_t> missingIds;
@@ -563,6 +595,54 @@ Result<SearchResponse> executeSearchV2(
                                                               tFuse)
             .count();
 
+    // Directory-structure prior for unscoped searches (auto-gates off on flat corpora).
+    bool dirPriorApplied = false;
+    size_t dirPriorDirs = 0;
+    const double dirPriorWeight =
+        std::clamp(static_cast<double>(config.directoryPriorWeight), 0.0, 1.0);
+    if (config.enableDirectoryPrior && dirPriorWeight > 0.0 && params.tags.empty() &&
+        !params.pathPredicate && fused.results.size() > 1) {
+        const auto tDirPrior = std::chrono::steady_clock::now();
+        std::shared_ptr<const detail::DirectoryPriorIndex> activePrior = directoryPrior;
+        if (!activePrior && metadataRepo) {
+            activePrior = detail::buildDirectoryPriorIndex(*metadataRepo);
+        }
+        if (activePrior && activePrior->isActive(config.directoryPriorMinDirs)) {
+            dirPriorDirs = activePrior->dirs.size();
+            const auto queryTokens = detail::DirectoryPriorIndex::tokenize(trimmed);
+            const auto matchedDirScores = activePrior->scoreMatchingDirs(queryTokens);
+            if (!matchedDirScores.empty()) {
+                std::vector<double> dirScores(fused.results.size(), 0.0);
+                bool anyMatch = false;
+                for (size_t i = 0; i < fused.results.size(); ++i) {
+                    const double s = activePrior->scoreDocument(matchedDirScores,
+                                                                fused.results[i].document.filePath);
+                    if (s > 0.0) {
+                        dirScores[i] = s;
+                        anyMatch = true;
+                    }
+                }
+                if (anyMatch) {
+                    for (size_t i = 0; i < fused.results.size(); ++i) {
+                        fused.results[i].score = (1.0 - dirPriorWeight) * fused.results[i].score +
+                                                 dirPriorWeight * dirScores[i];
+                    }
+                    std::sort(fused.results.begin(), fused.results.end(),
+                              [&cfg](const SearchResult& a, const SearchResult& b) {
+                                  return detail::finalLexicalAwareLess(
+                                      a, b, cfg.enableLexicalTieBreak, cfg.lexicalTieBreakEpsilon);
+                              });
+                    dirPriorApplied = true;
+                    response.contributingComponents.push_back("directory_prior");
+                }
+            }
+        }
+        response.componentTimingMicros["directory_prior"] =
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                  tDirPrior)
+                .count();
+    }
+
     // Stage 3: Optional top-K cross-rerank (when an explicit cross-reranker is wired)
     bool stage3Applied = false;
     size_t stage3Window = 0;
@@ -616,6 +696,9 @@ Result<SearchResponse> executeSearchV2(
     response.debugStats["v2_vector_hits"] = std::to_string(vectorCandidates.size());
     response.debugStats["v2_stage3_applied"] = stage3Applied ? "1" : "0";
     response.debugStats["v2_stage3_window"] = std::to_string(stage3Window);
+    response.debugStats["dir_prior_active"] = dirPriorApplied ? "1" : "0";
+    response.debugStats["dir_prior_dirs"] = std::to_string(dirPriorDirs);
+    response.debugStats["dir_prior_weight"] = formatFloat3(dirPriorWeight);
 
     return response;
 }

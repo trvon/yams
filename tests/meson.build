@@ -2019,6 +2019,14 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
+    'name': 'directory_prior',
+    'sources': files('unit/search/directory_prior_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'search'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
     'name': 'search_pipeline_backends_unit',
     'sources': files(
       'unit/search/simeon_lexical_backend_catch2_test.cpp',

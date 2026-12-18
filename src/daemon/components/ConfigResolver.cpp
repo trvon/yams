@@ -1150,6 +1150,18 @@ ConfigResolver::TopologyRoutingPolicy ConfigResolver::resolveTopologyRoutingPoli
             if (auto it = kv.find("search.v2.rerank_blend"); it != kv.end()) {
                 policy.v2RerankBlend = parseFloat(it->second);
             }
+            if (auto it = kv.find("search.directory_prior.enable"); it != kv.end()) {
+                policy.enableDirectoryPrior = parseBoolValue(it->second);
+            }
+            if (auto it = kv.find("search.directory_prior.weight"); it != kv.end()) {
+                policy.directoryPriorWeight = parseFloat(it->second);
+            }
+            if (auto it = kv.find("search.directory_prior.min_dirs"); it != kv.end()) {
+                policy.directoryPriorMinDirs = parseSize(it->second);
+            }
+            if (auto it = kv.find("search.selective_filter_pushdown"); it != kv.end()) {
+                policy.enableSelectiveFilterPushdown = parseBoolValue(it->second);
+            }
         }
     } catch (const std::exception& e) {
         spdlog::debug("Error reading config for topology routing policy: {}", e.what());

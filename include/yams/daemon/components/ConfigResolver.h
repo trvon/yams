@@ -190,6 +190,10 @@ public:
         std::optional<bool> v2EnableQppAlpha;
         std::optional<std::size_t> v2RerankTopK;
         std::optional<float> v2RerankBlend;
+        std::optional<bool> enableDirectoryPrior;
+        std::optional<float> directoryPriorWeight;
+        std::optional<std::size_t> directoryPriorMinDirs;
+        std::optional<bool> enableSelectiveFilterPushdown;
     };
 
     struct TopologyEnginePolicy {

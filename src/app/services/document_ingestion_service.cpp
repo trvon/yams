@@ -1,4 +1,5 @@
 #include <yams/app/services/document_ingestion_service.h>
+#include <yams/app/services/services.hpp>
 
 #include <spdlog/spdlog.h>
 #include <algorithm>
@@ -215,6 +216,12 @@ yams::daemon::AddDocumentRequest DocumentIngestionService::buildRequest(const Ad
     dreq.leaseMetadataFilters = opts.leaseMetadataFilters;
     for (const auto& [k, v] : opts.metadata) {
         dreq.metadata[k] = v;
+    }
+    if (!opts.directoryTags.empty()) {
+        auto encoded = encodeDirectoryTagsMetadata(opts.directoryTags);
+        if (!encoded.empty()) {
+            dreq.metadata[std::string(kDirectoryTagsMetadataKey)] = std::move(encoded);
+        }
     }
     return dreq;
 }

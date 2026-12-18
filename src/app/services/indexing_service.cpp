@@ -327,6 +327,25 @@ public:
                          response.filesProcessed, response.filesIndexed, response.filesSkipped,
                          response.filesFailed);
 
+            if (ctx_.metadataRepo && !req.directoryTags.empty()) {
+                std::filesystem::path tagDirPath = dirPath;
+                std::error_code dirCanonEc;
+                if (!tagDirPath.is_absolute() && std::filesystem::exists(tagDirPath, dirCanonEc) &&
+                    !dirCanonEc) {
+                    auto canonical = std::filesystem::weakly_canonical(tagDirPath, dirCanonEc);
+                    if (!dirCanonEc && !canonical.empty()) {
+                        tagDirPath = std::move(canonical);
+                    }
+                }
+                auto tagRes = ctx_.metadataRepo->setPathTreeNodeTags(tagDirPath.generic_string(),
+                                                                     req.directoryTags);
+                if (!tagRes) {
+                    spdlog::warn("[IndexingService] Failed to attach {} directory tags to '{}': {}",
+                                 req.directoryTags.size(), tagDirPath.generic_string(),
+                                 tagRes.error().message);
+                }
+            }
+
             // Use the pre-generated snapshot ID
             response.snapshotId = snapshotId;
             response.snapshotLabel = req.snapshotLabel;

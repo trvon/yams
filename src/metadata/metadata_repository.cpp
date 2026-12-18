@@ -4083,100 +4083,164 @@ MetadataRepository::findDocumentsByTags(const std::vector<std::string>& tags, bo
         return std::vector<DocumentInfo>();
     }
 
-    auto result = executeReadQuery<std::vector<DocumentInfo>>(
-        [&](Database& db) -> Result<std::vector<DocumentInfo>> {
-            // Support both legacy tag storage (key="tag", value="<name>")
-            // and normalized storage (key="tag:<name>").
-            std::unordered_set<std::string> tagSet;
-            for (const auto& t : tags) {
-                if (!t.empty())
-                    tagSet.insert(t);
-            }
-            std::vector<std::string> uniqueTags(tagSet.begin(), tagSet.end());
-            std::sort(uniqueTags.begin(), uniqueTags.end());
-            if (uniqueTags.empty()) {
-                return std::vector<DocumentInfo>();
-            }
-
-            std::vector<std::string> tagKeys;
-            tagKeys.reserve(uniqueTags.size());
-            for (const auto& t : uniqueTags) {
-                tagKeys.push_back(std::string("tag:") + t);
-            }
-            std::string inKeys = buildInList(tagKeys.size());
-            std::string inTags = buildInList(uniqueTags.size());
-
-            // Use explicit column list instead of d.* to match mapDocumentRow() expectations
-            std::string colList = kDocumentColumnListAliasD;
-            std::string sql;
-            if (matchAll) {
-                // Match-all across both "tag:<name>" keys and legacy key="tag" values.
-                // Normalize to tag names via CASE so count reflects actual tags.
-                sql = "SELECT " + colList +
-                      " FROM documents d WHERE d.id IN ("
-                      "SELECT document_id FROM metadata WHERE "
-                      "(key IN " +
-                      inKeys + " OR (key = 'tag' AND value IN " + inTags +
-                      ")) "
-                      "GROUP BY document_id "
-                      "HAVING COUNT(DISTINCT CASE "
-                      "WHEN key = 'tag' THEN value "
-                      "WHEN key LIKE 'tag:%' THEN substr(key, 5) "
-                      "END) = ?"
-                      ") ORDER BY d.indexed_time DESC";
-            } else {
-                sql = "SELECT DISTINCT " + colList +
-                      " FROM documents d "
-                      "JOIN metadata m ON d.id = m.document_id "
-                      "WHERE (m.key IN " +
-                      inKeys + " OR (m.key = 'tag' AND m.value IN " + inTags +
-                      ")) "
-                      "ORDER BY d.indexed_time DESC";
-            }
-
-            auto stmtResult = db.prepare(sql);
-            if (!stmtResult)
-                return stmtResult.error();
-
-            Statement stmt = std::move(stmtResult).value();
-            int paramIndex = 1;
-            // Bind keys
-            for (const auto& k : tagKeys) {
-                auto b = stmt.bind(paramIndex++, k);
-                if (!b)
-                    return b.error();
-            }
-            // Bind legacy tag values
-            for (const auto& t : uniqueTags) {
-                auto b = stmt.bind(paramIndex++, t);
-                if (!b)
-                    return b.error();
-            }
-            // Bind N for matchAll HAVING
-            if (matchAll) {
-                auto b = stmt.bind(paramIndex, static_cast<int64_t>(uniqueTags.size()));
-                if (!b)
-                    return b.error();
-            }
-
-            std::vector<DocumentInfo> documents;
-            while (true) {
-                auto stepResult = stmt.step();
-                if (!stepResult)
-                    return stepResult.error();
-                if (!stepResult.value())
-                    break;
-
-                documents.push_back(mapDocumentRow(stmt));
-            }
-
-            return documents;
-        });
-    if (result) {
-        YAMS_PLOT("metadata_repo::find_by_tags_results",
-                  static_cast<int64_t>(result.value().size()));
+    std::unordered_set<std::string> tagSet;
+    for (const auto& t : tags) {
+        if (!t.empty()) {
+            tagSet.insert(t);
+        }
     }
-    return result;
+    std::vector<std::string> uniqueTags(tagSet.begin(), tagSet.end());
+    std::sort(uniqueTags.begin(), uniqueTags.end());
+    if (uniqueTags.empty()) {
+        return std::vector<DocumentInfo>();
+    }
+
+    // Check if any requested tag is a virtual `dir:<prefix>` tag or matches an explicit
+    // directory node tag in `path_tree_node_tags`. If not, take the single-SQL fast path.
+    bool hasDirScopedTag = false;
+    std::unordered_map<std::string, std::vector<DocumentInfo>> dirMatchesByTag;
+    for (const auto& t : uniqueTags) {
+        if (t.starts_with("dir:") && t.size() > 4) {
+            hasDirScopedTag = true;
+            std::string prefix = t.substr(4);
+            auto r = findDocumentsByPathTreePrefix(prefix, true, 0);
+            if ((!r || r.value().empty()) && !prefix.empty() && prefix.front() != '/') {
+                auto absRes = findDocumentsByPathTreePrefix("/" + prefix, true, 0);
+                if (absRes && !absRes.value().empty()) {
+                    r = std::move(absRes);
+                }
+            }
+            if (r && !r.value().empty()) {
+                dirMatchesByTag.emplace(t, std::move(r.value()));
+            }
+        } else {
+            auto r = findDocumentsByDirectoryTag(t, 0);
+            if (r && !r.value().empty()) {
+                hasDirScopedTag = true;
+                dirMatchesByTag.emplace(t, std::move(r.value()));
+            }
+        }
+    }
+
+    auto queryDocMetadataTags = [&](const std::vector<std::string>& metaTags,
+                                    bool requireAll) -> Result<std::vector<DocumentInfo>> {
+        if (metaTags.empty()) {
+            return std::vector<DocumentInfo>();
+        }
+        return executeReadQuery<std::vector<DocumentInfo>>(
+            [&](Database& db) -> Result<std::vector<DocumentInfo>> {
+                std::vector<std::string> tagKeys;
+                tagKeys.reserve(metaTags.size());
+                for (const auto& t : metaTags) {
+                    tagKeys.push_back(std::string("tag:") + t);
+                }
+                std::string inKeys = buildInList(tagKeys.size());
+                std::string inTags = buildInList(metaTags.size());
+                std::string colList = kDocumentColumnListAliasD;
+                std::string sql;
+                if (requireAll) {
+                    sql = "SELECT " + colList +
+                          " FROM documents d WHERE d.id IN ("
+                          "SELECT document_id FROM metadata WHERE "
+                          "(key IN " +
+                          inKeys + " OR (key = 'tag' AND value IN " + inTags +
+                          ")) "
+                          "GROUP BY document_id "
+                          "HAVING COUNT(DISTINCT CASE "
+                          "WHEN key = 'tag' THEN value "
+                          "WHEN key LIKE 'tag:%' THEN substr(key, 5) "
+                          "END) = ?"
+                          ") ORDER BY d.indexed_time DESC";
+                } else {
+                    sql = "SELECT DISTINCT " + colList +
+                          " FROM documents d "
+                          "JOIN metadata m ON d.id = m.document_id "
+                          "WHERE (m.key IN " +
+                          inKeys + " OR (m.key = 'tag' AND m.value IN " + inTags +
+                          ")) "
+                          "ORDER BY d.indexed_time DESC";
+                }
+
+                auto stmtResult = db.prepare(sql);
+                if (!stmtResult)
+                    return stmtResult.error();
+
+                Statement stmt = std::move(stmtResult).value();
+                int paramIndex = 1;
+                for (const auto& k : tagKeys) {
+                    auto b = stmt.bind(paramIndex++, k);
+                    if (!b)
+                        return b.error();
+                }
+                for (const auto& t : metaTags) {
+                    auto b = stmt.bind(paramIndex++, t);
+                    if (!b)
+                        return b.error();
+                }
+                if (requireAll) {
+                    auto b = stmt.bind(paramIndex, static_cast<int64_t>(metaTags.size()));
+                    if (!b)
+                        return b.error();
+                }
+
+                std::vector<DocumentInfo> documents;
+                while (true) {
+                    auto stepResult = stmt.step();
+                    if (!stepResult)
+                        return stepResult.error();
+                    if (!stepResult.value())
+                        break;
+                    documents.push_back(mapDocumentRow(stmt));
+                }
+                return documents;
+            });
+    };
+
+    if (!hasDirScopedTag) {
+        auto result = queryDocMetadataTags(uniqueTags, matchAll);
+        if (result) {
+            YAMS_PLOT("metadata_repo::find_by_tags_results",
+                      static_cast<int64_t>(result.value().size()));
+        }
+        return result;
+    }
+
+    // Compose per-document metadata tags with directory-level tags preserving AND/OR semantics.
+    std::unordered_map<int64_t, DocumentInfo> byId;
+    std::unordered_map<int64_t, std::size_t> matchCount;
+    for (const auto& t : uniqueTags) {
+        std::unordered_set<int64_t> idsForTag;
+        if (auto it = dirMatchesByTag.find(t); it != dirMatchesByTag.end()) {
+            for (const auto& doc : it->second) {
+                idsForTag.insert(doc.id);
+                byId.try_emplace(doc.id, doc);
+            }
+        }
+        auto docTagRes = queryDocMetadataTags({t}, false);
+        if (!docTagRes) {
+            return docTagRes.error();
+        }
+        for (auto& doc : docTagRes.value()) {
+            idsForTag.insert(doc.id);
+            byId.try_emplace(doc.id, std::move(doc));
+        }
+        for (int64_t id : idsForTag) {
+            matchCount[id]++;
+        }
+    }
+
+    std::vector<DocumentInfo> merged;
+    const std::size_t required = matchAll ? uniqueTags.size() : 1;
+    for (auto& [id, doc] : byId) {
+        if (matchCount[id] >= required) {
+            merged.push_back(std::move(doc));
+        }
+    }
+    std::sort(merged.begin(), merged.end(), [](const DocumentInfo& a, const DocumentInfo& b) {
+        return a.indexedTime > b.indexedTime;
+    });
+    YAMS_PLOT("metadata_repo::find_by_tags_results", static_cast<int64_t>(merged.size()));
+    return merged;
 }
 
 Result<std::vector<std::string>> MetadataRepository::getDocumentTags(int64_t documentId) {

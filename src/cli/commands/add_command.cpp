@@ -392,6 +392,11 @@ public:
                         "Name for the document (especially useful for stdin)");
         cmd->add_option("-t,--tags", tags_, "Tags for the document (comma-separated)")
             ->delimiter(',');
+        cmd->add_option(
+               "--dir-tag,--directory-tags", dirTags_,
+               "Tags attached once to each added directory's path-tree node (comma-separated, "
+               "inherited by descendants during search and tag filtering)")
+            ->delimiter(',');
         cmd->add_option("-m,--metadata", metadata_,
                         "Metadata key=value pairs (comma-separated or repeatable)");
         cmd->add_option("--mime-type", mimeType_, "MIME type of the document");
@@ -621,6 +626,12 @@ public:
                 if (!sanitizedTagsRes)
                     co_return sanitizedTagsRes.error();
                 const auto& sanitizedTags = sanitizedTagsRes.value();
+
+                auto sanitizedDirTagsRes =
+                    sanitizeStringList(dirTags_, "Directory tag", kMaxTagLength);
+                if (!sanitizedDirTagsRes)
+                    co_return sanitizedDirTagsRes.error();
+                const auto& sanitizedDirTags = sanitizedDirTagsRes.value();
 
                 auto sanitizedIncludeRes =
                     sanitizeStringList(includePatterns_, "Include pattern", kMaxPatternLength);
@@ -1007,6 +1018,7 @@ public:
                     aopts.path = dir.string();
                     aopts.recursive = true;
                     aopts.includePatterns = sanitizedInclude;
+                    aopts.directoryTags = sanitizedDirTags;
                     aopts.name = sanitizedName;
                     dirBatch.push_back(std::move(aopts));
                     dirPaths.push_back(dir);
@@ -1813,6 +1825,8 @@ private:
         app::services::AddDirectoryRequest req;
         req.directoryPath = dirPath.string();
         req.collection = collection_;
+        req.tags = tags_;
+        req.directoryTags = dirTags_;
         req.includePatterns = includePatterns_;
         req.excludePatterns = excludePatterns_;
         req.recursive = recursive_;
@@ -1864,6 +1878,7 @@ private:
     std::filesystem::path legacyTargetPath_;
     std::string documentName_;
     std::vector<std::string> tags_;
+    std::vector<std::string> dirTags_;
     CLI::Option* changedOption_{nullptr};
     std::string changedDirectory_;
     std::vector<std::string> metadata_;
