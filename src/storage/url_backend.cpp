@@ -240,7 +240,7 @@ public:
     }
 
     void backoff(int attempt) const {
-        const int shift = std::clamp(attempt, 0, 30);
+        const unsigned shift = static_cast<unsigned>(std::clamp(attempt, 0, 30));
         const uint64_t multiplier = 1ULL << shift;
         const uint64_t baseMs =
             config.baseRetryMs > 0 ? static_cast<uint64_t>(config.baseRetryMs) : 0ULL;
