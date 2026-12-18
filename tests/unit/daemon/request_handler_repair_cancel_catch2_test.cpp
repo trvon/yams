@@ -17,6 +17,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#ifndef _WIN32
+#include <csignal>
+#endif
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -27,6 +30,14 @@ using namespace yams;
 using namespace yams::daemon;
 
 namespace {
+
+#ifndef _WIN32
+struct ScopedSigpipeIgnore {
+    void (*prev_)(int);
+    ScopedSigpipeIgnore() : prev_(std::signal(SIGPIPE, SIG_IGN)) {}
+    ~ScopedSigpipeIgnore() { (void)std::signal(SIGPIPE, prev_); }
+};
+#endif
 
 std::shared_ptr<metadata::ConnectionPool> getRepairCancelTestPool() {
     static std::shared_ptr<metadata::ConnectionPool> pool = [] {
@@ -143,6 +154,9 @@ TEST_CASE("RequestHandler: canceled RepairRequest streaming completes without de
 #ifdef _WIN32
     SKIP("Unix domain socket tests skipped on Windows");
 #endif
+#ifndef _WIN32
+    ScopedSigpipeIgnore sigpipeGuard;
+#endif
 
     DaemonConfig config;
     StateComponent state;
@@ -245,6 +259,9 @@ TEST_CASE("RequestHandler: RepairRequest streaming writes refresh connection act
 #ifdef _WIN32
     SKIP("Unix domain socket tests skipped on Windows");
 #endif
+#ifndef _WIN32
+    ScopedSigpipeIgnore sigpipeGuard;
+#endif
 
     DaemonConfig config;
     StateComponent state;
@@ -328,6 +345,9 @@ TEST_CASE("RequestHandler: duplicate live request_id is rejected without clobber
 #ifdef _WIN32
     SKIP("Unix domain socket tests skipped on Windows");
 #endif
+#ifndef _WIN32
+    ScopedSigpipeIgnore sigpipeGuard;
+#endif
 
     DaemonConfig config;
     StateComponent state;
@@ -407,14 +427,22 @@ TEST_CASE("RequestHandler: duplicate live request_id is rejected without clobber
     REQUIRE(framer.frame_message_into(dupReq, frame));
     boost::asio::write(clientSock, boost::asio::buffer(frame));
 
-    auto dupResp = readMessageWithTimeout(clientSock, framer, 2s);
-    REQUIRE(dupResp.has_value());
-    CHECK(dupResp->requestId == kRequestId);
-    auto* respPayload = std::get_if<Response>(&dupResp->payload);
-    REQUIRE(respPayload != nullptr);
-    auto* err = std::get_if<ErrorResponse>(respPayload);
-    REQUIRE(err != nullptr);
-    CHECK(err->code == ErrorCode::InvalidArgument);
+    // The in-flight RepairRequest may emit streaming progress frames on kRequestId before the
+    // duplicate-id ErrorResponse is drained; skip those frames and verify no PongResponse arrives.
+    std::optional<ErrorResponse> dupError;
+    for (int attempt = 0; attempt < 16 && !dupError.has_value(); ++attempt) {
+        auto msg = readMessageWithTimeout(clientSock, framer, 2s);
+        REQUIRE(msg.has_value());
+        CHECK(msg->requestId == kRequestId);
+        auto* respPayload = std::get_if<Response>(&msg->payload);
+        REQUIRE(respPayload != nullptr);
+        CHECK_FALSE(std::holds_alternative<PongResponse>(*respPayload));
+        if (auto* err = std::get_if<ErrorResponse>(respPayload)) {
+            dupError = *err;
+        }
+    }
+    REQUIRE(dupError.has_value());
+    CHECK(dupError->code == ErrorCode::InvalidArgument);
 
     // Original live context must still be registered and cancellable.
     REQUIRE(RequestContextRegistry::instance().cancel(kRequestId));
@@ -425,6 +453,9 @@ TEST_CASE("RequestHandler: producer stream write failure aborts and cancels prod
           "[daemon][ipc][repair][embed][write-error][cancel]") {
 #ifdef _WIN32
     SKIP("Unix domain socket tests skipped on Windows");
+#endif
+#ifndef _WIN32
+    ScopedSigpipeIgnore sigpipeGuard;
 #endif
 
     DaemonConfig config;

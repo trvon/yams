@@ -561,11 +561,8 @@ TEST_CASE("RequestHandlerIoEdge: request after an idle read timeout is still ser
           "[daemon][ipc][io-edge][idle-timeout][reuse]") {
 #ifdef _WIN32
     SKIP("Unix domain socket tests skipped on Windows");
-#endif
-
-#ifndef _WIN32
+#else
     ScopedSigpipeIgnore sigpipeGuard;
-#endif
 
     boost::asio::io_context io;
     boost::asio::local::stream_protocol::socket client_sock(io);
@@ -662,4 +659,5 @@ TEST_CASE("RequestHandlerIoEdge: request after an idle read timeout is still ser
     REQUIRE(response_request_id == 606);
     REQUIRE(status_ready);
     REQUIRE(processor->calls() == 1);
+#endif
 }
