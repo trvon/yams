@@ -53,9 +53,9 @@ struct CliTestHelper {
     std::optional<yams::test::ScopedEnvVar> disableDaemonEnv;
 
     CliTestHelper() {
-        tempDir = yams::test::make_temp_dir("yams_cli_daemon_catch2_test_");
+        tempDir = yams::test::make_temp_dir("yd_");
         fs::create_directories(tempDir / "data");
-        socketPath = tempDir / "test-daemon.sock";
+        socketPath = tempDir / "d.sock";
         pidFile = tempDir / "configured-daemon.pid";
 
         {
@@ -469,3 +469,34 @@ TEST_CASE("DaemonCommand - parses start --no-wait and --ready-timeout flags",
         FAIL("Unexpected parse error: " << parseErrorMsg);
     }
 }
+
+TEST_CASE("DaemonCommand - implicit status injection preserves flags and global options",
+          "[cli][daemon][catch2]") {
+    CliTestHelper helper;
+    CaptureStdout capture;
+
+    const int rc = helper.runCommand({"yams", "daemon", "--socket", helper.socketPath.string()});
+    const std::string output = capture.str();
+    CHECK(rc == 0);
+    CHECK(output.find("YAMS daemon is ") != std::string::npos);
+}
+
+TEST_CASE("DaemonCommand - doctor exits non-zero when socket path exceeds sun_path limit",
+          "[cli][daemon][catch2]") {
+    CliTestHelper helper;
+    CaptureStdout capture;
+    const std::string overlong = "/tmp/" + std::string(120, 'a') + ".sock";
+
+    const int rc = helper.runCommand({"yams", "daemon", "doctor", "--socket", overlong});
+    const std::string output = capture.str();
+    CHECK(rc == 1);
+    CHECK(output.find("Socket path too long") != std::string::npos);
+}
+
+#if !defined(__linux__)
+TEST_CASE("DaemonCommand - install fails fast on non-Linux platforms", "[cli][daemon][catch2]") {
+    CliTestHelper helper;
+    const int rc = helper.runCommand({"yams", "daemon", "install"});
+    CHECK(rc == 1);
+}
+#endif

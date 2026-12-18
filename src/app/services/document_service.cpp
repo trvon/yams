@@ -1472,11 +1472,20 @@ private:
         return docs;
     }
 
-    static std::optional<std::string> normalizeSingleListExtension(const std::string& ext) {
-        if (ext.empty() || ext.find(',') != std::string::npos) {
-            return std::nullopt;
+    static std::vector<std::string> normalizeListExtensions(const std::string& raw) {
+        std::vector<std::string> out;
+        if (raw.empty()) {
+            return out;
         }
-        return normalizeExtension(ext);
+        std::stringstream ss(raw);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            auto trimmed = yams::common::trimCopy(item);
+            if (!trimmed.empty()) {
+                out.push_back(normalizeExtension(trimmed));
+            }
+        }
+        return out;
     }
 
     static std::string canonicalizeListPattern(const std::string& pattern) {
@@ -1660,12 +1669,17 @@ private:
     void applyFallbackListFilters(std::vector<metadata::DocumentInfo>& docs,
                                   const ListDocumentsRequest& req) {
         if (!req.extension.empty()) {
-            const std::string wanted = normalizeExtension(req.extension);
-            docs.erase(std::remove_if(docs.begin(), docs.end(),
-                                      [&](const auto& doc) {
-                                          return normalizeExtension(doc.fileExtension) != wanted;
-                                      }),
-                       docs.end());
+            const auto wantedExts = normalizeListExtensions(req.extension);
+            if (!wantedExts.empty()) {
+                docs.erase(std::remove_if(docs.begin(), docs.end(),
+                                          [&](const auto& doc) {
+                                              const auto docExt =
+                                                  normalizeExtension(doc.fileExtension);
+                                              return std::find(wantedExts.begin(), wantedExts.end(),
+                                                               docExt) == wantedExts.end();
+                                          }),
+                           docs.end());
+            }
         }
 
         if (!req.tags.empty()) {
@@ -1676,10 +1690,12 @@ private:
                     continue;
                 }
                 auto tags = extractTags(md.value());
-                const bool hasTag =
-                    std::any_of(req.tags.begin(), req.tags.end(), [&](const auto& tag) {
-                        return std::find(tags.begin(), tags.end(), tag) != tags.end();
-                    });
+                auto matchesTag = [&](const auto& tag) {
+                    return std::find(tags.begin(), tags.end(), tag) != tags.end();
+                };
+                const bool hasTag = req.matchAllTags
+                                        ? std::all_of(req.tags.begin(), req.tags.end(), matchesTag)
+                                        : std::any_of(req.tags.begin(), req.tags.end(), matchesTag);
                 if (hasTag) {
                     filtered.push_back(doc);
                 }
@@ -3609,8 +3625,14 @@ public:
         }
         queryOpts.pathsOnly = req.pathsOnly;
 
-        if (auto normExt = normalizeSingleListExtension(req.extension))
-            queryOpts.extension = *normExt;
+        if (auto normExts = normalizeListExtensions(req.extension); !normExts.empty()) {
+            if (normExts.size() == 1) {
+                queryOpts.extension = normExts.front();
+            } else {
+                queryOpts.extensions = std::move(normExts);
+                queryOpts.extensionsCaseInsensitive = true;
+            }
+        }
 
         if (!req.mime.empty())
             queryOpts.mimeType = req.mime;
@@ -3621,8 +3643,13 @@ public:
             queryOpts.binaryOnly = true;
         }
 
-        if (!req.tags.empty())
-            queryOpts.tags = req.tags;
+        if (!req.tags.empty()) {
+            if (req.matchAllTags) {
+                queryOpts.tags = req.tags;
+            } else {
+                queryOpts.metadataAnyTags = req.tags;
+            }
+        }
 
         // Session filtering via metadata
         if (!req.sessionId.empty()) {
