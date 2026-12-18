@@ -240,7 +240,7 @@ public:
             ->default_val(10);
 
         // Tag filtering options
-        cmd->add_option("--tags", filterTags_,
+        cmd->add_option("--tags,--tag", filterTags_,
                         "Filter results by tags (comma-separated, e.g., work,important)");
         cmd->add_flag("--match-all-tags", matchAllTags_,
                       "Require all specified tags (default: match any)");
@@ -279,7 +279,7 @@ public:
 
         // Session scoping controls
         cmd->add_option("--session", sessionOverride_, "Use this session for scoping");
-        cmd->add_flag("--no-session", noSession_, "Bypass session scoping");
+        cmd->add_flag("--global,--no-session", noSession_, "Bypass session scoping");
         cmd->add_flag("--json", jsonOutput_, "Output results as JSON");
         cmd->add_option("--format", format_, "Output format: text, json")
             ->default_val("text")
@@ -292,7 +292,8 @@ public:
         cmd->add_option("--ext,--extension", extension_,
                         "Filter by file extension (e.g., .cpp or cpp)");
         cmd->add_option("--lang", language_,
-                        "Language preset for extensions (currently: cpp => .cpp,.cc,.cxx,.h,.hpp)");
+                        "Language preset for extensions (currently: cpp => .cpp,.cc,.cxx,.h,.hpp)")
+            ->check(CLI::IsMember({"cpp", "c++", "cxx"}, CLI::ignore_case));
         cmd->add_option("--worktree", worktree_, "Scope to a registered Git worktree name or path");
         cmd->add_flag("--live", liveFallback_,
                       "Grep the live filesystem directly, without a daemon/index query (uses rg "
@@ -617,9 +618,21 @@ public:
                             resp.totalMatches > 0 ? resp.totalMatches
                                                   : static_cast<uint64_t>(resp.matches.size());
                         j["total_matches"] = reportedTotal;
+                        j["files_searched"] = resp.filesSearched;
+                        j["execution_time_ms"] = resp.executionTimeMs;
                         if (reportedTotal > resp.matches.size()) {
                             j["returned_matches"] = resp.matches.size();
                             j["truncated"] = true;
+                        }
+                        if (pathsOnly_ || filesOnly_) {
+                            nlohmann::json pathsArr = nlohmann::json::array();
+                            std::set<std::string> seenPathSet;
+                            for (const auto& match : resp.matches) {
+                                if (!match.file.empty() && seenPathSet.insert(match.file).second) {
+                                    pathsArr.push_back(match.file);
+                                }
+                            }
+                            j["paths"] = std::move(pathsArr);
                         }
                         if (filesWithoutMatch_) {
                             nlohmann::json withoutArr = nlohmann::json::array();
@@ -763,10 +776,15 @@ public:
                                (includeEphemeral_ || !cli_ || !filterTags_.empty() ||
                                 !excludeRetrievalPath(path, cli_->retrievalOutputConfig()));
                     };
+                    const auto liveStart = std::chrono::steady_clock::now();
                     auto live = liveGrep(options);
                     if (live.available) {
                         yams::daemon::GrepResponse response;
                         response.queryInfo = "live-working-tree-fallback";
+                        response.executionTimeMs =
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - liveStart)
+                                .count();
                         for (auto& hit : live.hits) {
                             yams::daemon::GrepMatch match;
                             match.file = std::move(hit.path);

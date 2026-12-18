@@ -584,6 +584,25 @@ private:
 
         // Paths-only output
         if (pathsOnly_) {
+            if (jsonOutput_) {
+                nlohmann::json output;
+                output["query"] = ctx.query;
+                output["method"] = ctx.method;
+                output["total_results"] = deduplicated.size();
+                output["execution_time_ms"] = ctx.elapsedMs;
+                if (!ctx.traceId.empty())
+                    output["trace_id"] = ctx.traceId;
+                nlohmann::json paths = nlohmann::json::array();
+                for (const auto& item : deduplicated) {
+                    paths.push_back(
+                        describeFileForCli(item.getDisplayPath(), {}, invocationCwd_).displayPath);
+                }
+                output["paths"] = std::move(paths);
+                std::cout << output.dump(2) << std::endl;
+                for (std::size_t i = 0; i < deduplicated.size(); ++i)
+                    noteOutputResult(std::cout);
+                return Result<void>();
+            }
             if (deduplicated.empty()) {
                 std::cout << "(no results)" << std::endl;
                 emitTagHint();
@@ -674,7 +693,11 @@ private:
                 nlohmann::json output;
                 output["query"] = ctx.query;
                 output["method"] = ctx.method;
+                output["total_results"] = deduplicated.size();
                 output["total_groups"] = groups.size();
+                output["execution_time_ms"] = ctx.elapsedMs;
+                if (!ctx.traceId.empty())
+                    output["trace_id"] = ctx.traceId;
                 if (ctx.lexicalHits)
                     output["lexical_hits"] = *ctx.lexicalHits;
                 nlohmann::json groupsArr = nlohmann::json::array();
@@ -1028,7 +1051,8 @@ public:
             cmd->add_option("-l,--limit", limit_, "Maximum number of results")->default_val(20);
 
         cmd->add_option("-t,--type", searchType_, "Search type (keyword, semantic, hybrid)")
-            ->default_val("hybrid");
+            ->default_val("hybrid")
+            ->check(CLI::IsMember({"keyword", "semantic", "hybrid"}));
 
         cmd->add_flag("-f,--fuzzy", fuzzySearch_, "Enable fuzzy search for approximate matching");
         cmd->add_option("--similarity", minSimilarity_,
@@ -1106,7 +1130,7 @@ public:
                         "Search by file hash (full or partial, minimum 8 characters)");
 
         // Tag filtering options
-        cmd->add_option("--tags", filterTags_,
+        cmd->add_option("--tags,--tag", filterTags_,
                         "Filter results by tags (comma-separated, supports document tags, "
                         "--dir-tag directory tags, and virtual dir:<prefix> tags)");
         cmd->add_flag("--match-all-tags", matchAllTags_,
@@ -1123,7 +1147,9 @@ public:
         cmd->add_option("--mime,--mime-type", mimeType_, "Filter by MIME type (e.g., text/plain)");
         cmd->add_option("--file-type", fileType_,
                         "Filter by file type (text, binary, image, document, archive, audio, "
-                        "video, executable)");
+                        "video, executable)")
+            ->check(CLI::IsMember({"image", "document", "archive", "audio", "video", "text",
+                                   "executable", "binary"}));
         cmd->add_flag("--text-only", textOnly_, "Limit results to text documents");
         cmd->add_flag("--binary-only", binaryOnly_, "Limit results to binary documents");
 
@@ -1184,7 +1210,8 @@ public:
 
         try {
             invocationCwd_ = invocationCwdForCli();
-            jsonOutput_ = jsonOutput_ || format_ == "json" || (cli_ && cli_->getJsonOutput());
+            jsonOutput_ =
+                jsonOutput_ || jsonGrouped_ || format_ == "json" || (cli_ && cli_->getJsonOutput());
             // Resolve base query from flags/stdin/file
             if (query_.empty()) {
                 if (!queryFile_.empty() && queryFile_ != "-") {
@@ -1476,7 +1503,8 @@ public:
     }
 
     boost::asio::awaitable<Result<void>> executeAsync() override {
-        jsonOutput_ = jsonOutput_ || format_ == "json" || (cli_ && cli_->getJsonOutput());
+        jsonOutput_ =
+            jsonOutput_ || jsonGrouped_ || format_ == "json" || (cli_ && cli_->getJsonOutput());
         verbose_ = verbose_ || (cli_ && cli_->getVerbose());
         OutputBudget outputBudget(std::cout,
                                   (cli_ && !jsonOutput_) ? cli_->outputBudgetChars() : 0);

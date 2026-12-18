@@ -80,8 +80,9 @@ public:
             cli_->registerReadOptions(*cmd);
         cmd->alias("ls"); // Add ls as alias for list
 
-        cmd->add_option("--name,-p,--pattern", namePattern_,
+        cmd->add_option("--name,-p,--pattern,--path", namePattern_,
                         "Filter by name/path pattern (supports wildcards: * and ?)");
+        cmd->add_flag("--cwd,--here", scopeToCwd_, "Scope listing to current working directory");
         // Positional pattern argument (uses same variable as --name/--pattern)
         auto* positional = cmd->add_option("positional_pattern", positionalName_,
                                            "Name or path pattern (positional argument)");
@@ -146,20 +147,20 @@ public:
                         "Filter by collection name (always ANDed with other filters)");
 
         // File type filters
-        cmd->add_option("--type", fileType_,
+        cmd->add_option("--type,--file-type", fileType_,
                         "Filter by file type (image, document, archive, audio, video, text, "
                         "executable, binary)")
             ->check(CLI::IsMember({"image", "document", "archive", "audio", "video", "text",
                                    "executable", "binary"}));
-        cmd->add_option("--mime", mimeType_,
+        cmd->add_option("--mime,--mime-type", mimeType_,
                         "Filter by MIME type (e.g., image/jpeg, application/pdf)");
-        cmd->add_option("--extension", extensions_,
+        cmd->add_option("--extension,--ext", extensions_,
                         "Filter by file extension(s), comma-separated (e.g., .jpg,.png)");
-        cmd->add_flag("--binary", binaryOnly_, "Show only binary files");
-        cmd->add_flag("--text", textOnly_, "Show only text files");
+        cmd->add_flag("--binary,--binary-only", binaryOnly_, "Show only binary files");
+        cmd->add_flag("--text,--text-only", textOnly_, "Show only text files");
 
         // Tag filtering
-        cmd->add_option("--tags,-t", filterTags_,
+        cmd->add_option("--tags,--tag,-t", filterTags_,
                         "Filter by tags (comma-separated, e.g., 'task,important')");
         cmd->add_flag("--match-all-tags", matchAllTags_,
                       "Require all specified tags to match (default: match any)");
@@ -274,6 +275,25 @@ public:
             }
 
             resolvedLocalFilePath_.reset();
+
+            if (scopeToCwd_) {
+                std::error_code ec;
+                const auto cwd = std::filesystem::current_path(ec);
+                if (!ec && !cwd.empty()) {
+                    std::string prefix = cwd.generic_string();
+                    while (prefix.size() > 1 && prefix.back() == '/') {
+                        prefix.pop_back();
+                    }
+                    if (namePattern_.empty()) {
+                        namePattern_ = prefix + "/*";
+                    } else if (!std::filesystem::path(namePattern_).is_absolute()) {
+                        if (namePattern_.rfind("./", 0) == 0) {
+                            namePattern_ = namePattern_.substr(2);
+                        }
+                        namePattern_ = prefix + "/" + namePattern_;
+                    }
+                }
+            }
 
             yams::app::services::ResolvedListInput resolvedInput;
             if (!namePattern_.empty()) {
@@ -457,6 +477,21 @@ public:
                 }
                 // Handle paths-only output
                 if (pathsOnly_) {
+                    if (format_ == "json" || (cli_ && cli_->getJsonOutput())) {
+                        json pathsArr = json::array();
+                        for (const auto& e : resp.items) {
+                            pathsArr.push_back(e.path);
+                        }
+                        const std::size_t effectiveOffset =
+                            static_cast<std::size_t>(std::max(0, offset_));
+                        const std::size_t totalFound = std::max<std::size_t>(
+                            resp.totalCount, effectiveOffset + resp.items.size());
+                        json out{{"paths", std::move(pathsArr)},
+                                 {"count", resp.items.size()},
+                                 {"total", totalFound}};
+                        std::cout << out.dump(2) << std::endl;
+                        return Result<void>();
+                    }
                     for (const auto& e : resp.items) {
                         std::cout << e.path << std::endl;
                         noteOutputResult(std::cout);
@@ -1091,7 +1126,7 @@ private:
                 out["snapshot_id"] = snapshotId;
                 out["name"] = matched->name;
                 out["path"] = matched->path;
-                out["hash"] = matched->hash;
+                addContentReference(out, matched->hash);
                 out["size"] = matched->size;
                 if (!matched->mimeType.empty()) {
                     out["mime_type"] = matched->mimeType;
@@ -1340,12 +1375,13 @@ private:
             if (format_ == "json" || (cli_ && cli_->getJsonOutput())) {
                 json docs = json::array();
                 for (const auto& e : page) {
-                    docs.push_back(json{{"name", e.name},
-                                        {"path", e.path},
-                                        {"hash", e.hash},
-                                        {"size", e.size},
-                                        {"mime_type", e.mimeType},
-                                        {"indexed_at", e.indexedTime}});
+                    json item{{"name", e.name},
+                              {"path", e.path},
+                              {"size", e.size},
+                              {"mime_type", e.mimeType},
+                              {"indexed_at", e.indexedTime}};
+                    addContentReference(item, e.hash);
+                    docs.push_back(std::move(item));
                 }
                 json out{{"snapshot_id", snapshotId},
                          {"total", total},
@@ -1542,29 +1578,52 @@ private:
                 documents.push_back(doc);
             }
 
-            // Handle paths-only output
-            if (pathsOnly_) {
-                for (const auto& doc : documents) {
-                    std::cout << doc.info.filePath << std::endl;
-                }
-                return Result<void>();
-            }
-
-            // Handle diff-tags grouping if requested
-            if (showDiffTags_) {
-                outputDiffTags(documents);
-                return Result<void>();
-            }
-
             // Output results - respect global --json flag
             std::string effectiveFormat = format_;
-            if (effectiveFormat == "table" && cli_->getJsonOutput()) {
+            if (effectiveFormat == "table" && cli_ && cli_->getJsonOutput()) {
                 effectiveFormat = "json";
+            }
+
+            if (recentCount_ > 0 && effectiveFormat == "table" && !pathsOnly_) {
+                for (const auto& doc : documents) {
+                    std::cout << compactSnippet(doc.info.filePath.empty() ? doc.info.fileName
+                                                                          : doc.info.filePath,
+                                                240)
+                              << ": " << compactSnippet(doc.contentSnippet) << '\n';
+                    noteOutputResult(std::cout);
+                }
+                return Result<void>();
             }
 
             const std::size_t effectiveOffset = static_cast<std::size_t>(std::max(0, offset_));
             const std::size_t totalFound = std::max<std::size_t>(
                 serviceResponse.totalFound, effectiveOffset + documents.size());
+
+            // Handle paths-only output
+            if (pathsOnly_) {
+                if (effectiveFormat == "json") {
+                    json pathsArr = json::array();
+                    for (const auto& doc : documents) {
+                        pathsArr.push_back(doc.info.filePath);
+                    }
+                    json out{{"paths", std::move(pathsArr)},
+                             {"count", documents.size()},
+                             {"total", totalFound}};
+                    std::cout << out.dump(2) << std::endl;
+                    return Result<void>();
+                }
+                for (const auto& doc : documents) {
+                    std::cout << doc.info.filePath << std::endl;
+                    noteOutputResult(std::cout);
+                }
+                return Result<void>();
+            }
+
+            // Handle diff-tags grouping if requested (only for human table mode)
+            if (showDiffTags_ && effectiveFormat == "table") {
+                outputDiffTags(documents);
+                return Result<void>();
+            }
 
             if (effectiveFormat == "json") {
                 outputJson(documents, totalFound);
@@ -2619,6 +2678,7 @@ private:
     // Tag filtering
     std::string filterTags_;
     bool matchAllTags_ = false;
+    bool scopeToCwd_ = false;
 
     // Session filtering
     std::string sessionFilter_;

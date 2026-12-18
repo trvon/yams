@@ -161,7 +161,8 @@ public:
         start
             ->add_option("--log-level", startLogLevel_,
                          "Daemon log level (trace, debug, info, warn, error)")
-            ->expected(1);
+            ->expected(1)
+            ->check(CLI::IsMember({"trace", "debug", "info", "warn", "error"}, CLI::ignore_case));
         start->add_option("--config", startConfigPath_, "Path to daemon config file");
         start->add_option("--daemon-binary", startDaemonBinary_,
                           "Path to yams-daemon executable (override)");
@@ -173,6 +174,8 @@ public:
             ->add_option("--ready-timeout", startReadyTimeoutSec_,
                          "Seconds to wait for daemon readiness after start (default: 15)")
             ->check(CLI::NonNegativeNumber);
+        start->add_flag("--json", jsonOutput_, "Output result as JSON");
+        start->add_flag("-q,--quiet", quiet_, "Suppress informational status output");
 
         start->callback([this]() { startDaemon(); });
 
@@ -181,11 +184,12 @@ public:
         stop->add_option("--socket", socketPath_, "Socket path for daemon communication");
         stop->add_option("--pid-file", pidFileOption_, "PID file path");
         stop->add_flag("--force", force_, "Force stop (kill -9)");
+        stop->add_flag("--json", jsonOutput_, "Output result as JSON");
+        stop->add_flag("-q,--quiet", quiet_, "Suppress informational status output");
 
         stop->callback([this]() {
             if (!stopDaemon()) {
-                // NOLINTNEXTLINE(concurrency-mt-unsafe): CLI exit path
-                std::exit(1);
+                throw CLI::RuntimeError(1);
             }
         });
 
@@ -193,13 +197,27 @@ public:
         auto* status = daemon->add_subcommand("status", "Check daemon status");
         status->add_option("--socket", socketPath_, "Socket path for daemon communication");
         status->add_flag("-d,--detailed", detailed_, "Show detailed status");
+        status->add_flag("--json", jsonOutput_, "Output status as JSON");
+        status->add_flag("-q,--quiet", quiet_, "Suppress hints and spinners");
 
         status->callback([this]() { showStatus(); });
 
         // Restart command
         auto* restart = daemon->add_subcommand("restart", "Restart the YAMS daemon");
         restart->add_option("--socket", socketPath_, "Socket path for daemon communication");
+        restart->add_option("--data-dir,--storage", dataDir_, "Data directory for daemon storage");
         restart->add_option("--pid-file", pidFileOption_, "PID file path");
+        restart->add_option("--log-file", logFileOption_,
+                            "Daemon log file (default: under the data dir or beside the socket "
+                            "when they are not the defaults)");
+        restart
+            ->add_option("--log-level", startLogLevel_,
+                         "Daemon log level (trace, debug, info, warn, error)")
+            ->expected(1)
+            ->check(CLI::IsMember({"trace", "debug", "info", "warn", "error"}, CLI::ignore_case));
+        restart->add_option("--config", startConfigPath_, "Path to daemon config file");
+        restart->add_option("--daemon-binary", startDaemonBinary_,
+                            "Path to yams-daemon executable (override)");
         restart->add_flag("--force", force_, "Force stop (kill -9)");
         restart->add_flag("--no-wait", startNoWait_,
                           "Return immediately after starting without waiting for daemon readiness");
@@ -207,6 +225,8 @@ public:
             ->add_option("--ready-timeout", startReadyTimeoutSec_,
                          "Seconds to wait for daemon readiness after start (default: 15)")
             ->check(CLI::NonNegativeNumber);
+        restart->add_flag("--json", jsonOutput_, "Output result as JSON");
+        restart->add_flag("-q,--quiet", quiet_, "Suppress informational status output");
 
         restart->callback([this]() { restartDaemon(); });
 
@@ -215,6 +235,8 @@ public:
             daemon->add_subcommand("doctor", "Diagnose daemon IPC and environment issues");
         doctor->add_option("--socket", socketPath_, "Socket path for daemon communication");
         doctor->add_option("--pid-file", pidFileOption_, "PID file path");
+        doctor->add_flag("--json", jsonOutput_, "Output diagnostics as JSON");
+        doctor->add_flag("-q,--quiet", quiet_, "Suppress non-essential output");
         doctor->callback([this]() { doctorDaemon(); });
 
         // Log subcommand
@@ -806,11 +828,65 @@ private:
         return ExistingDaemon::Running;
     }
 
-    [[noreturn]] static void refuseStart(const std::string& message) {
+    bool isJsonMode() const { return jsonOutput_ || (cli_ && cli_->getJsonOutput()); }
+    bool isQuietMode() const { return quiet_ || (cli_ && cli_->getQuiet()); }
+    bool shouldShowSpinner() const {
+        return !isJsonMode() && !isQuietMode() && yams::cli::ui::stdout_is_tty();
+    }
+
+    static json statusResponseToJson(const yams::daemon::StatusResponse& s,
+                                     const std::string& effectiveSocket,
+                                     const std::string& configuredSocket, bool detailed) {
+        std::string lifecycle =
+            !s.lifecycleState.empty()
+                ? s.lifecycleState
+                : (s.overallStatus.empty()
+                       ? (s.ready ? std::string("ready") : std::string("initializing"))
+                       : s.overallStatus);
+        json out;
+        out["running"] = true;
+        out["ready"] = s.ready;
+        out["status"] = lifecycle;
+        out["overall_status"] = s.overallStatus;
+        out["version"] = s.version;
+        out["uptime_seconds"] = s.uptimeSeconds;
+        out["active_connections"] = s.activeConnections;
+        out["memory_mb"] = s.memoryUsageMb;
+        out["cpu_percent"] = s.cpuUsagePercent;
+        out["socket"] = effectiveSocket;
+        if (!configuredSocket.empty() && configuredSocket != effectiveSocket) {
+            out["configured_socket"] = configuredSocket;
+        }
+        if (!s.dataDir.empty()) {
+            out["data_dir"] = s.dataDir;
+        }
+        if (!s.lastError.empty()) {
+            out["last_error"] = s.lastError;
+        }
+        if (!s.readinessStates.empty()) {
+            out["readiness"] = s.readinessStates;
+        }
+        if (!s.initProgress.empty()) {
+            out["init_progress"] = s.initProgress;
+        }
+        if (detailed) {
+            out["detailed"] = true;
+            if (!s.requestCounts.empty()) {
+                out["request_counts"] = s.requestCounts;
+            }
+        }
+        return out;
+    }
+
+    [[noreturn]] void refuseStart(const std::string& message) const {
         spdlog::error("{}", message);
-        std::cerr << "[FAIL] " << message << "\n";
-        // NOLINTNEXTLINE(concurrency-mt-unsafe): CLI exit path
-        std::exit(1);
+        if (isJsonMode()) {
+            json out{{"action", "start"}, {"status", "error"}, {"error", message}};
+            std::cout << out.dump(2) << '\n';
+        } else {
+            std::cerr << "[FAIL] " << message << "\n";
+        }
+        throw CLI::RuntimeError(1);
     }
 
     // Data dir a start launches with: --data-dir, else the CLI's (global flag, env or config).
@@ -929,14 +1005,32 @@ private:
             namespace dc = yams::daemon::client;
             const auto unit = dc::queryUserUnit();
             if (unit == dc::UserUnitState::Active && !startRestart_) {
-                std::cout << "[INFO] YAMS daemon is already running (systemd user unit "
-                             "yams-daemon.service)\n";
+                if (isJsonMode()) {
+                    std::cout << json{{"action", "start"},
+                                      {"status", "already_running"},
+                                      {"managed_by", "systemd_user_unit"},
+                                      {"ready", true}}
+                                     .dump(2)
+                              << '\n';
+                } else if (!isQuietMode()) {
+                    std::cout << "[INFO] YAMS daemon is already running (systemd user unit "
+                                 "yams-daemon.service)\n";
+                }
                 return;
             }
             if (unit != dc::UserUnitState::Unavailable &&
                 dc::runUserUnit(unit == dc::UserUnitState::Active ? "restart" : "start")) {
-                std::cout << "[OK] Started the yams-daemon.service systemd user unit "
-                             "(systemctl --user status yams-daemon.service)\n";
+                if (isJsonMode()) {
+                    std::cout << json{{"action", "start"},
+                                      {"status", "started"},
+                                      {"managed_by", "systemd_user_unit"},
+                                      {"ready", true}}
+                                     .dump(2)
+                              << '\n';
+                } else if (!isQuietMode()) {
+                    std::cout << "[OK] Started the yams-daemon.service systemd user unit "
+                                 "(systemctl --user status yams-daemon.service)\n";
+                }
                 return;
             }
         }
@@ -967,12 +1061,16 @@ private:
         // incompatible version of this store's daemon, otherwise offer a restart.
         if (probeExistingDaemon(effectiveSocket, plan) == ExistingDaemon::Running) {
             if (startRestart_) {
-                std::cout << "[INFO] YAMS daemon is already running - restarting...\n";
+                if (!isJsonMode() && !isQuietMode()) {
+                    std::cout << "[INFO] YAMS daemon is already running - restarting...\n";
+                }
                 restartDaemon();
                 return;
             }
 
-            auto confirm = [](const std::string& q) -> bool {
+            auto confirm = [this](const std::string& q) -> bool {
+                if (isJsonMode())
+                    return false;
 #ifndef _WIN32
                 bool interactive = ::isatty(STDIN_FILENO);
 #else
@@ -991,8 +1089,17 @@ private:
             };
 
             if (!confirm("YAMS daemon is already running. Stop it and start a new one?")) {
-                std::cout << "Use '--restart' to restart it, or run 'yams daemon status -d' to "
-                             "view daemon status.\n";
+                if (isJsonMode()) {
+                    std::cout << json{{"action", "start"},
+                                      {"status", "already_running"},
+                                      {"socket", effectiveSocket},
+                                      {"ready", true}}
+                                     .dump(2)
+                              << '\n';
+                } else if (!isQuietMode()) {
+                    std::cout << "Use '--restart' to restart it, or run 'yams daemon status -d' to "
+                                 "view daemon status.\n";
+                }
                 return;
             }
 
@@ -1000,17 +1107,13 @@ private:
             if (!yams::daemon::client::pidFileIdentifiesLiveDaemon(pidFile_, pidBeforeStop)) {
                 pidBeforeStop = -1;
             }
-            if (!stopDaemon()) {
-                std::cerr << "Failed to stop running daemon; not starting a new one.\n";
-                // NOLINTNEXTLINE(concurrency-mt-unsafe): CLI exit path
-                std::exit(1);
+            if (!stopDaemon(/*emitOutput=*/false)) {
+                refuseStart("Failed to stop running daemon; not starting a new one.");
             }
 
             if (!waitForDaemonStop(effectiveSocket, pidFile_, std::chrono::seconds(5),
                                    pidBeforeStop)) {
-                std::cerr << "Failed to stop running daemon; not starting a new one.\n";
-                // NOLINTNEXTLINE(concurrency-mt-unsafe): CLI exit path
-                std::exit(1);
+                refuseStart("Failed to stop running daemon; not starting a new one.");
             }
         }
 
@@ -1134,10 +1237,8 @@ private:
             ::execvp(exePath.c_str(), argv.data());
             spdlog::error("Failed to exec yams-daemon ({}): {}", exePath,
                           std::generic_category().message(errno));
-            std::cerr << "[FAIL] Failed to exec yams-daemon: " << exePath << ": "
-                      << std::generic_category().message(errno) << "\n";
-            // NOLINTNEXTLINE(concurrency-mt-unsafe): CLI exit path
-            std::exit(1);
+            refuseStart("Failed to exec yams-daemon: " + exePath + ": " +
+                        std::generic_category().message(errno));
         } else {
             // Start daemon in background
             daemon::ClientConfig config;
@@ -1157,7 +1258,7 @@ private:
             // process and data-directory locks. Removing files here can orphan a live
             // daemon during a transient IPC failure.
             std::optional<yams::cli::ui::SpinnerRunner> spinner;
-            if (yams::cli::ui::stdout_is_tty()) {
+            if (shouldShowSpinner()) {
                 spinner.emplace();
                 spinner->start("Starting daemon...");
             }
@@ -1167,17 +1268,36 @@ private:
             }
             if (!result) {
                 spdlog::error("Failed to start daemon: {}", result.error().message);
-                std::cerr << formatErrorWithHint(
-                                 result.error().code,
-                                 "Failed to start daemon: " + result.error().message, "daemon")
-                          << "\n";
+                if (isJsonMode()) {
+                    std::cout << json{{"action", "start"},
+                                      {"status", "error"},
+                                      {"socket", effectiveSocket},
+                                      {"error", result.error().message}}
+                                     .dump(2)
+                              << '\n';
+                } else {
+                    std::cerr << formatErrorWithHint(
+                                     result.error().code,
+                                     "Failed to start daemon: " + result.error().message, "daemon")
+                              << "\n";
+                }
                 throw CLI::RuntimeError(1);
             }
 
             if (!startNoWait_ && startReadyTimeoutSec_ > 0) {
-                if (waitForDaemonCoreReady(effectiveSocket,
-                                           std::chrono::seconds(startReadyTimeoutSec_))) {
-                    std::cout << "[OK] YAMS daemon is ready.\n";
+                const bool ready = waitForDaemonCoreReady(
+                    effectiveSocket, std::chrono::seconds(startReadyTimeoutSec_));
+                if (isJsonMode()) {
+                    std::cout << json{{"action", "start"},
+                                      {"status", ready ? "ready" : "timeout"},
+                                      {"socket", effectiveSocket},
+                                      {"ready", ready}}
+                                     .dump(2)
+                              << '\n';
+                } else if (ready) {
+                    if (!isQuietMode()) {
+                        std::cout << "[OK] YAMS daemon is ready.\n";
+                    }
                 } else {
                     std::cout << "[WARN] Daemon started but did not reach ready state within "
                               << startReadyTimeoutSec_
@@ -1187,18 +1307,38 @@ private:
             }
 
             // No-wait fast exit with a concise tip
-            std::cout << "Run 'yams daemon status -d' to monitor readiness.\n";
+            if (isJsonMode()) {
+                std::cout << json{{"action", "start"},
+                                  {"status", "started"},
+                                  {"socket", effectiveSocket},
+                                  {"ready", false}}
+                                 .dump(2)
+                          << '\n';
+            } else if (!isQuietMode()) {
+                std::cout << "Run 'yams daemon status -d' to monitor readiness.\n";
+            }
             return;
         }
     }
 
-    bool stopDaemon() {
+    bool stopDaemon(bool emitOutput = true) {
         // Stop a unit-managed daemon through systemd so the unit state stays truthful.
         const auto scope = lifecycleScope();
         if (scope.userUnit &&
             yams::daemon::client::queryUserUnit() == yams::daemon::client::UserUnitState::Active) {
             if (yams::daemon::client::runUserUnit("stop")) {
-                std::cout << "[OK] Stopped the yams-daemon.service systemd user unit\n";
+                if (emitOutput) {
+                    if (isJsonMode()) {
+                        std::cout << json{{"action", "stop"},
+                                          {"stopped", true},
+                                          {"status", "stopped"},
+                                          {"managed_by", "systemd_user_unit"}}
+                                         .dump(2)
+                                  << '\n';
+                    } else if (!isQuietMode()) {
+                        std::cout << "[OK] Stopped the yams-daemon.service systemd user unit\n";
+                    }
+                }
                 return true;
             }
             spdlog::warn("systemctl --user stop yams-daemon.service failed; stopping over IPC");
@@ -1212,7 +1352,7 @@ private:
             resolveSocketPathForLiveDaemon(configuredSocket, pidFile_, scope.anyLiveDaemon);
 
         std::optional<yams::cli::ui::SpinnerRunner> spinner;
-        if (yams::cli::ui::stdout_is_tty()) {
+        if (emitOutput && shouldShowSpinner()) {
             spinner.emplace();
             spinner->start("Stopping daemon...");
         }
@@ -1271,6 +1411,14 @@ private:
                 spdlog::info("YAMS daemon is not running");
                 cleanupDaemonFiles(effectiveSocket, pidFile_);
                 stopSpinner();
+                if (emitOutput && isJsonMode()) {
+                    std::cout << json{{"action", "stop"},
+                                      {"stopped", true},
+                                      {"status", "not_running"},
+                                      {"socket", effectiveSocket}}
+                                     .dump(2)
+                              << '\n';
+                }
                 return true;
             }
         }
@@ -1435,49 +1583,75 @@ private:
         if (stopped) {
             cleanupDaemonFiles(effectiveSocket, pidFile_);
             stopSpinner();
-            std::cout << "[OK] YAMS daemon stopped successfully\n";
+            if (emitOutput) {
+                if (isJsonMode()) {
+                    std::cout << json{{"action", "stop"},
+                                      {"stopped", true},
+                                      {"status", "stopped"},
+                                      {"socket", effectiveSocket}}
+                                     .dump(2)
+                              << '\n';
+                } else if (!isQuietMode()) {
+                    std::cout << "[OK] YAMS daemon stopped successfully\n";
+                }
+            }
             return true;
         } else {
             stopSpinner();
             spdlog::error("Failed to stop YAMS daemon");
-            std::cerr << "[FAIL] Failed to stop YAMS daemon\n";
-            std::cerr << "  💡 Hint: The daemon may be unresponsive or owned by another user\n";
-            if (pidAlive()) {
-                std::cerr
-                    << "  ℹ Daemon may still be shutting down; retry in a few seconds if this "
-                       "was a graceful stop\n";
-            }
-            if (!force_) {
-                std::cerr << "  📋 Try: yams daemon stop --force\n";
-            }
+            if (emitOutput && isJsonMode()) {
+                std::cout << json{{"action", "stop"},
+                                  {"stopped", false},
+                                  {"status", "failed"},
+                                  {"socket", effectiveSocket},
+                                  {"error", "Failed to stop YAMS daemon"}}
+                                 .dump(2)
+                          << '\n';
+            } else {
+                std::cerr << "[FAIL] Failed to stop YAMS daemon\n";
+                std::cerr << "  💡 Hint: The daemon may be unresponsive or owned by another user\n";
+                if (pidAlive()) {
+                    std::cerr
+                        << "  ℹ Daemon may still be shutting down; retry in a few seconds if this "
+                           "was a graceful stop\n";
+                }
+                if (!force_) {
+                    std::cerr << "  📋 Try: yams daemon stop --force\n";
+                }
 #ifndef _WIN32
-            std::cerr << "  📋 Or manually: pkill yams-daemon\n";
+                std::cerr << "  📋 Or manually: pkill yams-daemon\n";
 #else
-            std::cerr << "  📋 Or manually (Windows): taskkill /IM yams-daemon.exe /T /F\n";
+                std::cerr << "  📋 Or manually (Windows): taskkill /IM yams-daemon.exe /T /F\n";
 #endif
+            }
             return false;
         }
     }
 
     void doctorDaemon() {
         namespace fs = std::filesystem;
+        const bool jsonMode = isJsonMode();
         pidFile_ = resolveConfiguredPidFilePath();
         const std::string configuredSocket = resolveConfiguredSocketPath();
         std::string effectiveSocket =
             resolveSocketPathForLiveDaemon(configuredSocket, pidFile_, socketPath_.empty());
         // Title - more compact
-        std::cout << "\n=== YAMS Daemon Doctor ===\n\n";
+        if (!jsonMode) {
+            std::cout << "\n=== YAMS Daemon Doctor ===\n\n";
 
-        // Section: IPC & Files - compact header
-        std::cout << "IPC & Files:\n";
-        std::cout << "  Socket:    "
-                  << (effectiveSocket.empty() ? "<resolve failed>" : effectiveSocket) << "\n";
-        if (effectiveSocket != configuredSocket && !configuredSocket.empty()) {
-            std::cout << "  Configured Socket: " << configuredSocket << "\n";
+            // Section: IPC & Files - compact header
+            std::cout << "IPC & Files:\n";
+            std::cout << "  Socket:    "
+                      << (effectiveSocket.empty() ? "<resolve failed>" : effectiveSocket) << "\n";
+            if (effectiveSocket != configuredSocket && !configuredSocket.empty()) {
+                std::cout << "  Configured Socket: " << configuredSocket << "\n";
+            }
+            std::cout << "  PID File:  " << pidFile_ << "\n";
         }
-        std::cout << "  PID File:  " << pidFile_ << "\n";
         // Helper: interactive confirm when on a TTY
-        auto confirm = [](const std::string& q) -> bool {
+        auto confirm = [jsonMode](const std::string& q) -> bool {
+            if (jsonMode)
+                return false;
 #ifndef _WIN32
             bool interactive = ::isatty(STDIN_FILENO);
 #else
@@ -1497,17 +1671,25 @@ private:
 
         // Check socket path length
         bool ok = true;
+        bool socketPathOk = true;
+        bool socketDirWritable = true;
+        bool socketResponding = false;
+        std::string pidStatus = "not_found";
+        json daemonStatusJson;
         std::vector<std::string> hints; // Collect hints to show at end
 #ifndef _WIN32
         if (!effectiveSocket.empty()) {
             size_t maxlen = sizeof(sockaddr_un::sun_path);
             if (effectiveSocket.size() >= maxlen) {
-                std::cout << "  [FAIL] Socket path too long (" << effectiveSocket.size() << "/"
-                          << maxlen << ")\n";
+                if (!jsonMode) {
+                    std::cout << "  [FAIL] Socket path too long (" << effectiveSocket.size() << "/"
+                              << maxlen << ")\n";
+                }
                 ok = false;
+                socketPathOk = false;
                 hints.push_back("Socket path too long - use: export "
                                 "YAMS_DAEMON_SOCKET=/tmp/yams-daemon-$(id -u).sock");
-            } else {
+            } else if (!jsonMode) {
                 std::cout << "  [OK] Socket path length OK\n";
             }
         }
@@ -1526,26 +1708,36 @@ private:
                 f << "ok";
                 f.close();
                 fs::remove(probe, ec);
-                std::cout << "  Socket Dir: " << parent.string() << " "
-                          << yams::cli::ui::colorize("[writable]", yams::cli::ui::Ansi::GREEN)
-                          << "\n";
+                if (!jsonMode) {
+                    std::cout << "  Socket Dir: " << parent.string() << " "
+                              << yams::cli::ui::colorize("[writable]", yams::cli::ui::Ansi::GREEN)
+                              << "\n";
+                }
             } else {
-                std::cout << "  Socket Dir: " << parent.string() << " "
-                          << yams::cli::ui::colorize("[not writable]", yams::cli::ui::Ansi::RED)
-                          << "\n";
+                if (!jsonMode) {
+                    std::cout << "  Socket Dir: " << parent.string() << " "
+                              << yams::cli::ui::colorize("[not writable]", yams::cli::ui::Ansi::RED)
+                              << "\n";
+                }
                 ok = false;
+                socketDirWritable = false;
                 hints.push_back("Socket directory not writable - check permissions");
             }
         }
         // Check for stale socket (and show readiness summary if daemon responds)
         if (socket_exists) {
-            std::cout << "\nDaemon Probe:\n";
+            if (!jsonMode) {
+                std::cout << "\nDaemon Probe:\n";
+            }
             (void)yams::config::set_environment("YAMS_CLIENT_DEBUG", "1");
             bool alive = daemon::DaemonClient::isDaemonRunning(effectiveSocket);
+            socketResponding = alive;
             if (alive) {
-                std::cout << "  Socket: "
-                          << yams::cli::ui::colorize("RESPONDING", yams::cli::ui::Ansi::GREEN)
-                          << "\n";
+                if (!jsonMode) {
+                    std::cout << "  Socket: "
+                              << yams::cli::ui::colorize("RESPONDING", yams::cli::ui::Ansi::GREEN)
+                              << "\n";
+                }
                 // Fetch detailed readiness and show a short Waiting on: summary
                 try {
                     yams::daemon::ClientConfig cfg;
@@ -1555,70 +1747,77 @@ private:
                         std::chrono::seconds(2));
                     if (sres) {
                         const auto& s = sres.value();
+                        daemonStatusJson =
+                            statusResponseToJson(s, effectiveSocket, configuredSocket, true);
                         // Daemon Status - compact format
-                        std::cout << "\nDaemon Status:\n";
-                        std::string lifecycle =
-                            !s.lifecycleState.empty()
-                                ? s.lifecycleState
-                                : (s.overallStatus.empty() ? (s.ready ? std::string("ready")
-                                                                      : std::string("initializing"))
-                                                           : s.overallStatus);
-                        std::cout << "  State:       " << lifecycle << "\n";
-                        if (!s.lastError.empty()) {
-                            std::cout << "  Last Error:  " << s.lastError << "\n";
-                        }
-                        if (!s.version.empty())
-                            std::cout << "  Version:     " << s.version << "\n";
-                        std::cout << "  Uptime:      " << s.uptimeSeconds << "s\n";
-                        std::cout << "  Connections: " << s.activeConnections << "\n";
-                        // Show degraded search indicator if present
-                        try {
-                            auto itDeg = s.readinessStates.find("search_engine_degraded");
-                            if (itDeg != s.readinessStates.end() && itDeg->second) {
-                                std::cout << "  Search:      degraded (repairing)\n";
+                        if (!jsonMode) {
+                            std::cout << "\nDaemon Status:\n";
+                            std::string lifecycle =
+                                !s.lifecycleState.empty()
+                                    ? s.lifecycleState
+                                    : (s.overallStatus.empty()
+                                           ? (s.ready ? std::string("ready")
+                                                      : std::string("initializing"))
+                                           : s.overallStatus);
+                            std::cout << "  State:       " << lifecycle << "\n";
+                            if (!s.lastError.empty()) {
+                                std::cout << "  Last Error:  " << s.lastError << "\n";
                             }
-                        } catch (...) { // NOLINT(bugprone-empty-catch)
-                        }
-                        // Show vector scoring availability
-                        try {
-                            bool vecAvail = false, vecEnabled = false;
-                            if (auto it = s.readinessStates.find("vector_embeddings_available");
-                                it != s.readinessStates.end())
-                                vecAvail = it->second;
-                            if (auto it = s.readinessStates.find("vector_scoring_enabled");
-                                it != s.readinessStates.end())
-                                vecEnabled = it->second;
-                            if (!vecEnabled) {
-                                std::cout
-                                    << "  Vector:      disabled — "
-                                    << (vecAvail ? "config weight=0" : "embeddings unavailable")
-                                    << "\n";
-                            } else {
-                                std::cout << "  Vector:      enabled\n";
+                            if (!s.version.empty())
+                                std::cout << "  Version:     " << s.version << "\n";
+                            std::cout << "  Uptime:      " << s.uptimeSeconds << "s\n";
+                            std::cout << "  Connections: " << s.activeConnections << "\n";
+                            // Show degraded search indicator if present
+                            try {
+                                auto itDeg = s.readinessStates.find("search_engine_degraded");
+                                if (itDeg != s.readinessStates.end() && itDeg->second) {
+                                    std::cout << "  Search:      degraded (repairing)\n";
+                                }
+                            } catch (...) { // NOLINT(bugprone-empty-catch)
                             }
-                        } catch (...) { // NOLINT(bugprone-empty-catch)
-                        }
-                        // Worker pool (from requestCounts)
-                        try {
-                            auto itT = s.requestCounts.find("worker_threads");
-                            auto itA = s.requestCounts.find("worker_active");
-                            auto itQ = s.requestCounts.find("worker_queued");
-                            if (itT != s.requestCounts.end() || itA != s.requestCounts.end() ||
-                                itQ != s.requestCounts.end()) {
-                                std::size_t threads =
-                                    itT != s.requestCounts.end() ? itT->second : 0;
-                                std::size_t active = itA != s.requestCounts.end() ? itA->second : 0;
-                                std::size_t queued = itQ != s.requestCounts.end() ? itQ->second : 0;
-                                std::size_t util = (threads > 0)
-                                                       ? static_cast<std::size_t>(
-                                                             (100.0 * static_cast<double>(active)) /
-                                                             static_cast<double>(threads))
-                                                       : 0;
-                                std::cout << "  Worker Pool:  threads=" << threads
-                                          << ", active=" << active << ", queued=" << queued
-                                          << ", util=" << util << "%\n";
+                            // Show vector scoring availability
+                            try {
+                                bool vecAvail = false, vecEnabled = false;
+                                if (auto it = s.readinessStates.find("vector_embeddings_available");
+                                    it != s.readinessStates.end())
+                                    vecAvail = it->second;
+                                if (auto it = s.readinessStates.find("vector_scoring_enabled");
+                                    it != s.readinessStates.end())
+                                    vecEnabled = it->second;
+                                if (!vecEnabled) {
+                                    std::cout
+                                        << "  Vector:      disabled — "
+                                        << (vecAvail ? "config weight=0" : "embeddings unavailable")
+                                        << "\n";
+                                } else {
+                                    std::cout << "  Vector:      enabled\n";
+                                }
+                            } catch (...) { // NOLINT(bugprone-empty-catch)
                             }
-                        } catch (...) { // NOLINT(bugprone-empty-catch)
+                            // Worker pool (from requestCounts)
+                            try {
+                                auto itT = s.requestCounts.find("worker_threads");
+                                auto itA = s.requestCounts.find("worker_active");
+                                auto itQ = s.requestCounts.find("worker_queued");
+                                if (itT != s.requestCounts.end() || itA != s.requestCounts.end() ||
+                                    itQ != s.requestCounts.end()) {
+                                    std::size_t threads =
+                                        itT != s.requestCounts.end() ? itT->second : 0;
+                                    std::size_t active =
+                                        itA != s.requestCounts.end() ? itA->second : 0;
+                                    std::size_t queued =
+                                        itQ != s.requestCounts.end() ? itQ->second : 0;
+                                    std::size_t util =
+                                        (threads > 0) ? static_cast<std::size_t>(
+                                                            (100.0 * static_cast<double>(active)) /
+                                                            static_cast<double>(threads))
+                                                      : 0;
+                                    std::cout << "  Worker Pool:  threads=" << threads
+                                              << ", active=" << active << ", queued=" << queued
+                                              << ", util=" << util << "%\n";
+                                }
+                            } catch (...) { // NOLINT(bugprone-empty-catch)
+                            }
                         }
 
                         // Version mismatch check
@@ -1633,16 +1832,18 @@ private:
                         bool has_waiting = false;
                         for (const auto& [k, v] : s.readinessStates) {
                             if (!v) {
-                                if (!has_waiting) {
-                                    std::cout << "\nWaiting:\n";
-                                    has_waiting = true;
+                                if (!jsonMode) {
+                                    if (!has_waiting) {
+                                        std::cout << "\nWaiting:\n";
+                                        has_waiting = true;
+                                    }
+                                    std::cout << "  - " << k;
+                                    auto it = s.initProgress.find(k);
+                                    if (it != s.initProgress.end()) {
+                                        std::cout << " (" << (int)it->second << "%)";
+                                    }
+                                    std::cout << "\n";
                                 }
-                                std::cout << "  - " << k;
-                                auto it = s.initProgress.find(k);
-                                if (it != s.initProgress.end()) {
-                                    std::cout << " (" << (int)it->second << "%)";
-                                }
-                                std::cout << "\n";
 
                                 // Add specific hints for components
                                 if (k == "search_engine") {
@@ -1658,26 +1859,29 @@ private:
                             }
                         }
                         // Show slow components if available
-                        try {
-                            auto rt = config::get_daemon_status_file();
-                            std::ifstream bf(rt);
-                            if (bf) {
-                                json j;
-                                bf >> j;
-                                if (j.contains("top_slowest") && j["top_slowest"].is_array() &&
-                                    !j["top_slowest"].empty()) {
-                                    std::cout << "\nSlow Components:\n";
-                                    auto arr = j["top_slowest"];
-                                    size_t show = std::min<size_t>(arr.size(), 3);
-                                    for (size_t i = 0; i < show; ++i) {
-                                        const auto& e = arr[i];
-                                        std::string name = e.value("name", std::string{"unknown"});
-                                        uint64_t ms = e.value("elapsed_ms", 0ULL);
-                                        std::cout << "  - " << name << ": " << ms << "ms\n";
+                        if (!jsonMode) {
+                            try {
+                                auto rt = config::get_daemon_status_file();
+                                std::ifstream bf(rt);
+                                if (bf) {
+                                    json j;
+                                    bf >> j;
+                                    if (j.contains("top_slowest") && j["top_slowest"].is_array() &&
+                                        !j["top_slowest"].empty()) {
+                                        std::cout << "\nSlow Components:\n";
+                                        auto arr = j["top_slowest"];
+                                        size_t show = std::min<size_t>(arr.size(), 3);
+                                        for (size_t i = 0; i < show; ++i) {
+                                            const auto& e = arr[i];
+                                            std::string name =
+                                                e.value("name", std::string{"unknown"});
+                                            uint64_t ms = e.value("elapsed_ms", 0ULL);
+                                            std::cout << "  - " << name << ": " << ms << "ms\n";
+                                        }
                                     }
                                 }
+                            } catch (...) { // NOLINT(bugprone-empty-catch)
                             }
-                        } catch (...) { // NOLINT(bugprone-empty-catch)
                         }
 
                         // Check resource usage
@@ -1695,8 +1899,11 @@ private:
                 } catch (...) { // NOLINT(bugprone-empty-catch)
                 }
             } else {
-                std::cout << "  Socket: "
-                          << yams::cli::ui::colorize("STALE", yams::cli::ui::Ansi::YELLOW) << "\n";
+                if (!jsonMode) {
+                    std::cout << "  Socket: "
+                              << yams::cli::ui::colorize("STALE", yams::cli::ui::Ansi::YELLOW)
+                              << "\n";
+                }
                 bool removed = false;
                 if (confirm("Remove stale socket file?")) {
                     std::error_code ec;
@@ -1714,11 +1921,13 @@ private:
                                     " - run `yams daemon stop` or remove it");
                 }
             }
-        } else {
+        } else if (!jsonMode) {
             std::cout << "\nSocket: NOT PRESENT\n";
         }
         // PID check
-        std::cout << "\nPID Check:\n";
+        if (!jsonMode) {
+            std::cout << "\nPID Check:\n";
+        }
         pid_t pid = readPidFromFile(pidFile_);
         std::string fallbackPidPath;
         pid_t fallbackPid = -1;
@@ -1732,9 +1941,15 @@ private:
         }
 #ifndef _WIN32
         if (pid > 0 && yams::daemon::client::pidFileIdentifiesLiveDaemon(pidFile_, pid)) {
-            std::cout << "  PID " << pid << ": RUNNING\n";
+            pidStatus = "running";
+            if (!jsonMode) {
+                std::cout << "  PID " << pid << ": RUNNING\n";
+            }
         } else if (pid > 0) {
-            std::cout << "  PID " << pid << ": STALE\n";
+            pidStatus = "stale";
+            if (!jsonMode) {
+                std::cout << "  PID " << pid << ": STALE\n";
+            }
             bool removed = false;
             if (confirm("  Remove stale PID file?")) {
                 std::error_code ec;
@@ -1744,6 +1959,7 @@ private:
                 } else {
                     std::cout << "    [OK] Removed\n";
                     removed = true;
+                    pidStatus = "removed";
                 }
             }
             if (!removed) {
@@ -1756,11 +1972,17 @@ private:
             if (!fallbackPidPath.empty() && fallbackPid > 0) {
                 if (yams::daemon::client::pidFileIdentifiesLiveDaemon(fallbackPidPath,
                                                                       fallbackPid)) {
-                    std::cout << "  Fallback PID " << fallbackPid << ": RUNNING\n";
+                    pidStatus = "fallback_running";
+                    if (!jsonMode) {
+                        std::cout << "  Fallback PID " << fallbackPid << ": RUNNING\n";
+                    }
                 } else {
-                    std::cout << "  Fallback PID " << fallbackPid << ": STALE\n";
+                    pidStatus = "fallback_stale";
+                    if (!jsonMode) {
+                        std::cout << "  Fallback PID " << fallbackPid << ": STALE\n";
+                    }
                 }
-            } else {
+            } else if (!jsonMode) {
                 std::cout << "  No PID file found\n";
             }
         }
@@ -1787,7 +2009,7 @@ private:
                         break;
                     }
                 }
-                if (found) {
+                if (found && !jsonMode) {
                     std::cout << "  Process found: INITIALIZING\n";
                 }
             } catch (...) { // NOLINT(bugprone-empty-catch)
@@ -1796,9 +2018,39 @@ private:
         }
 #else
         if (pid > 0) {
-            std::cout << "  PID recorded: " << pid << "\n";
+            pidStatus = "recorded";
+            if (!jsonMode) {
+                std::cout << "  PID recorded: " << pid << "\n";
+            }
         }
 #endif
+
+        if (jsonMode) {
+            json out;
+            out["ok"] = ok;
+            out["socket"] = effectiveSocket;
+            if (!configuredSocket.empty() && configuredSocket != effectiveSocket) {
+                out["configured_socket"] = configuredSocket;
+            }
+            out["pid_file"] = pidFile_;
+            out["socket_path_ok"] = socketPathOk;
+            out["socket_dir_writable"] = socketDirWritable;
+            out["socket_exists"] = socket_exists;
+            out["socket_responding"] = socketResponding;
+            if (pid > 0) {
+                out["pid"] = pid;
+            }
+            out["pid_status"] = pidStatus;
+            out["hints"] = hints;
+            if (!daemonStatusJson.is_null()) {
+                out["daemon_status"] = std::move(daemonStatusJson);
+            }
+            std::cout << out.dump(2) << '\n';
+            if (!ok) {
+                throw CLI::RuntimeError(1);
+            }
+            return;
+        }
 
         // Show collected hints/recommendations
         if (!hints.empty() || !ok) {
@@ -1857,6 +2109,29 @@ private:
         // Check if daemon is running (prefer socket; fall back to PID).
         // If the socket preflight is flaky but the daemon process is clearly alive,
         // continue on to the actual StatusRequest rather than bailing out early.
+        const bool jsonMode = isJsonMode();
+        auto emitStoppedStatus = [&]() {
+            if (jsonMode) {
+                json out{{"running", false},
+                         {"ready", false},
+                         {"status", "stopped"},
+                         {"socket", effectiveSocket}};
+                if (effectiveSocket != configuredSocket && !configuredSocket.empty()) {
+                    out["configured_socket"] = configuredSocket;
+                }
+                std::cout << out.dump(2) << '\n';
+                return;
+            }
+            std::cout << "YAMS daemon is not running\n";
+            if (effectiveSocket != configuredSocket) {
+                std::cout << "Configured socket: " << configuredSocket << "\n";
+                std::cout << "Last live daemon socket: " << effectiveSocket << "\n";
+            }
+            if (!isQuietMode()) {
+                std::cout << "hint: run 'yams daemon start'\n";
+            }
+        };
+
         bool preflightUnavailable = !daemon::DaemonClient::isDaemonRunning(effectiveSocket);
         if (preflightUnavailable) {
             // Try verified PID identity to distinguish "starting" from a recycled PID.
@@ -1864,11 +2139,7 @@ private:
             const bool daemonLikelyAlive =
                 yams::daemon::client::pidFileIdentifiesLiveDaemon(pidFile_, pid);
             if (!daemonLikelyAlive) {
-                std::cout << "YAMS daemon is not running\n";
-                if (effectiveSocket != configuredSocket) {
-                    std::cout << "Configured socket: " << configuredSocket << "\n";
-                    std::cout << "Last live daemon socket: " << effectiveSocket << "\n";
-                }
+                emitStoppedStatus();
                 return;
             }
         }
@@ -1876,7 +2147,7 @@ private:
         if (!detailed_) {
             // Compact default view - quick health check
             std::optional<yams::cli::ui::SpinnerRunner> spinner;
-            if (yams::cli::ui::stdout_is_tty()) {
+            if (shouldShowSpinner()) {
                 spinner.emplace();
                 spinner->start("Checking daemon status...");
             }
@@ -1892,8 +2163,18 @@ private:
             }
             if (!sres) {
                 if (sres.error().code == ErrorCode::ResourceBusy) {
-                    std::cout << sres.error().message << "\n";
-                    return;
+                    if (jsonMode) {
+                        std::cout << json{{"running", true},
+                                          {"ready", false},
+                                          {"status", "busy"},
+                                          {"socket", effectiveSocket},
+                                          {"error", sres.error().message}}
+                                         .dump(2)
+                                  << '\n';
+                    } else {
+                        std::cout << sres.error().message << "\n";
+                    }
+                    throw CLI::RuntimeError(2);
                 }
                 // IPC failed — the daemon is likely still initializing (VectorDB, model
                 // loading, etc.) and can't serve requests yet. Fall back to the bootstrap
@@ -1916,6 +2197,14 @@ private:
 
                     if (haveBootstrap) {
                         std::string overall = j.value("overall", std::string{"initializing"});
+                        if (jsonMode) {
+                            std::cout << json{{"running", true},           {"ready", false},
+                                              {"ipc_responsive", false},   {"status", overall},
+                                              {"socket", effectiveSocket}, {"bootstrap", j}}
+                                             .dump(2)
+                                      << '\n';
+                            return;
+                        }
                         // Capitalize first letter for display
                         if (!overall.empty())
                             overall[0] = static_cast<char>(
@@ -2021,8 +2310,10 @@ private:
                                 spdlog::debug("daemon status bootstrap uptime parse failed");
                             }
                         }
-                        std::cout << "  Hint: Run 'yams daemon status -d' once ready, "
-                                     "or tail the daemon log.\n";
+                        if (!isQuietMode()) {
+                            std::cout << "  Hint: Run 'yams daemon status -d' once ready, "
+                                         "or tail the daemon log.\n";
+                        }
                         return;
                     }
                 } catch (...) { // NOLINT(bugprone-empty-catch)
@@ -2030,10 +2321,17 @@ private:
                 // No bootstrap file either — the daemon is not running or has not
                 // yet written any status. Match the "not running" message emitted
                 // by the pre-flight liveness check above.
-                std::cout << "YAMS daemon is not running\n";
+                emitStoppedStatus();
                 return;
             }
 
+            if (jsonMode) {
+                std::cout << statusResponseToJson(sres.value(), effectiveSocket, configuredSocket,
+                                                  false)
+                                 .dump(2)
+                          << '\n';
+                return;
+            }
             DaemonStatusRenderContext ctx;
             ctx.configuredDataDir = expectedDataDir();
             ctx.explicitCustomSocket = explicitCustomSocket;
@@ -2047,7 +2345,7 @@ private:
 
         // Detailed status via DaemonClient (synchronous)
         std::optional<yams::cli::ui::SpinnerRunner> spinner;
-        if (yams::cli::ui::stdout_is_tty()) {
+        if (shouldShowSpinner()) {
             spinner.emplace();
             spinner->start("Fetching daemon status...");
         }
@@ -2062,6 +2360,13 @@ private:
             if (statusResult) {
                 if (spinner) {
                     spinner->stop();
+                }
+                if (jsonMode) {
+                    std::cout << statusResponseToJson(statusResult.value(), effectiveSocket,
+                                                      configuredSocket, true)
+                                     .dump(2)
+                              << '\n';
+                    return;
                 }
                 DaemonStatusRenderContext ctx;
                 ctx.configuredDataDir = expectedDataDir();
@@ -2080,9 +2385,18 @@ private:
             spinner->stop();
         }
         if (lastErr.code == ErrorCode::ResourceBusy) {
-            std::cout << lastErr.message << "\n";
-            // NOLINTNEXTLINE(concurrency-mt-unsafe): CLI exit path
-            std::exit(2);
+            if (jsonMode) {
+                std::cout << json{{"running", true},
+                                  {"ready", false},
+                                  {"status", "busy"},
+                                  {"socket", effectiveSocket},
+                                  {"error", lastErr.message}}
+                                 .dump(2)
+                          << '\n';
+            } else {
+                std::cout << lastErr.message << "\n";
+            }
+            throw CLI::RuntimeError(2);
         }
         // All retries exhausted — fall back to bootstrap status file before giving up
         try {
@@ -2092,6 +2406,14 @@ private:
                 json j;
                 bf >> j;
                 std::string overall = j.value("overall", std::string{"initializing"});
+                if (jsonMode) {
+                    std::cout << json{{"running", true},           {"ready", false},
+                                      {"ipc_responsive", false},   {"status", overall},
+                                      {"socket", effectiveSocket}, {"bootstrap", j}}
+                                     .dump(2)
+                              << '\n';
+                    return;
+                }
                 if (!overall.empty())
                     overall[0] =
                         static_cast<char>(std::toupper(static_cast<unsigned char>(overall[0])));
@@ -2122,8 +2444,16 @@ private:
         } catch (...) { // NOLINT(bugprone-empty-catch)
         }
         spdlog::error("Failed to get daemon status: {}", lastErr.message);
-        // NOLINTNEXTLINE(concurrency-mt-unsafe): CLI exit path
-        std::exit(1);
+        if (jsonMode) {
+            std::cout << json{{"running", false},
+                              {"ready", false},
+                              {"status", "error"},
+                              {"socket", effectiveSocket},
+                              {"error", lastErr.message}}
+                             .dump(2)
+                      << '\n';
+        }
+        throw CLI::RuntimeError(1);
     }
 
     Result<std::shared_ptr<yams::cli::DaemonClientPool::Lease>>
@@ -2152,7 +2482,16 @@ private:
         if (scope.userUnit &&
             yams::daemon::client::queryUserUnit() == yams::daemon::client::UserUnitState::Active) {
             if (yams::daemon::client::runUserUnit("restart")) {
-                std::cout << "[OK] Restarted the yams-daemon.service systemd user unit\n";
+                if (isJsonMode()) {
+                    std::cout << json{{"action", "restart"},
+                                      {"status", "restarted"},
+                                      {"managed_by", "systemd_user_unit"},
+                                      {"ready", true}}
+                                     .dump(2)
+                              << '\n';
+                } else if (!isQuietMode()) {
+                    std::cout << "[OK] Restarted the yams-daemon.service systemd user unit\n";
+                }
                 return;
             }
             spdlog::warn(
@@ -2168,20 +2507,36 @@ private:
         if (!yams::daemon::client::pidFileIdentifiesLiveDaemon(pidFile_, pidBeforeStop)) {
             pidBeforeStop = -1;
         }
-        if (!stopDaemon()) {
+        if (!stopDaemon(/*emitOutput=*/false)) {
             spdlog::error("Failed to stop daemon for restart");
-            // NOLINTNEXTLINE(concurrency-mt-unsafe): CLI exit path
-            std::exit(1);
+            if (isJsonMode()) {
+                std::cout << json{{"action", "restart"},
+                                  {"status", "error"},
+                                  {"socket", effectiveSocket},
+                                  {"error", "Failed to stop daemon for restart"}}
+                                 .dump(2)
+                          << '\n';
+            }
+            throw CLI::RuntimeError(1);
         }
 
         if (!waitForDaemonStop(effectiveSocket, pidFile_, std::chrono::seconds(5), pidBeforeStop)) {
             spdlog::error("Failed to stop daemon for restart");
-            // NOLINTNEXTLINE(concurrency-mt-unsafe): CLI exit path
-            std::exit(1);
+            if (isJsonMode()) {
+                std::cout << json{{"action", "restart"},
+                                  {"status", "error"},
+                                  {"socket", effectiveSocket},
+                                  {"error", "Timed out waiting for daemon to stop"}}
+                                 .dump(2)
+                          << '\n';
+            }
+            throw CLI::RuntimeError(1);
         }
 
         // Start daemon
-        std::cout << "[INFO] Starting YAMS daemon...\n";
+        if (!isJsonMode() && !isQuietMode()) {
+            std::cout << "[INFO] Starting YAMS daemon...\n";
+        }
 
         daemon::ClientConfig config;
         config.socketPath = effectiveSocket;
@@ -2196,10 +2551,35 @@ private:
         config.configPath = startConfigPath_;
 
         auto result = daemon::DaemonClient::startDaemon(config);
-        exitOnError(result, "Failed to start daemon");
+        if (!result) {
+            spdlog::error("Failed to start daemon: {}", result.error().message);
+            if (isJsonMode()) {
+                std::cout << json{{"action", "restart"},
+                                  {"status", "error"},
+                                  {"socket", effectiveSocket},
+                                  {"error", result.error().message}}
+                                 .dump(2)
+                          << '\n';
+            } else {
+                std::cerr << formatErrorWithHint(
+                                 result.error().code,
+                                 "Failed to start daemon: " + result.error().message, "daemon")
+                          << "\n";
+            }
+            throw CLI::RuntimeError(1);
+        }
 
         if (startNoWait_) {
-            std::cout << "Run 'yams daemon status -d' to monitor readiness.\n";
+            if (isJsonMode()) {
+                std::cout << json{{"action", "restart"},
+                                  {"status", "started"},
+                                  {"socket", effectiveSocket},
+                                  {"ready", false}}
+                                 .dump(2)
+                          << '\n';
+            } else if (!isQuietMode()) {
+                std::cout << "Run 'yams daemon status -d' to monitor readiness.\n";
+            }
             return;
         }
         bool ready = false;
@@ -2209,8 +2589,17 @@ private:
         } else {
             ready = daemon::DaemonClient::isDaemonRunning(effectiveSocket);
         }
-        if (ready) {
-            std::cout << "[OK] YAMS daemon restarted successfully\n";
+        if (isJsonMode()) {
+            std::cout << json{{"action", "restart"},
+                              {"status", ready ? "ready" : "timeout"},
+                              {"socket", effectiveSocket},
+                              {"ready", ready}}
+                             .dump(2)
+                      << '\n';
+        } else if (ready) {
+            if (!isQuietMode()) {
+                std::cout << "[OK] YAMS daemon restarted successfully\n";
+            }
         } else {
             std::cout << "[WARN] Daemon started but not responding yet. "
                          "Run 'yams daemon status -d' to check readiness.\n";
@@ -2739,6 +3128,8 @@ private:
     bool foreground_ = false;
     bool force_ = false;
     bool detailed_ = false;
+    bool jsonOutput_ = false;
+    bool quiet_ = false;
     std::string dataDir_;
     // Start-subcommand-only options
     bool startForeground_ = false;
