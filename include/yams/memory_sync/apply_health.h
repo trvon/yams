@@ -84,9 +84,9 @@ struct ApplyHealthSnapshot {
 /// scan cannot replace the last complete observation with a partial diagnostic set.
 struct ApplyStagePass {
     /// Records the pass left unapplied because a replicated prerequisite is not local yet.
-    std::vector<std::string> deferredKeys;
+    std::vector<std::string> deferredKeys{};
     /// First hard failure of the pass, if any.
-    std::optional<std::string> failure;
+    std::optional<std::string> failure{};
     /// Exact deferred total when deferredKeys contains only a bounded diagnostic sample.
     /// Absent preserves the legacy complete-key-list count.
     std::optional<std::uint64_t> deferredCount{};
