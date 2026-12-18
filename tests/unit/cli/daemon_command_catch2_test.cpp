@@ -500,3 +500,82 @@ TEST_CASE("DaemonCommand - install fails fast on non-Linux platforms", "[cli][da
     CHECK(rc == 1);
 }
 #endif
+
+TEST_CASE("DaemonCommand - status, doctor, and stop support --json and --quiet",
+          "[cli][daemon][cohesiveness][catch2]") {
+    CliTestHelper helper;
+
+    SECTION("daemon status --json emits structured stopped JSON") {
+        CaptureStdout capture;
+        const int rc = helper.runCommand(
+            {"yams", "daemon", "status", "--json", "--socket", helper.socketPath.string()});
+        CHECK(rc == 0);
+        const auto j = nlohmann::json::parse(capture.str());
+        CHECK(j.at("running") == false);
+        CHECK(j.at("status") == "stopped");
+        CHECK(j.at("socket") == helper.socketPath.string());
+    }
+
+    SECTION("daemon status human mode emits start hint unless --quiet") {
+        {
+            CaptureStdout capture;
+            const int rc = helper.runCommand(
+                {"yams", "daemon", "status", "--socket", helper.socketPath.string()});
+            CHECK(rc == 0);
+            CHECK(capture.str().find("yams daemon start") != std::string::npos);
+        }
+        {
+            CaptureStdout capture;
+            const int rc = helper.runCommand(
+                {"yams", "daemon", "status", "-q", "--socket", helper.socketPath.string()});
+            CHECK(rc == 0);
+            CHECK(capture.str().find("yams daemon start") == std::string::npos);
+        }
+    }
+
+    SECTION("daemon doctor --json emits structured diagnostics") {
+        CaptureStdout capture;
+        const int rc = helper.runCommand(
+            {"yams", "daemon", "doctor", "--json", "--socket", helper.socketPath.string()});
+        CHECK(rc == 0);
+        const auto j = nlohmann::json::parse(capture.str());
+        CHECK(j.at("ok") == true);
+        CHECK(j.at("socket") == helper.socketPath.string());
+        CHECK(j.at("pid_file") == helper.pidFile.string());
+        CHECK(j.at("hints").is_array());
+    }
+
+    SECTION("daemon stop --json emits structured not_running JSON") {
+        CaptureStdout capture;
+        const int rc = helper.runCommand(
+            {"yams", "daemon", "stop", "--json", "--socket", helper.socketPath.string()});
+        CHECK(rc == 0);
+        const auto j = nlohmann::json::parse(capture.str());
+        CHECK(j.at("action") == "stop");
+        CHECK(j.at("stopped") == true);
+        CHECK(j.at("status") == "not_running");
+    }
+
+    SECTION("daemon restart accepts launch options and validates --log-level") {
+        CLI::App app{"yams"};
+        auto daemonCmd = yams::cli::createDaemonCommand();
+        daemonCmd->registerCommand(app, /*cli*/ nullptr);
+
+        std::vector<const char*> okArgv = {
+            "yams",        "daemon",     "restart",    "--data-dir",  "/tmp/d", "--config",
+            "/tmp/c.toml", "--log-file", "/tmp/d.log", "--log-level", "debug",  "--daemon-binary",
+            "/bin/true",   "--json",     "-q",         "--help",
+        };
+        CHECK_THROWS_AS(
+            app.parse(static_cast<int>(okArgv.size()), const_cast<char**>(okArgv.data())),
+            CLI::CallForHelp);
+
+        const int badRestartRc =
+            helper.runCommand({"yams", "daemon", "restart", "--log-level", "verbose"});
+        CHECK(badRestartRc == 2);
+
+        const int badStartRc =
+            helper.runCommand({"yams", "daemon", "start", "--log-level", "verbose"});
+        CHECK(badStartRc == 2);
+    }
+}
