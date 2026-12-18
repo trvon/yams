@@ -9,6 +9,7 @@
 #include <yams/cli/daemon_helpers.h>
 #include <yams/cli/daemon_status_render.h>
 #include <yams/cli/error_hints.h>
+#include <yams/cli/p2p_pair_ux.h>
 #include <yams/cli/pipeline_stage_render.h>
 #include <yams/cli/result_helpers.h>
 #include <yams/cli/status_metrics.h>
@@ -1103,24 +1104,12 @@ private:
                 return;
             }
 
-            pid_t pidBeforeStop = readPidFromFile(pidFile_);
-            if (!yams::daemon::client::pidFileIdentifiesLiveDaemon(pidFile_, pidBeforeStop)) {
-                pidBeforeStop = -1;
-            }
             if (!stopDaemon(/*emitOutput=*/false)) {
-                refuseStart("Failed to stop running daemon; not starting a new one.");
-            }
-
-            if (!waitForDaemonStop(effectiveSocket, pidFile_, std::chrono::seconds(5),
-                                   pidBeforeStop)) {
                 refuseStart("Failed to stop running daemon; not starting a new one.");
             }
         }
 
-        // Determine foreground mode preference: start-level flag overrides global
-        const bool runForeground = startForeground_ || foreground_;
-
-        if (runForeground) {
+        if (startForeground_) {
             // Exec yams-daemon with provided flags, do not return on success
             std::cout << "[INFO] Starting YAMS daemon in foreground mode...\n";
 
@@ -1729,7 +1718,6 @@ private:
             if (!jsonMode) {
                 std::cout << "\nDaemon Probe:\n";
             }
-            (void)yams::config::set_environment("YAMS_CLIENT_DEBUG", "1");
             bool alive = daemon::DaemonClient::isDaemonRunning(effectiveSocket);
             socketResponding = alive;
             if (alive) {
@@ -2070,10 +2058,14 @@ private:
         }
     }
 
-    // Best-effort memory-sync (P2P) status. The fetch is bounded and failures are silent so a
-    // slow sync cycle never stalls daemon status; rendering lives in daemon_status_render.cpp.
+    // Best-effort memory-sync (P2P) status. Skip the RPC altogether when [memory_sync] is not
+    // enabled in config so ordinary `daemon status` never waits on an inactive subsystem.
     std::optional<yams::daemon::MemorySyncResponse>
     fetchMemorySyncStatus(const yams::daemon::ClientConfig& cfg) const {
+        const auto syncCfg = readMemorySyncConfigSummary(yams::config::get_config_path());
+        if (!syncCfg.sectionPresent || !syncCfg.enabled) {
+            return std::nullopt;
+        }
         namespace ms = yams::daemon;
         auto res = runDaemonClient(
             cfg,
@@ -2100,11 +2092,6 @@ private:
         // YAMS_DAEMON_SOCKET), a differing data directory is expected, not an accident.
         const bool explicitCustomSocket =
             !socketPath_.empty() || yams::config::getenv_nonempty("YAMS_DAEMON_SOCKET").has_value();
-
-        if (detailed_) {
-            // Enable client debug logging for ping/connect path
-            (void)yams::config::set_environment("YAMS_CLIENT_DEBUG", "1");
-        }
 
         // Check if daemon is running (prefer socket; fall back to PID).
         // If the socket preflight is flaky but the daemon process is clearly alive,
@@ -2351,7 +2338,6 @@ private:
         }
         Error lastErr{};
         for (int attempt = 0; attempt < 5; ++attempt) {
-            (void)yams::config::set_environment("YAMS_CLIENT_DEBUG", detailed_ ? "1" : "0");
             yams::daemon::ClientConfig cfg;
             cfg.socketPath = effectiveSocket;
             auto statusResult = runDaemonClient(
@@ -2503,10 +2489,6 @@ private:
         const std::string effectiveSocket =
             resolveSocketPathForLiveDaemon(configuredSocket, pidFile_, scope.anyLiveDaemon);
 
-        pid_t pidBeforeStop = readPidFromFile(pidFile_);
-        if (!yams::daemon::client::pidFileIdentifiesLiveDaemon(pidFile_, pidBeforeStop)) {
-            pidBeforeStop = -1;
-        }
         if (!stopDaemon(/*emitOutput=*/false)) {
             spdlog::error("Failed to stop daemon for restart");
             if (isJsonMode()) {
@@ -2514,19 +2496,6 @@ private:
                                   {"status", "error"},
                                   {"socket", effectiveSocket},
                                   {"error", "Failed to stop daemon for restart"}}
-                                 .dump(2)
-                          << '\n';
-            }
-            throw CLI::RuntimeError(1);
-        }
-
-        if (!waitForDaemonStop(effectiveSocket, pidFile_, std::chrono::seconds(5), pidBeforeStop)) {
-            spdlog::error("Failed to stop daemon for restart");
-            if (isJsonMode()) {
-                std::cout << json{{"action", "restart"},
-                                  {"status", "error"},
-                                  {"socket", effectiveSocket},
-                                  {"error", "Timed out waiting for daemon to stop"}}
                                  .dump(2)
                           << '\n';
             }
@@ -2714,56 +2683,97 @@ private:
             return lineIt >= filterIt;
         };
 
+        auto readLastMatchingLines = [&](std::ifstream& file,
+                                         int maxLines) -> std::vector<std::string> {
+            std::vector<std::string> reversed;
+            if (maxLines <= 0) {
+                return reversed;
+            }
+            file.seekg(0, std::ios::end);
+            std::streamoff pos = static_cast<std::streamoff>(file.tellg());
+            if (pos <= 0) {
+                return reversed;
+            }
+            constexpr std::streamoff kChunkBytes = 64 * 1024;
+            std::string carry;
+            std::string chunk;
+            bool skipTrailingEmpty = true;
+
+            while (pos > 0 && static_cast<int>(reversed.size()) < maxLines) {
+                const std::streamoff readLen = std::min(pos, kChunkBytes);
+                pos -= readLen;
+                file.seekg(pos);
+                chunk.resize(static_cast<std::size_t>(readLen));
+                file.read(chunk.data(), readLen);
+                const auto got = file.gcount();
+                if (got <= 0) {
+                    break;
+                }
+                chunk.resize(static_cast<std::size_t>(got));
+
+                std::string buf = chunk;
+                buf.append(carry);
+                carry.clear();
+
+                std::size_t end = buf.size();
+                if (skipTrailingEmpty) {
+                    skipTrailingEmpty = false;
+                    if (end > 0 && buf[end - 1] == '\n') {
+                        --end;
+                    }
+                }
+
+                while (end > 0 && static_cast<int>(reversed.size()) < maxLines) {
+                    const std::size_t nl = buf.rfind('\n', end - 1);
+                    if (nl == std::string::npos) {
+                        carry = buf.substr(0, end);
+                        break;
+                    }
+                    std::string line = buf.substr(nl + 1, end - (nl + 1));
+                    if (!line.empty() && line.back() == '\r') {
+                        line.pop_back();
+                    }
+                    if (matchesLevel(line)) {
+                        reversed.push_back(std::move(line));
+                    }
+                    end = nl;
+                }
+            }
+
+            if (pos == 0 && !carry.empty() && static_cast<int>(reversed.size()) < maxLines) {
+                if (!carry.empty() && carry.back() == '\r') {
+                    carry.pop_back();
+                }
+                if (matchesLevel(carry)) {
+                    reversed.push_back(std::move(carry));
+                }
+            }
+            std::reverse(reversed.begin(), reversed.end());
+            return reversed;
+        };
+
         if (logFollow_) {
             // Follow mode: tail -f style
             std::cout << "Following " << logPath.string() << " (Ctrl+C to stop)..." << std::endl;
-            std::ifstream file(logPath, std::ios::ate);
+            std::ifstream file(logPath, std::ios::binary);
             if (!file) {
                 std::cerr << "error: Failed to open log file: " << logPath.string() << std::endl;
                 throw CLI::RuntimeError(1);
             }
 
-            // Show last N lines first
-            file.seekg(0, std::ios::end);
-            std::streampos fileSize = file.tellg();
-            std::vector<std::string> lastLines;
+            for (const auto& l : readLastMatchingLines(file, logLines_)) {
+                std::cout << l << std::endl;
+            }
 
-            // Read backwards to find last N lines
+            // Now follow from EOF
+            file.clear();
+            file.seekg(0, std::ios::end);
             std::string line;
-            std::streamoff fileSizeOff = static_cast<std::streamoff>(fileSize);
-            std::streamoff pos = fileSizeOff;
-            int linesFound = 0;
-            while (pos > 0 && linesFound < logLines_) {
-                pos--;
-                file.seekg(pos);
-                char c;
-                file.get(c);
-                if (c == '\n' && pos < fileSizeOff - 1) {
-                    std::getline(file, line);
-                    if (matchesLevel(line)) {
-                        lastLines.push_back(line);
-                        linesFound++;
-                    }
-                    file.seekg(pos);
-                }
-            }
-            if (pos == 0) {
-                file.seekg(0);
-                std::getline(file, line);
-                if (!line.empty() && matchesLevel(line)) {
-                    lastLines.push_back(line);
-                }
-            }
-
-            // Print in correct order
-            for (auto it = lastLines.rbegin(); it != lastLines.rend(); ++it) {
-                std::cout << *it << std::endl;
-            }
-
-            // Now follow
-            file.seekg(0, std::ios::end);
             while (true) {
                 while (std::getline(file, line)) {
+                    if (!line.empty() && line.back() == '\r') {
+                        line.pop_back();
+                    }
                     if (matchesLevel(line)) {
                         std::cout << line << std::endl;
                     }
@@ -2772,26 +2782,14 @@ private:
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
         } else {
-            // Show last N lines
-            std::ifstream file(logPath);
+            // Show last N lines via 64 KiB backward block scan
+            std::ifstream file(logPath, std::ios::binary);
             if (!file) {
                 std::cerr << "error: Failed to open log file: " << logPath.string() << std::endl;
                 throw CLI::RuntimeError(1);
             }
 
-            // Read all matching lines into a deque, keeping last N
-            std::deque<std::string> lines;
-            std::string line;
-            while (std::getline(file, line)) {
-                if (matchesLevel(line)) {
-                    lines.push_back(line);
-                    if (static_cast<int>(lines.size()) > logLines_) {
-                        lines.pop_front();
-                    }
-                }
-            }
-
-            for (const auto& l : lines) {
+            for (const auto& l : readLastMatchingLines(file, logLines_)) {
                 std::cout << l << std::endl;
             }
         }
@@ -3125,7 +3123,6 @@ private:
     std::string pidFileOption_; // --pid-file as given; never a resolved default
     std::string pidFile_;       // PID file the current operation works with
     std::string logFileOption_; // --log-file as given (start)
-    bool foreground_ = false;
     bool force_ = false;
     bool detailed_ = false;
     bool jsonOutput_ = false;

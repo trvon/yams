@@ -26,7 +26,6 @@
 #include <yams/cli/daemon_helpers.h>
 #include <yams/cli/metadata_arg_parser.h>
 #include <yams/cli/result_helpers.h>
-#include <yams/cli/time_filters.h>
 #include <yams/cli/time_parser.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
@@ -274,8 +273,6 @@ public:
                 return listAllSnapshots();
             }
 
-            resolvedLocalFilePath_.reset();
-
             if (scopeToCwd_) {
                 std::error_code ec;
                 const auto cwd = std::filesystem::current_path(ec);
@@ -299,9 +296,6 @@ public:
             if (!namePattern_.empty()) {
                 resolvedInput = yams::app::services::resolveNameToPatternIfLocalFile(namePattern_);
                 namePattern_ = resolvedInput.pattern;
-                if (resolvedInput.kind == yams::app::services::ResolvedListInputKind::LocalFile) {
-                    resolvedLocalFilePath_ = resolvedInput.absPath;
-                }
             }
 
             const bool hasWildcard = namePattern_.find('*') != std::string::npos ||
@@ -408,11 +402,10 @@ public:
                 dreq.waitTimeoutMs = static_cast<uint32_t>(std::min(waitSeconds_, 60)) * 1000U;
             }
 
-            // Name pattern filtering (detect local file path and normalize)
+            // Name pattern filtering
             if (!namePattern_.empty()) {
-                auto resolved = yams::app::services::resolveNameToPatternIfLocalFile(namePattern_);
-                dreq.namePattern = resolved.pattern;
-                resolvedLocalFilePath_ = resolved.isLocalFile ? resolved.absPath : std::nullopt;
+                dreq.namePattern =
+                    yams::app::services::resolveNameToPatternIfLocalFile(namePattern_).pattern;
             }
 
             bool showSpinner = !cli_->getQuiet() && !cli_->getJsonOutput() && !pathsOnly_ &&
@@ -465,47 +458,13 @@ public:
                 }
                 if (limit_ > 0 && resp.items.size() > static_cast<std::size_t>(limit_))
                     resp.items.resize(static_cast<std::size_t>(limit_));
-                if (recentCount_ > 0 && format_ == "table" && !cli_->getJsonOutput() &&
-                    !pathsOnly_) {
-                    for (const auto& entry : resp.items) {
-                        std::cout << compactSnippet(entry.path.empty() ? entry.name : entry.path,
-                                                    240)
-                                  << ": " << compactSnippet(entry.snippet) << '\n';
-                        noteOutputResult(std::cout);
-                    }
-                    return Result<void>();
-                }
-                // Handle paths-only output
-                if (pathsOnly_) {
-                    if (format_ == "json" || (cli_ && cli_->getJsonOutput())) {
-                        json pathsArr = json::array();
-                        for (const auto& e : resp.items) {
-                            pathsArr.push_back(e.path);
-                        }
-                        const std::size_t effectiveOffset =
-                            static_cast<std::size_t>(std::max(0, offset_));
-                        const std::size_t totalFound = std::max<std::size_t>(
-                            resp.totalCount, effectiveOffset + resp.items.size());
-                        json out{{"paths", std::move(pathsArr)},
-                                 {"count", resp.items.size()},
-                                 {"total", totalFound}};
-                        std::cout << out.dump(2) << std::endl;
-                        return Result<void>();
-                    }
-                    for (const auto& e : resp.items) {
-                        std::cout << e.path << std::endl;
-                        noteOutputResult(std::cout);
-                    }
-                    return Result<void>();
-                }
 
-                // Convert daemon response to EnhancedDocumentInfo for display compatibility
+                // Convert daemon response to EnhancedDocumentInfo for unified rendering
                 std::vector<EnhancedDocumentInfo> documents;
+                documents.reserve(resp.items.size());
 
                 for (const auto& e : resp.items) {
                     EnhancedDocumentInfo doc;
-
-                    // Map daemon ListEntry to EnhancedDocumentInfo
                     doc.info.fileName = e.fileName.empty() ? e.name : e.fileName;
                     doc.info.filePath = e.path;
                     doc.info.sha256Hash = e.hash;
@@ -513,7 +472,6 @@ public:
                     doc.info.fileSize = static_cast<int64_t>(e.size);
                     doc.info.mimeType = e.mimeType;
 
-                    // Convert timestamps (seconds precision)
                     doc.info.createdTime =
                         std::chrono::sys_seconds{std::chrono::seconds{e.created}};
                     doc.info.modifiedTime =
@@ -521,14 +479,12 @@ public:
                     doc.info.indexedTime =
                         std::chrono::sys_seconds{std::chrono::seconds{e.indexed}};
 
-                    // Content and metadata
                     doc.contentSnippet = e.snippet;
                     doc.language = e.language;
                     doc.extractionMethod = e.extractionMethod;
                     doc.extractionStatus = e.extractionStatus;
                     doc.hasContent = !e.snippet.empty();
 
-                    // Handle metadata and tags
                     for (const auto& [key, value] : e.metadata) {
                         metadata::MetadataValue metaVal;
                         metaVal.value = value;
@@ -536,36 +492,14 @@ public:
                     }
                     doc.tags = e.tags;
 
-                    documents.push_back(doc);
-                }
-
-                // Output results - respect global --json flag
-                std::string effectiveFormat = format_;
-                if (effectiveFormat == "table" && cli_ && cli_->getJsonOutput()) {
-                    effectiveFormat = "json";
-                }
-
-                // Handle diff-tags grouping if requested (only for human table mode)
-                if (showDiffTags_ && effectiveFormat == "table") {
-                    outputDiffTags(documents);
-                    return Result<void>();
+                    documents.push_back(std::move(doc));
                 }
 
                 const std::size_t effectiveOffset = static_cast<std::size_t>(std::max(0, offset_));
                 const std::size_t totalFound =
                     std::max<std::size_t>(resp.totalCount, effectiveOffset + documents.size());
-
-                if (effectiveFormat == "json") {
-                    outputJson(documents, totalFound, resp.changeSeq, resp.etag, resp.timedOut);
-                } else if (effectiveFormat == "csv") {
-                    outputCsv(documents);
-                } else if (effectiveFormat == "minimal") {
-                    outputMinimal(documents);
-                } else {
-                    outputTable(documents, totalFound);
-                }
-
-                return Result<void>();
+                return renderDocuments(documents, totalFound, resp.changeSeq, resp.etag,
+                                       resp.timedOut);
             };
 
             // Use RetrievalService with helper-resolved daemon transport plan.
@@ -632,9 +566,6 @@ public:
     }
 
 private:
-    // Track normalized local file path if user passed a concrete file via --name
-    std::optional<std::string> resolvedLocalFilePath_;
-
     /**
      * List all available snapshots from both tree_snapshots and document metadata tables.
      * This merges snapshots from two sources:
@@ -1442,12 +1373,10 @@ private:
                 serviceReq.recent = recentCount_;
             }
 
-            // Name pattern filter (reuse normalized path if detected)
+            // Name pattern filter
             if (!namePattern_.empty()) {
-                auto resolved = yams::app::services::resolveNameToPatternIfLocalFile(namePattern_);
-                serviceReq.pattern = resolved.pattern;
-                if (!resolvedLocalFilePath_.has_value())
-                    resolvedLocalFilePath_ = resolved.isLocalFile ? resolved.absPath : std::nullopt;
+                serviceReq.pattern =
+                    yams::app::services::resolveNameToPatternIfLocalFile(namePattern_).pattern;
             }
 
             // File type filters
@@ -1578,67 +1507,10 @@ private:
                 documents.push_back(doc);
             }
 
-            // Output results - respect global --json flag
-            std::string effectiveFormat = format_;
-            if (effectiveFormat == "table" && cli_ && cli_->getJsonOutput()) {
-                effectiveFormat = "json";
-            }
-
-            if (recentCount_ > 0 && effectiveFormat == "table" && !pathsOnly_) {
-                for (const auto& doc : documents) {
-                    std::cout << compactSnippet(doc.info.filePath.empty() ? doc.info.fileName
-                                                                          : doc.info.filePath,
-                                                240)
-                              << ": " << compactSnippet(doc.contentSnippet) << '\n';
-                    noteOutputResult(std::cout);
-                }
-                return Result<void>();
-            }
-
             const std::size_t effectiveOffset = static_cast<std::size_t>(std::max(0, offset_));
             const std::size_t totalFound = std::max<std::size_t>(
                 serviceResponse.totalFound, effectiveOffset + documents.size());
-
-            // Handle paths-only output
-            if (pathsOnly_) {
-                if (effectiveFormat == "json") {
-                    json pathsArr = json::array();
-                    for (const auto& doc : documents) {
-                        pathsArr.push_back(doc.info.filePath);
-                    }
-                    json out{{"paths", std::move(pathsArr)},
-                             {"count", documents.size()},
-                             {"total", totalFound}};
-                    std::cout << out.dump(2) << std::endl;
-                    return Result<void>();
-                }
-                for (const auto& doc : documents) {
-                    std::cout << doc.info.filePath << std::endl;
-                    noteOutputResult(std::cout);
-                }
-                return Result<void>();
-            }
-
-            // Handle diff-tags grouping if requested (only for human table mode)
-            if (showDiffTags_ && effectiveFormat == "table") {
-                outputDiffTags(documents);
-                return Result<void>();
-            }
-
-            if (effectiveFormat == "json") {
-                outputJson(documents, totalFound);
-            } else if (effectiveFormat == "csv") {
-                outputCsv(documents);
-            } else if (effectiveFormat == "minimal") {
-                outputMinimal(documents);
-            } else {
-                outputTable(documents, totalFound);
-            }
-
-            // If a concrete file path was provided, try to show a diff against indexed
-            (void)printPathDiffIfApplicable();
-
-            return Result<void>();
+            return renderDocuments(documents, totalFound);
 
         } catch (const std::exception& e) {
             return Error{ErrorCode::Unknown, std::string(e.what())};
@@ -2115,147 +1987,59 @@ private:
         }
     }
 
-    // Attempt to show a simple line diff between local file content and indexed content
-    // when the user provided a concrete file path via --name.
-    Result<void> printPathDiffIfApplicable() {
-        try {
-            if (!resolvedLocalFilePath_.has_value())
-                return Result<void>();
-            fs::path p{*resolvedLocalFilePath_};
-            if (!fs::exists(p) || !fs::is_regular_file(p))
-                return Result<void>();
+    Result<void> renderDocuments(const std::vector<EnhancedDocumentInfo>& documents,
+                                 std::size_t totalFound, uint64_t changeSeq = 0,
+                                 const std::string& etag = {}, bool timedOut = false) {
+        std::string effectiveFormat = format_;
+        if (effectiveFormat == "table" && cli_ && cli_->getJsonOutput()) {
+            effectiveFormat = "json";
+        }
 
-            // Resolve absolute path and attempt to find corresponding indexed document
-            std::error_code ec;
-            fs::path abs = fs::weakly_canonical(p, ec);
-            if (ec) {
-                std::error_code ec2;
-                fs::path tmp = fs::absolute(p, ec2);
-                abs = ec2 ? p : tmp;
+        if (recentCount_ > 0 && effectiveFormat == "table" && !pathsOnly_) {
+            for (const auto& doc : documents) {
+                std::cout << compactSnippet(doc.info.filePath.empty() ? doc.info.fileName
+                                                                      : doc.info.filePath,
+                                            240)
+                          << ": " << compactSnippet(doc.contentSnippet) << '\n';
+                noteOutputResult(std::cout);
             }
-
-            auto appContext = cli_->getAppContext();
-            if (!appContext)
-                return Result<void>();
-            auto documentService = app::services::makeDocumentService(*appContext);
-            if (!documentService)
-                return Result<void>();
-
-            auto findByPattern =
-                [&](const std::string& pat) -> std::vector<app::services::DocumentEntry> {
-                app::services::ListDocumentsRequest req;
-                req.pattern = pat;
-                req.limit = 1000;
-                req.pathsOnly = false;
-                auto lr = documentService->list(req);
-                if (lr && !lr.value().documents.empty())
-                    return lr.value().documents;
-                return {};
-            };
-
-            std::vector<app::services::DocumentEntry> matches;
-            // Try exact path first
-            matches = findByPattern(abs.string());
-            // Try suffix match if empty
-            if (matches.empty()) {
-                matches = findByPattern(std::string("%/") + abs.string());
-            }
-            // Try basename anywhere as last resort
-            if (matches.empty()) {
-                matches = findByPattern(std::string("%") + abs.filename().string() + "%");
-            }
-            if (matches.empty())
-                return Result<void>();
-
-            // Pick newest by indexed time
-            const app::services::DocumentEntry* chosen = &matches.front();
-            for (const auto& d : matches) {
-                if (d.indexed > chosen->indexed)
-                    chosen = &d;
-            }
-
-            // Retrieve indexed content
-            yams::app::services::RetrievalService rsvc;
-            yams::app::services::RetrievalOptions ropts;
-            yams::daemon::ClientConfig daemonCfg;
-            daemonCfg.executor = getExecutor();
-            if (cli_->hasExplicitDataDir()) {
-                daemonCfg.dataDir = cli_->getDataPath();
-            }
-            auto daemonPlanRes = yams::cli::prepare_cli_daemon_client_plan(
-                daemonCfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
-            if (!daemonPlanRes) {
-                return Result<void>();
-            }
-            yams::cli::apply_cli_daemon_plan_to_retrieval_options(daemonPlanRes.value(), ropts);
-            yams::app::services::GetOptions greq;
-            greq.hash = chosen->hash;
-            greq.metadataOnly = false;
-            auto gr = rsvc.get(greq, ropts);
-            if (!gr)
-                return Result<void>();
-            const auto& indexed = gr.value();
-
-            // Read local file (limit size for safety)
-            std::ifstream ifs(abs);
-            if (!ifs)
-                return Result<void>();
-            std::string localContent((std::istreambuf_iterator<char>(ifs)),
-                                     std::istreambuf_iterator<char>());
-
-            // If identical, print a short note and return
-            if (indexed.content == localContent) {
-                if (!cli_->getJsonOutput()) {
-                    std::cout << "\nNo differences: local file matches indexed content ("
-                              << abs.string() << ")\n";
-                }
-                return Result<void>();
-            }
-
-            // Produce a simple line-based diff (first 200 differing lines)
-            auto toLines = [](const std::string& s) {
-                std::vector<std::string> lines;
-                std::stringstream ss(s);
-                std::string line;
-                while (std::getline(ss, line))
-                    lines.push_back(line);
-                return lines;
-            };
-            auto a = toLines(localContent);
-            auto b = toLines(indexed.content);
-            size_t i = 0, j = 0;
-            size_t shown = 0, maxShown = 200;
-            if (!cli_->getJsonOutput()) {
-                std::cout << "\n=== Diff (local vs indexed) for: " << abs.string() << " ===\n";
-            }
-            while ((i < a.size() || j < b.size()) && shown < maxShown) {
-                const std::string* la = (i < a.size()) ? &a[i] : nullptr;
-                const std::string* lb = (j < b.size()) ? &b[j] : nullptr;
-                if (la && lb && *la == *lb) {
-                    ++i;
-                    ++j;
-                    continue;
-                }
-                if (la) {
-                    if (!cli_->getJsonOutput())
-                        std::cout << "- " << *la << "\n";
-                    ++shown;
-                    ++i;
-                }
-                if (lb && shown < maxShown) {
-                    if (!cli_->getJsonOutput())
-                        std::cout << "+ " << *lb << "\n";
-                    ++shown;
-                    ++j;
-                }
-            }
-            if (!cli_->getJsonOutput() && (i < a.size() || j < b.size())) {
-                std::cout << "... (diff truncated)\n";
-            }
-            return Result<void>();
-        } catch (...) {
             return Result<void>();
         }
+
+        if (pathsOnly_) {
+            if (effectiveFormat == "json") {
+                json pathsArr = json::array();
+                for (const auto& doc : documents) {
+                    pathsArr.push_back(doc.info.filePath);
+                }
+                json out{{"paths", std::move(pathsArr)},
+                         {"count", documents.size()},
+                         {"total", totalFound}};
+                std::cout << out.dump(2) << std::endl;
+                return Result<void>();
+            }
+            for (const auto& doc : documents) {
+                std::cout << doc.info.filePath << std::endl;
+                noteOutputResult(std::cout);
+            }
+            return Result<void>();
+        }
+
+        if (showDiffTags_ && effectiveFormat == "table") {
+            outputDiffTags(documents);
+            return Result<void>();
+        }
+
+        if (effectiveFormat == "json") {
+            outputJson(documents, totalFound, changeSeq, etag, timedOut);
+        } else if (effectiveFormat == "csv") {
+            outputCsv(documents);
+        } else if (effectiveFormat == "minimal") {
+            outputMinimal(documents);
+        } else {
+            outputTable(documents, totalFound);
+        }
+        return Result<void>();
     }
 
     void outputDiffTags(const std::vector<EnhancedDocumentInfo>& documents) {
@@ -2443,145 +2227,6 @@ private:
         for (const auto& doc : documents) {
             std::cout << doc.info.sha256Hash << "\n";
         }
-    }
-
-    Result<void> fallbackToFilesystemScanning() {
-        // Minimal fallback - just show that metadata repo is not available
-        if (format_ == "json" || cli_->getJsonOutput()) {
-            json output;
-            output["error"] = "Metadata repository not available";
-            output["fallback"] = true;
-            output["documents"] = json::array();
-            output["total"] = 0;
-            std::cout << output.dump(2) << std::endl;
-        } else {
-            std::cout << "No documents found. Metadata repository not initialized.\n";
-            std::cout << "Try running: yams init\n";
-        }
-        return Result<void>();
-    }
-
-    bool applyTimeFilters(const metadata::DocumentInfo& doc) {
-        const yams::cli::DocTimeFilters filters{.createdAfter = createdAfter_,
-                                                .createdBefore = createdBefore_,
-                                                .modifiedAfter = modifiedAfter_,
-                                                .modifiedBefore = modifiedBefore_,
-                                                .indexedAfter = indexedAfter_,
-                                                .indexedBefore = indexedBefore_};
-        return yams::cli::applyDocTimeFilters(doc, filters);
-    }
-
-    bool applyFileTypeFilters(const metadata::DocumentInfo& doc) {
-        // Extension filter
-        if (!extensions_.empty()) {
-            std::string ext = doc.fileExtension;
-            if (ext.empty() && !doc.fileName.empty()) {
-                auto pos = doc.fileName.rfind('.');
-                if (pos != std::string::npos) {
-                    ext = doc.fileName.substr(pos);
-                }
-            }
-
-            // Parse comma-separated extensions
-            std::istringstream ss(extensions_);
-            std::string token;
-            bool found = false;
-            while (std::getline(ss, token, ',')) {
-                yams::config::trim(token);
-
-                // Add dot if not present
-                if (!token.empty() && token[0] != '.') {
-                    token = "." + token;
-                }
-
-                if (ext == token) {
-                    found = true;
-                    break;
-                }
-            }
-
-            if (!found) {
-                return false;
-            }
-        }
-
-        // MIME type filter
-        if (!mimeType_.empty()) {
-            if (doc.mimeType != mimeType_) {
-                // Also check if it's a wildcard match (e.g., "image/*")
-                if (mimeType_.back() == '*' && mimeType_.size() > 1) {
-                    std::string prefix = mimeType_.substr(0, mimeType_.size() - 1);
-                    if (doc.mimeType.find(prefix) != 0) {
-                        return false;
-                    }
-                } else {
-                    return false;
-                }
-            }
-        }
-
-        // File type category filter or binary/text filter
-        if (!fileType_.empty() || binaryOnly_ || textOnly_) {
-            // Detect file type if not already in metadata
-            detection::FileSignature sig;
-
-            if (!doc.mimeType.empty()) {
-                sig.mimeType = doc.mimeType;
-                sig.fileType =
-                    detection::FileTypeDetector::instance().getFileTypeCategory(doc.mimeType);
-                sig.isBinary =
-                    detection::FileTypeDetector::instance().isBinaryMimeType(doc.mimeType);
-            } else {
-                // Try to detect from file path if available
-                fs::path filePath = doc.filePath;
-                if (fs::exists(filePath)) {
-                    auto detectResult =
-                        detection::FileTypeDetector::instance().detectFromFile(filePath);
-                    if (detectResult) {
-                        sig = detectResult.value();
-                    } else {
-                        // Fall back to extension-based detection
-                        std::string ext = filePath.extension().string();
-                        sig.mimeType = detection::FileTypeDetector::getMimeTypeFromExtension(ext);
-                        sig.fileType = detection::FileTypeDetector::instance().getFileTypeCategory(
-                            sig.mimeType);
-                        sig.isBinary =
-                            detection::FileTypeDetector::instance().isBinaryMimeType(sig.mimeType);
-                    }
-                } else {
-                    // Use extension only
-                    std::string ext = doc.fileExtension;
-                    if (ext.empty() && !doc.fileName.empty()) {
-                        auto pos = doc.fileName.rfind('.');
-                        if (pos != std::string::npos) {
-                            ext = doc.fileName.substr(pos);
-                        }
-                    }
-                    sig.mimeType = detection::FileTypeDetector::getMimeTypeFromExtension(ext);
-                    sig.fileType =
-                        detection::FileTypeDetector::instance().getFileTypeCategory(sig.mimeType);
-                    sig.isBinary =
-                        detection::FileTypeDetector::instance().isBinaryMimeType(sig.mimeType);
-                }
-            }
-
-            // Apply file type category filter
-            if (!fileType_.empty()) {
-                if (sig.fileType != fileType_) {
-                    return false;
-                }
-            }
-
-            // Apply binary/text filter
-            if (binaryOnly_ && !sig.isBinary) {
-                return false;
-            }
-            if (textOnly_ && sig.isBinary) {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     bool isJsonFormat() const { return format_ == "json" || (cli_ && cli_->getJsonOutput()); }

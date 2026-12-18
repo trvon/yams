@@ -578,4 +578,40 @@ TEST_CASE("DaemonCommand - status, doctor, and stop support --json and --quiet",
             helper.runCommand({"yams", "daemon", "start", "--log-level", "verbose"});
         CHECK(badStartRc == 2);
     }
+
+    SECTION("daemon log tails last N matching lines across multi-chunk (>64 KiB) files") {
+        const fs::path logPath = helper.tempDir / "data" / "daemon.log";
+        {
+            std::ofstream out(logPath, std::ios::binary);
+            // Write >80 KiB of log lines so backward tail crosses a 64 KiB chunk boundary.
+            const std::string pad(120, 'x');
+            for (int i = 0; i < 700; ++i) {
+                const char* level = (i % 100 == 99) ? "error" : "info";
+                out << "[2026-01-01 00:00:00.000] [" << level << "] line_" << i << " " << pad
+                    << "\n";
+            }
+        }
+        {
+            CaptureStdout capture;
+            const int rc = helper.runCommand(
+                {"yams", "daemon", "log", "--socket", helper.socketPath.string(), "-n", "3"});
+            CHECK(rc == 0);
+            const std::string out = capture.str();
+            CHECK(out.find("line_697 ") != std::string::npos);
+            CHECK(out.find("line_698 ") != std::string::npos);
+            CHECK(out.find("line_699 ") != std::string::npos);
+            CHECK(out.find("line_696 ") == std::string::npos);
+        }
+        {
+            CaptureStdout capture;
+            const int rc =
+                helper.runCommand({"yams", "daemon", "log", "--socket", helper.socketPath.string(),
+                                   "-n", "2", "--level", "error"});
+            CHECK(rc == 0);
+            const std::string out = capture.str();
+            CHECK(out.find("line_599 ") != std::string::npos);
+            CHECK(out.find("line_699 ") != std::string::npos);
+            CHECK(out.find("line_499 ") == std::string::npos);
+        }
+    }
 }
