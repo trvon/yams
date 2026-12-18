@@ -958,10 +958,45 @@ struct DownloadServiceOptions {
 // Indexing Service
 // ===========================
 
+// Internal metadata key used to tunnel directory-level tags across AddDocumentRequest IPC
+// without changing the protobuf wire schema. Stripped before document metadata persistence.
+inline constexpr std::string_view kDirectoryTagsMetadataKey = "__yams_dir_tags";
+
+inline std::string encodeDirectoryTagsMetadata(const std::vector<std::string>& tags) {
+    std::string out;
+    for (const auto& t : tags) {
+        if (t.empty()) {
+            continue;
+        }
+        if (!out.empty()) {
+            out.push_back('\n');
+        }
+        out += t;
+    }
+    return out;
+}
+
+inline std::vector<std::string> decodeDirectoryTagsMetadata(std::string_view encoded) {
+    std::vector<std::string> out;
+    std::size_t pos = 0;
+    while (pos < encoded.size()) {
+        std::size_t nl = encoded.find('\n', pos);
+        if (nl == std::string_view::npos) {
+            nl = encoded.size();
+        }
+        if (nl > pos) {
+            out.emplace_back(encoded.substr(pos, nl - pos));
+        }
+        pos = nl + 1;
+    }
+    return out;
+}
+
 struct AddDirectoryRequest {
     std::string directoryPath;
     std::string collection;
-    std::vector<std::string> tags; // tags to apply to each stored document
+    std::vector<std::string> tags;          // tags to apply to each stored document
+    std::vector<std::string> directoryTags; // tags attached once to the directory's path_tree_node
     std::vector<std::string> includePatterns;
     std::vector<std::string> excludePatterns;
     /// Exact files to index, relative to directoryPath. When set these are the only

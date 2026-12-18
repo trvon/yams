@@ -427,7 +427,8 @@ std::vector<Migration> YamsMetadataMigrations::getAllMigrations() {
             addDocumentPathHeadsSortIndexes(),
             convertDocumentsFtsToContentless(),
             addCompressedDocumentContentColumns(),
-            addMetadataDocKeyValueIndex()};
+            addMetadataDocKeyValueIndex(),
+            addPathTreeNodeTagsTable()};
 }
 
 Migration YamsMetadataMigrations::createInitialSchema() {
@@ -4358,6 +4359,28 @@ Migration YamsMetadataMigrations::addMetadataDocKeyValueIndex() {
     )";
     m.downSQL = R"(
         DROP INDEX IF EXISTS idx_metadata_doc_key_value;
+    )";
+    return m;
+}
+
+Migration YamsMetadataMigrations::addPathTreeNodeTagsTable() {
+    Migration m;
+    m.version = 54;
+    m.name = "Add path_tree_node_tags table for per-directory semantic tags";
+    m.created = std::chrono::system_clock::now();
+    m.wrapInTransaction = true;
+    m.upSQL = R"(
+        CREATE TABLE IF NOT EXISTS path_tree_node_tags (
+            node_id INTEGER NOT NULL REFERENCES path_tree_nodes(node_id) ON DELETE CASCADE,
+            tag TEXT NOT NULL,
+            PRIMARY KEY (node_id, tag)
+        );
+        CREATE INDEX IF NOT EXISTS idx_path_tree_node_tags_tag
+            ON path_tree_node_tags(tag);
+    )";
+    m.downSQL = R"(
+        DROP INDEX IF EXISTS idx_path_tree_node_tags_tag;
+        DROP TABLE IF EXISTS path_tree_node_tags;
     )";
     return m;
 }

@@ -34,6 +34,7 @@ struct AddOptions {
     std::vector<std::string> includePatterns;
     std::vector<std::string> excludePatterns;
     std::vector<std::string> tags;
+    std::vector<std::string> directoryTags; // attached once to path_tree_node for directories
     std::map<std::string, std::string> metadata;
 
     // Post-add verification

@@ -82,6 +82,14 @@ struct SearchEngineConfig {
     float simeonTextWeight = 0.15f;
     float graphTextWeight = 0.12f;
     float pathTreeWeight = 0.08f;
+    // Directory-structure prior for unscoped searches and selectivity-gated tag/dir filter
+    // pushdown. Uses path_tree_nodes (plus optional path_tree_node_tags) to compute a
+    // zero-inference IDF lexical prior over directory paths and explicit directory tags.
+    // Self-gates OFF on flat corpora (< directoryPriorMinDirs distinct dirs and no explicit tags).
+    bool enableDirectoryPrior = true;
+    float directoryPriorWeight = 0.15f;
+    size_t directoryPriorMinDirs = 4;
+    bool enableSelectiveFilterPushdown = true;
     float kgWeight = 0.04f;
     float vectorWeight = 0.00f;
     float graphVectorWeight = 0.08f;

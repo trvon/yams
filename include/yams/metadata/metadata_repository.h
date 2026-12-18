@@ -266,6 +266,12 @@ struct PathTreeNode {
     std::vector<float> centroid;
 };
 
+struct DirectoryTagEntry {
+    std::string fullPath;
+    int64_t docCount{0};
+    std::vector<std::string> tags;
+};
+
 struct DocumentQueryOptions {
     std::optional<std::string> exactPath;
     std::optional<std::string> pathPrefix{};
@@ -794,6 +800,25 @@ public:
     virtual Result<std::vector<DocumentInfo>>
     findDocumentsByPathTreePrefix(std::string_view pathPrefix, bool includeSubdirectories = true,
                                   int limit = 0) = 0;
+
+    /// Attach explicit semantic tags to a directory node in path_tree_nodes (creating ancestor
+    /// nodes as needed). Descendant documents inherit these tags without per-document duplication.
+    virtual Result<void> setPathTreeNodeTags(std::string_view /*fullPath*/,
+                                             const std::vector<std::string>& /*tags*/) {
+        return Result<void>{};
+    }
+
+    /// Return directory nodes that hold documents or explicit tags along with their attached tags.
+    virtual Result<std::vector<DirectoryTagEntry>>
+    listPathTreeDirectoriesWithTags(std::size_t /*maxDirs*/ = 4096) {
+        return std::vector<DirectoryTagEntry>{};
+    }
+
+    /// Resolve documents residing under any path_tree_nodes entry tagged with `tag`.
+    virtual Result<std::vector<DocumentInfo>> findDocumentsByDirectoryTag(std::string_view /*tag*/,
+                                                                          int /*limit*/ = 0) {
+        return std::vector<DocumentInfo>{};
+    }
     // Tree diff persistence (PBI-043)
     virtual Result<void> upsertTreeSnapshot(const TreeSnapshotRecord& record) = 0;
     virtual Result<std::optional<TreeSnapshotRecord>>
@@ -1321,6 +1346,12 @@ public:
     Result<std::vector<DocumentInfo>>
     findDocumentsByPathTreePrefix(std::string_view pathPrefix, bool includeSubdirectories = true,
                                   int limit = 0) override;
+    Result<void> setPathTreeNodeTags(std::string_view fullPath,
+                                     const std::vector<std::string>& tags) override;
+    Result<std::vector<DirectoryTagEntry>>
+    listPathTreeDirectoriesWithTags(std::size_t maxDirs = 4096) override;
+    Result<std::vector<DocumentInfo>> findDocumentsByDirectoryTag(std::string_view tag,
+                                                                  int limit = 0) override;
 
     // Tree diff persistence
     Result<void> upsertTreeSnapshot(const TreeSnapshotRecord& record) override;

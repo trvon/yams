@@ -672,6 +672,19 @@ SearchEngineManager::buildEngine(std::shared_ptr<yams::metadata::MetadataReposit
         if (tp.v2RerankBlend) {
             opts.config.v2.rerankBlend = std::clamp(*tp.v2RerankBlend, 0.0f, 1.0f);
         }
+        if (tp.enableDirectoryPrior) {
+            opts.config.enableDirectoryPrior = *tp.enableDirectoryPrior;
+        }
+        if (tp.directoryPriorWeight) {
+            opts.config.directoryPriorWeight = std::clamp(*tp.directoryPriorWeight, 0.0f, 1.0f);
+        }
+        if (tp.directoryPriorMinDirs) {
+            opts.config.directoryPriorMinDirs =
+                std::clamp<std::size_t>(*tp.directoryPriorMinDirs, 1, 10000);
+        }
+        if (tp.enableSelectiveFilterPushdown) {
+            opts.config.enableSelectiveFilterPushdown = *tp.enableSelectiveFilterPushdown;
+        }
         if (tp.rerankTopK) {
             opts.config.rerankTopK = *tp.rerankTopK;
             spdlog::info("SearchEngine rerankTopK applied via config: {}", opts.config.rerankTopK);

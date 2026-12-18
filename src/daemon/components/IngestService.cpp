@@ -426,6 +426,10 @@ static PendingPostIngestByMime processTask(ServiceManager* sm,
         serviceReq.noEmbeddings = req.noEmbeddings;
         serviceReq.noGitignore = req.noGitignore; // Gitignore handling
         for (const auto& [key, value] : req.metadata) {
+            if (key == app::services::kDirectoryTagsMetadataKey) {
+                serviceReq.directoryTags = app::services::decodeDirectoryTagsMetadata(value);
+                continue;
+            }
             serviceReq.metadata[key] = value;
         }
 

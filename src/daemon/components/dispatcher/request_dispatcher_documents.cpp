@@ -1721,6 +1721,9 @@ RequestDispatcher::handleAddDocumentRequest(const AddDocumentRequest& req) {
                 yams::config::SchemaValidationInput schemaInput;
                 schemaInput.metadata.reserve(req.metadata.size());
                 for (const auto& [key, value] : req.metadata) {
+                    if (key == app::services::kDirectoryTagsMetadataKey) {
+                        continue;
+                    }
                     schemaInput.metadata[key] = value;
                 }
                 schemaInput.tags = req.tags;
@@ -1817,6 +1820,9 @@ RequestDispatcher::handleAddDocumentRequest(const AddDocumentRequest& req) {
             serviceReq.disableAutoMime = req.disableAutoMime;
             serviceReq.tags = req.tags;
             for (const auto& [key, value] : req.metadata) {
+                if (key == app::services::kDirectoryTagsMetadataKey) {
+                    continue;
+                }
                 serviceReq.metadata[key] = value;
             }
             serviceReq.collection = req.collection;
