@@ -118,7 +118,7 @@ Result<void> EmbeddingService::initialize() {
     const std::size_t capacity = TuneAdvisor::embedJobChannelCapacity();
     auto channel = InternalEventBus::instance().get_or_create_channel<InternalEventBus::EmbedJob>(
         "embed_jobs", capacity);
-    std::atomic_store_explicit(&embedChannel_, channel, std::memory_order_release);
+    embedChannel_.store(channel, std::memory_order_release);
 
     if (!channel) {
         return Error{ErrorCode::InvalidOperation,
@@ -160,7 +160,7 @@ void EmbeddingService::start() {
 
 void EmbeddingService::recordPhaseTiming(std::string_view phase,
                                          std::chrono::steady_clock::time_point start) {
-    auto sink = std::atomic_load_explicit(&phaseTimingSink_, std::memory_order_acquire);
+    auto sink = phaseTimingSink_.load(std::memory_order_acquire);
     if (!sink) {
         return;
     }
@@ -233,8 +233,7 @@ void EmbeddingService::shutdown() {
                     }
                     pendingJobs_.clear();
 
-                    auto channel =
-                        std::atomic_load_explicit(&embedChannel_, std::memory_order_acquire);
+                    auto channel = embedChannel_.load(std::memory_order_acquire);
                     InternalEventBus::EmbedJob queued;
                     while (channel && channel->try_pop(queued)) {
                         droppedDocs += queued.hashes.size();
@@ -287,7 +286,7 @@ void EmbeddingService::shutdown() {
         });
     }
 
-    const auto channel = std::atomic_load_explicit(&embedChannel_, std::memory_order_acquire);
+    const auto channel = embedChannel_.load(std::memory_order_acquire);
     const auto channelQueued = channel ? channel->size_approx() : 0;
     const auto pendingApprox = pendingApprox_.load(std::memory_order_relaxed);
     const auto inFlight = inFlight_.load(std::memory_order_relaxed);
@@ -360,7 +359,7 @@ bool EmbeddingService::semanticBackfillEligible(bool daemonIdle) const {
 
 std::size_t EmbeddingService::queuedJobs() const {
     YAMS_ZONE_SCOPED_N("Embedding::queuedJobs");
-    const auto chPtr = std::atomic_load_explicit(&embedChannel_, std::memory_order_acquire);
+    const auto chPtr = embedChannel_.load(std::memory_order_acquire);
     const std::size_t ch = chPtr ? chPtr->size_approx() : 0;
     const std::size_t pending = this->pendingApprox_.load(std::memory_order_relaxed);
     return ch + pending;
@@ -1133,7 +1132,7 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
         bool didWork = false;
         InternalEventBus::EmbedJob job;
 
-        auto channel = std::atomic_load_explicit(&embedChannel_, std::memory_order_acquire);
+        auto channel = embedChannel_.load(std::memory_order_acquire);
         const std::size_t channelBacklog = channel ? channel->size_approx() : 0;
         bool hasWorkToInspect = !this->pendingJobs_.empty() || channelBacklog > 0;
         if (!hasWorkToInspect) {

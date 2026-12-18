@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <yams/core/cpp23_features.hpp>
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -68,12 +70,10 @@ public:
     /**
      * @brief Access the current RepairService shared_ptr (may be null).
      */
-    std::shared_ptr<RepairService> get() const {
-        return std::atomic_load_explicit(&service_, std::memory_order_acquire);
-    }
+    std::shared_ptr<RepairService> get() const { return service_.load(std::memory_order_acquire); }
 
 private:
-    std::shared_ptr<RepairService> service_;
+    yams::features::AtomicSharedPtr<RepairService> service_;
     mutable std::mutex mutex_;
 };
 

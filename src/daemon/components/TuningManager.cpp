@@ -1387,7 +1387,6 @@ void TuningManager::publishMetricsAndRunMaintenance(ResourceGovernor& governor,
                                                     std::size_t writerBudget) {
     const std::uint64_t activeConns = metrics.activeConns;
     const std::uint64_t activeNonHealthRequests = metrics.activeNonHealthRequests;
-    const std::uint64_t muxQueuedBytes = metrics.muxQueuedBytes;
     const bool daemonIdle = metrics.daemonIdle;
 
     // Expose pool sizes and writer budget to FSM metrics for downstream visibility
@@ -1402,7 +1401,7 @@ void TuningManager::publishMetricsAndRunMaintenance(ResourceGovernor& governor,
         TracyPlot("pool.io.size", static_cast<double>(ioStats.current_size));
         TracyPlot("writer.budget.bytes", static_cast<double>(writerBudget));
         TracyPlot("active.conns", static_cast<double>(activeConns));
-        TracyPlot("mux.queued.bytes", static_cast<double>(muxQueuedBytes));
+        TracyPlot("mux.queued.bytes", static_cast<double>(metrics.muxQueuedBytes));
 #endif
     } catch (const std::exception& e) {
         logIgnoredTuningException("FSM metrics publish failed", e);

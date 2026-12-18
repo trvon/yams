@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <yams/core/cpp23_features.hpp>
+
 #include "../../core/types.h"
 #include "IComponent.h"
 
@@ -80,7 +82,7 @@ public:
 
     // Accessors
     std::shared_ptr<metadata::Database> getDatabase() const {
-        return std::atomic_load_explicit(&database_, std::memory_order_acquire);
+        return database_.load(std::memory_order_acquire);
     }
     std::shared_ptr<metadata::ConnectionPool> getConnectionPool() const {
         std::lock_guard<std::mutex> lk(poolMutex_);
@@ -91,10 +93,10 @@ public:
         return readConnectionPool_;
     }
     std::shared_ptr<metadata::MetadataRepository> getMetadataRepo() const {
-        return std::atomic_load_explicit(&metadataRepo_, std::memory_order_acquire);
+        return metadataRepo_.load(std::memory_order_acquire);
     }
     std::shared_ptr<metadata::KnowledgeGraphStore> getKgStore() const {
-        return std::atomic_load_explicit(&kgStore_, std::memory_order_acquire);
+        return kgStore_.load(std::memory_order_acquire);
     }
 
     /**
@@ -103,11 +105,11 @@ public:
      * shared write pool (outside initializeRepositories/initializePools).
      */
     void setKgStore(std::shared_ptr<metadata::KnowledgeGraphStore> store) {
-        std::atomic_store_explicit(&kgStore_, std::move(store), std::memory_order_release);
+        kgStore_.store(std::move(store), std::memory_order_release);
     }
 
     void setMetadataRepo(std::shared_ptr<metadata::MetadataRepository> repo) {
-        std::atomic_store_explicit(&metadataRepo_, std::move(repo), std::memory_order_release);
+        metadataRepo_.store(std::move(repo), std::memory_order_release);
     }
 
     /**
@@ -119,7 +121,7 @@ public:
      * constructed.
      */
     void setDatabase(std::shared_ptr<metadata::Database> database) {
-        std::atomic_store_explicit(&database_, std::move(database), std::memory_order_release);
+        database_.store(std::move(database), std::memory_order_release);
     }
 
     /** Allow clean shutdown to publish a reusable startup-integrity stamp. */
@@ -131,14 +133,14 @@ public:
      * @brief Store the content store shared_ptr (atomic release).
      */
     void setContentStore(std::shared_ptr<api::IContentStore> store) {
-        std::atomic_store_explicit(&contentStore_, std::move(store), std::memory_order_release);
+        contentStore_.store(std::move(store), std::memory_order_release);
     }
 
     /**
      * @brief Load the content store shared_ptr (atomic acquire).
      */
     std::shared_ptr<api::IContentStore> getContentStore() const {
-        return std::atomic_load_explicit(&contentStore_, std::memory_order_acquire);
+        return contentStore_.load(std::memory_order_acquire);
     }
 
     /**
@@ -202,14 +204,14 @@ public:
 private:
     Dependencies deps_;
 
-    std::shared_ptr<metadata::Database> database_;
+    yams::features::AtomicSharedPtr<metadata::Database> database_;
     mutable std::mutex poolMutex_;
     std::shared_ptr<metadata::ConnectionPool> connectionPool_;
     std::shared_ptr<metadata::ConnectionPool> readConnectionPool_;
-    std::shared_ptr<metadata::MetadataRepository> metadataRepo_;
-    std::shared_ptr<metadata::KnowledgeGraphStore> kgStore_;
+    yams::features::AtomicSharedPtr<metadata::MetadataRepository> metadataRepo_;
+    yams::features::AtomicSharedPtr<metadata::KnowledgeGraphStore> kgStore_;
 
-    std::shared_ptr<api::IContentStore> contentStore_;
+    yams::features::AtomicSharedPtr<api::IContentStore> contentStore_;
     mutable std::mutex contentStoreErrorMutex_;
     std::string contentStoreError_;
 

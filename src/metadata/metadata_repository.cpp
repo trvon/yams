@@ -469,7 +469,7 @@ Result<std::vector<DocumentInfo>> MetadataRepository::queryDocumentsBySpec(
 std::optional<DocumentInfo>
 MetadataRepository::lookupPathCache(const std::string& normalizedPath) const {
     YAMS_ZONE_SCOPED_N("MetadataRepo::lookupPathCache");
-    auto snap = std::atomic_load_explicit(&pathCacheSnapshot_, std::memory_order_acquire);
+    auto snap = pathCacheSnapshot_.load(std::memory_order_acquire);
     if (!snap)
         return std::nullopt;
     if (auto it = snap->data.find(normalizedPath); it != snap->data.end()) {
@@ -556,7 +556,7 @@ void MetadataRepository::flushPathCacheBuffer() const {
 
     ensurePathHitRingInitialized();
 
-    auto old = std::atomic_load_explicit(&pathCacheSnapshot_, std::memory_order_acquire);
+    auto old = pathCacheSnapshot_.load(std::memory_order_acquire);
     auto updated = std::make_shared<PathCacheSnapshot>(*old);
 
     const auto endSeq = hitSeq_.load(std::memory_order_relaxed);
@@ -615,13 +615,12 @@ void MetadataRepository::flushPathCacheBuffer() const {
     updated->timestamp = std::chrono::steady_clock::now();
     if (!batch.empty())
         updated->buildSeq = lastSeq;
-    std::atomic_store_explicit(&pathCacheSnapshot_, std::move(updated), std::memory_order_release);
+    pathCacheSnapshot_.store(std::move(updated), std::memory_order_release);
 }
 
 void MetadataRepository::invalidateQueryCache() const {
     std::lock_guard<std::mutex> lock(queryCacheMutex_);
-    std::atomic_store_explicit(&queryCacheSnapshot_, std::make_shared<QueryCacheMap>(),
-                               std::memory_order_release);
+    queryCacheSnapshot_.store(std::make_shared<QueryCacheMap>(), std::memory_order_release);
 }
 
 std::optional<std::vector<int64_t>> MetadataRepository::getCachedFtsIndexedIds() const {
@@ -734,7 +733,7 @@ std::size_t MetadataRepository::releaseIdleMemory() {
 void MetadataRepository::updateQueryCache(const std::string& key,
                                           const SearchResults& results) const {
     std::lock_guard<std::mutex> lock(queryCacheMutex_);
-    auto snapshot = std::atomic_load_explicit(&queryCacheSnapshot_, std::memory_order_acquire);
+    auto snapshot = queryCacheSnapshot_.load(std::memory_order_acquire);
     if (!snapshot) {
         snapshot = std::make_shared<QueryCacheMap>();
     }
@@ -758,7 +757,7 @@ void MetadataRepository::updateQueryCache(const std::string& key,
             updated->erase(victim);
         }
     }
-    std::atomic_store_explicit(&queryCacheSnapshot_, std::move(updated), std::memory_order_release);
+    queryCacheSnapshot_.store(std::move(updated), std::memory_order_release);
 }
 
 MetadataRepository::MetadataRepository(ConnectionPool& pool, ConnectionPool* readPool,
@@ -893,7 +892,7 @@ void MetadataRepository::shutdown() {
     symspellDb_.reset();
     symspellInitialized_.store(false, std::memory_order_release);
     treeDiffAppliedCallback_ = {};
-    kgStore_.reset();
+    kgStore_.store({}, std::memory_order_release);
 }
 
 std::string
@@ -3040,8 +3039,9 @@ Result<storage::CorpusStats> MetadataRepository::getCorpusStats() {
         input.ftsIndexedCount =
             static_cast<int64_t>(cachedIndexedCount_.load(std::memory_order_relaxed));
 
+        const auto kgStoreSnap = kgStore_.load(std::memory_order_acquire);
         const auto kgCounts =
-            kgStore_ ? kgStore_->getEntityCountSnapshot() : KGEntityCountSnapshot{};
+            kgStoreSnap ? kgStoreSnap->getEntityCountSnapshot() : KGEntityCountSnapshot{};
         input.symbolCount = kgCounts.totalCount;
         input.nativeSymbolCount = kgCounts.nativeSymbolCount;
         input.nerEntityCount = kgCounts.nerEntityCount;
@@ -3082,8 +3082,10 @@ Result<storage::CorpusStats> MetadataRepository::getCorpusStats() {
                 // When the cache is explicitly stale, refresh KG entity counters
                 // from the DB before merging — in-memory atomics may have drifted
                 // from direct DB writes (e.g., addDocEntities via WriteBatch).
-                if (isStale && kgStore_) {
-                    kgStore_->initializeEntityCountSnapshot();
+                if (isStale) {
+                    if (auto kgStoreSnap = kgStore_.load(std::memory_order_acquire)) {
+                        kgStoreSnap->initializeEntityCountSnapshot();
+                    }
                 }
                 auto merged = mergeOnlineOverlay(*cachedCorpusStats_);
                 if (isStale || !docCountUnchanged) {

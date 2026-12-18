@@ -125,8 +125,7 @@ private:
 
     PluginProcess& process_;      ///< Reference to managed process
     std::atomic<int> next_id_{1}; ///< Next request ID (thread-safe)
-    size_t read_pos_{0};          ///< Current position in stdout buffer
-    std::mutex mutex_;            ///< Protects read_pos_
+    std::mutex mutex_;            ///< Serializes request/response I/O
 };
 
 // Template implementation

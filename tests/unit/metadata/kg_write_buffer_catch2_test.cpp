@@ -387,7 +387,7 @@ TEST_CASE("KGWriteBuffer with flushOnDestruct=false does not flush or deadlock o
 
     auto batchResult = h.kgStore->beginWriteBatch();
     REQUIRE(batchResult);
-    auto& wb = *batchResult.value();
+    REQUIRE(batchResult.value() != nullptr);
 
     {
         KGWriteBufferConfig cfg;

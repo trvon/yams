@@ -358,26 +358,57 @@ Result<std::string> loadCloudflareApiTokenFromKeychain(std::string_view accountI
     }
 
     constexpr const char* kService = "ai.yams.r2.api_token";
-    UInt32 passwordLen = 0;
-    void* passwordData = nullptr;
-    OSStatus status = SecKeychainFindGenericPassword(
-        nullptr, static_cast<UInt32>(std::char_traits<char>::length(kService)), kService,
-        static_cast<UInt32>(accountId.size()), accountId.c_str(), &passwordLen, &passwordData,
-        nullptr);
+    CFStringRef serviceRef =
+        CFStringCreateWithCString(kCFAllocatorDefault, kService, kCFStringEncodingUTF8);
+    CFStringRef accountRef =
+        CFStringCreateWithCString(kCFAllocatorDefault, accountId.c_str(), kCFStringEncodingUTF8);
+    if (serviceRef == nullptr || accountRef == nullptr) {
+        if (serviceRef != nullptr)
+            CFRelease(serviceRef);
+        if (accountRef != nullptr)
+            CFRelease(accountRef);
+        return Error{ErrorCode::InternalError, "Failed to allocate CoreFoundation keychain keys"};
+    }
+
+    const void* keys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecReturnData,
+                          kSecMatchLimit};
+    const void* values[] = {kSecClassGenericPassword, serviceRef, accountRef, kCFBooleanTrue,
+                            kSecMatchLimitOne};
+    CFDictionaryRef query =
+        CFDictionaryCreate(kCFAllocatorDefault, keys, values, static_cast<CFIndex>(std::size(keys)),
+                           &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFRelease(serviceRef);
+    CFRelease(accountRef);
+    if (query == nullptr) {
+        return Error{ErrorCode::InternalError, "Failed to build keychain lookup query"};
+    }
+
+    CFTypeRef resultRef = nullptr;
+    const OSStatus status = SecItemCopyMatching(query, &resultRef);
+    CFRelease(query);
     if (status == errSecItemNotFound) {
+        if (resultRef != nullptr)
+            CFRelease(resultRef);
         return Error{ErrorCode::NotFound, "No keychain token found for account id " + accountId};
     }
     if (status != errSecSuccess) {
+        if (resultRef != nullptr)
+            CFRelease(resultRef);
         return Error{ErrorCode::PermissionDenied,
                      "Keychain lookup failed (status " + std::to_string(status) + ")"};
     }
 
     std::string token;
-    if (passwordData && passwordLen > 0) {
-        token.assign(static_cast<const char*>(passwordData), passwordLen);
+    if (resultRef != nullptr && CFGetTypeID(resultRef) == CFDataGetTypeID()) {
+        auto dataRef = static_cast<CFDataRef>(resultRef);
+        const auto len = CFDataGetLength(dataRef);
+        const auto* ptr = CFDataGetBytePtr(dataRef);
+        if (ptr != nullptr && len > 0) {
+            token.assign(reinterpret_cast<const char*>(ptr), static_cast<std::size_t>(len));
+        }
     }
-    if (passwordData) {
-        SecKeychainItemFreeContent(nullptr, passwordData);
+    if (resultRef != nullptr) {
+        CFRelease(resultRef);
     }
 
     token = trimCopy(token);
@@ -407,23 +438,67 @@ Result<void> storeCloudflareApiTokenInKeychain(std::string_view accountIdView,
     }
 
     constexpr const char* kService = "ai.yams.r2.api_token";
-    OSStatus status = SecKeychainAddGenericPassword(
-        nullptr, static_cast<UInt32>(std::char_traits<char>::length(kService)), kService,
-        static_cast<UInt32>(accountId.size()), accountId.c_str(),
-        static_cast<UInt32>(apiToken.size()), apiToken.data(), nullptr);
-    if (status == errSecDuplicateItem) {
-        SecKeychainItemRef itemRef = nullptr;
-        status = SecKeychainFindGenericPassword(
-            nullptr, static_cast<UInt32>(std::char_traits<char>::length(kService)), kService,
-            static_cast<UInt32>(accountId.size()), accountId.c_str(), nullptr, nullptr, &itemRef);
-        if (status != errSecSuccess || itemRef == nullptr) {
-            return Error{ErrorCode::PermissionDenied,
-                         "Keychain update lookup failed (status " + std::to_string(status) + ")"};
-        }
-        status = SecKeychainItemModifyAttributesAndData(
-            itemRef, nullptr, static_cast<UInt32>(apiToken.size()), apiToken.data());
-        CFRelease(itemRef);
+    CFStringRef serviceRef =
+        CFStringCreateWithCString(kCFAllocatorDefault, kService, kCFStringEncodingUTF8);
+    CFStringRef accountRef =
+        CFStringCreateWithCString(kCFAllocatorDefault, accountId.c_str(), kCFStringEncodingUTF8);
+    CFDataRef valueRef =
+        CFDataCreate(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(apiToken.data()),
+                     static_cast<CFIndex>(apiToken.size()));
+    if (serviceRef == nullptr || accountRef == nullptr || valueRef == nullptr) {
+        if (serviceRef != nullptr)
+            CFRelease(serviceRef);
+        if (accountRef != nullptr)
+            CFRelease(accountRef);
+        if (valueRef != nullptr)
+            CFRelease(valueRef);
+        return Error{ErrorCode::InternalError, "Failed to allocate CoreFoundation keychain data"};
     }
+
+    const void* addKeys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecValueData};
+    const void* addValues[] = {kSecClassGenericPassword, serviceRef, accountRef, valueRef};
+    CFDictionaryRef addDict = CFDictionaryCreate(
+        kCFAllocatorDefault, addKeys, addValues, static_cast<CFIndex>(std::size(addKeys)),
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (addDict == nullptr) {
+        CFRelease(serviceRef);
+        CFRelease(accountRef);
+        CFRelease(valueRef);
+        return Error{ErrorCode::InternalError, "Failed to build keychain add dictionary"};
+    }
+
+    OSStatus status = SecItemAdd(addDict, nullptr);
+    CFRelease(addDict);
+    if (status == errSecDuplicateItem) {
+        const void* matchKeys[] = {kSecClass, kSecAttrService, kSecAttrAccount};
+        const void* matchValues[] = {kSecClassGenericPassword, serviceRef, accountRef};
+        const void* updateKeys[] = {kSecValueData};
+        const void* updateValues[] = {valueRef};
+        CFDictionaryRef matchQuery = CFDictionaryCreate(
+            kCFAllocatorDefault, matchKeys, matchValues, static_cast<CFIndex>(std::size(matchKeys)),
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDictionaryRef updateAttrs =
+            CFDictionaryCreate(kCFAllocatorDefault, updateKeys, updateValues,
+                               static_cast<CFIndex>(std::size(updateKeys)),
+                               &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (matchQuery == nullptr || updateAttrs == nullptr) {
+            if (matchQuery != nullptr)
+                CFRelease(matchQuery);
+            if (updateAttrs != nullptr)
+                CFRelease(updateAttrs);
+            CFRelease(serviceRef);
+            CFRelease(accountRef);
+            CFRelease(valueRef);
+            return Error{ErrorCode::InternalError, "Failed to build keychain update query"};
+        }
+        status = SecItemUpdate(matchQuery, updateAttrs);
+        CFRelease(matchQuery);
+        CFRelease(updateAttrs);
+    }
+
+    CFRelease(serviceRef);
+    CFRelease(accountRef);
+    CFRelease(valueRef);
 
     if (status != errSecSuccess) {
         return Error{ErrorCode::PermissionDenied,

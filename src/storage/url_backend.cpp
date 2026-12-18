@@ -242,12 +242,12 @@ public:
     void backoff(int attempt) const {
         const int shift = std::clamp(attempt, 0, 30);
         const uint64_t multiplier = 1ULL << shift;
-        uint64_t delay = (config.baseRetryMs > 60000ULL / multiplier)
-                             ? 60000ULL
-                             : config.baseRetryMs * multiplier;
+        const uint64_t baseMs =
+            config.baseRetryMs > 0 ? static_cast<uint64_t>(config.baseRetryMs) : 0ULL;
+        uint64_t delay = (baseMs > 60000ULL / multiplier) ? 60000ULL : baseMs * multiplier;
         if (config.jitterMs > 0) {
             static thread_local std::mt19937 rng{std::random_device{}()};
-            std::uniform_int_distribution<uint64_t> dist(0, config.jitterMs);
+            std::uniform_int_distribution<uint64_t> dist(0, static_cast<uint64_t>(config.jitterMs));
             delay += dist(rng);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(delay));

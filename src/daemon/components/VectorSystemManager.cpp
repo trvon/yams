@@ -101,7 +101,7 @@ Result<void> VectorSystemManager::initialize() {
 }
 
 void VectorSystemManager::shutdown() {
-    auto existing = std::atomic_load_explicit(&vectorDatabase_, std::memory_order_acquire);
+    auto existing = vectorDatabase_.load(std::memory_order_acquire);
     if (existing) {
         spdlog::debug("[VectorSystemManager] Shutting down vector database");
         try {
@@ -111,8 +111,7 @@ void VectorSystemManager::shutdown() {
         } catch (...) {
             spdlog::debug("[VectorSystemManager] Vector database close failed: unknown exception");
         }
-        std::atomic_store_explicit(&vectorDatabase_, std::shared_ptr<vector::VectorDatabase>{},
-                                   std::memory_order_release);
+        vectorDatabase_.store({}, std::memory_order_release);
     }
 }
 
@@ -129,7 +128,7 @@ Result<bool> VectorSystemManager::initializeOnce(const std::filesystem::path& da
         return Result<bool>(false);
     }
 
-    auto existing = std::atomic_load_explicit(&vectorDatabase_, std::memory_order_acquire);
+    auto existing = vectorDatabase_.load(std::memory_order_acquire);
     if (existing) {
         spdlog::debug("[VectorInit] vectorDatabase_ already present; nothing to do");
         return Result<bool>(false);
@@ -523,7 +522,7 @@ Result<bool> VectorSystemManager::initializeOnce(const std::filesystem::path& da
         try {
             auto vdb = std::make_shared<vector::VectorDatabase>(cfg);
             if (vdb->initialize()) {
-                std::atomic_store_explicit(&vectorDatabase_, vdb, std::memory_order_release);
+                vectorDatabase_.store(vdb, std::memory_order_release);
 
                 // Initialize counter
                 try {
@@ -642,7 +641,7 @@ void VectorSystemManager::acknowledgeEmbeddingMigration() {
 }
 
 size_t VectorSystemManager::getEmbeddingDimension() const {
-    auto db = std::atomic_load_explicit(&vectorDatabase_, std::memory_order_acquire);
+    auto db = vectorDatabase_.load(std::memory_order_acquire);
     if (db) {
         return db->getConfig().embedding_dim;
     }
