@@ -2,11 +2,14 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <yams/api/content_store_builder.h>
 #include <yams/daemon/client/client_transport.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/client/global_io_context.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
 #include <yams/mcp/mcp_server.h>
+#include <yams/metadata/connection_pool.h>
+#include <yams/metadata/metadata_repository.h>
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/use_future.hpp>
@@ -2040,5 +2043,176 @@ TEST_CASE("MCP transport: oversized responses trim cleanly with truncated marker
         auto parsedNullUntouched = json::parse(trimmedNullUntouched.serialized);
         CHECK_FALSE(parsedNullUntouched.contains("error"));
         CHECK(parsedNullUntouched["result"].value("truncated", false));
+    }
+}
+
+TEST_CASE("MCPServer initializes local services lazily and enforces restore safety",
+          "[mcp][handlers][restore][security]") {
+    const auto tempRoot =
+        std::filesystem::temp_directory_path() /
+        ("yams_mcp_restore_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto dataDir = tempRoot / "data";
+    const auto outDir = tempRoot / "out";
+    std::filesystem::create_directories(dataDir);
+
+    struct Cleanup {
+        std::filesystem::path root;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    } cleanup{tempRoot};
+
+    // Seed a real local content store + metadata DB in dataDir.
+    {
+        auto storeRes = api::ContentStoreBuilder()
+                            .withStoragePath(dataDir)
+                            .withChunkSize(65536)
+                            .withCompression(false)
+                            .withDeduplication(true)
+                            .build();
+        REQUIRE(storeRes.has_value());
+        auto store = std::move(storeRes).value();
+
+        metadata::ConnectionPoolConfig poolCfg{};
+        poolCfg.minConnections = 1;
+        poolCfg.maxConnections = 2;
+        metadata::ConnectionPool pool((dataDir / "yams.db").string(), poolCfg);
+        REQUIRE(pool.initialize().has_value());
+        metadata::MetadataRepository repo(pool);
+
+        auto addDoc = [&](const std::string& name, const std::string& path,
+                          const std::string& collection) {
+            const std::string payload = "hello-mcp-restore:" + name;
+            auto putRes = store->storeBytes(std::span<const std::byte>(
+                reinterpret_cast<const std::byte*>(payload.data()), payload.size()));
+            REQUIRE(putRes.has_value());
+
+            metadata::DocumentInfo doc;
+            doc.fileName = name;
+            doc.filePath = path;
+            doc.fileExtension = ".md";
+            doc.sha256Hash = putRes.value().contentHash;
+            doc.mimeType = "text/markdown";
+            doc.fileSize = static_cast<int64_t>(payload.size());
+            auto idRes = repo.insertDocument(doc);
+            REQUIRE(idRes.has_value());
+            REQUIRE(
+                repo.setMetadata(idRes.value(), "collection", metadata::MetadataValue(collection))
+                    .has_value());
+        };
+
+        addDoc("notes.md", "/abs/dir/notes.md", "docs");
+        addDoc("notes_md", "/abs/dir/notes_md", "docs");
+        addDoc("foo[1].txt", "foo[1].txt", "brackets");
+        addDoc("../../evil.txt", "../../evil.txt", "evil");
+    }
+
+    MCPServer server(std::make_unique<NullMcpTransport>());
+    server.testSetDaemonClientDataDir(dataDir);
+
+    auto runRestore = [&](const MCPRestoreCollectionRequest& req) {
+        auto fut = boost::asio::co_spawn(
+            yams::daemon::GlobalIOContext::global_executor(),
+            [&server, req]() -> boost::asio::awaitable<Result<MCPRestoreCollectionResponse>> {
+                co_return co_await server.testHandleRestoreCollection(req);
+            },
+            boost::asio::use_future);
+        REQUIRE(fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        return fut.get();
+    };
+
+    SECTION("yams://recent and yams://stats lazily initialize local services") {
+        auto recent = server.testReadResource("yams://recent");
+        REQUIRE(recent.contains("contents"));
+        const std::string recentText = recent["contents"][0]["text"].get<std::string>();
+        CHECK(recentText.find("not initialized") == std::string::npos);
+        CHECK(recentText.find("notes.md") != std::string::npos);
+
+        auto stats = server.testReadResource("yams://stats");
+        REQUIRE(stats.contains("contents"));
+        const std::string statsText = stats["contents"][0]["text"].get<std::string>();
+        CHECK(statsText.find("not initialized") == std::string::npos);
+        CHECK(statsText.find("totalObjects") != std::string::npos);
+    }
+
+    SECTION("restore strips leading slash from {path}, escapes globs, and writes inside outDir") {
+        MCPRestoreCollectionRequest req;
+        req.collection = "docs";
+        req.outputDirectory = outDir.string();
+        req.layoutTemplate = "{path}";
+        req.includePatterns = {"*.md"};
+        req.createDirs = true;
+        req.overwrite = true;
+
+        auto res = runRestore(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().filesRestored == 1);
+        const auto expectedPath = outDir / "abs" / "dir" / "notes.md";
+        CHECK(std::filesystem::exists(expectedPath));
+        CHECK_FALSE(std::filesystem::exists(outDir / "abs" / "dir" / "notes_md"));
+    }
+
+    SECTION("wildcard patterns with regex metacharacters do not throw or over-match") {
+        MCPRestoreCollectionRequest req;
+        req.collection = "brackets";
+        req.outputDirectory = outDir.string();
+        req.layoutTemplate = "{name}";
+        req.includePatterns = {"foo[1].txt"};
+        req.createDirs = true;
+
+        auto res = runRestore(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().filesRestored == 1);
+        CHECK(std::filesystem::exists(outDir / "foo[1].txt"));
+    }
+
+    SECTION("path traversal via layoutTemplate or doc filename is rejected") {
+        std::filesystem::create_directories(outDir);
+
+        MCPRestoreCollectionRequest tplReq;
+        tplReq.collection = "docs";
+        tplReq.outputDirectory = outDir.string();
+        tplReq.layoutTemplate = "../../escape/{name}";
+        tplReq.createDirs = true;
+        auto tplRes = runRestore(tplReq);
+        REQUIRE_FALSE(tplRes.has_value());
+        CHECK(tplRes.error().code == ErrorCode::InvalidArgument);
+
+        MCPRestoreCollectionRequest docReq;
+        docReq.collection = "evil";
+        docReq.outputDirectory = outDir.string();
+        docReq.layoutTemplate = "{name}";
+        docReq.createDirs = true;
+        auto docRes = runRestore(docReq);
+        REQUIRE_FALSE(docRes.has_value());
+        CHECK(docRes.error().code == ErrorCode::InvalidArgument);
+        CHECK_FALSE(std::filesystem::exists(tempRoot / "evil.txt"));
+    }
+
+    SECTION("create_dirs=false fails cleanly when output or nested parent directory is missing") {
+        const auto missingOut = tempRoot / "does_not_exist";
+        MCPRestoreCollectionRequest req;
+        req.collection = "docs";
+        req.outputDirectory = missingOut.string();
+        req.layoutTemplate = "{name}";
+        req.createDirs = false;
+        auto res = runRestore(req);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::NotFound);
+        CHECK_FALSE(std::filesystem::exists(missingOut));
+
+        std::filesystem::create_directories(outDir);
+        MCPRestoreCollectionRequest nestedReq;
+        nestedReq.collection = "docs";
+        nestedReq.outputDirectory = outDir.string();
+        nestedReq.layoutTemplate = "nested/sub/{name}";
+        nestedReq.includePatterns = {"notes.md"};
+        nestedReq.createDirs = false;
+        auto nestedRes = runRestore(nestedReq);
+        REQUIRE_FALSE(nestedRes.has_value());
+        CHECK(nestedRes.error().code == ErrorCode::NotFound);
+        CHECK_FALSE(std::filesystem::exists(outDir / "nested"));
     }
 }

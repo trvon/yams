@@ -355,6 +355,12 @@ public:
         daemon_client_config_.dataDir = p;
         daemon_client_shared_.reset();
         daemon_client_ = nullptr;
+        std::lock_guard<std::mutex> lock(localServicesMutex_);
+        documentService_.reset();
+        appContext_ = app::services::AppContext{};
+        metadataRepo_.reset();
+        store_.reset();
+        localMetaPool_.reset();
     }
     void testSetSuggestContextOverrides(std::vector<SuggestContextOverride> overrides) {
         testSuggestContextOverrides_ = std::move(overrides);
@@ -412,6 +418,11 @@ public:
     testHandleSemanticDedupe(const MCPSemanticDedupeRequest& req) {
         return handleSemanticDedupe(req);
     }
+    boost::asio::awaitable<Result<MCPRestoreCollectionResponse>>
+    testHandleRestoreCollection(const MCPRestoreCollectionRequest& req) {
+        return handleRestoreCollection(req);
+    }
+    json testReadResource(const std::string& uri) { return readResource(uri); }
 
     void testSetEnsureDaemonClientHook(
         std::function<Result<void>(const yams::daemon::ClientConfig&)> hook) {
@@ -519,7 +530,12 @@ private:
     json describeAllOps() const;
 
 #if !defined(YAMS_WASI)
+    // Lazily initialize local store_/metadataRepo_/appContext_ from resolved dataDir on first
+    // local-service call (restore, session pin/unpin, batch update, yams://recent, yams://stats).
+    bool ensureLocalServicesInitialized();
+
     // Core services
+    std::mutex localServicesMutex_;
     std::shared_ptr<api::IContentStore> store_;
     std::shared_ptr<metadata::MetadataRepository> metadataRepo_;
     std::shared_ptr<search::SearchEngine> searchEngine_;
