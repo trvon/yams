@@ -644,16 +644,6 @@ Matrix centroidScores(const Matrix& queries, const Matrix& centroids) {
     return scoreMaxOver(queries, centroids, centroids, noExtras, 0);
 }
 
-Matrix selectRows(const Matrix& source, std::size_t parity) {
-    Matrix out;
-    out.dim = source.dim;
-    for (std::size_t r = parity; r < source.rows; r += 2) {
-        out.data.insert(out.data.end(), source.row(r), source.row(r) + source.dim);
-        ++out.rows;
-    }
-    return out;
-}
-
 // Every fifth training query is held out for model selection.
 bool isHoldout(std::size_t index) {
     return index % 5 == 4;

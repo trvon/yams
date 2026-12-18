@@ -4931,7 +4931,7 @@ RepairServiceHost::~RepairServiceHost() {
 void RepairServiceHost::start(Config cfg, StateComponent* state,
                               std::function<std::size_t()> activeConn, RepairServiceContext ctx) {
     std::lock_guard<std::mutex> lk(mutex_);
-    if (std::atomic_load_explicit(&service_, std::memory_order_acquire)) {
+    if (service_.load(std::memory_order_acquire)) {
         spdlog::debug("[RepairServiceHost] already started");
         return;
     }
@@ -4948,7 +4948,7 @@ void RepairServiceHost::start(Config cfg, StateComponent* state,
     rcfg.pathTreeRepairInterval = cfg.pathTreeRepairInterval;
     rcfg.pathTreeRepairBatch = cfg.pathTreeRepairBatch;
     auto rs = std::make_shared<RepairService>(std::move(ctx), state, std::move(activeConn), rcfg);
-    std::atomic_store_explicit(&service_, rs, std::memory_order_release);
+    service_.store(rs, std::memory_order_release);
     rs->start();
     spdlog::info("[RepairServiceHost] RepairService started");
 }
@@ -4957,12 +4957,11 @@ void RepairServiceHost::stop() {
     std::shared_ptr<RepairService> rs;
     {
         std::lock_guard<std::mutex> lk(mutex_);
-        rs = std::atomic_load_explicit(&service_, std::memory_order_acquire);
+        rs = service_.load(std::memory_order_acquire);
         if (!rs) {
             return;
         }
-        std::atomic_store_explicit(&service_, std::shared_ptr<RepairService>{},
-                                   std::memory_order_release);
+        service_.store({}, std::memory_order_release);
     }
     rs->stop();
     spdlog::info("[RepairServiceHost] RepairService stopped");

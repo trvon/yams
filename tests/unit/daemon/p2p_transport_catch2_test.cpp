@@ -95,11 +95,21 @@ TEST_CASE("P2P TLS certificate binds matching subject and issuer to the node",
     const auto* issuer = X509_get_issuer_name(certificate.get());
     REQUIRE(subject != nullptr);
     REQUIRE(issuer != nullptr);
-    std::array<char, 256> commonName{};
-    const auto length = X509_NAME_get_text_by_NID(subject, NID_commonName, commonName.data(),
-                                                  static_cast<int>(commonName.size()));
+    const int cnIndex = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
+    REQUIRE(cnIndex >= 0);
+    CHECK(X509_NAME_get_index_by_NID(subject, NID_commonName, cnIndex) < 0);
+    const X509_NAME_ENTRY* cnEntry = X509_NAME_get_entry(subject, cnIndex);
+    REQUIRE(cnEntry != nullptr);
+    const ASN1_STRING* cnData = X509_NAME_ENTRY_get_data(cnEntry);
+    REQUIRE(cnData != nullptr);
+    unsigned char* cnUtf8 = nullptr;
+    const int length = ASN1_STRING_to_UTF8(&cnUtf8, cnData);
     REQUIRE(length > 0);
-    CHECK(std::string(commonName.data(), static_cast<std::size_t>(length)) == "certificate-node");
+    REQUIRE(cnUtf8 != nullptr);
+    const std::string commonName(reinterpret_cast<const char*>(cnUtf8),
+                                 static_cast<std::size_t>(length));
+    OPENSSL_free(cnUtf8);
+    CHECK(commonName == "certificate-node");
     CHECK(X509_NAME_cmp(subject, issuer) == 0);
     const auto publicKey = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>(
         X509_get_pubkey(certificate.get()), EVP_PKEY_free);

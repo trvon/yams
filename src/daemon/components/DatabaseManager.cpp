@@ -107,10 +107,8 @@ void DatabaseManager::shutdown() {
         deps_.state->readiness.metadataRepoReady.store(false, std::memory_order_release);
     }
 
-    std::atomic_store_explicit(&kgStore_, std::shared_ptr<metadata::KnowledgeGraphStore>{},
-                               std::memory_order_release);
-    auto metadataRepo = std::atomic_exchange_explicit(
-        &metadataRepo_, std::shared_ptr<metadata::MetadataRepository>{}, std::memory_order_acq_rel);
+    kgStore_.store({}, std::memory_order_release);
+    auto metadataRepo = metadataRepo_.exchange({}, std::memory_order_acq_rel);
     if (metadataRepo) {
         try {
             metadataRepo->shutdown();
@@ -170,8 +168,7 @@ void DatabaseManager::shutdown() {
     std::string dbPath;
     bool checkpointCompleted = false;
     bool quarantineMalformedSidecars = false;
-    auto database = std::atomic_exchange_explicit(&database_, std::shared_ptr<metadata::Database>{},
-                                                  std::memory_order_acq_rel);
+    auto database = database_.exchange({}, std::memory_order_acq_rel);
     if (database && database->isOpen()) {
         dbPath = database->path();
         auto checkpointResult = database->execute("PRAGMA wal_checkpoint(TRUNCATE)");
@@ -293,7 +290,7 @@ std::size_t DatabaseManager::interruptActiveConnectionsForShutdown() {
 }
 
 bool DatabaseManager::initializePools(const std::filesystem::path& dbPath) {
-    auto database = std::atomic_load_explicit(&database_, std::memory_order_acquire);
+    auto database = database_.load(std::memory_order_acquire);
     if (!database) {
         spdlog::warn("[DatabaseManager] Cannot init pools: database not open");
         return false;
@@ -410,8 +407,7 @@ bool DatabaseManager::initializePools(const std::filesystem::path& dbPath) {
             auto metadataRepo =
                 std::make_shared<metadata::MetadataRepository>(*writePool, readPoolSnap.get());
             metadataRepo->initializeCounters();
-            std::atomic_store_explicit(&metadataRepo_, std::move(metadataRepo),
-                                       std::memory_order_release);
+            metadataRepo_.store(std::move(metadataRepo), std::memory_order_release);
             if (deps_.state) {
                 deps_.state->readiness.metadataRepoReady = true;
             }

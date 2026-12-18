@@ -205,13 +205,13 @@ using yams::Result;
 namespace search = yams::search;
 
 ServiceManager::PluginStatusSnapshot ServiceManager::getPluginStatusSnapshot() const {
-    auto snap = std::atomic_load_explicit(&pluginStatusSnapshot_, std::memory_order_acquire);
+    auto snap = pluginStatusSnapshot_.load(std::memory_order_acquire);
     return snap ? *snap : PluginStatusSnapshot{};
 }
 
 std::shared_ptr<const ServiceManager::PluginStatusSnapshot>
 ServiceManager::getPluginStatusSnapshotPtr() const {
-    return std::atomic_load_explicit(&pluginStatusSnapshot_, std::memory_order_acquire);
+    return pluginStatusSnapshot_.load(std::memory_order_acquire);
 }
 
 void ServiceManager::refreshPluginStatusSnapshot() {
@@ -285,8 +285,7 @@ void ServiceManager::refreshPluginStatusSnapshot() {
         spdlog::debug("Failed to refresh plugin status snapshot: unknown error");
     }
     auto shared = std::make_shared<PluginStatusSnapshot>(std::move(snapshot));
-    std::atomic_store_explicit(&pluginStatusSnapshot_, std::move(shared),
-                               std::memory_order_release);
+    pluginStatusSnapshot_.store(std::move(shared), std::memory_order_release);
 }
 
 ServiceManager::ServiceManager(const DaemonConfig& config, StateComponent& state,
@@ -295,7 +294,7 @@ ServiceManager::ServiceManager(const DaemonConfig& config, StateComponent& state
       embeddingLifecycle_(EmbeddingLifecycleManager::Dependencies{
           [this]() { return loadModelProvider(); },
           [this]() -> std::shared_ptr<EmbeddingService> {
-              return std::atomic_load_explicit(&embeddingService_, std::memory_order_acquire);
+              return embeddingService_.load(std::memory_order_acquire);
           },
           &config_, &resolvedDataDir_, [this]() { return getResolvedEmbeddingConfig(); }}),
       topologyManager_(TopologyManager::Dependencies{
@@ -914,8 +913,7 @@ ServiceManager::initializeImpl(const std::function<void()>& beforePoolConfigure)
     // Wire immutable embedding identity and adaptive tuner state before publishing the snapshot.
     searchEngineManager_.setEmbeddingBackend(resolvedEmbeddingConfig->backend);
     searchEngineManager_.setTunerStatePath(resolvedDataDir_ / "tuner_state.json");
-    std::atomic_store_explicit(&embeddingConfig_, std::move(resolvedEmbeddingConfig),
-                               std::memory_order_release);
+    embeddingConfig_.store(std::move(resolvedEmbeddingConfig), std::memory_order_release);
 
     // File type detector init skipped to reduce compile-time deps; non-fatal fallback remains.
 
@@ -1207,8 +1205,7 @@ void ServiceManager::quiesceServicesBeforeWorkerShutdown(
     }
 
     spdlog::info("[ServiceManager] Phase 3.6.5: Quiescing post-ingest queue");
-    auto postIngestHold = std::atomic_exchange_explicit(
-        &postIngest_, std::shared_ptr<PostIngestQueue>{}, std::memory_order_acq_rel);
+    auto postIngestHold = postIngest_.exchange({}, std::memory_order_acq_rel);
     if (postIngestHold) {
         try {
             if (pluginManager_) {
@@ -1230,8 +1227,7 @@ void ServiceManager::quiesceServicesBeforeWorkerShutdown(
     }
 
     spdlog::info("[ServiceManager] Phase 3.7: Quiescing embedding service");
-    auto embeddingService =
-        std::atomic_load_explicit(&embeddingService_, std::memory_order_acquire);
+    auto embeddingService = embeddingService_.load(std::memory_order_acquire);
     if (embeddingService) {
         try {
             embeddingService->shutdown();
@@ -1273,9 +1269,7 @@ void ServiceManager::quiesceServicesBeforeWorkerShutdown(
         writeCoordinator_->shutdown();
         writeCoordinator_.reset();
     }
-    auto metadataInsertWriter = std::atomic_exchange_explicit(
-        &metadataInsertWriter_, std::shared_ptr<metadata::MetadataInsertWriter>{},
-        std::memory_order_acq_rel);
+    auto metadataInsertWriter = metadataInsertWriter_.exchange({}, std::memory_order_acq_rel);
     if (metadataInsertWriter) {
         metadataInsertWriter->shutdown();
     }
@@ -1485,8 +1479,7 @@ void ServiceManager::shutdownRuntimeServices() {
     }
 
     spdlog::info("[ServiceManager] Phase 6.3: Resetting post-ingest queue");
-    auto postIngestHold = std::atomic_exchange_explicit(
-        &postIngest_, std::shared_ptr<PostIngestQueue>{}, std::memory_order_acq_rel);
+    auto postIngestHold = postIngest_.exchange({}, std::memory_order_acq_rel);
     if (postIngestHold) {
         if (pluginManager_) {
             pluginManager_->setPostIngestQueue(nullptr);
@@ -1499,8 +1492,7 @@ void ServiceManager::shutdownRuntimeServices() {
     }
 
     spdlog::info("[ServiceManager] Phase 6.3.5: Resetting embedding service");
-    auto embeddingServiceHold = std::atomic_exchange_explicit(
-        &embeddingService_, std::shared_ptr<EmbeddingService>{}, std::memory_order_acq_rel);
+    auto embeddingServiceHold = embeddingService_.exchange({}, std::memory_order_acq_rel);
     if (embeddingServiceHold) {
         embeddingServiceHold.reset();
         spdlog::info("[ServiceManager] Phase 6.3.5: Embedding service reset complete");
@@ -1541,8 +1533,7 @@ void ServiceManager::releaseDatabaseBackedState() {
             databaseManager_.reset();
             spdlog::info("[ServiceManager] Phase 6.9.5: DatabaseManager reset");
         }
-        std::atomic_store_explicit(&database_, std::shared_ptr<metadata::Database>{},
-                                   std::memory_order_release);
+        database_.store({}, std::memory_order_release);
     } catch (...) {
         spdlog::warn("[ServiceManager] Phase 6.9.5: Exception resetting DatabaseManager");
     }
@@ -1933,7 +1924,7 @@ bool ServiceManager::finalizeDatabaseStartup(const std::filesystem::path& dbPath
 
     // Publish only after open, integrity checks, and migrations complete. Readers therefore
     // never observe a Database while its externally visible path/state is still mutating.
-    std::atomic_store_explicit(&database_, database, std::memory_order_release);
+    database_.store(database, std::memory_order_release);
     databaseManager_->setDatabase(database);
     databaseManager_->setIntegrityStampEligible(
         databaseIntegrityStampEligible_.load(std::memory_order_acquire));
@@ -2357,7 +2348,7 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
                 spdlog::debug("[ServiceManager] post-ingest tuning apply failed");
             }
 
-            std::atomic_store_explicit(&postIngest_, newPostIngest, std::memory_order_release);
+            postIngest_.store(newPostIngest, std::memory_order_release);
         }
         spdlog::info("Post-ingest queue initialized (capacity={})", qcap);
 
@@ -2368,7 +2359,7 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
 
         // Wire PostIngestQueue drain to SearchEngineManager FSM
         {
-            auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+            auto piq = postIngest_.load(std::memory_order_acquire);
             if (piq) {
                 piq->setDrainCallback([this]() {
                     const bool disableDrainTopologyRebuild = []() {
@@ -2488,22 +2479,18 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
                         }
                     });
                 embeddingService->start();
-                std::atomic_store_explicit(&embeddingService_, std::move(embeddingService),
-                                           std::memory_order_release);
+                embeddingService_.store(std::move(embeddingService), std::memory_order_release);
                 spdlog::info("EmbeddingService initialized");
             } else {
                 spdlog::warn("EmbeddingService initialization failed: {}", initRes.error().message);
-                std::atomic_store_explicit(&embeddingService_, std::shared_ptr<EmbeddingService>{},
-                                           std::memory_order_release);
+                embeddingService_.store({}, std::memory_order_release);
             }
         } catch (const std::exception& e) {
             spdlog::warn("EmbeddingService init failed: {}", e.what());
-            std::atomic_store_explicit(&embeddingService_, std::shared_ptr<EmbeddingService>{},
-                                       std::memory_order_release);
+            embeddingService_.store({}, std::memory_order_release);
         } catch (...) {
             spdlog::warn("EmbeddingService init failed (unknown)");
-            std::atomic_store_explicit(&embeddingService_, std::shared_ptr<EmbeddingService>{},
-                                       std::memory_order_release);
+            embeddingService_.store({}, std::memory_order_release);
         }
     }
     spdlog::info("[ServiceManager] Phase: EmbeddingService Initialized.");
@@ -2512,8 +2499,7 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
     // concurrent document inserts into batched transactions. Shared via AppContext so per-task
     // DocumentService instances reuse the one writer.
     if (auto metaRepo = getMetadataRepo()) {
-        std::atomic_store_explicit(
-            &metadataInsertWriter_,
+        metadataInsertWriter_.store(
             std::make_shared<metadata::MetadataInsertWriter>(std::move(metaRepo)),
             std::memory_order_release);
         spdlog::info("[ServiceManager] Phase: MetadataInsertWriter Initialized.");
@@ -2541,12 +2527,11 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
                 *workCoordinator_->getIOContext(), kgStore, getMetadataRepo(), wcConfig);
             writeCoordinator_->start();
 
-            auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+            auto piq = postIngest_.load(std::memory_order_acquire);
             if (piq) {
                 piq->setWriteCoordinator(writeCoordinator_.get());
             }
-            if (auto emb =
-                    std::atomic_load_explicit(&embeddingService_, std::memory_order_acquire)) {
+            if (auto emb = embeddingService_.load(std::memory_order_acquire)) {
                 emb->setWriteCoordinatorGetter([this]() { return writeCoordinator_.get(); });
             }
             spdlog::debug("[ServiceManager] WriteCoordinator started");
@@ -2618,7 +2603,7 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
                     std::lock_guard lock(contentExtractorsMutex_);
                     contentExtractors_ = refreshedExtractors;
                 }
-                auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+                auto piq = postIngest_.load(std::memory_order_acquire);
                 if (piq) {
                     if (!refreshedExtractors.empty()) {
                         piq->setExtractors(refreshedExtractors);
@@ -2670,7 +2655,7 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
     // This was deferred from PIQ construction so that plugin-based content extractors
     // (zyp, etc.) are available before the first document is processed.
     {
-        auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+        auto piq = postIngest_.load(std::memory_order_acquire);
         if (piq) {
             if (!piq->hasTitleExtractor()) {
                 if (auto titleExtractor = createEntityExtractionFunc(getEntityExtractors())) {
@@ -4142,8 +4127,7 @@ yams::app::services::AppContext ServiceManager::getAppContext() const {
     ctx.store = getContentStore(); // Thread-safe via atomic_load
     auto metadataRepo = getMetadataRepo();
     ctx.metadataRepo = metadataRepo;
-    ctx.metadataInsertWriter =
-        std::atomic_load_explicit(&metadataInsertWriter_, std::memory_order_acquire);
+    ctx.metadataInsertWriter = metadataInsertWriter_.load(std::memory_order_acquire);
     ctx.searchEngine = getSearchEngineSnapshot();
     ctx.vectorDatabase = getVectorDatabase();
     ctx.kgStore = getKgStore(); // PBI-043: tree diff KG integration
@@ -4357,7 +4341,7 @@ void ServiceManager::testing_setModelProviderDegraded(bool degraded, const std::
 }
 
 void ServiceManager::enqueuePostIngestTasks(std::vector<PostIngestQueue::Task> tasks) {
-    auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+    auto piq = postIngest_.load(std::memory_order_acquire);
     if (!piq || tasks.empty()) {
         return;
     }
@@ -4383,7 +4367,7 @@ void ServiceManager::enqueuePostIngestTasks(std::vector<PostIngestQueue::Task> t
 }
 
 void ServiceManager::enqueuePostIngest(const std::string& hash, const std::string& mime) {
-    auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+    auto piq = postIngest_.load(std::memory_order_acquire);
     if (!piq) {
         return;
     }
@@ -4399,7 +4383,7 @@ void ServiceManager::enqueuePostIngest(const std::string& hash, const std::strin
 
 void ServiceManager::enqueuePostIngestBatch(const std::vector<std::string>& hashes,
                                             const std::string& mime) {
-    auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+    auto piq = postIngest_.load(std::memory_order_acquire);
     if (!piq || hashes.empty()) {
         return;
     }
@@ -4434,7 +4418,7 @@ ServiceManager::rebuildTopologyArtifacts(const std::string& reason, bool dryRun,
 Result<std::size_t>
 ServiceManager::rebuildSemanticNeighborGraph(const std::string& reason,
                                              const std::string& requestedModel) {
-    auto embSvc = std::atomic_load_explicit(&embeddingService_, std::memory_order_acquire);
+    auto embSvc = embeddingService_.load(std::memory_order_acquire);
     if (!embSvc) {
         return Error{ErrorCode::InvalidState,
                      "rebuildSemanticNeighborGraph: embedding service unavailable"};
@@ -4483,11 +4467,10 @@ void ServiceManager::requestTopologyRebuild(const std::string& reason,
             self->topologyRebuildPending_.store(false, std::memory_order_release);
 
             const auto ingestMetrics = self->getIngestMetricsSnapshot();
-            auto piq = std::atomic_load_explicit(&self->postIngest_, std::memory_order_acquire);
+            auto piq = self->postIngest_.load(std::memory_order_acquire);
             const auto postQueued = piq ? piq->size() : 0U;
             const auto postInFlight = piq ? piq->totalInFlight() : 0U;
-            auto embeddingService =
-                std::atomic_load_explicit(&self->embeddingService_, std::memory_order_acquire);
+            auto embeddingService = self->embeddingService_.load(std::memory_order_acquire);
             const auto embedQueued = embeddingService ? embeddingService->queuedJobs() : 0U;
             const auto embedInFlight = embeddingService ? embeddingService->inFlightJobs() : 0U;
             auto* writeCoordinator = self->getWriteCoordinator();

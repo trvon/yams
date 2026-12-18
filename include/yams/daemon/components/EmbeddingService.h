@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yams/core/cpp23_features.hpp>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -109,7 +111,7 @@ public:
         return semanticUpdateErrors_.load(std::memory_order_relaxed);
     }
     void setPhaseTimingSink(std::shared_ptr<EmbeddingPhaseTimingSink> sink) {
-        std::atomic_store_explicit(&phaseTimingSink_, std::move(sink), std::memory_order_release);
+        phaseTimingSink_.store(std::move(sink), std::memory_order_release);
     }
 
     /// Called with the hashes of the documents a job committed vectors for (new or re-embedded),
@@ -222,7 +224,7 @@ private:
     std::size_t semanticBackfillIdleTicks_{0};
     static constexpr std::size_t kSemanticBackfillIdleTickThreshold{4};
     static constexpr std::size_t kSemanticBackfillBatchLimit{64};
-    std::shared_ptr<EmbeddingPhaseTimingSink> phaseTimingSink_;
+    yams::features::AtomicSharedPtr<EmbeddingPhaseTimingSink> phaseTimingSink_;
     struct SemanticCorpusEntry {
         std::string hash;
         std::string filePath;
@@ -240,7 +242,7 @@ private:
     mutable std::mutex semanticGraphPendingMutex_;
     std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>>
         semanticGraphPendingByModel_;
-    std::shared_ptr<SpscQueue<InternalEventBus::EmbedJob>> embedChannel_;
+    yams::features::AtomicSharedPtr<SpscQueue<InternalEventBus::EmbedJob>> embedChannel_;
     std::vector<InternalEventBus::EmbedJob> pendingJobs_;
 };
 

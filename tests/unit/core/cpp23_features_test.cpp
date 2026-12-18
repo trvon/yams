@@ -66,6 +66,11 @@ constexpr bool kStdLikely = true;
 #else
 constexpr bool kStdLikely = false;
 #endif
+#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
+constexpr bool kStdAtomicSharedPtr = true;
+#else
+constexpr bool kStdAtomicSharedPtr = false;
+#endif
 #if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
 constexpr bool kStdExpected = true;
 #else
@@ -122,6 +127,7 @@ TEST_CASE("Feature gates agree with compiler feature-test macros", "[core][cpp23
     STATIC_REQUIRE(FeatureInfo::has_ranges == kStdRanges);
     STATIC_REQUIRE(FeatureInfo::has_constexpr_algorithms == kStdConstexprAlgorithms);
     STATIC_REQUIRE(FeatureInfo::has_likely_unlikely == kStdLikely);
+    STATIC_REQUIRE(FeatureInfo::has_atomic_shared_ptr == kStdAtomicSharedPtr);
     STATIC_REQUIRE(FeatureInfo::has_expected == kStdExpected);
     STATIC_REQUIRE(FeatureInfo::has_string_contains == kStdStringContains);
     STATIC_REQUIRE(FeatureInfo::has_flat_map == kStdFlatMap);
@@ -173,6 +179,18 @@ TEST_CASE("Enabled gates expose a usable feature", "[core][cpp23]") {
         branch = 1;
     }
     CHECK(branch == 1);
+
+    AtomicSharedPtr<int> atomicPtr{std::make_shared<int>(10)};
+    auto loaded = atomicPtr.load(std::memory_order_acquire);
+    REQUIRE(loaded != nullptr);
+    CHECK(*loaded == 10);
+    auto prev = atomicPtr.exchange(std::make_shared<int>(20), std::memory_order_acq_rel);
+    REQUIRE(prev != nullptr);
+    CHECK(*prev == 10);
+    atomicPtr.store(std::make_shared<int>(30), std::memory_order_release);
+    auto updated = atomicPtr.load(std::memory_order_acquire);
+    REQUIRE(updated != nullptr);
+    CHECK(*updated == 30);
 #endif
 }
 

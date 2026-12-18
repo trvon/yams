@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yams/core/cpp23_features.hpp>
+
 #include <yams/core/types.h>
 #include <yams/daemon/components/IComponent.h>
 
@@ -98,13 +100,12 @@ public:
 
     // Accessors
     std::shared_ptr<vector::VectorDatabase> getVectorDatabase() const {
-        return std::atomic_load_explicit(&vectorDatabase_, std::memory_order_acquire);
+        return vectorDatabase_.load(std::memory_order_acquire);
     }
 
 #ifdef YAMS_TESTING
     void testingSetVectorDatabase(std::shared_ptr<vector::VectorDatabase> database) {
-        std::atomic_store_explicit(&vectorDatabase_, std::move(database),
-                                   std::memory_order_release);
+        vectorDatabase_.store(std::move(database), std::memory_order_release);
     }
 #endif
 
@@ -139,7 +140,7 @@ public:
 private:
     Dependencies deps_;
 
-    std::shared_ptr<vector::VectorDatabase> vectorDatabase_;
+    yams::features::AtomicSharedPtr<vector::VectorDatabase> vectorDatabase_;
 
     std::atomic<bool> migratedEmbeddingSpace_{false};
     std::filesystem::path migrationMarker_;

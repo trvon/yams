@@ -102,8 +102,7 @@ MetadataRepository::searchFullText(const std::string& query, int limit, int offs
             cacheKey.append(nlOrFallbackByDefault ? (computeTotalCount ? ":kw" : ":cand_or")
                                                   : (computeTotalCount ? ":fts" : ":cand"));
 
-            auto snapshot =
-                std::atomic_load_explicit(&queryCacheSnapshot_, std::memory_order_acquire);
+            auto snapshot = queryCacheSnapshot_.load(std::memory_order_acquire);
             if (snapshot) {
                 auto it = snapshot->find(cacheKey);
                 if (it != snapshot->end() && it->second.results) {
