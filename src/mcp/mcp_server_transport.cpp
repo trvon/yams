@@ -58,6 +58,7 @@
 #include <random>
 #include <regex>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -81,6 +82,581 @@ static nlohmann::json createLogNotification(const std::string& level, const std:
     // (level,data,logger) overload
     nlohmann::json params = {{"level", level}, {"data", nlohmann::json{{"message", message}}}};
     return {{"jsonrpc", "2.0"}, {"method", "notifications/message"}, {"params", params}};
+}
+
+namespace {
+
+constexpr std::string_view kTruncatedSuffix = "...[truncated]";
+
+std::size_t jsonEscapedCharBytes(unsigned char c) noexcept {
+    switch (c) {
+        case '"':
+        case '\\':
+        case '\b':
+        case '\f':
+        case '\n':
+        case '\r':
+        case '\t':
+            return 2;
+        default:
+            return (c < 0x20) ? 6 : 1;
+    }
+}
+
+std::string truncateStringForJsonBytes(const std::string& input,
+                                       std::size_t maxJsonSerializedContentBytes) {
+    if (maxJsonSerializedContentBytes == 0) {
+        return {};
+    }
+
+    const std::size_t contentBudget =
+        (maxJsonSerializedContentBytes > kTruncatedSuffix.size())
+            ? (maxJsonSerializedContentBytes - kTruncatedSuffix.size())
+            : 0;
+    std::size_t usedEscapedBytes = 0;
+    std::size_t cutRawBytes = 0;
+    std::size_t i = 0;
+    const std::size_t n = input.size();
+
+    while (i < n) {
+        const auto c = static_cast<unsigned char>(input[i]);
+        std::size_t cpLen = 1;
+        std::size_t cpEscapedBytes = 0;
+
+        if (c < 0x80) {
+            cpEscapedBytes = jsonEscapedCharBytes(c);
+        } else {
+            if ((c & 0xE0) == 0xC0) {
+                cpLen = 2;
+            } else if ((c & 0xF0) == 0xE0) {
+                cpLen = 3;
+            } else if ((c & 0xF8) == 0xF0) {
+                cpLen = 4;
+            } else {
+                break; // invalid lead byte; stop cleanly at valid UTF-8 boundary
+            }
+            if (i + cpLen > n) {
+                break;
+            }
+            bool validCont = true;
+            for (std::size_t k = 1; k < cpLen; ++k) {
+                if ((static_cast<unsigned char>(input[i + k]) & 0xC0) != 0x80) {
+                    validCont = false;
+                    break;
+                }
+            }
+            if (!validCont) {
+                break;
+            }
+            cpEscapedBytes = cpLen;
+        }
+
+        if (usedEscapedBytes + cpEscapedBytes > maxJsonSerializedContentBytes) {
+            break;
+        }
+        usedEscapedBytes += cpEscapedBytes;
+        i += cpLen;
+        if (usedEscapedBytes <= contentBudget) {
+            cutRawBytes = i;
+        }
+    }
+
+    if (i == n) {
+        return input;
+    }
+    if (maxJsonSerializedContentBytes <= kTruncatedSuffix.size()) {
+        return std::string("...").substr(0, maxJsonSerializedContentBytes);
+    }
+    return input.substr(0, cutRawBytes) + std::string(kTruncatedSuffix);
+}
+
+bool shrinkLargeStringsInObject(nlohmann::json& obj, std::size_t targetObjBytes) {
+    if (!obj.is_object()) {
+        return false;
+    }
+    std::size_t currentSize = obj.dump().size();
+    if (currentSize <= targetObjBytes) {
+        return false;
+    }
+
+    bool changed = false;
+    auto shrinkKey = [&](const std::string& key) {
+        if (currentSize <= targetObjBytes) {
+            return;
+        }
+        auto it = obj.find(key);
+        if (it == obj.end() || !it->is_string()) {
+            return;
+        }
+        const auto& val = it->get_ref<const std::string&>();
+        const std::size_t fieldSerialized = it->dump().size();
+        const std::size_t overhead =
+            currentSize > fieldSerialized ? (currentSize - fieldSerialized) : 0;
+        const std::size_t innerBudget =
+            targetObjBytes > (overhead + 2) ? (targetObjBytes - overhead - 2) : 0;
+        std::string next = truncateStringForJsonBytes(val, innerBudget);
+        if (next != val) {
+            *it = std::move(next);
+            changed = true;
+            currentSize = obj.dump().size();
+        }
+    };
+
+    for (const char* key : {"content", "output", "diff", "text", "snippet", "line"}) {
+        shrinkKey(key);
+    }
+
+    if (currentSize > targetObjBytes) {
+        std::vector<std::pair<std::size_t, std::string>> stringKeys;
+        for (auto it = obj.begin(); it != obj.end(); ++it) {
+            if (it.value().is_string() && it.key() != "truncated") {
+                stringKeys.emplace_back(it.value().get_ref<const std::string&>().size(), it.key());
+            }
+        }
+        std::sort(stringKeys.begin(), stringKeys.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& [_, key] : stringKeys) {
+            shrinkKey(key);
+            if (currentSize <= targetObjBytes) {
+                break;
+            }
+        }
+    }
+    return changed;
+}
+
+bool trimJsonArrayToBudget(nlohmann::json& arr, std::size_t maxArraySerializedBytes) {
+    if (!arr.is_array() || arr.empty()) {
+        return false;
+    }
+    const std::size_t originalSize = arr.size();
+    std::size_t used = 2; // "[]"
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < originalSize; ++i) {
+        const std::size_t elemBytes = arr[i].dump().size() + (i > 0 ? 1 : 0);
+        if (used + elemBytes > maxArraySerializedBytes) {
+            break;
+        }
+        used += elemBytes;
+        ++kept;
+    }
+
+    bool modified = false;
+    if (kept == 0) {
+        const std::size_t elemBudget =
+            maxArraySerializedBytes > 2 ? (maxArraySerializedBytes - 2) : 0;
+        if (arr[0].is_object()) {
+            if (shrinkLargeStringsInObject(arr[0], elemBudget)) {
+                modified = true;
+            }
+            if (2 + arr[0].dump().size() <= maxArraySerializedBytes) {
+                kept = 1;
+            }
+        } else if (arr[0].is_string()) {
+            const auto& val = arr[0].get_ref<const std::string&>();
+            const std::size_t innerBudget = elemBudget > 2 ? (elemBudget - 2) : 0;
+            std::string next = truncateStringForJsonBytes(val, innerBudget);
+            if (next != val) {
+                arr[0] = std::move(next);
+                modified = true;
+            }
+            if (2 + arr[0].dump().size() <= maxArraySerializedBytes) {
+                kept = 1;
+            }
+        }
+    }
+
+    if (kept < originalSize) {
+        arr.erase(arr.begin() + static_cast<std::ptrdiff_t>(kept), arr.end());
+        modified = true;
+    }
+    return modified;
+}
+
+bool trimDataObject(nlohmann::json& data, std::size_t maxObjectBytes, int depth = 0) {
+    if (!data.is_object()) {
+        return false;
+    }
+    std::size_t curDataSize = data.dump().size();
+    if (curDataSize <= maxObjectBytes) {
+        return false;
+    }
+
+    bool modified = false;
+    constexpr std::size_t kTruncatedFlagReserve = 24;
+
+    // 1) For multi-step query/execute payloads, trim oversized inner step payloads before dropping
+    // steps.
+    if (depth < 2) {
+        for (const char* listKey : {"steps", "results"}) {
+            if (curDataSize <= maxObjectBytes) {
+                break;
+            }
+            auto listIt = data.find(listKey);
+            if (listIt == data.end() || !listIt->is_array() || listIt->empty()) {
+                continue;
+            }
+            const bool looksLikeStepList =
+                std::any_of(listIt->begin(), listIt->end(), [](const nlohmann::json& item) {
+                    return item.is_object() && (item.contains("result") || item.contains("data"));
+                });
+            if (!looksLikeStepList) {
+                continue;
+            }
+
+            const std::size_t stepCount = listIt->size();
+            const std::size_t listSize = listIt->dump().size();
+            const std::size_t listOverhead = curDataSize > listSize ? (curDataSize - listSize) : 0;
+            const std::size_t listBudget =
+                maxObjectBytes > (listOverhead + kTruncatedFlagReserve)
+                    ? (maxObjectBytes - listOverhead - kTruncatedFlagReserve)
+                    : 2;
+            const std::size_t perStepBudget =
+                std::max<std::size_t>(128, listBudget / std::max<std::size_t>(1, stepCount));
+
+            for (auto& step : *listIt) {
+                if (curDataSize <= maxObjectBytes) {
+                    break;
+                }
+                if (!step.is_object()) {
+                    continue;
+                }
+                const std::size_t stepSize = step.dump().size();
+                if (stepSize <= perStepBudget) {
+                    continue;
+                }
+                for (const char* innerKey : {"result", "data"}) {
+                    auto innerIt = step.find(innerKey);
+                    if (innerIt == step.end() || !innerIt->is_object()) {
+                        continue;
+                    }
+                    const std::size_t innerSize = innerIt->dump().size();
+                    const std::size_t stepShell = stepSize > innerSize ? (stepSize - innerSize) : 0;
+                    const std::size_t innerBudget =
+                        perStepBudget > (stepShell + kTruncatedFlagReserve)
+                            ? (perStepBudget - stepShell - kTruncatedFlagReserve)
+                            : 32;
+                    if (trimDataObject(*innerIt, innerBudget, depth + 1)) {
+                        (*innerIt)["truncated"] = true;
+                        step["truncated"] = true;
+                        modified = true;
+                        curDataSize = data.dump().size();
+                    }
+                }
+            }
+        }
+    }
+
+    // 1.5) If data carries structured collection arrays alongside huge text fields (e.g.
+    // MCPGrepResponse has both a 16 KiB `output` string and `matches`), cap oversized text fields
+    // to a fair share first so they do not starve the primary structured array down to empty.
+    if (curDataSize > maxObjectBytes) {
+        const bool hasNonEmptyArray =
+            std::any_of(data.begin(), data.end(),
+                        [](const nlohmann::json& v) { return v.is_array() && !v.empty(); });
+        if (hasNonEmptyArray) {
+            const std::size_t stringFairBudget = std::max<std::size_t>(128, maxObjectBytes / 3);
+            bool cappedString = false;
+            for (const char* strKey : {"output", "content", "diff", "text"}) {
+                auto it = data.find(strKey);
+                if (it == data.end() || !it->is_string()) {
+                    continue;
+                }
+                if (it->dump().size() > stringFairBudget) {
+                    const auto& val = it->get_ref<const std::string&>();
+                    std::string next = truncateStringForJsonBytes(
+                        val, stringFairBudget > 2 ? (stringFairBudget - 2) : 0);
+                    if (next != val) {
+                        *it = std::move(next);
+                        data["truncated"] = true;
+                        modified = true;
+                        cappedString = true;
+                    }
+                }
+            }
+            if (cappedString) {
+                curDataSize = data.dump().size();
+            }
+        }
+    }
+
+    // 2) Trim collection arrays (priority order, then any remaining oversized array).
+    auto trimArrayKey = [&](const std::string& key) {
+        if (curDataSize <= maxObjectBytes) {
+            return;
+        }
+        auto it = data.find(key);
+        if (it == data.end() || !it->is_array() || it->empty()) {
+            return;
+        }
+        const std::size_t arrSize = it->dump().size();
+        const std::size_t otherBytes = curDataSize > arrSize ? (curDataSize - arrSize) : 0;
+        const std::size_t reserve = data.contains("truncated") ? 0 : kTruncatedFlagReserve;
+        const std::size_t arrBudget =
+            maxObjectBytes > (otherBytes + reserve) ? (maxObjectBytes - otherBytes - reserve) : 2;
+        if (trimJsonArrayToBudget(*it, arrBudget)) {
+            data["truncated"] = true;
+            modified = true;
+            curDataSize = data.dump().size();
+        }
+    };
+
+    for (const char* key :
+         {"results", "matches", "documents", "nodes", "edges", "related", "versions", "history",
+          "suggestions", "groups", "collections", "snapshots", "steps", "items", "entries"}) {
+        trimArrayKey(key);
+    }
+
+    if (curDataSize > maxObjectBytes) {
+        std::vector<std::pair<std::size_t, std::string>> arrayKeys;
+        for (auto it = data.begin(); it != data.end(); ++it) {
+            if (it.value().is_array() && !it.value().empty()) {
+                arrayKeys.emplace_back(it.value().dump().size(), it.key());
+            }
+        }
+        std::sort(arrayKeys.begin(), arrayKeys.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& [_, key] : arrayKeys) {
+            trimArrayKey(key);
+        }
+    }
+
+    // 3) Trim oversized string fields on data itself.
+    if (curDataSize > maxObjectBytes) {
+        const std::size_t reserve = data.contains("truncated") ? 0 : kTruncatedFlagReserve;
+        const std::size_t strTarget =
+            maxObjectBytes > reserve ? (maxObjectBytes - reserve) : maxObjectBytes;
+        if (shrinkLargeStringsInObject(data, strTarget)) {
+            data["truncated"] = true;
+            modified = true;
+        }
+    }
+
+    return modified;
+}
+
+std::vector<std::size_t> indicesByTextSizeDesc(const nlohmann::json& items) {
+    std::vector<std::pair<std::size_t, std::size_t>> ranked;
+    ranked.reserve(items.size());
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        std::size_t len = 0;
+        if (items[i].is_object() && items[i].contains("text") && items[i]["text"].is_string()) {
+            len = items[i]["text"].get_ref<const std::string&>().size();
+        }
+        ranked.emplace_back(len, i);
+    }
+    std::sort(ranked.begin(), ranked.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<std::size_t> order;
+    order.reserve(ranked.size());
+    for (const auto& [_, idx] : ranked) {
+        order.push_back(idx);
+    }
+    return order;
+}
+
+} // namespace
+
+OversizedResponseTrimResult trimOversizedResponse(nlohmann::json message,
+                                                  std::size_t maxPayloadBytes) {
+    std::string serialized = message.dump();
+    if (serialized.size() <= maxPayloadBytes || !message.is_object()) {
+        return {false, std::move(serialized)};
+    }
+
+    constexpr std::size_t kMarkerReserve = 48;
+
+    if (message.contains("result") && message["result"].is_object()) {
+        auto& result = message["result"];
+        bool dataTruncated = false;
+
+        // 1) Drop duplicate pretty-printed JSON content[1..] before truncating data.
+        if (result.contains("structuredContent") && result["structuredContent"].is_object() &&
+            result.contains("content") && result["content"].is_array() &&
+            result["content"].size() > 1) {
+            result["content"].erase(result["content"].begin() + 1, result["content"].end());
+            serialized = message.dump();
+            if (serialized.size() <= maxPayloadBytes) {
+                return {true, std::move(serialized)};
+            }
+        }
+
+        // 2) Trim structuredContent.data structurally.
+        if (result.contains("structuredContent") && result["structuredContent"].is_object() &&
+            result["structuredContent"].contains("data") &&
+            result["structuredContent"]["data"].is_object()) {
+            auto& data = result["structuredContent"]["data"];
+            const std::size_t envOverhead = serialized.size() - data.dump().size();
+            const std::size_t targetDataBytes =
+                maxPayloadBytes > (envOverhead + kMarkerReserve)
+                    ? (maxPayloadBytes - envOverhead - kMarkerReserve)
+                    : 32;
+            if (trimDataObject(data, targetDataBytes)) {
+                dataTruncated = true;
+            }
+            if (data.contains("truncated") && data["truncated"].is_boolean() &&
+                data["truncated"].get<bool>()) {
+                dataTruncated = true;
+            }
+        }
+
+        // 3) Trim result.content text items largest-first (JSON string or plain text).
+        serialized = message.dump();
+        if (serialized.size() > maxPayloadBytes && result.contains("content") &&
+            result["content"].is_array()) {
+            for (const std::size_t idx : indicesByTextSizeDesc(result["content"])) {
+                if (serialized.size() <= maxPayloadBytes) {
+                    break;
+                }
+                auto& item = result["content"][idx];
+                if (!item.is_object() || !item.contains("text") || !item["text"].is_string()) {
+                    continue;
+                }
+                const auto text = item["text"].get<std::string>();
+                const std::size_t textSerialized = item["text"].dump().size();
+                const std::size_t nonTextOverhead =
+                    serialized.size() > textSerialized ? (serialized.size() - textSerialized) : 0;
+
+                auto parsedInner = nlohmann::json::parse(text, nullptr, false);
+                if (!parsedInner.is_discarded() && parsedInner.is_object()) {
+                    std::size_t innerBudget =
+                        maxPayloadBytes > (nonTextOverhead + kMarkerReserve + 16)
+                            ? (maxPayloadBytes - nonTextOverhead - kMarkerReserve - 16)
+                            : 32;
+                    for (int attempt = 0; attempt < 6; ++attempt) {
+                        nlohmann::json candidate = parsedInner;
+                        (void)trimDataObject(candidate, innerBudget);
+                        candidate["truncated"] = true;
+                        item["text"] = candidate.dump();
+                        result["truncated"] = true;
+                        serialized = message.dump();
+                        if (serialized.size() <= maxPayloadBytes) {
+                            break;
+                        }
+                        const std::size_t overshoot = serialized.size() - maxPayloadBytes;
+                        innerBudget = (innerBudget > overshoot + 16)
+                                          ? (innerBudget - overshoot - 16)
+                                          : (innerBudget / 2);
+                        if (innerBudget < 32) {
+                            break;
+                        }
+                    }
+                    dataTruncated = true;
+                } else {
+                    const std::size_t rawBudget =
+                        maxPayloadBytes > (nonTextOverhead + kMarkerReserve)
+                            ? (maxPayloadBytes - nonTextOverhead - kMarkerReserve)
+                            : 0;
+                    std::string next = truncateStringForJsonBytes(text, rawBudget);
+                    if (next != text) {
+                        item["text"] = std::move(next);
+                        dataTruncated = true;
+                        serialized = message.dump();
+                    }
+                }
+            }
+        }
+
+        // 3b) Trim resources/read result.contents items largest-first.
+        serialized = message.dump();
+        if (serialized.size() > maxPayloadBytes && result.contains("contents") &&
+            result["contents"].is_array()) {
+            for (const std::size_t idx : indicesByTextSizeDesc(result["contents"])) {
+                if (serialized.size() <= maxPayloadBytes) {
+                    break;
+                }
+                auto& item = result["contents"][idx];
+                if (!item.is_object() || !item.contains("text") || !item["text"].is_string()) {
+                    continue;
+                }
+                const auto text = item["text"].get<std::string>();
+                const std::size_t textSerialized = item["text"].dump().size();
+                const std::size_t nonTextOverhead =
+                    serialized.size() > textSerialized ? (serialized.size() - textSerialized) : 0;
+                const std::size_t rawBudget =
+                    maxPayloadBytes > (nonTextOverhead + kMarkerReserve)
+                        ? (maxPayloadBytes - nonTextOverhead - kMarkerReserve)
+                        : 0;
+                std::string next = truncateStringForJsonBytes(text, rawBudget);
+                if (next != text) {
+                    item["text"] = std::move(next);
+                    dataTruncated = true;
+                    serialized = message.dump();
+                }
+            }
+        }
+
+        if (dataTruncated) {
+            result["truncated"] = true;
+            if (result.contains("structuredContent") && result["structuredContent"].is_object() &&
+                result["structuredContent"].contains("data") &&
+                result["structuredContent"]["data"].is_object()) {
+                result["structuredContent"]["data"]["truncated"] = true;
+            }
+        }
+
+        serialized = message.dump();
+        // 4) Guaranteed convergence fallback if result still exceeds maxPayloadBytes.
+        if (serialized.size() > maxPayloadBytes) {
+            nlohmann::json minimalData = {{"truncated", true}};
+            if (result.contains("structuredContent") && result["structuredContent"].is_object() &&
+                result["structuredContent"].contains("data") &&
+                result["structuredContent"]["data"].is_object()) {
+                const auto& oldData = result["structuredContent"]["data"];
+                for (const char* scalarKey :
+                     {"total", "total_matches", "totalOps", "totalSteps", "completedSteps"}) {
+                    if (oldData.contains(scalarKey) && oldData[scalarKey].is_number()) {
+                        minimalData[scalarKey] = oldData[scalarKey];
+                    }
+                }
+            }
+            nlohmann::json minimalResult = {
+                {"content", nlohmann::json::array({nlohmann::json{
+                                {"type", "text"},
+                                {"text", "Result truncated to fit MCP response size limit"}}})},
+                {"truncated", true}};
+            if (result.contains("structuredContent")) {
+                minimalResult["structuredContent"] = {{"type", "tool_result"},
+                                                      {"data", std::move(minimalData)}};
+            }
+            if (result.contains("isError")) {
+                minimalResult["isError"] = result["isError"];
+            }
+            message["result"] = std::move(minimalResult);
+            serialized = message.dump();
+        }
+
+        if (serialized.size() <= maxPayloadBytes) {
+            return {true, std::move(serialized)};
+        }
+    } else if (message.contains("error") && message["error"].is_object()) {
+        auto& err = message["error"];
+        if (err.contains("data")) {
+            err["data"] = {{"truncated", true}};
+        }
+        serialized = message.dump();
+        if (serialized.size() > maxPayloadBytes && err.contains("message") &&
+            err["message"].is_string()) {
+            const auto errMsg = err["message"].get<std::string>();
+            const std::size_t msgSerialized = err["message"].dump().size();
+            const std::size_t overhead =
+                serialized.size() > msgSerialized ? (serialized.size() - msgSerialized) : 0;
+            const std::size_t budget =
+                maxPayloadBytes > (overhead + 2) ? (maxPayloadBytes - overhead - 2) : 0;
+            err["message"] = truncateStringForJsonBytes(errMsg, budget);
+            serialized = message.dump();
+        }
+        if (serialized.size() <= maxPayloadBytes) {
+            return {true, std::move(serialized)};
+        }
+    }
+
+    nlohmann::json fallbackErr = {
+        {"jsonrpc", protocol::JSONRPC_VERSION},
+        {"id", message.value("id", nlohmann::json(nullptr))},
+        {"error",
+         {{"code", protocol::INTERNAL_ERROR}, {"message", "response too large; truncated"}}}};
+    return {true, fallbackErr.dump()};
 }
 
 void MCPServer::sendResponse(const nlohmann::json& message) {
@@ -112,12 +688,13 @@ void MCPServer::sendResponse(const nlohmann::json& message) {
 
     if (payload.size() > maxPayloadBytes && message.is_object()) {
         nlohmann::json adjusted = message;
-        bool shrunk = false;
+        bool legacyChunked = false;
 
         try {
             if (adjusted.contains("result") && adjusted["result"].is_object()) {
                 auto& result = adjusted["result"];
-                if (result.contains("output") && result["output"].is_string()) {
+                if (result.contains("output") && result["output"].is_string() &&
+                    !result.contains("content") && !result.contains("structuredContent")) {
                     const auto& output = result["output"].get_ref<const std::string&>();
                     const size_t chunkSize = std::max<size_t>(1024, maxPayloadBytes / 4);
                     const size_t total = (output.size() + chunkSize - 1) / chunkSize;
@@ -154,7 +731,7 @@ void MCPServer::sendResponse(const nlohmann::json& message) {
                     result["output"] = "[truncated: output sent via notifications/message chunks]";
                     result["truncated"] = true;
                     result["chunk_count"] = total;
-                    shrunk = true;
+                    legacyChunked = true;
                 }
             }
         } catch (const std::exception& error) {
@@ -163,7 +740,7 @@ void MCPServer::sendResponse(const nlohmann::json& message) {
             spdlog::debug("MCP oversized response adjustment failed with unknown error");
         }
 
-        if (shrunk) {
+        if (legacyChunked) {
             try {
                 payload = adjusted.dump();
             } catch (const std::exception& error) {
@@ -174,10 +751,21 @@ void MCPServer::sendResponse(const nlohmann::json& message) {
         }
 
         if (payload.size() > maxPayloadBytes) {
-            nlohmann::json errorResp =
-                createError(message.value("id", nlohmann::json(nullptr)), protocol::INTERNAL_ERROR,
-                            "response too large; truncated");
-            payload = errorResp.dump();
+            try {
+                payload = trimOversizedResponse(std::move(adjusted), maxPayloadBytes).serialized;
+            } catch (const std::exception& error) {
+                spdlog::debug("MCP response trimming failed: {}", error.what());
+                nlohmann::json errorResp =
+                    createError(message.value("id", nlohmann::json(nullptr)),
+                                protocol::INTERNAL_ERROR, "response too large; truncated");
+                payload = errorResp.dump();
+            } catch (...) {
+                spdlog::debug("MCP response trimming failed with unknown error");
+                nlohmann::json errorResp =
+                    createError(message.value("id", nlohmann::json(nullptr)),
+                                protocol::INTERNAL_ERROR, "response too large; truncated");
+                payload = errorResp.dump();
+            }
         }
     }
 

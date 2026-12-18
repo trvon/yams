@@ -334,6 +334,7 @@ private:
 #ifdef YAMS_TESTING
 public:
     void testSetPromptsDir(const std::filesystem::path& p) { promptsDir_ = p; }
+    void testSendResponse(const nlohmann::json& message) { sendResponse(message); }
 #endif
 
 #if defined(YAMS_TESTING) && !defined(YAMS_WASI)
@@ -583,5 +584,15 @@ public:
         return handleRequest(request);
     }
 };
+
+struct OversizedResponseTrimResult {
+    bool trimmed{false};
+    std::string serialized;
+};
+
+// Pure helper: trims an oversized JSON-RPC response object to fit within maxPayloadBytes
+// without turning structured/text tool results into -32603 internal errors.
+OversizedResponseTrimResult trimOversizedResponse(nlohmann::json message,
+                                                  std::size_t maxPayloadBytes);
 
 } // namespace yams::mcp
