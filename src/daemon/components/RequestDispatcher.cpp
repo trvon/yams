@@ -1056,6 +1056,16 @@ boost::asio::any_io_executor RequestDispatcher::getCliExecutor() const {
     }
     return getWorkerExecutor();
 }
+
+boost::asio::any_io_executor RequestDispatcher::getSearchExecutor() const {
+    try {
+        if (serviceManager_) {
+            return serviceManager_->getSearchExecutor();
+        }
+    } catch (...) { // NOLINT(bugprone-empty-catch): fall through to throw
+    }
+    throw std::runtime_error("RequestDispatcher: ServiceManager not available");
+}
 std::function<void(bool)> RequestDispatcher::getWorkerJobSignal() const {
     try {
         if (serviceManager_)

@@ -193,6 +193,7 @@ public:
     }
     WorkCoordinator* getWorkCoordinator() const { return workCoordinator_.get(); }
     boost::asio::any_io_executor getCliExecutor() const;
+    boost::asio::any_io_executor getSearchExecutor();
     std::shared_ptr<PostIngestQueue> getPostIngestQueue() const {
         return std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
     }
