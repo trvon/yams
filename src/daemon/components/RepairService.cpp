@@ -2295,6 +2295,54 @@ RepairOperationResult RepairService::recoverStuckDocuments(const RepairRequest& 
 // Core Repair Operations
 // ============================================================================
 
+namespace {
+
+constexpr std::size_t kRepairScanGovernanceStride = 256;
+
+// Entry admission check for full-corpus repair scans. Defers under Critical/Emergency daemon
+// pressure, admission throttling, or elevated host pressure (via DeferrableWork::RepairScan).
+std::optional<std::string> checkRepairScanEntry(bool shuttingDown) {
+    if (shuttingDown) {
+        return std::string("Repair scan cancelled: service shutting down");
+    }
+    auto& governor = ResourceGovernor::instance();
+    if (!governor.canAdmitWork()) {
+        return std::string("Repair scan deferred: system under resource pressure");
+    }
+    const auto pressure = governor.getPressureLevel();
+    if (pressure >= ResourcePressureLevel::Critical) {
+        return std::string("Repair scan deferred: ") + std::string(pressureLevelName(pressure)) +
+               " resource pressure";
+    }
+    if (!governor.admitDeferrable(DeferrableWork::RepairScan)) {
+        return std::string("Repair scan deferred: host pressure elevated");
+    }
+    return std::nullopt;
+}
+
+// Per-batch continuation check for an already-admitted full-corpus repair scan. Aborts cleanly on
+// shutdown or Critical/Emergency pressure, and yields cooperatively under Warning or host pressure.
+std::optional<std::string> checkRepairScanContinue(bool shuttingDown) {
+    if (shuttingDown) {
+        return std::string("Repair scan cancelled: service shutting down");
+    }
+    auto& governor = ResourceGovernor::instance();
+    if (!governor.canAdmitWork()) {
+        return std::string("Repair scan deferred mid-scan: system under resource pressure");
+    }
+    const auto pressure = governor.getPressureLevel();
+    if (pressure >= ResourcePressureLevel::Critical) {
+        return std::string("Repair scan deferred mid-scan: ") +
+               std::string(pressureLevelName(pressure)) + " resource pressure";
+    }
+    if (pressure >= ResourcePressureLevel::Warning || governor.hostPressureElevated()) {
+        std::this_thread::yield();
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
 RepairOperationResult RepairService::cleanOrphanedMetadata(bool dryRun, bool verbose,
                                                            bool removeCorrupt,
                                                            ProgressFn progress) {
@@ -2305,6 +2353,12 @@ RepairOperationResult RepairService::cleanOrphanedMetadata(bool dryRun, bool ver
     auto meta = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr;
     if (!store || !meta) {
         result.message = "Store or metadata not available";
+        return result;
+    }
+
+    if (auto reason = checkRepairScanEntry(
+            shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+        result.message = std::move(*reason);
         return result;
     }
 
@@ -2359,7 +2413,18 @@ RepairOperationResult RepairService::cleanOrphanedMetadata(bool dryRun, bool ver
 
     std::vector<int64_t> orphanedIds;
     std::size_t uncheckable = 0;
+    std::size_t scanned = 0;
     for (const auto& doc : docsResult.value()) {
+        if (scanned > 0 && (scanned % kRepairScanGovernanceStride) == 0) {
+            if (auto reason = checkRepairScanContinue(
+                    shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+                result.processed = scanned;
+                result.failed += uncheckable;
+                result.message = std::move(*reason);
+                return result;
+            }
+        }
+        ++scanned;
         auto existsResult = store->exists(doc.sha256Hash);
         if (!existsResult) {
             // A failed check is not evidence the blob is gone; never delete on it.
@@ -2440,6 +2505,12 @@ RepairOperationResult RepairService::repairMimeTypes(bool dryRun, bool verbose,
         return result;
     }
 
+    if (auto reason = checkRepairScanEntry(
+            shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+        result.message = std::move(*reason);
+        return result;
+    }
+
     auto* wc = ctx_.getWriteCoordinator ? ctx_.getWriteCoordinator() : nullptr;
     MetadataWriteFacade metaFacade(wc, meta.get());
 
@@ -2468,6 +2539,15 @@ RepairOperationResult RepairService::repairMimeTypes(bool dryRun, bool verbose,
     uint64_t totalCandidates = 0;
     int offset = 0;
     while (true) {
+        if (offset > 0) {
+            if (auto reason = checkRepairScanContinue(
+                    shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+                result.processed = totalScanned;
+                result.message = std::move(*reason);
+                metaFacade.flush();
+                return result;
+            }
+        }
         metadata::DocumentQueryOptions opts;
         opts.limit = kBatchSize;
         opts.offset = offset;
@@ -2563,6 +2643,12 @@ RepairOperationResult RepairService::repairDownloads(bool dryRun, bool verbose,
         return result;
     }
 
+    if (auto reason = checkRepairScanEntry(
+            shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+        result.message = std::move(*reason);
+        return result;
+    }
+
     auto docsResult = metadata::queryDocumentsByPattern(*meta, "%://%");
     if (!docsResult) {
         result.failed = 1;
@@ -2595,7 +2681,16 @@ RepairOperationResult RepairService::repairDownloads(bool dryRun, bool verbose,
         return url;
     };
 
+    std::size_t scanned = 0;
     for (auto& doc : docsResult.value()) {
+        if (scanned > 0 && (scanned % kRepairScanGovernanceStride) == 0) {
+            if (auto reason = checkRepairScanContinue(
+                    shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+                result.message = std::move(*reason);
+                return result;
+            }
+        }
+        ++scanned;
         std::string sourceUrl;
         if (is_url(doc.filePath))
             sourceUrl = doc.filePath;
@@ -2697,6 +2792,12 @@ RepairOperationResult RepairService::applySemanticDedupe(const RepairRequest& re
     if (!meta) {
         result.failed = 1;
         result.message = "Metadata not available";
+        return result;
+    }
+
+    if (auto reason = checkRepairScanEntry(
+            shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+        result.message = std::move(*reason);
         return result;
     }
 
@@ -2826,6 +2927,12 @@ RepairOperationResult RepairService::rebuildPathTree(bool dryRun, const Progress
     auto meta = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr;
     if (!meta) {
         result.message = "Metadata not available";
+        return result;
+    }
+
+    if (auto reason = checkRepairScanEntry(
+            shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+        result.message = std::move(*reason);
         return result;
     }
 
