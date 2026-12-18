@@ -731,6 +731,15 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
+    'name': 'request_dispatcher_graph_admission',
+    'sources': files('unit/daemon/request_dispatcher_graph_admission_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'graph', 'concurrency'],
+    'timeout': 60,
+    'is_parallel': false,
+  }]
+
+  catch2_test_table += [{
     'name': 'p2p_transport',
     'sources': files('unit/daemon/p2p_transport_catch2_test.cpp'),
     'deps': test_deps,

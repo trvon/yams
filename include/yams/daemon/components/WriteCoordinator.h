@@ -364,6 +364,10 @@ public:
         // How long a graph ingest/remove request waits for its op to be settled before it
         // reports the outcome as unknown.
         std::chrono::milliseconds graphOpResultTimeout{std::chrono::seconds{60}};
+        // Upper bound on total items (nodes + edges + aliases) accepted in a single
+        // IngestGraphOp transaction so one oversized RPC cannot hold the SQLite writer
+        // open indefinitely. 0 disables the cap.
+        std::size_t maxGraphIngestItemsPerOp = 10000;
         // Optional pressure provider wired by daemon ServiceManager (keeps
         // libyams_write_coordinator decoupled from libyams_daemon when linked by standalone tools
         // like yams-mcp-server).
@@ -449,6 +453,9 @@ public:
     [[nodiscard]] std::size_t channelCapacity() const noexcept { return config_.channelCapacity; }
     [[nodiscard]] std::chrono::milliseconds graphOpResultTimeout() const noexcept {
         return config_.graphOpResultTimeout;
+    }
+    [[nodiscard]] std::size_t maxGraphIngestItemsPerOp() const noexcept {
+        return config_.maxGraphIngestItemsPerOp;
     }
     std::size_t inFlight() const { return inFlight_.load(); }
     Stats getStats() const;

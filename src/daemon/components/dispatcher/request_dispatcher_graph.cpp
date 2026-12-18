@@ -16,9 +16,11 @@
 #include <yams/app/services/services.hpp>
 #include <yams/common/hash_predicates.h>
 #include <yams/core/assert.hpp>
+#include <yams/daemon/components/admission_control.h>
 #include <yams/daemon/components/dispatch_response.hpp>
 #include <yams/daemon/components/dispatch_utils.hpp>
 #include <yams/daemon/components/RequestDispatcher.h>
+#include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/metadata/kg_relation_summary.h>
@@ -28,6 +30,23 @@
 namespace yams::daemon {
 
 namespace {
+
+std::optional<Response> tryEnqueueGraphWrite(WriteCoordinator& coord,
+                                             std::unique_ptr<WriteBatch>& wb,
+                                             ServiceManager* serviceManager, StateComponent* state,
+                                             std::string_view opName) {
+    if (coord.tryEnqueue(wb)) {
+        return std::nullopt;
+    }
+    if (coord.isShuttingDown()) {
+        return dispatch::makeErrorResponse(ErrorCode::SystemShutdown,
+                                           std::string(opName) +
+                                               " rejected: WriteCoordinator is shutting down");
+    }
+    return admission::makeBusyError(std::string(opName) +
+                                        " rejected: WriteCoordinator queue at capacity",
+                                    admission::captureSnapshot(serviceManager, state));
+}
 
 std::vector<std::string> canonicalizeRelationFilters(const std::vector<std::string>& input) {
     std::vector<std::string> out;
@@ -856,6 +875,21 @@ RequestDispatcher::handleKgIngestRequest(const KgIngestRequest& req) {
         co_return resp;
     }
 
+    if (!ResourceGovernor::instance().canAdmitWork()) {
+        co_return admission::makeBusyError("Graph ingest rejected (system under pressure)",
+                                           admission::captureSnapshot(serviceManager_, state_));
+    }
+
+    const std::size_t maxItems = coord->maxGraphIngestItemsPerOp();
+    const std::size_t totalItems = req.nodes.size() + req.edges.size() + req.aliases.size();
+    if (maxItems > 0 && totalItems > maxItems) {
+        co_return dispatch::makeErrorResponse(
+            ErrorCode::InvalidArgument, "Graph ingest request size (" + std::to_string(totalItems) +
+                                            ") exceeds maximum allowed per request (" +
+                                            std::to_string(maxItems) +
+                                            "); split into smaller batches");
+    }
+
     // One op classifies and writes every row inside the writer's transaction, so the counts
     // below are rows inserted/updated/skipped, not request sizes.
     IngestGraphOp op;
@@ -893,7 +927,9 @@ RequestDispatcher::handleKgIngestRequest(const KgIngestRequest& req) {
     auto wb = std::make_unique<WriteBatch>();
     wb->source = "RPC::ingestGraph";
     wb->ops.emplace_back(std::move(op));
-    coord->enqueue(std::move(wb));
+    if (auto rejected = tryEnqueueGraphWrite(*coord, wb, serviceManager_, state_, "Graph ingest")) {
+        co_return std::move(*rejected);
+    }
     // The writer settles this op only after its transaction committed (or failed): no shared
     // flush state, no reading a result the writer is still producing.
     auto waited = awaitGraphCompletion(settled, coord->graphOpResultTimeout());
@@ -994,7 +1030,10 @@ RequestDispatcher::handleKgRemoveRequest(const KgRemoveRequest& req) {
     auto wb = std::make_unique<WriteBatch>();
     wb->source = "RPC::removeGraphNamespace";
     wb->ops.emplace_back(std::move(op));
-    coord->enqueue(std::move(wb));
+    if (auto rejected =
+            tryEnqueueGraphWrite(*coord, wb, serviceManager_, state_, "Graph removal")) {
+        co_return std::move(*rejected);
+    }
     auto waited = awaitGraphCompletion(settled, coord->graphOpResultTimeout());
     auto& result = waited.result;
     if (!result) {
@@ -1053,6 +1092,10 @@ RequestDispatcher::handleGraphLinkRequest(const GraphLinkRequest& req) {
         co_return dispatch::makeErrorResponse(ErrorCode::NotInitialized,
                                               "WriteCoordinator unavailable");
     }
+    if (!ResourceGovernor::instance().canAdmitWork()) {
+        co_return admission::makeBusyError("Graph link rejected (system under pressure)",
+                                           admission::captureSnapshot(serviceManager_, state_));
+    }
     auto documentService = app::services::makeDocumentService(serviceManager_->getAppContext());
     if (!documentService) {
         co_return dispatch::makeErrorResponse(ErrorCode::InternalError,
@@ -1110,7 +1153,9 @@ RequestDispatcher::handleGraphLinkRequest(const GraphLinkRequest& req) {
     auto wb = std::make_unique<WriteBatch>();
     wb->source = "RPC::graphLink";
     wb->ops.emplace_back(std::move(op));
-    coord->enqueue(std::move(wb));
+    if (auto rejected = tryEnqueueGraphWrite(*coord, wb, serviceManager_, state_, "Graph link")) {
+        co_return std::move(*rejected);
+    }
     auto waited = awaitGraphCompletion(settled, coord->graphOpResultTimeout());
     if (!waited.result) {
         co_return dispatch::makeErrorResponse(
@@ -1218,7 +1263,9 @@ RequestDispatcher::handleGraphUnlinkRequest(const GraphUnlinkRequest& req) {
     auto wb = std::make_unique<WriteBatch>();
     wb->source = "RPC::graphUnlink";
     wb->ops.emplace_back(std::move(op));
-    coord->enqueue(std::move(wb));
+    if (auto rejected = tryEnqueueGraphWrite(*coord, wb, serviceManager_, state_, "Graph unlink")) {
+        co_return std::move(*rejected);
+    }
     auto waited = awaitGraphCompletion(settled, coord->graphOpResultTimeout());
     if (!waited.result) {
         co_return dispatch::makeErrorResponse(
