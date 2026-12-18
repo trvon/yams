@@ -240,12 +240,14 @@ TEST_CASE("plugin helpers parse status JSON and print readiness details", "[cli]
     status.skippedPlugins.push_back({.path = "/tmp/plugin.so", .reason = "untrusted"});
 
     CaptureStdout capture;
+    CaptureStderr errCapture;
     plugin::print_plugin_not_ready_hint(status);
     plugin::print_plugin_list(status, interfaces, true);
     plugin::print_skipped_plugins(status.skippedPlugins);
     plugin::print_loaded_plugins_hint(status.providers);
     const auto output = capture.str();
-    CHECK(output.find("readiness.plugins=false") != std::string::npos);
+    const auto errOutput = errCapture.str();
+    CHECK(errOutput.find("readiness.plugins=false") != std::string::npos);
     CHECK(output.find("Loaded plugins (1)") != std::string::npos);
     CHECK(output.find("interfaces=model_provider_v1") != std::string::npos);
     CHECK(output.find("Skipped plugins (1)") != std::string::npos);

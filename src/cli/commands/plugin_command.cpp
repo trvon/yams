@@ -45,8 +45,9 @@ public:
                 fs::path idx = searchIndexPath_.empty() ? fs::path("docs/plugins/index.json")
                                                         : fs::path(searchIndexPath_);
                 if (!fs::exists(idx)) {
-                    std::cout << "Catalog not found: " << idx << "\n";
-                    return;
+                    failCommand(
+                        Error{ErrorCode::FileNotFound, "Catalog not found: " + idx.string()},
+                        "Plugin search");
                 }
                 try {
                     std::ifstream in(idx);
@@ -71,8 +72,12 @@ public:
                             std::cout << " repo=" << repo;
                         std::cout << "\n";
                     }
+                } catch (const CLI::RuntimeError&) {
+                    throw;
                 } catch (const std::exception& e) {
-                    std::cout << "Failed to read catalog: " << e.what() << "\n";
+                    failCommand(Error{ErrorCode::InvalidData,
+                                      "Failed to read catalog: " + std::string(e.what())},
+                                "Plugin search");
                 }
             });
 
@@ -270,12 +275,11 @@ namespace yams::cli {
 
 namespace {
 
-void printDaemonAcquireFailure(const char* actionLabel, const yams::Error& err) {
+[[noreturn]] void failDaemonAcquire(const char* actionLabel, const yams::Error& err) {
     if (yams::cli::is_transport_failure(err)) {
-        std::cout << actionLabel << " failed: " << err.message << "\n";
-        return;
+        yams::cli::failCommand(err, actionLabel);
     }
-    std::cout << "Failed to acquire daemon client: " << err.message << "\n";
+    yams::cli::failCommand(err, "Failed to acquire daemon client");
 }
 
 } // namespace
@@ -293,8 +297,7 @@ void PluginCommand::listPlugins() {
         auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
             cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
         if (!leaseRes) {
-            printDaemonAcquireFailure("Plugin list", leaseRes.error());
-            return;
+            failDaemonAcquire("Plugin list", leaseRes.error());
         }
         auto leaseHandle = std::move(leaseRes.value());
         auto& client = **leaseHandle;
@@ -305,8 +308,7 @@ void PluginCommand::listPlugins() {
         auto sres = yams::cli::run_result<StatusResponse>(client.call(sreq),
                                                           std::chrono::milliseconds(5000));
         if (!sres) {
-            std::cout << "Plugin list failed: " << sres.error().message << "\n";
-            return;
+            failCommand(sres.error(), "Plugin list");
         }
 
         const auto& st = sres.value();
@@ -382,8 +384,10 @@ void PluginCommand::listPlugins() {
                 std::cout << "  - " << sp.path << ": " << sp.reason << "\n";
             }
         }
+    } catch (const CLI::RuntimeError&) {
+        throw;
     } catch (const std::exception& e) {
-        std::cout << "Error: " << e.what() << "\n";
+        failCommand(Error{ErrorCode::InternalError, e.what()}, "Plugin list");
     }
 }
 
@@ -399,8 +403,7 @@ void PluginCommand::showPluginInfo(const std::string& name) {
         auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
             cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
         if (!leaseRes) {
-            printDaemonAcquireFailure("Plugin info", leaseRes.error());
-            return;
+            failDaemonAcquire("Plugin info", leaseRes.error());
         }
         auto leaseHandle = std::move(leaseRes.value());
         auto& client = **leaseHandle;
@@ -416,6 +419,9 @@ void PluginCommand::showPluginInfo(const std::string& name) {
         greq.detailed = true;
         auto gres = yams::cli::run_result<GetStatsResponse>(client.call(greq),
                                                             std::chrono::milliseconds(10000));
+        if (!sres && !gres) {
+            failCommand(sres.error(), "Plugin info");
+        }
 
         // Build combined info from both sources
         nlohmann::json pluginInfo;
@@ -477,22 +483,15 @@ void PluginCommand::showPluginInfo(const std::string& name) {
         if (found) {
             std::cout << pluginInfo.dump(2) << "\n";
         } else {
-            std::cout << "Plugin not found: " << name << "\n";
-            // Show available plugins as hint
-            if (sres && !sres.value().providers.empty()) {
-                std::cout << "Loaded plugins: ";
-                bool first = true;
-                for (const auto& p : sres.value().providers) {
-                    if (!first)
-                        std::cout << ", ";
-                    std::cout << p.name;
-                    first = false;
-                }
-                std::cout << "\n";
+            if (sres) {
+                plugin::print_loaded_plugins_hint(sres.value().providers, std::cerr);
             }
+            failCommand(Error{ErrorCode::NotFound, "Plugin not found: " + name}, "Plugin info");
         }
+    } catch (const CLI::RuntimeError&) {
+        throw;
     } catch (const std::exception& e) {
-        std::cout << "Error: " << e.what() << "\n";
+        failCommand(Error{ErrorCode::InternalError, e.what()}, "Plugin info");
     }
 }
 
@@ -509,8 +508,7 @@ void PluginCommand::showPluginHealth(const std::string& name) {
         auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
             cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
         if (!leaseRes) {
-            printDaemonAcquireFailure("Plugin health", leaseRes.error());
-            return;
+            failDaemonAcquire("Plugin health", leaseRes.error());
         }
         auto leaseHandle = std::move(leaseRes.value());
         auto& client = **leaseHandle;
@@ -521,12 +519,15 @@ void PluginCommand::showPluginHealth(const std::string& name) {
         auto sres = yams::cli::run_result<StatusResponse>(client.call(sreq),
                                                           std::chrono::milliseconds(5000));
         if (!sres) {
-            std::cout << "Plugin health failed: " << sres.error().message << "\n";
-            return;
+            failCommand(sres.error(), "Plugin health");
         }
 
         const auto& status = sres.value();
         if (status.providers.empty()) {
+            if (!name.empty()) {
+                failCommand(Error{ErrorCode::NotFound, "Plugin not found: " + name},
+                            "Plugin health");
+            }
             std::cout << "No plugins loaded.\n";
             return;
         }
@@ -616,19 +617,13 @@ void PluginCommand::showPluginHealth(const std::string& name) {
         }
 
         if (!found && !name.empty()) {
-            std::cout << "Plugin not found: " << name << "\n";
-            std::cout << "Loaded plugins: ";
-            bool first = true;
-            for (const auto& p : status.providers) {
-                if (!first)
-                    std::cout << ", ";
-                std::cout << p.name;
-                first = false;
-            }
-            std::cout << "\n";
+            plugin::print_loaded_plugins_hint(status.providers, std::cerr);
+            failCommand(Error{ErrorCode::NotFound, "Plugin not found: " + name}, "Plugin health");
         }
+    } catch (const CLI::RuntimeError&) {
+        throw;
     } catch (const std::exception& e) {
-        std::cout << "Error: " << e.what() << "\n";
+        failCommand(Error{ErrorCode::InternalError, e.what()}, "Plugin health");
     }
 }
 
@@ -647,8 +642,7 @@ void PluginCommand::scanPlugins(const std::string& dir, const std::string& targe
         auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
             cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
         if (!leaseRes) {
-            printDaemonAcquireFailure("Plugin scan", leaseRes.error());
-            return;
+            failDaemonAcquire("Plugin scan", leaseRes.error());
         }
         auto leaseHandle = std::move(leaseRes.value());
         auto& client = **leaseHandle;
@@ -658,8 +652,7 @@ void PluginCommand::scanPlugins(const std::string& dir, const std::string& targe
         auto res = yams::cli::run_result<yams::daemon::PluginScanResponse>(
             client.call(req), std::chrono::milliseconds(15000));
         if (!res) {
-            std::cout << "Scan failed: " << res.error().message << "\n";
-            return;
+            failCommand(res.error(), "Plugin scan");
         }
         const auto& r = res.value();
         std::cout << "Discovered plugins (" << r.plugins.size() << "):\n";
@@ -677,8 +670,10 @@ void PluginCommand::scanPlugins(const std::string& dir, const std::string& targe
                 std::cout << "\n";
             }
         }
+    } catch (const CLI::RuntimeError&) {
+        throw;
     } catch (const std::exception& e) {
-        std::cout << "Error: " << e.what() << "\n";
+        failCommand(Error{ErrorCode::InternalError, e.what()}, "Plugin scan");
     }
 }
 
@@ -727,8 +722,7 @@ void PluginCommand::loadPlugin(const std::string& arg, const std::string& cfgJso
         auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
             cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
         if (!leaseRes) {
-            printDaemonAcquireFailure("Plugin load", leaseRes.error());
-            return;
+            failDaemonAcquire("Plugin load", leaseRes.error());
         }
         auto leaseHandle = std::move(leaseRes.value());
         auto& client = **leaseHandle;
@@ -743,17 +737,17 @@ void PluginCommand::loadPlugin(const std::string& arg, const std::string& cfgJso
                 return yams::cli::run_result<yams::daemon::StatusResponse>(
                     client.status(), std::chrono::milliseconds(5000));
             };
-            if (!plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin load"))
-                return;
-            return;
+            plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin load");
         }
         const auto& r = res.value();
         std::cout << (r.loaded ? "Loaded" : "Scanned") << ": " << r.record.name << " v"
                   << r.record.version << " (ABI " << r.record.abiVersion << ")\n";
         if (!r.message.empty())
             std::cout << "  note: " << r.message << "\n";
+    } catch (const CLI::RuntimeError&) {
+        throw;
     } catch (const std::exception& e) {
-        std::cout << "Error: " << e.what() << "\n";
+        failCommand(Error{ErrorCode::InternalError, e.what()}, "Plugin load");
     }
 }
 
@@ -768,8 +762,7 @@ void PluginCommand::unloadPlugin(const std::string& name) {
         auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
             cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
         if (!leaseRes) {
-            printDaemonAcquireFailure("Plugin unload", leaseRes.error());
-            return;
+            failDaemonAcquire("Plugin unload", leaseRes.error());
         }
         auto leaseHandle = std::move(leaseRes.value());
         auto& client = **leaseHandle;
@@ -782,13 +775,13 @@ void PluginCommand::unloadPlugin(const std::string& name) {
                 return yams::cli::run_result<yams::daemon::StatusResponse>(
                     client.status(), std::chrono::milliseconds(5000));
             };
-            if (!plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin unload"))
-                return;
-            return;
+            plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin unload");
         }
         std::cout << "Unloaded: " << name << "\n";
+    } catch (const CLI::RuntimeError&) {
+        throw;
     } catch (const std::exception& e) {
-        std::cout << "Error: " << e.what() << "\n";
+        failCommand(Error{ErrorCode::InternalError, e.what()}, "Plugin unload");
     }
 }
 
@@ -803,8 +796,7 @@ void PluginCommand::trustList(bool details) {
         auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
             cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
         if (!leaseRes) {
-            printDaemonAcquireFailure("Plugin trust list", leaseRes.error());
-            return;
+            failDaemonAcquire("Plugin trust list", leaseRes.error());
         }
         auto leaseHandle = std::move(leaseRes.value());
         auto& client = **leaseHandle;
@@ -816,9 +808,7 @@ void PluginCommand::trustList(bool details) {
                 return yams::cli::run_result<yams::daemon::StatusResponse>(
                     client.status(), std::chrono::milliseconds(5000));
             };
-            if (!plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin trust list"))
-                return;
-            return;
+            plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin trust list");
         }
         const auto& r = res.value();
         std::cout << "Trusted plugin paths (" << r.paths.size() << "):\n";
@@ -866,8 +856,10 @@ void PluginCommand::trustList(bool details) {
                 std::cout << "  - " << p.string() << "\n";
             }
         }
+    } catch (const CLI::RuntimeError&) {
+        throw;
     } catch (const std::exception& e) {
-        std::cout << "Error: " << e.what() << "\n";
+        failCommand(Error{ErrorCode::InternalError, e.what()}, "Plugin trust list");
     }
 }
 
@@ -882,8 +874,7 @@ void PluginCommand::trustAdd(const std::string& path) {
         auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
             cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
         if (!leaseRes) {
-            printDaemonAcquireFailure("Plugin trust add", leaseRes.error());
-            return;
+            failDaemonAcquire("Plugin trust add", leaseRes.error());
         }
         auto leaseHandle = std::move(leaseRes.value());
         auto& client = **leaseHandle;
@@ -896,14 +887,14 @@ void PluginCommand::trustAdd(const std::string& path) {
                 return yams::cli::run_result<yams::daemon::StatusResponse>(
                     client.status(), std::chrono::milliseconds(5000));
             };
-            if (!plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin trust add"))
-                return;
-            return;
+            plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin trust add");
         }
         std::cout << "Trusted: " << path
                   << " (scan/load queued in background; run 'yams plugin list' shortly)\n";
+    } catch (const CLI::RuntimeError&) {
+        throw;
     } catch (const std::exception& e) {
-        std::cout << "Error: " << e.what() << "\n";
+        failCommand(Error{ErrorCode::InternalError, e.what()}, "Plugin trust add");
     }
 }
 
@@ -918,8 +909,7 @@ void PluginCommand::trustRemove(const std::string& path) {
         auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
             cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
         if (!leaseRes) {
-            printDaemonAcquireFailure("Plugin trust remove", leaseRes.error());
-            return;
+            failDaemonAcquire("Plugin trust remove", leaseRes.error());
         }
         auto leaseHandle = std::move(leaseRes.value());
         auto& client = **leaseHandle;
@@ -932,13 +922,13 @@ void PluginCommand::trustRemove(const std::string& path) {
                 return yams::cli::run_result<yams::daemon::StatusResponse>(
                     client.status(), std::chrono::milliseconds(5000));
             };
-            if (!plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin trust remove"))
-                return;
-            return;
+            plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin trust remove");
         }
         std::cout << "Untrusted: " << path << "\n";
+    } catch (const CLI::RuntimeError&) {
+        throw;
     } catch (const std::exception& e) {
-        std::cout << "Error: " << e.what() << "\n";
+        failCommand(Error{ErrorCode::InternalError, e.what()}, "Plugin trust remove");
     }
 }
 
@@ -953,8 +943,7 @@ void PluginCommand::trustReset() {
         auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
             cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
         if (!leaseRes) {
-            printDaemonAcquireFailure("Plugin trust reset", leaseRes.error());
-            return;
+            failDaemonAcquire("Plugin trust reset", leaseRes.error());
         }
 
         auto leaseHandle = std::move(leaseRes.value());
@@ -968,9 +957,7 @@ void PluginCommand::trustReset() {
                 return yams::cli::run_result<yams::daemon::StatusResponse>(
                     client.status(), std::chrono::milliseconds(5000));
             };
-            (void)plugin::handle_plugin_rpc_error(listRes.error(), statusFetcher,
-                                                  "Plugin trust reset");
-            return;
+            plugin::handle_plugin_rpc_error(listRes.error(), statusFetcher, "Plugin trust reset");
         }
 
         const auto& paths = listRes.value().paths;
@@ -981,6 +968,7 @@ void PluginCommand::trustReset() {
 
         std::size_t removed = 0;
         std::vector<std::string> failed;
+        std::optional<Error> lastError;
         for (const auto& path : paths) {
             PluginTrustRemoveRequest req;
             req.path = path;
@@ -990,20 +978,28 @@ void PluginCommand::trustReset() {
                 ++removed;
             } else {
                 failed.push_back(path);
+                lastError = rmRes.error();
             }
         }
 
         std::cout << "Trust reset complete: removed " << removed << " path(s).\n";
-        if (!failed.empty()) {
-            std::cout << "Failed to remove " << failed.size() << " path(s):\n";
-            for (const auto& p : failed) {
-                std::cout << "  - " << p << "\n";
-            }
-        }
         std::cout << "Note: default plugin roots may still be scanned unless strict mode is enabled"
                   << " (YAMS_PLUGIN_DIR_STRICT=1 or daemon.plugin_dir_strict=true).\n";
+        if (!failed.empty()) {
+            std::cerr << "Failed to remove " << failed.size() << " path(s):\n";
+            for (const auto& p : failed) {
+                std::cerr << "  - " << p << "\n";
+            }
+            failCommand(Error{lastError ? lastError->code : ErrorCode::InternalError,
+                              "Failed to remove " + std::to_string(failed.size()) +
+                                  " path(s); last error: " +
+                                  (lastError ? lastError->message : std::string("unknown"))},
+                        "Plugin trust reset");
+        }
+    } catch (const CLI::RuntimeError&) {
+        throw;
     } catch (const std::exception& e) {
-        std::cout << "Error: " << e.what() << "\n";
+        failCommand(Error{ErrorCode::InternalError, e.what()}, "Plugin trust reset");
     }
 }
 
@@ -1291,7 +1287,7 @@ void PluginCommand::updatePlugins() {
 
             auto result = installer->install(name, options);
             if (!result) {
-                std::cout << "  Failed: " << result.error().message << "\n";
+                std::cerr << "  Failed: " << result.error().message << "\n";
                 ++failed;
                 lastError = result.error();
             } else {

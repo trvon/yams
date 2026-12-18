@@ -8,6 +8,7 @@
 
 #include <nlohmann/json.hpp>
 #include <yams/cli/daemon_helpers.h>
+#include <yams/cli/result_helpers.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/ipc/ipc_protocol_responses.h>
 
@@ -18,42 +19,38 @@ namespace plugin {
 using StatusResult = yams::Result<yams::daemon::StatusResponse>;
 
 inline void
-print_plugin_not_ready_hint(const std::optional<yams::daemon::StatusResponse>& statusOpt) {
-    std::cout << "Plugin subsystem is not ready yet; the daemon is still initializing plugins."
-              << '\n';
+print_plugin_not_ready_hint(const std::optional<yams::daemon::StatusResponse>& statusOpt,
+                            std::ostream& out = std::cerr) {
+    out << "Plugin subsystem is not ready yet; the daemon is still initializing plugins." << '\n';
     if (statusOpt) {
         const auto& st = *statusOpt;
         auto it = st.readinessStates.find("plugins");
         if (it != st.readinessStates.end()) {
-            std::cout << "  readiness.plugins=" << (it->second ? "true" : "false") << '\n';
+            out << "  readiness.plugins=" << (it->second ? "true" : "false") << '\n';
         }
         if (!st.lifecycleState.empty()) {
-            std::cout << "  lifecycle=" << st.lifecycleState << '\n';
+            out << "  lifecycle=" << st.lifecycleState << '\n';
         }
         if (!st.lastError.empty()) {
-            std::cout << "  last_error=" << st.lastError << '\n';
+            out << "  last_error=" << st.lastError << '\n';
         }
     }
-    std::cout << "Inspect 'yams daemon status -d' for detailed plugin state.\n";
+    out << "Inspect 'yams daemon status -d' for detailed plugin state.\n";
 }
 
 template <typename FetchStatusFn>
-inline bool handle_plugin_rpc_error(const Error& err, const FetchStatusFn& fetchStatus,
-                                    const std::string& actionLabel) {
-    if (yams::cli::is_transport_failure(err)) {
-        std::cout << actionLabel << " failed: " << err.message << '\n';
-        return false;
-    }
-    if (err.code == ErrorCode::InvalidState) {
+[[noreturn]] inline void handle_plugin_rpc_error(const Error& err, const FetchStatusFn& fetchStatus,
+                                                 const std::string& actionLabel) {
+    if (err.code == ErrorCode::InvalidState && !yams::cli::is_transport_failure(err)) {
         std::optional<yams::daemon::StatusResponse> statusOpt;
         auto status = fetchStatus();
         if (status)
             statusOpt = status.value();
-        print_plugin_not_ready_hint(statusOpt);
-        return false;
+        std::cerr << formatErrorWithHint(err.code, actionLabel + ": " + err.message) << '\n';
+        print_plugin_not_ready_hint(statusOpt, std::cerr);
+        throw CLI::RuntimeError(cliExitCode(err.code));
     }
-    std::cout << actionLabel << " failed: " << err.message << '\n';
-    return false;
+    failCommand(err, actionLabel);
 }
 
 inline std::map<std::string, std::vector<std::string>>
@@ -151,18 +148,19 @@ print_skipped_plugins(const std::vector<yams::daemon::StatusResponse::PluginSkip
     }
 }
 
-inline void print_loaded_plugins_hint(
-    const std::vector<yams::daemon::StatusResponse::ProviderInfo>& providers) {
+inline void
+print_loaded_plugins_hint(const std::vector<yams::daemon::StatusResponse::ProviderInfo>& providers,
+                          std::ostream& out = std::cout) {
     if (!providers.empty()) {
-        std::cout << "Loaded plugins: ";
+        out << "Loaded plugins: ";
         bool first = true;
         for (const auto& p : providers) {
             if (!first)
-                std::cout << ", ";
-            std::cout << p.name;
+                out << ", ";
+            out << p.name;
             first = false;
         }
-        std::cout << "\n";
+        out << "\n";
     }
 }
 
