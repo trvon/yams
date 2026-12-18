@@ -545,6 +545,7 @@ MCPServer::handleUpdateMetadata(const MCPUpdateMetadataRequest& req) {
         auto ropts = detail::makeMcpRetrievalOptions(daemon_client_config_);
         auto docService = documentService_;
         if (!docService) {
+            (void)ensureLocalServicesInitialized();
             docService = app::services::makeDocumentService(appContext_);
             if (docService) {
                 documentService_ = docService;
@@ -601,6 +602,7 @@ MCPServer::handleUpdateMetadata(const MCPUpdateMetadataRequest& req) {
     }
 
     // General path: resolve selectors via document service and apply updates (batch-safe)
+    (void)ensureLocalServicesInitialized();
     auto docService = app::services::makeDocumentService(appContext_);
     if (!docService) {
         co_return Error{ErrorCode::NotInitialized, "Document service not available"};
@@ -725,10 +727,87 @@ MCPServer::handleDeleteByName(const MCPDeleteByNameRequest& req) {
     co_return out;
 }
 
+namespace {
+
+// Iterative glob matcher supporting '*' (0+ chars) and '?' (1 char). Treats regex metacharacters
+// ('.', '[', '(', '+', '\\', etc.) literally to avoid std::regex_error and over-matching.
+bool wildcardMatch(std::string_view text, std::string_view pattern) noexcept {
+    std::size_t ti = 0;
+    std::size_t pi = 0;
+    std::size_t starIdx = std::string_view::npos;
+    std::size_t matchIdx = 0;
+    while (ti < text.size()) {
+        if (pi < pattern.size() && (pattern[pi] == '?' || pattern[pi] == text[ti])) {
+            ++ti;
+            ++pi;
+        } else if (pi < pattern.size() && pattern[pi] == '*') {
+            starIdx = pi++;
+            matchIdx = ti;
+        } else if (starIdx != std::string_view::npos) {
+            pi = starIdx + 1;
+            ti = ++matchIdx;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pattern.size() && pattern[pi] == '*') {
+        ++pi;
+    }
+    return pi == pattern.size();
+}
+
+// Resolve a restore target path strictly inside outputDir. Rejects parent-directory traversal
+// ('..') and absolute paths that would escape outputDir.
+yams::Result<std::filesystem::path> resolveSafeRestorePath(const std::filesystem::path& outputDir,
+                                                           const std::string& rawRelative) {
+    std::filesystem::path rel(rawRelative);
+    if (rel.is_absolute()) {
+        return yams::Error{yams::ErrorCode::InvalidArgument,
+                           "Restore path must be relative to output directory: " + rawRelative};
+    }
+    for (const auto& part : rel) {
+        if (part == "..") {
+            return yams::Error{yams::ErrorCode::InvalidArgument,
+                               "Restore path escapes output directory: " + rawRelative};
+        }
+    }
+
+    std::error_code ec;
+    auto baseNorm = std::filesystem::weakly_canonical(outputDir, ec);
+    if (ec || baseNorm.empty()) {
+        baseNorm = outputDir.lexically_normal();
+    }
+    const auto candidate = (baseNorm / rel).lexically_normal();
+
+    auto baseIt = baseNorm.begin();
+    auto candIt = candidate.begin();
+    for (; baseIt != baseNorm.end(); ++baseIt, ++candIt) {
+        if (candIt == candidate.end() || *baseIt != *candIt) {
+            return yams::Error{yams::ErrorCode::InvalidArgument,
+                               "Restore path escapes output directory: " + rawRelative};
+        }
+    }
+    if (candIt == candidate.end()) {
+        return yams::Error{yams::ErrorCode::InvalidArgument,
+                           "Restore path resolves to output directory itself: " + rawRelative};
+    }
+    return candidate;
+}
+
+std::string stripLeadingPathSeparators(std::string_view p) {
+    while (!p.empty() && (p.front() == '/' || p.front() == '\\')) {
+        p.remove_prefix(1);
+    }
+    return std::string(p);
+}
+
+} // namespace
+
 // Implementation of collection restore
 boost::asio::awaitable<yams::Result<yams::mcp::MCPRestoreCollectionResponse>>
 yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollectionRequest& req) {
     try {
+        (void)ensureLocalServicesInitialized();
         if (!metadataRepo_) {
             co_return Error{ErrorCode::NotInitialized, "Metadata repository not initialized"};
         }
@@ -766,14 +845,19 @@ yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollect
         MCPRestoreCollectionResponse response;
         response.dryRun = req.dryRun;
 
-        // Create output directory if needed
+        // Create or validate output directory
         std::filesystem::path outputDir(req.outputDirectory);
-        if (!req.dryRun && req.createDirs) {
-            std::error_code ec;
-            yams::common::ensureDirectories(outputDir);
-            if (ec) {
-                co_return Error{ErrorCode::IOError,
-                                "Failed to create output directory: " + ec.message()};
+        if (!req.dryRun) {
+            if (req.createDirs) {
+                std::error_code ec;
+                std::filesystem::create_directories(outputDir, ec);
+                if (ec) {
+                    co_return Error{ErrorCode::IOError,
+                                    "Failed to create output directory: " + ec.message()};
+                }
+            } else if (!std::filesystem::exists(outputDir)) {
+                co_return Error{ErrorCode::NotFound,
+                                "Output directory does not exist: " + outputDir.string()};
             }
         }
 
@@ -786,16 +870,7 @@ yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollect
             if (!req.includePatterns.empty()) {
                 shouldInclude = false;
                 for (const auto& pattern : req.includePatterns) {
-                    // Simple wildcard matching (convert * to .*)
-                    std::string regexPattern = pattern;
-                    size_t pos = 0;
-                    while ((pos = regexPattern.find("*", pos)) != std::string::npos) {
-                        regexPattern.replace(pos, 1, ".*");
-                        pos += 2;
-                    }
-
-                    std::regex rx(regexPattern);
-                    if (std::regex_match(doc.fileName, rx)) {
+                    if (wildcardMatch(doc.fileName, pattern)) {
                         shouldInclude = true;
                         break;
                     }
@@ -805,15 +880,7 @@ yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollect
             // Check exclude patterns
             if (shouldInclude && !req.excludePatterns.empty()) {
                 for (const auto& pattern : req.excludePatterns) {
-                    std::string regexPattern = pattern;
-                    size_t pos = 0;
-                    while ((pos = regexPattern.find("*", pos)) != std::string::npos) {
-                        regexPattern.replace(pos, 1, ".*");
-                        pos += 2;
-                    }
-
-                    std::regex rx(regexPattern);
-                    if (std::regex_match(doc.fileName, rx)) {
+                    if (wildcardMatch(doc.fileName, pattern)) {
                         shouldInclude = false;
                         break;
                     }
@@ -824,34 +891,35 @@ yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollect
                 continue;
             }
 
-            // Expand layout template
+            // Expand layout template (strip leading '/' from {path} so absolute document paths
+            // map beneath outputDir instead of discarding outputDir).
             std::string outputPath = req.layoutTemplate;
 
-            // Replace {path} with original file path
             size_t pos = outputPath.find("{path}");
             if (pos != std::string::npos) {
-                outputPath.replace(pos, 6, doc.filePath);
+                outputPath.replace(pos, 6, stripLeadingPathSeparators(doc.filePath));
             }
 
-            // Replace {name} with file name
             pos = outputPath.find("{name}");
             if (pos != std::string::npos) {
                 outputPath.replace(pos, 6, doc.fileName);
             }
 
-            // Replace {hash} with content hash
             pos = outputPath.find("{hash}");
             if (pos != std::string::npos) {
                 outputPath.replace(pos, 6, doc.sha256Hash);
             }
 
-            // Replace {collection} with collection name
             pos = outputPath.find("{collection}");
             if (pos != std::string::npos) {
                 outputPath.replace(pos, 12, req.collection);
             }
 
-            std::filesystem::path fullOutputPath = outputDir / outputPath;
+            auto safePathRes = resolveSafeRestorePath(outputDir, outputPath);
+            if (!safePathRes) {
+                co_return safePathRes.error();
+            }
+            const std::filesystem::path fullOutputPath = std::move(safePathRes.value());
 
             // Check if file exists and handle overwrite
             if (!req.dryRun && !req.overwrite && std::filesystem::exists(fullOutputPath)) {
@@ -875,14 +943,22 @@ yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollect
                     continue;
                 }
 
-                // Create parent directories
-                std::error_code ec;
-                yams::common::ensureDirectories(fullOutputPath.parent_path());
-                if (ec) {
-                    spdlog::error("MCP handleRestoreCollection: failed to create directory "
-                                  "for '{}': {}",
-                                  fullOutputPath.string(), ec.message());
-                    continue;
+                // Create or validate parent directories
+                const auto parentDir = fullOutputPath.parent_path();
+                if (!parentDir.empty() && !std::filesystem::exists(parentDir)) {
+                    if (!req.createDirs) {
+                        co_return Error{ErrorCode::NotFound,
+                                        "Parent directory does not exist (create_dirs=false): " +
+                                            parentDir.string()};
+                    }
+                    std::error_code ec;
+                    std::filesystem::create_directories(parentDir, ec);
+                    if (ec) {
+                        spdlog::error("MCP handleRestoreCollection: failed to create directory "
+                                      "for '{}': {}",
+                                      fullOutputPath.string(), ec.message());
+                        continue;
+                    }
                 }
 
                 // Write file

@@ -4,6 +4,7 @@
 #include <yams/mcp/mcp_server.h>
 
 #if !defined(YAMS_WASI)
+#include <yams/api/content_store_builder.h>
 #include <yams/app/services/document_ingestion_service.h>
 #include <yams/app/services/retrieval_service.h>
 #include <yams/app/services/services.hpp>
@@ -21,6 +22,7 @@
 #include <yams/downloader/downloader.hpp>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
+#include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/migration.h>
 #endif
 
@@ -867,6 +869,68 @@ boost::asio::awaitable<void> MCPServer::outboundDrainAsync() {
     }
     co_return;
 }
+
+#if !defined(YAMS_WASI)
+bool MCPServer::ensureLocalServicesInitialized() {
+    std::lock_guard<std::mutex> lock(localServicesMutex_);
+    if (store_ && metadataRepo_) {
+        appContext_.store = store_;
+        appContext_.metadataRepo = metadataRepo_;
+        return true;
+    }
+
+    yams::config::RuntimePathOverrides overrides;
+    if (!daemon_client_config_.dataDir.empty()) {
+        overrides.dataDir = daemon_client_config_.dataDir;
+    }
+    auto runtimePaths = yams::config::resolve_runtime_paths(overrides);
+    if (!runtimePaths) {
+        spdlog::warn("[MCP] Failed to resolve runtime paths for local services: {}",
+                     runtimePaths.error().message);
+        return false;
+    }
+    const auto& dataDir = runtimePaths.value().dataDir.value;
+    if (dataDir.empty() || !std::filesystem::exists(dataDir)) {
+        return false;
+    }
+
+    if (!store_) {
+        auto storeRes = api::ContentStoreBuilder()
+                            .withStoragePath(dataDir)
+                            .withChunkSize(65536)
+                            .withCompression(true)
+                            .withDeduplication(true)
+                            .build();
+        if (storeRes) {
+            store_ = std::shared_ptr<api::IContentStore>(std::move(storeRes).value());
+        } else {
+            spdlog::warn("[MCP] Failed to open local content store at '{}': {}", dataDir.string(),
+                         storeRes.error().message);
+        }
+    }
+
+    if (!metadataRepo_) {
+        const auto dbPath = dataDir / "yams.db";
+        if (std::filesystem::exists(dbPath)) {
+            metadata::ConnectionPoolConfig poolCfg{};
+            poolCfg.minConnections = 1;
+            poolCfg.maxConnections = 4;
+            auto pool = std::make_unique<metadata::ConnectionPool>(dbPath.string(), poolCfg);
+            if (auto initRes = pool->initialize(); initRes) {
+                localMetaPool_ = std::move(pool);
+                metadataRepo_ = std::make_shared<metadata::MetadataRepository>(*localMetaPool_);
+            } else {
+                spdlog::warn("[MCP] Failed to initialize local metadata pool at '{}': {}",
+                             dbPath.string(), initRes.error().message);
+            }
+        }
+    }
+
+    appContext_.store = store_;
+    appContext_.metadataRepo = metadataRepo_;
+    return store_ != nullptr && metadataRepo_ != nullptr;
+}
+#endif
 
 // MCPServer implementation
 MCPServer::MCPServer(std::unique_ptr<ITransport> transport, std::atomic<bool>* externalShutdown,

@@ -99,6 +99,7 @@ json MCPServer::readResource(const std::string& uri) {
 
     if (uri == "yams://stats") {
         // Get storage statistics
+        (void)ensureLocalServicesInitialized();
         if (!store_) {
             return makeJsonResourceResult(uri, json{{"error", "Storage not initialized"}});
         }
@@ -133,6 +134,7 @@ json MCPServer::readResource(const std::string& uri) {
         }
     } else if (uri == "yams://recent") {
         // Get recent documents
+        (void)ensureLocalServicesInitialized();
         if (!metadataRepo_) {
             return makeJsonResourceResult(uri,
                                           json{{"error", "Metadata repository not initialized"}});
