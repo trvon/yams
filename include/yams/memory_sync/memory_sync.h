@@ -36,13 +36,13 @@ namespace yams::memory_sync {
 
 struct MemorySyncControl {
     std::function<bool()> isCancelled{};
-    std::function<bool()> canAdmitRemoteWork;
+    std::function<bool()> canAdmitRemoteWork{};
     /// The loop is the backend's only writer (direct transport's local op store), so a
     /// complete scan stays valid until the loop itself stores or removes an object.
     bool exclusiveBackend{false};
     /// Cooperative local/background pacing. May wait briefly but must remain cancellable.
     /// Unlike admission rejection it preserves the current bounded sweep's progress.
-    std::function<Result<void>()> cooperate;
+    std::function<Result<void>()> cooperate{};
 };
 
 /// Tombstone collection is disabled unless the deployment supplies its complete,

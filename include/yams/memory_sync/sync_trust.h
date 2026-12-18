@@ -138,8 +138,8 @@ private:
     struct TrackedNonce {
         NonceState state{NonceState::Active};
         std::int64_t expiresAtUnixSec{0};
-        NodeId inviterNodeId;
-        std::string inviterPubKey;
+        NodeId inviterNodeId{};
+        std::string inviterPubKey{};
     };
 
     [[nodiscard]] std::int64_t nowUnixSec() const;

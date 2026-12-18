@@ -158,7 +158,7 @@ struct CompleteDocumentEmbeddingsByHashesOp {
     std::vector<metadata::EmbeddingDerivationToken> derivations{};
     // Optional per-attempt acknowledgement. A successful result reports requested and committed
     // counts; callers that require a full commit must compare completed with requested.
-    EmbeddingCompletionAcknowledgementCallback acknowledgement;
+    EmbeddingCompletionAcknowledgementCallback acknowledgement{};
 };
 struct InsertRelationshipOp {
     metadata::DocumentRelationship relationship;

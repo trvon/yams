@@ -200,7 +200,7 @@ struct BatchDocumentInsert {
     bool updatePathTreeInTransaction = false;
     bool initializePathSeriesInTransaction = false;
     bool recordPathHeadInTransaction = false;
-    std::optional<BatchContentEntry> inlineContent;
+    std::optional<BatchContentEntry> inlineContent{};
 };
 
 struct DocumentInsertOutcome {
