@@ -694,6 +694,7 @@ void ResourceGovernor::updateScalingCapsLocked(ResourcePressureLevel level) {
     struct ScalingPolicy {
         std::uint32_t ingest;
         std::uint32_t search;
+        std::uint32_t grep;
         std::uint32_t extraction;
         std::uint32_t kg;
         std::uint32_t enrich;
@@ -705,6 +706,7 @@ void ResourceGovernor::updateScalingCapsLocked(ResourcePressureLevel level) {
         return ScalingPolicy{
             TuneAdvisor::maxIngestWorkers(),
             TuneAdvisor::searchConcurrencyLimit(),
+            TuneAdvisor::grepInflightLimit(),
             postIngest.extraction,
             postIngest.kg,
             std::max({postIngest.symbol, postIngest.entity, postIngest.title}),
@@ -716,6 +718,7 @@ void ResourceGovernor::updateScalingCapsLocked(ResourcePressureLevel level) {
     // PBI-081 Phase 3: unified enrich budget covers symbol+entity+title sub-stages.
     const auto defaultIngest = policy.ingest;
     const auto defaultSearch = policy.search;
+    const auto defaultGrep = policy.grep;
     const auto defaultExtract = policy.extraction;
     const auto defaultKg = policy.kg;
     const auto defaultEnrich = policy.enrich;
@@ -727,6 +730,7 @@ void ResourceGovernor::updateScalingCapsLocked(ResourcePressureLevel level) {
             scalingCaps_ = ScalingCaps{
                 .ingestWorkers = defaultIngest,
                 .searchConcurrency = defaultSearch,
+                .grepConcurrency = defaultGrep,
                 .extractionConcurrency = defaultExtract,
                 .kgConcurrency = defaultKg,
                 .enrichConcurrency = defaultEnrich,
@@ -744,6 +748,7 @@ void ResourceGovernor::updateScalingCapsLocked(ResourcePressureLevel level) {
             scalingCaps_ = ScalingCaps{
                 .ingestWorkers = slowDown(defaultIngest, warningScale),
                 .searchConcurrency = slowDown(defaultSearch, warningScale),
+                .grepConcurrency = slowDown(defaultGrep, warningScale),
                 .extractionConcurrency = slowDown(defaultExtract, warningScale),
                 .kgConcurrency = slowDown(defaultKg, warningScale),
                 .enrichConcurrency = slowDown(defaultEnrich, warningScale),
@@ -761,6 +766,7 @@ void ResourceGovernor::updateScalingCapsLocked(ResourcePressureLevel level) {
             scalingCaps_ = ScalingCaps{
                 .ingestWorkers = std::min(defaultIngest, 2u),
                 .searchConcurrency = std::min(defaultSearch, 2u),
+                .grepConcurrency = std::min(defaultGrep, 2u),
                 .extractionConcurrency = std::min(defaultExtract, 2u),
                 .kgConcurrency = std::min(defaultKg, 2u),
                 .enrichConcurrency = std::min(defaultEnrich, 2u),
@@ -775,6 +781,7 @@ void ResourceGovernor::updateScalingCapsLocked(ResourcePressureLevel level) {
             scalingCaps_ = ScalingCaps{
                 .ingestWorkers = 1,
                 .searchConcurrency = 1,
+                .grepConcurrency = 1,
                 .extractionConcurrency = 0,
                 .kgConcurrency = 0,
                 .enrichConcurrency = 0,
@@ -1309,6 +1316,14 @@ std::uint32_t ResourceGovernor::maxSearchConcurrency() const {
     }
     std::shared_lock lock(mutex_);
     return scalingCaps_.searchConcurrency;
+}
+
+std::uint32_t ResourceGovernor::maxGrepConcurrency() const {
+    if (!TuneAdvisor::enableResourceGovernor()) {
+        return TuneAdvisor::grepInflightLimit();
+    }
+    std::shared_lock lock(mutex_);
+    return scalingCaps_.grepConcurrency;
 }
 
 std::uint32_t ResourceGovernor::maxEnrichConcurrency() const {

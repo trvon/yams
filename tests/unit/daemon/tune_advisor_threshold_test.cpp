@@ -1094,3 +1094,45 @@ TEST_CASE("Request and search pool sizes come from TuneAdvisor",
     CHECK(TuneAdvisor::requestExecutorThreads() == 6);
     CHECK(TuneAdvisor::searchRuntimeThreads() == 3);
 }
+
+TEST_CASE("Grep inflight limit scales with WorkCoordinator capacity and list wait tolerates bursts",
+          "[daemon][tune][advisor][catch2]") {
+    struct Restore {
+        unsigned hw{TuneAdvisor::hardwareConcurrency()};
+        ~Restore() { TuneAdvisor::setHardwareConcurrencyForTests(hw); }
+    } restore;
+
+    // Default list admission wait must tolerate bursts over large-corpus scans (>200ms).
+    CHECK(TuneAdvisor::listAdmissionWaitMs() == 2000u);
+
+    for (unsigned hw : {4u, 8u, 16u, 32u}) {
+        TuneAdvisor::setHardwareConcurrencyForTests(hw);
+
+        const uint32_t eff = [&] {
+            ProfileGuard guard(TuneAdvisor::Profile::Efficient);
+            return TuneAdvisor::grepInflightLimit();
+        }();
+        const uint32_t bal = [&] {
+            ProfileGuard guard(TuneAdvisor::Profile::Balanced);
+            const uint32_t workers = TuneAdvisor::workCoordinatorThreads();
+            const uint32_t limit = TuneAdvisor::grepInflightLimit();
+            CHECK(limit >= 2u);
+            CHECK(limit <= workers / 2u);
+            CHECK(limit <= 8u);
+            return limit;
+        }();
+        const uint32_t agg = [&] {
+            ProfileGuard guard(TuneAdvisor::Profile::Aggressive);
+            const uint32_t workers = TuneAdvisor::workCoordinatorThreads();
+            const uint32_t limit = TuneAdvisor::grepInflightLimit();
+            CHECK(limit >= 3u);
+            CHECK(limit <= workers);
+            CHECK(limit <= 12u);
+            return limit;
+        }();
+
+        CHECK(eff >= 1u);
+        CHECK(eff <= bal);
+        CHECK(bal <= agg);
+    }
+}

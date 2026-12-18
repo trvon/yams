@@ -1915,7 +1915,7 @@ RequestDispatcher::handleUpdateDocumentRequest(const UpdateDocumentRequest& req)
 boost::asio::awaitable<Response> RequestDispatcher::handleGrepRequest(const GrepRequest& req) {
     co_return co_await yams::daemon::dispatch::guard_await(
         "grep", [this, req]() -> boost::asio::awaitable<Response> {
-            const uint32_t grepInflightLimit = TuneAdvisor::grepInflightLimit();
+            const uint32_t grepInflightLimit = ResourceGovernor::instance().maxGrepConcurrency();
             const uint32_t grepAdmissionWaitMs = TuneAdvisor::grepAdmissionWaitMs();
             auto grepInflightGuard = co_await acquireBoundedAdmission(
                 state_->stats.grepRequestsActive, state_->stats.grepRequestsRejected,

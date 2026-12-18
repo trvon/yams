@@ -1444,7 +1444,7 @@ uint32_t TuneAdvisor::listAdmissionWaitMs() {
     uint32_t ov = listAdmissionWaitMsOverride_.load(std::memory_order_relaxed);
     if (ov != 0)
         return ov;
-    return 200;
+    return 2000;
 }
 
 void TuneAdvisor::setListAdmissionWaitMs(uint32_t v) {
@@ -1456,14 +1456,15 @@ uint32_t TuneAdvisor::grepInflightLimit() {
     uint32_t ov = grepInflightLimitOverride_.load(std::memory_order_relaxed);
     if (ov != 0)
         return ov;
+    const uint32_t workers = workCoordinatorThreads();
     switch (tuningProfile()) {
         case Profile::Efficient:
-            return 1;
+            return std::clamp<uint32_t>(workers / 4u, 1u, 4u);
         case Profile::Aggressive:
-            return 3;
+            return std::clamp<uint32_t>((workers * 3u) / 4u, 3u, 12u);
         case Profile::Balanced:
         default:
-            return 1;
+            return std::clamp<uint32_t>(workers / 2u, 2u, 8u);
     }
 }
 
