@@ -740,6 +740,15 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
+    'name': 'repair_scan_governance',
+    'sources': files('unit/daemon/repair_scan_governance_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'repair', 'governance'],
+    'timeout': 60,
+    'is_parallel': false,
+  }]
+
+  catch2_test_table += [{
     'name': 'p2p_transport',
     'sources': files('unit/daemon/p2p_transport_catch2_test.cpp'),
     'deps': test_deps,
