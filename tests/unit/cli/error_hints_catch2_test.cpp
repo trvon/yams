@@ -66,6 +66,37 @@ TEST_CASE("ErrorHints - Config key containing 'daemon' does not trigger daemon c
     CHECK(hint.command != "yams daemon start");
 }
 
+TEST_CASE("ErrorHints - Config key and config file errors bypass generic subsystem hints",
+          "[cli][error_hints][catch2]") {
+    SECTION("missing embeddings.model key does not trigger embedding or model-download hints") {
+        auto hint =
+            getErrorHint(ErrorCode::NotFound, "Key 'embeddings.model' not found in configuration");
+        CHECK(hint.hint.empty());
+        CHECK(hint.command.empty());
+    }
+
+    SECTION("missing search.fts_tokenizer key does not trigger FTS5 corruption hint") {
+        auto hint = getErrorHint(ErrorCode::NotFound,
+                                 "Key 'search.fts_tokenizer' not found in configuration");
+        CHECK(hint.hint.empty());
+        CHECK(hint.command.empty());
+    }
+
+    SECTION("missing configuration file with 'daemon' in path does not trigger daemon hint") {
+        auto hint =
+            getErrorHint(ErrorCode::FileNotFound, "Configuration file not found: /tmp/daemon.toml");
+        CHECK(hint.hint == "Verify the file path exists and is accessible");
+        CHECK(hint.command.empty());
+    }
+
+    SECTION("invalid configuration key containing subsystem words falls back to command help") {
+        auto hint = getErrorHint(ErrorCode::InvalidArgument,
+                                 "Invalid configuration key: 'vector.bad key'", "config");
+        CHECK(hint.hint.empty());
+        CHECK(hint.command == "yams config --help");
+    }
+}
+
 TEST_CASE("ErrorHints - Socket error pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::NetworkError, "socket connection failed");
     CHECK(hint.hint == "Daemon connection issue detected");

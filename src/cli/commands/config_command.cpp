@@ -381,14 +381,14 @@ private:
             auto config = yams::config::parse_simple_toml(configPath);
 
             // Look for the key
-            if (config.find(key_) != config.end()) {
+            if (auto it = config.find(key_); it != config.end()) {
                 if (cli_ && cli_->getJsonOutput()) {
                     nlohmann::json out;
                     out["key"] = key_;
-                    out["value"] = config[key_];
+                    out["value"] = it->second;
                     std::cout << out.dump(2) << "\n";
                 } else {
-                    std::cout << config[key_] << "\n";
+                    std::cout << it->second << "\n";
                 }
             } else {
                 return Error{ErrorCode::NotFound, "Key '" + key_ + "' not found in configuration"};

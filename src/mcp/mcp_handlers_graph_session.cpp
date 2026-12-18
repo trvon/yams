@@ -193,9 +193,8 @@ MCPServer::handleSessionPin(const MCPSessionPinRequest& req) {
     if (req.path.empty()) {
         co_return Error{ErrorCode::InvalidArgument, "path is required"};
     }
-    // Create a document service bound to the MCP app context
-    (void)ensureLocalServicesInitialized();
-    auto docService = app::services::makeDocumentService(appContext_);
+    // Acquire a thread-safe local document service snapshot
+    auto docService = ensureLocalDocumentService();
     if (!docService) {
         co_return Error{ErrorCode::NotInitialized, "Document service not available"};
     }
@@ -251,9 +250,8 @@ MCPServer::handleSessionUnpin(const MCPSessionUnpinRequest& req) {
     if (req.path.empty()) {
         co_return Error{ErrorCode::InvalidArgument, "path is required"};
     }
-    // Create a document service bound to the MCP app context
-    (void)ensureLocalServicesInitialized();
-    auto docService = app::services::makeDocumentService(appContext_);
+    // Acquire a thread-safe local document service snapshot
+    auto docService = ensureLocalDocumentService();
     if (!docService) {
         co_return Error{ErrorCode::NotInitialized, "Document service not available"};
     }

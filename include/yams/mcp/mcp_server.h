@@ -352,10 +352,10 @@ public:
         yams::cli::cli_pool_reset_for_test();
     }
     void testSetDaemonClientDataDir(const std::filesystem::path& p) {
+        std::lock_guard<std::mutex> lock(localServicesMutex_);
         daemon_client_config_.dataDir = p;
         daemon_client_shared_.reset();
         daemon_client_ = nullptr;
-        std::lock_guard<std::mutex> lock(localServicesMutex_);
         documentService_.reset();
         appContext_ = app::services::AppContext{};
         metadataRepo_.reset();
@@ -421,6 +421,14 @@ public:
     boost::asio::awaitable<Result<MCPRestoreCollectionResponse>>
     testHandleRestoreCollection(const MCPRestoreCollectionRequest& req) {
         return handleRestoreCollection(req);
+    }
+    boost::asio::awaitable<Result<MCPListCollectionsResponse>>
+    testHandleListCollections(const MCPListCollectionsRequest& req) {
+        return handleListCollections(req);
+    }
+    boost::asio::awaitable<Result<MCPSessionPinResponse>>
+    testHandleSessionPin(const MCPSessionPinRequest& req) {
+        return handleSessionPin(req);
     }
     json testReadResource(const std::string& uri) { return readResource(uri); }
 
@@ -530,12 +538,29 @@ private:
     json describeAllOps() const;
 
 #if !defined(YAMS_WASI)
+    struct LocalServicesSnapshot {
+        std::shared_ptr<api::IContentStore> store;
+        std::shared_ptr<metadata::MetadataRepository> metadataRepo;
+        app::services::AppContext appContext;
+
+        [[nodiscard]] bool ready() const noexcept {
+            return store != nullptr && metadataRepo != nullptr;
+        }
+    };
+
     // Lazily initialize local store_/metadataRepo_/appContext_ from resolved dataDir on first
     // local-service call (restore, session pin/unpin, batch update, yams://recent, yams://stats).
-    bool ensureLocalServicesInitialized();
+    // Returns a value snapshot copied under localServicesMutex_ so concurrent handlers never
+    // race on member fields.
+    LocalServicesSnapshot ensureLocalServicesInitialized();
+    LocalServicesSnapshot ensureLocalServicesInitializedLocked();
+    std::shared_ptr<app::services::IDocumentService> ensureLocalDocumentService();
 
-    // Core services
+    // Core services — localMetaPool_ MUST be declared before store_, metadataRepo_, appContext_,
+    // and documentService_ so C++ reverse-order destruction tears down MetadataRepository (which
+    // holds a non-owning ConnectionPool&) before the pool itself.
     std::mutex localServicesMutex_;
+    std::shared_ptr<yams::metadata::ConnectionPool> localMetaPool_;
     std::shared_ptr<api::IContentStore> store_;
     std::shared_ptr<metadata::MetadataRepository> metadataRepo_;
     std::shared_ptr<search::SearchEngine> searchEngine_;
@@ -548,7 +573,6 @@ private:
     std::shared_ptr<app::services::IDownloadService> downloadService_;
     std::shared_ptr<app::services::IIndexingService> indexingService_;
     std::shared_ptr<app::services::IStatsService> statsService_;
-    std::unique_ptr<yams::metadata::ConnectionPool> localMetaPool_;
 #endif
 
     std::atomic<bool> initialized_{false};

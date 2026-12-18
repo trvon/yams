@@ -25,6 +25,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <typeindex>
 #include <unordered_map>
 #include <vector>
@@ -2214,5 +2215,262 @@ TEST_CASE("MCPServer initializes local services lazily and enforces restore safe
         REQUIRE_FALSE(nestedRes.has_value());
         CHECK(nestedRes.error().code == ErrorCode::NotFound);
         CHECK_FALSE(std::filesystem::exists(outDir / "nested"));
+    }
+
+    SECTION("trailing slash on non-existent outputDirectory succeeds in dry-run") {
+        const std::string trailingOut = (tempRoot / "dry_run_trailing").string() + "/";
+        MCPRestoreCollectionRequest req;
+        req.collection = "docs";
+        req.outputDirectory = trailingOut;
+        req.layoutTemplate = "{path}";
+        req.includePatterns = {"*.md"};
+        req.dryRun = true;
+
+        auto res = runRestore(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().filesRestored == 1);
+        REQUIRE(res.value().restoredPaths.size() == 1);
+        CHECK(res.value().restoredPaths[0].find("notes.md") != std::string::npos);
+    }
+
+    SECTION("relative dot paths and empty outputDirectory are rejected") {
+        std::filesystem::create_directories(outDir);
+
+        for (const char* tpl : {".", "./"}) {
+            MCPRestoreCollectionRequest dotReq;
+            dotReq.collection = "docs";
+            dotReq.outputDirectory = outDir.string();
+            dotReq.layoutTemplate = tpl;
+            dotReq.includePatterns = {"notes.md"};
+            dotReq.dryRun = true;
+            auto dotRes = runRestore(dotReq);
+            REQUIRE_FALSE(dotRes.has_value());
+            CHECK(dotRes.error().code == ErrorCode::InvalidArgument);
+            CHECK(dotRes.error().message.find("output directory itself") != std::string::npos);
+        }
+
+        MCPRestoreCollectionRequest emptyOutReq;
+        emptyOutReq.collection = "docs";
+        emptyOutReq.outputDirectory.clear();
+        emptyOutReq.layoutTemplate = "{name}";
+        emptyOutReq.dryRun = true;
+        auto emptyOutRes = runRestore(emptyOutReq);
+        REQUIRE_FALSE(emptyOutRes.has_value());
+        CHECK(emptyOutRes.error().code == ErrorCode::InvalidArgument);
+    }
+
+    SECTION("pre-existing symlinks (directory and dangling leaf) escaping outputDir are rejected") {
+        const auto outsideDir = tempRoot / "outside";
+        std::filesystem::create_directories(outDir);
+        std::filesystem::create_directories(outsideDir);
+
+        std::error_code symEc;
+        std::filesystem::create_directory_symlink(outsideDir, outDir / "link_dir", symEc);
+        REQUIRE_FALSE(symEc);
+
+        MCPRestoreCollectionRequest dirLinkReq;
+        dirLinkReq.collection = "docs";
+        dirLinkReq.outputDirectory = outDir.string();
+        dirLinkReq.layoutTemplate = "link_dir/{name}";
+        dirLinkReq.includePatterns = {"notes.md"};
+        dirLinkReq.createDirs = true;
+        dirLinkReq.overwrite = true;
+        auto dirLinkRes = runRestore(dirLinkReq);
+        REQUIRE_FALSE(dirLinkRes.has_value());
+        CHECK(dirLinkRes.error().code == ErrorCode::InvalidArgument);
+        CHECK_FALSE(std::filesystem::exists(outsideDir / "notes.md"));
+
+        // Dangling leaf symlink whose target does not exist yet must also be rejected.
+        std::filesystem::create_symlink(outsideDir / "pwned.txt", outDir / "notes.md", symEc);
+        REQUIRE_FALSE(symEc);
+
+        MCPRestoreCollectionRequest leafLinkReq;
+        leafLinkReq.collection = "docs";
+        leafLinkReq.outputDirectory = outDir.string();
+        leafLinkReq.layoutTemplate = "{name}";
+        leafLinkReq.includePatterns = {"notes.md"};
+        leafLinkReq.createDirs = true;
+        leafLinkReq.overwrite = true;
+        auto leafLinkRes = runRestore(leafLinkReq);
+        REQUIRE_FALSE(leafLinkRes.has_value());
+        CHECK(leafLinkRes.error().code == ErrorCode::InvalidArgument);
+        CHECK_FALSE(std::filesystem::exists(outsideDir / "pwned.txt"));
+    }
+}
+
+TEST_CASE("MCPServer local services: safe teardown order and race-free concurrent lazy init",
+          "[mcp][handlers][lifetime][concurrency]") {
+    const auto tempRoot =
+        std::filesystem::temp_directory_path() /
+        ("yams_mcp_concurrent_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto dataDir = tempRoot / "data";
+    const auto outDir = tempRoot / "out";
+    std::filesystem::create_directories(dataDir);
+
+    struct Cleanup {
+        std::filesystem::path root;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    } cleanup{tempRoot};
+
+    {
+        auto storeRes = api::ContentStoreBuilder()
+                            .withStoragePath(dataDir)
+                            .withChunkSize(65536)
+                            .withCompression(false)
+                            .withDeduplication(true)
+                            .build();
+        REQUIRE(storeRes.has_value());
+        auto store = std::move(storeRes).value();
+
+        metadata::ConnectionPoolConfig poolCfg{};
+        poolCfg.minConnections = 1;
+        poolCfg.maxConnections = 4;
+        metadata::ConnectionPool pool((dataDir / "yams.db").string(), poolCfg);
+        REQUIRE(pool.initialize().has_value());
+        metadata::MetadataRepository repo(pool);
+
+        const std::string payload = "concurrent-init-doc";
+        auto putRes = store->storeBytes(std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(payload.data()), payload.size()));
+        REQUIRE(putRes.has_value());
+
+        metadata::DocumentInfo doc;
+        doc.fileName = "alpha.txt";
+        doc.filePath = "/alpha.txt";
+        doc.fileExtension = ".txt";
+        doc.sha256Hash = putRes.value().contentHash;
+        doc.mimeType = "text/plain";
+        doc.fileSize = static_cast<int64_t>(payload.size());
+        auto idRes = repo.insertDocument(doc);
+        REQUIRE(idRes.has_value());
+        REQUIRE(repo.setMetadata(idRes.value(), "collection", metadata::MetadataValue("local_only"))
+                    .has_value());
+    }
+
+    SECTION("construction, lazy local init, and destruction tear down pool after repository") {
+        // Construct on the stack and destroy directly without resetting dataDir first.
+        MCPServer server(std::make_unique<NullMcpTransport>());
+        server.testSetDaemonClientDataDir(dataDir);
+
+        auto recent = server.testReadResource("yams://recent");
+        REQUIRE(recent.contains("contents"));
+        CHECK(recent["contents"][0]["text"].get<std::string>().find("alpha.txt") !=
+              std::string::npos);
+
+        auto stats = server.testReadResource("yams://stats");
+        REQUIRE(stats.contains("contents"));
+        CHECK(stats["contents"][0]["text"].get<std::string>().find("totalObjects") !=
+              std::string::npos);
+    }
+
+    SECTION("concurrent cold-start lazy init and handlers are race-free") {
+        MCPServer server(std::make_unique<NullMcpTransport>());
+        server.testSetDaemonClientDataDir(dataDir);
+
+        constexpr int kThreads = 6;
+        constexpr int kIterations = 4;
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::atomic<int> failures{0};
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&, t]() {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                for (int i = 0; i < kIterations; ++i) {
+                    if ((t + i) % 4 == 0) {
+                        auto r = server.testReadResource("yams://recent");
+                        if (!r.contains("contents") ||
+                            r["contents"][0]["text"].get<std::string>().find("alpha.txt") ==
+                                std::string::npos) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else if ((t + i) % 4 == 1) {
+                        auto s = server.testReadResource("yams://stats");
+                        if (!s.contains("contents") ||
+                            s["contents"][0]["text"].get<std::string>().find("totalObjects") ==
+                                std::string::npos) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else if ((t + i) % 4 == 2) {
+                        MCPRestoreCollectionRequest req;
+                        req.collection = "local_only";
+                        req.outputDirectory = outDir.string();
+                        req.layoutTemplate = "{name}";
+                        req.dryRun = true;
+                        auto fut = boost::asio::co_spawn(
+                            yams::daemon::GlobalIOContext::global_executor(),
+                            [&server, req]()
+                                -> boost::asio::awaitable<Result<MCPRestoreCollectionResponse>> {
+                                co_return co_await server.testHandleRestoreCollection(req);
+                            },
+                            boost::asio::use_future);
+                        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            auto res = fut.get();
+                            if (!res || res.value().filesRestored != 1) {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    } else {
+                        MCPSessionPinRequest pinReq;
+                        pinReq.path = "*nonexistent_pattern*";
+                        auto fut = boost::asio::co_spawn(
+                            yams::daemon::GlobalIOContext::global_executor(),
+                            [&server,
+                             pinReq]() -> boost::asio::awaitable<Result<MCPSessionPinResponse>> {
+                                co_return co_await server.testHandleSessionPin(pinReq);
+                            },
+                            boost::asio::use_future);
+                        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready ||
+                            !fut.get().has_value()) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            });
+        }
+
+        while (ready.load(std::memory_order_acquire) < kThreads) {
+            std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+        for (auto& w : workers) {
+            w.join();
+        }
+        CHECK(failures.load() == 0);
+    }
+
+    SECTION("list_collections stays daemon-routed even after lazy local services initialize") {
+        TestHarness h;
+        h.transport->on<MetadataValueCountsRequest>(
+            [](const MetadataValueCountsRequest&) -> Result<Response> {
+                MetadataValueCountsResponse resp;
+                resp.valueCounts["collection"] = {{"daemon_col", 3}};
+                return Response{std::move(resp)};
+            });
+
+        // Initialize local services against a DB with a distinct "local_only" collection.
+        h.server->testSetDaemonClientDataDir(dataDir);
+        auto recent = h.server->testReadResource("yams://recent");
+        REQUIRE(recent.contains("contents"));
+        CHECK(recent["contents"][0]["text"].get<std::string>().find("alpha.txt") !=
+              std::string::npos);
+
+        // Rebind daemon client to mock transport and verify list_collections still queries daemon.
+        auto res = h.callQueryStep("list_collections");
+        REQUIRE_FALSE(isQueryStepError(res));
+        auto data = extractData(res);
+        REQUIRE(data["collections"].size() == 1);
+        CHECK(data["collections"][0] == "daemon_col");
     }
 }

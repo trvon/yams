@@ -99,12 +99,12 @@ json MCPServer::readResource(const std::string& uri) {
 
     if (uri == "yams://stats") {
         // Get storage statistics
-        (void)ensureLocalServicesInitialized();
-        if (!store_) {
+        auto local = ensureLocalServicesInitialized();
+        if (!local.store) {
             return makeJsonResourceResult(uri, json{{"error", "Storage not initialized"}});
         }
-        auto stats = store_->getStats();
-        auto health = store_->checkHealth();
+        auto stats = local.store->getStats();
+        auto health = local.store->checkHealth();
 
         return makeJsonResourceResult(uri, json{{"storage",
                                                  {{"totalObjects", stats.totalObjects},
@@ -134,12 +134,12 @@ json MCPServer::readResource(const std::string& uri) {
         }
     } else if (uri == "yams://recent") {
         // Get recent documents
-        (void)ensureLocalServicesInitialized();
-        if (!metadataRepo_) {
+        auto local = ensureLocalServicesInitialized();
+        if (!local.metadataRepo) {
             return makeJsonResourceResult(uri,
                                           json{{"error", "Metadata repository not initialized"}});
         }
-        auto docsResult = metadata::queryDocumentsByPattern(*metadataRepo_, "%");
+        auto docsResult = metadata::queryDocumentsByPattern(*local.metadataRepo, "%");
         if (!docsResult) {
             return makeJsonResourceResult(uri, json{{"error", "Failed to list documents"}});
         }

@@ -1945,28 +1945,39 @@ void RepairService::registerDefaultOperations() {
     add(
         "orphans", 120, [](const RepairRequest& r) { return r.repairOrphans || r.repairAll; },
         [this](RepairOperationContext& ctx) {
-            return cleanOrphanedMetadata(ctx.request.dryRun, ctx.request.verbose,
-                                         ctx.request.removeCorrupt, ctx.progress);
+            return cleanOrphanedMetadata(
+                ctx.request.dryRun, ctx.request.verbose, ctx.request.removeCorrupt, ctx.progress,
+                RepairScanGovernance{ctx.request.foreground, ctx.cancelRequested,
+                                     &ctx.scanHostAdmitted});
         });
     add(
         "mime", 110, [](const RepairRequest& r) { return r.repairMime || r.repairAll; },
         [this](RepairOperationContext& ctx) {
-            return repairMimeTypes(ctx.request.dryRun, ctx.request.verbose, ctx.progress);
+            return repairMimeTypes(ctx.request.dryRun, ctx.request.verbose, ctx.progress,
+                                   RepairScanGovernance{ctx.request.foreground, ctx.cancelRequested,
+                                                        &ctx.scanHostAdmitted});
         });
     add(
         "downloads", 100, [](const RepairRequest& r) { return r.repairDownloads || r.repairAll; },
         [this](RepairOperationContext& ctx) {
-            return repairDownloads(ctx.request.dryRun, ctx.request.verbose, ctx.progress);
+            return repairDownloads(ctx.request.dryRun, ctx.request.verbose, ctx.progress,
+                                   RepairScanGovernance{ctx.request.foreground, ctx.cancelRequested,
+                                                        &ctx.scanHostAdmitted});
         });
     add(
         "path_tree", 90, [](const RepairRequest& r) { return r.repairPathTree || r.repairAll; },
         [this](RepairOperationContext& ctx) {
-            return rebuildPathTree(ctx.request.dryRun, ctx.progress, ctx.cancelRequested);
+            return rebuildPathTree(ctx.request.dryRun, ctx.progress, ctx.cancelRequested,
+                                   RepairScanGovernance{ctx.request.foreground, ctx.cancelRequested,
+                                                        &ctx.scanHostAdmitted});
         });
     add(
         "dedupe", 80, [](const RepairRequest& r) { return r.repairDedupe || r.repairAll; },
         [this](RepairOperationContext& ctx) {
-            return applySemanticDedupe(ctx.request, ctx.progress);
+            return applySemanticDedupe(ctx.request, ctx.progress,
+                                       RepairScanGovernance{ctx.request.foreground,
+                                                            ctx.cancelRequested,
+                                                            &ctx.scanHostAdmitted});
         });
     add(
         "chunks", 70, [](const RepairRequest& r) { return r.repairChunks || r.repairAll; },
@@ -2300,10 +2311,18 @@ namespace {
 constexpr std::size_t kRepairScanGovernanceStride = 256;
 
 // Entry admission check for full-corpus repair scans. Defers under Critical/Emergency daemon
-// pressure, admission throttling, or elevated host pressure (via DeferrableWork::RepairScan).
-std::optional<std::string> checkRepairScanEntry(bool shuttingDown) {
+// pressure or admission throttling. Host-wide pressure deferral (DeferrableWork::RepairScan)
+// applies only to background/non-foreground scans and is admitted at most once per repair run
+// when hostAdmittedCache is provided (preventing repairAll from consuming a forced pass on the
+// first operation and re-deferring the rest).
+std::optional<std::string> checkRepairScanEntry(bool shuttingDown, bool foreground,
+                                                std::atomic<bool>* cancelRequested,
+                                                std::optional<bool>* hostAdmittedCache) {
     if (shuttingDown) {
         return std::string("Repair scan cancelled: service shutting down");
+    }
+    if (cancelRequested && cancelRequested->load(std::memory_order_relaxed)) {
+        return std::string("Repair scan canceled");
     }
     auto& governor = ResourceGovernor::instance();
     if (!governor.canAdmitWork()) {
@@ -2314,17 +2333,33 @@ std::optional<std::string> checkRepairScanEntry(bool shuttingDown) {
         return std::string("Repair scan deferred: ") + std::string(pressureLevelName(pressure)) +
                " resource pressure";
     }
-    if (!governor.admitDeferrable(DeferrableWork::RepairScan)) {
-        return std::string("Repair scan deferred: host pressure elevated");
+    if (!foreground) {
+        bool admitted = true;
+        if (hostAdmittedCache) {
+            if (!hostAdmittedCache->has_value()) {
+                *hostAdmittedCache = governor.admitDeferrable(DeferrableWork::RepairScan);
+            }
+            admitted = **hostAdmittedCache;
+        } else {
+            admitted = governor.admitDeferrable(DeferrableWork::RepairScan);
+        }
+        if (!admitted) {
+            return std::string("Repair scan deferred: host pressure elevated");
+        }
     }
     return std::nullopt;
 }
 
 // Per-batch continuation check for an already-admitted full-corpus repair scan. Aborts cleanly on
-// shutdown or Critical/Emergency pressure, and yields cooperatively under Warning or host pressure.
-std::optional<std::string> checkRepairScanContinue(bool shuttingDown) {
+// shutdown, explicit cancellation, or Critical/Emergency daemon pressure, and yields cooperatively
+// under Warning pressure (or elevated host pressure for background scans).
+std::optional<std::string> checkRepairScanContinue(bool shuttingDown, bool foreground,
+                                                   std::atomic<bool>* cancelRequested) {
     if (shuttingDown) {
         return std::string("Repair scan cancelled: service shutting down");
+    }
+    if (cancelRequested && cancelRequested->load(std::memory_order_relaxed)) {
+        return std::string("Repair scan canceled");
     }
     auto& governor = ResourceGovernor::instance();
     if (!governor.canAdmitWork()) {
@@ -2335,7 +2370,8 @@ std::optional<std::string> checkRepairScanContinue(bool shuttingDown) {
         return std::string("Repair scan deferred mid-scan: ") +
                std::string(pressureLevelName(pressure)) + " resource pressure";
     }
-    if (pressure >= ResourcePressureLevel::Warning || governor.hostPressureElevated()) {
+    if (pressure >= ResourcePressureLevel::Warning ||
+        (!foreground && governor.hostPressureElevated())) {
         std::this_thread::yield();
     }
     return std::nullopt;
@@ -2344,8 +2380,8 @@ std::optional<std::string> checkRepairScanContinue(bool shuttingDown) {
 } // namespace
 
 RepairOperationResult RepairService::cleanOrphanedMetadata(bool dryRun, bool verbose,
-                                                           bool removeCorrupt,
-                                                           ProgressFn progress) {
+                                                           bool removeCorrupt, ProgressFn progress,
+                                                           RepairScanGovernance governance) {
     RepairOperationResult result;
     result.operation = "orphans";
 
@@ -2356,8 +2392,10 @@ RepairOperationResult RepairService::cleanOrphanedMetadata(bool dryRun, bool ver
         return result;
     }
 
-    if (auto reason = checkRepairScanEntry(
-            shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+    if (auto reason =
+            checkRepairScanEntry(isShuttingDown(), governance.foreground,
+                                 governance.cancelRequested, governance.hostAdmittedCache)) {
+        result.failed = 1;
         result.message = std::move(*reason);
         return result;
     }
@@ -2416,10 +2454,10 @@ RepairOperationResult RepairService::cleanOrphanedMetadata(bool dryRun, bool ver
     std::size_t scanned = 0;
     for (const auto& doc : docsResult.value()) {
         if (scanned > 0 && (scanned % kRepairScanGovernanceStride) == 0) {
-            if (auto reason = checkRepairScanContinue(
-                    shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+            if (auto reason = checkRepairScanContinue(isShuttingDown(), governance.foreground,
+                                                      governance.cancelRequested)) {
                 result.processed = scanned;
-                result.failed += uncheckable;
+                result.failed = std::max<uint64_t>(result.failed + uncheckable, 1);
                 result.message = std::move(*reason);
                 return result;
             }
@@ -2494,8 +2532,8 @@ RepairOperationResult RepairService::cleanOrphanedMetadata(bool dryRun, bool ver
     return result;
 }
 
-RepairOperationResult RepairService::repairMimeTypes(bool dryRun, bool verbose,
-                                                     ProgressFn progress) {
+RepairOperationResult RepairService::repairMimeTypes(bool dryRun, bool verbose, ProgressFn progress,
+                                                     RepairScanGovernance governance) {
     RepairOperationResult result;
     result.operation = "mime";
 
@@ -2505,8 +2543,10 @@ RepairOperationResult RepairService::repairMimeTypes(bool dryRun, bool verbose,
         return result;
     }
 
-    if (auto reason = checkRepairScanEntry(
-            shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+    if (auto reason =
+            checkRepairScanEntry(isShuttingDown(), governance.foreground,
+                                 governance.cancelRequested, governance.hostAdmittedCache)) {
+        result.failed = 1;
         result.message = std::move(*reason);
         return result;
     }
@@ -2540,9 +2580,10 @@ RepairOperationResult RepairService::repairMimeTypes(bool dryRun, bool verbose,
     int offset = 0;
     while (true) {
         if (offset > 0) {
-            if (auto reason = checkRepairScanContinue(
-                    shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+            if (auto reason = checkRepairScanContinue(isShuttingDown(), governance.foreground,
+                                                      governance.cancelRequested)) {
                 result.processed = totalScanned;
+                result.failed = std::max<uint64_t>(result.failed, 1);
                 result.message = std::move(*reason);
                 metaFacade.flush();
                 return result;
@@ -2563,6 +2604,16 @@ RepairOperationResult RepairService::repairMimeTypes(bool dryRun, bool verbose,
         std::vector<std::pair<metadata::DocumentInfo, std::string>> toRepair;
         toRepair.reserve(batch.size());
         for (const auto& doc : batch) {
+            if (totalScanned > 0 && (totalScanned % kRepairScanGovernanceStride) == 0) {
+                if (auto reason = checkRepairScanContinue(isShuttingDown(), governance.foreground,
+                                                          governance.cancelRequested)) {
+                    result.processed = totalScanned;
+                    result.failed = std::max<uint64_t>(result.failed, 1);
+                    result.message = std::move(*reason);
+                    metaFacade.flush();
+                    return result;
+                }
+            }
             ++totalScanned;
             if (shouldRedetectMime(doc)) {
                 const auto detectedMime = bestEffortMimeForDocument(doc, store);
@@ -2579,7 +2630,19 @@ RepairOperationResult RepairService::repairMimeTypes(bool dryRun, bool verbose,
         if (dryRun) {
             result.skipped += toRepair.size();
         } else {
+            std::size_t repairedInBatch = 0;
             for (auto& [doc, mimeType] : toRepair) {
+                if (repairedInBatch > 0 && (repairedInBatch % kRepairScanGovernanceStride) == 0) {
+                    if (auto reason = checkRepairScanContinue(
+                            isShuttingDown(), governance.foreground, governance.cancelRequested)) {
+                        result.processed = totalScanned;
+                        result.failed = std::max<uint64_t>(result.failed, 1);
+                        result.message = std::move(*reason);
+                        metaFacade.flush();
+                        return result;
+                    }
+                }
+                ++repairedInBatch;
                 const int64_t id = doc.id;
                 const bool oldWasText = detector.isTextMimeType(doc.mimeType);
                 const bool newIsText = detector.isTextMimeType(mimeType);
@@ -2631,8 +2694,8 @@ RepairOperationResult RepairService::repairMimeTypes(bool dryRun, bool verbose,
     return result;
 }
 
-RepairOperationResult RepairService::repairDownloads(bool dryRun, bool verbose,
-                                                     ProgressFn progress) {
+RepairOperationResult RepairService::repairDownloads(bool dryRun, bool verbose, ProgressFn progress,
+                                                     RepairScanGovernance governance) {
     RepairOperationResult result;
     result.operation = "downloads";
 
@@ -2643,8 +2706,10 @@ RepairOperationResult RepairService::repairDownloads(bool dryRun, bool verbose,
         return result;
     }
 
-    if (auto reason = checkRepairScanEntry(
-            shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+    if (auto reason =
+            checkRepairScanEntry(isShuttingDown(), governance.foreground,
+                                 governance.cancelRequested, governance.hostAdmittedCache)) {
+        result.failed = 1;
         result.message = std::move(*reason);
         return result;
     }
@@ -2684,8 +2749,9 @@ RepairOperationResult RepairService::repairDownloads(bool dryRun, bool verbose,
     std::size_t scanned = 0;
     for (auto& doc : docsResult.value()) {
         if (scanned > 0 && (scanned % kRepairScanGovernanceStride) == 0) {
-            if (auto reason = checkRepairScanContinue(
-                    shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+            if (auto reason = checkRepairScanContinue(isShuttingDown(), governance.foreground,
+                                                      governance.cancelRequested)) {
+                result.failed = std::max<uint64_t>(result.failed, 1);
                 result.message = std::move(*reason);
                 return result;
             }
@@ -2784,9 +2850,11 @@ RepairOperationResult RepairService::repairDownloads(bool dryRun, bool verbose,
 }
 
 RepairOperationResult RepairService::applySemanticDedupe(const RepairRequest& req,
-                                                         const ProgressFn& progress) {
+                                                         const ProgressFn& progress,
+                                                         RepairScanGovernance governance) {
     RepairOperationResult result;
     result.operation = "dedupe";
+    governance.foreground = governance.foreground || req.foreground;
 
     auto meta = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr;
     if (!meta) {
@@ -2795,8 +2863,10 @@ RepairOperationResult RepairService::applySemanticDedupe(const RepairRequest& re
         return result;
     }
 
-    if (auto reason = checkRepairScanEntry(
-            shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+    if (auto reason =
+            checkRepairScanEntry(isShuttingDown(), governance.foreground,
+                                 governance.cancelRequested, governance.hostAdmittedCache)) {
+        result.failed = 1;
         result.message = std::move(*reason);
         return result;
     }
@@ -2840,6 +2910,15 @@ RepairOperationResult RepairService::applySemanticDedupe(const RepairRequest& re
     }
 
     for (size_t i = 0; i < groups.size(); ++i) {
+        if (i > 0) {
+            if (auto reason = checkRepairScanContinue(isShuttingDown(), governance.foreground,
+                                                      governance.cancelRequested)) {
+                result.processed = i;
+                result.failed = std::max<uint64_t>(result.failed, 1);
+                result.message = std::move(*reason);
+                return result;
+            }
+        }
         const auto& group = groups[i];
         if (!group.canonicalDocumentId.has_value()) {
             result.failed++;
@@ -2920,9 +2999,13 @@ RepairOperationResult RepairService::applySemanticDedupe(const RepairRequest& re
 }
 
 RepairOperationResult RepairService::rebuildPathTree(bool dryRun, const ProgressFn& progress,
-                                                     std::atomic<bool>* cancelRequested) {
+                                                     std::atomic<bool>* cancelRequested,
+                                                     RepairScanGovernance governance) {
     RepairOperationResult result;
     result.operation = "path_tree";
+    if (!governance.cancelRequested) {
+        governance.cancelRequested = cancelRequested;
+    }
 
     auto meta = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr;
     if (!meta) {
@@ -2930,8 +3013,10 @@ RepairOperationResult RepairService::rebuildPathTree(bool dryRun, const Progress
         return result;
     }
 
-    if (auto reason = checkRepairScanEntry(
-            shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire))) {
+    if (auto reason =
+            checkRepairScanEntry(isShuttingDown(), governance.foreground,
+                                 governance.cancelRequested, governance.hostAdmittedCache)) {
+        result.failed = 1;
         result.message = std::move(*reason);
         return result;
     }
@@ -2960,14 +3045,20 @@ RepairOperationResult RepairService::rebuildPathTree(bool dryRun, const Progress
     std::lock_guard<std::timed_mutex> exclusive(pathTreeRepairMutex_);
 
     // The on-demand repair runs a full pass; only the background pass works in slices.
+    std::optional<std::string> governanceStopReason;
+    const auto shouldStop = [&]() -> bool {
+        if (auto reason = checkRepairScanContinue(isShuttingDown(), governance.foreground,
+                                                  governance.cancelRequested)) {
+            if (!governanceStopReason) {
+                governanceStopReason = std::move(*reason);
+            }
+            return true;
+        }
+        return false;
+    };
     metadata::PathTreeRepairOptions options;
-    options.shouldContinue = [cancelRequested] {
-        return !(cancelRequested && cancelRequested->load(std::memory_order_relaxed));
-    };
-    options.shouldAbort = [this, cancelRequested] {
-        return (cancelRequested && cancelRequested->load(std::memory_order_relaxed)) ||
-               (shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire));
-    };
+    options.shouldContinue = [&]() { return !shouldStop(); };
+    options.shouldAbort = [&]() { return shouldStop(); };
     const auto stats = metadata::repairMissingPathTree(
         *concreteRepo, options, [&progress](const metadata::PathTreeRepairStats& running) {
             if (!progress)
@@ -2999,7 +3090,12 @@ RepairOperationResult RepairService::rebuildPathTree(bool dryRun, const Progress
         message += "; path tree repair failed after " + std::to_string(stats.documentsScanned) +
                    " documents: " + stats.error->message;
     } else if (!stats.finished) {
-        message += "; canceled after " + std::to_string(stats.documentsScanned) + " documents";
+        result.failed = std::max<uint64_t>(result.failed, 1);
+        if (governanceStopReason) {
+            message += "; " + *governanceStopReason;
+        } else {
+            message += "; canceled after " + std::to_string(stats.documentsScanned) + " documents";
+        }
     }
     result.message = std::move(message);
     return result;
