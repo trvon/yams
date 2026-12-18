@@ -229,7 +229,6 @@ tests/unit/cli/add_command_stdin_catch2_test.cpp:32:portability/env-read # revie
 tests/unit/cli/add_command_stdin_catch2_test.cpp:37:portability/env-read # reviewed raw environment read
 tests/unit/cli/completion_command_catch2_test.cpp:119:portability/env-read # reviewed raw environment read
 tests/unit/cli/completion_command_catch2_test.cpp:124:portability/env-read # reviewed raw environment read
-tests/unit/cli/config_command_catch2_test.cpp:173:portability/env-read # reviewed raw environment read
 tests/unit/cli/data_dir_resolution_catch2_test.cpp:83:portability/env-read # reviewed raw environment read
 tests/unit/cli/data_dir_resolution_catch2_test.cpp:114:portability/env-read # reviewed raw environment read
 tests/unit/cli/data_dir_resolution_catch2_test.cpp:115:portability/env-read # reviewed raw environment read

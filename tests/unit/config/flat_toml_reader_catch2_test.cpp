@@ -132,8 +132,8 @@ TEST_CASE_METHOD(FlatTomlFixture, "config path aliases share one documented prec
 TEST_CASE_METHOD(FlatTomlFixture,
                  "writing config values keeps existing escaped values and escapes new ones",
                  "[config][flat_toml][escapes][write]") {
-    // write_config_values reads the file, merges, and rewrites every value. Once reads decode
-    // escapes, writes must re-encode them, or setting one key corrupts an init-written path.
+    // write_config_values edits in place and must re-encode escapes in new values so setting
+    // one key never corrupts an init-written path.
     const auto path = write(R"toml(
 [core]
 data_dir = "C:\\Users\\alice\\yams"
@@ -150,4 +150,135 @@ greeting = "say \"hi\""
     std::ifstream in(path);
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     CHECK(text.find(R"(data_dir = "C:\\Users\\alice\\yams")") != std::string::npos);
+}
+
+TEST_CASE_METHOD(FlatTomlFixture,
+                 "write_config_values preserves comments, sections, and TOML types in-place",
+                 "[config][flat_toml][write][preserve]") {
+    const auto path = write("# Header comment\n"
+                            "top_count = 7 # inline top comment\n\n"
+                            "[core]\n"
+                            "# keep comment\n"
+                            "data_dir = \"/tmp/yams\"\n"
+                            "enable = true\n"
+                            "tags = [\n"
+                            "  \"alpha\",\n"
+                            "  \"beta\",\n"
+                            "]\n"
+                            "untouched = [\n"
+                            "  \"one\",\n"
+                            "  \"two\",\n"
+                            "]\n\n"
+                            "[storage.s3.r2]\n"
+                            "account_id = \"00000000000000000000000000000000\"\n"
+                            "ttl_seconds = 900 # existing r2 comment\n\n"
+                            "[embeddings]\n"
+                            "runtime.batch_size = 32\n");
+
+#ifndef _WIN32
+    std::filesystem::permissions(path,
+                                 std::filesystem::perms::owner_read |
+                                     std::filesystem::perms::owner_write |
+                                     std::filesystem::perms::group_read,
+                                 std::filesystem::perm_options::replace);
+#endif
+
+    REQUIRE(yams::config::write_config_values(
+        path, {
+                  {"storage.s3.r2.ttl_seconds", "1800"},
+                  {"storage.s3.r2.parent_access_key_id", "11111111111111111111111111111111"},
+                  {"embeddings.runtime.batch_size", "64"},
+                  {"core.tags", R"(["gamma", "delta"])"},
+                  {"core.ratio", "0.25"},
+                  {"core.neg", "-1"},
+                  {"core.zero", "0"},
+                  {"core.flag", "false"},
+                  {"core.semver", "1.0.0"},
+                  {"core.dotprefix", ".part"},
+                  {"core.brackets", "[a] [b]"},
+                  {"core.empty", ""},
+                  {"new_section.sub.key", "true"},
+              }));
+
+    std::ifstream in(path);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    // Comments, blank lines, and untouched typed values/multiline arrays preserved verbatim.
+    CHECK(text.find("# Header comment\n") != std::string::npos);
+    CHECK(text.find("top_count = 7 # inline top comment\n") != std::string::npos);
+    CHECK(text.find("# keep comment\n") != std::string::npos);
+    CHECK(text.find("enable = true\n") != std::string::npos);
+    CHECK(text.find("untouched = [\n  \"one\",\n  \"two\",\n]\n") != std::string::npos);
+    CHECK(text.find("[storage.s3.r2]\n") != std::string::npos);
+    CHECK(text.find("account_id = \"00000000000000000000000000000000\"\n") != std::string::npos);
+    CHECK(text.find("ttl_seconds = 1800 # existing r2 comment\n") != std::string::npos);
+    CHECK(text.find("parent_access_key_id = \"11111111111111111111111111111111\"\n") !=
+          std::string::npos);
+    CHECK(text.find("runtime.batch_size = 64\n") != std::string::npos);
+    // Multiline array update must remove old continuation lines.
+    CHECK(text.find("\"alpha\"") == std::string::npos);
+    CHECK(text.find("tags = [\"gamma\", \"delta\"]\n") != std::string::npos);
+    // Scalar typing rules.
+    CHECK(text.find("ratio = 0.25\n") != std::string::npos);
+    CHECK(text.find("neg = -1\n") != std::string::npos);
+    CHECK(text.find("zero = 0\n") != std::string::npos);
+    CHECK(text.find("flag = false\n") != std::string::npos);
+    CHECK(text.find("semver = \"1.0.0\"\n") != std::string::npos);
+    CHECK(text.find("dotprefix = \".part\"\n") != std::string::npos);
+    CHECK(text.find("brackets = \"[a] [b]\"\n") != std::string::npos);
+    CHECK(text.find("empty = \"\"\n") != std::string::npos);
+    // Nested new section splits on last dot.
+    CHECK(text.find("[new_section.sub]\nkey = true\n") != std::string::npos);
+
+    // No sibling temporary files left behind.
+    for (const auto& entry : std::filesystem::directory_iterator(path.parent_path())) {
+        CHECK(entry.path().filename().string().find(".tmp") == std::string::npos);
+    }
+
+#ifndef _WIN32
+    const auto perms = std::filesystem::status(path).permissions();
+    CHECK((perms & std::filesystem::perms::group_read) != std::filesystem::perms::none);
+    CHECK((perms & std::filesystem::perms::others_read) == std::filesystem::perms::none);
+#endif
+
+    // Writing to a directory fails cleanly without creating temp files.
+    CHECK_FALSE(yams::config::write_config_value(path.parent_path(), "core.data_dir", "/x"));
+}
+
+TEST_CASE_METHOD(FlatTomlFixture, "write_config_values handles files without trailing newline",
+                 "[config][flat_toml][write][preserve]") {
+    const auto path = write("[core]\ndata_dir = \"/tmp/a\"");
+    REQUIRE(yams::config::write_config_values(path, {{"daemon.mode", "embedded"}}));
+
+    const auto parsed = yams::config::parse_simple_toml(path);
+    CHECK((parsed.at("core.data_dir") == "/tmp/a"));
+    CHECK((parsed.at("daemon.mode") == "embedded"));
+
+    std::ifstream in(path);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(text.find("data_dir = \"/tmp/a\"\n\n[daemon]\nmode = \"embedded\"\n") !=
+          std::string::npos);
+}
+
+TEST_CASE_METHOD(FlatTomlFixture,
+                 "write_config_values quotes bracketed strings with comments or newlines",
+                 "[config][flat_toml][write][preserve]") {
+    const auto path = write("[core]\nfollowing = \"keep_me\"\n");
+    REQUIRE(yams::config::write_config_values(
+        path, {{"core.hash_array", "[a # b]"}, {"core.nl_array", "[\"a\",\n\"b\"]"}}));
+
+    const auto afterFirst = yams::config::parse_simple_toml(path);
+    CHECK((afterFirst.at("core.hash_array") == "[a # b]"));
+    // parse_simple_toml intentionally preserves \n escape sequences rather than decoding them
+    // (to keep Windows paths like C:\temp\new intact); verify raw single-line quoting + round-trip.
+    CHECK((afterFirst.at("core.nl_array") == R"(["a",\n"b"])"));
+    CHECK((afterFirst.at("core.following") == "keep_me"));
+
+    // Updating the bracketed keys again must not swallow following keys as continuations.
+    REQUIRE(yams::config::write_config_values(
+        path, {{"core.hash_array", "[c # d]"}, {"core.nl_array", "[\"c\",\n\"d\"]"}}));
+    const auto afterSecond = yams::config::parse_simple_toml(path);
+    CHECK((afterSecond.at("core.hash_array") == "[c # d]"));
+    CHECK((afterSecond.at("core.nl_array") == R"(["c",\n"d"])"));
+    CHECK((afterSecond.at("core.following") == "keep_me"));
 }
