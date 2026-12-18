@@ -382,7 +382,14 @@ private:
 
             // Look for the key
             if (config.find(key_) != config.end()) {
-                std::cout << config[key_] << "\n";
+                if (cli_ && cli_->getJsonOutput()) {
+                    nlohmann::json out;
+                    out["key"] = key_;
+                    out["value"] = config[key_];
+                    std::cout << out.dump(2) << "\n";
+                } else {
+                    std::cout << config[key_] << "\n";
+                }
             } else {
                 return Error{ErrorCode::NotFound, "Key '" + key_ + "' not found in configuration"};
             }
@@ -478,6 +485,15 @@ private:
             }
 
             auto config = yams::config::parse_simple_toml(configPath);
+
+            if (cli_ && cli_->getJsonOutput()) {
+                nlohmann::json out = nlohmann::json::object();
+                for (const auto& [key, value] : config) {
+                    out[key] = value;
+                }
+                std::cout << out.dump(2) << "\n";
+                return Result<void>();
+            }
 
             std::cout << "Current configuration:\n";
             std::cout << ui::horizontal_rule(21) << "\n";

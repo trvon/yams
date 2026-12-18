@@ -144,9 +144,13 @@ inline ErrorHint getErrorHint(ErrorCode code, std::string_view message,
         return hint;
     }
 
-    if (message.find("daemon") != std::string_view::npos ||
-        message.find("socket") != std::string_view::npos ||
-        message.find("connection refused") != std::string_view::npos) {
+    const bool isConfigKeyError = (code == ErrorCode::NotFound || code == ErrorCode::FileNotFound ||
+                                   code == ErrorCode::InvalidArgument) &&
+                                  (message.find("configuration") != std::string_view::npos ||
+                                   message.find("Key '") != std::string_view::npos);
+    if (!isConfigKeyError && (message.find("daemon") != std::string_view::npos ||
+                              message.find("socket") != std::string_view::npos ||
+                              message.find("connection refused") != std::string_view::npos)) {
         hint.hint = "Daemon connection issue detected";
         hint.command = "yams daemon start";
         return hint;

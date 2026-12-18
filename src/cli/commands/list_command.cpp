@@ -223,7 +223,7 @@ public:
 
             auto result = execute();
             if (!result) {
-                spdlog::error("List failed: {}", result.error().message);
+                std::cerr << "error: " << result.error().message << "\n";
                 throw CLI::RuntimeError(1);
             }
         });
