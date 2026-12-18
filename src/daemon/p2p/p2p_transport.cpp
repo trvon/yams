@@ -157,10 +157,37 @@ std::string certificatePin(X509* cert) {
 }
 
 std::string certificateCommonName(X509* cert) {
-    char name[256] = {0};
-    const int length = X509_NAME_get_text_by_NID(X509_get_subject_name(cert), NID_commonName, name,
-                                                 static_cast<int>(sizeof(name)));
-    return length > 0 ? std::string(name, static_cast<std::size_t>(length)) : std::string{};
+    const X509_NAME* subject = X509_get_subject_name(cert);
+    if (subject == nullptr) {
+        return {};
+    }
+    const int index = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
+    if (index < 0) {
+        return {};
+    }
+    // Reject ambiguous certificates carrying multiple CN entries.
+    if (X509_NAME_get_index_by_NID(subject, NID_commonName, index) >= 0) {
+        return {};
+    }
+    const X509_NAME_ENTRY* entry = X509_NAME_get_entry(subject, index);
+    const ASN1_STRING* data = entry != nullptr ? X509_NAME_ENTRY_get_data(entry) : nullptr;
+    if (data == nullptr) {
+        return {};
+    }
+    unsigned char* utf8 = nullptr;
+    const int length = ASN1_STRING_to_UTF8(&utf8, data);
+    if (length <= 0 || utf8 == nullptr) {
+        OPENSSL_free(utf8);
+        return {};
+    }
+    std::string cn(reinterpret_cast<const char*>(utf8), static_cast<std::size_t>(length));
+    OPENSSL_free(utf8);
+    // Reject embedded NUL bytes (avoiding the C-string truncation pitfall of
+    // deprecated X509_NAME_get_text_by_NID).
+    if (cn.find('\0') != std::string::npos) {
+        return {};
+    }
+    return cn;
 }
 
 Result<Cert> makeSelfSignedCertificate(EVP_PKEY* key, std::string_view nodeId) {

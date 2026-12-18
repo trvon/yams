@@ -188,7 +188,21 @@ struct SqliteStatsObserver {
                   << " sourceid=" << sqlite3_sourceid() << '\n';
         active_ = this;
         // An unsupported provider is a failed observer control, never behavioral cache RED.
+        // Intentionally uses SQLite's auto-extension hook in-test to observe real connections
+        // without altering production connection setup.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
         const int rc = sqlite3_auto_extension(reinterpret_cast<void (*)()>(&initialize));
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
         if (rc != SQLITE_OK) {
             active_ = nullptr;
         }
@@ -196,7 +210,19 @@ struct SqliteStatsObserver {
     }
 
     ~SqliteStatsObserver() {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
         sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(&initialize));
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
         active_ = nullptr;
     }
 

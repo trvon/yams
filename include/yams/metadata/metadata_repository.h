@@ -1378,7 +1378,7 @@ public:
     Result<uint64_t> countDocsMissingPathTree();
 
     void setKnowledgeGraphStore(std::shared_ptr<KnowledgeGraphStore> kgStore) {
-        std::atomic_store_explicit(&kgStore_, std::move(kgStore), std::memory_order_release);
+        kgStore_.store(std::move(kgStore), std::memory_order_release);
     }
 
     using TreeDiffAppliedCallback =
@@ -1420,7 +1420,7 @@ public:
                                      const std::string& fileName, const std::string& fileExtension);
 
     std::shared_ptr<KnowledgeGraphStore> getKnowledgeGraphStore() const {
-        return std::atomic_load_explicit(&kgStore_, std::memory_order_acquire);
+        return kgStore_.load(std::memory_order_acquire);
     }
 
 private:
@@ -1445,7 +1445,8 @@ private:
     bool hasDocumentPaths_{false};
     bool hasExpiresAt_{false};
     bool pathFtsAvailable_{false};
-    std::shared_ptr<KnowledgeGraphStore> kgStore_;    // PBI-043: tree diff KG integration
+    yams::features::AtomicSharedPtr<KnowledgeGraphStore>
+        kgStore_;                                     // PBI-043: tree diff KG integration
     TreeDiffAppliedCallback treeDiffAppliedCallback_; // PBI-009: centralized graph ops hook
 
     // Component-owned metrics (updated on insert/delete, read by DaemonMetrics)
@@ -1495,8 +1496,7 @@ private:
         std::chrono::steady_clock::time_point timestamp{std::chrono::steady_clock::now()};
         uint64_t buildSeq{0};
     };
-    // Use atomic_load/atomic_store free functions for shared_ptr
-    mutable std::shared_ptr<PathCacheSnapshot> pathCacheSnapshot_{
+    mutable yams::features::AtomicSharedPtr<PathCacheSnapshot> pathCacheSnapshot_{
         std::make_shared<PathCacheSnapshot>()};
     std::size_t pathCacheCapacity_ = 1024;
     struct PathCacheWriteBuffer {
@@ -1520,7 +1520,8 @@ private:
     using QueryCacheMap = std::unordered_map<std::string, QueryCacheEntry>;
     static constexpr std::chrono::seconds kQueryCacheTtl{300};
     static constexpr std::size_t kQueryCacheCapacity = 512;
-    mutable std::shared_ptr<QueryCacheMap> queryCacheSnapshot_{std::make_shared<QueryCacheMap>()};
+    mutable yams::features::AtomicSharedPtr<QueryCacheMap> queryCacheSnapshot_{
+        std::make_shared<QueryCacheMap>()};
     mutable std::mutex queryCacheMutex_;
 
     // CorpusStats cache (invalidated on document changes, TTL 30s base)

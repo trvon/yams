@@ -27,11 +27,13 @@
 // on which standard headers the including file happened to pull in first.
 #include <version>
 
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <concepts>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -136,6 +138,21 @@
 #endif
 #else
 #define YAMS_HAS_LIKELY_UNLIKELY 0
+#endif
+#endif
+
+/**
+ * @def YAMS_HAS_ATOMIC_SHARED_PTR
+ * @brief std::atomic<std::shared_ptr<T>> (C++20, P0718R2).
+ *
+ * libstdc++ 12, MSVC STL 19.29. libc++ does not ship it yet, so macOS/iOS report 0
+ * and fall back to std::atomic_{load,store,exchange}_explicit on std::shared_ptr<T>.
+ */
+#ifndef YAMS_HAS_ATOMIC_SHARED_PTR
+#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
+#define YAMS_HAS_ATOMIC_SHARED_PTR 1
+#else
+#define YAMS_HAS_ATOMIC_SHARED_PTR 0
 #endif
 #endif
 
@@ -319,6 +336,7 @@ struct FeatureInfo {
     static constexpr bool has_ranges = YAMS_HAS_RANGES;
     static constexpr bool has_constexpr_algorithms = YAMS_HAS_CONSTEXPR_ALGORITHMS;
     static constexpr bool has_likely_unlikely = YAMS_HAS_LIKELY_UNLIKELY;
+    static constexpr bool has_atomic_shared_ptr = YAMS_HAS_ATOMIC_SHARED_PTR;
     static constexpr bool has_flat_map = YAMS_HAS_FLAT_MAP;
     static constexpr bool has_move_only_function = YAMS_HAS_MOVE_ONLY_FUNCTION;
     static constexpr bool has_byteswap = YAMS_HAS_BYTESWAP;
@@ -432,6 +450,53 @@ requires std::is_enum_v<Enum>
     return static_cast<std::underlying_type_t<Enum>>(value);
 #endif
 }
+
+/// Portable atomic shared_ptr wrapper: uses C++20 std::atomic<std::shared_ptr<T>>
+/// where available (avoiding C++20/23 deprecation warnings on libstdc++/MSVC) and
+/// falls back to the free-function overloads on libc++.
+template <typename T> class AtomicSharedPtr {
+public:
+    AtomicSharedPtr() noexcept = default;
+    explicit AtomicSharedPtr(std::shared_ptr<T> ptr) noexcept : ptr_(std::move(ptr)) {}
+
+    AtomicSharedPtr(const AtomicSharedPtr&) = delete;
+    AtomicSharedPtr& operator=(const AtomicSharedPtr&) = delete;
+
+    [[nodiscard]] std::shared_ptr<T>
+    load(std::memory_order order = std::memory_order_seq_cst) const noexcept {
+#if YAMS_HAS_ATOMIC_SHARED_PTR
+        return ptr_.load(order);
+#else
+        return std::atomic_load_explicit(&ptr_, order);
+#endif
+    }
+
+    void store(std::shared_ptr<T> desired,
+               std::memory_order order = std::memory_order_seq_cst) noexcept {
+#if YAMS_HAS_ATOMIC_SHARED_PTR
+        ptr_.store(std::move(desired), order);
+#else
+        std::atomic_store_explicit(&ptr_, std::move(desired), order);
+#endif
+    }
+
+    [[nodiscard]] std::shared_ptr<T>
+    exchange(std::shared_ptr<T> desired,
+             std::memory_order order = std::memory_order_seq_cst) noexcept {
+#if YAMS_HAS_ATOMIC_SHARED_PTR
+        return ptr_.exchange(std::move(desired), order);
+#else
+        return std::atomic_exchange_explicit(&ptr_, std::move(desired), order);
+#endif
+    }
+
+private:
+#if YAMS_HAS_ATOMIC_SHARED_PTR
+    std::atomic<std::shared_ptr<T>> ptr_{nullptr};
+#else
+    std::shared_ptr<T> ptr_{nullptr};
+#endif
+};
 
 /// Mark a control-flow point as unreachable (`std::unreachable` in C++23).
 [[noreturn]] inline void unreachable() noexcept {

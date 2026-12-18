@@ -3128,8 +3128,8 @@ class SqliteWriteBatch final : public KnowledgeGraphStore::WriteBatch {
 public:
     SqliteWriteBatch(SqliteKnowledgeGraphStore* owner, std::unique_ptr<PooledConnection> conn,
                      bool transactionAlreadyStarted = false)
-        : owner_(owner), conn_(std::move(conn)), committed_(false),
-          transactionStarted_(transactionAlreadyStarted) {
+        : owner_(owner), conn_(std::move(conn)), transactionStarted_(transactionAlreadyStarted),
+          committed_(false) {
         if (!transactionStarted_) {
             // Begin transaction immediately
             auto result = (*conn_)->beginTransaction();

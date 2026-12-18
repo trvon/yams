@@ -9,8 +9,7 @@
 
 namespace yams::extraction {
 
-JsonRpcClient::JsonRpcClient(PluginProcess& process)
-    : process_(process), next_id_(1), read_pos_(0) {}
+JsonRpcClient::JsonRpcClient(PluginProcess& process) : process_(process), next_id_(1) {}
 
 std::optional<json> JsonRpcClient::call(std::string_view method, json params,
                                         std::chrono::milliseconds timeout) {

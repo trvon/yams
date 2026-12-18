@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yams/core/cpp23_features.hpp>
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -195,7 +197,7 @@ public:
     boost::asio::any_io_executor getCliExecutor() const;
     boost::asio::any_io_executor getSearchExecutor();
     std::shared_ptr<PostIngestQueue> getPostIngestQueue() const {
-        return std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+        return postIngest_.load(std::memory_order_acquire);
     }
 
     struct MemorySyncStatus {
@@ -416,7 +418,7 @@ public:
         [[maybe_unused]] auto publication = TuneAdvisor::beginConfiguredOverridePublication();
         auto applied = cfg;
         const auto previous = getTuningConfig();
-        auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+        auto piq = postIngest_.load(std::memory_order_acquire);
         if (piq) {
             // Channel capacity is construction-time state. Preserve the effective value during a
             // live update so configuration/status cannot claim a resize that did not occur.
@@ -451,7 +453,7 @@ public:
     }
 
     bool hasTitleExtractor() const {
-        auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+        auto piq = postIngest_.load(std::memory_order_acquire);
         return piq && piq->hasTitleExtractor();
     }
 
@@ -723,8 +725,8 @@ public:
         return embeddingLifecycle_.semanticUpdateErrors();
     }
     void setEmbeddingPhaseTimingSink(std::shared_ptr<EmbeddingPhaseTimingSink> sink) {
-        if (embeddingService_) {
-            embeddingService_->setPhaseTimingSink(std::move(sink));
+        if (auto svc = embeddingService_.load(std::memory_order_acquire)) {
+            svc->setPhaseTimingSink(std::move(sink));
         }
     }
 
@@ -765,7 +767,7 @@ public:
     // Expose resolved daemon configuration for components that need paths
     const DaemonConfig& getConfig() const { return config_; }
     std::shared_ptr<const ResolvedEmbeddingConfig> getResolvedEmbeddingConfig() const {
-        return std::atomic_load_explicit(&embeddingConfig_, std::memory_order_acquire);
+        return embeddingConfig_.load(std::memory_order_acquire);
     }
     const StateComponent& getState() const { return state_; }
     /// Owning snapshot: bootstrap/fallback may republish the active root while metrics reads it.
@@ -777,7 +779,7 @@ public:
     /// Resolved live daemon log file path (empty when the daemon was not configured with one).
     const std::filesystem::path& getResolvedLogFilePath() const { return config_.logFile; }
     std::string getMetadataDatabasePath() const {
-        auto db = std::atomic_load_explicit(&database_, std::memory_order_acquire);
+        auto db = database_.load(std::memory_order_acquire);
         return db ? db->path() : std::string{};
     }
     std::string getVectorDatabasePath() const {
@@ -904,20 +906,19 @@ private:
     void scheduleTopologyRebuildRetry(const std::string& reason, std::chrono::milliseconds delay);
 
     std::shared_ptr<GraphComponent> loadGraphComponent() const {
-        return std::atomic_load_explicit(&graphComponent_, std::memory_order_acquire);
+        return graphComponent_.load(std::memory_order_acquire);
     }
 
     void storeGraphComponent(std::shared_ptr<GraphComponent> component) {
-        std::atomic_store_explicit(&graphComponent_, std::move(component),
-                                   std::memory_order_release);
+        graphComponent_.store(std::move(component), std::memory_order_release);
     }
 
     std::shared_ptr<IModelProvider> loadModelProvider() const {
-        return std::atomic_load_explicit(&modelProvider_, std::memory_order_acquire);
+        return modelProvider_.load(std::memory_order_acquire);
     }
 
     void storeModelProvider(std::shared_ptr<IModelProvider> provider) {
-        std::atomic_store_explicit(&modelProvider_, std::move(provider), std::memory_order_release);
+        modelProvider_.store(std::move(provider), std::memory_order_release);
     }
 
     size_t getEmbeddingDimension() const { return embeddingLifecycle_.getEmbeddingDimension(); }
@@ -1036,10 +1037,10 @@ private:
     StateComponent& state_;
 
     // All the services managed by this component
-    std::shared_ptr<metadata::Database> database_;
-    std::shared_ptr<GraphComponent> graphComponent_;
+    yams::features::AtomicSharedPtr<metadata::Database> database_;
+    yams::features::AtomicSharedPtr<GraphComponent> graphComponent_;
     std::shared_ptr<app::services::IGraphQueryService> graphQueryServiceOverride_;
-    std::shared_ptr<IModelProvider> modelProvider_;
+    yams::features::AtomicSharedPtr<IModelProvider> modelProvider_;
     std::shared_ptr<IModelProvider> simeonRerankerProvider_;
     // Static-embedding table from <dataDir>/models/static/*.smstat, loaded once (see
     // loadStaticEmbeddingTable()).
@@ -1058,7 +1059,7 @@ private:
     SearchAdmissionController searchAdmission_;
     IngestMetricsPublisher metricsPublisher_;
 
-    std::shared_ptr<const ResolvedEmbeddingConfig> embeddingConfig_;
+    yams::features::AtomicSharedPtr<const ResolvedEmbeddingConfig> embeddingConfig_;
     EmbeddingLifecycleManager embeddingLifecycle_;
 
     boost::asio::cancellation_signal shutdownSignal_;
@@ -1079,10 +1080,10 @@ private:
     std::optional<boost::asio::strand<boost::asio::any_io_executor>> modelStrand_;
     mutable std::mutex resolvedDataDirMutex_;
     std::filesystem::path resolvedDataDir_;
-    std::shared_ptr<PostIngestQueue> postIngest_;
-    std::shared_ptr<EmbeddingService> embeddingService_;
+    yams::features::AtomicSharedPtr<PostIngestQueue> postIngest_;
+    yams::features::AtomicSharedPtr<EmbeddingService> embeddingService_;
     std::unique_ptr<WriteCoordinator> writeCoordinator_;
-    std::shared_ptr<metadata::MetadataInsertWriter> metadataInsertWriter_;
+    yams::features::AtomicSharedPtr<metadata::MetadataInsertWriter> metadataInsertWriter_;
     RepairServiceHost repairServiceHost_;
     TopologyManager topologyManager_;
     mutable std::mutex contentExtractorsMutex_;
@@ -1253,7 +1254,7 @@ private:
     // Cached GLiNER query concept extraction function.
     mutable search::EntityExtractionFunc cachedQueryConceptExtractor_;
 
-    std::shared_ptr<PluginStatusSnapshot> pluginStatusSnapshot_{};
+    yams::features::AtomicSharedPtr<PluginStatusSnapshot> pluginStatusSnapshot_{};
 };
 
 } // namespace yams::daemon

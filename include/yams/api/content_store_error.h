@@ -42,6 +42,11 @@ public:
                           const std::string& hash)
         : std::runtime_error(message), error_(error), contentHash_(hash) {}
 
+    [[nodiscard]] ContentStoreError error() const noexcept { return error_; }
+    [[nodiscard]] const std::optional<std::string>& contentHash() const noexcept {
+        return contentHash_;
+    }
+
 private:
     ContentStoreError error_;
     std::optional<std::string> contentHash_;

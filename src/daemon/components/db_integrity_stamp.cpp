@@ -219,32 +219,6 @@ bool pathExists(const std::string& path, std::error_code& ec) {
 #endif
 }
 
-std::uintmax_t pathFileSize(const std::string& path, std::error_code& ec) {
-#if defined(_WIN32)
-    const auto widePath = windowsPath(path);
-    if (widePath.empty()) {
-        ec = std::make_error_code(std::errc::invalid_argument);
-        return 0;
-    }
-    WIN32_FILE_ATTRIBUTE_DATA info{};
-    if (GetFileAttributesExW(widePath.c_str(), GetFileExInfoStandard, &info) == 0) {
-        ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
-        return 0;
-    }
-    ec.clear();
-    return (static_cast<std::uintmax_t>(info.nFileSizeHigh) << 32U) |
-           static_cast<std::uintmax_t>(info.nFileSizeLow);
-#else
-    struct stat info{};
-    if (::stat(path.c_str(), &info) != 0) {
-        ec = std::error_code(errno, std::generic_category());
-        return 0;
-    }
-    ec.clear();
-    return static_cast<std::uintmax_t>(info.st_size);
-#endif
-}
-
 void removePath(const std::string& path, std::error_code& ec) {
 #if defined(_WIN32)
     const auto widePath = windowsPath(path);
