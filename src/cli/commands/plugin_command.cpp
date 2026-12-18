@@ -53,6 +53,10 @@ public:
                     std::ifstream in(idx);
                     nlohmann::json j = nlohmann::json::parse(in);
                     auto arr = j.value("plugins", nlohmann::json::array());
+                    if (cli_ && cli_->getJsonOutput()) {
+                        std::cout << nlohmann::json{{"plugins", arr}}.dump(2) << "\n";
+                        return;
+                    }
                     std::cout << "Plugins (" << arr.size() << "):\n";
                     for (auto& it : arr) {
                         std::string name = it.value("name", "");
@@ -326,6 +330,12 @@ void PluginCommand::listPlugins() {
                 std::cout << out.dump(2) << "\n";
             } else {
                 std::cout << "Loaded plugins (0):\n";
+                if (verboseList_ && !st.skippedPlugins.empty()) {
+                    std::cout << "\nSkipped plugins (" << st.skippedPlugins.size() << "):\n";
+                    for (const auto& sp : st.skippedPlugins) {
+                        std::cout << "  - " << sp.path << ": " << sp.reason << "\n";
+                    }
+                }
             }
             return;
         }
@@ -908,6 +918,51 @@ void PluginCommand::trustList(bool details) {
             plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin trust list");
         }
         const auto& r = res.value();
+        const bool jsonOut = cli_ && cli_->getJsonOutput();
+        if (jsonOut) {
+            nlohmann::json out = {{"paths", r.paths}};
+            if (details) {
+                bool strictMode = false;
+                auto cfgMap = yams::config::parse_simple_toml(yams::config::get_config_path());
+                if (auto it = cfgMap.find("daemon.plugin_dir_strict"); it != cfgMap.end()) {
+                    strictMode = yams::config::parse_bool(it->second, strictMode);
+                }
+                strictMode =
+                    yams::config::read_env_bool("YAMS_PLUGIN_DIR_STRICT").valueOr(strictMode);
+
+                std::vector<std::filesystem::path> defaultRoots;
+                if (!strictMode) {
+#ifdef _WIN32
+                    defaultRoots.push_back(yams::config::get_data_dir() / "plugins");
+#else
+                    if (auto home = yams::config::getenv_optional("HOME")) {
+                        defaultRoots.push_back(std::filesystem::path(*home) / ".local" / "lib" /
+                                               "yams" / "plugins");
+                    }
+#ifdef __APPLE__
+                    defaultRoots.push_back(std::filesystem::path("/opt/homebrew/lib/yams/plugins"));
+#endif
+                    defaultRoots.push_back(std::filesystem::path("/usr/local/lib/yams/plugins"));
+                    defaultRoots.push_back(std::filesystem::path("/usr/lib/yams/plugins"));
+#endif
+#ifdef YAMS_INSTALL_PREFIX
+                    defaultRoots.push_back(std::filesystem::path(YAMS_INSTALL_PREFIX) / "lib" /
+                                           "yams" / "plugins");
+#endif
+                }
+                defaultRoots = plugin::dedupePluginRoots(std::move(defaultRoots));
+                nlohmann::json rootsJson = nlohmann::json::array();
+                for (const auto& p : defaultRoots) {
+                    rootsJson.push_back(p.string());
+                }
+                out["trust_file"] = yams::config::get_daemon_plugin_trust_file().string();
+                out["legacy_trust_file"] = yams::config::get_legacy_plugin_trust_file().string();
+                out["strict_mode"] = strictMode;
+                out["default_roots"] = std::move(rootsJson);
+            }
+            std::cout << out.dump(2) << "\n";
+            return;
+        }
         std::cout << "Trusted plugin paths (" << r.paths.size() << "):\n";
         for (const auto& p : r.paths)
             std::cout << "  - " << p << "\n";

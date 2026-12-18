@@ -180,6 +180,12 @@ private:
     bool sweepQueued_ = false;
 };
 
+struct RepairScanGovernance {
+    bool foreground{false};
+    std::atomic<bool>* cancelRequested{nullptr};
+    std::optional<bool>* hostAdmittedCache{nullptr};
+};
+
 class RepairService {
 public:
     struct Config {
@@ -314,6 +320,9 @@ public:
         const RepairRequest& request;
         const ProgressFn& progress;
         std::atomic<bool>* cancelRequested{nullptr};
+        /// Cached host-pressure deferral admission for this repair run so multi-op runs
+        /// (e.g. repairAll) consume at most one DeferrableWork::RepairScan pass per run.
+        std::optional<bool> scanHostAdmitted{};
     };
 
     using OperationRegistry =
@@ -433,6 +442,11 @@ public:
     }
     /// Run the MIME repair operation (not a dry run).
     RepairOperationResult testing_repairMimeTypes() { return repairMimeTypes(false, false, {}); }
+    /// Run semantic duplicate removal (`yams repair --dedupe`).
+    RepairOperationResult testing_applySemanticDedupe(const RepairRequest& req,
+                                                      const ProgressFn& progress = {}) {
+        return applySemanticDedupe(req, progress);
+    }
     /// Count documents as handled, as the drain loop does.
     void testing_noteRepairResolved(std::uint64_t documents) { noteRepairResolved(documents); }
     /// {backlog, processed} as the status counters would show them.
@@ -574,13 +588,21 @@ private:
     // ── Dependencies (virtual for unit tests) ──
     virtual std::shared_ptr<metadata::IMetadataRepository> getMetadataRepoForRepair() const;
 
+    [[nodiscard]] bool isShuttingDown() const noexcept {
+        return shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire);
+    }
+
     // ── Core repair operations (each returns per-op result) ──
     RepairOperationResult cleanOrphanedMetadata(bool dryRun, bool verbose, bool removeCorrupt,
-                                                ProgressFn progress);
-    RepairOperationResult repairMimeTypes(bool dryRun, bool verbose, ProgressFn progress);
-    RepairOperationResult repairDownloads(bool dryRun, bool verbose, ProgressFn progress);
+                                                ProgressFn progress,
+                                                RepairScanGovernance governance = {});
+    RepairOperationResult repairMimeTypes(bool dryRun, bool verbose, ProgressFn progress,
+                                          RepairScanGovernance governance = {});
+    RepairOperationResult repairDownloads(bool dryRun, bool verbose, ProgressFn progress,
+                                          RepairScanGovernance governance = {});
     RepairOperationResult rebuildPathTree(bool dryRun, const ProgressFn& progress,
-                                          std::atomic<bool>* cancelRequested = nullptr);
+                                          std::atomic<bool>* cancelRequested = nullptr,
+                                          RepairScanGovernance governance = {});
     RepairOperationResult
     cleanOrphanedChunks(bool dryRun, bool verbose, const ProgressFn& progress,
                         std::chrono::seconds minAge = kDefaultOrphanChunkGracePeriod);
@@ -591,7 +613,8 @@ private:
                                                std::atomic<bool>* cancelRequested = nullptr);
     RepairOperationResult rebuildTopologyArtifacts(const RepairRequest& req,
                                                    const ProgressFn& progress);
-    RepairOperationResult applySemanticDedupe(const RepairRequest& req, const ProgressFn& progress);
+    RepairOperationResult applySemanticDedupe(const RepairRequest& req, const ProgressFn& progress,
+                                              RepairScanGovernance governance = {});
     RepairOperationResult rebuildFts5Index(const RepairRequest& req, const ProgressFn& progress,
                                            std::atomic<bool>* cancelRequested = nullptr);
     RepairOperationResult generateMissingEmbeddings(const RepairRequest& req,

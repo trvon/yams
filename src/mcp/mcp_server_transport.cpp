@@ -871,12 +871,14 @@ boost::asio::awaitable<void> MCPServer::outboundDrainAsync() {
 }
 
 #if !defined(YAMS_WASI)
-bool MCPServer::ensureLocalServicesInitialized() {
+MCPServer::LocalServicesSnapshot MCPServer::ensureLocalServicesInitialized() {
     std::lock_guard<std::mutex> lock(localServicesMutex_);
+    return ensureLocalServicesInitializedLocked();
+}
+
+MCPServer::LocalServicesSnapshot MCPServer::ensureLocalServicesInitializedLocked() {
     if (store_ && metadataRepo_) {
-        appContext_.store = store_;
-        appContext_.metadataRepo = metadataRepo_;
-        return true;
+        return LocalServicesSnapshot{store_, metadataRepo_, appContext_};
     }
 
     yams::config::RuntimePathOverrides overrides;
@@ -887,13 +889,14 @@ bool MCPServer::ensureLocalServicesInitialized() {
     if (!runtimePaths) {
         spdlog::warn("[MCP] Failed to resolve runtime paths for local services: {}",
                      runtimePaths.error().message);
-        return false;
+        return LocalServicesSnapshot{store_, metadataRepo_, appContext_};
     }
     const auto& dataDir = runtimePaths.value().dataDir.value;
     if (dataDir.empty() || !std::filesystem::exists(dataDir)) {
-        return false;
+        return LocalServicesSnapshot{store_, metadataRepo_, appContext_};
     }
 
+    bool updated = false;
     if (!store_) {
         auto storeRes = api::ContentStoreBuilder()
                             .withStoragePath(dataDir)
@@ -903,6 +906,7 @@ bool MCPServer::ensureLocalServicesInitialized() {
                             .build();
         if (storeRes) {
             store_ = std::shared_ptr<api::IContentStore>(std::move(storeRes).value());
+            updated = true;
         } else {
             spdlog::warn("[MCP] Failed to open local content store at '{}': {}", dataDir.string(),
                          storeRes.error().message);
@@ -915,10 +919,21 @@ bool MCPServer::ensureLocalServicesInitialized() {
             metadata::ConnectionPoolConfig poolCfg{};
             poolCfg.minConnections = 1;
             poolCfg.maxConnections = 4;
-            auto pool = std::make_unique<metadata::ConnectionPool>(dbPath.string(), poolCfg);
+            auto pool = std::make_shared<metadata::ConnectionPool>(dbPath.string(), poolCfg);
             if (auto initRes = pool->initialize(); initRes) {
-                localMetaPool_ = std::move(pool);
-                metadataRepo_ = std::make_shared<metadata::MetadataRepository>(*localMetaPool_);
+                // Keep ConnectionPool alive for at least as long as any shared_ptr copy of
+                // MetadataRepository (including copies held by detached coroutines or snapshots).
+                struct LocalMetadataBundle {
+                    std::shared_ptr<metadata::ConnectionPool> pool;
+                    metadata::MetadataRepository repo;
+                    explicit LocalMetadataBundle(std::shared_ptr<metadata::ConnectionPool> p)
+                        : pool(std::move(p)), repo(*pool) {}
+                };
+                auto bundle = std::make_shared<LocalMetadataBundle>(std::move(pool));
+                localMetaPool_ = bundle->pool;
+                metadataRepo_ =
+                    std::shared_ptr<metadata::MetadataRepository>(bundle, &bundle->repo);
+                updated = true;
             } else {
                 spdlog::warn("[MCP] Failed to initialize local metadata pool at '{}': {}",
                              dbPath.string(), initRes.error().message);
@@ -926,9 +941,24 @@ bool MCPServer::ensureLocalServicesInitialized() {
         }
     }
 
-    appContext_.store = store_;
-    appContext_.metadataRepo = metadataRepo_;
-    return store_ != nullptr && metadataRepo_ != nullptr;
+    if (updated) {
+        appContext_.store = store_;
+        appContext_.metadataRepo = metadataRepo_;
+    }
+    return LocalServicesSnapshot{store_, metadataRepo_, appContext_};
+}
+
+std::shared_ptr<app::services::IDocumentService> MCPServer::ensureLocalDocumentService() {
+    std::lock_guard<std::mutex> lock(localServicesMutex_);
+    auto local = ensureLocalServicesInitializedLocked();
+    if (documentService_) {
+        return documentService_;
+    }
+    auto docService = app::services::makeDocumentService(local.appContext);
+    if (docService && local.ready()) {
+        documentService_ = docService;
+    }
+    return docService;
 }
 #endif
 
@@ -1106,6 +1136,14 @@ MCPServer::fetchDaemonStatus(DaemonStatusFetchMode mode) {
 
 MCPServer::~MCPServer() {
     stop();
+#if !defined(YAMS_WASI)
+    std::lock_guard<std::mutex> lock(localServicesMutex_);
+    documentService_.reset();
+    appContext_ = app::services::AppContext{};
+    metadataRepo_.reset();
+    store_.reset();
+    localMetaPool_.reset();
+#endif
 }
 
 void MCPServer::start() {

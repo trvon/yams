@@ -672,8 +672,9 @@ public:
             return ready.error();
         }
         std::filesystem::path directory;
-        if (typeid(*backend_) == typeid(storage::FilesystemBackend)) {
-            directory = static_cast<storage::FilesystemBackend&>(*backend_).scratchDirectory();
+        const auto& backend = *backend_;
+        if (typeid(backend) == typeid(storage::FilesystemBackend)) {
+            directory = static_cast<const storage::FilesystemBackend&>(backend).scratchDirectory();
         }
         const auto rowBytes =
             std::max<std::size_t>(4096, std::min<std::size_t>(config_.limits.maxEnvelopeBytes,
@@ -774,7 +775,8 @@ public:
             // Only the built-in filesystem's independent streams and immutable base path
             // have been audited for concurrent reads/writes. Preserve serialization for
             // unknown wrappers/plugins rather than inventing a backend threading contract.
-            if (typeid(*backend_) != typeid(storage::FilesystemBackend)) {
+            const auto& backend = *backend_;
+            if (typeid(backend) != typeid(storage::FilesystemBackend)) {
                 auto fetched = loop_.fetchPinnedPayload(record);
                 if (auto valid = loop_.validatePinnedPayloadRead(record); !valid) {
                     return valid.error();

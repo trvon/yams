@@ -127,6 +127,24 @@ inline ErrorHint getErrorHint(ErrorCode code, std::string_view message,
         return *guard;
     }
 
+    // Configuration key and file errors quote user key names (e.g. 'embeddings.model',
+    // 'search.fts_tokenizer', 'daemon.auto_start') or config file paths (e.g. '/tmp/daemon.toml')
+    // that contain words matched by generic subsystem heuristics below.
+    const bool isConfigKeyError = (code == ErrorCode::NotFound || code == ErrorCode::FileNotFound ||
+                                   code == ErrorCode::InvalidArgument) &&
+                                  (message.find("Key '") != std::string_view::npos ||
+                                   message.find("Configuration ") != std::string_view::npos ||
+                                   message.find("configuration") != std::string_view::npos);
+    if (isConfigKeyError) {
+        if (code == ErrorCode::FileNotFound) {
+            hint.hint = "Verify the file path exists and is accessible";
+        } else if (code == ErrorCode::InvalidArgument) {
+            hint.command =
+                command.empty() ? "yams --help" : "yams " + std::string(command) + " --help";
+        }
+        return hint;
+    }
+
     // Pattern-based hints (check message content first for specificity)
     if (message.find("FTS5") != std::string_view::npos ||
         message.find("tokenize") != std::string_view::npos ||
@@ -144,13 +162,9 @@ inline ErrorHint getErrorHint(ErrorCode code, std::string_view message,
         return hint;
     }
 
-    const bool isConfigKeyError = (code == ErrorCode::NotFound || code == ErrorCode::FileNotFound ||
-                                   code == ErrorCode::InvalidArgument) &&
-                                  (message.find("configuration") != std::string_view::npos ||
-                                   message.find("Key '") != std::string_view::npos);
-    if (!isConfigKeyError && (message.find("daemon") != std::string_view::npos ||
-                              message.find("socket") != std::string_view::npos ||
-                              message.find("connection refused") != std::string_view::npos)) {
+    if (message.find("daemon") != std::string_view::npos ||
+        message.find("socket") != std::string_view::npos ||
+        message.find("connection refused") != std::string_view::npos) {
         hint.hint = "Daemon connection issue detected";
         hint.command = "yams daemon start";
         return hint;

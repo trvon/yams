@@ -334,3 +334,25 @@ TEST_CASE("plugin::handle_plugin_rpc_error throws CLI::RuntimeError and prints r
     CHECK(out.str().empty());
     CHECK(err.str().find("readiness.plugins=false") != std::string::npos);
 }
+
+TEST_CASE("PluginCommand - plugin search honors --json", "[cli][plugin][json][catch2]") {
+    CliTestHelper helper;
+    const fs::path catalogPath = helper.tempDir / "index.json";
+    {
+        std::ofstream out(catalogPath);
+        out << R"({"plugins":[{"name":"demo","transport":"abi","interfaces":["extractor_v1"]}]})";
+    }
+
+    CaptureStdout out;
+    CaptureStderr err;
+    const int rc =
+        helper.runCommand({"yams", "--json", "plugin", "search", "--index", catalogPath.string()});
+    CHECK(rc == 0);
+    CHECK(err.str().empty());
+    auto parsed = nlohmann::json::parse(out.str(), nullptr, false);
+    REQUIRE_FALSE(parsed.is_discarded());
+    REQUIRE(parsed.contains("plugins"));
+    REQUIRE(parsed["plugins"].is_array());
+    REQUIRE(parsed["plugins"].size() == 1);
+    CHECK(parsed["plugins"][0].value("name", "") == "demo");
+}
