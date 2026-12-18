@@ -25,6 +25,7 @@
 #include <yams/cli/command.h>
 #include <yams/cli/daemon_helpers.h>
 #include <yams/cli/metadata_arg_parser.h>
+#include <yams/cli/result_helpers.h>
 #include <yams/cli/time_filters.h>
 #include <yams/cli/time_parser.h>
 #include <yams/cli/ui_helpers.hpp>
@@ -97,8 +98,11 @@ public:
 
         cmd->add_flag("--reverse,-r", reverse_, "Reverse sort order");
         cmd->add_option("--limit,-n", limit_, "Limit number of results (0 = unlimited)")
-            ->default_val(100);
-        cmd->add_option("--offset", offset_, "Offset for pagination")->default_val(0);
+            ->default_val(100)
+            ->check(CLI::NonNegativeNumber);
+        cmd->add_option("--offset", offset_, "Offset for pagination")
+            ->default_val(0)
+            ->check(CLI::NonNegativeNumber);
         cmd->add_option("--recent", recentCount_,
                         "Show at most N most recent documents, one per line")
             ->check(CLI::PositiveNumber);
@@ -144,7 +148,9 @@ public:
         // File type filters
         cmd->add_option("--type", fileType_,
                         "Filter by file type (image, document, archive, audio, video, text, "
-                        "executable, binary)");
+                        "executable, binary)")
+            ->check(CLI::IsMember({"image", "document", "archive", "audio", "video", "text",
+                                   "executable", "binary"}));
         cmd->add_option("--mime", mimeType_,
                         "Filter by MIME type (e.g., image/jpeg, application/pdf)");
         cmd->add_option("--extension", extensions_,
@@ -221,23 +227,44 @@ public:
                 namePattern_ = positionalName_;
             }
 
+            if (cli_) {
+                cli_->setPendingCommand(this);
+                return;
+            }
             auto result = execute();
             if (!result) {
                 std::cerr << "error: " << result.error().message << "\n";
-                throw CLI::RuntimeError(1);
+                throw CLI::RuntimeError(cliExitCode(result.error().code));
             }
         });
     }
 
     Result<void> execute() override {
-        OutputBudget outputBudget(std::cout, cli_ ? cli_->outputBudgetChars() : 0);
+        if (jsonFlag_ || (cli_ && cli_->getJsonOutput()))
+            format_ = "json";
+        auto result = executeImpl();
+        if (!result && format_ == "json") {
+            json errOut;
+            errOut["error"] = result.error().message;
+            errOut["documents"] = json::array();
+            errOut["total"] = 0;
+            std::cout << errOut.dump(2) << std::endl;
+        }
+        return result;
+    }
+
+    Result<void> executeImpl() {
+        OutputBudget outputBudget(std::cout,
+                                  (cli_ && format_ != "json") ? cli_->outputBudgetChars() : 0);
         try {
             const bool cliOneShot = yams::cli::cli_one_shot_enabled();
             if (recentCount_ > 0)
                 limit_ = limit_ > 0 ? std::min(limit_, recentCount_) : recentCount_;
 
-            if (jsonFlag_ || (cli_ && cli_->getJsonOutput()))
-                format_ = "json";
+            if (!compareTo_.empty() && snapshotId_.empty()) {
+                return Error{ErrorCode::InvalidArgument,
+                             "--compare-to requires --snapshot-id and a concrete file path"};
+            }
             if (!metadataValuesRaw_.empty()) {
                 return listMetadataValues();
             }
@@ -262,6 +289,11 @@ public:
             const bool useFileHistory =
                 resolvedInput.kind == yams::app::services::ResolvedListInputKind::LocalFile ||
                 resolvedInput.kind == yams::app::services::ResolvedListInputKind::HistoricalPath;
+
+            if (!compareTo_.empty() && (namePattern_.empty() || hasWildcard)) {
+                return Error{ErrorCode::InvalidArgument,
+                             "--compare-to requires a concrete file path (not a wildcard pattern)"};
+            }
 
             if (!namePattern_.empty() && !hasWildcard && !snapshotId_.empty() &&
                 !compareTo_.empty()) {
@@ -288,7 +320,7 @@ public:
             dreq.limit = limit_;
             dreq.offset = offset_;
             dreq.recentCount = recentCount_;
-            dreq.recent = (recentCount_ > 0) || (limit_ <= 100);
+            dreq.recent = (recentCount_ > 0);
 
             // Format and display options
             dreq.format = format_;
@@ -399,7 +431,8 @@ public:
                             output["etag"] = resp.etag;
                         }
                         std::cout << output.dump(2) << std::endl;
-                    } else if (verbose_ && !pathsOnly_ && effectiveFormat == "table") {
+                    } else if ((verbose_ || (cli_ && cli_->getVerbose())) && !pathsOnly_ &&
+                               effectiveFormat == "table") {
                         if (resp.timedOut) {
                             std::cout << "Timed out (change_seq=" << resp.changeSeq << ")\n";
                         } else if (!resp.etag.empty()) {
@@ -471,16 +504,16 @@ public:
                     documents.push_back(doc);
                 }
 
-                // Handle diff-tags grouping if requested
-                if (showDiffTags_) {
-                    outputDiffTags(documents);
-                    return Result<void>();
-                }
-
                 // Output results - respect global --json flag
                 std::string effectiveFormat = format_;
-                if (effectiveFormat == "table" && cli_->getJsonOutput()) {
+                if (effectiveFormat == "table" && cli_ && cli_->getJsonOutput()) {
                     effectiveFormat = "json";
+                }
+
+                // Handle diff-tags grouping if requested (only for human table mode)
+                if (showDiffTags_ && effectiveFormat == "table") {
+                    outputDiffTags(documents);
+                    return Result<void>();
                 }
 
                 const std::size_t effectiveOffset = static_cast<std::size_t>(std::max(0, offset_));
@@ -548,7 +581,10 @@ public:
                 // so an embedded ServiceManager cannot retain conflicting database ownership.
                 prepared.options.transport.reset();
                 prepared.plan.config.transport.reset();
-                if (requiresLiveDaemon) {
+                if (requiresLiveDaemon || res.error().code == ErrorCode::InvalidArgument ||
+                    res.error().code == ErrorCode::PermissionDenied ||
+                    res.error().code == ErrorCode::NotFound ||
+                    res.error().code == ErrorCode::ResourceExhausted) {
                     return res.error();
                 }
                 return yams::cli::detail::daemon_error_or_local_fallback(
@@ -1452,12 +1488,10 @@ private:
             // Call service
             auto result = documentService->list(serviceReq);
             if (!result) {
-                spdlog::warn("Service failed, falling back to filesystem scanning: {}",
-                             result.error().message);
                 if (spinner && *spinner) {
                     (*spinner)->stop();
                 }
-                return fallbackToFilesystemScanning();
+                return result.error();
             }
 
             const auto& serviceResponse = result.value();
@@ -1623,8 +1657,8 @@ private:
 
     Result<void> listMetadataValues() {
         // Start spinner early (before any blocking operations)
-        bool showSpinner = cli_ && !cli_->getJsonOutput() && format_ != "json" &&
-                           format_ != "csv" && format_ != "minimal";
+        bool showSpinner = cli_ && !cli_->getQuiet() && !cli_->getJsonOutput() &&
+                           format_ != "json" && format_ != "csv" && format_ != "minimal";
         std::shared_ptr<ui::SpinnerRunner> spinner =
             showSpinner ? std::make_shared<ui::SpinnerRunner>() : nullptr;
         if (spinner) {
@@ -1644,8 +1678,9 @@ private:
 
         // Check if we can use the fast path (no document filters)
         bool canUseFastPath =
-            namePattern_.empty() && extensions_.empty() && mimeType_.empty() && !textOnly_ &&
-            !binaryOnly_ && filterTags_.empty() && collection_.empty() &&
+            namePattern_.empty() && extensions_.empty() && mimeType_.empty() && fileType_.empty() &&
+            !textOnly_ && !binaryOnly_ && filterTags_.empty() && collection_.empty() &&
+            sessionFilter_.empty() && snapshotId_.empty() && !latestPerName_ &&
             metadataFiltersRaw_.empty() && createdAfter_.empty() && createdBefore_.empty() &&
             modifiedAfter_.empty() && modifiedBefore_.empty() && indexedAfter_.empty() &&
             indexedBefore_.empty() && !showChanges_ && sinceTime_.empty();
@@ -1657,21 +1692,15 @@ private:
             metaRes =
                 cli_->fastMetadataValueCounts(keys, allMetadataValues_ ? 0 : metadataValuesLimit_);
         } else {
-            // Full path: initialize storage and use metadata repository
+            stopSpinner();
             return Error{ErrorCode::InvalidArgument,
                          "--metadata-values does not support document filters"};
         }
 
-        if (!metaRes) {
-            stopSpinner();
-            return metaRes.error();
-        }
         stopSpinner();
         if (!metaRes) {
-            stopSpinner();
             return metaRes.error();
         }
-        stopSpinner();
 
         auto makeRows = [&](const std::string& key) -> std::vector<metadata::MetadataValueCount> {
             auto it = metaRes.value().find(key);
@@ -2226,9 +2255,9 @@ private:
             std::cout << "\n";
         };
 
-        renderGroup("[+]", "ADDED", ui::Ansi::GREEN, addedDocs);
-        renderGroup("[M]", "MODIFIED", ui::Ansi::YELLOW, modifiedDocs);
-        renderGroup("[D]", "DELETED", ui::Ansi::RED, deletedDocs);
+        renderGroup("ADDED", "[+]", ui::Ansi::GREEN, addedDocs);
+        renderGroup("MODIFIED", "[M]", ui::Ansi::YELLOW, modifiedDocs);
+        renderGroup("DELETED", "[D]", ui::Ansi::RED, deletedDocs);
 
         if (addedDocs.empty() && modifiedDocs.empty() && deletedDocs.empty()) {
             std::cout << ui::colorize("No recent changes found in the specified time window.",

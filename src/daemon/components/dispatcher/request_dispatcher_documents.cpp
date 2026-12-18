@@ -2024,6 +2024,16 @@ boost::asio::awaitable<Response> RequestDispatcher::handleGrepRequest(const Grep
                 // `matches` sees an empty answer.
                 response.matches = grep_result_window::summarize(
                     serviceResp.results, serviceResp.filesWith, req.filesOnly);
+            } else if (req.filesWithoutMatch) {
+                response.matches.clear();
+                response.matches.reserve(serviceResp.filesWithout.size());
+                for (const auto& filePath : serviceResp.filesWithout) {
+                    GrepMatch m;
+                    m.file = filePath;
+                    m.lineNumber = 0;
+                    m.matchType = "file_without_match";
+                    response.matches.push_back(std::move(m));
+                }
             }
             response.totalMatches = serviceResp.totalMatches;
             response.regexMatches = static_cast<uint64_t>(serviceResp.regexMatches);

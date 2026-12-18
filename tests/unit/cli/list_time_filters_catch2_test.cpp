@@ -34,8 +34,39 @@ TEST_CASE("list time filters select documents", "[cli][list][time]") {
     SECTION("a time that cannot be read lists nothing and reports an error") {
         const auto r = corpus.run({"list", "--format", "json", "--since", "the day before never"});
         INFO(r.out << r.err);
+        CHECK(r.rc == 2);
         const auto answer = nlohmann::json::parse(r.out);
         CHECK(answer.at("documents").empty());
         CHECK(answer.contains("error"));
     }
+}
+
+TEST_CASE("list comma-separated --extension and --match-all-tags filters", "[cli][list][filters]") {
+    EmbeddedCorpus corpus("yams_list_filters_");
+    corpus.addText("alpha.cpp", "cpp file\n");
+    corpus.addText("beta.hpp", "hpp file\n");
+    corpus.addText("gamma.md", "markdown file\n");
+
+    const auto rExt = corpus.run({"list", "--format", "json", "--extension", ".cpp,.hpp"});
+    INFO(rExt.out << rExt.err);
+    REQUIRE(rExt.rc == 0);
+    const auto jExt = nlohmann::json::parse(rExt.out);
+    CHECK(jExt.at("documents").size() == 2);
+
+    // Tag OR default vs --match-all-tags AND
+    REQUIRE(corpus.run({"add", "--name", "both.txt", "--tags", "alpha,beta", "-"}, "both\n").rc ==
+            0);
+    REQUIRE(corpus.run({"add", "--name", "only_a.txt", "--tags", "alpha", "-"}, "only a\n").rc ==
+            0);
+
+    const auto rOr = corpus.run({"list", "--format", "json", "--tags", "alpha,beta"});
+    INFO(rOr.out << rOr.err);
+    REQUIRE(rOr.rc == 0);
+    CHECK(nlohmann::json::parse(rOr.out).at("documents").size() == 2);
+
+    const auto rAnd =
+        corpus.run({"list", "--format", "json", "--tags", "alpha,beta", "--match-all-tags"});
+    INFO(rAnd.out << rAnd.err);
+    REQUIRE(rAnd.rc == 0);
+    CHECK(nlohmann::json::parse(rAnd.out).at("documents").size() == 1);
 }

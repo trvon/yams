@@ -36,26 +36,39 @@ TEST_CASE("ErrorHints - FTS table error pattern detected", "[cli][error_hints][c
 TEST_CASE("ErrorHints - Embedding error pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::InternalError, "embedding generation failed");
     CHECK(hint.hint == "Embedding model or vector index issue detected");
-    CHECK(hint.command == "yams doctor --check-embeddings");
+    CHECK(hint.command == "yams doctor");
 }
 
 TEST_CASE("ErrorHints - Vector error pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::InternalError, "vector index corrupted");
     CHECK(hint.hint == "Embedding model or vector index issue detected");
-    CHECK(hint.command == "yams doctor --check-embeddings");
+    CHECK(hint.command == "yams doctor");
 }
 
 TEST_CASE("ErrorHints - Dimension mismatch pattern detected", "[cli][error_hints][catch2]") {
     auto hint =
         getErrorHint(ErrorCode::InvalidArgument, "dimension mismatch: expected 384, got 768");
     CHECK(hint.hint == "Embedding model or vector index issue detected");
-    CHECK(hint.command == "yams doctor --check-embeddings");
+    CHECK(hint.command == "yams doctor");
 }
 
 TEST_CASE("ErrorHints - Daemon error pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::NetworkError, "daemon not responding");
     CHECK(hint.hint == "Daemon connection issue detected");
     CHECK(hint.command == "yams daemon start");
+
+    // When already running `yams daemon ...`, point to diagnostics instead of self-referential
+    // start.
+    auto selfHint =
+        getErrorHint(ErrorCode::NetworkError, "Failed to start daemon: timeout", "daemon");
+    CHECK(selfHint.command == "yams daemon doctor");
+}
+
+TEST_CASE("ErrorHints - FTS5 syntax error suggests literal-text instead of corruption",
+          "[cli][error_hints][catch2]") {
+    auto hint = getErrorHint(ErrorCode::InvalidArgument, "fts5: syntax error near \"(\"", "search");
+    CHECK(hint.hint.find("-F/--literal-text") != std::string::npos);
+    CHECK(hint.command.empty());
 }
 
 TEST_CASE("ErrorHints - Config key containing 'daemon' does not trigger daemon connection hint",
@@ -117,20 +130,20 @@ TEST_CASE("ErrorHints - Unique constraint pattern detected", "[cli][error_hints]
 
 TEST_CASE("ErrorHints - No such table pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::DatabaseError, "no such table: documents");
-    CHECK(hint.hint == "Database schema may need migration");
-    CHECK(hint.command == "yams migrate");
+    CHECK(hint.hint == "Database schema may need repair or migration");
+    CHECK(hint.command == "yams doctor --fix");
 }
 
 TEST_CASE("ErrorHints - Database locked pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::DatabaseError, "database is locked");
     CHECK(hint.hint == "Database is locked by another process");
-    CHECK(hint.command == "yams daemon stop && yams daemon start");
+    CHECK(hint.command == "yams daemon restart");
 }
 
 TEST_CASE("ErrorHints - SQLite busy pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::DatabaseError, "SQLITE_BUSY: database locked");
     CHECK(hint.hint == "Database is locked by another process");
-    CHECK(hint.command == "yams daemon stop && yams daemon start");
+    CHECK(hint.command == "yams daemon restart");
 }
 
 TEST_CASE("ErrorHints - Permission denied pattern detected", "[cli][error_hints][catch2]") {
@@ -142,7 +155,7 @@ TEST_CASE("ErrorHints - Permission denied pattern detected", "[cli][error_hints]
 TEST_CASE("ErrorHints - Model not found pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::FileNotFound, "model not found: all-MiniLM-L6-v2");
     CHECK(hint.hint == "Embedding model may need to be downloaded");
-    CHECK(hint.command == "yams init --download-model");
+    CHECK(hint.command == "yams model --download");
 }
 
 TEST_CASE("ErrorHints - Not initialized pattern detected", "[cli][error_hints][catch2]") {

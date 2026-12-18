@@ -150,3 +150,62 @@ TEST_CASE("paths outside the working directory display in full", "[cli][grep][ou
     const auto inside = (cwd / "src" / "local.cpp").generic_string();
     CHECK(yams::cli::describeFileForCli(inside, {}, cwd).displayPath == "src/local.cpp");
 }
+
+TEST_CASE("grep Phase 1 reachability: -L, context order, (?i:...) and -F literal",
+          "[cli][grep][output][reachability]") {
+    EmbeddedCorpus corpus("yams_grep_reach_");
+    corpus.addText("match.txt", "line_before\nTargetWord_Alpha\nline_after\n");
+    corpus.addText("other.txt", "nothing relevant here\n");
+    corpus.addText("lit.txt", "contains literal (?i)TargetToken text\n");
+
+    SECTION("-L / --files-without-match lists non-matching files") {
+        const auto r = corpus.run({"grep", "-L", "TargetWord_Alpha"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        CHECK(r.out.find("other.txt") != std::string::npos);
+        CHECK(r.out.find("match.txt") == std::string::npos);
+    }
+
+    SECTION("-C renders contextBefore before the matching line and contextAfter after") {
+        const auto r = corpus.run({"grep", "-C", "1", "--minimal", "TargetWord_Alpha"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        const auto posBefore = r.out.find("line_before");
+        const auto posMatch = r.out.find("TargetWord_Alpha");
+        const auto posAfter = r.out.find("line_after");
+        REQUIRE(posBefore != std::string::npos);
+        REQUIRE(posMatch != std::string::npos);
+        REQUIRE(posAfter != std::string::npos);
+        CHECK(posBefore < posMatch);
+        CHECK(posMatch < posAfter);
+    }
+
+    SECTION("(?i:...) inline flag normalizes cleanly without corrupting the regex") {
+        const auto r = corpus.run({"grep", "(?i:targetword_alpha)"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        CHECK(r.out.find("TargetWord_Alpha") != std::string::npos);
+    }
+
+    SECTION("-F preserves literal (?i) without mutating pattern") {
+        const auto r = corpus.run({"grep", "-F", "(?i)TargetToken"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        CHECK(r.out.find("(?i)TargetToken") != std::string::npos);
+    }
+
+    SECTION("--path without pattern does not hijack path as search pattern") {
+        const auto r = corpus.run({"grep", "--path", "other.txt"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        CHECK(r.out.find("nothing relevant here") != std::string::npos);
+    }
+
+    SECTION("search --tags <command-name> is not rewritten into --query") {
+        const auto r = corpus.run({"search", "--tags", "list", "--json", "TargetWord_Alpha"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        const auto j = nlohmann::json::parse(r.out);
+        CHECK(j.contains("results"));
+    }
+}

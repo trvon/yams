@@ -71,7 +71,7 @@ public:
         cmd->add_option("--repo", repoPath_,
                         "Check tracked repo files against the index (exit 0: fresh, 3: stale)");
         cmd->callback([this]() {
-            if (format_ == "json") {
+            if (format_ == "json" || (cli_ && cli_->getJsonOutput())) {
                 jsonOutput_ = true;
             }
             if (!repoPath_.empty()) {

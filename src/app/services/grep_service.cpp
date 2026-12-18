@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -1098,6 +1099,20 @@ public:
                     fileResult.fileName = std::filesystem::path(doc.filePath).filename().string();
                     fileResult.matchCount = 0;
                     size_t ln_counter = 0;
+                    const size_t beforeCtx = static_cast<size_t>(
+                        std::max(0, req.context > 0 ? req.context : req.beforeContext));
+                    const size_t afterCtx = static_cast<size_t>(
+                        std::max(0, req.context > 0 ? req.context : req.afterContext));
+                    std::deque<std::string> recentBefore;
+                    std::vector<size_t> pendingAfterMatchIdx;
+                    auto pushBefore = [&](const std::string& sanitizedLine) {
+                        if (beforeCtx == 0)
+                            return;
+                        recentBefore.push_back(sanitizedLine);
+                        if (recentBefore.size() > beforeCtx) {
+                            recentBefore.pop_front();
+                        }
+                    };
                     auto onLine = [&](const std::string& line) {
                         if (stop.load(std::memory_order_relaxed))
                             return;
@@ -1111,6 +1126,24 @@ public:
                                 return;
                             }
                         }
+                        if (!pendingAfterMatchIdx.empty()) {
+                            const std::string sanitized = yams::common::sanitizeUtf8(line);
+                            size_t writeIdx = 0;
+                            for (size_t idx : pendingAfterMatchIdx) {
+                                auto& afterVec = fileResult.matches[idx].after;
+                                afterVec.push_back(sanitized);
+                                if (afterVec.size() < afterCtx) {
+                                    pendingAfterMatchIdx[writeIdx++] = idx;
+                                }
+                            }
+                            pendingAfterMatchIdx.resize(writeIdx);
+                        }
+                        const bool hitPerFileCap =
+                            req.maxCount > 0 &&
+                            static_cast<int>(fileResult.matchCount) >= req.maxCount;
+                        if (hitPerFileCap) {
+                            return;
+                        }
                         size_t n = countMatches(line);
                         bool matched = (n > 0);
                         if (req.invert) {
@@ -1119,8 +1152,12 @@ public:
                                 n = 1;
                             }
                         }
-                        if (!matched)
+                        if (!matched) {
+                            if (beforeCtx > 0) {
+                                pushBefore(yams::common::sanitizeUtf8(line));
+                            }
                             return;
+                        }
 
                         if (max_total_results > 0) {
                             const size_t limit = static_cast<size_t>(max_total_results);
@@ -1181,7 +1218,18 @@ public:
                             }
                         }
                         const auto renderAppendStart = GrepClock::now();
+                        if (beforeCtx > 0 && !recentBefore.empty()) {
+                            gm.before.assign(recentBefore.begin(), recentBefore.end());
+                        }
+                        const std::string sanitizedMatchLine = gm.line;
+                        const size_t appendedIdx = fileResult.matches.size();
                         fileResult.matches.push_back(std::move(gm));
+                        if (afterCtx > 0) {
+                            pendingAfterMatchIdx.push_back(appendedIdx);
+                        }
+                        if (beforeCtx > 0) {
+                            pushBefore(sanitizedMatchLine);
+                        }
                         localMatchRenderNs += static_cast<std::uint64_t>(
                             std::chrono::duration_cast<std::chrono::nanoseconds>(GrepClock::now() -
                                                                                  renderAppendStart)
@@ -1250,7 +1298,8 @@ public:
                             }
 
                             if (req.maxCount > 0 &&
-                                static_cast<int>(fileResult.matchCount) >= req.maxCount)
+                                static_cast<int>(fileResult.matchCount) >= req.maxCount &&
+                                pendingAfterMatchIdx.empty())
                                 break;
 
                             p = (nlOffset < remaining) ? (p + nlOffset + 1) : end;
@@ -1265,7 +1314,8 @@ public:
                                 line.pop_back();
                             onLine(line);
                             if (req.maxCount > 0 &&
-                                static_cast<int>(fileResult.matchCount) >= req.maxCount)
+                                static_cast<int>(fileResult.matchCount) >= req.maxCount &&
+                                pendingAfterMatchIdx.empty())
                                 break;
                             if (budget_ms > 0) {
                                 auto e2 = std::chrono::duration_cast<std::chrono::milliseconds>(
