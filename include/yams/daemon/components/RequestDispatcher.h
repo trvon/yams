@@ -113,6 +113,7 @@ public:
     // Expose worker executor so SocketServer can pass it into RequestHandler config
     boost::asio::any_io_executor getWorkerExecutor() const;
     boost::asio::any_io_executor getCliExecutor() const;
+    boost::asio::any_io_executor getSearchExecutor() const;
     std::function<void(bool)> getWorkerJobSignal() const;
     // Optional accessor, used internally or by tests
     ServiceManager* getServiceManager() const;

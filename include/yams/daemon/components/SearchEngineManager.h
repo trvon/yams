@@ -180,6 +180,20 @@ public:
         fsm_.setRebuildCallback(std::move(callback));
     }
 
+    /**
+     * Executor for search fanout and query embedding work. This pool is intentionally separate
+     * from the ingestion/repair WorkCoordinator so synchronous search execution cannot starve
+     * list/get/cat/graph/grep, and is also where `RequestDispatcher::handleSearchRequest`
+     * offloads the whole search coroutine (see `stopRuntime` for shutdown ordering).
+     */
+    boost::asio::any_io_executor getRuntimeExecutor();
+
+    /**
+     * Stop and join the search runtime pool during daemon shutdown, before the request executor
+     * and database/vector managers are destroyed. Idempotent; the destructor reuses it.
+     */
+    void stopRuntime();
+
 #ifdef YAMS_TESTING
     boost::asio::any_io_executor testingRuntimeExecutor() {
         return runtimeExecutor_.get_executor();
@@ -221,6 +235,7 @@ private:
     // Blocking downstream backpressure can otherwise prevent the futures awaited by every
     // request worker from ever starting.
     boost::asio::thread_pool runtimeExecutor_;
+    std::atomic<bool> runtimeStopped_{false};
 };
 
 } // namespace yams::daemon

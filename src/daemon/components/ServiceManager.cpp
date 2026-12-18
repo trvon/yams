@@ -1297,6 +1297,10 @@ void ServiceManager::stopWorkCoordinatorForShutdown(
     }
     // Let the simeon-lexical build stop now; Phase 6.7 clearEngine() joins it.
     searchEngineManager_.requestShutdown();
+    // Stop and join the dedicated search runtime pool before the request executor or
+    // database/vector managers are torn down: an in-flight search posts its coroutine
+    // completion back to the request executor, so it must quiesce first.
+    searchEngineManager_.stopRuntime();
     if (workCoordinator_) {
         workCoordinator_->stop();
         spdlog::info("[ServiceManager] Phase 4: WorkCoordinator stop() called");
@@ -3746,6 +3750,10 @@ boost::asio::any_io_executor ServiceManager::getCliExecutor() const {
         return requestExecutor_->getExecutor();
     }
     return getWorkerExecutor();
+}
+
+boost::asio::any_io_executor ServiceManager::getSearchExecutor() {
+    return searchEngineManager_.getRuntimeExecutor();
 }
 
 std::shared_ptr<const simeon::StaticEmbedding> ServiceManager::loadStaticEmbeddingTable() {

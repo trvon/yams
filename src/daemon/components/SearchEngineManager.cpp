@@ -123,6 +123,17 @@ SearchEngineManager::SearchEngineManager()
 }
 
 SearchEngineManager::~SearchEngineManager() {
+    stopRuntime();
+}
+
+boost::asio::any_io_executor SearchEngineManager::getRuntimeExecutor() {
+    return runtimeExecutor_.get_executor();
+}
+
+void SearchEngineManager::stopRuntime() {
+    if (runtimeStopped_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
     runtimeExecutor_.stop();
     runtimeExecutor_.join();
 }
