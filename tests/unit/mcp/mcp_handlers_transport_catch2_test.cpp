@@ -645,16 +645,23 @@ TEST_CASE("MCP transport: update by hash/name, tags/metadata, and error",
         });
 
     h.transport->on<GetRequest>([](const GetRequest& req) -> Result<Response> {
+        if (req.hash == "missinghash" || req.name == "missing.md") {
+            return Error{ErrorCode::NotFound, "document not found"};
+        }
         GetResponse resp;
-        resp.hash = "resolvedhash123";
+        resp.hash = req.hash.empty() ? "resolvedhash123" : req.hash;
         resp.name = req.name.empty() ? "doc.md" : req.name;
         resp.path = "docs/" + resp.name;
         resp.fileName = resp.name;
         return Response{std::move(resp)};
     });
 
-    h.transport->on<ListRequest>([](const ListRequest&) -> Result<Response> {
+    h.transport->on<ListRequest>([](const ListRequest& req) -> Result<Response> {
         ListResponse resp;
+        if (req.namePattern.find("missing") != std::string::npos) {
+            resp.totalCount = 0;
+            return Response{std::move(resp)};
+        }
         ListEntry e;
         e.hash = "resolvedhash123";
         e.name = "doc.md";
@@ -691,6 +698,69 @@ TEST_CASE("MCP transport: update by hash/name, tags/metadata, and error",
     SECTION("update daemon error") {
         auto res = h.callExecuteOp("update", json{{"hash", "badhash"}, {"metadata", {{"k", "v"}}}});
         CHECK(isExecuteOpError(res));
+    }
+
+    SECTION("update by hash with dry_run probes existence without mutating") {
+        auto res = h.callExecuteOp("update", json{{"hash", "h123"},
+                                                  {"metadata", {{"status", "ready"}}},
+                                                  {"tags", json::array({"reviewed"})},
+                                                  {"dry_run", true}});
+        REQUIRE_FALSE(isExecuteOpError(res));
+
+        CHECK(h.transport->recordedOf<UpdateDocumentRequest>().empty());
+        CHECK(h.transport->recordedOf<ListRequest>().empty());
+
+        auto gets = h.transport->recordedOf<GetRequest>();
+        REQUIRE(gets.size() == 1);
+        CHECK(gets[0].hash == "h123");
+        CHECK_FALSE(gets[0].byName);
+        CHECK(gets[0].metadataOnly);
+        CHECK_FALSE(gets[0].includeContent);
+
+        auto data = firstExecuteData(res);
+        CHECK(data.value("success", false));
+        CHECK(data.value("matched", 0) == 1);
+        CHECK(data.value("updated", 1) == 0);
+        CHECK(data.value("message", "") == "Dry-run: would update 1 document(s)");
+        CHECK_FALSE(data.contains("updated_hashes"));
+    }
+
+    SECTION("update by missing hash with dry_run returns error without mutating") {
+        auto res = h.callExecuteOp(
+            "update", json{{"hash", "missinghash"}, {"metadata", {{"k", "v"}}}, {"dry_run", true}});
+        CHECK(isExecuteOpError(res));
+        CHECK(h.transport->recordedOf<GetRequest>().size() == 1);
+        CHECK(h.transport->recordedOf<UpdateDocumentRequest>().empty());
+    }
+
+    SECTION("update by name with dry_run resolves target without mutating") {
+        auto res = h.callExecuteOp("update", json{{"name", "doc.md"},
+                                                  {"metadata", {{"k", "v"}}},
+                                                  {"tags", json::array({"reviewed"})},
+                                                  {"use_session", false},
+                                                  {"dry_run", true}});
+        REQUIRE_FALSE(isExecuteOpError(res));
+
+        CHECK(h.transport->recordedOf<UpdateDocumentRequest>().empty());
+        for (const auto& lr : h.transport->recordedOf<ListRequest>()) {
+            CHECK(lr.tags.empty());
+        }
+
+        auto data = firstExecuteData(res);
+        CHECK(data.value("success", false));
+        CHECK(data.value("matched", 0) == 1);
+        CHECK(data.value("updated", 1) == 0);
+        CHECK(data.value("message", "") == "Dry-run: would update 1 document(s)");
+        CHECK_FALSE(data.contains("updated_hashes"));
+    }
+
+    SECTION("update by missing name with dry_run returns error without mutating") {
+        auto res = h.callExecuteOp("update", json{{"name", "missing.md"},
+                                                  {"metadata", {{"k", "v"}}},
+                                                  {"use_session", false},
+                                                  {"dry_run", true}});
+        CHECK(isExecuteOpError(res));
+        CHECK(h.transport->recordedOf<UpdateDocumentRequest>().empty());
     }
 }
 
