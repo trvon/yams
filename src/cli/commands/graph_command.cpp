@@ -612,16 +612,16 @@ private:
     void printGraphNotFoundHints(const std::string& name) const {
         const auto displayName = projectPathForCli(name, invocationCwd_);
         if (!displayName.empty()) {
-            std::cout << yams::cli::ui::status_info("If this file is new, run: yams add \"" +
+            std::cerr << yams::cli::ui::status_info("If this file is new, run: yams add \"" +
                                                     displayName + "\" --sync")
                       << "\n";
-            std::cout << yams::cli::ui::status_info("Then retry: yams graph --name \"" +
+            std::cerr << yams::cli::ui::status_info("Then retry: yams graph --name \"" +
                                                     displayName + "\" --depth " +
                                                     std::to_string(depth_))
                       << "\n";
         }
         if (auto searchHint = buildGraphSearchHint(name, invocationCwd_); !searchHint.empty()) {
-            std::cout << yams::cli::ui::status_info("Or explore graph labels with: " + searchHint)
+            std::cerr << yams::cli::ui::status_info("Or explore graph labels with: " + searchHint)
                       << "\n";
         }
     }
@@ -803,7 +803,6 @@ private:
 
         auto r = co_await executeGraphListTypesQuery(client);
         if (!r) {
-            std::cerr << "Graph query error: " << r.error().message << "\n";
             co_return r.error();
         }
 
@@ -871,7 +870,6 @@ private:
 
         auto r = co_await executeGraphListRelationsQuery(client);
         if (!r) {
-            std::cerr << "Graph query error: " << r.error().message << "\n";
             co_return r.error();
         }
 
@@ -1071,7 +1069,6 @@ private:
                                                 .scopePathPrefix =
                                                     scopeToCwd_ ? cwd.generic_string() : ""});
         if (!r) {
-            std::cerr << "Graph query error: " << r.error().message << "\n";
             co_return r.error();
         }
 
@@ -1173,7 +1170,6 @@ private:
                 client, traversalOptions, nodeKey_,
                 nodeId_ >= 0 ? std::optional<int64_t>{nodeId_} : std::nullopt);
             if (!r) {
-                std::cerr << "Graph query error: " << r.error().message << "\n";
                 co_return r.error();
             }
 

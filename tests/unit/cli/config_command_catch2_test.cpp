@@ -625,3 +625,28 @@ TEST_CASE("ConfigCommand - export json emits valid escaped JSON", "[cli][config]
     CHECK(parsed.at("core.quote") == R"(say "hi")");
     CHECK(parsed.at("daemon.models.preload_models") == R"(["a", "b"])");
 }
+
+TEST_CASE("ConfigCommand - config get and list honor --json", "[cli][config][json][catch2]") {
+    ConfigCommandFixture fixture;
+
+    {
+        CaptureStdout capture;
+        const int rc =
+            fixture.runCommand({"yams", "--json", "config", "get", "version.config_version"});
+        REQUIRE(rc == 0);
+        auto parsed = nlohmann::json::parse(capture.str(), nullptr, false);
+        REQUIRE_FALSE(parsed.is_discarded());
+        CHECK(parsed.value("key", "") == "version.config_version");
+        CHECK(parsed.value("value", "") == "3");
+    }
+
+    {
+        CaptureStdout capture;
+        const int rc = fixture.runCommand({"yams", "--json", "config", "list"});
+        REQUIRE(rc == 0);
+        auto parsed = nlohmann::json::parse(capture.str(), nullptr, false);
+        REQUIRE_FALSE(parsed.is_discarded());
+        REQUIRE(parsed.is_object());
+        CHECK(parsed.value("version.config_version", "") == "3");
+    }
+}

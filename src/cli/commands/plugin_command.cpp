@@ -311,9 +311,22 @@ void PluginCommand::listPlugins() {
             failCommand(sres.error(), "Plugin list");
         }
 
+        const bool jsonOut = cli_ && cli_->getJsonOutput();
         const auto& st = sres.value();
         if (st.providers.empty()) {
-            std::cout << "Loaded plugins (0):\n";
+            if (jsonOut) {
+                nlohmann::json out = {{"plugins", nlohmann::json::array()}};
+                if (verboseList_ && !st.skippedPlugins.empty()) {
+                    nlohmann::json skipped = nlohmann::json::array();
+                    for (const auto& sp : st.skippedPlugins) {
+                        skipped.push_back({{"path", sp.path}, {"reason", sp.reason}});
+                    }
+                    out["skipped"] = std::move(skipped);
+                }
+                std::cout << out.dump(2) << "\n";
+            } else {
+                std::cout << "Loaded plugins (0):\n";
+            }
             return;
         }
 
@@ -348,6 +361,37 @@ void PluginCommand::listPlugins() {
                     }
                 }
             }
+        }
+
+        if (jsonOut) {
+            nlohmann::json plugins = nlohmann::json::array();
+            for (const auto& p : st.providers) {
+                nlohmann::json rec = {
+                    {"name", p.name},
+                    {"ready", p.ready},
+                    {"degraded", p.degraded},
+                    {"provider", p.isProvider},
+                    {"models_loaded", p.modelsLoaded},
+                };
+                if (!p.error.empty()) {
+                    rec["error"] = p.error;
+                }
+                if (auto itf = ifaceMap.find(p.name);
+                    itf != ifaceMap.end() && !itf->second.empty()) {
+                    rec["interfaces"] = itf->second;
+                }
+                plugins.push_back(std::move(rec));
+            }
+            nlohmann::json out = {{"plugins", std::move(plugins)}};
+            if (verboseList_ && !st.skippedPlugins.empty()) {
+                nlohmann::json skipped = nlohmann::json::array();
+                for (const auto& sp : st.skippedPlugins) {
+                    skipped.push_back({{"path", sp.path}, {"reason", sp.reason}});
+                }
+                out["skipped"] = std::move(skipped);
+            }
+            std::cout << out.dump(2) << "\n";
+            return;
         }
 
         std::cout << "Loaded plugins (" << st.providers.size() << "):\n";
@@ -522,13 +566,18 @@ void PluginCommand::showPluginHealth(const std::string& name) {
             failCommand(sres.error(), "Plugin health");
         }
 
+        const bool jsonOut = cli_ && cli_->getJsonOutput();
         const auto& status = sres.value();
         if (status.providers.empty()) {
             if (!name.empty()) {
                 failCommand(Error{ErrorCode::NotFound, "Plugin not found: " + name},
                             "Plugin health");
             }
-            std::cout << "No plugins loaded.\n";
+            if (jsonOut) {
+                std::cout << nlohmann::json{{"plugins", nlohmann::json::array()}}.dump(2) << "\n";
+            } else {
+                std::cout << "No plugins loaded.\n";
+            }
             return;
         }
 
@@ -567,12 +616,38 @@ void PluginCommand::showPluginHealth(const std::string& name) {
         }
 
         bool found = false;
+        nlohmann::json healthJson = nlohmann::json::array();
         for (const auto& p : status.providers) {
             // Filter by name if provided
             if (!name.empty() && p.name != name)
                 continue;
 
             found = true;
+            if (jsonOut) {
+                nlohmann::json rec = {
+                    {"name", p.name},
+                    {"status",
+                     (p.ready && !p.degraded) ? "OK" : (p.degraded ? "DEGRADED" : "NOT_READY")},
+                    {"ready", p.ready},
+                    {"degraded", p.degraded},
+                };
+                if (auto tit = typeMap.find(p.name); tit != typeMap.end()) {
+                    rec["type"] = tit->second;
+                }
+                if (p.isProvider) {
+                    rec["role"] = "model_provider";
+                    rec["models_loaded"] = p.modelsLoaded;
+                }
+                if (auto iit = ifaceMap.find(p.name);
+                    iit != ifaceMap.end() && !iit->second.empty()) {
+                    rec["interfaces"] = iit->second;
+                }
+                if (!p.error.empty()) {
+                    rec["error"] = p.error;
+                }
+                healthJson.push_back(std::move(rec));
+                continue;
+            }
             std::cout << "Plugin: " << p.name << "\n";
 
             // Status indicator
@@ -616,6 +691,11 @@ void PluginCommand::showPluginHealth(const std::string& name) {
             std::cout << "\n";
         }
 
+        if (jsonOut && (found || name.empty())) {
+            std::cout << nlohmann::json{{"plugins", std::move(healthJson)}}.dump(2) << "\n";
+            return;
+        }
+
         if (!found && !name.empty()) {
             plugin::print_loaded_plugins_hint(status.providers, std::cerr);
             failCommand(Error{ErrorCode::NotFound, "Plugin not found: " + name}, "Plugin health");
@@ -655,6 +735,23 @@ void PluginCommand::scanPlugins(const std::string& dir, const std::string& targe
             failCommand(res.error(), "Plugin scan");
         }
         const auto& r = res.value();
+        if (cli_ && cli_->getJsonOutput()) {
+            nlohmann::json plugins = nlohmann::json::array();
+            for (const auto& pr : r.plugins) {
+                nlohmann::json rec = {
+                    {"name", pr.name},
+                    {"version", pr.version},
+                    {"abi_version", pr.abiVersion},
+                    {"path", pr.path},
+                };
+                if (!pr.interfaces.empty()) {
+                    rec["interfaces"] = pr.interfaces;
+                }
+                plugins.push_back(std::move(rec));
+            }
+            std::cout << nlohmann::json{{"plugins", std::move(plugins)}}.dump(2) << "\n";
+            return;
+        }
         std::cout << "Discovered plugins (" << r.plugins.size() << "):\n";
         for (const auto& pr : r.plugins) {
             std::cout << "  - " << pr.name << " v" << pr.version << " (ABI " << pr.abiVersion

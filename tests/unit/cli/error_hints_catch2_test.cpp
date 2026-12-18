@@ -58,6 +58,14 @@ TEST_CASE("ErrorHints - Daemon error pattern detected", "[cli][error_hints][catc
     CHECK(hint.command == "yams daemon start");
 }
 
+TEST_CASE("ErrorHints - Config key containing 'daemon' does not trigger daemon connection hint",
+          "[cli][error_hints][catch2]") {
+    auto hint =
+        getErrorHint(ErrorCode::NotFound, "Key 'daemon.auto_start' not found in configuration");
+    CHECK(hint.hint != "Daemon connection issue detected");
+    CHECK(hint.command != "yams daemon start");
+}
+
 TEST_CASE("ErrorHints - Socket error pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::NetworkError, "socket connection failed");
     CHECK(hint.hint == "Daemon connection issue detected");
