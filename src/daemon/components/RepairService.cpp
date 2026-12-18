@@ -2694,7 +2694,8 @@ RepairOperationResult RepairService::repairMimeTypes(bool dryRun, bool verbose, 
     return result;
 }
 
-RepairOperationResult RepairService::repairDownloads(bool dryRun, bool verbose, ProgressFn progress,
+RepairOperationResult RepairService::repairDownloads(bool dryRun, bool verbose,
+                                                     const ProgressFn& progress,
                                                      RepairScanGovernance governance) {
     RepairOperationResult result;
     result.operation = "downloads";
