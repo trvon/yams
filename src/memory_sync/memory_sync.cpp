@@ -2174,8 +2174,8 @@ MemorySyncLoop::exportAllDeltasAfter(const VersionVector& peerVersion, std::size
         NodeId writerId;
         std::uint64_t nextCounter{0};
         std::uint64_t targetCounter{0};
-        std::string nextLogicalKey;
-        std::optional<MemoryIndexRecord> nextRecord;
+        std::string nextLogicalKey{};
+        std::optional<MemoryIndexRecord> nextRecord{};
     };
 
     std::vector<PendingWriter> writers;
