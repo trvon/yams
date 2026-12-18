@@ -237,6 +237,18 @@ if benchmark_dep.found()
 
   alias_target('bench_simeon_arm_quality', simeon_arm_quality_bench)
 
+  directory_routing_experiment_bench = executable('directory_routing_experiment_bench',
+    files(
+      'search/directory_routing_experiment_bench.cpp',
+    ),
+    include_directories: incs,
+    dependencies: search_bench_deps + [test_deps, dependency('nlohmann_json')],
+    cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
+    install: false,
+  )
+
+  alias_target('bench_directory_routing_experiment', directory_routing_experiment_bench)
+
   entity_extraction_bench = executable('entity_extraction_bench',
     files('entity_extraction_bench.cpp'),
     include_directories: incs,

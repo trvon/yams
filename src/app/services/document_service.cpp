@@ -209,6 +209,9 @@ inline void addTagPairsToMap(const std::vector<std::string>& tags,
 inline void addMetadataToMap(const std::unordered_map<std::string, std::string>& kv,
                              std::unordered_map<std::string, std::string>& out) {
     for (const auto& [k, v] : kv) {
+        if (k == kDirectoryTagsMetadataKey) {
+            continue;
+        }
         out[k] = v;
     }
 }

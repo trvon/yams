@@ -319,6 +319,7 @@ private:
     static Migration addCompressedDocumentContentColumns();
     // Version 53: Add covering index on metadata(document_id, key, value) for CAS/lineage lookups.
     static Migration addMetadataDocKeyValueIndex();
+    static Migration addPathTreeNodeTagsTable();
 };
 
 /**

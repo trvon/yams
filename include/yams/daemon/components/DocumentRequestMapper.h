@@ -15,6 +15,9 @@ inline app::services::StoreDocumentRequest mapStoreDocumentRequest(const AddDocu
     serviceReq.tags = req.tags;
     serviceReq.metadata.clear();
     for (const auto& [key, value] : req.metadata) {
+        if (key == app::services::kDirectoryTagsMetadataKey) {
+            continue;
+        }
         serviceReq.metadata[key] = value;
     }
     serviceReq.collection = req.collection;

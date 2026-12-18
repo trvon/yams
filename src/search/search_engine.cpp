@@ -4,6 +4,8 @@
 #include <yams/search/search_engine.h>
 #include <yams/search/search_engine_v2.h>
 
+#include "directory_prior_internal.h"
+
 #include <spdlog/spdlog.h>
 #include <yams/metadata/knowledge_graph_store.h>
 #include <yams/metadata/metadata_repository.h>
@@ -17,6 +19,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -100,9 +103,14 @@ public:
             return Error{ErrorCode::OperationCancelled, "Search request canceled"};
         }
 
+        std::shared_ptr<const detail::DirectoryPriorIndex> dirPrior;
+        if (params.tags.empty() && !params.pathPredicate) {
+            dirPrior = getOrRefreshDirectoryPrior();
+        }
+
         auto response =
             executeSearchV2(metadataRepo_, vectorDb_, embeddingGen_, simeonLexical_.get(),
-                            crossReranker_, query, config_, params);
+                            crossReranker_, query, config_, params, dirPrior);
         if (!response) {
             stats_.failedQueries.fetch_add(1, std::memory_order_relaxed);
             return response;
@@ -227,6 +235,29 @@ public:
     }
 
 private:
+    std::shared_ptr<const detail::DirectoryPriorIndex> getOrRefreshDirectoryPrior() const {
+        if (!metadataRepo_ || !config_.enableDirectoryPrior ||
+            config_.directoryPriorWeight <= 0.0f) {
+            return nullptr;
+        }
+        const std::uint64_t seq = metadataRepo_->getChangeSequence();
+        {
+            std::lock_guard<std::mutex> lock(dirPriorMutex_);
+            if (dirPriorCache_ && dirPriorCache_->changeSequence == seq) {
+                return dirPriorCache_;
+            }
+        }
+        // Build outside dirPriorMutex_ so SQLite reads never block concurrent search threads.
+        auto rebuilt = detail::buildDirectoryPriorIndex(*metadataRepo_);
+        {
+            std::lock_guard<std::mutex> lock(dirPriorMutex_);
+            if (!dirPriorCache_ || dirPriorCache_->changeSequence <= rebuilt->changeSequence) {
+                dirPriorCache_ = rebuilt;
+            }
+            return dirPriorCache_;
+        }
+    }
+
     std::shared_ptr<yams::metadata::MetadataRepository> metadataRepo_;
     std::shared_ptr<vector::VectorDatabase> vectorDb_;
     std::shared_ptr<vector::EmbeddingGenerator> embeddingGen_;
@@ -240,6 +271,8 @@ private:
     std::string crossRerankScoringMode_{"unknown"};
     std::shared_ptr<const simeon::StaticEmbedding> staticEmbedding_;
     std::shared_ptr<SimeonLexicalBackend> simeonLexical_;
+    mutable std::mutex dirPriorMutex_;
+    mutable std::shared_ptr<const detail::DirectoryPriorIndex> dirPriorCache_;
 };
 
 // ============================================================================

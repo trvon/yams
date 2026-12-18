@@ -30,6 +30,10 @@ namespace yams::search {
 
 class SimeonLexicalBackend;
 
+namespace detail {
+struct DirectoryPriorIndex;
+}
+
 /// Single scored candidate emitted by one retrieval leg (FTS5, Simeon, or dense vector).
 struct SearchLegCandidate {
     std::int64_t documentId = 0;
@@ -84,7 +88,7 @@ fuseSearchCandidates(const std::vector<SearchLegCandidate>& ftsCandidates,
 void applyStage3Rerank(std::vector<SearchResult>& results, std::span<const float> rerankScores,
                        float rerankBlend, bool enableLexicalTieBreak, float lexicalTieBreakEpsilon);
 
-/// Execute the Stage 1 + Stage 2 (+ optional Stage 3) V2 search pipeline.
+/// Execute the Stage 1 + Stage 2 (+ optional Stage 3) search pipeline.
 [[nodiscard]] Result<SearchResponse> executeSearchV2(
     const std::shared_ptr<metadata::MetadataRepository>& metadataRepo,
     const std::shared_ptr<vector::VectorDatabase>& vectorDb,
@@ -92,6 +96,7 @@ void applyStage3Rerank(std::vector<SearchResult>& results, std::span<const float
     SimeonLexicalBackend* simeonLexical,
     const std::function<Result<std::vector<float>>(const std::string&,
                                                    const std::vector<std::string>&)>& crossReranker,
-    const std::string& query, const SearchEngineConfig& config, const SearchParams& params);
+    const std::string& query, const SearchEngineConfig& config, const SearchParams& params,
+    const std::shared_ptr<const detail::DirectoryPriorIndex>& directoryPrior = nullptr);
 
 } // namespace yams::search
