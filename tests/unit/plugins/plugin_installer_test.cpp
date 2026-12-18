@@ -106,8 +106,8 @@ struct TarEntry {
     std::string name;
     std::string body; // regular files only
     TarType type{TarType::File};
-    std::string linkTarget; // symlinks and hard links only
-    unsigned mode{0};       // 0: 0755 for directories, 0644 otherwise
+    std::string linkTarget{}; // symlinks and hard links only
+    unsigned mode{0};         // 0: 0755 for directories, 0644 otherwise
 };
 
 char tarTypeflag(TarType type) {

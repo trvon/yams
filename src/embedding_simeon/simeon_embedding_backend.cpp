@@ -88,7 +88,7 @@ struct ResolvedSimeonEncoder {
     simeon::EncoderConfig config;
     std::string spaceIdentity;
     // Set for encoder_profile = "static": encode with this table instead of the hash encoder.
-    std::shared_ptr<const simeon::StaticEmbedding> staticTable;
+    std::shared_ptr<const simeon::StaticEmbedding> staticTable{};
     // The static table was wanted but not loaded; this hash space is a stand-in.
     bool fallback{false};
 };

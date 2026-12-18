@@ -391,7 +391,7 @@ struct UpdateDocumentRequest {
     bool atomic{true};
     bool createBackup{false};
     bool verbose{false};
-    std::vector<std::pair<std::string, std::string>> expectMetadata;
+    std::vector<std::pair<std::string, std::string>> expectMetadata{};
 };
 
 struct DownloadRequest {
