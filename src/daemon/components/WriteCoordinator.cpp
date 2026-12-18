@@ -1586,6 +1586,18 @@ Result<void> WriteCoordinator::applyOp(metadata::KnowledgeGraphStore::WriteBatch
     completion.contained = false;
     completion.rollbackFailed = false;
 
+    const std::size_t totalItems = op.nodes.size() + op.edges.size() + op.aliases.size();
+    if (config_.maxGraphIngestItemsPerOp > 0 && totalItems > config_.maxGraphIngestItemsPerOp) {
+        Error err{ErrorCode::InvalidArgument, "Graph ingest batch size (" +
+                                                  std::to_string(totalItems) +
+                                                  ") exceeds maximum allowed per request (" +
+                                                  std::to_string(config_.maxGraphIngestItemsPerOp) +
+                                                  "); split into smaller batches"};
+        completion.opError = err;
+        completion.contained = true; // nothing was written
+        return err;
+    }
+
     if (auto opened = kgBatch.beginSavepoint(); !opened) {
         completion.opError = opened.error();
         completion.contained = true; // nothing was written
