@@ -208,4 +208,59 @@ TEST_CASE("grep Phase 1 reachability: -L, context order, (?i:...) and -F literal
         const auto j = nlohmann::json::parse(r.out);
         CHECK(j.contains("results"));
     }
+
+    SECTION("Phase 2 cohesiveness: search --json-grouped implies JSON with full metadata") {
+        const auto r = corpus.run({"search", "TargetWord_Alpha", "--json-grouped"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        const auto j = nlohmann::json::parse(r.out);
+        CHECK(j.contains("groups"));
+        CHECK(j.contains("total_results"));
+        CHECK(j.contains("execution_time_ms"));
+    }
+
+    SECTION("Phase 2 cohesiveness: search --paths-only --json emits valid JSON paths") {
+        const auto r = corpus.run({"search", "TargetWord_Alpha", "--paths-only", "--json"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        const auto j = nlohmann::json::parse(r.out);
+        REQUIRE(j.contains("paths"));
+        CHECK(j.at("paths").is_array());
+        CHECK(j.contains("total_results"));
+    }
+
+    SECTION("Phase 2 cohesiveness: search validates --type and accepts --tag alias") {
+        const auto bad = corpus.run({"search", "TargetWord_Alpha", "--type", "bogus"});
+        CHECK(bad.rc == 2);
+
+        const auto ok = corpus.run({"search", "--tag", "alpha", "--json", "TargetWord_Alpha"});
+        INFO(ok.out << ok.err);
+        REQUIRE(ok.rc == 0);
+        CHECK(nlohmann::json::parse(ok.out).contains("results"));
+    }
+
+    SECTION("Phase 2 cohesiveness: grep --global, --tag, --lang validation, and JSON telemetry") {
+        const auto badLang = corpus.run({"grep", "--lang", "python", "TargetWord_Alpha"});
+        CHECK(badLang.rc == 2);
+
+        const auto r =
+            corpus.run({"grep", "--global", "--paths-only", "--json", "TargetWord_Alpha"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        const auto j = nlohmann::json::parse(r.out);
+        CHECK(j.contains("execution_time_ms"));
+        CHECK(j.contains("files_searched"));
+        REQUIRE(j.contains("paths"));
+        CHECK(j.at("paths").size() == 1);
+    }
+
+    SECTION("Phase 2 cohesiveness: list accepts --ext, --tag, --path, and --paths-only --json") {
+        const auto r = corpus.run({"list", "--ext", ".txt", "--paths-only", "--json"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        const auto j = nlohmann::json::parse(r.out);
+        REQUIRE(j.contains("paths"));
+        CHECK(j.at("paths").size() >= 2);
+        CHECK(j.contains("total"));
+    }
 }
