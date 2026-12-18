@@ -6,6 +6,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -1291,72 +1292,425 @@ bool write_config_value(const std::filesystem::path& config_path, const std::str
     return write_config_values(config_path, values);
 }
 
+namespace {
+
+bool isDecimalInteger(std::string_view v) noexcept {
+    if (v.empty()) {
+        return false;
+    }
+    std::string_view digits = v;
+    if (digits.front() == '-') {
+        digits.remove_prefix(1);
+    }
+    if (digits.empty()) {
+        return false;
+    }
+    for (const char c : digits) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    if (digits.size() > 1 && digits.front() == '0') {
+        return false;
+    }
+    std::int64_t parsed = 0;
+    const char* begin = v.data();
+    const char* end = begin + v.size();
+    auto [ptr, ec] = std::from_chars(begin, end, parsed);
+    return ec == std::errc{} && ptr == end;
+}
+
+bool isDecimalFloat(std::string_view v) {
+    if (v.empty()) {
+        return false;
+    }
+    std::size_t idx = 0;
+    if (v[idx] == '-') {
+        ++idx;
+    }
+    if (idx >= v.size()) {
+        return false;
+    }
+    const std::size_t intStart = idx;
+    while (idx < v.size() && v[idx] >= '0' && v[idx] <= '9') {
+        ++idx;
+    }
+    const std::size_t intLen = idx - intStart;
+    if (intLen == 0 || (intLen > 1 && v[intStart] == '0')) {
+        return false;
+    }
+    if (idx >= v.size() || v[idx] != '.') {
+        return false;
+    }
+    ++idx;
+    const std::size_t fracStart = idx;
+    while (idx < v.size() && v[idx] >= '0' && v[idx] <= '9') {
+        ++idx;
+    }
+    if (idx == fracStart) {
+        return false;
+    }
+    if (idx < v.size() && (v[idx] == 'e' || v[idx] == 'E')) {
+        ++idx;
+        if (idx < v.size() && (v[idx] == '+' || v[idx] == '-')) {
+            ++idx;
+        }
+        const std::size_t expStart = idx;
+        while (idx < v.size() && v[idx] >= '0' && v[idx] <= '9') {
+            ++idx;
+        }
+        if (idx == expStart) {
+            return false;
+        }
+    }
+    if (idx != v.size()) {
+        return false;
+    }
+    return detail::parseDouble(v).has_value();
+}
+
+bool isBalancedArray(std::string_view v) noexcept {
+    if (v.size() < 2 || v.front() != '[' || v.back() != ']') {
+        return false;
+    }
+    int depth = 0;
+    char activeQuote = '\0';
+    bool escaped = false;
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        const char c = v[i];
+        if (c == '\n' || c == '\r') {
+            return false;
+        }
+        if (activeQuote == '"' && escaped) {
+            escaped = false;
+            continue;
+        }
+        if (activeQuote == '"' && c == '\\') {
+            escaped = true;
+            continue;
+        }
+        if (activeQuote != '\0') {
+            if (c == activeQuote) {
+                activeQuote = '\0';
+            }
+            continue;
+        }
+        if (c == '#') {
+            return false;
+        }
+        if (c == '"' || c == '\'') {
+            activeQuote = c;
+            continue;
+        }
+        if (c == '[') {
+            ++depth;
+        } else if (c == ']') {
+            --depth;
+            if (depth < 0 || (depth == 0 && i + 1 < v.size())) {
+                return false;
+            }
+        }
+    }
+    return activeQuote == '\0' && !escaped && depth == 0;
+}
+
+std::string formatConfigValue(std::string_view value) {
+    if (value == "true" || value == "false" || isDecimalInteger(value) || isDecimalFloat(value) ||
+        isBalancedArray(value)) {
+        return std::string(value);
+    }
+
+    std::string out;
+    out.reserve(value.size() + 2);
+    out.push_back('"');
+    for (const char c : value) {
+        switch (c) {
+            case '\\':
+                out += R"(\\)";
+                break;
+            case '"':
+                out += R"(\")";
+                break;
+            case '\n':
+                out += R"(\n)";
+                break;
+            case '\r':
+                out += R"(\r)";
+                break;
+            case '\t':
+                out += R"(\t)";
+                break;
+            default:
+                out.push_back(c);
+                break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+int arrayBracketDelta(std::string_view text) noexcept {
+    int delta = 0;
+    char activeQuote = '\0';
+    bool escaped = false;
+    for (const char c : text) {
+        if (activeQuote == '"' && escaped) {
+            escaped = false;
+            continue;
+        }
+        if (activeQuote == '"' && c == '\\') {
+            escaped = true;
+            continue;
+        }
+        if (activeQuote != '\0') {
+            if (c == activeQuote) {
+                activeQuote = '\0';
+            }
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            activeQuote = c;
+        } else if (c == '[') {
+            ++delta;
+        } else if (c == ']') {
+            --delta;
+        }
+    }
+    return delta;
+}
+
+std::vector<std::string> splitLinesPreserve(std::string_view text) {
+    std::vector<std::string> lines;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t nl = text.find('\n', pos);
+        if (nl == std::string_view::npos) {
+            std::string_view line = text.substr(pos);
+            if (!line.empty() && line.back() == '\r') {
+                line.remove_suffix(1);
+            }
+            lines.emplace_back(line);
+            break;
+        }
+        std::string_view line = text.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        lines.emplace_back(line);
+        pos = nl + 1;
+    }
+    return lines;
+}
+
+std::string updateConfigContent(std::string_view existing,
+                                const std::map<std::string, std::string>& updates) {
+    const auto lines = splitLinesPreserve(existing);
+    std::vector<std::string> outLines;
+    outLines.reserve(lines.size() + updates.size());
+
+    std::string currentSection;
+    std::size_t topLevelInsertPos = 0;
+    bool seenAnySection = false;
+    std::map<std::string, std::size_t> sectionInsertPos;
+    std::set<std::string> appliedKeys;
+
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const std::string_view line = lines[i];
+        const std::string_view trimmed = detail::trimView(line);
+
+        if (trimmed.empty() || trimmed.front() == '#') {
+            outLines.emplace_back(line);
+            continue;
+        }
+
+        if (trimmed.front() == '[') {
+            const std::size_t commentPos = findFlatTomlComment(trimmed);
+            const std::string_view headerPart =
+                (commentPos == std::string_view::npos) ? trimmed : trimmed.substr(0, commentPos);
+            const std::size_t closeBracket = headerPart.find(']');
+            if (closeBracket != std::string_view::npos) {
+                currentSection =
+                    std::string(detail::trimView(headerPart.substr(1, closeBracket - 1)));
+                seenAnySection = true;
+                outLines.emplace_back(line);
+                sectionInsertPos[currentSection] = outLines.size();
+                continue;
+            }
+        }
+
+        const std::size_t commentPos = findFlatTomlComment(line);
+        const std::string_view codePart =
+            (commentPos == std::string_view::npos) ? line : line.substr(0, commentPos);
+        const std::string_view commentPart =
+            (commentPos == std::string_view::npos) ? std::string_view{} : line.substr(commentPos);
+
+        const std::size_t eqPos = codePart.find('=');
+        if (eqPos == std::string_view::npos) {
+            outLines.emplace_back(line);
+            continue;
+        }
+
+        const std::string_view rawKey = detail::trimView(codePart.substr(0, eqPos));
+        const std::string_view valPart = detail::trimView(codePart.substr(eqPos + 1));
+
+        std::size_t endLine = i;
+        if (!valPart.empty() && valPart.front() == '[') {
+            int depth = arrayBracketDelta(valPart);
+            while (depth > 0 && endLine + 1 < lines.size()) {
+                ++endLine;
+                const std::string_view nextLine = lines[endLine];
+                const std::size_t nextComment = findFlatTomlComment(nextLine);
+                const std::string_view nextCode = (nextComment == std::string_view::npos)
+                                                      ? nextLine
+                                                      : nextLine.substr(0, nextComment);
+                depth += arrayBracketDelta(nextCode);
+            }
+        }
+
+        const std::string fullKey = currentSection.empty()
+                                        ? std::string(rawKey)
+                                        : (currentSection + "." + std::string(rawKey));
+        auto updIt = updates.find(fullKey);
+        if (updIt != updates.end()) {
+            const std::size_t indentEnd = line.find_first_not_of(" \t");
+            const std::string_view indent = (indentEnd == std::string_view::npos)
+                                                ? std::string_view{}
+                                                : line.substr(0, indentEnd);
+
+            std::string replacement;
+            replacement.reserve(indent.size() + rawKey.size() + updIt->second.size() +
+                                commentPart.size() + 8);
+            replacement.append(indent);
+            replacement.append(rawKey);
+            replacement.append(" = ");
+            replacement.append(formatConfigValue(updIt->second));
+            if (!commentPart.empty()) {
+                replacement.push_back(' ');
+                replacement.append(commentPart);
+            }
+            outLines.push_back(std::move(replacement));
+            appliedKeys.insert(fullKey);
+        } else {
+            for (std::size_t k = i; k <= endLine; ++k) {
+                outLines.emplace_back(lines[k]);
+            }
+        }
+
+        if (seenAnySection) {
+            sectionInsertPos[currentSection] = outLines.size();
+        } else {
+            topLevelInsertPos = outLines.size();
+        }
+        i = endLine;
+    }
+
+    // Collect keys that did not match an existing active key line.
+    std::vector<std::string> newTopLevel;
+    std::map<std::size_t, std::vector<std::string>> existingSectionInserts;
+    std::map<std::string, std::vector<std::string>> newSectionInserts;
+
+    for (const auto& [fullKey, val] : updates) {
+        if (appliedKeys.contains(fullKey)) {
+            continue;
+        }
+        const std::size_t dot = fullKey.rfind('.');
+        if (dot == std::string::npos) {
+            newTopLevel.push_back(fullKey + " = " + formatConfigValue(val));
+            continue;
+        }
+        const std::string section = fullKey.substr(0, dot);
+        const std::string subkey = fullKey.substr(dot + 1);
+        std::string entry = subkey + " = " + formatConfigValue(val);
+        if (auto posIt = sectionInsertPos.find(section); posIt != sectionInsertPos.end()) {
+            existingSectionInserts[posIt->second].push_back(std::move(entry));
+        } else {
+            newSectionInserts[section].push_back(std::move(entry));
+        }
+    }
+
+    std::vector<std::string> finalLines;
+    finalLines.reserve(outLines.size() + updates.size() * 2);
+
+    auto emitTopLevel = [&]() {
+        for (auto& l : newTopLevel) {
+            finalLines.push_back(std::move(l));
+        }
+    };
+
+    if (topLevelInsertPos == 0 && !newTopLevel.empty()) {
+        emitTopLevel();
+        if (!outLines.empty() && !outLines.front().empty()) {
+            finalLines.emplace_back();
+        }
+    }
+
+    for (std::size_t idx = 0; idx < outLines.size(); ++idx) {
+        finalLines.push_back(std::move(outLines[idx]));
+        const std::size_t after = idx + 1;
+        if (topLevelInsertPos != 0 && after == topLevelInsertPos && !newTopLevel.empty()) {
+            emitTopLevel();
+        }
+        if (auto it = existingSectionInserts.find(after); it != existingSectionInserts.end()) {
+            for (auto& l : it->second) {
+                finalLines.push_back(std::move(l));
+            }
+        }
+    }
+
+    for (const auto& [section, entries] : newSectionInserts) {
+        if (!finalLines.empty() && !finalLines.back().empty()) {
+            finalLines.emplace_back();
+        }
+        finalLines.push_back("[" + section + "]");
+        for (const auto& entry : entries) {
+            finalLines.push_back(entry);
+        }
+    }
+
+    std::string result;
+    for (const auto& l : finalLines) {
+        result.append(l);
+        result.push_back('\n');
+    }
+    return result;
+}
+
+} // namespace
+
 bool write_config_values(const std::filesystem::path& config_path,
                          const std::map<std::string, std::string>& values) {
     try {
-        // Ensure parent directories exist
-        if (!yams::common::ensureDirectories(config_path.parent_path())) {
+        if (config_path.empty() || config_path.filename().empty()) {
+            return false;
+        }
+        std::error_code ec;
+        if (std::filesystem::is_directory(config_path, ec)) {
+            return false;
+        }
+        if (!config_path.parent_path().empty() &&
+            !yams::common::ensureDirectories(config_path.parent_path())) {
             return false;
         }
 
-        // Read existing config
-        auto config = parse_simple_toml(config_path);
-
-        // Merge new values
-        for (const auto& [key, value] : values) {
-            config[key] = value;
-        }
-
-        // Group by section for writing
-        std::map<std::string, std::map<std::string, std::string>> sections;
-        for (const auto& [fullKey, val] : config) {
-            size_t dot = fullKey.find('.');
-            if (dot != std::string::npos) {
-                std::string section = fullKey.substr(0, dot);
-                std::string subkey = fullKey.substr(dot + 1);
-                sections[section][subkey] = val;
-            } else {
-                // Top-level key (no section)
-                sections[""][fullKey] = val;
+        std::string existing;
+        if (std::filesystem::exists(config_path, ec) && !ec) {
+            std::ifstream in(config_path, std::ios::binary);
+            if (!in) {
+                return false;
+            }
+            existing.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (in.bad()) {
+                return false;
             }
         }
 
-        // parse_simple_toml decoded `\\` and `\"`; encode them again so the rewrite is exact.
-        const auto quoted = [](const std::string& value) {
-            std::string out = "\"";
-            for (const char c : value) {
-                if (c == '\\' || c == '"') {
-                    out.push_back('\\');
-                }
-                out.push_back(c);
-            }
-            out.push_back('"');
-            return out;
-        };
-
-        // Write back to file
-        std::ofstream file(config_path, std::ios::trunc);
-        if (!file) {
-            return false;
-        }
-
-        // Write top-level keys first (if any)
-        if (auto it = sections.find(""); it != sections.end()) {
-            for (const auto& [key, val] : it->second) {
-                file << key << " = " << quoted(val) << "\n";
-            }
-            sections.erase(it);
-        }
-
-        // Write each section
-        for (const auto& [section, kvs] : sections) {
-            file << "\n[" << section << "]\n";
-            for (const auto& [key, val] : kvs) {
-                file << key << " = " << quoted(val) << "\n";
-            }
-        }
-
-        return true;
+        const std::string updated = updateConfigContent(existing, values);
+        yams::common::AtomicWriteOptions opts;
+        opts.restrictiveMode = true;
+        opts.preservePermissions = true;
+        opts.fsyncFile = true;
+        return yams::common::atomicWriteFile(config_path, std::string_view(updated), opts)
+            .has_value();
     } catch (...) {
         return false;
     }

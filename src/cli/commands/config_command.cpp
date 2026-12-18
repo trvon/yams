@@ -1,13 +1,17 @@
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <yams/cli/command.h>
 #include <yams/cli/plugin_util.h>
 #include <yams/cli/result_helpers.h>
@@ -279,10 +283,12 @@ private:
     Result<void>
     setMultipleConfigs(const std::vector<std::pair<std::string, std::string>>& configs) {
         try {
+            std::map<std::string, std::string> values;
             for (const auto& [key, value] : configs) {
-                auto result = writeConfigValue(key, value);
-                if (!result)
-                    return result;
+                values[key] = value;
+            }
+            if (!yams::config::write_config_values(getConfigPath(), values)) {
+                return Error{ErrorCode::WriteError, "Failed to update configuration file"};
             }
             return Result<void>();
         } catch (const std::exception& e) {
@@ -392,6 +398,29 @@ private:
         try {
             auto configPath = getConfigPath();
 
+            auto isValidConfigKey = [](std::string_view key) {
+                if (key.empty() || key.front() == '.' || key.back() == '.') {
+                    return false;
+                }
+                char prev = '\0';
+                for (const char c : key) {
+                    const unsigned char uc = static_cast<unsigned char>(c);
+                    if (std::isspace(uc) != 0 || std::iscntrl(uc) != 0 || c == '=' || c == '[' ||
+                        c == ']' || c == '#' || c == '"' || c == '\'' || c == '\\') {
+                        return false;
+                    }
+                    if (c == '.' && prev == '.') {
+                        return false;
+                    }
+                    prev = c;
+                }
+                return true;
+            };
+            if (!isValidConfigKey(key_)) {
+                return Error{ErrorCode::InvalidArgument,
+                             "Invalid configuration key: '" + key_ + "'"};
+            }
+
             // Validate compression settings
             if (key_.starts_with("compression.")) {
                 auto validationResult = validateCompressionSetting(key_, value_);
@@ -472,23 +501,15 @@ private:
                              "Configuration file not found: " + configPath.string()};
             }
 
-            auto config = yams::config::parse_simple_toml(configPath);
-
-            // Check for required fields
-            std::vector<std::string> errors;
-
-            if (config.find("core.data_dir") == config.end()) {
-                errors.push_back("Missing required field: core.data_dir");
+            config::ConfigMigrator migrator;
+            auto report = migrator.validateLatestConfigReport(configPath);
+            if (!report) {
+                return report.error();
             }
 
-            if (config.find("auth.private_key_path") == config.end()) {
-                errors.push_back("Missing required field: auth.private_key_path");
-            }
-
-            // Validate compression settings if present
-            validateCompressionConfig(config, errors);
-
+            const auto& errors = report.value();
             if (errors.empty()) {
+                auto config = yams::config::parse_simple_toml(configPath);
                 std::cout << ui::status_ok("Configuration is valid") << "\n";
                 std::cout << "  Config file: " << configPath << "\n";
 
@@ -534,18 +555,8 @@ private:
                 std::ifstream file(configPath);
                 std::cout << file.rdbuf();
             } else if (format_ == "json") {
-                // Convert to simple JSON
                 auto config = yams::config::parse_simple_toml(configPath);
-
-                std::cout << "{\n";
-                bool first = true;
-                for (const auto& [key, value] : config) {
-                    if (!first)
-                        std::cout << ",\n";
-                    std::cout << "  \"" << key << "\": \"" << value << "\"";
-                    first = false;
-                }
-                std::cout << "\n}\n";
+                std::cout << nlohmann::json(config).dump(2) << "\n";
             }
 
             return Result<void>();
@@ -556,6 +567,20 @@ private:
     }
 
     Result<void> validateCompressionSetting(const std::string& key, const std::string& value) {
+        auto parseStrictInt = [](std::string_view s) -> std::optional<int> {
+            if (s.empty()) {
+                return std::nullopt;
+            }
+            int v = 0;
+            const char* begin = s.data();
+            const char* end = begin + s.size();
+            auto [ptr, ec] = std::from_chars(begin, end, v);
+            if (ec != std::errc{} || ptr != end) {
+                return std::nullopt;
+            }
+            return v;
+        };
+
         if (key == "compression.enable" || key == "compression.async_compression") {
             if (value != "true" && value != "false") {
                 return Error{ErrorCode::InvalidArgument, key + " must be 'true' or 'false'"};
@@ -566,49 +591,28 @@ private:
                              "compression.algorithm must be 'zstd' or 'lzma'"};
             }
         } else if (key == "compression.zstd_level") {
-            try {
-                int level = std::stoi(value);
-                if (level < 1 || level > 22) {
-                    return Error{ErrorCode::InvalidArgument,
-                                 "compression.zstd_level must be between 1 and 22"};
-                }
-            } catch (...) {
+            auto level = parseStrictInt(value);
+            if (!level || *level < 1 || *level > 22) {
                 return Error{ErrorCode::InvalidArgument,
-                             "compression.zstd_level must be a number between 1 and 22"};
+                             "compression.zstd_level must be between 1 and 22"};
             }
         } else if (key == "compression.lzma_level") {
-            try {
-                int level = std::stoi(value);
-                if (level < 0 || level > 9) {
-                    return Error{ErrorCode::InvalidArgument,
-                                 "compression.lzma_level must be between 0 and 9"};
-                }
-            } catch (...) {
+            auto level = parseStrictInt(value);
+            if (!level || *level < 0 || *level > 9) {
                 return Error{ErrorCode::InvalidArgument,
-                             "compression.lzma_level must be a number between 0 and 9"};
+                             "compression.lzma_level must be between 0 and 9"};
             }
         } else if (key == "compression.max_concurrent_compressions") {
-            try {
-                int count = std::stoi(value);
-                if (count < 1 || count > 32) {
-                    return Error{
-                        ErrorCode::InvalidArgument,
-                        "compression.max_concurrent_compressions must be between 1 and 32"};
-                }
-            } catch (...) {
-                return Error{
-                    ErrorCode::InvalidArgument,
-                    "compression.max_concurrent_compressions must be a number between 1 and 32"};
+            auto count = parseStrictInt(value);
+            if (!count || *count < 1 || *count > 32) {
+                return Error{ErrorCode::InvalidArgument,
+                             "compression.max_concurrent_compressions must be between 1 and 32"};
             }
         } else if (key.starts_with("compression.") &&
                    (key.ends_with("_threshold") || key.ends_with("_above") ||
                     key.ends_with("_below") || key.ends_with("_days"))) {
-            try {
-                int num = std::stoi(value);
-                if (num < 0) {
-                    return Error{ErrorCode::InvalidArgument, key + " must be a positive number"};
-                }
-            } catch (...) {
+            auto num = parseStrictInt(value);
+            if (!num || *num < 0) {
                 return Error{ErrorCode::InvalidArgument, key + " must be a positive number"};
             }
         }
@@ -1181,48 +1185,6 @@ private:
             return Result<void>();
         } catch (const std::exception& e) {
             return Error{ErrorCode::Unknown, std::string(e.what())};
-        }
-    }
-
-    void validateCompressionConfig(const std::map<std::string, std::string>& config,
-                                   std::vector<std::string>& errors) {
-        // Check compression level ranges
-        if (config.find("compression.zstd_level") != config.end()) {
-            try {
-                int level = std::stoi(config.at("compression.zstd_level"));
-                if (level < 1 || level > 22) {
-                    errors.push_back("compression.zstd_level must be between 1 and 22");
-                }
-            } catch (...) {
-                errors.push_back("compression.zstd_level must be a valid number");
-            }
-        }
-
-        if (config.find("compression.lzma_level") != config.end()) {
-            try {
-                int level = std::stoi(config.at("compression.lzma_level"));
-                if (level < 0 || level > 9) {
-                    errors.push_back("compression.lzma_level must be between 0 and 9");
-                }
-            } catch (...) {
-                errors.push_back("compression.lzma_level must be a valid number");
-            }
-        }
-
-        // Check algorithm validity
-        if (config.find("compression.algorithm") != config.end()) {
-            const auto& algo = config.at("compression.algorithm");
-            if (algo != "zstd" && algo != "lzma") {
-                errors.push_back("compression.algorithm must be 'zstd' or 'lzma'");
-            }
-        }
-
-        // Check boolean values
-        for (const auto& [key, value] : config) {
-            if ((key == "compression.enable" || key == "compression.async_compression") &&
-                value != "true" && value != "false") {
-                errors.push_back(key + " must be 'true' or 'false'");
-            }
         }
     }
 

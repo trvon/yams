@@ -35,6 +35,8 @@ public:
     Result<void> migrateToLatest(const std::filesystem::path& configPath, bool createBackup = true);
     Result<ConfigVersion> getConfigVersion(const std::filesystem::path& configPath);
     Result<void> createDefaultLatestConfig(const std::filesystem::path& configPath);
+    Result<std::vector<std::string>>
+    validateLatestConfigReport(const std::filesystem::path& configPath);
     Result<void> validateLatestConfig(const std::filesystem::path& configPath);
     static std::vector<MigrationEntry> getV1ToLatestMigrationMap();
     static std::map<std::string, std::map<std::string, std::string>> getLatestConfigDefaults();

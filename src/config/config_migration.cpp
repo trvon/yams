@@ -1,6 +1,7 @@
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <ctime>
 #include <fstream>
@@ -10,6 +11,7 @@
 #include <string>
 #include <yams/common/fs_utils.h>
 #include <yams/config/config_migration.h>
+#include <yams/config/detail/config_parse_utils.h>
 
 namespace yams::config {
 
@@ -784,7 +786,8 @@ ConfigMigrator::parseTomlConfig(const fs::path& path) {
         if (line[0] == '[') {
             size_t end = line.find(']');
             if (end != std::string::npos) {
-                currentSection = line.substr(1, end - 1);
+                currentSection = trim(std::string_view(line).substr(1, end - 1));
+                config[currentSection];
             }
             continue;
         }
@@ -995,79 +998,113 @@ void ConfigMigrator::logMigration(const std::string& action, const std::string& 
     spdlog::debug("[CONFIG_MIGRATION] {}: {}", action, details);
 }
 
-Result<void> ConfigMigrator::validateLatestConfig(const fs::path& configPath) {
+Result<std::vector<std::string>>
+ConfigMigrator::validateLatestConfigReport(const fs::path& configPath) {
     auto parseResult = parseTomlConfig(configPath);
     if (!parseResult) {
         return Error{parseResult.error()};
     }
 
     const auto& config = parseResult.value();
+    std::vector<std::string> errors;
 
     // Check for required sections
-    std::vector<std::string> requiredSections = {"version", "core", "storage"};
-
+    const std::vector<std::string> requiredSections = {"version", "core", "storage"};
     for (const auto& section : requiredSections) {
         if (config.find(section) == config.end()) {
-            return Error{ErrorCode::InvalidData, "Missing required section: " + section};
+            errors.push_back("Missing required section: " + section);
+        }
+    }
+
+    if (auto coreIt = config.find("core"); coreIt != config.end()) {
+        auto dirIt = coreIt->second.find("data_dir");
+        if (dirIt == coreIt->second.end() || detail::trimView(dirIt->second).empty()) {
+            errors.push_back("Missing required field: core.data_dir");
         }
     }
 
     // Check version
-    if (config.find("version") != config.end()) {
-        const auto& version = config.at("version");
-        if (version.find("config_version") == version.end() ||
-            version.at("config_version") != std::to_string(kLatestConfigVersion)) {
-            return Error{ErrorCode::InvalidData, "Invalid config version"};
+    if (auto verIt = config.find("version"); verIt != config.end()) {
+        const auto& version = verIt->second;
+        auto cvIt = version.find("config_version");
+        if (cvIt == version.end() || cvIt->second != std::to_string(kLatestConfigVersion)) {
+            errors.push_back("Invalid config version");
         }
     }
 
-    // Validate numeric ranges
-    auto validateRange = [](const std::string& value, int min, int max) -> bool {
-        try {
-            int v = std::stoi(value);
-            return v >= min && v <= max;
-        } catch (...) {
+    // Validate strict integer ranges (no trailing garbage).
+    auto validateRange = [](std::string_view raw, int min, int max) -> bool {
+        raw = detail::trimView(raw);
+        if (raw.empty()) {
             return false;
         }
+        int v = 0;
+        const char* begin = raw.data();
+        const char* end = begin + raw.size();
+        auto [ptr, ec] = std::from_chars(begin, end, v);
+        return ec == std::errc{} && ptr == end && v >= min && v <= max;
     };
 
-    // Check compression levels
-    if (config.find("compression") != config.end()) {
-        const auto& comp = config.at("compression");
-        if (comp.find("zstd_level") != comp.end()) {
-            if (!validateRange(comp.at("zstd_level"), 1, 22)) {
-                return Error{ErrorCode::InvalidData, "Invalid zstd_level (must be 1-22)"};
+    // Check compression settings
+    if (auto compIt = config.find("compression"); compIt != config.end()) {
+        const auto& comp = compIt->second;
+        if (auto it = comp.find("zstd_level"); it != comp.end()) {
+            if (!validateRange(it->second, 1, 22)) {
+                errors.push_back("Invalid zstd_level (must be 1-22)");
             }
         }
-        if (comp.find("lzma_level") != comp.end()) {
-            if (!validateRange(comp.at("lzma_level"), 0, 9)) {
-                return Error{ErrorCode::InvalidData, "Invalid lzma_level (must be 0-9)"};
+        if (auto it = comp.find("lzma_level"); it != comp.end()) {
+            if (!validateRange(it->second, 0, 9)) {
+                errors.push_back("Invalid lzma_level (must be 0-9)");
+            }
+        }
+        if (auto it = comp.find("algorithm"); it != comp.end()) {
+            if (it->second != "zstd" && it->second != "lzma") {
+                errors.push_back("compression.algorithm must be 'zstd' or 'lzma'");
+            }
+        }
+        for (const char* boolKey : {"enable", "async_compression"}) {
+            if (auto it = comp.find(boolKey); it != comp.end()) {
+                if (it->second != "true" && it->second != "false") {
+                    errors.push_back(std::string("compression.") + boolKey +
+                                     " must be 'true' or 'false'");
+                }
             }
         }
     }
 
     // Check daemon instrumentation profile and warning threshold.
-    if (config.find("daemon.instrumentation") != config.end()) {
-        const auto& instr = config.at("daemon.instrumentation");
-        if (instr.find("profile") != instr.end()) {
-            std::string profile = instr.at("profile");
+    if (auto instrIt = config.find("daemon.instrumentation"); instrIt != config.end()) {
+        const auto& instr = instrIt->second;
+        if (auto it = instr.find("profile"); it != instr.end()) {
+            std::string profile = it->second;
             std::transform(profile.begin(), profile.end(), profile.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             const std::set<std::string> allowedProfiles = {
                 "auto", "memory", "msl", "normal", "off", "memory_instrumentation"};
             if (allowedProfiles.find(profile) == allowedProfiles.end()) {
-                return Error{ErrorCode::InvalidData, "Invalid daemon.instrumentation.profile "
-                                                     "(must be auto, memory, msl, normal, or off)"};
+                errors.push_back("Invalid daemon.instrumentation.profile "
+                                 "(must be auto, memory, msl, normal, or off)");
             }
         }
-        if (instr.find("msl_stack_log_warn_mb") != instr.end()) {
-            if (!validateRange(instr.at("msl_stack_log_warn_mb"), 0, 1048576)) {
-                return Error{ErrorCode::InvalidData,
-                             "Invalid daemon.instrumentation.msl_stack_log_warn_mb"};
+        if (auto it = instr.find("msl_stack_log_warn_mb"); it != instr.end()) {
+            if (!validateRange(it->second, 0, 1048576)) {
+                errors.push_back("Invalid daemon.instrumentation.msl_stack_log_warn_mb");
             }
         }
     }
 
+    return errors;
+}
+
+Result<void> ConfigMigrator::validateLatestConfig(const fs::path& configPath) {
+    auto report = validateLatestConfigReport(configPath);
+    if (!report) {
+        return report.error();
+    }
+    if (!report.value().empty()) {
+        return Error{ErrorCode::InvalidData, report.value().front()};
+    }
     return Result<void>();
 }
 
