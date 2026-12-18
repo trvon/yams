@@ -17,12 +17,16 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <typeindex>
 #include <unordered_map>
 #include <vector>
+
+#include "../../common/test_helpers_catch2.h"
 
 namespace {
 
@@ -1671,5 +1675,370 @@ TEST_CASE("MCP transport: diff hash mode, document version mode, gaps, truncatio
             "diff", json{{"hash_a", "hash_v1"}, {"hash_b", "hash_v2"}, {"context_lines", 10001}})));
         CHECK(h.transport->recordedOf<GetRequest>().empty());
         CHECK(h.transport->recordedOf<FileHistoryRequest>().empty());
+    }
+}
+
+TEST_CASE("MCP transport: oversized responses trim cleanly with truncated marker",
+          "[mcp][transport][response-trim]") {
+    constexpr std::size_t kBudget = 4096;
+
+    SECTION("oversized structuredContent.data arrays trim prefix without -32603") {
+        json matches = json::array();
+        for (int i = 0; i < 120; ++i) {
+            matches.push_back(json{{"file", "src/file_" + std::to_string(i) + ".cpp"},
+                                   {"line_number", i + 1},
+                                   {"line", std::string(120, 'a') + std::to_string(i)}});
+        }
+        json msg = {
+            {"jsonrpc", "2.0"},
+            {"id", 42},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", "Found 120 matches"}}})},
+              {"structuredContent",
+               {{"type", "tool_result"},
+                {"data", {{"total_matches", 120}, {"matches", std::move(matches)}}}}}}}};
+
+        auto trimmed = trimOversizedResponse(msg, kBudget);
+        REQUIRE(trimmed.trimmed);
+        REQUIRE(trimmed.serialized.size() <= kBudget);
+
+        auto parsed = json::parse(trimmed.serialized);
+        CHECK_FALSE(parsed.contains("error"));
+        REQUIRE(parsed.contains("result"));
+        CHECK(parsed["id"] == 42);
+        CHECK(parsed["result"].value("truncated", false));
+
+        const auto& data = parsed["result"]["structuredContent"]["data"];
+        CHECK(data.value("truncated", false));
+        CHECK(data.value("total_matches", 0) == 120);
+        REQUIRE(data.contains("matches"));
+        REQUIRE(data["matches"].is_array());
+        CHECK_FALSE(data["matches"].empty());
+        CHECK(data["matches"].size() < 120);
+    }
+
+    SECTION("multi-step query steps and single huge element trim cleanly") {
+        json steps = json::array();
+        json hugeList = json::array();
+        for (int i = 0; i < 80; ++i) {
+            hugeList.push_back(json{{"path", "docs/doc_" + std::to_string(i) + ".md"},
+                                    {"snippet", std::string(150, 'x')}});
+        }
+        steps.push_back(json{{"stepIndex", 0},
+                             {"op", "search"},
+                             {"isError", false},
+                             {"result", {{"total", 80}, {"results", std::move(hugeList)}}}});
+        steps.push_back(json{{"stepIndex", 1},
+                             {"op", "get"},
+                             {"isError", false},
+                             {"result", {{"content", std::string(3000, 'z')}}}});
+
+        json multiMsg = {
+            {"jsonrpc", "2.0"},
+            {"id", 43},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", "Pipeline: 2/2"}}})},
+              {"structuredContent",
+               {{"type", "tool_result"},
+                {"data",
+                 {{"steps", std::move(steps)}, {"totalSteps", 2}, {"completedSteps", 2}}}}}}}};
+
+        auto trimmedMulti = trimOversizedResponse(multiMsg, kBudget);
+        REQUIRE(trimmedMulti.trimmed);
+        REQUIRE(trimmedMulti.serialized.size() <= kBudget);
+        auto parsedMulti = json::parse(trimmedMulti.serialized);
+        CHECK_FALSE(parsedMulti.contains("error"));
+        CHECK(parsedMulti["result"].value("truncated", false));
+        CHECK(parsedMulti["result"]["structuredContent"]["data"].value("truncated", false));
+
+        json singleHuge = {
+            {"jsonrpc", "2.0"},
+            {"id", 44},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", "1 match"}}})},
+              {"structuredContent",
+               {{"type", "tool_result"},
+                {"data",
+                 {{"total", 1},
+                  {"results", json::array({json{{"path", "big.txt"},
+                                                {"snippet", std::string(8000, 'q')}}})}}}}}}}};
+
+        auto trimmedSingle = trimOversizedResponse(singleHuge, kBudget);
+        REQUIRE(trimmedSingle.trimmed);
+        REQUIRE(trimmedSingle.serialized.size() <= kBudget);
+        auto parsedSingle = json::parse(trimmedSingle.serialized);
+        CHECK_FALSE(parsedSingle.contains("error"));
+        CHECK(parsedSingle["result"].value("truncated", false));
+        const auto& sData = parsedSingle["result"]["structuredContent"]["data"];
+        CHECK(sData.value("truncated", false));
+        REQUIRE(sData["results"].size() == 1);
+        CHECK(sData["results"][0]["snippet"].get<std::string>().size() < 8000);
+    }
+
+    SECTION("oversized content[0].text JSON and UTF-8 escaped plain text trim safely") {
+        json largeInnerResults = json::array();
+        for (int i = 0; i < 100; ++i) {
+            largeInnerResults.push_back(
+                json{{"path", "src/item_" + std::to_string(i) + ".cpp"}, {"score", 0.9}});
+        }
+        json innerJson = {{"total", 100}, {"results", std::move(largeInnerResults)}};
+        json jsonTextMsg = {
+            {"jsonrpc", "2.0"},
+            {"id", 45},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", innerJson.dump()}}})}}}};
+
+        auto trimmedJsonText = trimOversizedResponse(jsonTextMsg, kBudget);
+        REQUIRE(trimmedJsonText.trimmed);
+        REQUIRE(trimmedJsonText.serialized.size() <= kBudget);
+        auto parsedJsonText = json::parse(trimmedJsonText.serialized);
+        CHECK_FALSE(parsedJsonText.contains("error"));
+        CHECK(parsedJsonText["result"].value("truncated", false));
+        auto innerParsed =
+            json::parse(parsedJsonText["result"]["content"][0]["text"].get<std::string>());
+        CHECK(innerParsed.value("truncated", false));
+        CHECK(innerParsed["results"].size() < 100);
+
+        std::string utf8Escaped;
+        for (int i = 0; i < 600; ++i) {
+            utf8Escaped += "\"\\€\n🚀";
+        }
+        json plainTextMsg = {
+            {"jsonrpc", "2.0"},
+            {"id", 46},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", utf8Escaped}}})}}}};
+
+        auto trimmedPlain = trimOversizedResponse(plainTextMsg, kBudget);
+        REQUIRE(trimmedPlain.trimmed);
+        REQUIRE(trimmedPlain.serialized.size() <= kBudget);
+        auto parsedPlain = json::parse(trimmedPlain.serialized);
+        CHECK_FALSE(parsedPlain.contains("error"));
+        CHECK(parsedPlain["result"].value("truncated", false));
+        const auto textOut = parsedPlain["result"]["content"][0]["text"].get<std::string>();
+        CHECK(textOut.find("...[truncated]") != std::string::npos);
+    }
+
+    SECTION("duplicate content[1] dropped before truncating structuredContent.data") {
+        json items = json::array();
+        for (int i = 0; i < 45; ++i) {
+            items.push_back(
+                json{{"path", "src/component_file_" + std::to_string(i) + ".cpp"}, {"line", i}});
+        }
+        json data = {{"total", 45}, {"results", items}};
+        // Under 4096 with one copy, over 4096 when duplicated with pretty indent=2 in content[1].
+        json msg = {{"jsonrpc", "2.0"},
+                    {"id", 47},
+                    {"result",
+                     {{"content", json::array({json{{"type", "text"}, {"text", "45 results"}},
+                                               json{{"type", "text"}, {"text", data.dump(2)}}})},
+                      {"structuredContent", {{"type", "tool_result"}, {"data", data}}}}}};
+        REQUIRE(msg.dump().size() > kBudget);
+
+        auto trimmed = trimOversizedResponse(msg, kBudget);
+        REQUIRE(trimmed.trimmed);
+        REQUIRE(trimmed.serialized.size() <= kBudget);
+        auto parsed = json::parse(trimmed.serialized);
+        CHECK_FALSE(parsed.contains("error"));
+        CHECK(parsed["result"]["content"].size() == 1);
+        CHECK(parsed["result"]["structuredContent"]["data"]["results"].size() == 45);
+        CHECK_FALSE(parsed["result"].value("truncated", false));
+        CHECK_FALSE(parsed["result"]["structuredContent"]["data"].value("truncated", false));
+    }
+
+    SECTION("oversized JSON-RPC error preserves original code and message") {
+        json errMsg = {{"jsonrpc", "2.0"},
+                       {"id", 48},
+                       {"error",
+                        {{"code", -32602},
+                         {"message", "Invalid parameters"},
+                         {"data", {{"toolResult", {{"blob", std::string(8000, 'e')}}}}}}}};
+
+        auto trimmed = trimOversizedResponse(errMsg, kBudget);
+        REQUIRE(trimmed.trimmed);
+        REQUIRE(trimmed.serialized.size() <= kBudget);
+        auto parsed = json::parse(trimmed.serialized);
+        REQUIRE(parsed.contains("error"));
+        CHECK(parsed["id"] == 48);
+        CHECK(parsed["error"]["code"] == -32602);
+        CHECK(parsed["error"]["message"] == "Invalid parameters");
+        CHECK(parsed["error"]["data"].value("truncated", false));
+    }
+
+    SECTION("end-to-end MCPServer::sendResponse via StdioTransport emits trimmed NDJSON") {
+        std::stringstream outputStream;
+        std::streambuf* originalCout = std::cout.rdbuf(outputStream.rdbuf());
+        struct CoutGuard {
+            std::streambuf* saved;
+            ~CoutGuard() { std::cout.rdbuf(saved); }
+        } coutGuard{originalCout};
+
+        yams::test::ScopedEnvVar maxOutEnv("YAMS_MCP_MAX_OUTPUT_BYTES", std::string("4096"));
+
+        auto server = std::make_shared<MCPServer>(std::make_unique<StdioTransport>());
+        auto daemonTransport = std::make_shared<ScriptedDaemonTransport>();
+        daemonTransport->on<GrepRequest>([](const GrepRequest&) -> Result<Response> {
+            GrepResponse resp;
+            resp.totalMatches = 120;
+            for (int i = 0; i < 120; ++i) {
+                GrepMatch m;
+                m.file = "src/grep_" + std::to_string(i) + ".cpp";
+                m.lineNumber = static_cast<uint64_t>(i + 1);
+                m.line = std::string(120, 'm') + std::to_string(i);
+                resp.matches.push_back(std::move(m));
+            }
+            return Response{std::move(resp)};
+        });
+        ClientConfig cfg;
+        cfg.transport = daemonTransport;
+        cfg.socketPath = "/tmp/yams-mcp-unit-test-no-socket.sock";
+        cfg.autoStart = false;
+        cfg.requestTimeout = std::chrono::milliseconds(2000);
+        server->testConfigureDaemonClient(cfg);
+
+        json rpcReq = {{"jsonrpc", "2.0"},
+                       {"id", 99},
+                       {"method", "tools/call"},
+                       {"params",
+                        {{"name", "query"},
+                         {"arguments",
+                          {{"steps", json::array({json{{"op", "grep"},
+                                                       {"params", {{"pattern", "foo"}}}}})}}}}}};
+        auto rpcRes = server->processMessage(rpcReq);
+        REQUIRE(rpcRes.has_value());
+        REQUIRE(rpcRes.value().dump().size() > 4096);
+
+        server->testSendResponse(rpcRes.value());
+
+        std::string line = outputStream.str();
+        REQUIRE_FALSE(line.empty());
+        if (!line.empty() && line.back() == '\n') {
+            line.pop_back();
+        }
+        CHECK(line.size() <= 4096);
+        auto wire = json::parse(line);
+        CHECK_FALSE(wire.contains("error"));
+        REQUIRE(wire.contains("result"));
+        CHECK(wire["id"] == 99);
+        CHECK(wire["result"].value("truncated", false));
+        CHECK(wire["result"]["structuredContent"]["data"].value("truncated", false));
+        CHECK_FALSE(wire["result"]["structuredContent"]["data"]["matches"].empty());
+
+        // Under-limit responses pass through unmodified with no truncated marker.
+        outputStream.str("");
+        outputStream.clear();
+        json smallResp = {
+            {"jsonrpc", "2.0"},
+            {"id", 100},
+            {"result", {{"content", json::array({json{{"type", "text"}, {"text", "ok"}}})}}}};
+        server->testSendResponse(smallResp);
+        std::string smallLine = outputStream.str();
+        if (!smallLine.empty() && smallLine.back() == '\n') {
+            smallLine.pop_back();
+        }
+        auto smallWire = json::parse(smallLine);
+        CHECK(smallWire == smallResp);
+    }
+
+    SECTION("multi-item content preserves short summary and trims huge sibling") {
+        json msg = {{"jsonrpc", "2.0"},
+                    {"id", 49},
+                    {"result",
+                     {{"content",
+                       json::array({json{{"type", "text"}, {"text", "hello"}},
+                                    json{{"type", "text"}, {"text", std::string(8000, 'b')}}})}}}};
+
+        auto trimmed = trimOversizedResponse(msg, kBudget);
+        REQUIRE(trimmed.trimmed);
+        REQUIRE(trimmed.serialized.size() <= kBudget);
+        auto parsed = json::parse(trimmed.serialized);
+        CHECK_FALSE(parsed.contains("error"));
+        CHECK(parsed["result"].value("truncated", false));
+        REQUIRE(parsed["result"]["content"].size() == 2);
+        CHECK(parsed["result"]["content"][0]["text"] == "hello");
+        CHECK(parsed["result"]["content"][1]["text"].get<std::string>().size() < 8000);
+    }
+
+    SECTION("convergence fallback handles unshrinkable scalar maps and sub-minimal budgets") {
+        json unshrinkable = {{"total", 200}};
+        for (int i = 0; i < 200; ++i) {
+            unshrinkable["metric_counter_number_" + std::to_string(i)] = i * 17;
+        }
+        json mapMsg = {
+            {"jsonrpc", "2.0"},
+            {"id", 50},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", "200 metrics"}}})},
+              {"structuredContent",
+               {{"type", "tool_result"}, {"data", std::move(unshrinkable)}}}}}};
+
+        auto trimmedMap = trimOversizedResponse(mapMsg, kBudget);
+        REQUIRE(trimmedMap.trimmed);
+        REQUIRE(trimmedMap.serialized.size() <= kBudget);
+        auto parsedMap = json::parse(trimmedMap.serialized);
+        CHECK_FALSE(parsedMap.contains("error"));
+        CHECK(parsedMap["result"].value("truncated", false));
+        CHECK(parsedMap["result"]["structuredContent"]["data"].value("truncated", false));
+        CHECK(parsedMap["result"]["structuredContent"]["data"].value("total", 0) == 200);
+
+        auto tinyFallback = trimOversizedResponse(mapMsg, 128);
+        REQUIRE(tinyFallback.trimmed);
+        auto parsedTiny = json::parse(tinyFallback.serialized);
+        REQUIRE(parsedTiny.contains("error"));
+        CHECK(parsedTiny["id"] == 50);
+        CHECK(parsedTiny["error"]["code"] == -32603);
+    }
+
+    SECTION("tight error.message truncation and non-bool truncated field do not throw") {
+        json longErr = {{"jsonrpc", "2.0"},
+                        {"id", 51},
+                        {"error", {{"code", -32602}, {"message", std::string(6000, 'm')}}}};
+        // Choose a budget just large enough for envelope + truncated message, tight on overhead.
+        auto trimmedErr = trimOversizedResponse(longErr, 256);
+        REQUIRE(trimmedErr.trimmed);
+        REQUIRE(trimmedErr.serialized.size() <= 256);
+        auto parsedErr = json::parse(trimmedErr.serialized);
+        REQUIRE(parsedErr.contains("error"));
+        CHECK(parsedErr["id"] == 51);
+        CHECK(parsedErr["error"]["code"] == -32602);
+        CHECK(parsedErr["error"]["message"].get<std::string>().find("...[truncated]") !=
+              std::string::npos);
+
+        json nullTruncated = json::array();
+        for (int i = 0; i < 80; ++i) {
+            nullTruncated.push_back(
+                json{{"path", "p" + std::to_string(i)}, {"snippet", std::string(100, 's')}});
+        }
+        json nullFlagMsg = {
+            {"jsonrpc", "2.0"},
+            {"id", 52},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", "80 hits"}}})},
+              {"structuredContent",
+               {{"type", "tool_result"},
+                {"data", {{"truncated", nullptr}, {"results", std::move(nullTruncated)}}}}}}}};
+
+        auto trimmedNull = trimOversizedResponse(nullFlagMsg, kBudget);
+        REQUIRE(trimmedNull.trimmed);
+        REQUIRE(trimmedNull.serialized.size() <= kBudget);
+        auto parsedNull = json::parse(trimmedNull.serialized);
+        CHECK_FALSE(parsedNull.contains("error"));
+        CHECK(parsedNull["result"].value("truncated", false));
+        CHECK(parsedNull["result"]["structuredContent"]["data"]["truncated"] == true);
+
+        // Also when data itself stays untouched (content[0] oversized) with "truncated": null.
+        json nullUntouched = {
+            {"jsonrpc", "2.0"},
+            {"id", 53},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", std::string(6000, 'u')}}})},
+              {"structuredContent",
+               {{"type", "tool_result"}, {"data", {{"truncated", nullptr}, {"total", 1}}}}}}}};
+        auto trimmedNullUntouched = trimOversizedResponse(nullUntouched, kBudget);
+        REQUIRE(trimmedNullUntouched.trimmed);
+        REQUIRE(trimmedNullUntouched.serialized.size() <= kBudget);
+        auto parsedNullUntouched = json::parse(trimmedNullUntouched.serialized);
+        CHECK_FALSE(parsedNullUntouched.contains("error"));
+        CHECK(parsedNullUntouched["result"].value("truncated", false));
     }
 }
