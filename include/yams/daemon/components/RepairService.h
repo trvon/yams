@@ -598,7 +598,7 @@ private:
                                                 RepairScanGovernance governance = {});
     RepairOperationResult repairMimeTypes(bool dryRun, bool verbose, ProgressFn progress,
                                           RepairScanGovernance governance = {});
-    RepairOperationResult repairDownloads(bool dryRun, bool verbose, ProgressFn progress,
+    RepairOperationResult repairDownloads(bool dryRun, bool verbose, const ProgressFn& progress,
                                           RepairScanGovernance governance = {});
     RepairOperationResult rebuildPathTree(bool dryRun, const ProgressFn& progress,
                                           std::atomic<bool>* cancelRequested = nullptr,
