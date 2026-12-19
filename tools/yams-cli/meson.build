@@ -57,7 +57,8 @@ endif
 
 yams_cli_exe = executable('yams-cli',
   'main.cpp',
-  dependencies: yams_cli_exe_deps,
+  cpp_args: yams_tracy_args,
+  dependencies: yams_cli_exe_deps + yams_tracy_deps,
   link_args: cli_link_args,
   install: true,
   install_dir: get_option('bindir'),

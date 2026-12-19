@@ -2221,6 +2221,7 @@ if catch2_dep.found()
       'unit/common/time_utils_catch2_test.cpp',
       'unit/common/utf8_utils_catch2_test.cpp',
       'unit/cli/cli_test_cleanup_listener.cpp',
+      'unit/cli/cli_perf_trace_catch2_test.cpp',
       'unit/cli/error_hints_catch2_test.cpp',
       'unit/cli/homebrew_service_formula_catch2_test.cpp',
       'unit/cli/pipeline_stage_render_catch2_test.cpp',

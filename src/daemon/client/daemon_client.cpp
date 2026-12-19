@@ -1,10 +1,4 @@
-#if __has_include(<yams/common/fs_utils.h>)
 #include <yams/common/fs_utils.h>
-#elif __has_include("yams/common/fs_utils.h")
-#include "yams/common/fs_utils.h"
-#else
-#include "../../../include/yams/common/fs_utils.h"
-#endif
 #include <yams/common/string_utils.h>
 #include <yams/compression/framed_payload.h>
 #include <yams/daemon/client/asio_connection_pool.h>

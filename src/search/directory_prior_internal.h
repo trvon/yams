@@ -4,6 +4,7 @@
 #pragma once
 
 #include <yams/metadata/metadata_repository.h>
+#include <yams/profiling.h>
 
 #include <algorithm>
 #include <cctype>
@@ -95,6 +96,7 @@ struct DirectoryPriorIndex {
     /// directories in the corpus so multi-word queries preserve full directory-prior leverage).
     [[nodiscard]] std::unordered_map<std::size_t, double>
     scoreMatchingDirs(const std::vector<std::string>& queryTokens) const {
+        YAMS_ZONE_SCOPED_N("search::directory_prior::score_dirs");
         std::unordered_map<std::size_t, double> rawByDir;
         if (queryTokens.empty() || tokenToDirs.empty()) {
             return rawByDir;
@@ -151,6 +153,7 @@ struct DirectoryPriorIndex {
 
 [[nodiscard]] inline std::shared_ptr<const DirectoryPriorIndex>
 buildDirectoryPriorIndex(metadata::MetadataRepository& repo, std::size_t maxDirs = 2048) {
+    YAMS_ZONE_SCOPED_N("search::directory_prior::build");
     auto index = std::make_shared<DirectoryPriorIndex>();
     index->changeSequence = repo.getChangeSequence();
 

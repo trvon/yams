@@ -6,12 +6,16 @@ CORPUS=${1:-200}
 QUERIES=${2:-50}
 DATA_DIR="${YAMS_DATA_DIR:-$HOME/.local/share/yams}"
 BENCH_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
-BENCH_BIN="$BENCH_DIR/build/debug/tests/benchmarks/retrieval_quality_bench"
+BUILD_DIR="${YAMS_BUILD_DIR:-build/profiling}"
+BENCH_BIN="$BENCH_DIR/$BUILD_DIR/tests/benchmarks/retrieval_quality_bench"
+TRACE_OUT="/tmp/yams-traces/search_profile.trace"
+mkdir -p "$(dirname "$TRACE_OUT")"
+rm -rf "$TRACE_OUT"
 
 echo "=== Search Pipeline Profile ==="
 echo "  Corpus:  $CORPUS docs (synthetic)"
 echo "  Queries: $QUERIES"
-echo "  Trace:   /tmp/yams-traces/search_profile.trace"
+echo "  Trace:   $TRACE_OUT"
 
 cd "$BENCH_DIR"
 YAMS_BENCH_CORPUS_SIZE="$CORPUS" \
@@ -23,8 +27,8 @@ YAMS_BENCH_CORPUS_SIZE="$CORPUS" \
 	xcrun xctrace record \
 	--template "Time Profiler" \
 	--time-limit 120s \
-	--output /tmp/yams-traces/search_profile.trace \
+	--output "$TRACE_OUT" \
 	--no-prompt \
 	--launch -- "$BENCH_BIN" --benchmark_filter=BM_RetrievalQuality
 
-echo "Done: /tmp/yams-traces/search_profile.trace"
+echo "Done: $TRACE_OUT"

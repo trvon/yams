@@ -1622,8 +1622,13 @@ private:
         const bool jsonMode = isJsonMode();
         pidFile_ = resolveConfiguredPidFilePath();
         const std::string configuredSocket = resolveConfiguredSocketPath();
-        std::string effectiveSocket =
-            resolveSocketPathForLiveDaemon(configuredSocket, pidFile_, socketPath_.empty());
+        // Fast path: if the configured socket is already accepting connections, skip expensive
+        // process-table discovery (which forks multiple ps/pgrep probes).
+        std::string effectiveSocket = configuredSocket;
+        if (configuredSocket.empty() || !daemon::DaemonClient::isDaemonRunning(configuredSocket)) {
+            effectiveSocket =
+                resolveSocketPathForLiveDaemon(configuredSocket, pidFile_, socketPath_.empty());
+        }
         // Title - more compact
         if (!jsonMode) {
             std::cout << "\n=== YAMS Daemon Doctor ===\n\n";
@@ -1718,7 +1723,14 @@ private:
             if (!jsonMode) {
                 std::cout << "\nDaemon Probe:\n";
             }
-            bool alive = daemon::DaemonClient::isDaemonRunning(effectiveSocket);
+            bool alive = false;
+            {
+                CliPerfTraceScope probeScope("daemon.status.probe", "ok");
+                alive = daemon::DaemonClient::isDaemonRunning(effectiveSocket);
+                if (!alive) {
+                    probeScope.setNote("not_running");
+                }
+            }
             socketResponding = alive;
             if (alive) {
                 if (!jsonMode) {
@@ -1730,9 +1742,18 @@ private:
                 try {
                     yams::daemon::ClientConfig cfg;
                     cfg.socketPath = effectiveSocket;
-                    auto sres = runDaemonClient(
-                        cfg, [](yams::daemon::DaemonClient& client) { return client.status(true); },
-                        std::chrono::seconds(2));
+                    Result<yams::daemon::StatusResponse> sres(
+                        Error{ErrorCode::Unknown, "uninitialized"});
+                    {
+                        CliPerfTraceScope rpcScope("daemon.status.rpc", "ok");
+                        sres = runDaemonClient(
+                            cfg,
+                            [](yams::daemon::DaemonClient& client) { return client.status(true); },
+                            std::chrono::seconds(2));
+                        if (!sres) {
+                            rpcScope.setNote("error");
+                        }
+                    }
                     if (sres) {
                         const auto& s = sres.value();
                         daemonStatusJson =
@@ -2086,12 +2107,32 @@ private:
         pidFile_ = resolveConfiguredPidFilePath();
 
         const std::string configuredSocket = resolveConfiguredSocketPath();
-        const std::string effectiveSocket =
-            resolveSocketPathForLiveDaemon(configuredSocket, pidFile_, socketPath_.empty());
         // When the operator explicitly points the CLI at a custom daemon instance (--socket or
         // YAMS_DAEMON_SOCKET), a differing data directory is expected, not an accident.
         const bool explicitCustomSocket =
             !socketPath_.empty() || yams::config::getenv_nonempty("YAMS_DAEMON_SOCKET").has_value();
+
+        // Fast path: probe the configured socket directly before invoking process-table discovery
+        // (which forks multiple ps/pgrep subprocesses). Only fall back to live-daemon discovery
+        // when the configured socket is not responding.
+        std::string effectiveSocket = configuredSocket;
+        bool preflightUnavailable = false;
+        {
+            CliPerfTraceScope preflightScope("daemon.status.preflight", "ok");
+            if (configuredSocket.empty() ||
+                !daemon::DaemonClient::isDaemonRunning(configuredSocket)) {
+                effectiveSocket =
+                    resolveSocketPathForLiveDaemon(configuredSocket, pidFile_, socketPath_.empty());
+                if (effectiveSocket != configuredSocket && !effectiveSocket.empty()) {
+                    preflightUnavailable = !daemon::DaemonClient::isDaemonRunning(effectiveSocket);
+                    preflightScope.setNote(preflightUnavailable ? "fallback_unavailable"
+                                                                : "fallback_live");
+                } else {
+                    preflightUnavailable = true;
+                    preflightScope.setNote("unavailable");
+                }
+            }
+        }
 
         // Check if daemon is running (prefer socket; fall back to PID).
         // If the socket preflight is flaky but the daemon process is clearly alive,
@@ -2119,7 +2160,6 @@ private:
             }
         };
 
-        bool preflightUnavailable = !daemon::DaemonClient::isDaemonRunning(effectiveSocket);
         if (preflightUnavailable) {
             // Try verified PID identity to distinguish "starting" from a recycled PID.
             const pid_t pid = readPidFromFile(pidFile_);
@@ -2142,9 +2182,16 @@ private:
             cfg.socketPath = effectiveSocket;
             // Status handler is non-blocking (cached snapshot, no subsystem calls).
             // 5s is generous headroom for transient connect/framing issues.
-            auto sres = runDaemonClient(
-                cfg, [](yams::daemon::DaemonClient& client) { return client.status(); },
-                std::chrono::seconds(5));
+            Result<yams::daemon::StatusResponse> sres(Error{ErrorCode::Unknown, "uninitialized"});
+            {
+                CliPerfTraceScope rpcScope("daemon.status.rpc", "compact");
+                sres = runDaemonClient(
+                    cfg, [](yams::daemon::DaemonClient& client) { return client.status(); },
+                    std::chrono::seconds(5));
+                if (!sres) {
+                    rpcScope.setNote("error");
+                }
+            }
             if (spinner) {
                 spinner->stop();
             }
@@ -2694,7 +2741,7 @@ private:
             if (pos <= 0) {
                 return reversed;
             }
-            constexpr std::streamoff kChunkBytes = 64 * 1024;
+            constexpr std::streamoff kChunkBytes = std::streamoff{64} * 1024;
             std::string carry;
             std::string chunk;
             bool skipTrailingEmpty = true;

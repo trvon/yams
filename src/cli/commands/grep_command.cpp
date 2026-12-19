@@ -520,7 +520,7 @@ public:
                 // explicit.
                 dreq.maxMatches = (countOnly_ && !maxCountExplicit_) ? 0 : maxCount_;
                 if (maxResults_) {
-                    dreq.resultLimit = *maxResults_;
+                    dreq.resultLimit = maxResults_;
                 }
 
                 // Session scoping: enable hot path optimization only when session is active
@@ -839,7 +839,14 @@ public:
                     }
                 };
 
-                auto gres = rsvc.grep(dreq, prepared.options);
+                Result<yams::daemon::GrepResponse> gres(Error{ErrorCode::Unknown, "uninitialized"});
+                {
+                    CliPerfTraceScope daemonCallScope("grep.daemon_call", "ok");
+                    gres = rsvc.grep(dreq, prepared.options);
+                    if (!gres) {
+                        daemonCallScope.setNote("error");
+                    }
+                }
                 stopSpinner();
                 if (!gres) {
                     if (yams::cli::is_transport_failure(gres.error())) {
@@ -855,9 +862,14 @@ public:
                     }
                     return gres.error();
                 }
-                auto rr = render(gres.value());
-                if (!rr)
-                    return rr.error();
+                {
+                    CliPerfTraceScope renderScope("grep.render", "ok");
+                    auto rr = render(gres.value());
+                    if (!rr) {
+                        renderScope.setNote("error");
+                        return rr.error();
+                    }
+                }
                 return Result<void>();
             }
 

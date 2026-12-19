@@ -1323,11 +1323,18 @@ public:
 
         Result<yams::daemon::SearchResponse> result_stream_or_unary(
             Error{ErrorCode::Unknown, "uninitialized"});
-        if (clientConfig.enableChunkedResponses) {
-            result_stream_or_unary = co_await client.streamingSearch(dreq);
-        } else {
-            // Non-streaming path (cold): unary only
-            result_stream_or_unary = co_await client.unarySearch(dreq);
+        {
+            CliPerfTraceScope daemonCallScope(
+                "search.daemon_call", clientConfig.enableChunkedResponses ? "stream" : "unary");
+            if (clientConfig.enableChunkedResponses) {
+                result_stream_or_unary = co_await client.streamingSearch(dreq);
+            } else {
+                // Non-streaming path (cold): unary only
+                result_stream_or_unary = co_await client.unarySearch(dreq);
+            }
+            if (!result_stream_or_unary) {
+                daemonCallScope.setNote("error");
+            }
         }
 
         auto r = result_stream_or_unary;
