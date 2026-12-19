@@ -64,7 +64,7 @@ if [[ -z "$capture" ]]; then
 No headless Tracy capture tool was found.
 Validated fallback:
   1. Build benchmarks with Tracy enabled when available:
-     meson setup --reconfigure build/release -Denable-profiling=true
+     ./setup.sh Profiling --with-tests   # or: meson setup --reconfigure build/profiling -Denable-profiling=true -Dbuild-tests=true
   2. Start the GUI profiler in another terminal:
      tracy-profiler
   3. Run the benchmark wrapper:

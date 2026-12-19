@@ -9,7 +9,7 @@ CORPUS_SIZE=200
 QUERIES=50
 TOPK=10
 DATASET=synthetic
-BUILD_DIR="${YAMS_BUILD_DIR:-build/debug}"
+BUILD_DIR="${YAMS_BUILD_DIR:-build/profiling}"
 TRACE_TIME_LIMIT=300
 FORCE_MOCK_EMBEDDINGS="${YAMS_BENCH_FORCE_MOCK_EMBEDDINGS:-0}"
 EMBED_MODEL="${YAMS_BENCH_EMBED_MODEL:-simeon-default}"
@@ -226,22 +226,35 @@ from collections import Counter
 
 tree = ET.parse('$PROFILE_XML')
 root = tree.getroot()
+by_id = {el.get('id'): el for el in root.iter() if el.get('id') is not None}
+
+def resolve(el):
+    if el is None:
+        return None
+    ref = el.get('ref')
+    return by_id.get(ref, el) if ref is not None else el
+
 samples = Counter()
 total = 0
 for row in root.iter('row'):
-    weight_el = row.find('.//{*}weight')
+    weight_el = resolve(row.find('.//{*}weight'))
     if weight_el is None:
         continue
     w = int(weight_el.text) if weight_el.text else 1000000
     total += w
-    frames = row.findall('.//{*}frame')
+    bt_el = resolve(row.find('.//{*}backtrace'))
+    frames = bt_el.findall('.//{*}frame') if bt_el is not None else row.findall('.//{*}frame')
     app = None
-    for f in reversed(frames):
+    for f_raw in frames:
+        f = resolve(f_raw)
+        if f is None:
+            continue
         name = f.get('name', '')
         binary_name = ''
         for child in f:
             if child.tag.endswith('binary'):
-                binary_name = child.get('name', '')
+                b = resolve(child)
+                binary_name = b.get('name', '') if b is not None else ''
                 break
         if 'dyld' in binary_name or binary_name.startswith('lib') or binary_name == 'kernel' or 'libc++' in binary_name or 'libsqlite3' in binary_name:
             continue

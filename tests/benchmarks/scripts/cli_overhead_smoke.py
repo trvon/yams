@@ -27,7 +27,10 @@ def default_commands() -> list[tuple[str, list[str]]]:
     return [
         ("version", ["--version"]),
         ("help", ["--help"]),
+        ("status_probe", ["status", "--probe"]),
         ("status_json", ["status", "--json"]),
+        ("daemon_status", ["daemon", "status"]),
+        ("list_10", ["list", "--limit", "10"]),
         ("grep_nohit", ["grep", sentinel, "--limit", "1", "--no-live"]),
         (
             "search_nohit",
@@ -55,10 +58,25 @@ def to_text(value: str | bytes | None) -> str:
 def parse_traces(stderr: str) -> list[dict[str, object]]:
     traces: list[dict[str, object]] = []
     for line in stderr.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("{") and '"stage"' in stripped:
+            try:
+                rec = json.loads(stripped)
+                if "stage" in rec and "elapsed_us" in rec:
+                    item: dict[str, object] = {
+                        "stage": str(rec["stage"]),
+                        "elapsed_us": int(rec["elapsed_us"]),
+                    }
+                    if "note" in rec and rec["note"]:
+                        item["note"] = str(rec["note"])
+                    traces.append(item)
+                    continue
+            except json.JSONDecodeError:
+                pass
         match = TRACE_RE.search(line)
         if not match:
             continue
-        item: dict[str, object] = {
+        item = {
             "stage": match.group("stage"),
             "elapsed_us": int(match.group("elapsed")),
         }
@@ -119,7 +137,7 @@ def run_case(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--cli", default="builddir/tools/yams-cli/yams-cli", help="yams-cli path"
+        "--cli", default="build/release/tools/yams-cli/yams-cli", help="yams-cli path"
     )
     parser.add_argument("--output", default="bench_results/cli_overhead_smoke.json")
     parser.add_argument(
