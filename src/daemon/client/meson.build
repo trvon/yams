@@ -1,6 +1,6 @@
-protobuf_dep = dependency('protobuf-lite', required: false)
+protobuf_dep = dependency('protobuf-lite', required: false, include_type: 'system')
 if not protobuf_dep.found()
-  protobuf_dep = dependency('protobuf')
+  protobuf_dep = dependency('protobuf', include_type: 'system')
 endif
 nlohmann_json_dep = dependency('nlohmann_json')
 

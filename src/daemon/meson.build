@@ -1,8 +1,8 @@
 fs = import('fs')
 yams_daemon_client_dep = dependency('yams_daemon_client')
-protobuf_dep = dependency('protobuf-lite', required: false)
+protobuf_dep = dependency('protobuf-lite', required: false, include_type: 'system')
 if not protobuf_dep.found()
-  protobuf_dep = dependency('protobuf')
+  protobuf_dep = dependency('protobuf', include_type: 'system')
 endif
 
 #Build yams_onnx_resource shared library first(contains OnnxConcurrencyRegistry)
