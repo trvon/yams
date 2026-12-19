@@ -3,20 +3,8 @@
 #include <filesystem>
 #include <memory>
 
-#if __has_include(<yams/daemon/client/client_transport.h>)
 #include <yams/daemon/client/client_transport.h>
-#elif __has_include("yams/daemon/client/client_transport.h")
-#include "yams/daemon/client/client_transport.h"
-#else
-#include "client_transport.h"
-#endif
-#if __has_include(<yams/daemon/embedded_service_host.h>)
 #include <yams/daemon/embedded_service_host.h>
-#elif __has_include("yams/daemon/embedded_service_host.h")
-#include "yams/daemon/embedded_service_host.h"
-#else
-#include "../embedded_service_host.h"
-#endif
 
 namespace yams::daemon {
 

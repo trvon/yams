@@ -19,6 +19,8 @@
 #define NOMINMAX 1
 #endif
 #include <Windows.h>
+
+#include <Psapi.h>
 #endif
 // pi-lens-ignore: fatal error
 #include <boost/asio/as_tuple.hpp>
@@ -53,18 +55,6 @@
 #include <yams/version.hpp>
 #ifdef __unix__
 #include <sys/stat.h>
-#endif
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN 1
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX 1
-#endif
-#include <Windows.h>
-
-#include <Psapi.h>
-
 #endif
 #if defined(TRACY_ENABLE)
 #include <tracy/Tracy.hpp>

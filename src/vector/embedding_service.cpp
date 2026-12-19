@@ -9,19 +9,12 @@
 #include <thread>
 #include <tuple>
 #ifdef _WIN32
-#include <fcntl.h>
 #include <io.h>
 #include <windows.h>
 #include <sys/stat.h>
 #else
-#include <fcntl.h>
-#include <unistd.h>
-#endif
-#ifndef _WIN32
-#include <unistd.h>
-#endif
-#ifndef _WIN32
 #include <pthread.h> // For setting thread priority
+#include <unistd.h>
 #endif
 #if defined(__APPLE__)
 #include <pthread/qos.h>

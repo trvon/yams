@@ -44,7 +44,7 @@
 #include <malloc/malloc.h>
 #endif
 
-#include "../../../include/yams/daemon/components/ServiceManager.h"
+#include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/components/thread_pool_naming.h>
 
 #include "service_manager/bootstrap_status.h"
@@ -61,9 +61,7 @@
 #include <simeon/static_embedding.hpp>
 #include <yams/api/content_store_builder.h>
 #include <yams/app/services/services.hpp>
-#include <yams/common/fs_utils.h>
 #include <yams/compat/thread_stop_compat.h>
-#include <yams/config/config_helpers.h>
 #include <yams/config/static_embedding_table.h>
 #include <yams/core/types.h>
 #include <yams/daemon/components/BackgroundTaskManager.h>

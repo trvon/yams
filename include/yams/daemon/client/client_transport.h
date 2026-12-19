@@ -9,20 +9,8 @@ template <typename T, typename Executor> class awaitable;
 } // namespace asio
 } // namespace boost
 
-#if __has_include(<yams/core/types.h>)
 #include <yams/core/types.h>
-#elif __has_include("yams/core/types.h")
-#include "yams/core/types.h"
-#else
-#include "../../core/types.h"
-#endif
-#if __has_include(<yams/daemon/ipc/ipc_protocol.h>)
 #include <yams/daemon/ipc/ipc_protocol.h>
-#elif __has_include("yams/daemon/ipc/ipc_protocol.h")
-#include "yams/daemon/ipc/ipc_protocol.h"
-#else
-#include "../ipc/ipc_protocol.h"
-#endif
 
 namespace yams::daemon {
 

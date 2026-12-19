@@ -520,7 +520,7 @@ public:
                 // explicit.
                 dreq.maxMatches = (countOnly_ && !maxCountExplicit_) ? 0 : maxCount_;
                 if (maxResults_) {
-                    dreq.resultLimit = *maxResults_;
+                    dreq.resultLimit = maxResults_;
                 }
 
                 // Session scoping: enable hot path optimization only when session is active
