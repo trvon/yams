@@ -94,11 +94,21 @@ constexpr auto kTransportCommandRegistrations = std::to_array<CommandRegistratio
 #endif
 });
 
-constexpr auto kMinimalCommandRegistrations = std::to_array<CommandRegistration>({
-    {"status", &createStatusCommand},
-    {"list", &createListCommand},
-    {"search", &createSearchCommand},
-});
+constexpr std::string_view resolveCommandAlias(std::string_view commandName) {
+    if (commandName == "rm") {
+        return "delete";
+    }
+    if (commandName == "ls") {
+        return "list";
+    }
+    if (commandName == "stats") {
+        return "status";
+    }
+    if (commandName == "plugins") {
+        return "plugin";
+    }
+    return commandName;
+}
 
 void registerCommandSet(YamsCLI* cli, const auto& registrations) {
     for (const auto& entry : registrations) {
@@ -114,6 +124,26 @@ std::optional<CommandRegistration> findRegistration(std::string_view commandName
         }
     }
     return std::nullopt;
+}
+
+std::optional<CommandRegistration> findAnyRegistration(std::string_view commandName) {
+    const auto canonical = resolveCommandAlias(commandName);
+    if (auto entry = findRegistration(canonical, kCoreCommandRegistrations)) {
+        return entry;
+    }
+    if (auto entry = findRegistration(canonical, kConfigCommandRegistrations)) {
+        return entry;
+    }
+    if (auto entry = findRegistration(canonical, kWorkflowCommandRegistrations)) {
+        return entry;
+    }
+    if (auto entry = findRegistration(canonical, kRuntimeCommandRegistrations)) {
+        return entry;
+    }
+    if (auto entry = findRegistration(canonical, kAnalysisCommandRegistrations)) {
+        return entry;
+    }
+    return findRegistration(canonical, kTransportCommandRegistrations);
 }
 
 bool containsRegistration(std::string_view commandName, const auto& registrations) {
@@ -137,11 +167,11 @@ void CommandRegistry::registerAllCommands(YamsCLI* cli) {
 }
 
 bool CommandRegistry::registerMinimalCommandSet(YamsCLI* cli, std::string_view commandName) {
-    if (cli == nullptr) {
+    if (cli == nullptr || commandName.empty()) {
         return false;
     }
 
-    if (const auto entry = findRegistration(commandName, kMinimalCommandRegistrations)) {
+    if (const auto entry = findAnyRegistration(commandName)) {
         cli->registerCommand(entry->factory());
         return true;
     }
