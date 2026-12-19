@@ -104,8 +104,9 @@ std::vector<std::string> buildCwdScopePatterns(const std::string& directory);
 
 namespace yams::app::services {
 
-// Forward declare IGraphQueryService
+// Forward declare IGraphQueryService and VerifiedBlobCache
 class IGraphQueryService;
+class VerifiedBlobCache;
 
 // Shared application context for services. Construct once and pass to service implementations.
 
@@ -153,6 +154,11 @@ struct AppContext {
     // (list, grep, search) check it between items and return OperationCancelled so request
     // handlers release their worker threads within the shutdown join budget.
     std::shared_ptr<const std::atomic<bool>> cancellationSignal;
+
+    // Optional host-owned sharded LRU cache of already-verified immutable CAS blobs (used by
+    // read-heavy services like GrepServiceImpl without altering ContentStore::retrieveBytes()
+    // on-disk tamper verification semantics).
+    std::shared_ptr<VerifiedBlobCache> verifiedBlobCache;
 };
 
 /// True once the host asked in-flight service work to stop (daemon shutdown).
