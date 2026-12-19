@@ -150,3 +150,32 @@ TEST_CASE("VerifiedBlobCache precomputes carriage-return presence per cached blo
     REQUIRE(eEmpty.has_value());
     CHECK_FALSE(eEmpty->hasCarriageReturn);
 }
+
+TEST_CASE("VerifiedBlobCache aggregates per-shard stats and aligns shards for platform cache lines",
+          "[services][cache][grep]") {
+#if defined(__APPLE__) && defined(__aarch64__)
+    STATIC_REQUIRE(VerifiedBlobCache::kShardAlignmentBytes == 128);
+#else
+    STATIC_REQUIRE(VerifiedBlobCache::kShardAlignmentBytes >= 64);
+#endif
+    STATIC_REQUIRE(alignof(VerifiedBlobCache) >= VerifiedBlobCache::kShardAlignmentBytes);
+
+    VerifiedBlobCache cache(/*maxTotalBytes=*/4096, /*maxEntryBytes=*/128);
+    constexpr char kHex[] = "0123456789abcdef";
+    for (int i = 0; i < 16; ++i) {
+        std::string key(1, kHex[i]);
+        key += "_shard_item";
+        cache.put(key, makeBlob(32, static_cast<std::byte>(i)));
+        REQUIRE(cache.get(key) != nullptr);
+        REQUIRE(cache.get(key + "_missing") == nullptr);
+    }
+    // Empty key hits the lock-free bypass-miss path.
+    REQUIRE(cache.get("") == nullptr);
+
+    const auto st = cache.stats();
+    CHECK(st.hits == 16);
+    CHECK(st.misses == 17);
+    CHECK(st.entryCount == 16);
+    CHECK(st.currentBytes == 16 * 32);
+    CHECK(st.evictions == 0);
+}
