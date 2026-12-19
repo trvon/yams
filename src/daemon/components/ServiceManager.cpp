@@ -78,13 +78,16 @@
 #include <yams/daemon/components/EmbeddingService.h>
 #include <yams/daemon/components/gliner_query_extractor.h>
 #include <yams/daemon/components/GraphComponent.h>
+#include <yams/daemon/components/GrepTrigramIndexer.h>
 #include <yams/daemon/components/IngestService.h>
 #include <yams/daemon/components/init_utils.hpp>
 #include <yams/daemon/components/LegacyVectorCleanup.h>
 #include <yams/daemon/components/PluginManager.h>
 #include <yams/daemon/components/RepairService.h>
+#include <yams/daemon/components/RequestExecutor.h>
 #include <yams/daemon/components/reranker_selection.h>
 #include <yams/daemon/components/ResourceGovernor.h>
+#include <yams/daemon/components/SearchComponent.h>
 #include <yams/daemon/components/sqlite_vacuum.h>
 #include <yams/daemon/components/StateComponent.h>
 #include <yams/daemon/components/TuneAdvisor.h>
@@ -93,6 +96,7 @@
 #include <yams/daemon/ipc/fsm_metrics_registry.h>
 #include <yams/daemon/ipc/retrieval_session.h>
 #include <yams/daemon/metric_keys.h>
+#include <yams/daemon/resource/abi_entity_extractor_adapter.h>
 #include <yams/daemon/resource/abi_model_provider_adapter.h>
 #include <yams/daemon/resource/external_plugin_host.h>
 #include <yams/daemon/resource/model_provider.h>
@@ -101,8 +105,10 @@
 #include <yams/daemon/resource/simeon_model_provider.h>
 #include <yams/daemon/shutdown_budget.h>
 #include <yams/extraction/builtin_text_content_extractor.h>
+#include <yams/extraction/content_extractor.h>
 #include <yams/metadata/metadata_insert_writer.h>
 #include <yams/metadata/migration.h>
+#include <yams/search/search_engine.h>
 #include <yams/storage/corpus_stats.h>
 #include <yams/storage/storage_runtime_resolver.h>
 #include <yams/vector/simeon_embedding_backend.h>
@@ -4686,6 +4692,59 @@ void ServiceManager::startRepairService(std::function<size_t()> activeConnFn) {
 
 void ServiceManager::stopRepairService() {
     repairServiceHost_.stop();
+}
+
+std::string ServiceManager::getVectorDatabasePath() const {
+    auto vectorDb = getVectorDatabase();
+    return vectorDb ? vectorDb->getConfig().database_path : std::string{};
+}
+
+yams::search::IndexFreshnessSnapshot ServiceManager::getIndexFreshnessSnapshot() const {
+    yams::search::IndexFreshnessSnapshot snapshot;
+    const auto ingest = getIngestMetricsSnapshot();
+    snapshot.ingestQueued = static_cast<std::uint32_t>(
+        std::min<std::size_t>(ingest.queued, std::numeric_limits<std::uint32_t>::max()));
+    snapshot.ingestInFlight = static_cast<std::uint32_t>(
+        std::min<std::size_t>(ingest.active, std::numeric_limits<std::uint32_t>::max()));
+    if (auto postIngest = getPostIngestQueue()) {
+        snapshot.postIngestQueued = static_cast<std::uint32_t>(
+            std::min<std::size_t>(postIngest->size(), std::numeric_limits<std::uint32_t>::max()));
+        snapshot.postIngestInFlight = static_cast<std::uint32_t>(std::min<std::size_t>(
+            postIngest->totalInFlight(), std::numeric_limits<std::uint32_t>::max()));
+    }
+    const auto lexicalDelta = searchEngineManager_.getLexicalDeltaSnapshot();
+    snapshot.lexicalDeltaQueuedEpoch = lexicalDelta.queuedEpoch;
+    snapshot.lexicalDeltaPublishedEpoch = lexicalDelta.publishedEpoch;
+    snapshot.lexicalDeltaPendingDocs = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        lexicalDelta.pendingDocs, std::numeric_limits<std::uint32_t>::max()));
+    snapshot.lexicalDeltaPublishedDocs = lexicalDelta.publishedDocs;
+    snapshot.lexicalDeltaRecentDocs = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        lexicalDelta.recentDocs, std::numeric_limits<std::uint32_t>::max()));
+    const auto topology = topologyManager_.getTelemetrySnapshot();
+    snapshot.topologyStatusKnown = true;
+    snapshot.topologyEpoch = topologyManager_.publishedEpoch();
+    snapshot.topologyArtifactsFresh = topology.artifactsFresh;
+    snapshot.topologyRebuildRunning = topology.rebuildRunning;
+    snapshot.topologyDirtyDocuments = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        topology.dirtyDocumentCount, std::numeric_limits<std::uint32_t>::max()));
+    const auto searchSnapshot = searchEngineManager_.getSnapshot();
+    snapshot.awaitingDrain = searchSnapshot.state == SearchEngineState::AwaitingDrain;
+    snapshot.lexicalReady = searchSnapshot.state == SearchEngineState::Ready;
+    snapshot.vectorReady = searchSnapshot.vectorEnabled && snapshot.lexicalReady;
+    snapshot.kgReady =
+        snapshot.lexicalReady && snapshot.postIngestQueued == 0 && snapshot.postIngestInFlight == 0;
+    snapshot.topologyReady = isTopologyRoutingReady(snapshot);
+    if (auto engine = searchEngineManager_.getCachedEngine()) {
+        const auto lexical = engine->getSimeonLexicalStatus();
+        snapshot.simeonLexicalConfigured = lexical.configured;
+        snapshot.simeonLexicalReady = lexical.ready;
+        snapshot.simeonLexicalBuilding = lexical.building;
+        snapshot.simeonFragmentGeometryReady = lexical.fragmentGeometryReady;
+        snapshot.simeonLexicalConceptMiningEnabled = lexical.conceptMiningEnabled;
+        snapshot.simeonLexicalDocCount = lexical.docCount;
+        snapshot.simeonLexicalConceptCount = lexical.conceptCount;
+    }
+    return snapshot;
 }
 
 } // namespace yams::daemon

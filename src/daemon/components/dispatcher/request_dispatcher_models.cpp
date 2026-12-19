@@ -7,6 +7,7 @@
 #include <yams/daemon/components/dispatch_utils.hpp>
 #include <yams/daemon/components/RequestDispatcher.h>
 #include <yams/daemon/daemon_lifecycle.h>
+#include <yams/search/search_engine.h>
 
 namespace yams::daemon {
 

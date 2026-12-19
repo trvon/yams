@@ -33,6 +33,7 @@
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/metric_keys.h>
+#include <yams/vector/vector_database.h>
 #include <yams/daemon/resource/model_provider.h>
 #include <yams/vector/embedding_generator.h>
 #include <yams/vector/simeon_embedding_backend.h>
