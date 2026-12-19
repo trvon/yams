@@ -2117,10 +2117,15 @@ private:
         // when the configured socket is not responding.
         std::string effectiveSocket = configuredSocket;
         bool preflightUnavailable = false;
+        bool usedFastSocketPreflight = false;
         {
             CliPerfTraceScope preflightScope("daemon.status.preflight", "ok");
-            if (configuredSocket.empty() ||
-                !daemon::DaemonClient::isDaemonRunning(configuredSocket)) {
+            if (!detailed_ && !configuredSocket.empty() &&
+                yams::cli::detail::is_socket_file_present(configuredSocket)) {
+                usedFastSocketPreflight = true;
+                preflightScope.setNote("socket_fast");
+            } else if (configuredSocket.empty() ||
+                       !daemon::DaemonClient::isDaemonRunning(configuredSocket)) {
                 effectiveSocket =
                     resolveSocketPathForLiveDaemon(configuredSocket, pidFile_, socketPath_.empty());
                 if (effectiveSocket != configuredSocket && !effectiveSocket.empty()) {
@@ -2210,111 +2215,111 @@ private:
                     }
                     throw CLI::RuntimeError(2);
                 }
-                // IPC failed — the daemon is likely still initializing (VectorDB, model
-                // loading, etc.) and can't serve requests yet. Fall back to the bootstrap
-                // status file that the daemon writes throughout initialization so the
-                // user sees useful progress instead of an opaque error.
-                try {
-                    auto rt = config::get_daemon_status_file();
-                    json j;
-                    bool haveBootstrap = false;
-
-                    for (int attempt = 0; attempt < 10; ++attempt) {
-                        std::ifstream bf(rt);
-                        if (bf) {
-                            bf >> j;
-                            haveBootstrap = true;
-                            break;
-                        }
-                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                if (usedFastSocketPreflight) {
+                    // The socket file existed on disk, so we skipped the PingRequest preflight.
+                    // If the direct StatusRequest failed (e.g., stale socket after a crash), run
+                    // the live-daemon / PID verification fallback before assuming "initializing".
+                    const auto fallbackSock = resolveSocketPathForLiveDaemon(
+                        configuredSocket, pidFile_, socketPath_.empty());
+                    if (!fallbackSock.empty() && fallbackSock != effectiveSocket &&
+                        daemon::DaemonClient::isDaemonRunning(fallbackSock)) {
+                        effectiveSocket = fallbackSock;
+                        cfg.socketPath = effectiveSocket;
+                        sres = runDaemonClient(
+                            cfg, [](yams::daemon::DaemonClient& client) { return client.status(); },
+                            std::chrono::seconds(5));
                     }
-
-                    if (haveBootstrap) {
-                        std::string overall = j.value("overall", std::string{"initializing"});
-                        if (jsonMode) {
-                            std::cout << json{{"running", true},           {"ready", false},
-                                              {"ipc_responsive", false},   {"status", overall},
-                                              {"socket", effectiveSocket}, {"bootstrap", j}}
-                                             .dump(2)
-                                      << '\n';
+                    if (!sres) {
+                        const pid_t pid = readPidFromFile(pidFile_);
+                        if (!yams::daemon::client::pidFileIdentifiesLiveDaemon(pidFile_, pid)) {
+                            emitStoppedStatus();
                             return;
                         }
-                        // Capitalize first letter for display
-                        if (!overall.empty())
-                            overall[0] = static_cast<char>(
-                                std::toupper(static_cast<unsigned char>(overall[0])));
+                    }
+                }
+                if (!sres) {
+                    // IPC failed — the daemon is likely still initializing (VectorDB, model
+                    // loading, etc.) and can't serve requests yet. Fall back to the bootstrap
+                    // status file that the daemon writes throughout initialization so the
+                    // user sees useful progress instead of an opaque error.
+                    try {
+                        auto rt = config::get_daemon_status_file();
+                        json j;
+                        bool haveBootstrap = false;
 
-                        std::cout << "YAMS daemon is " << overall << " (IPC not yet responsive)\n";
+                        for (int attempt = 0; attempt < 10; ++attempt) {
+                            std::ifstream bf(rt);
+                            if (bf) {
+                                bf >> j;
+                                haveBootstrap = true;
+                                break;
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        }
 
-                        if (j.contains("readiness")) {
-                            std::vector<std::string> waiting;
-                            for (auto it = j["readiness"].begin(); it != j["readiness"].end();
-                                 ++it) {
-                                if (!it.value().get<bool>()) {
-                                    std::ostringstream w;
-                                    w << it.key();
-                                    if (j.contains("progress") &&
-                                        j["progress"].contains(it.key())) {
-                                        try {
-                                            w << " (" << j["progress"][it.key()].get<int>() << "%)";
-                                        } catch (...) { // NOLINT(bugprone-empty-catch)
+                        if (haveBootstrap) {
+                            std::string overall = j.value("overall", std::string{"initializing"});
+                            if (jsonMode) {
+                                std::cout << json{{"running", true},           {"ready", false},
+                                                  {"ipc_responsive", false},   {"status", overall},
+                                                  {"socket", effectiveSocket}, {"bootstrap", j}}
+                                                 .dump(2)
+                                          << '\n';
+                                return;
+                            }
+                            // Capitalize first letter for display
+                            if (!overall.empty())
+                                overall[0] = static_cast<char>(
+                                    std::toupper(static_cast<unsigned char>(overall[0])));
+
+                            std::cout << "YAMS daemon is " << overall
+                                      << " (IPC not yet responsive)\n";
+
+                            if (j.contains("readiness")) {
+                                std::vector<std::string> waiting;
+                                for (auto it = j["readiness"].begin(); it != j["readiness"].end();
+                                     ++it) {
+                                    if (!it.value().get<bool>()) {
+                                        std::ostringstream w;
+                                        w << it.key();
+                                        if (j.contains("progress") &&
+                                            j["progress"].contains(it.key())) {
+                                            try {
+                                                w << " (" << j["progress"][it.key()].get<int>()
+                                                  << "%)";
+                                            } catch (...) { // NOLINT(bugprone-empty-catch)
+                                            }
                                         }
-                                    }
-                                    waiting.push_back(w.str());
-                                }
-                            }
-                            if (!waiting.empty()) {
-                                std::cout << "  Waiting on: ";
-                                for (size_t i = 0; i < waiting.size() && i < 4; ++i) {
-                                    if (i)
-                                        std::cout << ", ";
-                                    std::cout << waiting[i];
-                                }
-                                if (waiting.size() > 4)
-                                    std::cout << ", …";
-                                std::cout << "\n";
-                            }
-                        }
-                        auto displayPhase = [](std::string phase) {
-                            std::replace(phase.begin(), phase.end(), '_', ' ');
-                            if (!phase.empty()) {
-                                phase.front() = static_cast<char>(
-                                    std::toupper(static_cast<unsigned char>(phase.front())));
-                            }
-                            return phase;
-                        };
-                        if (j.contains("database_phase")) {
-                            try {
-                                auto phase = j["database_phase"].get<std::string>();
-                                std::cout << "  Database: " << displayPhase(std::move(phase));
-                                if (j.contains("database_phase_elapsed_ms")) {
-                                    auto elapsedMs = j["database_phase_elapsed_ms"].get<uint64_t>();
-                                    if (elapsedMs > 0) {
-                                        std::cout
-                                            << " ("
-                                            << yams::cli::ui::format_duration(elapsedMs / 1000)
-                                            << " elapsed)";
+                                        waiting.push_back(w.str());
                                     }
                                 }
-                                std::cout << "\n";
-                            } catch (const std::exception& e) {
-                                spdlog::debug(
-                                    "daemon status bootstrap database phase parse failed: {}",
-                                    e.what());
-                            } catch (...) {
-                                spdlog::debug(
-                                    "daemon status bootstrap database phase parse failed");
+                                if (!waiting.empty()) {
+                                    std::cout << "  Waiting on: ";
+                                    for (size_t i = 0; i < waiting.size() && i < 4; ++i) {
+                                        if (i)
+                                            std::cout << ", ";
+                                        std::cout << waiting[i];
+                                    }
+                                    if (waiting.size() > 4)
+                                        std::cout << ", …";
+                                    std::cout << "\n";
+                                }
                             }
-                        }
-                        if (j.contains("maintenance_phase")) {
-                            try {
-                                auto phase = j["maintenance_phase"].get<std::string>();
-                                if (!phase.empty() && phase != "idle") {
-                                    std::cout << "  DB Maintenance: "
-                                              << displayPhase(std::move(phase));
-                                    if (j.contains("maintenance_phase_elapsed_ms")) {
+                            auto displayPhase = [](std::string phase) {
+                                std::replace(phase.begin(), phase.end(), '_', ' ');
+                                if (!phase.empty()) {
+                                    phase.front() = static_cast<char>(
+                                        std::toupper(static_cast<unsigned char>(phase.front())));
+                                }
+                                return phase;
+                            };
+                            if (j.contains("database_phase")) {
+                                try {
+                                    auto phase = j["database_phase"].get<std::string>();
+                                    std::cout << "  Database: " << displayPhase(std::move(phase));
+                                    if (j.contains("database_phase_elapsed_ms")) {
                                         auto elapsedMs =
-                                            j["maintenance_phase_elapsed_ms"].get<uint64_t>();
+                                            j["database_phase_elapsed_ms"].get<uint64_t>();
                                         if (elapsedMs > 0) {
                                             std::cout
                                                 << " ("
@@ -2323,40 +2328,67 @@ private:
                                         }
                                     }
                                     std::cout << "\n";
+                                } catch (const std::exception& e) {
+                                    spdlog::debug(
+                                        "daemon status bootstrap database phase parse failed: {}",
+                                        e.what());
+                                } catch (...) {
+                                    spdlog::debug(
+                                        "daemon status bootstrap database phase parse failed");
                                 }
-                            } catch (const std::exception& e) {
-                                spdlog::debug(
-                                    "daemon status bootstrap maintenance phase parse failed: {}",
-                                    e.what());
-                            } catch (...) {
-                                spdlog::debug(
-                                    "daemon status bootstrap maintenance phase parse failed");
                             }
-                        }
-                        if (j.contains("uptime_seconds")) {
-                            try {
-                                auto elapsed = j["uptime_seconds"].get<long>();
-                                std::cout << "  Uptime: ~" << elapsed << "s\n";
-                            } catch (const std::exception& e) {
-                                spdlog::debug("daemon status bootstrap uptime parse failed: {}",
-                                              e.what());
-                            } catch (...) {
-                                spdlog::debug("daemon status bootstrap uptime parse failed");
+                            if (j.contains("maintenance_phase")) {
+                                try {
+                                    auto phase = j["maintenance_phase"].get<std::string>();
+                                    if (!phase.empty() && phase != "idle") {
+                                        std::cout << "  DB Maintenance: "
+                                                  << displayPhase(std::move(phase));
+                                        if (j.contains("maintenance_phase_elapsed_ms")) {
+                                            auto elapsedMs =
+                                                j["maintenance_phase_elapsed_ms"].get<uint64_t>();
+                                            if (elapsedMs > 0) {
+                                                std::cout << " ("
+                                                          << yams::cli::ui::format_duration(
+                                                                 elapsedMs / 1000)
+                                                          << " elapsed)";
+                                            }
+                                        }
+                                        std::cout << "\n";
+                                    }
+                                } catch (const std::exception& e) {
+                                    spdlog::debug("daemon status bootstrap maintenance phase parse "
+                                                  "failed: {}",
+                                                  e.what());
+                                } catch (...) {
+                                    spdlog::debug(
+                                        "daemon status bootstrap maintenance phase parse failed");
+                                }
                             }
+                            if (j.contains("uptime_seconds")) {
+                                try {
+                                    auto elapsed = j["uptime_seconds"].get<long>();
+                                    std::cout << "  Uptime: ~" << elapsed << "s\n";
+                                } catch (const std::exception& e) {
+                                    spdlog::debug("daemon status bootstrap uptime parse failed: {}",
+                                                  e.what());
+                                } catch (...) {
+                                    spdlog::debug("daemon status bootstrap uptime parse failed");
+                                }
+                            }
+                            if (!isQuietMode()) {
+                                std::cout << "  Hint: Run 'yams daemon status -d' once ready, "
+                                             "or tail the daemon log.\n";
+                            }
+                            return;
                         }
-                        if (!isQuietMode()) {
-                            std::cout << "  Hint: Run 'yams daemon status -d' once ready, "
-                                         "or tail the daemon log.\n";
-                        }
-                        return;
+                    } catch (...) { // NOLINT(bugprone-empty-catch)
                     }
-                } catch (...) { // NOLINT(bugprone-empty-catch)
+                    // No bootstrap file either — the daemon is not running or has not
+                    // yet written any status. Match the "not running" message emitted
+                    // by the pre-flight liveness check above.
+                    emitStoppedStatus();
+                    return;
                 }
-                // No bootstrap file either — the daemon is not running or has not
-                // yet written any status. Match the "not running" message emitted
-                // by the pre-flight liveness check above.
-                emitStoppedStatus();
-                return;
             }
 
             if (jsonMode) {

@@ -47,6 +47,7 @@ template <typename... Args> inline void error(const char*, Args&&...) {}
 #include <yams/app/services/retrieval_service.h>
 #include <yams/cli/cli_perf_trace.h>
 #include <yams/common/string_utils.h>
+#include <yams/config/config_helpers.h>
 #include <yams/core/types.h>
 #include <yams/daemon/client/await_result_sync.h>
 #include <yams/daemon/client/daemon_client.h>
@@ -618,17 +619,35 @@ inline std::filesystem::path explicit_socket_path() {
     return socketPath;
 }
 
+// Pure stat() check (~5 us, zero socket connect) for whether a Unix socket file exists on disk.
+// Never issue a bare ::connect()+::close() probe against the daemon socket: on macOS Darwin,
+// closing before accept() dequeues triggers EINVAL and SocketServer's 100 ms acceptor backoff.
+inline bool is_socket_file_present(const std::filesystem::path& socketPath) {
+    if (socketPath.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    return std::filesystem::is_socket(socketPath, ec) && !ec;
+}
+
 inline bool explicit_socket_without_autostart() {
     if (explicit_socket_path().empty()) {
         return false;
     }
-    const char* disableAutoStart = std::getenv("YAMS_CLI_DISABLE_DAEMON_AUTOSTART");
-    if (disableAutoStart == nullptr || *disableAutoStart == '\0') {
-        return false;
+    if (const auto disableAutoStart =
+            yams::config::getenv_nonempty("YAMS_CLI_DISABLE_DAEMON_AUTOSTART")) {
+        const std::string mode = yams::common::asciiToLowerCopy(*disableAutoStart);
+        if (mode == "1" || mode == "true" || mode == "on" || mode == "yes") {
+            return true;
+        }
     }
-
-    std::string mode = yams::common::asciiToLowerCopy(disableAutoStart);
-    return mode == "1" || mode == "true" || mode == "on" || mode == "yes";
+    if (const auto autoStart = yams::config::getenv_nonempty("YAMS_DAEMON_AUTO_START")) {
+        const std::string mode = yams::common::asciiToLowerCopy(*autoStart);
+        if (mode == "0" || mode == "false" || mode == "off" || mode == "no") {
+            return true;
+        }
+    }
+    return false;
 }
 
 template <typename FallbackFn>
@@ -660,6 +679,24 @@ inline Result<void> ensure_socket_daemon_ready(
                        std::chrono::duration_cast<std::chrono::microseconds>(
                            std::chrono::steady_clock::now() - start));
         return Result<void>();
+    }
+
+    // When autoStart is disabled, avoid a redundant ~1.5 ms PingRequest round-trip when a pure
+    // stat() already settles the common cases without opening a throwaway socket connection.
+    if (!cfg.autoStart) {
+        const bool socketPresent = is_socket_file_present(*effectiveSocket);
+        if (!socketPresent && !cfg.socketPath.empty()) {
+            cli_perf_trace("daemon_ready.not_running_fast",
+                           std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now() - start));
+            return Error{ErrorCode::NotInitialized, "Daemon is not running"};
+        }
+        if (socketPresent && !explicit_socket_path().empty()) {
+            cli_perf_trace("daemon_ready.socket_file_fast",
+                           std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now() - start));
+            return Result<void>();
+        }
     }
 
     const bool wasRunning = yams::daemon::DaemonClient::isDaemonRunning(*effectiveSocket);
