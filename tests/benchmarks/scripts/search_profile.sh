@@ -5,7 +5,7 @@
 # Usage:
 #   ./tests/benchmarks/scripts/search_profile.sh [--corpus-size 500] [--queries 100] [--rounds 5]
 #
-# Requires: xcrun, python3, yams built in build/debug with -Denable-bench-tests=true
+# Requires: xcrun, python3, yams built in build/profiling (or build/release) with -Denable-bench-tests=true
 # Output: /tmp/yams-traces/search_profile_*.trace + /tmp/yams-traces/search_hot_zones.txt
 
 set -euo pipefail
@@ -15,7 +15,8 @@ QUERIES=100
 ROUNDS=5
 DATA_DIR="${YAMS_PROFILE_DATA_DIR:-/tmp/yams_search_corpus}"
 TRACE_OUT="/tmp/yams-traces/search_profile_$(date +%H%M%S).trace"
-BUILD_DIR="${YAMS_BUILD_DIR:-build/debug}"
+BUILD_DIR="${YAMS_BUILD_DIR:-build/profiling}"
+mkdir -p "$(dirname "$TRACE_OUT")"
 TEMP_BIN=""
 MANIFEST_FILE="${TRACE_OUT/.trace/_manifest.json}"
 
@@ -117,25 +118,37 @@ import re, sys
 
 tree = ET.parse('$PROFILE_XML')
 root = tree.getroot()
+by_id = {el.get('id'): el for el in root.iter() if el.get('id') is not None}
+
+def resolve(el):
+    if el is None:
+        return None
+    ref = el.get('ref')
+    return by_id.get(ref, el) if ref is not None else el
+
 samples = Counter()
 total_samples = 0
 
 for row in root.iter('row'):
-    weight_el = row.find('.//{*}weight')
+    weight_el = resolve(row.find('.//{*}weight'))
     if weight_el is None:
         continue
     w = int(weight_el.text) if weight_el.text else 1000000
     total_samples += w
 
-    # Find deepest non-system frame
-    frames = row.findall('.//{*}frame')
+    bt_el = resolve(row.find('.//{*}backtrace'))
+    frames = bt_el.findall('.//{*}frame') if bt_el is not None else row.findall('.//{*}frame')
     app_frame = None
-    for f in reversed(frames):
+    for f_raw in frames:
+        f = resolve(f_raw)
+        if f is None:
+            continue
         name = f.get('name', '')
         binary_name = ''
         for child in f:
             if child.tag.endswith('binary'):
-                binary_name = child.get('name', '')
+                b = resolve(child)
+                binary_name = b.get('name', '') if b is not None else ''
                 break
         if 'dyld' in binary_name or binary_name.startswith('lib') or \
            binary_name.startswith('libsystem') or binary_name.startswith('libobjc') or \
@@ -151,8 +164,8 @@ for row in root.iter('row'):
 # Print report
 hotspots_file = '$TRACE_OUT'.replace('.trace', '_hot_zones.txt')
 with open(hotspots_file, 'w') as out:
-    out.write(f"Search Pipeline Hot Zones ({total_samples/1e6:.1f}s app samples)\\n")
-    out.write(f"Corpus: {0} docs, {0} queries, {0} rounds\\n\\n".format('$CORPUS_SIZE', '$QUERIES', '$ROUNDS'))
+    out.write(f"Search Pipeline Hot Zones ({total_samples/1e9:.2f}s CPU weight)\\n")
+    out.write("Corpus: {} docs, {} queries, {} rounds\\n\\n".format('$CORPUS_SIZE', '$QUERIES', '$ROUNDS'))
     out.write("Top 30 functions by CPU time:\\n")
     for name, w in samples.most_common(30):
         pct = w / total_samples * 100 if total_samples else 0

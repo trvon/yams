@@ -15,7 +15,7 @@ set -euo pipefail
 #   scripts/run_tracy_benchmark.sh write_coordinator_bench
 
 bench_name="${1:-write_coordinator_bench}"
-build_dir="${YAMS_BUILD_DIR:-build/release}"
+build_dir="${YAMS_BUILD_DIR:-build/profiling}"
 output_dir="${YAMS_BENCH_RESULTS_DIR:-bench_results}"
 mkdir -p "$output_dir"
 
