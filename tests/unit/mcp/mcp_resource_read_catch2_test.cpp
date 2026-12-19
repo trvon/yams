@@ -1,11 +1,14 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
 
 #include <nlohmann/json.hpp>
 #include <yams/mcp/mcp_server.h>
+
+#include "../../common/test_helpers_catch2.h"
 
 using json = nlohmann::json;
 
@@ -72,18 +75,66 @@ TEST_CASE("MCP resources/read returns TextResourceContents array for yams://stat
 
 TEST_CASE("MCP resources/read returns TextResourceContents array for yams://stats",
           "[mcp][resources][read][stats][catch2]") {
-    const auto response = readResourceResponse("yams://stats");
-    REQUIRE(response.has_value());
-    const auto payload = parseResourcePayload(response.value(), "yams://stats");
-    REQUIRE(payload.has_value());
-    REQUIRE_FALSE(payload->is_discarded());
+    const auto tempRoot = yams::test::make_temp_dir("mcp_res_stats_");
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{tempRoot};
 
-    REQUIRE(payload->contains("error"));
-    CHECK((*payload)["error"] == "Storage not initialized");
+    SECTION("returns error payload when local data directory does not exist") {
+        const auto missingDir = tempRoot / "missing_data_dir";
+        yams::test::ScopedEnvVar dataDirEnv("YAMS_DATA_DIR", missingDir.string());
+        yams::test::ScopedEnvVar storageEnv("YAMS_STORAGE", missingDir.string());
+        yams::test::ScopedEnvVar configEnv("YAMS_CONFIG", (tempRoot / "no-config.toml").string());
+
+        const auto response = readResourceResponse("yams://stats");
+        REQUIRE(response.has_value());
+        const auto payload = parseResourcePayload(response.value(), "yams://stats");
+        REQUIRE(payload.has_value());
+        REQUIRE_FALSE(payload->is_discarded());
+
+        REQUIRE(payload->contains("error"));
+        CHECK((*payload)["error"] == "Storage not initialized");
+    }
+
+    SECTION("lazily initializes local storage when data directory exists") {
+        const auto existingDir = tempRoot / "existing_data_dir";
+        std::filesystem::create_directories(existingDir);
+        yams::test::ScopedEnvVar dataDirEnv("YAMS_DATA_DIR", existingDir.string());
+        yams::test::ScopedEnvVar storageEnv("YAMS_STORAGE", existingDir.string());
+        yams::test::ScopedEnvVar configEnv("YAMS_CONFIG", (tempRoot / "no-config.toml").string());
+
+        const auto response = readResourceResponse("yams://stats");
+        REQUIRE(response.has_value());
+        const auto payload = parseResourcePayload(response.value(), "yams://stats");
+        REQUIRE(payload.has_value());
+        REQUIRE_FALSE(payload->is_discarded());
+
+        REQUIRE_FALSE(payload->contains("error"));
+        CHECK(payload->contains("storage"));
+        CHECK(payload->contains("health"));
+    }
 }
 
 TEST_CASE("MCP resources/read returns TextResourceContents array for yams://recent",
           "[mcp][resources][read][recent][catch2]") {
+    const auto tempRoot = yams::test::make_temp_dir("mcp_res_recent_");
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{tempRoot};
+
+    const auto missingDir = tempRoot / "missing_data_dir";
+    yams::test::ScopedEnvVar dataDirEnv("YAMS_DATA_DIR", missingDir.string());
+    yams::test::ScopedEnvVar storageEnv("YAMS_STORAGE", missingDir.string());
+    yams::test::ScopedEnvVar configEnv("YAMS_CONFIG", (tempRoot / "no-config.toml").string());
+
     const auto response = readResourceResponse("yams://recent");
     REQUIRE(response.has_value());
     const auto payload = parseResourcePayload(response.value(), "yams://recent");

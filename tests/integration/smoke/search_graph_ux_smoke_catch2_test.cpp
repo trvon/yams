@@ -42,6 +42,18 @@ private:
     std::streambuf* old_{nullptr};
 };
 
+class CaptureStderr {
+public:
+    CaptureStderr() : old_(std::cerr.rdbuf(buffer_.rdbuf())) {}
+    ~CaptureStderr() { std::cerr.rdbuf(old_); }
+
+    std::string str() const { return buffer_.str(); }
+
+private:
+    std::ostringstream buffer_;
+    std::streambuf* old_{nullptr};
+};
+
 class ScopedCurrentPath {
 public:
     explicit ScopedCurrentPath(const fs::path& target) : original_(fs::current_path()) {
@@ -61,7 +73,7 @@ private:
 };
 
 int run_cli(const std::vector<std::string>& args, std::string* output = nullptr,
-            std::optional<std::string> stdinData = std::nullopt) {
+            std::optional<std::string> stdinData = std::nullopt, std::string* errOutput = nullptr) {
     std::vector<std::string> effectiveArgs = args;
     const bool hasDaemonReadyTimeoutFlag =
         std::find(effectiveArgs.begin(), effectiveArgs.end(), "--daemon-ready-timeout-ms") !=
@@ -83,6 +95,7 @@ int run_cli(const std::vector<std::string>& args, std::string* output = nullptr,
 
     int rc = 0;
     std::string captured;
+    std::string capturedErr;
     try {
         yams::cli::YamsCLI cli;
         std::vector<char*> argv;
@@ -93,6 +106,7 @@ int run_cli(const std::vector<std::string>& args, std::string* output = nullptr,
         argv.push_back(nullptr);
 
         CaptureStdout capture;
+        CaptureStderr captureErr;
 
         std::istringstream in;
         std::streambuf* oldIn = nullptr;
@@ -107,6 +121,7 @@ int run_cli(const std::vector<std::string>& args, std::string* output = nullptr,
             std::cin.rdbuf(oldIn);
         }
         captured = capture.str();
+        capturedErr = captureErr.str();
     } catch (const std::exception& e) {
         rc = -1;
         captured = std::string("EXCEPTION: ") + e.what();
@@ -117,6 +132,9 @@ int run_cli(const std::vector<std::string>& args, std::string* output = nullptr,
 
     if (output) {
         *output = std::move(captured);
+    }
+    if (errOutput) {
+        *errOutput = std::move(capturedErr);
     }
     return rc;
 }
@@ -319,14 +337,17 @@ TEST_CASE("IntegrationSmoke.GraphNotFoundSuggestsIndexAndRetry", "[smoke][integr
     yams::test::write_file(fixture.worktree / "src" / "new_file.cpp", "int value = 1;\n");
 
     std::string out;
-    int rc = run_cli({"yams", "graph", "--name", "src/new_file.cpp", "--depth", "2"}, &out);
-    INFO(out);
+    std::string err;
+    int rc = run_cli({"yams", "graph", "--name", "src/new_file.cpp", "--depth", "2"}, &out,
+                     std::nullopt, &err);
+    const std::string combined = out + err;
+    INFO("stdout: " << out << "\nstderr: " << err);
     CHECK((rc != 0));
-    CHECK(out.find("If this file is new, run: yams add \"src/new_file.cpp\" --sync") !=
+    CHECK(combined.find("If this file is new, run: yams add \"src/new_file.cpp\" --sync") !=
           std::string::npos);
-    CHECK(out.find("Then retry: yams graph --name \"src/new_file.cpp\" --depth 2") !=
+    CHECK(combined.find("Then retry: yams graph --name \"src/new_file.cpp\" --depth 2") !=
           std::string::npos);
-    CHECK((out.find("yams graph --search \"*new_file*\"") != std::string::npos));
+    CHECK((combined.find("yams graph --search \"*new_file*\"") != std::string::npos));
 }
 
 TEST_CASE("IntegrationSmoke.GrepHumanOutputUsesRelativePathsAndGraphHints",
