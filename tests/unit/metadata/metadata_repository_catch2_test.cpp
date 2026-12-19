@@ -21,6 +21,7 @@
 
 #include "../../common/test_helpers_catch2.h"
 
+#include <nlohmann/json.hpp>
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 #include <boost/asio/io_context.hpp>
