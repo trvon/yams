@@ -781,3 +781,21 @@ TEST_CASE("Database: checkIntegrity reports a damaged table page as corrupted da
     REQUIRE_FALSE(result.has_value());
     CHECK((result.error().code == ErrorCode::CorruptedData));
 }
+
+TEST_CASE("Database: configureProcessDefaults is idempotent and preserves normal DB operations",
+          "[unit][metadata][database]") {
+    const bool first = Database::configureProcessDefaults();
+    const bool second = Database::configureProcessDefaults();
+    CHECK(first == second);
+
+    Database db;
+    REQUIRE(db.open(":memory:", ConnectionMode::Memory).has_value());
+    REQUIRE(db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)").has_value());
+    REQUIRE(db.execute("INSERT INTO t(v) VALUES ('ok')").has_value());
+    auto stmt = db.prepare("SELECT v FROM t");
+    REQUIRE(stmt.has_value());
+    auto step = stmt.value().step();
+    REQUIRE(step.has_value());
+    REQUIRE(step.value());
+    CHECK(stmt.value().getString(0) == "ok");
+}
