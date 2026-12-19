@@ -30,6 +30,9 @@
 #include <thread>
 #include <unordered_set>
 #include <yams/compat/unistd.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 #ifdef _WIN32
 #include <windows.h> // CreateFileW / FlushFileBuffers (NOMINMAX/WIN32_LEAN_AND_MEAN set project-wide)
 #endif
@@ -941,14 +944,76 @@ Result<IStorageEngine::RawObject> StorageEngine::retrieveRaw(std::string_view ha
 
     auto objectPath = getObjectPath(hash);
 
+#ifndef _WIN32
+    // Fast POSIX read path: open + fstat + read avoids std::ifstream/filebuf heap buffers and
+    // multiple lseek syscalls on the hot CAS scan path.
+    const std::string pathStr = objectPath.string();
+    int fd = -1;
+    do {
+        fd = ::open(pathStr.c_str(), O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+
+    if (fd < 0) {
+        const int openErr = errno;
+        if (openErr == ENOENT || openErr == ENOTDIR) {
+            return Result<IStorageEngine::RawObject>(ErrorCode::ChunkNotFound);
+        }
+        pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
+        return Result<IStorageEngine::RawObject>(ErrorCode::PermissionDenied);
+    }
+
+    struct FdCloser {
+        int fd;
+        ~FdCloser() {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+    } fdGuard{fd};
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
+        return Result<IStorageEngine::RawObject>(ErrorCode::IOError);
+    }
+
+    const auto fileSize = static_cast<size_t>(st.st_size);
+    if (fileSize == 0) {
+        pImpl->stats.readOperations.fetch_add(1, std::memory_order_relaxed);
+        IStorageEngine::RawObject obj;
+        obj.header = std::nullopt;
+        return obj;
+    }
+
+    IStorageEngine::RawObject obj;
+    obj.data.resize(fileSize);
+    size_t offset = 0;
+    while (offset < fileSize) {
+        const ssize_t n = ::read(fd, obj.data.data() + offset, fileSize - offset);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
+            return Result<IStorageEngine::RawObject>(ErrorCode::IOError);
+        }
+        if (n == 0) {
+            pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
+            return Result<IStorageEngine::RawObject>(ErrorCode::CorruptedData);
+        }
+        offset += static_cast<size_t>(n);
+    }
+
+    YAMS_DCHECK(offset == fileSize, "File read should consume entire file");
+    pImpl->stats.readOperations.fetch_add(1, std::memory_order_relaxed);
+    obj.header = std::nullopt;
+    return obj;
+#else
     // Open directly without a separate stat() call on the hot path; distinguish NotFound
     // vs PermissionDenied only when opening fails.
-#ifdef _WIN32
     errno = 0;
     ::SetLastError(ERROR_SUCCESS);
-#endif
     std::ifstream file(objectPath, std::ios::binary | std::ios::ate);
-#ifdef _WIN32
     if (!file) {
         // Retry briefly on Windows in case an atomic replace (MoveFileExW) is in flight and
         // caused a transient sharing/access violation. Only retry when the file exists so
@@ -976,7 +1041,6 @@ Result<IStorageEngine::RawObject> StorageEngine::retrieveRaw(std::string_view ha
             file.open(objectPath, std::ios::binary | std::ios::ate);
         }
     }
-#endif
     if (!file) {
         std::error_code ec;
         if (!std::filesystem::exists(objectPath, ec) && !ec) {
@@ -1014,6 +1078,7 @@ Result<IStorageEngine::RawObject> StorageEngine::retrieveRaw(std::string_view ha
     pImpl->stats.readOperations.fetch_add(1, std::memory_order_relaxed);
     obj.header = std::nullopt;
     return obj;
+#endif
 }
 
 Result<std::vector<std::byte>> StorageEngine::retrieve(std::string_view hash) const {
