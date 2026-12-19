@@ -246,7 +246,14 @@ public:
                 return Error{ErrorCode::InvalidArgument, "No document specified"};
             }
 
-            auto gres = rsvc.get(dreq, ropts);
+            Result<yams::daemon::GetResponse> gres(Error{ErrorCode::Unknown, "uninitialized"});
+            {
+                CliPerfTraceScope callScope("cat.daemon_call", "ok");
+                gres = rsvc.get(dreq, ropts);
+                if (!gres) {
+                    callScope.setNote("error");
+                }
+            }
             if (!gres) {
                 if (version_ == 0 && !name_.empty() && std::filesystem::exists(name_)) {
                     return catLocalFile();

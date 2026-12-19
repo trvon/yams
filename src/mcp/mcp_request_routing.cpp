@@ -1,5 +1,7 @@
 #include <yams/mcp/mcp_server.h>
+#include <yams/profiling.h>
 
+#include <chrono>
 #include <spdlog/spdlog.h>
 
 namespace yams::mcp {
@@ -95,12 +97,22 @@ MCPServer::dispatchCoreMethod(const json& id, const std::string& method, const j
     }
 
     if (method == "tools/call") {
+        YAMS_ZONE_SCOPED_N("mcp::tool_call");
+#ifdef TRACY_ENABLE
+        const auto toolStart = std::chrono::steady_clock::now();
+#endif
         recordEarlyFeatureUse();
         const auto toolName = params.value("name", "");
         const auto toolArgs = params.value("arguments", json::object());
         spdlog::debug("MCP tool call: '{}' with args: {}", toolName, toolArgs.dump());
         sendProgress("tool", 0.0, std::string("calling ") + toolName);
         json raw = callTool(toolName, toolArgs);
+#ifdef TRACY_ENABLE
+        const auto toolUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - toolStart)
+                                .count();
+        YAMS_PLOT("mcp::tool_call_us", static_cast<double>(toolUs));
+#endif
 
         if (raw.is_object() && raw.contains("error")) {
             json err = raw["error"];
@@ -121,8 +133,19 @@ MCPServer::dispatchCoreMethod(const json& id, const std::string& method, const j
         return MessageResult{
             Error{ErrorCode::NotSupported, "Resources are not supported on WASI build"}};
 #else
+        YAMS_ZONE_SCOPED_N("mcp::resource_read");
+#ifdef TRACY_ENABLE
+        const auto resStart = std::chrono::steady_clock::now();
+#endif
         std::string uri = params.value("uri", "");
-        return MessageResult{createResponse(id, readResource(uri))};
+        auto res = createResponse(id, readResource(uri));
+#ifdef TRACY_ENABLE
+        YAMS_PLOT("mcp::resource_read_us",
+                  static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                          std::chrono::steady_clock::now() - resStart)
+                                          .count()));
+#endif
+        return MessageResult{std::move(res)};
 #endif
     }
 

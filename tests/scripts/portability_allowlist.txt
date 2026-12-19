@@ -71,7 +71,7 @@ src/app/services/search_service.cpp:526:portability/env-read # reviewed raw envi
 src/cli/commands/add_command.cpp:341:portability/env-read # reviewed raw environment read
 src/cli/commands/search_command.cpp:1098:portability/env-read # reviewed raw environment read
 src/cli/commands/search_command.cpp:1106:portability/env-read # reviewed raw environment read
-src/cli/commands/update_command.cpp:566:portability/env-read # reviewed raw environment read
+src/cli/commands/update_command.cpp:567:portability/env-read # reviewed raw environment read
 src/daemon/components/DaemonMetrics.cpp:225:portability/env-read # reviewed raw environment read
 src/daemon/components/DaemonMetrics.cpp:2186:portability/env-read # reviewed raw environment read
 src/daemon/components/RequestDispatcher.cpp:1086:portability/env-read # reviewed raw environment read
