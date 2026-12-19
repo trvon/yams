@@ -664,6 +664,7 @@ void YamsCLI::applyParsedLogLevel() {
 }
 
 void YamsCLI::applyParsedDataDirPrecedence() {
+    CliPerfTraceScope perfScope("cli.data_dir_resolve");
     yams::config::RuntimePathOverrides overrides;
     if (storageOpt_ && storageOpt_->count() > 0) {
         overrides.dataDir = dataPath_;
@@ -683,6 +684,7 @@ void YamsCLI::runConfigMigrationPreflight(std::string_view subcmd, bool suppress
     if (subcmd == "completion") {
         return;
     }
+    CliPerfTraceScope perfScope("cli.config_migration_preflight");
     checkConfigMigration(suppressStdout);
 }
 
