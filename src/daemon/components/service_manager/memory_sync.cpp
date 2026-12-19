@@ -41,7 +41,6 @@
 #include <yams/daemon/components/VectorIndexCoordinator.h>
 #include <yams/memory_sync/content_blob_sync.h>
 #include <yams/memory_sync/memory_sync_config.h>
-#include <yams/memory_sync/memory_sync_service.h>
 #include <yams/memory_sync/records.h>
 #include <yams/memory_sync/task_record.h>
 #include <yams/metadata/metadata_sync_adapter.h>

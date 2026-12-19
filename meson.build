@@ -340,8 +340,12 @@ add_project_link_arguments(hardening_link_args, language: ['cpp', 'c'])
 # carry, and the link probe drops it on toolchains that cannot emit it.
 # Debug/-O0 and coverage builds are left alone.
 yams_size_cflags = []
+yams_size_cxxflags = []
 yams_size_ldflags = []
 if get_option('optimization') not in ['0', 'g'] and not get_option('b_coverage') and cpp.get_id() not in ['msvc', 'clang-cl']
+  # Keep inline/template instantiations out of dynamic export tables in optimized
+  # builds without hiding explicitly exported library APIs.
+  yams_size_cxxflags += cpp.get_supported_arguments('-fvisibility-inlines-hidden')
   if host_machine.system() == 'darwin'
     yams_size_ldflags += cpp.get_supported_link_arguments('-Wl,-dead_strip')
   elif host_machine.system() != 'windows'
@@ -362,6 +366,7 @@ if get_option('optimization') not in ['0', 'g'] and not get_option('b_coverage')
   endif
 endif
 add_project_arguments(yams_size_cflags, language: ['cpp', 'c'])
+add_project_arguments(yams_size_cxxflags, language: 'cpp')
 add_project_link_arguments(yams_size_ldflags, language: ['cpp', 'c'])
 
 # --- Fuzzing engine selection ---
@@ -472,18 +477,18 @@ foreach base : conan_candidate_dirs
 endforeach
 
 # --- Shared dependency resolution ---
-cli11_resolved_dep = dependency('cli11', required: false, method: 'pkg-config')
+cli11_resolved_dep = dependency('cli11', required: false, method: 'pkg-config', include_type: 'system')
 if not cli11_resolved_dep.found()
-  cli11_resolved_dep = dependency('CLI11', required: false, method: 'pkg-config')
+  cli11_resolved_dep = dependency('CLI11', required: false, method: 'pkg-config', include_type: 'system')
 endif
 if not cli11_resolved_dep.found() and cli11_cmake_paths.length() > 0
-  cli11_resolved_dep = dependency('cli11', method: 'cmake', cmake_module_path: cli11_cmake_paths, required: false)
+  cli11_resolved_dep = dependency('cli11', method: 'cmake', cmake_module_path: cli11_cmake_paths, required: false, include_type: 'system')
   if not cli11_resolved_dep.found()
-    cli11_resolved_dep = dependency('CLI11', method: 'cmake', cmake_module_path: cli11_cmake_paths, required: false)
+    cli11_resolved_dep = dependency('CLI11', method: 'cmake', cmake_module_path: cli11_cmake_paths, required: false, include_type: 'system')
   endif
 endif
 if not cli11_resolved_dep.found()
-  cli11_resolved_dep = dependency('CLI11', method: 'cmake', required: false)
+  cli11_resolved_dep = dependency('CLI11', method: 'cmake', required: false, include_type: 'system')
 endif
 
 # ONNX Runtime is deprecated and opt-in: skip discovery entirely when disabled so a stray
@@ -768,15 +773,15 @@ endif
 # separators (boost-system.pc, boost-thread.pc), not underscores. pkg-config
 # resolves dependency names against the .pc filename, so we must match.
 boost_system_dep = dependency('boost-system', method: 'pkg-config',
-                              required: false)
+                              required: false, include_type: 'system')
 boost_thread_dep = dependency('boost-thread', method: 'pkg-config',
-                              required: false)
+                              required: false, include_type: 'system')
 if boost_system_dep.found() and boost_thread_dep.found()
   boost_dep = declare_dependency(
     dependencies: [boost_system_dep, boost_thread_dep])
 else
   boost_dep = dependency('boost', modules: ['system', 'thread'],
-                         required: true)
+                         required: true, include_type: 'system')
 endif
 meson.override_dependency('boost', boost_dep)
 
