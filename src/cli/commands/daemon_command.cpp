@@ -1622,8 +1622,13 @@ private:
         const bool jsonMode = isJsonMode();
         pidFile_ = resolveConfiguredPidFilePath();
         const std::string configuredSocket = resolveConfiguredSocketPath();
-        std::string effectiveSocket =
-            resolveSocketPathForLiveDaemon(configuredSocket, pidFile_, socketPath_.empty());
+        // Fast path: if the configured socket is already accepting connections, skip expensive
+        // process-table discovery (which forks multiple ps/pgrep probes).
+        std::string effectiveSocket = configuredSocket;
+        if (configuredSocket.empty() || !daemon::DaemonClient::isDaemonRunning(configuredSocket)) {
+            effectiveSocket =
+                resolveSocketPathForLiveDaemon(configuredSocket, pidFile_, socketPath_.empty());
+        }
         // Title - more compact
         if (!jsonMode) {
             std::cout << "\n=== YAMS Daemon Doctor ===\n\n";
@@ -2102,12 +2107,32 @@ private:
         pidFile_ = resolveConfiguredPidFilePath();
 
         const std::string configuredSocket = resolveConfiguredSocketPath();
-        const std::string effectiveSocket =
-            resolveSocketPathForLiveDaemon(configuredSocket, pidFile_, socketPath_.empty());
         // When the operator explicitly points the CLI at a custom daemon instance (--socket or
         // YAMS_DAEMON_SOCKET), a differing data directory is expected, not an accident.
         const bool explicitCustomSocket =
             !socketPath_.empty() || yams::config::getenv_nonempty("YAMS_DAEMON_SOCKET").has_value();
+
+        // Fast path: probe the configured socket directly before invoking process-table discovery
+        // (which forks multiple ps/pgrep subprocesses). Only fall back to live-daemon discovery
+        // when the configured socket is not responding.
+        std::string effectiveSocket = configuredSocket;
+        bool preflightUnavailable = false;
+        {
+            CliPerfTraceScope preflightScope("daemon.status.preflight", "ok");
+            if (configuredSocket.empty() ||
+                !daemon::DaemonClient::isDaemonRunning(configuredSocket)) {
+                effectiveSocket =
+                    resolveSocketPathForLiveDaemon(configuredSocket, pidFile_, socketPath_.empty());
+                if (effectiveSocket != configuredSocket && !effectiveSocket.empty()) {
+                    preflightUnavailable = !daemon::DaemonClient::isDaemonRunning(effectiveSocket);
+                    preflightScope.setNote(preflightUnavailable ? "fallback_unavailable"
+                                                                : "fallback_live");
+                } else {
+                    preflightUnavailable = true;
+                    preflightScope.setNote("unavailable");
+                }
+            }
+        }
 
         // Check if daemon is running (prefer socket; fall back to PID).
         // If the socket preflight is flaky but the daemon process is clearly alive,
@@ -2135,14 +2160,6 @@ private:
             }
         };
 
-        bool preflightUnavailable = false;
-        {
-            CliPerfTraceScope preflightScope("daemon.status.preflight", "ok");
-            preflightUnavailable = !daemon::DaemonClient::isDaemonRunning(effectiveSocket);
-            if (preflightUnavailable) {
-                preflightScope.setNote("unavailable");
-            }
-        }
         if (preflightUnavailable) {
             // Try verified PID identity to distinguish "starting" from a recycled PID.
             const pid_t pid = readPidFromFile(pidFile_);
