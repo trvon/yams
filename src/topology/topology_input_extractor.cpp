@@ -1,3 +1,5 @@
+#include <yams/metadata/knowledge_graph_store.h>
+#include <yams/metadata/metadata_repository.h>
 #include <yams/topology/topology_input_extractor.h>
 #include <yams/vector/vector_database.h>
 

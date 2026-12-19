@@ -46,6 +46,7 @@
 #include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/components/TuningSnapshot.h>
 #include <yams/daemon/components/WorkCoordinator.h>
+#include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/daemon/daemon.h>
 #include <yams/daemon/daemon_lifecycle.h>
 #include <yams/daemon/ipc/fsm_metrics_registry.h>
@@ -53,6 +54,7 @@
 #include <yams/daemon/ipc/proto_serializer.h>
 #include <yams/daemon/ipc/request_context.h>
 #include <yams/daemon/ipc/request_context_registry.h>
+#include <yams/daemon/ipc/retrieval_session.h>
 #include <yams/daemon/metric_keys.h>
 #include <yams/daemon/resource/external_plugin_host.h>
 #include <yams/daemon/resource/model_provider.h>

@@ -56,6 +56,7 @@
 #include <yams/memory_sync/memory_sync_service.h>
 #include <yams/memory_sync/writer_auth.h>
 #include <yams/metadata/database.h>
+#include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/migration.h>
 
 namespace fs = std::filesystem;

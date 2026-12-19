@@ -93,6 +93,8 @@
 #include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/components/VectorIndexCoordinator.h>
 #include <yams/daemon/components/VectorSystemManager.h>
+#include <yams/daemon/components/WorkCoordinator.h>
+#include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/daemon/ipc/fsm_metrics_registry.h>
 #include <yams/daemon/ipc/retrieval_session.h>
 #include <yams/daemon/metric_keys.h>
@@ -106,7 +108,9 @@
 #include <yams/daemon/shutdown_budget.h>
 #include <yams/extraction/builtin_text_content_extractor.h>
 #include <yams/extraction/content_extractor.h>
+#include <yams/metadata/knowledge_graph_store.h>
 #include <yams/metadata/metadata_insert_writer.h>
+#include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/migration.h>
 #include <yams/search/search_engine.h>
 #include <yams/storage/corpus_stats.h>
@@ -4695,6 +4699,21 @@ void ServiceManager::startRepairService(std::function<size_t()> activeConnFn) {
 
 void ServiceManager::stopRepairService() {
     repairServiceHost_.stop();
+}
+
+std::size_t ServiceManager::getWorkerThreads() const {
+    return workCoordinator_ ? workCoordinator_->getWorkerCount() : 0;
+}
+
+void ServiceManager::setEmbeddingPhaseTimingSink(std::shared_ptr<EmbeddingPhaseTimingSink> sink) {
+    if (auto svc = embeddingService_.load(std::memory_order_acquire)) {
+        svc->setPhaseTimingSink(std::move(sink));
+    }
+}
+
+std::string ServiceManager::getMetadataDatabasePath() const {
+    auto db = database_.load(std::memory_order_acquire);
+    return db ? db->path() : std::string{};
 }
 
 std::string ServiceManager::getVectorDatabasePath() const {

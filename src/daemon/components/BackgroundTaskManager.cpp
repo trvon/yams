@@ -17,6 +17,7 @@
 #include <yams/daemon/components/TuningSnapshot.h>
 #include <yams/extraction/extraction_util.h>
 #include <yams/metadata/knowledge_graph_store.h>
+#include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/versioning_util.h>
 #include <yams/profiling.h>
 

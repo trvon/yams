@@ -37,6 +37,7 @@
 #include <yams/daemon/components/TuningManager.h>
 #include <yams/daemon/daemon_lifecycle.h>
 #include <yams/daemon/ipc/request_context_registry.h>
+#include <yams/daemon/ipc/retrieval_session.h>
 #include <yams/extraction/extraction_util.h>
 #include <yams/ingest/ingest_helpers.h>
 #include <yams/metadata/metadata_repository.h>

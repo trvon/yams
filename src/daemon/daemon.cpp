@@ -16,6 +16,7 @@
 #include <sys/un.h>
 #endif // For getuid(), geteuid(), getpid()
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_future.hpp>
 #include <yams/compat/thread_stop_compat.h>

@@ -216,6 +216,7 @@ meson.override_dependency('yams_daemon', yams_daemon_dep)
 yams_daemon_client_embedded_lib = static_library('yams_daemon_client_embedded',
   [
     'client/in_process_transport.cpp',
+    'client/cli_daemon_plan.cpp',
   ],
   dependencies: [
     yams_daemon_client_dep,
