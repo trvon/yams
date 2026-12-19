@@ -7044,3 +7044,47 @@ TEST_CASE("MetadataRepository::countDocuments matches filtered queryDocuments",
         CHECK(checkMatchesQuery(chunked) == 2);
     }
 }
+
+TEST_CASE("normalizeStoredPath and getDocumentPathMetadataBatch direct-hit and fallback",
+          "[unit][metadata][path-metadata]") {
+    for (const std::string& sample :
+         {std::string{"/docs/a/b.cpp"}, std::string{"/docs//a/./b.cpp"},
+          std::string{"rel\\dir\\file.h"}, std::string{"r19/swarm/x"}}) {
+        CHECK(normalizeStoredPath(sample) == computePathDerivedValues(sample).normalizedPath);
+    }
+
+    MetadataRepositoryFixture fix;
+    auto doc = makeDocumentWithPath("/docs/alpha.cpp", "path-meta-hash-1");
+    auto idRes = fix.repository_->insertDocumentWithMetadata(doc, {}, nullptr);
+    REQUIRE(idRes.has_value());
+    const int64_t docId = idRes.value();
+
+    std::vector<std::pair<std::string, MetadataValue>> meta = {{"owner", MetadataValue("alice")}};
+    REQUIRE(fix.repository_->recordDocumentPath(doc, docId, meta).has_value());
+
+    const auto storedDoc = fix.repository_->getDocument(docId);
+    REQUIRE(storedDoc.has_value());
+    REQUIRE(storedDoc.value().has_value());
+    const std::string storedPath = storedDoc.value()->filePath;
+    const std::string unnormalizedPath = "/docs//./alpha.cpp";
+
+    auto singleDirect = fix.repository_->getDocumentPathMetadata(storedPath, docId);
+    REQUIRE(singleDirect.has_value());
+    REQUIRE(singleDirect.value().has_value());
+    CHECK(singleDirect.value()->at("owner").asString() == "alice");
+
+    auto singleFallback = fix.repository_->getDocumentPathMetadata(unnormalizedPath, docId);
+    REQUIRE(singleFallback.has_value());
+    REQUIRE(singleFallback.value().has_value());
+    CHECK(singleFallback.value()->at("owner").asString() == "alice");
+
+    auto batch = fix.repository_->getDocumentPathMetadataBatch(
+        {{storedPath, docId}, {unnormalizedPath, docId}, {"/docs/missing.cpp", docId}});
+    REQUIRE(batch.has_value());
+    REQUIRE(batch.value().size() == 3);
+    REQUIRE(batch.value()[0].has_value());
+    CHECK(batch.value()[0]->at("owner").asString() == "alice");
+    REQUIRE(batch.value()[1].has_value());
+    CHECK(batch.value()[1]->at("owner").asString() == "alice");
+    CHECK_FALSE(batch.value()[2].has_value());
+}

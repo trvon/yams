@@ -592,177 +592,401 @@ inline constexpr const char* getPruneCategoryName(PruneCategory cat) {
  */
 inline PruneCategory getPruneCategory(std::string_view filename, std::string_view ext = "",
                                       std::string_view mimeType = "") {
-    std::string extLower, filenameLower;
-
-    // Extract and lowercase extension
-    if (!ext.empty()) {
-        const auto extension = ext.starts_with('.') ? ext.substr(1) : ext;
-        extLower.reserve(extension.size());
-        for (char c : extension)
-            extLower += (c >= 'A' && c <= 'Z') ? (c + 32) : c;
-    } else {
-        auto dotPos = filename.rfind('.');
-        if (dotPos != std::string_view::npos && dotPos < filename.size() - 1) {
-            auto extPart = filename.substr(dotPos + 1);
-            extLower.reserve(extPart.size());
-            for (char c : extPart)
-                extLower += (c >= 'A' && c <= 'Z') ? (c + 32) : c;
-        }
-    }
-
-    // Lowercase filename for pattern matching and normalize slashes
-    filenameLower.reserve(filename.size());
-    for (char c : filename) {
-        char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
-        if (lower == '\\')
-            lower = '/';
-        filenameLower += lower;
-    }
-
-    // === Build Objects ===
-    if (extLower == "o" || extLower == "obj" || extLower == "lo" || extLower == "al" ||
-        extLower == "class" || extLower == "pyc" || extLower == "pyo" || extLower == "rlib" ||
-        extLower == "rmeta" || extLower == "pdb" || extLower == "ilk" || extLower == "exp" ||
-        extLower == "dwo" || extLower == "dwp" || extLower == "d" || // Native build byproducts
-        // Rust
-        extLower == "cmo" || extLower == "cmi" || extLower == "cmx" || extLower == "cma" ||
-        extLower == "cmxa" ||                                              // OCaml
-        extLower == "hi" || extLower == "dyn_hi" || extLower == "dyn_o" || // Haskell
-        extLower == "beam" ||                                              // Erlang
-        extLower == "elc" ||                                               // Emacs Lisp
-        extLower == "fasl" || extLower == "fas") {                         // Common Lisp
-        return PruneCategory::BuildObject;
-    }
-
-    // === Build Libraries ===
-    if (extLower == "a" || extLower == "lib" || extLower == "so" || extLower == "dylib" ||
-        extLower == "dll" || extLower == "pyd" || extLower == "node" || extLower == "la") {
-        return PruneCategory::BuildLibrary;
-    }
-
-    // === Build Executables ===
-    if (extLower == "exe" || extLower == "com" || extLower == "bat" || extLower == "cmd" ||
-        extLower == "app" || extLower == "out") {
-        return PruneCategory::BuildExecutable;
-    }
-    if (filenameLower == "a.out")
-        return PruneCategory::BuildExecutable;
-
-    // === Build Archives ===
-    if (extLower == "jar" || extLower == "war" || extLower == "ear" || extLower == "aar" || // Java
-        extLower == "whl" || extLower == "egg" ||    // Python
-        extLower == "gem" ||                         // Ruby
-        extLower == "nupkg" || extLower == "vsix") { // .NET
-        return PruneCategory::BuildArchive;
-    }
-
-    // === Distribution Packages ===
-    if (extLower == "deb" || extLower == "rpm" || extLower == "apk" || extLower == "ipa" ||
-        extLower == "pkg" || extLower == "msi") {
-        return PruneCategory::Packages;
-    }
-
-    auto has_dir = [&](std::string_view dir) -> bool {
-        if (dir.empty() || filenameLower.size() <= dir.size()) {
-            return false;
-        }
-        const std::string_view view(filenameLower);
-        if (view.starts_with(dir) && view[dir.size()] == '/') {
-            return true;
-        }
-        size_t pos = 0;
-        while ((pos = view.find(dir, pos)) != std::string_view::npos) {
-            const bool leftOk = (pos > 0 && view[pos - 1] == '/');
-            const size_t after = pos + dir.size();
-            const bool rightOk = (after < view.size() && view[after] == '/');
-            if (leftOk && rightOk) {
-                return true;
-            }
-            pos += 1;
-        }
-        return false;
+    auto toLowerAscii = [](char c) constexpr noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
     };
 
-    auto has_dir_prefix = [&](std::string_view prefix) -> bool {
+    // Extract and lowercase extension using a stack buffer on the common fast path.
+    std::string_view rawExt;
+    if (!ext.empty()) {
+        rawExt = ext.starts_with('.') ? ext.substr(1) : ext;
+    } else {
+        const auto dotPos = filename.rfind('.');
+        if (dotPos != std::string_view::npos && dotPos < filename.size() - 1) {
+            rawExt = filename.substr(dotPos + 1);
+        }
+    }
+
+    char extStack[32];
+    std::string extHeap;
+    std::string_view extLower;
+    if (!rawExt.empty()) {
+        char* dst = extStack;
+        if (rawExt.size() > sizeof(extStack)) {
+            extHeap.resize(rawExt.size());
+            dst = extHeap.data();
+        }
+        for (size_t i = 0; i < rawExt.size(); ++i) {
+            dst[i] = toLowerAscii(rawExt[i]);
+        }
+        extLower = std::string_view(dst, rawExt.size());
+    }
+
+    // Fast-path binary artifact extension checks before touching the full filename.
+    // Switched by extension length so common source extensions (.h, .c, .cpp, .hpp, .py, .rs)
+    // reject in a handful of comparisons with zero heap allocation.
+    switch (extLower.size()) {
+        case 1:
+            if (extLower == "o" || extLower == "d")
+                return PruneCategory::BuildObject;
+            if (extLower == "a")
+                return PruneCategory::BuildLibrary;
+            break;
+        case 2:
+            if (extLower == "lo" || extLower == "al" || extLower == "hi")
+                return PruneCategory::BuildObject;
+            if (extLower == "so" || extLower == "la")
+                return PruneCategory::BuildLibrary;
+            break;
+        case 3:
+            if (extLower == "obj" || extLower == "pyc" || extLower == "pyo" || extLower == "pdb" ||
+                extLower == "ilk" || extLower == "exp" || extLower == "dwo" || extLower == "dwp" ||
+                extLower == "cmo" || extLower == "cmi" || extLower == "cmx" || extLower == "cma" ||
+                extLower == "elc" || extLower == "fas")
+                return PruneCategory::BuildObject;
+            if (extLower == "lib" || extLower == "dll" || extLower == "pyd")
+                return PruneCategory::BuildLibrary;
+            if (extLower == "exe" || extLower == "com" || extLower == "bat" || extLower == "cmd" ||
+                extLower == "app" || extLower == "out")
+                return PruneCategory::BuildExecutable;
+            if (extLower == "jar" || extLower == "war" || extLower == "ear" || extLower == "aar" ||
+                extLower == "whl" || extLower == "egg" || extLower == "gem")
+                return PruneCategory::BuildArchive;
+            if (extLower == "deb" || extLower == "rpm" || extLower == "apk" || extLower == "ipa" ||
+                extLower == "pkg" || extLower == "msi")
+                return PruneCategory::Packages;
+            break;
+        case 4:
+            if (extLower == "rlib" || extLower == "cmxa" || extLower == "beam" ||
+                extLower == "fasl")
+                return PruneCategory::BuildObject;
+            if (extLower == "node")
+                return PruneCategory::BuildLibrary;
+            if (extLower == "vsix")
+                return PruneCategory::BuildArchive;
+            break;
+        case 5:
+            if (extLower == "class" || extLower == "rmeta" || extLower == "dyn_o")
+                return PruneCategory::BuildObject;
+            if (extLower == "dylib")
+                return PruneCategory::BuildLibrary;
+            if (extLower == "nupkg")
+                return PruneCategory::BuildArchive;
+            break;
+        case 6:
+            if (extLower == "dyn_hi")
+                return PruneCategory::BuildObject;
+            break;
+        default:
+            break;
+    }
+
+    // Lowercase filename and normalize backslashes in one stack-buffered pass.
+    char pathStack[512];
+    std::string pathHeap;
+    char* pathDst = pathStack;
+    if (filename.size() > sizeof(pathStack)) {
+        pathHeap.resize(filename.size());
+        pathDst = pathHeap.data();
+    }
+    bool hasSlash = false;
+    size_t lastSlash = std::string_view::npos;
+    for (size_t i = 0; i < filename.size(); ++i) {
+        char c = toLowerAscii(filename[i]);
+        if (c == '\\')
+            c = '/';
+        if (c == '/') {
+            hasSlash = true;
+            lastSlash = i;
+        }
+        pathDst[i] = c;
+    }
+    const std::string_view fnLower(pathDst, filename.size());
+
+    if (fnLower == "a.out")
+        return PruneCategory::BuildExecutable;
+
+    // Single-pass directory segment scan (completely skipped for slashless leaf names).
+    // Bit flags preserve exact original category precedence without rescanning the path.
+    constexpr uint32_t kDirGit = 1u << 0;
+    constexpr uint32_t kDirCache = 1u << 1;
+    constexpr uint32_t kDirCoverage = 1u << 2;
+    constexpr uint32_t kDirIdeProject = 1u << 3;
+    constexpr uint32_t kDirIdeVSCode = 1u << 4;
+    constexpr uint32_t kDirIdeIntelliJ = 1u << 5;
+    constexpr uint32_t kDirIdeEclipse = 1u << 6;
+    constexpr uint32_t kDirNodeModules = 1u << 7;
+    constexpr uint32_t kDirPythonCache = 1u << 8;
+    constexpr uint32_t kDirMavenRepo = 1u << 9;
+    constexpr uint32_t kDirGradleCache = 1u << 10;
+    constexpr uint32_t kDirTerraform = 1u << 11;
+    constexpr uint32_t kDirComposerVendor = 1u << 12;
+    constexpr uint32_t kDirGoCache = 1u << 13;
+    constexpr uint32_t kDirGemCache = 1u << 14;
+    constexpr uint32_t kDirNuGetCache = 1u << 15;
+    constexpr uint32_t kDirCMake = 1u << 16;
+    constexpr uint32_t kDirMeson = 1u << 17;
+    constexpr uint32_t kDirFlutter = 1u << 18;
+
+    uint32_t dirFlags = 0;
+    if (hasSlash) {
+        bool hasArchDir = false;
+        bool hasCfgDir = false;
+        bool hasVendorDir = false;
+        bool hasComposerSeg = false;
+
+        std::string_view prevLower;
+        std::string_view prevRaw;
+        size_t prevStart = 0;
+        bool hasPrev = false;
+
         size_t start = 0;
-        while (start < filenameLower.size()) {
-            size_t end = filenameLower.find('/', start);
-            if (end == std::string::npos)
-                break; // Never match the final filename leaf as a directory prefix.
-            auto segment = std::string_view(filenameLower).substr(start, end - start);
-            if (segment.rfind(prefix, 0) == 0)
-                return true;
+        while (start < fnLower.size()) {
+            const size_t end = fnLower.find('/', start);
+            const bool isDir = (end != std::string_view::npos);
+            const size_t segLen = isDir ? (end - start) : (fnLower.size() - start);
+            const std::string_view segLower = fnLower.substr(start, segLen);
+            const std::string_view segRaw = filename.substr(start, segLen);
+            const bool precededByRawSlash = (start > 0 && filename[start - 1] == '/');
+            const bool followedByRawSlash = (isDir && filename[end] == '/');
+
+            if (precededByRawSlash && segRaw.starts_with("composer.")) {
+                hasComposerSeg = true;
+            }
+
+            if (hasPrev && prevLower == ".git") {
+                if (isDir) {
+                    if (segLower == "objects" || segLower == "logs" || segLower == "refs" ||
+                        segLower == "hooks" || segLower == "info" || segLower == "branches") {
+                        dirFlags |= kDirGit;
+                    }
+                }
+                if (segLower.starts_with("shallow") || segLower.starts_with("commit-graph")) {
+                    dirFlags |= kDirGit;
+                }
+            }
+
+            if (isDir && !segLower.empty()) {
+                // Build output directories (highest directory precedence -> early return).
+                switch (segLower[0]) {
+                    case '.':
+                        if (segLower == ".build" || segLower == ".stack-work" ||
+                            segLower == ".next" || segLower == ".nuxt" ||
+                            segLower == ".svelte-kit" || segLower == ".parcel-cache" ||
+                            segLower == ".turbo" || segLower == ".vite" || segLower == ".angular" ||
+                            segLower == ".webpack") {
+                            return PruneCategory::BuildObject;
+                        }
+                        if (segLower == ".cache") {
+                            dirFlags |= kDirCache;
+                        } else if (segLower == ".nyc_output") {
+                            dirFlags |= kDirCoverage;
+                        } else if (segLower == ".vs") {
+                            dirFlags |= kDirIdeProject;
+                        } else if (segLower == ".pnpm-store" || segLower == ".npm") {
+                            dirFlags |= kDirNodeModules;
+                        } else if (segLower == ".pytest_cache" || segLower == ".mypy_cache" ||
+                                   segLower == ".ruff_cache" || segLower == ".tox" ||
+                                   segLower == ".nox" || segLower == ".hypothesis" ||
+                                   segLower == ".pyre" || segLower == ".pytype" ||
+                                   segLower == ".venv" || segLower == ".eggs" ||
+                                   segLower == ".ipynb_checkpoints") {
+                            dirFlags |= kDirPythonCache;
+                        } else if (segLower == ".gradle") {
+                            dirFlags |= kDirGradleCache;
+                        } else if (segLower == ".terraform") {
+                            dirFlags |= kDirTerraform;
+                        }
+                        if (followedByRawSlash && (start == 0 || precededByRawSlash)) {
+                            if (segRaw == ".vscode")
+                                dirFlags |= kDirIdeVSCode;
+                            else if (segRaw == ".idea")
+                                dirFlags |= kDirIdeIntelliJ;
+                            else if (segRaw == ".metadata" || segRaw == ".settings")
+                                dirFlags |= kDirIdeEclipse;
+                            else if (segRaw == ".bundle")
+                                dirFlags |= kDirGemCache;
+                            else if (segRaw == ".dart_tool")
+                                dirFlags |= kDirFlutter;
+                        }
+                        break;
+                    case '_':
+                        if (segLower == "_build") {
+                            return PruneCategory::BuildObject;
+                        }
+                        if (followedByRawSlash && (start == 0 || precededByRawSlash) &&
+                            segRaw == "__pycache__") {
+                            dirFlags |= kDirPythonCache;
+                        }
+                        break;
+                    case 'a':
+                        if (segLower == "artifacts") {
+                            return PruneCategory::BuildObject;
+                        }
+                        if (segLower == "arm64") {
+                            hasArchDir = true;
+                        }
+                        break;
+                    case 'b':
+                        if (segLower == "build" || segLower == "builddir" || segLower == "bin" ||
+                            segLower == "buck-out" || segLower == "bazel-bin" ||
+                            segLower == "bazel-out" || segLower == "bazel-testlogs" ||
+                            segLower == "blib" || segLower.starts_with("build-") ||
+                            segLower.starts_with("builddir-") || segLower.starts_with("bazel-")) {
+                            return PruneCategory::BuildObject;
+                        }
+                        break;
+                    case 'c':
+                        if (segLower.starts_with("cmake-build-")) {
+                            return PruneCategory::BuildObject;
+                        }
+                        if (segLower == "ccache") {
+                            dirFlags |= kDirCache;
+                        } else if (segLower == "cmakefiles") {
+                            dirFlags |= kDirCMake;
+                        } else if (hasPrev && prevLower == ".yarn" && segLower == "cache") {
+                            dirFlags |= kDirNodeModules;
+                        }
+                        break;
+                    case 'd':
+                        if (segLower == "dist" || segLower == "deriveddata") {
+                            return PruneCategory::BuildObject;
+                        }
+                        if (segLower == "debug") {
+                            hasCfgDir = true;
+                        }
+                        break;
+                    case 'g':
+                        if (precededByRawSlash && followedByRawSlash && segRaw == "go-build") {
+                            dirFlags |= kDirGoCache;
+                        }
+                        break;
+                    case 'h':
+                        if (segLower == "htmlcov") {
+                            dirFlags |= kDirCoverage;
+                        }
+                        break;
+                    case 'm':
+                        if (segLower == "minsizerel") {
+                            hasCfgDir = true;
+                        } else if (segLower == "meson-private" || segLower == "meson-logs" ||
+                                   segLower == "meson-info") {
+                            dirFlags |= kDirMeson;
+                        } else if (hasPrev && prevStart > 0 && filename[prevStart - 1] == '/' &&
+                                   followedByRawSlash && prevRaw == "pkg" && segRaw == "mod") {
+                            dirFlags |= kDirGoCache;
+                        }
+                        break;
+                    case 'n':
+                        if (followedByRawSlash && (start == 0 || precededByRawSlash) &&
+                            segRaw == "node_modules") {
+                            dirFlags |= kDirNodeModules;
+                        }
+                        break;
+                    case 'o':
+                        if (segLower == "out" || segLower == "obj") {
+                            return PruneCategory::BuildObject;
+                        }
+                        break;
+                    case 'p':
+                        if (segLower == "pods") {
+                            dirFlags |= kDirNodeModules;
+                        } else if (hasPrev && followedByRawSlash &&
+                                   (prevStart == 0 || filename[prevStart - 1] == '/') &&
+                                   prevRaw == ".nuget" && segRaw == "packages") {
+                            dirFlags |= kDirNuGetCache;
+                        }
+                        break;
+                    case 'r':
+                        if (segLower == "release" || segLower == "relwithdebinfo") {
+                            hasCfgDir = true;
+                        } else if (hasPrev && prevStart > 0 && filename[prevStart - 1] == '/' &&
+                                   followedByRawSlash && prevRaw == ".m2" &&
+                                   segRaw == "repository") {
+                            dirFlags |= kDirMavenRepo;
+                        }
+                        break;
+                    case 's':
+                        if (segLower == "storybook-static") {
+                            return PruneCategory::BuildObject;
+                        }
+                        if (segLower == "sccache") {
+                            dirFlags |= kDirCache;
+                        }
+                        break;
+                    case 't':
+                        if (segLower == "target") {
+                            return PruneCategory::BuildObject;
+                        }
+                        break;
+                    case 'u':
+                        if (hasPrev && prevLower == ".yarn" && segLower == "unplugged") {
+                            dirFlags |= kDirNodeModules;
+                        }
+                        break;
+                    case 'v':
+                        if (segLower == "venv") {
+                            dirFlags |= kDirPythonCache;
+                        }
+                        if (precededByRawSlash && followedByRawSlash && segRaw == "vendor") {
+                            hasVendorDir = true;
+                        }
+                        break;
+                    case 'x':
+                        if (segLower == "x64" || segLower == "x86") {
+                            hasArchDir = true;
+                        }
+                        break;
+                    default:
+                        break;
+                }
+
+                if (segLower.ends_with(".egg-info") || segLower.ends_with(".dist-info")) {
+                    dirFlags |= kDirPythonCache;
+                }
+            }
+
+            if (!isDir)
+                break;
+            prevLower = segLower;
+            prevRaw = segRaw;
+            prevStart = start;
+            hasPrev = true;
             start = end + 1;
         }
-        return false;
-    };
 
-    auto has_suffix = [&](std::string_view suffix) -> bool {
-        return filenameLower.size() >= suffix.size() &&
-               filenameLower.compare(filenameLower.size() - suffix.size(), suffix.size(), suffix) ==
-                   0;
-    };
+        if (hasArchDir && hasCfgDir) {
+            return PruneCategory::BuildObject;
+        }
+        if (hasVendorDir && hasComposerSeg) {
+            dirFlags |= kDirComposerVendor;
+        }
 
-    // === Build Output Directories (language/tool agnostic) ===
-    if (has_dir("build") || has_dir("builddir") || has_dir("_build") || has_dir("out") ||
-        has_dir("dist") || has_dir("bin") || has_dir("obj") || has_dir("artifacts") ||
-        has_dir("storybook-static") || has_dir(".build") || has_dir("deriveddata") ||
-        has_dir("buck-out") || has_dir("bazel-bin") || has_dir("bazel-out") ||
-        has_dir("bazel-testlogs") || has_dir(".stack-work")) {
-        return PruneCategory::BuildObject;
-    }
-    // Visual Studio commonly emits binaries outside bin/obj, under an
-    // architecture/configuration pair such as x64/Release.
-    if ((has_dir("x64") || has_dir("x86") || has_dir("arm64")) &&
-        (has_dir("debug") || has_dir("release") || has_dir("relwithdebinfo") ||
-         has_dir("minsizerel"))) {
-        return PruneCategory::BuildObject;
-    }
-    if (has_dir_prefix("build-") || has_dir_prefix("builddir-") || has_dir_prefix("cmake-build-") ||
-        has_dir_prefix("bazel-")) {
-        return PruneCategory::BuildObject;
-    }
-    if (has_dir(".next") || has_dir(".nuxt") || has_dir(".svelte-kit") ||
-        has_dir(".parcel-cache") || has_dir(".turbo") || has_dir(".vite") || has_dir(".angular") ||
-        has_dir(".webpack")) {
-        return PruneCategory::BuildObject;
-    }
-    if (has_dir("target")) {
-        return PruneCategory::BuildObject;
-    }
-    if (has_dir("blib")) {
-        return PruneCategory::BuildObject;
+        // Exact top-level .git/* files
+        if (fnLower.starts_with(".git/") &&
+            (fnLower == ".git/index" || fnLower == ".git/packed-refs" || fnLower == ".git/head" ||
+             fnLower == ".git/config" || fnLower == ".git/description" ||
+             fnLower == ".git/fetch_head" || fnLower == ".git/orig_head" ||
+             fnLower == ".git/commit_editmsg")) {
+            dirFlags |= kDirGit;
+        }
     }
 
     // === Git Artifacts ===
-    // Match .git/objects/*, .git/logs/*, .git/refs/*, .git/hooks/*, etc.
-    if (filenameLower.find(".git/objects/") != std::string::npos ||
-        filenameLower.find(".git/logs/") != std::string::npos ||
-        filenameLower.find(".git/refs/") != std::string::npos ||
-        filenameLower.find(".git/hooks/") != std::string::npos ||
-        filenameLower.find(".git/info/") != std::string::npos ||
-        filenameLower.find(".git/branches/") != std::string::npos ||
-        filenameLower == ".git/index" || filenameLower == ".git/packed-refs" ||
-        filenameLower == ".git/head" || filenameLower == ".git/config" ||
-        filenameLower == ".git/description" || filenameLower == ".git/fetch_head" ||
-        filenameLower == ".git/orig_head" || filenameLower == ".git/commit_editmsg" ||
-        filenameLower.find(".git/shallow") != std::string::npos ||
-        filenameLower.find(".git/commit-graph") != std::string::npos) {
+    if (dirFlags & kDirGit) {
         return PruneCategory::GitArtifacts;
     }
 
     // === Logs ===
     if (extLower == "log" || extLower == "tlog")
         return PruneCategory::Logs;
-    if (filenameLower == "meson-log.txt" || filenameLower == "lasttest.log" ||
-        filenameLower == "build.log" || filenameLower.find("npm-debug.log") == 0 ||
-        filenameLower.find("yarn-error.log") == 0) {
+    if (fnLower == "meson-log.txt" || fnLower == "lasttest.log" || fnLower == "build.log" ||
+        fnLower.starts_with("npm-debug.log") || fnLower.starts_with("yarn-error.log")) {
         return PruneCategory::Logs;
     }
 
     // === Cache ===
-    if (extLower == "pch" || extLower == "gch" || extLower == "ipch" || has_dir(".cache") ||
-        has_dir("ccache") || has_dir("sccache")) {
+    if (extLower == "pch" || extLower == "gch" || extLower == "ipch" || (dirFlags & kDirCache)) {
         return PruneCategory::Cache;
     }
 
@@ -771,9 +995,9 @@ inline PruneCategory getPruneCategory(std::string_view filename, std::string_vie
         extLower == "cache" || extLower == "swp" || extLower == "swo") {
         return PruneCategory::Temp;
     }
-    if (!filenameLower.empty() && filenameLower.back() == '~')
+    if (!fnLower.empty() && fnLower.back() == '~')
         return PruneCategory::Temp;
-    if (filenameLower == "core" || filenameLower.find("core.") == 0)
+    if (fnLower == "core" || fnLower.starts_with("core."))
         return PruneCategory::Temp;
 
     // === Coverage ===
@@ -781,13 +1005,14 @@ inline PruneCategory getPruneCategory(std::string_view filename, std::string_vie
         extLower == "profraw") {
         return PruneCategory::Coverage;
     }
-    if (filenameLower == ".coverage")
+    if (fnLower == ".coverage")
         return PruneCategory::Coverage;
-    if (filenameLower == "lcov.info" || has_suffix("/lcov.info") ||
-        filenameLower == ".coverprofile" || has_suffix("/.coverprofile") ||
-        filenameLower == "coverage-final.json" || has_suffix("/coverage-final.json") ||
-        has_dir(".nyc_output") || has_dir("htmlcov")) {
-        return PruneCategory::Coverage;
+    {
+        const std::string_view leafLower = hasSlash ? fnLower.substr(lastSlash + 1) : fnLower;
+        if (leafLower == "lcov.info" || leafLower == ".coverprofile" ||
+            leafLower == "coverage-final.json" || (dirFlags & kDirCoverage)) {
+            return PruneCategory::Coverage;
+        }
     }
 
     // === IDE ===
@@ -795,213 +1020,78 @@ inline PruneCategory getPruneCategory(std::string_view filename, std::string_vie
         extLower == "idb" || extLower == "ipdb") {
         return PruneCategory::IdeProject;
     }
-    if (filenameLower == ".ds_store" || filenameLower == "thumbs.db" ||
-        filenameLower == ".project" || filenameLower == ".cproject") {
+    if (fnLower == ".ds_store" || fnLower == "thumbs.db" || fnLower == ".project" ||
+        fnLower == ".cproject" || (dirFlags & kDirIdeProject)) {
         return PruneCategory::IdeProject;
     }
-    if (has_dir(".vs")) {
-        return PruneCategory::IdeProject;
-    }
-
-    // === IDE Specific (directory-based detection via path) ===
-    // Check if path contains these directory names
-    if (filename.find("/.vscode/") != std::string_view::npos || filename.find(".vscode/") == 0) {
+    if (dirFlags & kDirIdeVSCode)
         return PruneCategory::IdeVSCode;
-    }
-    if (filename.find("/.idea/") != std::string_view::npos || filename.find(".idea/") == 0) {
+    if (dirFlags & kDirIdeIntelliJ)
         return PruneCategory::IdeIntelliJ;
-    }
-    if (filename.find("/.metadata/") != std::string_view::npos ||
-        filename.find(".metadata/") == 0 ||
-        filename.find("/.settings/") != std::string_view::npos ||
-        filename.find(".settings/") == 0) {
+    if (dirFlags & kDirIdeEclipse)
         return PruneCategory::IdeEclipse;
-    }
 
     // === Package Manager Dependencies and Caches ===
-    // Node.js
-    if (filename.find("/node_modules/") != std::string_view::npos ||
-        filename.find("node_modules/") == 0) {
+    if (dirFlags & kDirNodeModules)
         return PruneCategory::PackageNodeModules;
-    }
-    if (has_dir("pods")) {
-        return PruneCategory::PackageNodeModules;
-    }
-    if (filenameLower.find("/.pnpm-store/") != std::string::npos ||
-        filenameLower.rfind(".pnpm-store/", 0) == 0 ||
-        filenameLower.find("/.npm/") != std::string::npos || filenameLower.rfind(".npm/", 0) == 0 ||
-        filenameLower.find("/.yarn/cache/") != std::string::npos ||
-        filenameLower.rfind(".yarn/cache/", 0) == 0 ||
-        filenameLower.find("/.yarn/unplugged/") != std::string::npos ||
-        filenameLower.rfind(".yarn/unplugged/", 0) == 0) {
-        return PruneCategory::PackageNodeModules;
-    }
-
-    // Python
-    if (filename.find("/__pycache__/") != std::string_view::npos ||
-        filename.find("__pycache__/") == 0) {
+    if (dirFlags & kDirPythonCache)
         return PruneCategory::PackagePythonCache;
-    }
-    if (filenameLower.find("/.pytest_cache/") != std::string::npos ||
-        filenameLower.rfind(".pytest_cache/", 0) == 0 ||
-        filenameLower.find("/.mypy_cache/") != std::string::npos ||
-        filenameLower.rfind(".mypy_cache/", 0) == 0 ||
-        filenameLower.find("/.ruff_cache/") != std::string::npos ||
-        filenameLower.rfind(".ruff_cache/", 0) == 0 ||
-        filenameLower.find("/.tox/") != std::string::npos || filenameLower.rfind(".tox/", 0) == 0 ||
-        filenameLower.find("/.nox/") != std::string::npos || filenameLower.rfind(".nox/", 0) == 0 ||
-        filenameLower.find("/.hypothesis/") != std::string::npos ||
-        filenameLower.rfind(".hypothesis/", 0) == 0 ||
-        filenameLower.find("/.pyre/") != std::string::npos ||
-        filenameLower.rfind(".pyre/", 0) == 0 ||
-        filenameLower.find("/.pytype/") != std::string::npos ||
-        filenameLower.rfind(".pytype/", 0) == 0 ||
-        filenameLower.find("/.venv/") != std::string::npos ||
-        filenameLower.rfind(".venv/", 0) == 0 ||
-        filenameLower.find("/venv/") != std::string::npos || filenameLower.rfind("venv/", 0) == 0 ||
-        filenameLower.find("/.eggs/") != std::string::npos ||
-        filenameLower.rfind(".eggs/", 0) == 0 ||
-        filenameLower.find(".egg-info/") != std::string::npos ||
-        filenameLower.find("/.ipynb_checkpoints/") != std::string::npos ||
-        filenameLower.rfind(".ipynb_checkpoints/", 0) == 0 ||
-        filenameLower.find(".dist-info/") != std::string::npos) {
-        return PruneCategory::PackagePythonCache;
-    }
-    if (extLower == "pyc" || extLower == "pyo") {
-        return PruneCategory::PackagePythonCache;
-    }
-
-    // Rust Cargo
-    if ((filename.find("/target/debug/") != std::string_view::npos ||
-         filename.find("/target/release/") != std::string_view::npos ||
-         filename.find("target/debug/") == 0 || filename.find("target/release/") == 0) &&
-        filename.find("/src/") == std::string_view::npos) {
-        return PruneCategory::PackageCargoTarget;
-    }
-
-    // Maven
-    if (filename.find("/.m2/repository/") != std::string_view::npos) {
+    if (dirFlags & kDirMavenRepo)
         return PruneCategory::PackageMavenRepo;
-    }
-
-    // Gradle
-    if (filename.find("/.gradle/caches/") != std::string_view::npos ||
-        filename.find(".gradle/caches/") == 0 ||
-        filenameLower.find("/.gradle/") != std::string::npos ||
-        filenameLower.rfind(".gradle/", 0) == 0) {
+    if (dirFlags & kDirGradleCache)
         return PruneCategory::PackageGradleCache;
-    }
-    if (has_dir(".terraform")) {
+    if (dirFlags & kDirTerraform)
         return PruneCategory::PackageGoCache;
-    }
-
-    // PHP Composer
-    if (filename.find("/vendor/") != std::string_view::npos &&
-        filename.find("/composer.") != std::string_view::npos) {
+    if (dirFlags & kDirComposerVendor)
         return PruneCategory::PackageComposerVendor;
-    }
-
-    // Go cache
-    if (filename.find("/go-build/") != std::string_view::npos ||
-        filename.find("/pkg/mod/") != std::string_view::npos) {
+    if (dirFlags & kDirGoCache)
         return PruneCategory::PackageGoCache;
-    }
-
-    // Ruby gems
-    if (filename.find("/.bundle/") != std::string_view::npos || filename.find(".bundle/") == 0 ||
-        (filename.find("/gems/") != std::string_view::npos && extLower == "gem")) {
+    if (dirFlags & kDirGemCache)
         return PruneCategory::PackageGemCache;
-    }
-
-    // NuGet
-    if (filename.find("/.nuget/packages/") != std::string_view::npos ||
-        filename.find(".nuget/packages/") == 0) {
+    if (dirFlags & kDirNuGetCache)
         return PruneCategory::PackageNuGetCache;
-    }
 
     // === Build System Patterns ===
-    // CMake
-    if (filenameLower == "cmakecache.txt" || filenameLower == "cmake_install.cmake" ||
-        filenameLower == "compile_commands.json" || filenameLower == "ctesttestfile.cmake" ||
-        filenameLower == "install_manifest.txt" || filenameLower == "cmakeuserpresets.json") {
+    if ((dirFlags & kDirCMake) || fnLower == "cmakecache.txt" || fnLower == "cmake_install.cmake" ||
+        fnLower == "compile_commands.json" || fnLower == "ctesttestfile.cmake" ||
+        fnLower == "install_manifest.txt" || fnLower == "cmakeuserpresets.json") {
         return PruneCategory::SystemCMake;
     }
-    if (has_dir("cmakefiles")) {
-        return PruneCategory::SystemCMake;
-    }
-
-    // Ninja
-    if (filenameLower == "build.ninja" || filenameLower == "rules.ninja" ||
-        filenameLower == ".ninja_deps" || filenameLower == ".ninja_log") {
+    if (fnLower == "build.ninja" || fnLower == "rules.ninja" || fnLower == ".ninja_deps" ||
+        fnLower == ".ninja_log") {
         return PruneCategory::SystemNinja;
     }
-
-    // Meson
-    if (filenameLower.find("intro-") == 0 || filenameLower == "coredata.dat" ||
-        filenameLower == "coredata.dat.prev") {
+    if ((dirFlags & kDirMeson) || fnLower.starts_with("intro-") || fnLower == "coredata.dat" ||
+        fnLower == "coredata.dat.prev") {
         return PruneCategory::SystemMeson;
     }
-    if (extLower == "dat" &&
-        (filenameLower == "coredata.dat" || filenameLower == "coredata.dat.prev")) {
-        return PruneCategory::SystemMeson;
-    }
-    if (has_dir("meson-private") || has_dir("meson-logs") || has_dir("meson-info")) {
-        return PruneCategory::SystemMeson;
-    }
-
-    // Make
-    if (filenameLower == "makefile")
+    if (fnLower == "makefile")
         return PruneCategory::SystemMake;
-
-    // Gradle
-    if (filenameLower == ".gradletasknamecache")
+    if (fnLower == ".gradletasknamecache")
         return PruneCategory::SystemGradle;
-
-    // Cargo
-    if (filenameLower == "cargo.lock")
+    if (fnLower == "cargo.lock")
         return PruneCategory::SystemCargo;
-
-    // Go
-    if (filenameLower == "go.work.sum")
+    if (fnLower == "go.work.sum")
         return PruneCategory::SystemGo;
-
-    // Flutter
-    if (filenameLower == ".flutter-plugins" || filenameLower == ".flutter-plugins-dependencies" ||
-        filenameLower == "flutter_export_environment.sh" ||
-        filenameLower == "generated_plugin_registrant.dart" ||
-        filenameLower == ".flutter_tool_state") {
+    if ((dirFlags & kDirFlutter) || fnLower == ".flutter-plugins" ||
+        fnLower == ".flutter-plugins-dependencies" || fnLower == "flutter_export_environment.sh" ||
+        fnLower == "generated_plugin_registrant.dart" || fnLower == ".flutter_tool_state") {
         return PruneCategory::SystemFlutter;
     }
-    if (filename.find("/.dart_tool/") != std::string_view::npos ||
-        filename.find(".dart_tool/") == 0) {
-        return PruneCategory::SystemFlutter;
-    }
-    if ((filename.find("/build/") != std::string_view::npos || filename.find("build/") == 0) &&
-        (filename.find("/flutter/") != std::string_view::npos ||
-         filename.find("/ios/") != std::string_view::npos ||
-         filename.find("/android/") != std::string_view::npos ||
-         filename.find("/macos/") != std::string_view::npos ||
-         filename.find("/linux/") != std::string_view::npos ||
-         filename.find("/windows/") != std::string_view::npos)) {
-        return PruneCategory::SystemFlutter;
-    }
-
-    // Dart
-    if (filenameLower == ".packages" || filenameLower == "pubspec.lock" ||
-        filenameLower == ".dart_tool_version") {
-        return PruneCategory::SystemDart;
-    }
-    if (extLower == "dart.js" || extLower == "dart.js.map" || extLower == "dart.js.deps" ||
+    if (fnLower == ".packages" || fnLower == "pubspec.lock" || fnLower == ".dart_tool_version" ||
+        extLower == "dart.js" || extLower == "dart.js.map" || extLower == "dart.js.deps" ||
         extLower == "dart.js.tar.gz") {
         return PruneCategory::SystemDart;
     }
 
-    if (mimeType == "application/x-msdownload" || mimeType == "application/x-executable" ||
-        mimeType == "application/x-mach-binary" || mimeType == "application/wasm") {
-        return PruneCategory::BuildExecutable;
-    }
-    if (mimeType == "application/x-llvm-bc" || mimeType == "application/vnd.android.dex") {
-        return PruneCategory::BuildObject;
+    if (!mimeType.empty()) {
+        if (mimeType == "application/x-msdownload" || mimeType == "application/x-executable" ||
+            mimeType == "application/x-mach-binary" || mimeType == "application/wasm") {
+            return PruneCategory::BuildExecutable;
+        }
+        if (mimeType == "application/x-llvm-bc" || mimeType == "application/vnd.android.dex") {
+            return PruneCategory::BuildObject;
+        }
     }
 
     return PruneCategory::None;

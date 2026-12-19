@@ -740,14 +740,27 @@ MetadataRepository::getDocumentPathMetadata(const std::string& path, int64_t doc
             "SELECT metadata_json FROM document_path_heads WHERE file_path = ? AND document_id = ? "
             "AND deleted = 0";
         YAMS_TRY_UNWRAP(statement, db.prepareCached(kSql));
-        YAMS_TRY(statement->bindAll(computePathDerivedValues(path).normalizedPath, documentId));
+        // Stored file_path rows are already normalized; probe directly first to avoid
+        // weakly_canonical/realpath syscalls and SHA-256 work on the hot read path.
+        YAMS_TRY(statement->bindAll(path, documentId));
         YAMS_TRY_UNWRAP(row, statement->step());
+        if (!row) {
+            const auto normalized = normalizeStoredPath(path);
+            if (normalized != path) {
+                YAMS_TRY(statement->reset());
+                YAMS_TRY(statement->clearBindings());
+                YAMS_TRY(statement->bindAll(normalized, documentId));
+                YAMS_TRY_UNWRAP(retryRow, statement->step());
+                row = retryRow;
+            }
+        }
         if (!row)
             return std::optional<Metadata>{};
         const auto values = nlohmann::json::parse(statement->getString(0), nullptr, false);
         if (!values.is_object())
             return Error{ErrorCode::InvalidData, "Invalid per-path metadata for " + path};
         Metadata result;
+        result.reserve(values.size());
         for (const auto& [key, value] : values.items()) {
             if (!value.is_string())
                 return Error{ErrorCode::InvalidData, "Invalid per-path metadata value for " + path};
@@ -775,9 +788,20 @@ MetadataRepository::getDocumentPathMetadataBatch(
                 const auto& [path, documentId] = items[i];
                 YAMS_TRY(statement->reset());
                 YAMS_TRY(statement->clearBindings());
-                YAMS_TRY(
-                    statement->bindAll(computePathDerivedValues(path).normalizedPath, documentId));
+                // Fast path: callers such as DocumentService::list pass stored file_path values
+                // that are already normalized, avoiding per-row realpath() syscalls and hashing.
+                YAMS_TRY(statement->bindAll(path, documentId));
                 YAMS_TRY_UNWRAP(row, statement->step());
+                if (!row) {
+                    const auto normalized = normalizeStoredPath(path);
+                    if (normalized != path) {
+                        YAMS_TRY(statement->reset());
+                        YAMS_TRY(statement->clearBindings());
+                        YAMS_TRY(statement->bindAll(normalized, documentId));
+                        YAMS_TRY_UNWRAP(retryRow, statement->step());
+                        row = retryRow;
+                    }
+                }
                 if (!row) {
                     continue;
                 }
@@ -786,6 +810,7 @@ MetadataRepository::getDocumentPathMetadataBatch(
                     return Error{ErrorCode::InvalidData, "Invalid per-path metadata for " + path};
                 }
                 Metadata parsed;
+                parsed.reserve(values.size());
                 for (const auto& [key, value] : values.items()) {
                     if (!value.is_string()) {
                         return Error{ErrorCode::InvalidData,
@@ -820,7 +845,7 @@ Result<void> MetadataRepository::setDocumentPathName(int64_t documentId, const s
                                                      const std::string& fileExtension) {
     if (!hasDocumentPaths_)
         return {};
-    const auto normalized = computePathDerivedValues(path).normalizedPath;
+    const auto normalized = normalizeStoredPath(path);
     auto result = executeQuery<void>([&](Database& db) -> Result<void> {
         auto update = db.prepare("UPDATE document_path_heads SET file_name = ?, file_extension = ? "
                                  "WHERE document_id = ? AND file_path = ? AND deleted = 0");

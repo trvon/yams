@@ -256,6 +256,68 @@ TEST_CASE("Prune category detection", "[core][magic][prune]") {
 
     SECTION("Git artifacts") {
         REQUIRE(getPruneCategory(".git/objects/aa/bb") == PruneCategory::GitArtifacts);
+        REQUIRE(getPruneCategory("/repo/.git/logs/HEAD") == PruneCategory::GitArtifacts);
+        REQUIRE(getPruneCategory("repo\\.git\\refs\\heads\\main") == PruneCategory::GitArtifacts);
+        REQUIRE(getPruneCategory(".git/index") == PruneCategory::GitArtifacts);
+        REQUIRE(getPruneCategory(".git/HEAD") == PruneCategory::GitArtifacts);
+        REQUIRE(getPruneCategory("/repo/.git/shallow") == PruneCategory::GitArtifacts);
+        REQUIRE(getPruneCategory("/repo/.git/commit-graph") == PruneCategory::GitArtifacts);
+    }
+
+    SECTION("Slashless leaf names and normal source files") {
+        REQUIRE(getPruneCategory("search_engine.cpp", "cpp") == PruneCategory::None);
+        REQUIRE(getPruneCategory("ServiceManager.h", "h") == PruneCategory::None);
+        REQUIRE(getPruneCategory("a.out") == PruneCategory::BuildExecutable);
+        REQUIRE(getPruneCategory("Makefile") == PruneCategory::SystemMake);
+        REQUIRE(getPruneCategory("CMakeCache.txt") == PruneCategory::SystemCMake);
+        REQUIRE(getPruneCategory("build.ninja") == PruneCategory::SystemNinja);
+        REQUIRE(getPruneCategory("intro-targets.json") == PruneCategory::SystemMeson);
+        REQUIRE(getPruneCategory("Cargo.lock") == PruneCategory::SystemCargo);
+        REQUIRE(getPruneCategory("go.work.sum") == PruneCategory::SystemGo);
+        REQUIRE(getPruneCategory("pubspec.lock") == PruneCategory::SystemDart);
+        REQUIRE(getPruneCategory("npm-debug.log.1") == PruneCategory::Logs);
+        REQUIRE(getPruneCategory("core.12345") == PruneCategory::Temp);
+        REQUIRE(getPruneCategory("notes.txt~") == PruneCategory::Temp);
+        REQUIRE(getPruneCategory(".DS_Store") == PruneCategory::IdeProject);
+        REQUIRE(getPruneCategory("build") == PruneCategory::None);
+        REQUIRE(getPruneCategory("target") == PruneCategory::None);
+        REQUIRE(getPruneCategory("build-release") == PruneCategory::None);
+    }
+
+    SECTION("All remaining directory, suffix, precedence, and long-path cases") {
+        // VS arch/config pair requires BOTH arch and config directories
+        REQUIRE(getPruneCategory("x64/Release/app.cpp") == PruneCategory::BuildObject);
+        REQUIRE(getPruneCategory("x64/src/app.cpp") == PruneCategory::None);
+        REQUIRE(getPruneCategory("Release/app.cpp") == PruneCategory::None);
+        // Precedence: build dir beats cache/ide/packages
+        REQUIRE(getPruneCategory("build/.cache/foo.txt") == PruneCategory::BuildObject);
+        REQUIRE(getPruneCategory("src/.cache/foo.txt") == PruneCategory::Cache);
+        // Case-sensitive IDE and package manager paths
+        REQUIRE(getPruneCategory("/proj/.vscode/settings.json") == PruneCategory::IdeVSCode);
+        REQUIRE(getPruneCategory(".idea/workspace.xml") == PruneCategory::IdeIntelliJ);
+        REQUIRE(getPruneCategory("/proj/.settings/prefs") == PruneCategory::IdeEclipse);
+        REQUIRE(getPruneCategory("/proj/__pycache__/mod.txt") == PruneCategory::PackagePythonCache);
+        REQUIRE(getPruneCategory("/proj/foo.egg-info/PKG-INFO") ==
+                PruneCategory::PackagePythonCache);
+        REQUIRE(getPruneCategory("/proj/bar.dist-info/METADATA") ==
+                PruneCategory::PackagePythonCache);
+        REQUIRE(getPruneCategory("/home/u/.m2/repository/a/b.xml") ==
+                PruneCategory::PackageMavenRepo);
+        REQUIRE(getPruneCategory("/proj/vendor/composer.json") ==
+                PruneCategory::PackageComposerVendor);
+        REQUIRE(getPruneCategory("/go/pkg/mod/foo/bar.go") == PruneCategory::PackageGoCache);
+        REQUIRE(getPruneCategory(".bundle/config") == PruneCategory::PackageGemCache);
+        REQUIRE(getPruneCategory(".nuget/packages/a/b.xml") == PruneCategory::PackageNuGetCache);
+        REQUIRE(getPruneCategory(".dart_tool/package_config.json") == PruneCategory::SystemFlutter);
+        REQUIRE(getPruneCategory("src/foo/lcov.info") == PruneCategory::Coverage);
+        REQUIRE(getPruneCategory("src/foo/coverage-final.json") == PruneCategory::Coverage);
+        // Very long path (> 512 bytes) exercises heap fallback cleanly
+        std::string longDir = "/workspace";
+        for (int i = 0; i < 60; ++i) {
+            longDir += "/segment_0123456789";
+        }
+        REQUIRE(getPruneCategory(longDir + "/source_file.cpp", "cpp") == PruneCategory::None);
+        REQUIRE(getPruneCategory(longDir + "/.cache/data.txt", "txt") == PruneCategory::Cache);
     }
 }
 
