@@ -4,16 +4,15 @@
 #   portability/path-cstr   sqlite3_open* filename via bare .c_str() (use .string().c_str())
 #   portability/env-read    raw getenv read outside the config boundary
 include/yams/cli/cli_perf_trace.h:103:portability/env-read # reviewed raw environment read
-include/yams/cli/daemon_helpers.h:429:portability/env-read # reviewed raw environment read
-include/yams/cli/daemon_helpers.h:440:portability/env-read # reviewed raw environment read
-include/yams/cli/daemon_helpers.h:450:portability/env-read # reviewed raw environment read
-include/yams/cli/daemon_helpers.h:601:portability/env-read # reviewed raw environment read
-include/yams/cli/daemon_helpers.h:611:portability/env-read # reviewed raw environment read
-include/yams/cli/daemon_helpers.h:613:portability/env-read # reviewed raw environment read
-include/yams/cli/daemon_helpers.h:625:portability/env-read # reviewed raw environment read
-include/yams/cli/daemon_helpers.h:770:portability/env-read # reviewed raw environment read
-include/yams/cli/daemon_helpers.h:973:portability/env-read # reviewed raw environment read
-include/yams/cli/daemon_helpers.h:978:portability/env-read # reviewed raw environment read
+include/yams/cli/daemon_helpers.h:430:portability/env-read # reviewed raw environment read
+include/yams/cli/daemon_helpers.h:441:portability/env-read # reviewed raw environment read
+include/yams/cli/daemon_helpers.h:451:portability/env-read # reviewed raw environment read
+include/yams/cli/daemon_helpers.h:602:portability/env-read # reviewed raw environment read
+include/yams/cli/daemon_helpers.h:612:portability/env-read # reviewed raw environment read
+include/yams/cli/daemon_helpers.h:614:portability/env-read # reviewed raw environment read
+include/yams/cli/daemon_helpers.h:807:portability/env-read # reviewed raw environment read
+include/yams/cli/daemon_helpers.h:1010:portability/env-read # reviewed raw environment read
+include/yams/cli/daemon_helpers.h:1015:portability/env-read # reviewed raw environment read
 include/yams/cli/ui_helpers.hpp:125:portability/env-read # reviewed raw environment read
 include/yams/cli/ui_helpers.hpp:128:portability/env-read # reviewed raw environment read
 include/yams/cli/ui_helpers.hpp:388:portability/env-read # reviewed raw environment read

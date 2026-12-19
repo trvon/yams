@@ -86,3 +86,52 @@ TEST_CASE("Explicit pinned socket bypasses the generic sandbox probe", "[cli][da
     CHECK_FALSE(resolved.allowInProcessFallback);
     CHECK_FALSE(resolved.config.autoStart);
 }
+
+TEST_CASE("Explicit pinned socket also honors YAMS_DAEMON_AUTO_START=0",
+          "[cli][daemon][transport]") {
+    yams::test::ScopedEnvVar socketPath("YAMS_DAEMON_SOCKET_PATH", std::nullopt);
+    yams::test::ScopedEnvVar legacySocket("YAMS_DAEMON_SOCKET",
+                                          std::string("/tmp/yams-pinned-autostart0.sock"));
+    yams::test::ScopedEnvVar disableLegacy("YAMS_CLI_DISABLE_DAEMON_AUTOSTART", std::nullopt);
+    yams::test::ScopedEnvVar autoStart("YAMS_DAEMON_AUTO_START", std::string("0"));
+
+    CHECK(yams::cli::detail::explicit_socket_without_autostart());
+}
+
+#ifndef _WIN32
+#include <cstring>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+TEST_CASE("is_socket_file_present distinguishes socket files from missing and regular files",
+          "[cli][daemon][transport]") {
+    using yams::cli::detail::is_socket_file_present;
+
+    const auto missingPath = std::filesystem::path("/tmp") /
+                             ("yams_probe_missing_" + std::to_string(::getpid()) + ".sock");
+    std::error_code ec;
+    std::filesystem::remove(missingPath, ec);
+    CHECK_FALSE(is_socket_file_present(missingPath));
+
+    const auto sockPath =
+        std::filesystem::path("/tmp") / ("yams_probe_live_" + std::to_string(::getpid()) + ".sock");
+    std::filesystem::remove(sockPath, ec);
+
+    int listenFd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    REQUIRE(listenFd >= 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    const std::string sp = sockPath.string();
+    REQUIRE(sp.size() < sizeof(addr.sun_path));
+    std::memcpy(addr.sun_path, sp.data(), sp.size());
+    REQUIRE(::bind(listenFd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    REQUIRE(::listen(listenFd, 4) == 0);
+
+    CHECK(is_socket_file_present(sockPath));
+
+    ::close(listenFd);
+    std::filesystem::remove(sockPath, ec);
+    CHECK_FALSE(is_socket_file_present(sockPath));
+}
+#endif
