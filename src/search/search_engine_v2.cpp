@@ -9,6 +9,7 @@
 
 #include <spdlog/spdlog.h>
 #include <yams/metadata/metadata_repository.h>
+#include <yams/profiling.h>
 #include <yams/search/simeon_lexical_backend.h>
 #include <yams/vector/embedding_generator.h>
 #include <yams/vector/vector_database.h>
@@ -432,6 +433,7 @@ Result<SearchResponse> executeSearchV2(
 
     // Stage 1A-1: FTS5 BM25 leg
     if (!params.semanticOnly && metadataRepo) {
+        YAMS_ZONE_SCOPED_N("search_v2::fts5");
         const auto t0 = std::chrono::steady_clock::now();
         const bool useNlOrFallback = !isCodeLike;
         std::optional<std::vector<std::int64_t>> ftsDocFilter;
@@ -471,6 +473,7 @@ Result<SearchResponse> executeSearchV2(
     // Stage 1A-2: Simeon in-memory lexical leg (zero neural inference)
     if (!params.semanticOnly && cfg.enableSimeonLexical && simeonLexical &&
         simeonLexical->ready() && metadataRepo) {
+        YAMS_ZONE_SCOPED_N("search_v2::simeon_lexical");
         const auto t0 = std::chrono::steady_clock::now();
         SimeonLexicalBackend::QuerySession session(*simeonLexical, trimmed);
         auto topDecision = session.searchTop(poolLimit);
@@ -525,6 +528,7 @@ Result<SearchResponse> executeSearchV2(
     const bool runVector = cfg.enableVector && vectorDb && embeddingGen &&
                            (activeAlphaPrior < 1.0f || params.semanticOnly);
     if (runVector) {
+        YAMS_ZONE_SCOPED_N("search_v2::vector");
         const auto t0 = std::chrono::steady_clock::now();
         auto embedding = embeddingGen->generateEmbedding(trimmed);
         if (!embedding.empty()) {
@@ -587,9 +591,12 @@ Result<SearchResponse> executeSearchV2(
 
     // Stage 2: Corpus-calibrated + QPP-adaptive convex fusion
     const auto tFuse = std::chrono::steady_clock::now();
-    auto fused =
-        fuseSearchCandidates(ftsCandidates, simeonCandidates, vectorCandidates, intent, profile,
-                             cfg, params, allowedTagHashes ? &*allowedTagHashes : nullptr);
+    auto fused = [&]() {
+        YAMS_ZONE_SCOPED_N("search_v2::fusion");
+        return fuseSearchCandidates(ftsCandidates, simeonCandidates, vectorCandidates, intent,
+                                    profile, cfg, params,
+                                    allowedTagHashes ? &*allowedTagHashes : nullptr);
+    }();
     response.componentTimingMicros["fusion"] =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
                                                               tFuse)
@@ -602,6 +609,7 @@ Result<SearchResponse> executeSearchV2(
         std::clamp(static_cast<double>(config.directoryPriorWeight), 0.0, 1.0);
     if (config.enableDirectoryPrior && dirPriorWeight > 0.0 && params.tags.empty() &&
         !params.pathPredicate && fused.results.size() > 1) {
+        YAMS_ZONE_SCOPED_N("search_v2::directory_prior");
         const auto tDirPrior = std::chrono::steady_clock::now();
         std::shared_ptr<const detail::DirectoryPriorIndex> activePrior = directoryPrior;
         if (!activePrior && metadataRepo) {
@@ -647,6 +655,7 @@ Result<SearchResponse> executeSearchV2(
     bool stage3Applied = false;
     size_t stage3Window = 0;
     if (crossReranker && rerankTopK > 0 && rerankBlend > 0.0f && fused.results.size() > 1) {
+        YAMS_ZONE_SCOPED_N("search_v2::stage3_rerank");
         const size_t window = std::min(rerankTopK, fused.results.size());
         const auto tRerank = std::chrono::steady_clock::now();
         std::vector<std::string> docs;

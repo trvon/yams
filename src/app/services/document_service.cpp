@@ -35,6 +35,7 @@
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/path_utils.h>
 #include <yams/metadata/query_helpers.h>
+#include <yams/profiling.h>
 #include <yams/vector/vector_database.h>
 
 #include <algorithm>
@@ -1900,6 +1901,7 @@ public:
 
     // Store: accept path or (content + name); apply tags/metadata; update repo entry
     Result<StoreDocumentResponse> store(const StoreDocumentRequest& req) override {
+        YAMS_ZONE_SCOPED_N("document_service::store");
         const auto storeTotalStart = std::chrono::steady_clock::now();
         if (!ctx_.store) {
             return Error{ErrorCode::NotInitialized, "Content store not available"};
@@ -2940,6 +2942,7 @@ public:
 
     // Retrieve by hash or name (+ optional outputPath) with optional content and simple graph
     Result<RetrieveDocumentResponse> retrieve(const RetrieveDocumentRequest& req) override {
+        YAMS_ZONE_SCOPED_N("document_service::retrieve");
         if (!ctx_.store) {
             return Error{ErrorCode::NotInitialized, "Content store not available"};
         }
@@ -3555,6 +3558,7 @@ public:
     // List with filters and sorting (minimal parity: pattern, extension, type, tags (presence),
     // recent, sort_by name)
     Result<ListDocumentsResponse> list(const ListDocumentsRequest& req) override {
+        YAMS_ZONE_SCOPED_N("document_service::list");
         if (!ctx_.metadataRepo) {
             return Error{ErrorCode::NotInitialized, "Metadata repository not available"};
         }
