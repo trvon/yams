@@ -121,16 +121,6 @@ std::size_t editDistance(std::string_view a, std::string_view b) {
     return row[b.size()];
 }
 
-void clearCallbacks(CLI::App& app) {
-    app.preparse_callback(std::function<void(std::size_t)>{});
-    app.parse_complete_callback(std::function<void()>{});
-    app.final_callback(std::function<void()>{});
-    for (auto* sub : app.get_subcommands([](const CLI::App*) { return true; })) {
-        if (sub != nullptr)
-            clearCallbacks(*sub);
-    }
-}
-
 class YamsCliFormatter final : public CLI::Formatter {
 public:
     std::string make_usage(const CLI::App* app, std::string name) const override {
@@ -164,24 +154,6 @@ std::string YamsCLI::closestCommandName(std::string_view typed) {
     // Suggest only near misses: one edit for short names, two otherwise.
     const std::size_t limit = typed.size() <= 4 ? 1 : 2;
     return bestDistance <= limit ? best : std::string{};
-}
-
-std::vector<std::string> YamsCLI::unrecognizedArguments(const RunParsePlan& plan,
-                                                        std::string_view subcmd) const {
-    YamsCLI probe(executor_);
-    probe.skipGlobalTeardown_ = true;
-    // The probe collects what no command recognises instead of throwing, so the caller can
-    // name the argument and suggest a command. Set before the commands are created: they
-    // inherit it.
-    probe.app_->allow_extras();
-    probe.registerCommandsForRun(subcmd);
-    clearCallbacks(*probe.app_);
-    try {
-        probe.parseRunPlan(plan);
-    } catch (const CLI::ParseError&) {
-        return {}; // the real parse reports it
-    }
-    return probe.app_->remaining(true);
 }
 
 int YamsCLI::reportUnrecognizedArguments(const std::vector<std::string>& extra,
@@ -870,54 +842,77 @@ int YamsCLI::run(int argc, char* argv[]) {
             }
             return 2;
         }
-        // CLI11 runs command callbacks during parse, so check a callback-free
-        // parse first: `daemon stop --nope` must fail before it stops anything.
-        if (const auto extra = unrecognizedArguments(parsePlan, routedSubcmd); !extra.empty()) {
-            return reportUnrecognizedArguments(extra, routedSubcmd);
-        }
-
+        // Enable extras collection before registering commands so every subcommand
+        // inherits it, then reject leftovers and multiple top-level subcommands in
+        // parse_complete_callback() before CLI11 invokes any subcommand callback
+        // (e.g., `daemon stop --nope` must fail before stopping the daemon).
+        struct UnrecognizedArgsAbort {
+            std::vector<std::string> extra;
+        };
+        struct MultiSubcommandAbort {
+            std::vector<std::string> active;
+        };
+        app_->allow_extras();
         registerCommandsForRun(routedSubcmd);
-        parseRunPlan(parsePlan);
-
-        // Backstop for anything the validation parse could not see.
-        if (const auto extra = app_->remaining(true); !extra.empty()) {
-            return reportUnrecognizedArguments(extra, routedSubcmd);
-        }
-
-        // Disallow multiple top-level subcommands (e.g., "yams search graph"),
-        // which can accidentally treat query terms as commands.
-        {
+        app_->parse_complete_callback([this]() {
+            if (auto extra = app_->remaining(true); !extra.empty()) {
+                throw UnrecognizedArgsAbort{std::move(extra)};
+            }
             std::vector<std::string> active;
             for (const auto* sub : app_->get_subcommands()) {
                 if (sub && sub->count() > 0) {
                     active.push_back(sub->get_name());
                 }
             }
-            // Global options alone (`yams --json`) run nothing; that is a usage error.
-            if (active.empty() && pendingCommand_ == nullptr) {
-                std::cerr << app_->help();
-                return 2;
-            }
             if (active.size() > 1) {
-                std::cerr << "error: several subcommands given: ";
-                for (size_t i = 0; i < active.size(); ++i) {
-                    if (i)
-                        std::cerr << ", ";
-                    std::cerr << active[i];
-                }
-                std::cerr << "\n";
-                auto isSearch = std::find(active.begin(), active.end(), "search") != active.end();
-                if (isSearch) {
-                    for (const auto& name : active) {
-                        if (name != "search") {
-                            std::cerr << "hint: if '" << name
-                                      << "' is your search term, use --query (e.g., "
-                                         "`yams search --query "
-                                      << name << "`).\n";
-                            break;
-                        }
+                throw MultiSubcommandAbort{std::move(active)};
+            }
+        });
+
+        try {
+            parseRunPlan(parsePlan);
+        } catch (const UnrecognizedArgsAbort& abort) {
+            return reportUnrecognizedArguments(abort.extra, routedSubcmd);
+        } catch (const MultiSubcommandAbort& abort) {
+            std::cerr << "error: several subcommands given: ";
+            for (size_t i = 0; i < abort.active.size(); ++i) {
+                if (i)
+                    std::cerr << ", ";
+                std::cerr << abort.active[i];
+            }
+            std::cerr << "\n";
+            auto isSearch =
+                std::find(abort.active.begin(), abort.active.end(), "search") != abort.active.end();
+            if (isSearch) {
+                for (const auto& name : abort.active) {
+                    if (name != "search") {
+                        std::cerr << "hint: if '" << name
+                                  << "' is your search term, use --query (e.g., "
+                                     "`yams search --query "
+                                  << name << "`).\n";
+                        break;
                     }
                 }
+            }
+            return 2;
+        }
+
+        // Backstop for anything parse_complete_callback did not see.
+        if (const auto extra = app_->remaining(true); !extra.empty()) {
+            return reportUnrecognizedArguments(extra, routedSubcmd);
+        }
+
+        // Global options alone (`yams --json`) run nothing; that is a usage error.
+        {
+            bool anyActive = false;
+            for (const auto* sub : app_->get_subcommands()) {
+                if (sub && sub->count() > 0) {
+                    anyActive = true;
+                    break;
+                }
+            }
+            if (!anyActive && pendingCommand_ == nullptr) {
+                std::cerr << app_->help();
                 return 2;
             }
         }
