@@ -1,5 +1,6 @@
 #include <yams/cli/tune_runner.h>
 
+#include <yams/app/services/services.hpp>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
 #include <yams/config/config_helpers.h>

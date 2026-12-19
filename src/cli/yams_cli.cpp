@@ -5,6 +5,7 @@
 #include <map>
 #include <set>
 #include <yams/api/content_store_builder.h>
+#include <yams/app/services/services.hpp>
 #include <yams/cli/cli_perf_trace.h>
 #include <yams/cli/command_catalog.h>
 #include <yams/cli/command_registry.h>
@@ -24,6 +25,7 @@
 #include <yams/daemon/daemon.h>
 #include <yams/daemon/resource/abi_model_provider_adapter.h>
 #include <yams/daemon/resource/abi_plugin_loader.h>
+#include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
 #include <yams/metadata/kg_write_buffer.h>
 #include <yams/metadata/knowledge_graph_store.h>

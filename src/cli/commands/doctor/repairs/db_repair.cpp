@@ -1,4 +1,5 @@
 #include <spdlog/spdlog.h>
+#include <yams/app/services/services.hpp>
 #include <yams/cli/daemon_helpers.h>
 #include <yams/cli/doctor/doctor_context.h>
 #include <yams/cli/doctor/repairs/db_repair.h>

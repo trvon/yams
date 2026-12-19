@@ -1,20 +1,34 @@
 #pragma once
 
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 #include <boost/asio/any_io_executor.hpp>
 #include <CLI/CLI.hpp>
-#include <yams/api/content_store.h>
-#include <yams/app/services/services.hpp>
 #include <yams/cli/command.h>
 #include <yams/cli/output_controls.h>
 #include <yams/cli/repo_files.h>
-#include <yams/metadata/connection_pool.h>
-#include <yams/metadata/database.h>
-#include <yams/metadata/knowledge_graph_store.h>
-#include <yams/metadata/metadata_repository.h>
+#include <yams/core/types.h>
+
+namespace yams::api {
+class IContentStore;
+}
+
+namespace yams::app::services {
+struct AppContext;
+}
+
+namespace yams::metadata {
+class ConnectionPool;
+class Database;
+class KnowledgeGraphStore;
+class MetadataRepository;
+struct MetadataValueCount;
+} // namespace yams::metadata
 
 namespace yams::vector {
 class EmbeddingGenerator;

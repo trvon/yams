@@ -4,6 +4,7 @@
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
 #include <yams/config/config_helpers.h>
+#include <yams/metadata/metadata_repository.h>
 #include <yams/vector/vector_database.h>
 
 #include <nlohmann/json.hpp>
