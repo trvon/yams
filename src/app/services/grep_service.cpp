@@ -489,8 +489,7 @@ public:
         constexpr std::size_t kUncoveredFallbackLimit = 10000;
         auto tryTrigramCandidateDiscovery = [&]() -> bool {
             if (req.invert || req.filesWithoutMatch || !req.tags.empty() ||
-                trigramRequiredLiterals.empty() ||
-                !ctx_.metadataRepo->grepTrigramIndexAvailable()) {
+                trigramRequiredLiterals.empty() || !ctx_.metadataRepo->grepTrigramHasCoverage()) {
                 return false;
             }
             auto matchesRes = retryMetadataOp(
@@ -861,8 +860,7 @@ public:
         const auto trigramStart = GrepClock::now();
         if (ctx_.metadataRepo && !trigramPreFiltered && !req.invert && !req.filesWithoutMatch &&
             !docs.empty()) {
-            if (!trigramRequiredLiterals.empty() &&
-                ctx_.metadataRepo->grepTrigramIndexAvailable()) {
+            if (!trigramRequiredLiterals.empty() && ctx_.metadataRepo->grepTrigramHasCoverage()) {
                 auto matches = ctx_.metadataRepo->grepTrigramMatches(trigramRequiredLiterals);
                 if (matches && matches.value()) {
                     auto coverage = ctx_.metadataRepo->grepTrigramCoverage();

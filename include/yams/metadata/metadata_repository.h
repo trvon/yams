@@ -488,6 +488,7 @@ public:
     // grep scans, so grep can skip documents that cannot contain a required literal. Defaults
     // report it unavailable; grep then scans every document as before.
     virtual bool grepTrigramIndexAvailable() { return false; }
+    virtual bool grepTrigramHasCoverage() { return grepTrigramIndexAvailable(); }
     /// Replace a document's indexed trigrams with those of `bytes` (the content grep scans) and
     /// record `sha256Hash` as the covered content.
     virtual Result<void> indexGrepTrigrams(int64_t /*documentId*/, std::string_view /*sha256Hash*/,
@@ -1042,6 +1043,7 @@ public:
                                              const std::string& contentType) override;
     Result<void> removeFromIndex(int64_t documentId) override;
     bool grepTrigramIndexAvailable() override;
+    bool grepTrigramHasCoverage() override;
     Result<void> indexGrepTrigrams(int64_t documentId, std::string_view sha256Hash,
                                    std::string_view bytes) override;
     Result<void> removeGrepTrigrams(int64_t documentId) override;
@@ -1484,6 +1486,30 @@ private:
     // Component-owned metrics (updated on insert/delete, read by DaemonMetrics)
     // -1 unknown, 0 absent, 1 present: whether the grep trigram table exists in this database.
     std::atomic<int> grepTrigramAvailable_{-1};
+    // -1 unknown, 0 empty, 1 non-empty: whether grep_trigram_coverage has at least one row.
+    mutable std::atomic<int> grepTrigramHasCoverage_{-1};
+    mutable std::atomic<uint64_t> grepTrigramVersion_{0};
+
+    struct GrepCandidatesCache {
+        std::mutex mutex;
+        uint64_t changeSeq{0};
+        bool usePathLocations{false};
+        bool currentPathsOnly{false};
+        bool excludeBinaryMimeTypes{false};
+        std::vector<GrepCandidateProjection> items;
+        bool valid{false};
+    };
+    mutable GrepCandidatesCache grepCandidatesCache_;
+
+    struct GrepTrigramUncoveredCache {
+        std::mutex mutex;
+        uint64_t changeSeq{0};
+        uint64_t trigramVersion{0};
+        std::size_t limit{0};
+        std::vector<int64_t> ids;
+        bool valid{false};
+    };
+    mutable GrepTrigramUncoveredCache grepTrigramUncoveredCache_;
     mutable std::atomic<uint64_t> cachedDocumentCount_{0};
     mutable std::atomic<uint64_t> cachedIndexedCount_{0};
     mutable std::atomic<uint64_t> cachedExtractedCount_{0};

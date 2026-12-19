@@ -343,3 +343,77 @@ TEST_CASE("queryDocumentsForGrepCandidates filters by documentIds including chun
     CHECK(smallRes.value()[1].id == allTextIds[15]);
     CHECK(smallRes.value()[2].id == allTextIds[5]);
 }
+
+TEST_CASE(
+    "grepTrigramHasCoverage and unfiltered grep candidate cache stay consistent across writes",
+    "[metadata][grep][trigram][cache]") {
+    TrigramFixture f;
+    REQUIRE(f.repo->grepTrigramIndexAvailable());
+    CHECK_FALSE(f.repo->grepTrigramHasCoverage());
+
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+    auto insertTextDoc = [&](const std::string& path, const std::string& hash) -> int64_t {
+        DocumentInfo d;
+        d.filePath = path;
+        const auto derived = computePathDerivedValues(d.filePath);
+        d.fileName = std::filesystem::path(path).filename().string();
+        d.fileExtension = ".cpp";
+        d.sha256Hash = hash;
+        d.mimeType = "text/plain";
+        d.fileSize = 64;
+        d.pathPrefix = derived.pathPrefix;
+        d.reversePath = derived.reversePath;
+        d.pathHash = derived.pathHash;
+        d.parentHash = derived.parentHash;
+        d.pathDepth = derived.pathDepth;
+        d.createdTime = d.modifiedTime = d.indexedTime = now;
+        auto id = f.repo->insertDocument(d);
+        REQUIRE(id.has_value());
+        return id.value();
+    };
+
+    const auto doc1 = insertTextDoc("/repo/a.cpp", "hash_a");
+    const auto doc2 = insertTextDoc("/repo/b.cpp", "hash_b");
+
+    DocumentQueryOptions unfiltered;
+    unfiltered.usePathLocations = true;
+    unfiltered.currentPathsOnly = true;
+    unfiltered.excludeBinaryMimeTypes = true;
+    unfiltered.likePattern = "%";
+
+    auto first = f.repo->queryDocumentsForGrepCandidates(unfiltered);
+    REQUIRE(first.has_value());
+    REQUIRE(first.value().size() == 2);
+
+    // Second read hits cache and returns identical snapshot.
+    auto second = f.repo->queryDocumentsForGrepCandidates(unfiltered);
+    REQUIRE(second.has_value());
+    REQUIRE(second.value().size() == 2);
+    CHECK(second.value()[0].id == first.value()[0].id);
+    CHECK(second.value()[1].id == first.value()[1].id);
+
+    // Inserting a new document immediately invalidates the candidate cache.
+    const auto doc3 = insertTextDoc("/repo/c.cpp", "hash_c");
+    auto afterInsert = f.repo->queryDocumentsForGrepCandidates(unfiltered);
+    REQUIRE(afterInsert.has_value());
+    CHECK(afterInsert.value().size() == 3);
+
+    // Deleting a document immediately invalidates the candidate cache.
+    REQUIRE(f.repo->deleteDocument(doc3).has_value());
+    auto afterDelete = f.repo->queryDocumentsForGrepCandidates(unfiltered);
+    REQUIRE(afterDelete.has_value());
+    CHECK(afterDelete.value().size() == 2);
+
+    // Trigram coverage flips false -> true -> false on index/remove.
+    REQUIRE(f.repo->indexGrepTrigrams(doc1, "hash_a", "ResourceGovernor").has_value());
+    CHECK(f.repo->grepTrigramHasCoverage());
+    auto uncovered1 = f.repo->grepTrigramUncoveredIds(100);
+    REQUIRE(uncovered1.has_value());
+    CHECK(uncovered1.value() == std::vector<int64_t>{doc2});
+
+    REQUIRE(f.repo->removeGrepTrigrams(doc1).has_value());
+    CHECK_FALSE(f.repo->grepTrigramHasCoverage());
+    auto uncovered2 = f.repo->grepTrigramUncoveredIds(100);
+    REQUIRE(uncovered2.has_value());
+    CHECK(uncovered2.value().size() == 2);
+}
