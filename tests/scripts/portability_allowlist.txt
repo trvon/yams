@@ -214,7 +214,7 @@ tests/integration/smoke/daemon_embeddings_regression_smoke_catch2_test.cpp:359:p
 tests/integration/smoke/daemon_embeddings_regression_smoke_catch2_test.cpp:397:portability/env-read # reviewed raw environment read
 tests/integration/smoke/daemon_ingestion_reliability_smoke_catch2_test.cpp:103:portability/env-read # reviewed raw environment read
 tests/integration/smoke/graph_command_sandbox_smoke_catch2_test.cpp:68:portability/env-read # reviewed raw environment read
-tests/integration/smoke/search_graph_ux_smoke_catch2_test.cpp:78:portability/env-read # reviewed raw environment read
+tests/integration/smoke/search_graph_ux_smoke_catch2_test.cpp:90:portability/env-read # reviewed raw environment read
 tests/integration/vector/hnsw_retrieval_diagnostic.cpp:158:portability/env-read # reviewed raw environment read
 tests/integration/vector/hnsw_retrieval_diagnostic.cpp:165:portability/env-read # reviewed raw environment read
 tests/plugins/s3/s3_plugin_smoke_test.cpp:16:portability/env-read # reviewed raw environment read
