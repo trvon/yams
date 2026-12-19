@@ -19,7 +19,6 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-#include "IComponent.h"
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -32,27 +31,23 @@
 #include <boost/asio/use_future.hpp>
 #include <yams/app/services/services.hpp>
 #include <yams/app/services/session_service.hpp>
-#include <yams/common/pattern_utils.h>
 #include <yams/compat/thread_stop_compat.h>
 #include <yams/core/types.h>
 #include <yams/daemon/components/AsyncInitOrchestrator.h>
-#include <yams/daemon/components/CheckpointManager.h>
 #include <yams/daemon/components/ConfigResolver.h>
 #include <yams/daemon/components/DaemonLifecycleFsm.h>
 #include <yams/daemon/components/DatabaseManager.h>
 #include <yams/daemon/components/EmbeddingLifecycleManager.h>
 #include <yams/daemon/components/EmbeddingProviderFsm.h>
 #include <yams/daemon/components/EmbeddingService.h>
-#include <yams/daemon/components/GrepTrigramIndexer.h>
+#include <yams/daemon/components/IComponent.h>
 #include <yams/daemon/components/IngestMetricsPublisher.h>
 #include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/PluginHostFsm.h>
 #include <yams/daemon/components/PluginManager.h>
 #include <yams/daemon/components/PostIngestQueue.h>
 #include <yams/daemon/components/RepairServiceHost.h>
-#include <yams/daemon/components/RequestExecutor.h>
 #include <yams/daemon/components/SearchAdmissionController.h>
-#include <yams/daemon/components/SearchComponent.h>
 #include <yams/daemon/components/SearchEngineFsm.h>
 #include <yams/daemon/components/SearchEngineManager.h>
 #include <yams/daemon/components/ServiceManagerFsm.h>
@@ -68,15 +63,11 @@
 #include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/daemon/daemon.h>
 #include <yams/daemon/ipc/retrieval_session.h>
-#include <yams/daemon/resource/abi_entity_extractor_adapter.h>
 #include <yams/daemon/resource/external_plugin_host.h>
 #include <yams/daemon/resource/plugin_host.h>
-#include <yams/extraction/content_extractor.h>
 #include <yams/memory_sync/apply_health.h>
 #include <yams/profiling.h>
-#include <yams/search/search_engine.h>
 #include <yams/search/search_execution_context.h>
-#include <yams/vector/vector_database.h>
 
 // Forward declarations for services
 namespace yams::api {
@@ -111,11 +102,20 @@ namespace simeon {
 class StaticEmbedding;
 }
 
+namespace yams::extraction {
+class IContentExtractor;
+}
+
 namespace yams::daemon {
 
+class AbiEntityExtractorAdapter;
+class CheckpointManager;
 class ExternalPluginHost;
+class GrepTrigramIndexer;
 class IModelProvider;
+class RequestExecutor;
 class RetrievalSessionManager;
+class SearchComponent;
 class TuningManager;
 class BackgroundTaskManager;
 class VectorIndexCoordinator;
@@ -340,53 +340,7 @@ public:
                snapshot.postIngestQueued == 0 && snapshot.postIngestInFlight == 0;
     }
 
-    yams::search::IndexFreshnessSnapshot getIndexFreshnessSnapshot() const {
-        yams::search::IndexFreshnessSnapshot snapshot;
-        const auto ingest = getIngestMetricsSnapshot();
-        snapshot.ingestQueued = static_cast<std::uint32_t>(
-            std::min<std::size_t>(ingest.queued, std::numeric_limits<std::uint32_t>::max()));
-        snapshot.ingestInFlight = static_cast<std::uint32_t>(
-            std::min<std::size_t>(ingest.active, std::numeric_limits<std::uint32_t>::max()));
-        if (auto postIngest = getPostIngestQueue()) {
-            snapshot.postIngestQueued = static_cast<std::uint32_t>(std::min<std::size_t>(
-                postIngest->size(), std::numeric_limits<std::uint32_t>::max()));
-            snapshot.postIngestInFlight = static_cast<std::uint32_t>(std::min<std::size_t>(
-                postIngest->totalInFlight(), std::numeric_limits<std::uint32_t>::max()));
-        }
-        const auto lexicalDelta = searchEngineManager_.getLexicalDeltaSnapshot();
-        snapshot.lexicalDeltaQueuedEpoch = lexicalDelta.queuedEpoch;
-        snapshot.lexicalDeltaPublishedEpoch = lexicalDelta.publishedEpoch;
-        snapshot.lexicalDeltaPendingDocs = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            lexicalDelta.pendingDocs, std::numeric_limits<std::uint32_t>::max()));
-        snapshot.lexicalDeltaPublishedDocs = lexicalDelta.publishedDocs;
-        snapshot.lexicalDeltaRecentDocs = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            lexicalDelta.recentDocs, std::numeric_limits<std::uint32_t>::max()));
-        const auto topology = topologyManager_.getTelemetrySnapshot();
-        snapshot.topologyStatusKnown = true;
-        snapshot.topologyEpoch = topologyManager_.publishedEpoch();
-        snapshot.topologyArtifactsFresh = topology.artifactsFresh;
-        snapshot.topologyRebuildRunning = topology.rebuildRunning;
-        snapshot.topologyDirtyDocuments = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            topology.dirtyDocumentCount, std::numeric_limits<std::uint32_t>::max()));
-        const auto searchSnapshot = searchEngineManager_.getSnapshot();
-        snapshot.awaitingDrain = searchSnapshot.state == SearchEngineState::AwaitingDrain;
-        snapshot.lexicalReady = searchSnapshot.state == SearchEngineState::Ready;
-        snapshot.vectorReady = searchSnapshot.vectorEnabled && snapshot.lexicalReady;
-        snapshot.kgReady = snapshot.lexicalReady && snapshot.postIngestQueued == 0 &&
-                           snapshot.postIngestInFlight == 0;
-        snapshot.topologyReady = isTopologyRoutingReady(snapshot);
-        if (auto engine = searchEngineManager_.getCachedEngine()) {
-            const auto lexical = engine->getSimeonLexicalStatus();
-            snapshot.simeonLexicalConfigured = lexical.configured;
-            snapshot.simeonLexicalReady = lexical.ready;
-            snapshot.simeonLexicalBuilding = lexical.building;
-            snapshot.simeonFragmentGeometryReady = lexical.fragmentGeometryReady;
-            snapshot.simeonLexicalConceptMiningEnabled = lexical.conceptMiningEnabled;
-            snapshot.simeonLexicalDocCount = lexical.docCount;
-            snapshot.simeonLexicalConceptCount = lexical.conceptCount;
-        }
-        return snapshot;
-    }
+    yams::search::IndexFreshnessSnapshot getIndexFreshnessSnapshot() const;
     std::vector<std::string> getRecentLexicalDeltaHashes() const {
         return searchEngineManager_.getRecentLexicalDeltaHashes();
     }
@@ -788,10 +742,7 @@ public:
         auto db = database_.load(std::memory_order_acquire);
         return db ? db->path() : std::string{};
     }
-    std::string getVectorDatabasePath() const {
-        auto vectorDb = getVectorDatabase();
-        return vectorDb ? vectorDb->getConfig().database_path : std::string{};
-    }
+    std::string getVectorDatabasePath() const;
     Result<bool> adoptModelProviderFromHosts(const std::string& preferredName = "");
 
     boost::asio::awaitable<Result<size_t>> autoloadPluginsNow();

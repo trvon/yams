@@ -43,6 +43,7 @@
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
 #include <yams/topology/topology_metadata_store.h>
+#include <yams/vector/vector_database.h>
 
 #include <boost/asio/use_future.hpp>
 

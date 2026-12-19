@@ -10,6 +10,7 @@
 #include <yams/daemon/components/StateComponent.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/storage/corpus_stats.h>
+#include <yams/vector/vector_database.h>
 
 namespace yams::daemon {
 

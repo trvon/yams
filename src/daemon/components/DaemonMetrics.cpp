@@ -37,6 +37,7 @@
 #include <yams/daemon/components/dispatch_utils.hpp>
 #include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/ResourceGovernor.h>
+#include <yams/daemon/components/SearchComponent.h>
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/components/SocketServer.h>
 #include <yams/daemon/components/StateComponent.h>
@@ -49,6 +50,7 @@
 #include <yams/daemon/ipc/stream_metrics_registry.h>
 #include <yams/daemon/metric_keys.h>
 #include <yams/daemon/resource/OnnxConcurrencyRegistry.h>
+#include <yams/search/search_engine.h>
 #include <yams/search/search_tuner.h>
 #include <yams/storage/disk_pressure.h>
 #include <yams/vector/embedding_generator.h>

@@ -39,6 +39,7 @@
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/metric_keys.h>
 #include <yams/daemon/resource/model_provider.h>
+#include <yams/vector/vector_database.h>
 
 using namespace yams;
 using namespace yams::test;

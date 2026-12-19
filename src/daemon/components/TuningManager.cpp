@@ -34,6 +34,7 @@
 #include <yams/daemon/resource/onnx_registry_spdlog_sink.h>
 #undef YAMS_DAEMON_TEST_HOOKS_IMPL
 #include <yams/daemon/resource/OnnxConcurrencyRegistry.h>
+#include <yams/vector/vector_database.h>
 #include <yams/profiling.h>
 
 namespace yams::daemon {
