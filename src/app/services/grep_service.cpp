@@ -942,17 +942,27 @@ public:
         spdlog::debug("[GrepService] Using consolidated content scan path (CAS first, "
                       "extracted content fallback)");
 
-        // Dynamic, bounded parallelism (config-free): cap to a conservative small number
-        size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
-        size_t rec = hw > 1 ? (hw - 1) : 1;
+        // Dynamic, bounded parallelism: prefer the host-provided governor budget (avoids raw
+        // hardware_concurrency() + getloadavg() syscalls per RPC in daemon mode) and scale down
+        // intra-request fanout as concurrent grep requests rise.
+        size_t rec = 1;
+        size_t hw = 1;
+        if (ctx_.grepWorkerCapProvider) {
+            const uint32_t governedCap = std::max<uint32_t>(1u, ctx_.grepWorkerCapProvider());
+            hw = static_cast<size_t>(governedCap);
+            rec = hw;
+        } else {
+            hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+            rec = hw > 1 ? (hw - 1) : 1;
 #if !defined(_WIN32) && !defined(__ANDROID__)
-        double loads[3] = {0, 0, 0};
-        if (getloadavg(loads, 3) == 3) {
-            double load1 = loads[0];
-            double capacity = std::max(0.0, static_cast<double>(hw) - load1);
-            rec = static_cast<size_t>(std::clamp(capacity, 1.0, static_cast<double>(hw)));
-        }
+            double loads[3] = {0, 0, 0};
+            if (getloadavg(loads, 3) == 3) {
+                double load1 = loads[0];
+                double capacity = std::max(0.0, static_cast<double>(hw) - load1);
+                rec = static_cast<size_t>(std::clamp(capacity, 1.0, static_cast<double>(hw)));
+            }
 #endif
+        }
         size_t perRequestCap = 4;
         if (activeGuard.active() >= 4) {
             perRequestCap = 1;

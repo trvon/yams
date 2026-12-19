@@ -1900,6 +1900,11 @@ void DaemonMetrics::populateRuntimeCounterSnapshot(MetricsSnapshot& out) const {
             out.searchConcurrencyLimit = searchLoad.concurrencyLimit;
         }
         if (state_) {
+            const auto adaptiveSearch =
+                state_->stats.searchAdaptiveLimit.load(std::memory_order_relaxed);
+            if (adaptiveSearch > 0) {
+                out.searchConcurrencyLimit = adaptiveSearch;
+            }
             out.listActive = state_->stats.listRequestsActive.load(std::memory_order_relaxed);
             out.listRejected = state_->stats.listRequestsRejected.load(std::memory_order_relaxed);
             out.grepActive = state_->stats.grepRequestsActive.load(std::memory_order_relaxed);

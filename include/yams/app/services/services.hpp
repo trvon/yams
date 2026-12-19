@@ -127,6 +127,10 @@ struct AppContext {
     // Host-owned daemon state without a yams_app_services -> yams_daemon link dependency.
     // When absent, standalone/in-process callers receive the conservative default context.
     std::function<search::SearchExecutionContext()> searchExecutionContextProvider;
+    // Optional host-owned advisory cap on intra-request grep worker parallelism (wired to
+    // ResourceGovernor/TuneAdvisor in daemon mode so grep avoids raw hardware_concurrency()/
+    // getloadavg() syscalls on every RPC).
+    std::function<std::uint32_t()> grepWorkerCapProvider;
     boost::asio::any_io_executor workerExecutor;
     std::shared_ptr<api::IContentStore> store;
     std::shared_ptr<metadata::MetadataRepository> metadataRepo;

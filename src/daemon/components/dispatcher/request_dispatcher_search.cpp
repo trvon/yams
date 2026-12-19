@@ -30,12 +30,33 @@ boost::asio::awaitable<Response> RequestDispatcher::handleSearchRequest(const Se
             co_return yams::daemon::dispatch::makeErrorResponse(ErrorCode::NotInitialized,
                                                                 "Service manager not available");
         }
-        const uint32_t searchCap = ResourceGovernor::instance().maxSearchConcurrency();
+        const uint32_t searchCap = effectiveSearchConcurrencyLimit();
         auto searchGuard = co_await acquireSearchAdmission(searchCap);
         if (!searchGuard) {
+            recordSearchLatencySample(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                          std::chrono::steady_clock::now() - requestStart)
+                                          .count()),
+                searchCap, /*contention=*/true);
             co_return admission::makeBusyError("Search concurrency limit reached",
                                                admission::captureSnapshot(serviceManager_, state_));
         }
+
+        const auto admittedAt = std::chrono::steady_clock::now();
+        const uint32_t observedInFlight =
+            std::max<uint32_t>(1u, serviceManager_->getSearchLoadMetrics().active);
+        struct SearchLatencyScope {
+            RequestDispatcher* self;
+            std::chrono::steady_clock::time_point start;
+            uint32_t inFlight;
+            ~SearchLatencyScope() {
+                const auto us = static_cast<uint64_t>(
+                    std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(
+                                             std::chrono::steady_clock::now() - start)
+                                             .count()));
+                self->recordSearchLatencySample(us, inFlight, false);
+            }
+        } searchLatencyScope{this, admittedAt, observedInFlight};
 
         spdlog::debug("[RequestDispatcher] Received SearchRequest with {} pathPatterns: {}",
                       req.pathPatterns.size(), req.pathPatterns.size());

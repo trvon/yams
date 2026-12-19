@@ -172,17 +172,37 @@ boost::asio::awaitable<Response> RequestDispatcher::handleListRequest(const List
             unchangedResp.listStats["etag_short_circuit"] = "1";
             co_return unchangedResp;
         }
-        const uint32_t listInflightLimit = TuneAdvisor::listInflightLimit();
+        const auto listAttemptStart = std::chrono::steady_clock::now();
+        const uint32_t listInflightLimit = effectiveListConcurrencyLimit();
         const uint32_t listAdmissionWaitMs = TuneAdvisor::listAdmissionWaitMs();
         auto inflightGuard = co_await acquireBoundedAdmission(
             state_->stats.listRequestsActive, state_->stats.listRequestsRejected, listInflightLimit,
             listAdmissionWaitMs, &g_testListInflightOverride, listWaitQueue_);
         if (listInflightLimit > 0 && !inflightGuard) {
+            recordListLatencySample(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                          std::chrono::steady_clock::now() - listAttemptStart)
+                                          .count()),
+                listInflightLimit, /*contention=*/true);
             co_return admission::makeBusyError("List concurrency limit reached",
                                                admission::captureSnapshot(serviceManager_, state_));
         }
 
         const auto requestStart = std::chrono::steady_clock::now();
+        const uint32_t observedListInFlight = static_cast<uint32_t>(std::max<uint64_t>(
+            1u, state_->stats.listRequestsActive.load(std::memory_order_relaxed)));
+        struct ListLatencyScope {
+            RequestDispatcher* self;
+            std::chrono::steady_clock::time_point start;
+            uint32_t inFlight;
+            ~ListLatencyScope() {
+                const auto us = static_cast<uint64_t>(
+                    std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(
+                                             std::chrono::steady_clock::now() - start)
+                                             .count()));
+                self->recordListLatencySample(us, inFlight, false);
+            }
+        } listLatencyScope{this, requestStart, observedListInFlight};
         auto appContext = serviceManager_->getAppContext();
         auto docService = app::services::makeDocumentService(appContext);
 
@@ -332,16 +352,38 @@ boost::asio::awaitable<Response> RequestDispatcher::handleListRequest(const List
 boost::asio::awaitable<Response> RequestDispatcher::handleGrepRequest(const GrepRequest& req) {
     co_return co_await yams::daemon::dispatch::guard_await(
         "grep", [this, req]() -> boost::asio::awaitable<Response> {
-            const uint32_t grepInflightLimit = ResourceGovernor::instance().maxGrepConcurrency();
+            const auto grepAttemptStart = std::chrono::steady_clock::now();
+            const uint32_t grepInflightLimit = effectiveGrepConcurrencyLimit();
             const uint32_t grepAdmissionWaitMs = TuneAdvisor::grepAdmissionWaitMs();
             auto grepInflightGuard = co_await acquireBoundedAdmission(
                 state_->stats.grepRequestsActive, state_->stats.grepRequestsRejected,
                 grepInflightLimit, grepAdmissionWaitMs, nullptr, grepWaitQueue_);
             if (grepInflightLimit > 0 && !grepInflightGuard) {
+                recordGrepLatencySample(
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                              std::chrono::steady_clock::now() - grepAttemptStart)
+                                              .count()),
+                    grepInflightLimit, /*contention=*/true);
                 co_return admission::makeBusyError(
                     "Grep concurrency limit reached",
                     admission::captureSnapshot(serviceManager_, state_));
             }
+
+            const auto grepAdmittedAt = std::chrono::steady_clock::now();
+            const uint32_t observedGrepInFlight = static_cast<uint32_t>(std::max<uint64_t>(
+                1u, state_->stats.grepRequestsActive.load(std::memory_order_relaxed)));
+            struct GrepLatencyScope {
+                RequestDispatcher* self;
+                std::chrono::steady_clock::time_point start;
+                uint32_t inFlight;
+                ~GrepLatencyScope() {
+                    const auto us = static_cast<uint64_t>(
+                        std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(
+                                                 std::chrono::steady_clock::now() - start)
+                                                 .count()));
+                    self->recordGrepLatencySample(us, inFlight, false);
+                }
+            } grepLatencyScope{this, grepAdmittedAt, observedGrepInFlight};
 
             auto appContext = serviceManager_->getAppContext();
             auto grepService = app::services::makeGrepService(appContext);

@@ -4135,6 +4135,9 @@ yams::app::services::AppContext ServiceManager::getAppContext() const {
         context.topologyOverlayHashes = self->getTopologyOverlayHashes();
         return context;
     };
+    ctx.grepWorkerCapProvider = []() -> std::uint32_t {
+        return std::max<std::uint32_t>(1u, ResourceGovernor::instance().maxGrepConcurrency());
+    };
     ctx.enqueuePostIngestBatch =
         [self = const_cast<ServiceManager*>(this)](const std::vector<std::string>& hashes,
                                                    const std::string& mime) {
