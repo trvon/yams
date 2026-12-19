@@ -170,15 +170,27 @@ public:
                     yams::daemon::DaemonClient client(plan.config);
                     yams::daemon::StatusRequest sreq;
                     sreq.detailed = !probeOnly_ && (verbose_ || jsonOutput_);
-                    auto st = co_await client.call(sreq);
+                    Result<yams::daemon::StatusResponse> st(
+                        Error{ErrorCode::Unknown, "uninitialized"});
+                    {
+                        CliPerfTraceScope statusCallScope("status.daemon_call",
+                                                          probeOnly_ ? "probe" : "full");
+                        st = co_await client.call(sreq);
+                        if (!st) {
+                            statusCallScope.setNote("error");
+                        }
+                    }
                     const auto syncConfig =
                         readMemorySyncConfigSummary(yams::config::get_config_path());
                     std::optional<yams::daemon::MemorySyncResponse> syncResp;
                     if (st && !probeOnly_) {
+                        CliPerfTraceScope syncCallScope("status.memory_sync_call", "ok");
                         auto ms = co_await client.call(yams::daemon::MemorySyncRequest{
                             yams::daemon::MemorySyncOperation::Status, {}, {}});
                         if (ms) {
                             syncResp = std::move(ms.value());
+                        } else {
+                            syncCallScope.setNote("error");
                         }
                     }
                     if (plan.config.singleUseConnections) {

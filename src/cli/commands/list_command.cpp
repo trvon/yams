@@ -535,11 +535,21 @@ public:
                         prepared.plan.fallbackReason);
                 }
                 yams::app::services::RetrievalService rsvc;
-                auto res = rsvc.list(dreq, prepared.options);
+                Result<yams::daemon::ListResponse> res(Error{ErrorCode::Unknown, "uninitialized"});
+                {
+                    CliPerfTraceScope daemonCallScope("list.daemon_call", "ok");
+                    res = rsvc.list(dreq, prepared.options);
+                    if (!res) {
+                        daemonCallScope.setNote("error");
+                    }
+                }
                 if (res) {
+                    CliPerfTraceScope renderScope("list.render", "ok");
                     auto r = render(res.value());
-                    if (!r)
+                    if (!r) {
+                        renderScope.setNote("error");
                         return r;
+                    }
                     return Result<void>();
                 }
 

@@ -887,6 +887,7 @@ public:
 
                 // Process single files in parallel batch
                 if (!fileBatch.empty()) {
+                    CliPerfTraceScope addBatchScope("add.daemon_batch", "ok");
                     auto batchResult = co_await ing.addBatchAsync(fileBatch, maxConcurrent_);
                     for (size_t i = 0; i < batchResult.results.size(); ++i) {
                         completedRequests++;

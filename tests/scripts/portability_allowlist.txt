@@ -3,7 +3,7 @@
 #   portability/jthread     std::jthread (use yams::compat::jthread)
 #   portability/path-cstr   sqlite3_open* filename via bare .c_str() (use .string().c_str())
 #   portability/env-read    raw getenv read outside the config boundary
-include/yams/cli/cli_perf_trace.h:13:portability/env-read # reviewed raw environment read
+include/yams/cli/cli_perf_trace.h:103:portability/env-read # reviewed raw environment read
 include/yams/cli/daemon_helpers.h:429:portability/env-read # reviewed raw environment read
 include/yams/cli/daemon_helpers.h:440:portability/env-read # reviewed raw environment read
 include/yams/cli/daemon_helpers.h:450:portability/env-read # reviewed raw environment read

@@ -1718,7 +1718,14 @@ private:
             if (!jsonMode) {
                 std::cout << "\nDaemon Probe:\n";
             }
-            bool alive = daemon::DaemonClient::isDaemonRunning(effectiveSocket);
+            bool alive = false;
+            {
+                CliPerfTraceScope probeScope("daemon.status.probe", "ok");
+                alive = daemon::DaemonClient::isDaemonRunning(effectiveSocket);
+                if (!alive) {
+                    probeScope.setNote("not_running");
+                }
+            }
             socketResponding = alive;
             if (alive) {
                 if (!jsonMode) {
@@ -1730,9 +1737,18 @@ private:
                 try {
                     yams::daemon::ClientConfig cfg;
                     cfg.socketPath = effectiveSocket;
-                    auto sres = runDaemonClient(
-                        cfg, [](yams::daemon::DaemonClient& client) { return client.status(true); },
-                        std::chrono::seconds(2));
+                    Result<yams::daemon::StatusResponse> sres(
+                        Error{ErrorCode::Unknown, "uninitialized"});
+                    {
+                        CliPerfTraceScope rpcScope("daemon.status.rpc", "ok");
+                        sres = runDaemonClient(
+                            cfg,
+                            [](yams::daemon::DaemonClient& client) { return client.status(true); },
+                            std::chrono::seconds(2));
+                        if (!sres) {
+                            rpcScope.setNote("error");
+                        }
+                    }
                     if (sres) {
                         const auto& s = sres.value();
                         daemonStatusJson =
@@ -2119,7 +2135,14 @@ private:
             }
         };
 
-        bool preflightUnavailable = !daemon::DaemonClient::isDaemonRunning(effectiveSocket);
+        bool preflightUnavailable = false;
+        {
+            CliPerfTraceScope preflightScope("daemon.status.preflight", "ok");
+            preflightUnavailable = !daemon::DaemonClient::isDaemonRunning(effectiveSocket);
+            if (preflightUnavailable) {
+                preflightScope.setNote("unavailable");
+            }
+        }
         if (preflightUnavailable) {
             // Try verified PID identity to distinguish "starting" from a recycled PID.
             const pid_t pid = readPidFromFile(pidFile_);
@@ -2142,9 +2165,16 @@ private:
             cfg.socketPath = effectiveSocket;
             // Status handler is non-blocking (cached snapshot, no subsystem calls).
             // 5s is generous headroom for transient connect/framing issues.
-            auto sres = runDaemonClient(
-                cfg, [](yams::daemon::DaemonClient& client) { return client.status(); },
-                std::chrono::seconds(5));
+            Result<yams::daemon::StatusResponse> sres(Error{ErrorCode::Unknown, "uninitialized"});
+            {
+                CliPerfTraceScope rpcScope("daemon.status.rpc", "compact");
+                sres = runDaemonClient(
+                    cfg, [](yams::daemon::DaemonClient& client) { return client.status(); },
+                    std::chrono::seconds(5));
+                if (!sres) {
+                    rpcScope.setNote("error");
+                }
+            }
             if (spinner) {
                 spinner->stop();
             }
