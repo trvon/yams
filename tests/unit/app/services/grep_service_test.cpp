@@ -1249,4 +1249,111 @@ TEST_CASE("GrepService trigram-first candidate discovery avoids loading grepTrig
     CHECK(countingRepo->queryCandidatesCalls_ == 0);
 }
 
+TEST_CASE(
+    "GrepService skips batchGetContent when CAS succeeds and preserves fallback + CR edge cases",
+    "[grep][perf][fallback]") {
+    SKIP_GREP_ON_WINDOWS();
+
+    class CountingContentRepository final : public MetadataRepository {
+    public:
+        explicit CountingContentRepository(ConnectionPool& pool) : MetadataRepository(pool) {}
+
+        Result<std::unordered_map<int64_t, DocumentContent>>
+        batchGetContent(const std::vector<int64_t>& documentIds) override {
+            batchGetContentCalls_.fetch_add(1, std::memory_order_relaxed);
+            return MetadataRepository::batchGetContent(documentIds);
+        }
+
+        std::atomic<std::size_t> batchGetContentCalls_{0};
+    };
+
+    GrepFixture fixture;
+    auto countingRepo = std::make_shared<CountingContentRepository>(*fixture.pool_);
+
+    const std::string hitBody = "int alpha = 1;\nSearchEngine mainEngine;\nint beta = 2;\n";
+    const std::string missBody = "int gamma = 3;\nint delta = 4;\n";
+    const std::string crSplitBody = "prefix Search\rEngine suffix\n";
+    const std::string crlfBody = "line one\r\nSearchEngine crlfHit;\r\nline three\r\n";
+
+    fixture.addDocument("hit.cpp", hitBody);
+    fixture.addHotContent("hit.cpp", hitBody);
+    fixture.addDocument("miss.cpp", missBody);
+    fixture.addHotContent("miss.cpp", missBody);
+    fixture.addDocument("cr_split.cpp", crSplitBody);
+    fixture.addHotContent("cr_split.cpp", crSplitBody);
+    fixture.addDocument("crlf.cpp", crlfBody);
+    fixture.addHotContent("crlf.cpp", crlfBody);
+    for (const char* name : {"hit.cpp", "miss.cpp", "cr_split.cpp", "crlf.cpp"}) {
+        auto doc = countingRepo->findDocumentByExactPath((fixture.tmpDir_ / name).string());
+        REQUIRE(doc.has_value());
+        REQUIRE(doc.value().has_value());
+        auto updated = *doc.value();
+        updated.contentExtracted = true;
+        REQUIRE(countingRepo->updateDocument(updated).has_value());
+    }
+
+    AppContext ctx;
+    ctx.store = fixture.store_;
+    ctx.metadataRepo = countingRepo;
+    auto service = makeGrepService(ctx);
+
+    SECTION("CAS-backed scan avoids SQLite batchGetContent completely") {
+        GrepRequest req;
+        req.pattern = "SearchEngine";
+        req.regexOnly = true;
+        req.literalText = true;
+        auto res = service->grep(req);
+        REQUIRE(res.has_value());
+        CHECK(countingRepo->batchGetContentCalls_.load() == 0);
+
+        std::set<std::string> matched;
+        for (const auto& f : res.value().filesWith) {
+            matched.insert(std::filesystem::path(f).filename().string());
+        }
+        CHECK(matched == std::set<std::string>{"hit.cpp", "cr_split.cpp", "crlf.cpp"});
+
+        std::set<std::string> unmatched;
+        for (const auto& f : res.value().filesWithout) {
+            unmatched.insert(std::filesystem::path(f).filename().string());
+        }
+        CHECK(unmatched == std::set<std::string>{"miss.cpp"});
+    }
+
+    SECTION("Invert match preserves non-matching lines even with BMH literal") {
+        GrepRequest req;
+        req.pattern = "SearchEngine";
+        req.regexOnly = true;
+        req.literalText = true;
+        req.invert = true;
+        auto res = service->grep(req);
+        REQUIRE(res.has_value());
+        CHECK(countingRepo->batchGetContentCalls_.load() == 0);
+        // hit.cpp, miss.cpp, and crlf.cpp have non-matching lines; cr_split.cpp has only one line
+        // which matches SearchEngine after CR stripping.
+        CHECK(res.value().filesWith.size() == 3);
+    }
+
+    SECTION("Missing CAS blob falls back lazily to batchGetContent") {
+        AppContext fallbackCtx;
+        fallbackCtx.store = std::make_shared<RetrieveBytesFailStore>(fixture.store_);
+        fallbackCtx.metadataRepo = countingRepo;
+        auto fallbackService = makeGrepService(fallbackCtx);
+
+        GrepRequest req;
+        req.pattern = "SearchEngine";
+        req.regexOnly = true;
+        req.literalText = true;
+        auto res = fallbackService->grep(req);
+        REQUIRE(res.has_value());
+        CHECK(countingRepo->batchGetContentCalls_.load() >= 1);
+
+        std::set<std::string> matched;
+        for (const auto& f : res.value().filesWith) {
+            matched.insert(std::filesystem::path(f).filename().string());
+        }
+        CHECK(matched.contains("hit.cpp"));
+        CHECK(matched.contains("crlf.cpp"));
+    }
+}
+
 #endif // _WIN32
