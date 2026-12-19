@@ -610,6 +610,25 @@ if catch2_with_main_dep.found()
 
   alias_target('bench_multi_client', multi_client_ingestion_bench)
 
+  # Standalone multi-agent capacity sweep benchmark: connects N simultaneous persistent
+  # DaemonClient agents against a single live yams-daemon instance and reports QPS,
+  # per-op p50/p95/p99, rejection rate, Jain's fairness index, and max_agents_within_slo.
+  multi_agent_capacity_bench = executable('multi_agent_capacity_bench',
+    files('multi_agent_capacity_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('yams_daemon_client'),
+      dependency('nlohmann_json'),
+      dependency('spdlog'),
+      boost_dep,
+      threads_dep,
+    ] + yams_tracy_deps,
+    cpp_args: yams_tracy_args,
+    override_options: ['optimization=3'],
+    install: false,
+  )
+  alias_target('bench_multi_agent_capacity', multi_agent_capacity_bench)
+
   # Topology ablation bench (Catch2-based, component-level)
   # Sweeps router limit and role-score boosts on a synthetic topology batch.
   # Topology ablation benchmark.
