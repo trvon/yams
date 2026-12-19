@@ -238,6 +238,15 @@ public:
     Database& operator=(const Database&) = delete;
 
     /**
+     * @brief Configure process-wide SQLite defaults prior to first sqlite3_initialize().
+     *
+     * Disables SQLITE_CONFIG_MEMSTATUS so concurrent readers/writers across the pool do not
+     * serialize on SQLite's global allocator statistics mutex (libSQL enables MEMSTATUS by
+     * default). Safe to call multiple times; returns true when applied before initialization.
+     */
+    static bool configureProcessDefaults() noexcept;
+
+    /**
      * @brief Open database connection
      */
     Result<void> open(const std::string& path, ConnectionMode mode = ConnectionMode::ReadWrite);

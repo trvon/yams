@@ -458,7 +458,15 @@ Database& Database::operator=(Database&& other) noexcept {
     return *this;
 }
 
+bool Database::configureProcessDefaults() noexcept {
+    static const bool applied = []() noexcept {
+        return sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0) == SQLITE_OK;
+    }();
+    return applied;
+}
+
 Result<void> Database::open(const std::string& path, ConnectionMode mode) {
+    (void)configureProcessDefaults();
     int flags = 0;
     switch (mode) {
         case ConnectionMode::ReadOnly:
