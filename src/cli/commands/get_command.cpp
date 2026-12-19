@@ -443,7 +443,14 @@ public:
                               smart.error().message);
             }
 
-            auto gres = rsvc.get(dreq, ropts);
+            Result<yams::daemon::GetResponse> gres(Error{ErrorCode::Unknown, "uninitialized"});
+            {
+                CliPerfTraceScope callScope("get.daemon_call", "ok");
+                gres = rsvc.get(dreq, ropts);
+                if (!gres) {
+                    callScope.setNote("error");
+                }
+            }
             if (!gres) {
                 return gres.error();
             }

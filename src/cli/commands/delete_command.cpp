@@ -118,6 +118,7 @@ public:
     }
 
     boost::asio::awaitable<Result<void>> executeAsync() override {
+        CliPerfTraceScope execScope("delete.execute", "ok");
         try {
             if (keepVersions_ > 0) {
                 if (!hash_.empty() || !name_.empty() || !names_.empty() || !pattern_.empty() ||

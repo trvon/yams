@@ -2,6 +2,7 @@
 #include <yams/core/uuid.h>
 #include <yams/mcp/error_handling.h>
 #include <yams/mcp/mcp_server.h>
+#include <yams/profiling.h>
 
 #if !defined(YAMS_WASI)
 #include "mcp_retrieval_options.h"
@@ -191,6 +192,19 @@ loadSuggestContextSuppressionState(metadata::MetadataRepository& repo, std::stri
 } // namespace
 
 MessageResult MCPServer::handleRequest(const json& request) {
+    YAMS_ZONE_SCOPED_N("mcp::handle_request");
+#ifdef TRACY_ENABLE
+    const auto reqStart = std::chrono::steady_clock::now();
+    struct PlotGuard {
+        std::chrono::steady_clock::time_point start;
+        ~PlotGuard() {
+            const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                       std::chrono::steady_clock::now() - start)
+                                       .count();
+            YAMS_PLOT("mcp::request_us", static_cast<double>(elapsedUs));
+        }
+    } plotGuard{reqStart};
+#endif
     auto id = request.value("id", json{});
     registerCancelable(id);
     try {
@@ -217,6 +231,9 @@ MessageResult MCPServer::handleRequest(const json& request) {
 }
 
 boost::asio::awaitable<MessageResult> MCPServer::handleRequestAsync(const json& request) {
+#ifdef TRACY_ENABLE
+    const auto reqStart = std::chrono::steady_clock::now();
+#endif
     auto id = request.value("id", json{});
     registerCancelable(id);
     try {
@@ -232,7 +249,20 @@ boost::asio::awaitable<MessageResult> MCPServer::handleRequestAsync(const json& 
             spdlog::debug("MCP async tool call: '{}' with args: {}", toolName, toolArgs.dump());
             sendProgress("tool", 0.0, std::string("calling ") + toolName);
 
+#ifdef TRACY_ENABLE
+            const auto toolStart = std::chrono::steady_clock::now();
+#endif
             json raw = co_await callToolAsync(toolName, toolArgs);
+#ifdef TRACY_ENABLE
+            const auto toolUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - toolStart)
+                                    .count();
+            YAMS_PLOT("mcp::tool_call_us", static_cast<double>(toolUs));
+            YAMS_PLOT("mcp::request_us",
+                      static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                              std::chrono::steady_clock::now() - reqStart)
+                                              .count()));
+#endif
             if (raw.is_object() && raw.contains("error")) {
                 const auto& err = raw["error"];
                 sendProgress("tool", 100.0, std::string("completed ") + toolName);

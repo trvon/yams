@@ -157,6 +157,7 @@ UpdateCommand::renderUpdateResponse(const yams::daemon::UpdateDocumentResponse& 
 }
 
 Result<void> UpdateCommand::execute() {
+    CliPerfTraceScope execScope("update.execute", "ok");
     try {
         // Resolve --name here with the strict resolver and send only the hash:
         // the daemon's by-name lookup picks the newest of several matches.
