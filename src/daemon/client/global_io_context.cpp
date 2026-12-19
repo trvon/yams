@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <future>
 #include <memory>
 #include <new> // IWYU pragma: keep — placement new below constructs private GlobalIOContext
 #include <thread>
@@ -204,7 +205,7 @@ void GlobalIOContext::restart() {
         if (io_context_->stopped()) {
             break;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
     if (!io_context_->stopped()) {
@@ -223,8 +224,6 @@ void GlobalIOContext::restart() {
         }
     }
     this->io_threads_.clear();
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     io_context_->restart();
     this->work_guard_ = std::make_unique<WorkGuard>(io_context_->get_executor());
@@ -261,9 +260,12 @@ void GlobalIOContext::restart() {
         }
         this->io_threads_ = std::move(new_threads);
 
-        // Give threads time to start running io_context_->run() before returning
-        // This ensures the executor is fully functional for subsequent operations
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        // Verify the restarted io_context loop is actively dispatching work instead of sleeping
+        // a fixed interval.
+        auto readyPromise = std::make_shared<std::promise<void>>();
+        auto readyFuture = readyPromise->get_future();
+        boost::asio::post(*io_context_, [readyPromise]() { readyPromise->set_value(); });
+        (void)readyFuture.wait_for(std::chrono::milliseconds(200));
     } catch (...) {
         this->io_context_->stop();
         for (auto& worker : new_threads) {
