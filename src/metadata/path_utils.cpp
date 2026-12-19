@@ -53,6 +53,10 @@ int computeDepth(const std::filesystem::path& path) {
 }
 } // namespace
 
+std::string normalizeStoredPath(const std::string& filePath) {
+    return normalizeSlashes(filePath);
+}
+
 PathDerivedValues computePathDerivedValues(const std::string& filePath) {
     PathDerivedValues out;
     out.normalizedPath = normalizeSlashes(filePath);

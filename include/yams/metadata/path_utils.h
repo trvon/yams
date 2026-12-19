@@ -16,6 +16,12 @@ struct PathDerivedValues {
 };
 
 /**
+ * @brief Normalize a path using the same slash/canonicalization rules as
+ * computePathDerivedValues() without computing SHA-256 hashes or depth.
+ */
+std::string normalizeStoredPath(const std::string& filePath);
+
+/**
  * @brief Compute normalized path metadata used for fast lookup.
  */
 PathDerivedValues computePathDerivedValues(const std::string& filePath);

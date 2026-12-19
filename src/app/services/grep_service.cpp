@@ -140,19 +140,54 @@ static PathTreeConfigSettings loadPathTreeConfigSettings() {
     return cfg;
 }
 
+static bool needsLexicalNormalization(std::string_view path) noexcept {
+    const std::size_t n = path.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const char c = path[i];
+        if (c == '\\') {
+            return true;
+        }
+#if defined(_WIN32)
+        if (c == ':') {
+            return true;
+        }
+#endif
+        if (c == '/' && i + 1 < n && path[i + 1] == '/') {
+            return true;
+        }
+        if (c == '.' && (i == 0 || path[i - 1] == '/')) {
+            if (i + 1 == n || path[i + 1] == '/') {
+                return true;
+            }
+            if (path[i + 1] == '.' && (i + 2 == n || path[i + 2] == '/')) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static std::string normalizePathForCompare(const std::string& path) {
     if (path.empty())
         return {};
-    std::filesystem::path fs(path);
-    auto normalized = fs.lexically_normal();
-    std::string out = normalized.generic_string();
-    if (out.empty()) {
-        out = fs.generic_string();
+    std::string out;
+    if (!needsLexicalNormalization(path)) {
+        out = path;
+    } else {
+        std::filesystem::path fs(path);
+        auto normalized = fs.lexically_normal();
+        out = normalized.generic_string();
+        if (out.empty()) {
+            out = fs.generic_string();
+        }
     }
     out = yams::common::canonicalizeMacPathAlias(std::move(out));
 #if defined(_WIN32) || defined(__APPLE__)
-    std::transform(out.begin(), out.end(), out.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c + ('a' - 'A'));
+        }
+    }
 #endif
     return out;
 }
@@ -454,6 +489,8 @@ public:
         std::unordered_set<std::string> seenPaths;
 
         auto addDocs = [&](std::vector<metadata::GrepCandidateProjection> newDocs) {
+            seenPaths.reserve(seenPaths.size() + newDocs.size());
+            docs.reserve(docs.size() + newDocs.size());
             for (auto& d : newDocs) {
                 if (seenPaths.insert(normalizePathForCompare(d.filePath)).second) {
                     docs.push_back(std::move(d));
