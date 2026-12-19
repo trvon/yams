@@ -1010,9 +1010,24 @@ boost::asio::awaitable<void> DaemonMetrics::pollingLoop() {
             }
 
             if (updateCounts) {
+                std::uint64_t vecDbSize = 0;
+                bool sampledVecDbSize = false;
+                if (services_) {
+                    auto dd = services_->getResolvedDataDir();
+                    if (!dd.empty()) {
+                        std::error_code ec;
+                        const auto sz = std::filesystem::file_size(dd / "vectors.db", ec);
+                        vecDbSize = ec ? 0 : static_cast<std::uint64_t>(sz);
+                        sampledVecDbSize = true;
+                    }
+                }
                 {
                     std::unique_lock lock(cacheMutex_);
                     lastDocCountsAt_ = now;
+                    if (sampledVecDbSize) {
+                        cachedVectorDbSizeBytes_ = vecDbSize;
+                        hasVectorDbSizeCache_ = true;
+                    }
                 }
                 // Check if search engine needs re-tuning based on corpus growth
                 // Delegate to SearchComponent which handles rate limiting and atomic guards
@@ -1948,29 +1963,39 @@ void DaemonMetrics::populateResourceVectorSnapshot(MetricsSnapshot& out, bool de
             // and even cheap getters can block health checks. Use only cached counters and
             // readiness atomics here so status remains responsive while startup progresses.
             std::size_t liveVectorRows = 0;
-            // Size via filepath
-            try {
-                auto dd = services_->getResolvedDataDir();
-                if (!dd.empty()) {
-                    auto vdb = dd / "vectors.db";
-                    if (std::filesystem::exists(vdb)) {
-                        out.vectorDbSizeBytes = std::filesystem::file_size(vdb);
-                    }
-                }
-            } catch (...) {
-                spdlog::debug(
-                    "[DaemonMetrics] best-effort metric probe failed with unknown exception");
-            }
-            // Exact rows via cached value ONLY (updated periodically in background)
+            // Exact rows and file size via cached values (updated periodically in background).
+            bool needVectorDbSizeFallback = false;
             {
                 std::shared_lock lock(cacheMutex_);
                 out.vectorRowsExact = std::max<std::uint64_t>(cachedVectorRows_, liveVectorRows);
+                if (hasVectorDbSizeCache_) {
+                    out.vectorDbSizeBytes = static_cast<std::size_t>(cachedVectorDbSizeBytes_);
+                } else {
+                    needVectorDbSizeFallback = true;
+                }
+            }
+            if (needVectorDbSizeFallback) {
+                try {
+                    auto dd = services_->getResolvedDataDir();
+                    if (!dd.empty()) {
+                        std::error_code ec;
+                        const auto sz = std::filesystem::file_size(dd / "vectors.db", ec);
+                        if (!ec) {
+                            out.vectorDbSizeBytes = static_cast<std::size_t>(sz);
+                        }
+                    }
+                } catch (...) {
+                    spdlog::debug(
+                        "[DaemonMetrics] best-effort metric probe failed with unknown exception");
+                }
             }
             // Per-subsystem plots (vector DB rows and file size bytes)
-            if (out.vectorRowsExact > 0)
+            if (out.vectorRowsExact > 0) {
                 YAMS_PLOT("vector.rows", static_cast<double>(out.vectorRowsExact));
-            if (out.vectorDbSizeBytes > 0)
+            }
+            if (out.vectorDbSizeBytes > 0) {
                 YAMS_PLOT("vector.db.bytes", static_cast<double>(out.vectorDbSizeBytes));
+            }
         }
     } catch (...) {
         spdlog::debug("[DaemonMetrics] best-effort metric probe failed with unknown exception");
