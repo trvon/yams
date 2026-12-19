@@ -35,15 +35,7 @@ public:
 
 private:
     static void set(const char* value) {
-#ifdef _WIN32
-        _putenv_s("YAMS_CLI_PERF_TRACE", value ? value : "");
-#else
-        if (value == nullptr) {
-            ::unsetenv("YAMS_CLI_PERF_TRACE");
-        } else {
-            ::setenv("YAMS_CLI_PERF_TRACE", value, 1);
-        }
-#endif
+        (void)yams::config::set_environment("YAMS_CLI_PERF_TRACE", value);
     }
 
     bool hadOld_{false};
