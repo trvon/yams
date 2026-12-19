@@ -5,6 +5,7 @@
 #include <yams/app/services/service_utils.hpp>
 #include <yams/app/services/services.hpp>
 #include <yams/app/services/simd_newline_scanner.hpp>
+#include <yams/app/services/verified_blob_cache.hpp>
 #include <yams/common/fs_utils.h>
 #include <yams/common/string_utils.h>
 #include <yams/common/utf8_utils.h>
@@ -1239,16 +1240,44 @@ public:
                         }
                     }
                     const auto retrievalStart = GrepClock::now();
-                    auto bytesResult = ctx_.store->retrieveBytes(doc.sha256Hash);
+                    std::shared_ptr<const std::vector<std::byte>> cachedBytes;
+                    if (ctx_.verifiedBlobCache && !doc.sha256Hash.empty()) {
+                        cachedBytes = ctx_.verifiedBlobCache->get(doc.sha256Hash);
+                    }
+                    std::vector<std::byte> fetchedBytes;
+                    const char* data = nullptr;
+                    size_t dataSize = 0;
+                    bool hasBytes = false;
+                    if (cachedBytes) {
+                        data = reinterpret_cast<const char*>(cachedBytes->data());
+                        dataSize = cachedBytes->size();
+                        hasBytes = true;
+                    } else {
+                        auto bytesResult = ctx_.store->retrieveBytes(doc.sha256Hash);
+                        if (bytesResult) {
+                            if (ctx_.verifiedBlobCache && !doc.sha256Hash.empty() &&
+                                bytesResult.value().size() <=
+                                    ctx_.verifiedBlobCache->maxEntryBytes()) {
+                                auto shared = std::make_shared<const std::vector<std::byte>>(
+                                    std::move(bytesResult).value());
+                                ctx_.verifiedBlobCache->put(doc.sha256Hash, shared);
+                                cachedBytes = std::move(shared);
+                                data = reinterpret_cast<const char*>(cachedBytes->data());
+                                dataSize = cachedBytes->size();
+                            } else {
+                                fetchedBytes = std::move(bytesResult).value();
+                                data = reinterpret_cast<const char*>(fetchedBytes.data());
+                                dataSize = fetchedBytes.size();
+                            }
+                            hasBytes = true;
+                        }
+                    }
                     localContentRetrievalMs += static_cast<std::uint64_t>(
                         std::chrono::duration_cast<std::chrono::milliseconds>(GrepClock::now() -
                                                                               retrievalStart)
                             .count());
 
-                    if (bytesResult) {
-                        const auto& bytes = bytesResult.value();
-                        const char* data = reinterpret_cast<const char*>(bytes.data());
-                        const size_t dataSize = bytes.size();
+                    if (hasBytes) {
                         localBytesScanned += dataSize;
 
                         // Whole-buffer literal pre-check: when no '\r' exists to fuse across CR

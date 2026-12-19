@@ -3324,6 +3324,15 @@ if catch2_dep.found()
 
 #Service tests
   catch2_test_table += [{
+    'name': 'verified_blob_cache',
+    'target': 'verified_blob_cache',
+    'sources': files('unit/app/services/verified_blob_cache_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'services', 'grep'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
     'name': 'grep_service',
     'target': 'grep_service',
     'sources': files('unit/app/services/grep_service_test.cpp'),

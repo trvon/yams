@@ -1073,6 +1073,7 @@ private:
     /// so long request loops return OperationCancelled instead of pinning WorkCoordinator workers.
     std::shared_ptr<std::atomic<bool>> shutdownCancellation_ =
         std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<app::services::VerifiedBlobCache> verifiedBlobCache_;
 
     std::unique_ptr<WorkCoordinator> workCoordinator_;
     /// Dedicated thread pool for blocking I/O (database open, migrations).

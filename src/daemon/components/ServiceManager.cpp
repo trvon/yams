@@ -62,6 +62,7 @@
 #include <simeon/static_embedding.hpp>
 #include <yams/api/content_store_builder.h>
 #include <yams/app/services/services.hpp>
+#include <yams/app/services/verified_blob_cache.hpp>
 #include <yams/compat/thread_stop_compat.h>
 #include <yams/config/static_embedding_table.h>
 #include <yams/core/types.h>
@@ -845,6 +846,13 @@ ServiceManager::initializeImpl(const std::function<void()>& beforePoolConfigure)
     // Clear any stale shutdown marker from prior daemon lifecycles in this process.
     setOnnxShutdownMarker(false);
     shutdownCancellation_->store(false, std::memory_order_release);
+    if (!verifiedBlobCache_) {
+        const std::size_t blobCacheBytes =
+            TuneAdvisor::tuningProfile() == TuneAdvisor::Profile::Efficient
+                ? (8ULL * 1024ULL * 1024ULL)
+                : app::services::VerifiedBlobCache::kDefaultMaxTotalBytes;
+        verifiedBlobCache_ = std::make_shared<app::services::VerifiedBlobCache>(blobCacheBytes);
+    }
 
     // Validate data directory synchronously to fail fast if unwritable
     namespace fs = std::filesystem;
@@ -1280,6 +1288,9 @@ void ServiceManager::stopWorkCoordinatorForShutdown(
     // Cancel before interrupting SQL: a handler whose statement fails with SQLITE_INTERRUPT must
     // already observe the cancellation flag rather than retry or move on to the next query.
     shutdownCancellation_->store(true, std::memory_order_release);
+    if (verifiedBlobCache_) {
+        verifiedBlobCache_->clear();
+    }
     shutdownSignal_.emit(boost::asio::cancellation_type::terminal);
     if (databaseManager_) {
         databaseManager_->interruptPendingConnectionAcquiresForShutdown();
@@ -4136,6 +4147,14 @@ yams::app::services::AppContext ServiceManager::getAppContext() const {
                                 : (graphComponent ? graphComponent->getQueryService() : nullptr);
     ctx.contentExtractors = getContentExtractors();
     ctx.cancellationSignal = shutdownCancellation_;
+    if (verifiedBlobCache_) {
+        const auto pressure = ResourceGovernor::instance().getPressureLevel();
+        if (pressure >= ResourcePressureLevel::Critical) {
+            verifiedBlobCache_->clear();
+        } else {
+            ctx.verifiedBlobCache = verifiedBlobCache_;
+        }
+    }
 
     // Log vector capability status
     auto modelProvider = loadModelProvider();
