@@ -154,3 +154,89 @@ TEST_CASE("KGRelationSummary resolves legacy file key input", "[unit][metadata][
     REQUIRE_FALSE(summary->topRelations.empty());
     CHECK(summary->topRelations.front().first == "includes");
 }
+
+TEST_CASE("KGRelationSummary batch matches single-file queries and respects bidirectional ordering",
+          "[unit][metadata][kg][relations]") {
+    KGRelationSummaryFixture fix;
+
+    auto addNode = [&](const char* key, const char* type) {
+        KGNode n;
+        n.nodeKey = key;
+        n.type = std::string(type);
+        auto id = fix.store->upsertNode(n);
+        REQUIRE(id.has_value());
+        return id.value();
+    };
+
+    const auto fileA = addNode("path:file:/repo/a.cpp", "file");
+    const auto docA = addNode("doc:hashA", "document");
+    const auto fileB = addNode("file:/repo/b.cpp", "file");
+    const auto sym1 = addNode("symbol:s1", "symbol");
+    const auto sym2 = addNode("symbol:s2", "symbol");
+    const auto sym3 = addNode("symbol:s3", "symbol");
+
+    auto addEdge = [&](std::int64_t src, std::int64_t dst, const char* rel, float weight) {
+        KGEdge e;
+        e.srcNodeId = src;
+        e.dstNodeId = dst;
+        e.relation = rel;
+        e.weight = weight;
+        REQUIRE(fix.store->addEdge(e).has_value());
+    };
+
+    addEdge(fileA, docA, "has_version", 1.0f);
+    addEdge(docA, sym1, "calls", 0.9f);
+    addEdge(docA, sym2, "calls", 0.5f);
+    addEdge(sym3, docA, "references", 0.95f); // incoming edge to docA
+    addEdge(fileB, sym1, "includes", 0.7f);
+
+    // Direct test of getEdgesBidirectionalBatch ordering and per-node limit
+    auto bidirBatch =
+        fix.store->getEdgesBidirectionalBatch({docA, fileB, docA, 999999}, std::nullopt, 2);
+    REQUIRE(bidirBatch.has_value());
+    REQUIRE(bidirBatch.value().contains(docA));
+    REQUIRE(bidirBatch.value().at(docA).size() == 2);
+    // Highest weights for docA are 1.0 (has_version) and 0.95 (incoming references)
+    CHECK(bidirBatch.value().at(docA)[0].weight >= bidirBatch.value().at(docA)[1].weight);
+    CHECK(bidirBatch.value().at(docA)[0].relation == "has_version");
+    CHECK(bidirBatch.value().at(docA)[1].relation == "references");
+    REQUIRE(bidirBatch.value().contains(fileB));
+    CHECK(bidirBatch.value().at(fileB).size() == 1);
+    CHECK_FALSE(bidirBatch.value().contains(999999));
+
+    // Relation-filtered batch query
+    auto callsOnly =
+        fix.store->getEdgesBidirectionalBatch({docA, fileB}, std::string_view("calls"), 10);
+    REQUIRE(callsOnly.has_value());
+    REQUIRE(callsOnly.value().contains(docA));
+    CHECK(callsOnly.value().at(docA).size() == 2);
+    CHECK_FALSE(callsOnly.value().contains(fileB));
+
+    // Parity between collectFileRelationSummariesBatch and collectFileRelationSummary
+    std::vector<FileRelationQuery> queries{
+        FileRelationQuery{.path = "/repo/a.cpp", .hash = std::string_view("hashA")},
+        FileRelationQuery{.path = "/repo/b.cpp", .hash = std::nullopt},
+        FileRelationQuery{.path = "/repo/missing.cpp", .hash = std::string_view("nohash")},
+        FileRelationQuery{.path = "", .hash = std::nullopt},
+    };
+    auto batch = collectFileRelationSummariesBatch(fix.store.get(), queries);
+    REQUIRE(batch.size() == queries.size());
+
+    for (std::size_t i = 0; i < queries.size(); ++i) {
+        auto single = collectFileRelationSummary(fix.store.get(), queries[i].path, queries[i].hash);
+        REQUIRE(batch[i].has_value() == single.has_value());
+        if (single.has_value()) {
+            CHECK(batch[i]->totalEdges == single->totalEdges);
+            CHECK(batch[i]->topRelations == single->topRelations);
+        }
+    }
+    REQUIRE(batch[0].has_value());
+    CHECK(batch[0]->totalEdges == 4);
+    CHECK(batch[0]->topRelations.front().first == "calls");
+    CHECK(batch[0]->topRelations.front().second == 2);
+    REQUIRE(batch[1].has_value());
+    CHECK(batch[1]->totalEdges == 1);
+    CHECK(batch[1]->topRelations.front().first == "includes");
+    CHECK_FALSE(batch[2].has_value());
+    CHECK_FALSE(batch[3].has_value());
+}

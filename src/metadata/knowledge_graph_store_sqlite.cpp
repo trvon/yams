@@ -628,22 +628,26 @@ private:
             const auto batchSize =
                 std::min<std::size_t>(kMaxSqlVars, static_cast<std::size_t>(variableLimit));
 
-            // Hold one read snapshot across all chunks; savepoints compose safely with
-            // caller-owned transactions.
-            auto started = db.execute("SAVEPOINT yams_node_batch_read");
-            if (!started) {
-                return started.error();
-            }
+            // Hold one read snapshot across multiple chunks; a single SELECT already executes
+            // against a consistent SQLite snapshot without SAVEPOINT/RELEASE overhead.
+            const bool useSavepoint = uniqueValues.size() > batchSize;
             struct Savepoint {
                 Database& db;
-                bool active{true};
+                bool active{false};
                 ~Savepoint() {
                     if (active) {
                         (void)db.execute("ROLLBACK TO yams_node_batch_read");
                         (void)db.execute("RELEASE yams_node_batch_read");
                     }
                 }
-            } savepoint{db};
+            } savepoint{db, false};
+            if (useSavepoint) {
+                auto started = db.execute("SAVEPOINT yams_node_batch_read");
+                if (!started) {
+                    return started.error();
+                }
+                savepoint.active = true;
+            }
 
             std::vector<KGNode> out;
             out.reserve(uniqueValues.size());
@@ -679,11 +683,13 @@ private:
                 offset += count;
             }
 
-            auto released = db.execute("RELEASE yams_node_batch_read");
-            if (!released) {
-                return released.error();
+            if (savepoint.active) {
+                auto released = db.execute("RELEASE yams_node_batch_read");
+                if (!released) {
+                    return released.error();
+                }
+                savepoint.active = false;
             }
-            savepoint.active = false;
             return out;
         });
     }
@@ -1641,6 +1647,152 @@ public:
                 if (!stmt.isNull(6))
                     e.properties = stmt.getString(6);
                 out.push_back(std::move(e));
+            }
+            return out;
+        });
+    }
+
+    Result<std::unordered_map<std::int64_t, std::vector<KGEdge>>>
+    getEdgesBidirectionalBatch(const std::vector<std::int64_t>& nodeIds,
+                               std::optional<std::string_view> relation,
+                               std::size_t limitPerNode) override {
+        using ResultMap = std::unordered_map<std::int64_t, std::vector<KGEdge>>;
+        if (nodeIds.empty() || limitPerNode == 0) {
+            return ResultMap{};
+        }
+        if (limitPerNode > static_cast<std::size_t>(std::numeric_limits<int64_t>::max())) {
+            return Error{ErrorCode::InvalidArgument,
+                         "Per-node edge limit exceeds SQLite integer range"};
+        }
+        auto uniqueIds = nodeIds;
+        std::sort(uniqueIds.begin(), uniqueIds.end());
+        uniqueIds.erase(std::unique(uniqueIds.begin(), uniqueIds.end()), uniqueIds.end());
+
+        return readPool()->withConnection([&](Database& db) -> Result<ResultMap> {
+            // Each nodeId appears twice (src_node_id IN (...) and dst_node_id IN (...)),
+            // plus 1 limit parameter and optional 2 relation parameters.
+            const int fixedParameters = relation ? 3 : 1;
+            const int variableLimit =
+                sqlite3_limit(db.rawHandle(), SQLITE_LIMIT_VARIABLE_NUMBER, -1);
+            if (variableLimit < fixedParameters + 2) {
+                return Error{ErrorCode::InvalidArgument,
+                             "SQLite variable limit cannot fit a bidirectional edge batch query"};
+            }
+            const auto maxNodesForVars =
+                static_cast<std::size_t>(variableLimit - fixedParameters) / 2;
+            const auto batchSize = std::min<std::size_t>(250, maxNodesForVars);
+
+            const bool useSavepoint = uniqueIds.size() > batchSize;
+            struct Savepoint {
+                Database& db;
+                bool active{false};
+                ~Savepoint() {
+                    if (active) {
+                        (void)db.execute("ROLLBACK TO yams_edge_bidir_batch_read");
+                        (void)db.execute("RELEASE yams_edge_bidir_batch_read");
+                    }
+                }
+            } savepoint{db, false};
+            if (useSavepoint) {
+                auto started = db.execute("SAVEPOINT yams_edge_bidir_batch_read");
+                if (!started) {
+                    return started.error();
+                }
+                savepoint.active = true;
+            }
+
+            ResultMap out;
+            out.reserve(uniqueIds.size());
+            for (std::size_t offset = 0; offset < uniqueIds.size();) {
+                const auto count = std::min(batchSize, uniqueIds.size() - offset);
+                const auto placeholders = buildSqlPlaceholders(count);
+                std::string sql =
+                    "WITH combined AS ("
+                    "SELECT src_node_id AS anchor_id, id, src_node_id, dst_node_id, relation, "
+                    "weight, created_time, properties FROM kg_edges WHERE src_node_id IN (" +
+                    placeholders + ")";
+                if (relation) {
+                    sql += " AND relation = ?";
+                }
+                sql += " UNION ALL "
+                       "SELECT dst_node_id AS anchor_id, id, src_node_id, dst_node_id, relation, "
+                       "weight, created_time, properties FROM kg_edges WHERE dst_node_id IN (" +
+                       placeholders + ")";
+                if (relation) {
+                    sql += " AND relation = ?";
+                }
+                sql += "), ranked AS ("
+                       "SELECT anchor_id, id, src_node_id, dst_node_id, relation, weight, "
+                       "created_time, properties, "
+                       "ROW_NUMBER() OVER (PARTITION BY anchor_id "
+                       "ORDER BY weight DESC, created_time DESC, id DESC) AS rn "
+                       "FROM combined) "
+                       "SELECT anchor_id, id, src_node_id, dst_node_id, relation, weight, "
+                       "created_time, properties FROM ranked WHERE rn <= ? ORDER BY anchor_id, rn";
+
+                auto stmtR = db.prepare(sql);
+                if (!stmtR) {
+                    return stmtR.error();
+                }
+                auto stmt = std::move(stmtR).value();
+
+                int idx = 1;
+                for (std::size_t i = 0; i < count; ++i) {
+                    if (auto bound = stmt.bind(idx++, uniqueIds[offset + i]); !bound) {
+                        return bound.error();
+                    }
+                }
+                if (relation) {
+                    if (auto bound = stmt.bind(idx++, *relation); !bound) {
+                        return bound.error();
+                    }
+                }
+                for (std::size_t i = 0; i < count; ++i) {
+                    if (auto bound = stmt.bind(idx++, uniqueIds[offset + i]); !bound) {
+                        return bound.error();
+                    }
+                }
+                if (relation) {
+                    if (auto bound = stmt.bind(idx++, *relation); !bound) {
+                        return bound.error();
+                    }
+                }
+                if (auto bound = stmt.bind(idx, static_cast<int64_t>(limitPerNode)); !bound) {
+                    return bound.error();
+                }
+
+                while (true) {
+                    auto step = stmt.step();
+                    if (!step) {
+                        return step.error();
+                    }
+                    if (!step.value()) {
+                        break;
+                    }
+                    const auto anchorId = stmt.getInt64(0);
+                    KGEdge edge;
+                    edge.id = stmt.getInt64(1);
+                    edge.srcNodeId = stmt.getInt64(2);
+                    edge.dstNodeId = stmt.getInt64(3);
+                    edge.relation = stmt.getString(4);
+                    edge.weight = static_cast<float>(stmt.getDouble(5));
+                    if (!stmt.isNull(6)) {
+                        edge.createdTime = stmt.getInt64(6);
+                    }
+                    if (!stmt.isNull(7)) {
+                        edge.properties = stmt.getString(7);
+                    }
+                    out[anchorId].push_back(std::move(edge));
+                }
+                offset += count;
+            }
+
+            if (savepoint.active) {
+                auto released = db.execute("RELEASE yams_edge_bidir_batch_read");
+                if (!released) {
+                    return released.error();
+                }
+                savepoint.active = false;
             }
             return out;
         });
