@@ -32,6 +32,7 @@
 #include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
+#include <yams/daemon/p2p/p2p_manager.h>
 #include <yams/mcp/mcp_server.h>
 #include <yams/memory_sync/memory_sync_service.h>
 #include <yams/memory_sync/records.h>

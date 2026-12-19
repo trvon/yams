@@ -68,13 +68,11 @@
 #include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/daemon/daemon.h>
 #include <yams/daemon/ipc/retrieval_session.h>
-#include <yams/daemon/p2p/p2p_manager.h>
 #include <yams/daemon/resource/abi_entity_extractor_adapter.h>
 #include <yams/daemon/resource/external_plugin_host.h>
 #include <yams/daemon/resource/plugin_host.h>
 #include <yams/extraction/content_extractor.h>
 #include <yams/memory_sync/apply_health.h>
-#include <yams/memory_sync/memory_sync_service.h>
 #include <yams/profiling.h>
 #include <yams/search/search_engine.h>
 #include <yams/search/search_execution_context.h>
@@ -92,7 +90,15 @@ class MetadataRepository;
 } // namespace yams::metadata
 namespace yams::memory_sync {
 class MemorySyncService;
+enum class EraseReadinessProbe : std::uint8_t;
 } // namespace yams::memory_sync
+
+namespace yams::daemon::p2p {
+class P2pManager;
+struct P2pLocalIdentity;
+struct P2pSyncResult;
+struct PeerRegistryRecord;
+} // namespace yams::daemon::p2p
 namespace yams::search {
 class SearchEngine;
 class SearchEngineBuilder;
@@ -489,8 +495,8 @@ public:
     yams::memory_sync::MemorySyncService* testingMemorySyncService() const noexcept {
         return memorySync_.get();
     }
-    void
-    testingSetMemorySyncService(std::unique_ptr<yams::memory_sync::MemorySyncService> service) {
+    template <typename ServiceT = yams::memory_sync::MemorySyncService>
+    void testingSetMemorySyncService(std::unique_ptr<ServiceT> service) {
         memorySync_ = std::move(service);
     }
     void testingSetMemorySyncStageObserver(std::function<void(std::string_view)> observer) {
@@ -1239,7 +1245,8 @@ private:
     // replicated record deleted or changed locally) is repaired within that bound. Guarded by
     // memorySyncApplyMutex_. Holds the last settled pass's overlay rows (bounded by the
     // merged-cache limit).
-    std::optional<memory_sync::MemorySyncService::AdapterInputs> lastSettledMemorySyncApplyInputs_;
+    struct SettledMemorySyncApplyInputs;
+    std::shared_ptr<SettledMemorySyncApplyInputs> lastSettledMemorySyncApplyInputs_;
     // Graph change generation after the last settled pass, set only when that pass deferred
     // topology edges; a different reading means an endpoint may have appeared locally.
     std::optional<std::uint64_t> lastSettledTopologyDeferredKgGeneration_;

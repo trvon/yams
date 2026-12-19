@@ -28,6 +28,7 @@
 #include <yams/config/config_helpers.h>
 #include <yams/config/config_migration.h>
 #include <yams/core/assert.hpp>
+#include <yams/memory_sync/memory_sync_service.h>
 
 #ifdef _WIN32
 #include <aclapi.h>

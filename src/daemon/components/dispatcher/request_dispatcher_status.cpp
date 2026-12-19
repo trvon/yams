@@ -21,6 +21,7 @@
 #include <yams/daemon/ipc/mux_metrics_registry.h>
 #include <yams/daemon/ipc/stream_metrics_registry.h>
 #include <yams/daemon/metric_keys.h>
+#include <yams/daemon/p2p/p2p_manager.h>
 #include <yams/metadata/kg_topology_analysis.h>
 #include <yams/storage/corpus_stats.h>
 #include <yams/vector/vector_database.h>
