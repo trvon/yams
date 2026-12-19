@@ -64,6 +64,7 @@
 #include <yams/daemon/components/VectorIndexCoordinator.h>
 #include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/daemon/daemon.h>
+#include <yams/metadata/metadata_insert_writer.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/storage/reference_counter.h>
 #include <yams/storage/reference_counter_writer.h>

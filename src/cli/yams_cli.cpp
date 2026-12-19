@@ -25,7 +25,9 @@
 #include <yams/daemon/resource/abi_model_provider_adapter.h>
 #include <yams/daemon/resource/abi_plugin_loader.h>
 #include <yams/metadata/database.h>
+#include <yams/metadata/kg_write_buffer.h>
 #include <yams/metadata/knowledge_graph_store.h>
+#include <yams/metadata/metadata_insert_writer.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/migration.h>
 #include <yams/plugins/model_provider_v1.h>

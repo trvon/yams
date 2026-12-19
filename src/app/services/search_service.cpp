@@ -1,9 +1,12 @@
 #include <spdlog/spdlog.h>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <yams/api/content_store.h>
 #include <yams/app/services/extract_scope.h>
 #include <yams/app/services/path_projection.hpp>
 #include <yams/app/services/retrieval_path_policy.hpp>
@@ -26,6 +29,7 @@
 #include <yams/search/query_qualifiers.hpp>
 #include <yams/search/query_router.h>
 #include <yams/search/query_text_utils.h>
+#include <yams/search/search_engine.h>
 #include <yams/search/search_execution_context.h>
 #include <yams/search/search_facets.h>
 

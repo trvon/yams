@@ -16,6 +16,7 @@
 #include "../../common/test_helpers_catch2.h"
 #include "test_daemon_harness.h"
 
+#include <yams/api/content_store.h>
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/daemon.h>

@@ -18,6 +18,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/use_future.hpp>
+#include <yams/api/content_store.h>
 #include <yams/core/cpp23_features.hpp>
 #include <yams/daemon/components/InternalEventBus.h>
 

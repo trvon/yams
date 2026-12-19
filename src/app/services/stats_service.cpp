@@ -1,6 +1,7 @@
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <unordered_set>
+#include <yams/api/content_store.h>
 #include <yams/app/services/services.hpp>
 #include <yams/metadata/query_helpers.h>
 #include <yams/vector/vector_database.h>

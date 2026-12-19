@@ -17,6 +17,7 @@
 #include "tests/integration/daemon/require_daemon_started.h"
 #include "tests/integration/daemon/test_async_helpers.h"
 #include "tests/integration/daemon/test_daemon_harness.h"
+#include <yams/api/content_store.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/daemon.h>

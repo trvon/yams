@@ -32,6 +32,7 @@
 #include <yams/core/cpp23_features.hpp>
 #include <yams/ingest/ingest_helpers.h>
 #include <yams/metadata/knowledge_graph_store.h>
+#include <yams/metadata/metadata_insert_writer.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/path_utils.h>
 #include <yams/metadata/query_helpers.h>
