@@ -2854,6 +2854,29 @@ MetadataRepository::queryDocumentsForListProjection(const DocumentQueryOptions& 
     return result;
 }
 
+namespace {
+
+bool isUnfilteredGrepCandidateQuery(const DocumentQueryOptions& o) noexcept {
+    if (o.exactPath || o.pathPrefix || o.containsFragment || o.fileName || o.fileNamePattern ||
+        o.extension || !o.extensions.empty() || o.mimeType || o.minFileSize || o.maxFileSize ||
+        o.textOnly || o.binaryOnly || !o.tags.empty() || o.createdAfter || o.createdBefore ||
+        o.modifiedAfter || o.modifiedBefore || o.indexedAfter || o.indexedBefore ||
+        o.changedSince || o.idGreaterThan || o.limit != 0 || o.offset != 0 || o.orderByIdAsc ||
+        o.orderByNameAsc || o.pathsOnly || o.includeExpired || !o.metadataFilters.empty() ||
+        !o.metadataAnyFilters.empty() || !o.metadataAnyTags.empty() ||
+        !o.extractionStatuses.empty() || !o.repairStatuses.empty() || o.maxRepairAttempts != 0 ||
+        o.hasEmbedding.has_value() || o.onlyMissingContent || o.stalledBefore ||
+        o.repairAttemptedBefore || !o.documentIds.empty()) {
+        return false;
+    }
+    if (o.likePattern.has_value() && *o.likePattern != "%") {
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 Result<std::vector<GrepCandidateProjection>>
 MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& requested) {
     YAMS_ZONE_SCOPED_N("MetadataRepo::queryDocumentsForGrepCandidates");
@@ -2862,6 +2885,22 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
     options.containsUsesFts = requested.containsUsesFts && !options.usePathLocations;
     YAMS_PLOT("metadata_repo::grep_candidates_limit", static_cast<int64_t>(options.limit));
     YAMS_PLOT("metadata_repo::grep_candidates_offset", static_cast<int64_t>(options.offset));
+
+    const bool canCacheUnfiltered =
+        isUnfilteredGrepCandidateQuery(options) && (!hasExpiresAt_ || getNextExpiryEpoch() == 0);
+    const uint64_t cacheSeqBefore =
+        canCacheUnfiltered ? metadataChangeCounter_.load(std::memory_order_seq_cst) : 0;
+    if (canCacheUnfiltered) {
+        std::lock_guard<std::mutex> lk(grepCandidatesCache_.mutex);
+        if (grepCandidatesCache_.valid && grepCandidatesCache_.changeSeq == cacheSeqBefore &&
+            grepCandidatesCache_.usePathLocations == options.usePathLocations &&
+            grepCandidatesCache_.currentPathsOnly == options.currentPathsOnly &&
+            grepCandidatesCache_.excludeBinaryMimeTypes == options.excludeBinaryMimeTypes) {
+            YAMS_PLOT("metadata_repo::grep_candidates_results",
+                      static_cast<int64_t>(grepCandidatesCache_.items.size()));
+            return grepCandidatesCache_.items;
+        }
+    }
 
     constexpr std::size_t kMaxDocumentIdChunkSize = 300;
     if (options.documentIds.size() > kMaxDocumentIdChunkSize) {
@@ -3009,6 +3048,17 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
             return execResult;
         });
     if (result) {
+        constexpr std::size_t kMaxCachedGrepCandidates = 50000;
+        if (canCacheUnfiltered && result.value().size() <= kMaxCachedGrepCandidates &&
+            metadataChangeCounter_.load(std::memory_order_seq_cst) == cacheSeqBefore) {
+            std::lock_guard<std::mutex> lk(grepCandidatesCache_.mutex);
+            grepCandidatesCache_.changeSeq = cacheSeqBefore;
+            grepCandidatesCache_.usePathLocations = options.usePathLocations;
+            grepCandidatesCache_.currentPathsOnly = options.currentPathsOnly;
+            grepCandidatesCache_.excludeBinaryMimeTypes = options.excludeBinaryMimeTypes;
+            grepCandidatesCache_.items = result.value();
+            grepCandidatesCache_.valid = true;
+        }
         YAMS_PLOT("metadata_repo::grep_candidates_results",
                   static_cast<int64_t>(result.value().size()));
     }
