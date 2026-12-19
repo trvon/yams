@@ -45,7 +45,6 @@ bool stream_trace_enabled() {
 #include <boost/asio/write.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <cctype>
 #include <condition_variable>
 #include <cstddef>

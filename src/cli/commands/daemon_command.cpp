@@ -2694,7 +2694,7 @@ private:
             if (pos <= 0) {
                 return reversed;
             }
-            constexpr std::streamoff kChunkBytes = 64 * 1024;
+            constexpr std::streamoff kChunkBytes = std::streamoff{64} * 1024;
             std::string carry;
             std::string chunk;
             bool skipTrailingEmpty = true;
