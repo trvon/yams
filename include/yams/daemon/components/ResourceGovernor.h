@@ -142,6 +142,7 @@ struct ResourceSnapshot {
 struct ScalingCaps {
     std::uint32_t ingestWorkers{0}; // 0 = use TuneAdvisor default
     std::uint32_t searchConcurrency{0};
+    std::uint32_t listConcurrency{0};
     std::uint32_t grepConcurrency{0};
     std::uint32_t extractionConcurrency{0};
     std::uint32_t kgConcurrency{0};
@@ -299,6 +300,9 @@ public:
 
     /// Get maximum allowed search concurrency under current pressure
     [[nodiscard]] std::uint32_t maxSearchConcurrency() const;
+
+    /// Get maximum allowed list concurrency under current pressure
+    [[nodiscard]] std::uint32_t maxListConcurrency() const;
 
     /// Get maximum allowed grep concurrency under current pressure
     [[nodiscard]] std::uint32_t maxGrepConcurrency() const;

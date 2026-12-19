@@ -126,6 +126,10 @@ struct DaemonStats {
     std::atomic<uint64_t> grepRequestsActive{0};
     std::atomic<uint64_t> grepRequestsRejected{0};
     std::atomic<uint64_t> searchRequestsRejected{0};
+    // Live adaptive concurrency limits published by RequestDispatcher (0 = static/unset).
+    std::atomic<uint32_t> searchAdaptiveLimit{0};
+    std::atomic<uint32_t> listAdaptiveLimit{0};
+    std::atomic<uint32_t> grepAdaptiveLimit{0};
     std::atomic<uint64_t> addRequestsDeferred{0};
     std::atomic<uint64_t> addRequestsRejected{0};
     std::atomic<uint64_t> addDispatchSamples{0};

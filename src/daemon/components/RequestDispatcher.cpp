@@ -38,6 +38,7 @@
 #include <yams/app/services/services.hpp>
 #include <yams/app/services/session_service.hpp>
 #include <yams/common/name_resolver.h>
+#include <yams/daemon/components/AdaptiveConcurrencyLimiter.h>
 #include <yams/daemon/components/admission_wait_queue.hpp>
 #include <yams/daemon/components/DaemonLifecycleFsm.h>
 #include <yams/daemon/components/DaemonMetrics.h>
@@ -376,13 +377,40 @@ struct RequestDispatcher::ListWaitHub
     }
 };
 
+namespace {
+std::shared_ptr<AdaptiveConcurrencyLimiter> makeLaneLimiter(uint32_t baseline) {
+    const uint32_t hw = std::max<uint32_t>(1u, TuneAdvisor::hardwareConcurrency());
+    const uint32_t init = std::max<uint32_t>(1u, baseline);
+    const uint32_t maxLim = std::clamp<uint32_t>(std::max(init, hw), init, 16u);
+    const uint32_t minLim = std::max<uint32_t>(2u, std::min<uint32_t>(init, (init + 1u) / 2u));
+    return std::make_shared<AdaptiveConcurrencyLimiter>(AdaptiveConcurrencyLimiter::Config{
+        .initialLimit = init,
+        .minLimit = std::min(minLim, init),
+        .maxLimit = maxLim,
+    });
+}
+
+uint32_t computeAdaptiveHardCap(uint32_t governorCap, const AdaptiveConcurrencyLimiter& limiter) {
+    if (governorCap == 0) {
+        return 0;
+    }
+    if (ResourceGovernor::instance().getPressureLevel() == ResourcePressureLevel::Normal) {
+        return std::max(governorCap, limiter.maxLimit());
+    }
+    return governorCap;
+}
+} // namespace
+
 RequestDispatcher::RequestDispatcher(IDaemonLifecycle* lifecycle, ServiceManager* serviceManager,
                                      StateComponent* state)
     : lifecycle_(lifecycle), serviceManager_(serviceManager), state_(state),
       etagEpoch_(makeDispatcherEtagEpoch()), listWaitHub_(std::make_shared<ListWaitHub>()),
       searchWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
       listWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
-      grepWaitQueue_(std::make_shared<AdmissionWaitQueue>()) {}
+      grepWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
+      searchLimiter_(makeLaneLimiter(TuneAdvisor::searchConcurrencyLimit())),
+      listLimiter_(makeLaneLimiter(TuneAdvisor::listInflightLimit())),
+      grepLimiter_(makeLaneLimiter(TuneAdvisor::grepInflightLimit())) {}
 
 RequestDispatcher::RequestDispatcher(IDaemonLifecycle* lifecycle, ServiceManager* serviceManager,
                                      StateComponent* state, DaemonMetrics* metrics)
@@ -390,7 +418,10 @@ RequestDispatcher::RequestDispatcher(IDaemonLifecycle* lifecycle, ServiceManager
       etagEpoch_(makeDispatcherEtagEpoch()), listWaitHub_(std::make_shared<ListWaitHub>()),
       searchWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
       listWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
-      grepWaitQueue_(std::make_shared<AdmissionWaitQueue>()) {}
+      grepWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
+      searchLimiter_(makeLaneLimiter(TuneAdvisor::searchConcurrencyLimit())),
+      listLimiter_(makeLaneLimiter(TuneAdvisor::listInflightLimit())),
+      grepLimiter_(makeLaneLimiter(TuneAdvisor::grepInflightLimit())) {}
 
 RequestDispatcher::~RequestDispatcher() {
     (void)cancelPendingWaits();
@@ -998,6 +1029,126 @@ RequestDispatcher::acquireBoundedAdmission(std::atomic<uint64_t>& activeCounter,
 
 void RequestDispatcher::recordRejected(std::atomic<uint64_t>& counter) {
     counter.fetch_add(1, std::memory_order_acq_rel);
+}
+
+uint32_t RequestDispatcher::effectiveSearchConcurrencyLimit() const {
+    const uint32_t govCap = ResourceGovernor::instance().maxSearchConcurrency();
+    if (!searchLimiter_ || TuneAdvisor::hasExplicitSearchConcurrencyOverride()) {
+        const uint32_t explicitLim = TuneAdvisor::searchConcurrencyLimit();
+        const uint32_t limit = govCap > 0 ? std::min(explicitLim, govCap) : explicitLim;
+        if (state_) {
+            state_->stats.searchAdaptiveLimit.store(limit, std::memory_order_relaxed);
+        }
+        return limit;
+    }
+    const uint32_t hardCap = computeAdaptiveHardCap(govCap, *searchLimiter_);
+    const uint32_t limit = searchLimiter_->effectiveLimit(hardCap);
+    if (state_) {
+        state_->stats.searchAdaptiveLimit.store(limit, std::memory_order_relaxed);
+    }
+    YAMS_PLOT("admission::search_limit", static_cast<int64_t>(limit));
+    return limit;
+}
+
+uint32_t RequestDispatcher::effectiveListConcurrencyLimit() const {
+    const uint32_t govCap = ResourceGovernor::instance().maxListConcurrency();
+    if (!listLimiter_ || TuneAdvisor::hasExplicitListInflightOverride()) {
+        const uint32_t explicitLim = TuneAdvisor::listInflightLimit();
+        const uint32_t limit = govCap > 0 ? std::min(explicitLim, govCap) : explicitLim;
+        if (state_) {
+            state_->stats.listAdaptiveLimit.store(limit, std::memory_order_relaxed);
+        }
+        return limit;
+    }
+    const uint32_t hardCap = computeAdaptiveHardCap(govCap, *listLimiter_);
+    const uint32_t limit = listLimiter_->effectiveLimit(hardCap);
+    if (state_) {
+        state_->stats.listAdaptiveLimit.store(limit, std::memory_order_relaxed);
+    }
+    YAMS_PLOT("admission::list_limit", static_cast<int64_t>(limit));
+    return limit;
+}
+
+uint32_t RequestDispatcher::effectiveGrepConcurrencyLimit() const {
+    const uint32_t govCap = ResourceGovernor::instance().maxGrepConcurrency();
+    if (!grepLimiter_ || TuneAdvisor::hasExplicitGrepInflightOverride()) {
+        const uint32_t explicitLim = TuneAdvisor::grepInflightLimit();
+        const uint32_t limit = govCap > 0 ? std::min(explicitLim, govCap) : explicitLim;
+        if (state_) {
+            state_->stats.grepAdaptiveLimit.store(limit, std::memory_order_relaxed);
+        }
+        return limit;
+    }
+    const uint32_t hardCap = computeAdaptiveHardCap(govCap, *grepLimiter_);
+    const uint32_t limit = grepLimiter_->effectiveLimit(hardCap);
+    if (state_) {
+        state_->stats.grepAdaptiveLimit.store(limit, std::memory_order_relaxed);
+    }
+    YAMS_PLOT("admission::grep_limit", static_cast<int64_t>(limit));
+    return limit;
+}
+
+void RequestDispatcher::recordSearchLatencySample(uint64_t rttUs, uint32_t inFlight,
+                                                  bool contention) {
+    if (!searchLimiter_ || TuneAdvisor::hasExplicitSearchConcurrencyOverride()) {
+        return;
+    }
+    const uint32_t govCap = ResourceGovernor::instance().maxSearchConcurrency();
+    const uint32_t hardCap = computeAdaptiveHardCap(govCap, *searchLimiter_);
+    const uint32_t prevLimit = searchLimiter_->effectiveLimit(hardCap);
+    searchLimiter_->recordSample(rttUs, inFlight, hardCap, contention);
+    const uint32_t nextLimit = searchLimiter_->effectiveLimit(hardCap);
+    if (nextLimit > prevLimit && searchWaitQueue_) {
+        for (uint32_t i = prevLimit; i < nextLimit; ++i) {
+            searchWaitQueue_->notifyOne();
+        }
+    }
+    if (state_) {
+        state_->stats.searchAdaptiveLimit.store(nextLimit, std::memory_order_relaxed);
+    }
+    YAMS_PLOT("admission::search_limit", static_cast<int64_t>(nextLimit));
+}
+
+void RequestDispatcher::recordListLatencySample(uint64_t rttUs, uint32_t inFlight,
+                                                bool contention) {
+    if (!listLimiter_ || TuneAdvisor::hasExplicitListInflightOverride()) {
+        return;
+    }
+    const uint32_t govCap = ResourceGovernor::instance().maxListConcurrency();
+    const uint32_t hardCap = computeAdaptiveHardCap(govCap, *listLimiter_);
+    const uint32_t prevLimit = listLimiter_->effectiveLimit(hardCap);
+    listLimiter_->recordSample(rttUs, inFlight, hardCap, contention);
+    const uint32_t nextLimit = listLimiter_->effectiveLimit(hardCap);
+    if (nextLimit > prevLimit && listWaitQueue_) {
+        for (uint32_t i = prevLimit; i < nextLimit; ++i) {
+            listWaitQueue_->notifyOne();
+        }
+    }
+    if (state_) {
+        state_->stats.listAdaptiveLimit.store(nextLimit, std::memory_order_relaxed);
+    }
+    YAMS_PLOT("admission::list_limit", static_cast<int64_t>(nextLimit));
+}
+
+void RequestDispatcher::recordGrepLatencySample(uint64_t rttUs, uint32_t inFlight,
+                                                bool contention) {
+    if (!grepLimiter_ || TuneAdvisor::hasExplicitGrepInflightOverride()) {
+        return;
+    }
+    const uint32_t govCap = ResourceGovernor::instance().maxGrepConcurrency();
+    const uint32_t hardCap = computeAdaptiveHardCap(govCap, *grepLimiter_);
+    const uint32_t prevLimit = grepLimiter_->effectiveLimit(hardCap);
+    grepLimiter_->recordSample(rttUs, inFlight, hardCap, contention);
+    const uint32_t nextLimit = grepLimiter_->effectiveLimit(hardCap);
+    if (nextLimit > prevLimit && grepWaitQueue_) {
+        for (uint32_t i = prevLimit; i < nextLimit; ++i) {
+            grepWaitQueue_->notifyOne();
+        }
+    }
+    if (state_) {
+        state_->stats.grepAdaptiveLimit.store(nextLimit, std::memory_order_relaxed);
+    }
+    YAMS_PLOT("admission::grep_limit", static_cast<int64_t>(nextLimit));
 }
 
 boost::asio::awaitable<RequestDispatcher::SearchAdmissionGuard>

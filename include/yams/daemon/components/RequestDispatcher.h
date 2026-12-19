@@ -12,6 +12,7 @@ namespace yams::daemon {
 
 class IDaemonLifecycle;
 class ServiceManager;
+class AdaptiveConcurrencyLimiter;
 class AdmissionWaitQueue;
 struct StateComponent;
 
@@ -252,6 +253,12 @@ private:
                             std::shared_ptr<AdmissionWaitQueue> waitQueue = nullptr);
     boost::asio::awaitable<SearchAdmissionGuard> acquireSearchAdmission(uint32_t concurrencyCap);
     void recordRejected(std::atomic<uint64_t>& counter);
+    uint32_t effectiveSearchConcurrencyLimit() const;
+    uint32_t effectiveListConcurrencyLimit() const;
+    uint32_t effectiveGrepConcurrencyLimit() const;
+    void recordSearchLatencySample(uint64_t rttUs, uint32_t inFlight, bool contention = false);
+    void recordListLatencySample(uint64_t rttUs, uint32_t inFlight, bool contention = false);
+    void recordGrepLatencySample(uint64_t rttUs, uint32_t inFlight, bool contention = false);
 
     struct ListWaitHub;
     enum class ListWaitOutcome { Changed, TimedOut, ShuttingDown, Busy, Canceled };
@@ -265,6 +272,9 @@ private:
     std::shared_ptr<AdmissionWaitQueue> searchWaitQueue_;
     std::shared_ptr<AdmissionWaitQueue> listWaitQueue_;
     std::shared_ptr<AdmissionWaitQueue> grepWaitQueue_;
+    std::shared_ptr<AdaptiveConcurrencyLimiter> searchLimiter_;
+    std::shared_ptr<AdaptiveConcurrencyLimiter> listLimiter_;
+    std::shared_ptr<AdaptiveConcurrencyLimiter> grepLimiter_;
 
     boost::asio::awaitable<ListWaitOutcome>
     waitForListChange(const std::shared_ptr<metadata::IMetadataRepository>& metaRepo,

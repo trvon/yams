@@ -600,12 +600,18 @@ public:
     // With minimum of 256 slots. Profile-scaled: Efficient=lower, Aggressive=higher.
     static uint32_t connectionSlotsTarget();
     static uint32_t searchConcurrencyLimit();
+    static bool hasExplicitSearchConcurrencyOverride() noexcept {
+        return searchConcurrencyOverride_.load(std::memory_order_relaxed) != 0;
+    }
     static uint32_t readPoolMaxConnections(uint32_t configuredMax);
 
     // Dedicated daemon-side list admission controls.
     // Defaults are profile-aware and can be overridden via tuning config.
     static uint32_t listInflightLimit();
     static void setListInflightLimit(uint32_t v);
+    static bool hasExplicitListInflightOverride() noexcept {
+        return listInflightLimitOverride_.load(std::memory_order_relaxed) != 0;
+    }
 
     static uint32_t listAdmissionWaitMs();
     static void setListAdmissionWaitMs(uint32_t v);
@@ -614,6 +620,9 @@ public:
     // Defaults are profile-aware and can be overridden via tuning config.
     static uint32_t grepInflightLimit();
     static void setGrepInflightLimit(uint32_t v);
+    static bool hasExplicitGrepInflightOverride() noexcept {
+        return grepInflightLimitOverride_.load(std::memory_order_relaxed) != 0;
+    }
 
     static uint32_t grepAdmissionWaitMs();
     static void setGrepAdmissionWaitMs(uint32_t v);
