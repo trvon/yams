@@ -232,10 +232,11 @@ struct AgentResult {
     std::array<std::vector<double>, static_cast<std::size_t>(OpKind::Count)> latenciesMs;
 };
 
-yams::daemon::ClientConfig makeClientConfig(const Config& cfg, boost::asio::any_io_executor exec) {
+yams::daemon::ClientConfig makeClientConfig(const Config& cfg) {
     yams::daemon::ClientConfig cc;
     cc.socketPath = cfg.socketPath;
-    cc.executor = std::move(exec);
+    // Leave cc.executor unset so AsioConnectionPool uses GlobalIOContext rather than binding
+    // the shared socket pool to a short-lived thread-local io_context.
     cc.transportMode = yams::daemon::ClientTransportMode::Socket;
     cc.autoStart = false;
     cc.enableChunkedResponses = false;
@@ -250,7 +251,7 @@ yams::daemon::ClientConfig makeClientConfig(const Config& cfg, boost::asio::any_
 
 std::vector<std::string> fetchSampleHashes(const Config& cfg) {
     boost::asio::io_context ioc;
-    yams::daemon::DaemonClient client(makeClientConfig(cfg, ioc.get_executor()));
+    yams::daemon::DaemonClient client(makeClientConfig(cfg));
     client.setStreamingEnabled(false);
     std::vector<std::string> hashes;
     boost::asio::co_spawn(
@@ -265,6 +266,8 @@ std::vector<std::string> fetchSampleHashes(const Config& cfg) {
                         hashes.push_back(doc.hash);
                     }
                 }
+            } else {
+                std::cerr << "[warn] fetchSampleHashes failed: " << res.error().message << "\n";
             }
             client.disconnect();
             co_return;
@@ -276,7 +279,7 @@ std::vector<std::string> fetchSampleHashes(const Config& cfg) {
 
 std::optional<yams::daemon::StatusResponse> fetchDaemonStatus(const Config& cfg) {
     boost::asio::io_context ioc;
-    yams::daemon::DaemonClient client(makeClientConfig(cfg, ioc.get_executor()));
+    yams::daemon::DaemonClient client(makeClientConfig(cfg));
     client.setStreamingEnabled(false);
     std::optional<yams::daemon::StatusResponse> out;
     boost::asio::co_spawn(
@@ -352,7 +355,7 @@ TierSummary runTier(const Config& cfg, int numAgents,
     for (int agentId = 0; agentId < numAgents; ++agentId) {
         threads.emplace_back([&, agentId]() {
             boost::asio::io_context ioc;
-            yams::daemon::DaemonClient client(makeClientConfig(cfg, ioc.get_executor()));
+            yams::daemon::DaemonClient client(makeClientConfig(cfg));
             client.setStreamingEnabled(false);
 
             auto& local = agentResults[static_cast<std::size_t>(agentId)];
