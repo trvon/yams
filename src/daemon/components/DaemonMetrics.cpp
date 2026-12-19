@@ -52,12 +52,10 @@
 #include <yams/storage/disk_pressure.h>
 #include <yams/vector/embedding_generator.h>
 #include <yams/vector/vector_database.h>
+#include <yams/profiling.h>
 #include <yams/version.hpp>
 #ifdef __unix__
 #include <sys/stat.h>
-#endif
-#if defined(TRACY_ENABLE)
-#include <tracy/Tracy.hpp>
 #endif
 
 #ifdef __APPLE__
@@ -1086,11 +1084,6 @@ boost::asio::awaitable<void> DaemonMetrics::pollingLoop() {
             if (refreshDetailed) {
                 dispatchDetailedCollect();
             }
-            try {
-            } catch (...) {
-                spdlog::debug(
-                    "[DaemonMetrics] best-effort metric probe failed with unknown exception");
-            }
         } catch (const std::exception& e) {
             spdlog::warn("DaemonMetrics: polling iteration failed: {}", e.what());
         } catch (...) {
@@ -1424,6 +1417,7 @@ void DaemonMetrics::scheduleBackgroundRefresh(bool detailed) const {
 }
 
 MetricsSnapshot DaemonMetrics::collectSnapshot(bool detailed) const {
+    YAMS_ZONE_SCOPED_N("DaemonMetrics::collectSnapshot");
     SnapshotSectionTimer timer(detailed ? "collect.detailed" : "collect.fast");
     MetricsSnapshot out;
     out.version = YAMS_VERSION_STRING;
@@ -1861,10 +1855,8 @@ void DaemonMetrics::populateRuntimeCounterSnapshot(MetricsSnapshot& out) const {
         out.muxActiveHandlers = msnap.activeHandlers;
         out.muxQueuedBytes = msnap.queuedBytes;
         out.muxWriterBudgetBytes = msnap.writerBudgetBytes;
-#if defined(TRACY_ENABLE)
-        TracyPlot("mux.queued.bytes", static_cast<double>(out.muxQueuedBytes));
-        TracyPlot("mux.writer.budget", static_cast<double>(out.muxWriterBudgetBytes));
-#endif
+        YAMS_PLOT("mux.queued.bytes", static_cast<double>(out.muxQueuedBytes));
+        YAMS_PLOT("mux.writer.budget", static_cast<double>(out.muxWriterBudgetBytes));
         // Fallback to a sane non-zero default when snapshot hasn't been initialized yet.
         if (out.muxWriterBudgetBytes == 0) {
             try {
@@ -1934,10 +1926,8 @@ void DaemonMetrics::populateResourceVectorSnapshot(MetricsSnapshot& out, bool de
         }
         out.diagnosticCounters["database_integrity_fast_path"] =
             state_->readiness.databaseIntegrityFastPath.load(std::memory_order_acquire) ? 1u : 0u;
-#if defined(TRACY_ENABLE)
-        TracyPlot("daemon.mem.mb", out.memoryUsageMb);
-        TracyPlot("daemon.cpu.pct", out.cpuUsagePercent);
-#endif
+        YAMS_PLOT("daemon.mem.mb", out.memoryUsageMb);
+        YAMS_PLOT("daemon.cpu.pct", out.cpuUsagePercent);
     } catch (...) {
         spdlog::debug("[DaemonMetrics] best-effort metric probe failed with unknown exception");
     }
@@ -1976,13 +1966,11 @@ void DaemonMetrics::populateResourceVectorSnapshot(MetricsSnapshot& out, bool de
                 std::shared_lock lock(cacheMutex_);
                 out.vectorRowsExact = std::max<std::uint64_t>(cachedVectorRows_, liveVectorRows);
             }
-#if defined(TRACY_ENABLE)
             // Per-subsystem plots (vector DB rows and file size bytes)
             if (out.vectorRowsExact > 0)
-                TracyPlot("vector.rows", static_cast<double>(out.vectorRowsExact));
+                YAMS_PLOT("vector.rows", static_cast<double>(out.vectorRowsExact));
             if (out.vectorDbSizeBytes > 0)
-                TracyPlot("vector.db.bytes", static_cast<double>(out.vectorDbSizeBytes));
-#endif
+                YAMS_PLOT("vector.db.bytes", static_cast<double>(out.vectorDbSizeBytes));
         }
     } catch (...) {
         spdlog::debug("[DaemonMetrics] best-effort metric probe failed with unknown exception");

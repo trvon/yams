@@ -7,6 +7,7 @@
 #include <yams/daemon/ipc/ipc_protocol.h>
 #include <yams/daemon/ipc/proto/ipc_envelope.pb.h>
 #include <yams/daemon/metric_keys.h>
+#include <yams/profiling.h>
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -3897,6 +3898,7 @@ Result<Envelope> build_envelope(const Message& msg) {
 
 Result<void> ProtoSerializer::encode_payload_into(const Message& msg,
                                                   std::vector<uint8_t>& buffer) {
+    YAMS_ZONE_SCOPED_N("ipc::proto::encode");
     auto env_result = build_envelope(msg);
     if (!env_result)
         return env_result.error();
@@ -3946,6 +3948,7 @@ bool decode_variant_alternatives(Envelope::PayloadCase payloadCase, const Envelo
 } // namespace
 
 Result<Message> ProtoSerializer::decode_payload(std::span<const uint8_t> bytes) {
+    YAMS_ZONE_SCOPED_N("ipc::proto::decode");
     if (bytes.size() > MAX_MESSAGE_SIZE) {
         return Error{ErrorCode::InvalidData, "Payload exceeds MAX_MESSAGE_SIZE"};
     }

@@ -17,6 +17,28 @@
 #include <yams/daemon/resource/model_provider.h>
 #include <yams/profiling.h>
 
+#ifdef TRACY_ENABLE
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+
+namespace {
+const char* internTracyPlotName(const std::string& name) {
+    static std::mutex mutex;
+    static std::unordered_map<std::string, std::unique_ptr<std::string>> table;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = table.find(name);
+    if (it != table.end()) {
+        return it->second->c_str();
+    }
+    auto stored = std::make_unique<std::string>(name);
+    const char* ptr = stored->c_str();
+    table.emplace(name, std::move(stored));
+    return ptr;
+}
+} // namespace
+#endif
+
 // Platform-specific RSS and CPU reading
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1439,8 +1461,10 @@ std::uint32_t ResourceGovernor::applyPoolDelta(const PoolDelta& delta) {
 
     if (cooldown && (now - entry.last_resize_ns) < cooldown) {
         entry.stats.throttled_on_cooldown++;
-        YAMS_PLOT(("pool_" + delta.component + "_throttled").c_str(),
+#ifdef TRACY_ENABLE
+        YAMS_PLOT(internTracyPlotName("pool_" + delta.component + "_throttled"),
                   static_cast<int64_t>(entry.stats.throttled_on_cooldown));
+#endif
         return entry.size;
     }
 
@@ -1450,17 +1474,22 @@ std::uint32_t ResourceGovernor::applyPoolDelta(const PoolDelta& delta) {
 
     if (target == static_cast<int>(entry.size)) {
         entry.stats.rejected_on_cap++;
-        YAMS_PLOT(("pool_" + delta.component + "_rejected").c_str(),
+#ifdef TRACY_ENABLE
+        YAMS_PLOT(internTracyPlotName("pool_" + delta.component + "_rejected"),
                   static_cast<int64_t>(entry.stats.rejected_on_cap));
+#endif
         return entry.size;
     }
 
     entry.size = static_cast<std::uint32_t>(target);
     entry.last_resize_ns = now;
     entry.stats.resize_events++;
-    YAMS_PLOT(("pool_" + delta.component + "_size").c_str(), static_cast<int64_t>(entry.size));
-    YAMS_PLOT(("pool_" + delta.component + "_resizes").c_str(),
+#ifdef TRACY_ENABLE
+    YAMS_PLOT(internTracyPlotName("pool_" + delta.component + "_size"),
+              static_cast<int64_t>(entry.size));
+    YAMS_PLOT(internTracyPlotName("pool_" + delta.component + "_resizes"),
               static_cast<int64_t>(entry.stats.resize_events));
+#endif
     return entry.size;
 }
 
@@ -1487,7 +1516,10 @@ std::size_t ResourceGovernor::shrinkAllPools() {
             entry.last_resize_ns = now;
             entry.stats.resize_events++;
             shrunkCount++;
-            YAMS_PLOT(("pool_" + name + "_size").c_str(), static_cast<int64_t>(entry.size));
+#ifdef TRACY_ENABLE
+            YAMS_PLOT(internTracyPlotName("pool_" + name + "_size"),
+                      static_cast<int64_t>(entry.size));
+#endif
         }
     }
 
