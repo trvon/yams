@@ -1241,8 +1241,14 @@ public:
                     }
                     const auto retrievalStart = GrepClock::now();
                     std::shared_ptr<const std::vector<std::byte>> cachedBytes;
+                    bool fileHasCR = false;
+                    bool knownCRStatus = false;
                     if (ctx_.verifiedBlobCache && !doc.sha256Hash.empty()) {
-                        cachedBytes = ctx_.verifiedBlobCache->get(doc.sha256Hash);
+                        if (auto entry = ctx_.verifiedBlobCache->getEntry(doc.sha256Hash)) {
+                            cachedBytes = std::move(entry->data);
+                            fileHasCR = entry->hasCarriageReturn;
+                            knownCRStatus = true;
+                        }
                     }
                     std::vector<std::byte> fetchedBytes;
                     const char* data = nullptr;
@@ -1279,60 +1285,119 @@ public:
 
                     if (hasBytes) {
                         localBytesScanned += dataSize;
+                        if (!knownCRStatus) {
+                            fileHasCR = (dataSize > 0 && memchr(data, '\r', dataSize) != nullptr);
+                        }
 
-                        // Whole-buffer literal pre-check: when no '\r' exists to fuse across CR
-                        // stripping and the required BMH literal does not appear anywhere in the
-                        // file, no line can match.
-                        const bool skipWholeFile =
-                            !req.invert && bmhSearcher != nullptr &&
-                            memchr(data, '\r', dataSize) == nullptr &&
-                            bmhSearcher->find(std::string_view(data, dataSize)) ==
-                                std::string::npos;
-                        if (skipWholeFile) {
-                            ++localBmhPrefilterSkips;
-                        } else {
-                            const char* p = data;
-                            const char* end = data + dataSize;
-                            std::string lineBuffer;
-                            while (p < end) {
-                                if (stop.load(std::memory_order_relaxed))
-                                    break;
-                                size_t remaining = static_cast<size_t>(end - p);
-                                size_t nlOffset = SimdNewlineScanner::findNewline(p, remaining);
-
-                                const char* lineEnd = (nlOffset < remaining) ? (p + nlOffset) : end;
-                                size_t lineLen = static_cast<size_t>(lineEnd - p);
-
-                                size_t trimLen = lineLen;
-                                if (trimLen > 0 && p[trimLen - 1] == '\r')
-                                    --trimLen;
-
-                                if (trimLen > 0 && memchr(p, '\r', trimLen) != nullptr) {
-                                    lineBuffer.clear();
-                                    const char* q = p;
-                                    const char* segEnd = p + trimLen;
-                                    while (q < segEnd) {
-                                        const char* r = static_cast<const char*>(
-                                            memchr(q, '\r', static_cast<size_t>(segEnd - q)));
-                                        if (!r) {
-                                            lineBuffer.append(q, segEnd);
+                        // Fast path: when no CR stripping, context lines, or inversion are needed
+                        // and we have a required BMH literal, jump directly from match to match
+                        // instead of splitting and copying every non-matching line in the file.
+                        const bool useMatchJump = !req.invert && beforeCtx == 0 && afterCtx == 0 &&
+                                                  bmhSearcher != nullptr && !fileHasCR &&
+                                                  rawPattern.find('\n') == std::string::npos;
+                        if (useMatchJump) {
+                            const std::string_view fileView(data, dataSize);
+                            size_t hitPos = bmhSearcher->find(fileView, 0);
+                            if (hitPos == std::string::npos) {
+                                ++localBmhPrefilterSkips;
+                            } else {
+                                size_t countedOffset = 0;
+                                std::string lineBuffer;
+                                while (hitPos != std::string::npos &&
+                                       !stop.load(std::memory_order_relaxed)) {
+                                    size_t lineStart = hitPos;
+                                    while (lineStart > countedOffset &&
+                                           data[lineStart - 1] != '\n') {
+                                        --lineStart;
+                                    }
+                                    // Advance ln_counter across skipped non-matching lines.
+                                    const char* nlScan = data + countedOffset;
+                                    const char* nlStop = data + lineStart;
+                                    while (nlScan < nlStop) {
+                                        const auto* nl = static_cast<const char*>(memchr(
+                                            nlScan, '\n', static_cast<size_t>(nlStop - nlScan)));
+                                        if (!nl) {
                                             break;
                                         }
-                                        lineBuffer.append(q, r);
-                                        q = r + 1;
+                                        ++ln_counter;
+                                        nlScan = nl + 1;
                                     }
+                                    const size_t relNl = SimdNewlineScanner::findNewline(
+                                        data + hitPos, dataSize - hitPos);
+                                    const size_t lineEnd = hitPos + relNl;
+                                    lineBuffer.assign(data + lineStart, lineEnd - lineStart);
                                     onLine(lineBuffer);
-                                } else {
-                                    lineBuffer.assign(p, trimLen);
-                                    onLine(lineBuffer);
+
+                                    if (req.maxCount > 0 &&
+                                        static_cast<int>(fileResult.matchCount) >= req.maxCount) {
+                                        break;
+                                    }
+
+                                    const size_t nextScan =
+                                        (lineEnd < dataSize) ? (lineEnd + 1) : dataSize;
+                                    countedOffset = nextScan;
+                                    if (nextScan >= dataSize) {
+                                        break;
+                                    }
+                                    hitPos = bmhSearcher->find(fileView, nextScan);
                                 }
+                            }
+                        } else {
+                            // Whole-buffer literal pre-check: when no '\r' exists to fuse across CR
+                            // stripping and the required BMH literal does not appear anywhere in
+                            // the file, no line can match.
+                            const bool skipWholeFile =
+                                !req.invert && bmhSearcher != nullptr && !fileHasCR &&
+                                bmhSearcher->find(std::string_view(data, dataSize)) ==
+                                    std::string::npos;
+                            if (skipWholeFile) {
+                                ++localBmhPrefilterSkips;
+                            } else {
+                                const char* p = data;
+                                const char* end = data + dataSize;
+                                std::string lineBuffer;
+                                while (p < end) {
+                                    if (stop.load(std::memory_order_relaxed))
+                                        break;
+                                    size_t remaining = static_cast<size_t>(end - p);
+                                    size_t nlOffset = SimdNewlineScanner::findNewline(p, remaining);
 
-                                if (req.maxCount > 0 &&
-                                    static_cast<int>(fileResult.matchCount) >= req.maxCount &&
-                                    pendingAfterMatchIdx.empty())
-                                    break;
+                                    const char* lineEnd =
+                                        (nlOffset < remaining) ? (p + nlOffset) : end;
+                                    size_t lineLen = static_cast<size_t>(lineEnd - p);
 
-                                p = (nlOffset < remaining) ? (p + nlOffset + 1) : end;
+                                    size_t trimLen = lineLen;
+                                    if (fileHasCR && trimLen > 0 && p[trimLen - 1] == '\r')
+                                        --trimLen;
+
+                                    if (fileHasCR && trimLen > 0 &&
+                                        memchr(p, '\r', trimLen) != nullptr) {
+                                        lineBuffer.clear();
+                                        const char* q = p;
+                                        const char* segEnd = p + trimLen;
+                                        while (q < segEnd) {
+                                            const char* r = static_cast<const char*>(
+                                                memchr(q, '\r', static_cast<size_t>(segEnd - q)));
+                                            if (!r) {
+                                                lineBuffer.append(q, segEnd);
+                                                break;
+                                            }
+                                            lineBuffer.append(q, r);
+                                            q = r + 1;
+                                        }
+                                        onLine(lineBuffer);
+                                    } else {
+                                        lineBuffer.assign(p, trimLen);
+                                        onLine(lineBuffer);
+                                    }
+
+                                    if (req.maxCount > 0 &&
+                                        static_cast<int>(fileResult.matchCount) >= req.maxCount &&
+                                        pendingAfterMatchIdx.empty())
+                                        break;
+
+                                    p = (nlOffset < remaining) ? (p + nlOffset + 1) : end;
+                                }
                             }
                         }
                     } else {

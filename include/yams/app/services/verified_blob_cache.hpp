@@ -7,9 +7,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -34,6 +36,11 @@ public:
     static constexpr std::size_t kDefaultMaxTotalBytes = 32ULL * 1024ULL * 1024ULL;
     static constexpr std::size_t kDefaultMaxEntryBytes = 512ULL * 1024ULL;
 
+    struct CachedBlob {
+        std::shared_ptr<const std::vector<std::byte>> data;
+        bool hasCarriageReturn{false};
+    };
+
     struct Stats {
         std::uint64_t hits{0};
         std::uint64_t misses{0};
@@ -57,21 +64,28 @@ public:
     [[nodiscard]] std::size_t maxTotalBytes() const noexcept { return maxTotalBytes_; }
     [[nodiscard]] std::size_t maxEntryBytes() const noexcept { return maxEntryBytes_; }
 
-    [[nodiscard]] std::shared_ptr<const std::vector<std::byte>> get(std::string_view hash) {
+    [[nodiscard]] std::optional<CachedBlob> getEntry(std::string_view hash) {
         if (maxTotalBytes_ == 0 || hash.empty()) {
             misses_.fetch_add(1, std::memory_order_relaxed);
-            return nullptr;
+            return std::nullopt;
         }
         auto& shard = shards_[shardIndex(hash)];
         std::lock_guard<std::mutex> lock(shard.mutex);
         auto it = shard.index.find(hash);
         if (it == shard.index.end()) {
             misses_.fetch_add(1, std::memory_order_relaxed);
-            return nullptr;
+            return std::nullopt;
         }
         shard.lru.splice(shard.lru.begin(), shard.lru, it->second);
         hits_.fetch_add(1, std::memory_order_relaxed);
-        return it->second->data;
+        return CachedBlob{it->second->data, it->second->hasCarriageReturn};
+    }
+
+    [[nodiscard]] std::shared_ptr<const std::vector<std::byte>> get(std::string_view hash) {
+        if (auto entry = getEntry(hash)) {
+            return std::move(entry->data);
+        }
+        return nullptr;
     }
 
     void put(std::string_view hash, std::shared_ptr<const std::vector<std::byte>> data) {
@@ -82,6 +96,9 @@ public:
         if (entrySize > maxEntryBytes_ || entrySize > shardBudget_) {
             return;
         }
+        // Precompute CR presence once off-lock so read-heavy grep scans skip whole-file
+        // memchr('\r') on every cached LF-only file.
+        const bool hasCR = entrySize > 0 && std::memchr(data->data(), '\r', entrySize) != nullptr;
         auto& shard = shards_[shardIndex(hash)];
         std::lock_guard<std::mutex> lock(shard.mutex);
         if (auto it = shard.index.find(hash); it != shard.index.end()) {
@@ -105,7 +122,7 @@ public:
         }
 
         std::string key(hash);
-        shard.lru.push_front(Entry{key, std::move(data), entrySize});
+        shard.lru.push_front(Entry{key, std::move(data), entrySize, hasCR});
         shard.index.emplace(std::move(key), shard.lru.begin());
         shard.bytes += entrySize;
         currentBytes_.fetch_add(entrySize, std::memory_order_relaxed);
@@ -172,6 +189,7 @@ private:
         std::string key;
         std::shared_ptr<const std::vector<std::byte>> data;
         std::size_t size{0};
+        bool hasCarriageReturn{false};
     };
 
     struct alignas(64) Shard {
