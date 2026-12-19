@@ -1304,7 +1304,7 @@ boost::asio::awaitable<Response> RequestDispatcher::handleListRequest(const List
         const uint32_t listAdmissionWaitMs = TuneAdvisor::listAdmissionWaitMs();
         auto inflightGuard = co_await acquireBoundedAdmission(
             state_->stats.listRequestsActive, state_->stats.listRequestsRejected, listInflightLimit,
-            listAdmissionWaitMs, &g_testListInflightOverride);
+            listAdmissionWaitMs, &g_testListInflightOverride, listWaitQueue_);
         if (listInflightLimit > 0 && !inflightGuard) {
             co_return admission::makeBusyError("List concurrency limit reached",
                                                admission::captureSnapshot(serviceManager_, state_));
@@ -1925,7 +1925,7 @@ boost::asio::awaitable<Response> RequestDispatcher::handleGrepRequest(const Grep
             const uint32_t grepAdmissionWaitMs = TuneAdvisor::grepAdmissionWaitMs();
             auto grepInflightGuard = co_await acquireBoundedAdmission(
                 state_->stats.grepRequestsActive, state_->stats.grepRequestsRejected,
-                grepInflightLimit, grepAdmissionWaitMs);
+                grepInflightLimit, grepAdmissionWaitMs, nullptr, grepWaitQueue_);
             if (grepInflightLimit > 0 && !grepInflightGuard) {
                 co_return admission::makeBusyError(
                     "Grep concurrency limit reached",

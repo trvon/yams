@@ -38,6 +38,7 @@
 #include <yams/app/services/services.hpp>
 #include <yams/app/services/session_service.hpp>
 #include <yams/common/name_resolver.h>
+#include <yams/daemon/components/admission_wait_queue.hpp>
 #include <yams/daemon/components/DaemonLifecycleFsm.h>
 #include <yams/daemon/components/DaemonMetrics.h>
 #include <yams/daemon/components/dispatch_response.hpp>
@@ -378,18 +379,33 @@ struct RequestDispatcher::ListWaitHub
 RequestDispatcher::RequestDispatcher(IDaemonLifecycle* lifecycle, ServiceManager* serviceManager,
                                      StateComponent* state)
     : lifecycle_(lifecycle), serviceManager_(serviceManager), state_(state),
-      etagEpoch_(makeDispatcherEtagEpoch()), listWaitHub_(std::make_shared<ListWaitHub>()) {}
+      etagEpoch_(makeDispatcherEtagEpoch()), listWaitHub_(std::make_shared<ListWaitHub>()),
+      searchWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
+      listWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
+      grepWaitQueue_(std::make_shared<AdmissionWaitQueue>()) {}
 
 RequestDispatcher::RequestDispatcher(IDaemonLifecycle* lifecycle, ServiceManager* serviceManager,
                                      StateComponent* state, DaemonMetrics* metrics)
     : lifecycle_(lifecycle), serviceManager_(serviceManager), state_(state), metrics_(metrics),
-      etagEpoch_(makeDispatcherEtagEpoch()), listWaitHub_(std::make_shared<ListWaitHub>()) {}
+      etagEpoch_(makeDispatcherEtagEpoch()), listWaitHub_(std::make_shared<ListWaitHub>()),
+      searchWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
+      listWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
+      grepWaitQueue_(std::make_shared<AdmissionWaitQueue>()) {}
 
 RequestDispatcher::~RequestDispatcher() {
     (void)cancelPendingWaits();
 }
 
 bool RequestDispatcher::cancelPendingWaits(std::chrono::milliseconds timeout) {
+    if (searchWaitQueue_) {
+        searchWaitQueue_->cancelAll();
+    }
+    if (listWaitQueue_) {
+        listWaitQueue_->cancelAll();
+    }
+    if (grepWaitQueue_) {
+        grepWaitQueue_->cancelAll();
+    }
     return listWaitHub_ ? listWaitHub_->shutdown(timeout) : true;
 }
 
@@ -827,17 +843,89 @@ RequestDispatcher::handleMemorySyncRequest(const MemorySyncRequest& req) {
     co_return response;
 }
 
+RequestDispatcher::AdmissionGuard::AdmissionGuard(std::atomic<uint64_t>* counter,
+                                                  std::shared_ptr<AdmissionWaitQueue> waitQueue)
+    : counter_(counter), waitQueue_(std::move(waitQueue)) {}
+
+RequestDispatcher::AdmissionGuard::~AdmissionGuard() {
+    release();
+}
+
+RequestDispatcher::AdmissionGuard::AdmissionGuard(AdmissionGuard&& other) noexcept {
+    move_from(std::move(other));
+}
+
+RequestDispatcher::AdmissionGuard&
+RequestDispatcher::AdmissionGuard::operator=(AdmissionGuard&& other) noexcept {
+    if (this != &other) {
+        release();
+        move_from(std::move(other));
+    }
+    return *this;
+}
+
+void RequestDispatcher::AdmissionGuard::release() {
+    if (counter_ != nullptr) {
+        counter_->fetch_sub(1, std::memory_order_acq_rel);
+        counter_ = nullptr;
+        auto q = std::move(waitQueue_);
+        if (q) {
+            q->notifyOne();
+        }
+    } else {
+        waitQueue_.reset();
+    }
+}
+
+void RequestDispatcher::AdmissionGuard::move_from(AdmissionGuard&& other) noexcept {
+    counter_ = other.counter_;
+    waitQueue_ = std::move(other.waitQueue_);
+    other.counter_ = nullptr;
+}
+
+RequestDispatcher::SearchAdmissionGuard::SearchAdmissionGuard(
+    ServiceManager* serviceManager, bool started, std::shared_ptr<AdmissionWaitQueue> waitQueue)
+    : serviceManager_(serviceManager), started_(started), waitQueue_(std::move(waitQueue)) {}
+
+RequestDispatcher::SearchAdmissionGuard::SearchAdmissionGuard(
+    SearchAdmissionGuard&& other) noexcept {
+    move_from(std::move(other));
+}
+
+RequestDispatcher::SearchAdmissionGuard&
+RequestDispatcher::SearchAdmissionGuard::operator=(SearchAdmissionGuard&& other) noexcept {
+    if (this != &other) {
+        release();
+        move_from(std::move(other));
+    }
+    return *this;
+}
+
 void RequestDispatcher::SearchAdmissionGuard::release() {
     if (serviceManager_ == nullptr) {
+        waitQueue_.reset();
         return;
     }
-    if (started_) {
+    const bool wasStarted = started_;
+    if (wasStarted) {
         serviceManager_->onSearchRequestFinished();
     } else {
         serviceManager_->onSearchRequestRejected();
     }
     serviceManager_ = nullptr;
     started_ = false;
+    auto q = std::move(waitQueue_);
+    if (wasStarted && q) {
+        q->notifyOne();
+    }
+}
+
+void RequestDispatcher::SearchAdmissionGuard::move_from(SearchAdmissionGuard&& other) noexcept {
+    serviceManager_ = other.serviceManager_;
+    started_ = other.started_;
+    waitQueue_ = std::move(other.waitQueue_);
+    other.serviceManager_ = nullptr;
+    other.started_ = false;
 }
 
 RequestDispatcher::SearchAdmissionGuard::~SearchAdmissionGuard() {
@@ -847,13 +935,43 @@ RequestDispatcher::SearchAdmissionGuard::~SearchAdmissionGuard() {
 boost::asio::awaitable<RequestDispatcher::AdmissionGuard>
 RequestDispatcher::acquireBoundedAdmission(std::atomic<uint64_t>& activeCounter,
                                            std::atomic<uint64_t>& rejectedCounter, uint32_t limit,
-                                           uint32_t maxWaitMs,
-                                           std::atomic<uint64_t>* testOverride) {
+                                           uint32_t maxWaitMs, std::atomic<uint64_t>* testOverride,
+                                           std::shared_ptr<AdmissionWaitQueue> waitQueue) {
     if (limit == 0) {
         co_return AdmissionGuard{};
     }
 
     if (testOverride != nullptr && testOverride->load(std::memory_order_acquire) >= limit) {
+        rejectedCounter.fetch_add(1, std::memory_order_acq_rel);
+        co_return AdmissionGuard{};
+    }
+
+    auto tryAcquire = [&activeCounter, limit]() noexcept -> bool {
+        auto current = activeCounter.load(std::memory_order_acquire);
+        while (current < limit) {
+            if (activeCounter.compare_exchange_weak(current, current + 1, std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (waitQueue) {
+#ifdef TRACY_ENABLE
+        const auto waitStart = std::chrono::steady_clock::now();
+#endif
+        const bool ok = co_await waitQueue->acquire(
+            tryAcquire, std::chrono::milliseconds(std::max<uint32_t>(1, maxWaitMs)));
+#ifdef TRACY_ENABLE
+        const auto waitUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - waitStart)
+                                .count();
+        YAMS_PLOT("dispatcher::bounded_admission_wait_us", static_cast<int64_t>(waitUs));
+#endif
+        if (ok) {
+            co_return AdmissionGuard{&activeCounter, std::move(waitQueue)};
+        }
         rejectedCounter.fetch_add(1, std::memory_order_acq_rel);
         co_return AdmissionGuard{};
     }
@@ -864,12 +982,8 @@ RequestDispatcher::acquireBoundedAdmission(std::atomic<uint64_t>& activeCounter,
     boost::asio::steady_timer timer(executor);
 
     while (true) {
-        auto current = activeCounter.load(std::memory_order_acquire);
-        while (current < limit) {
-            if (activeCounter.compare_exchange_weak(current, current + 1, std::memory_order_acq_rel,
-                                                    std::memory_order_acquire)) {
-                co_return AdmissionGuard{&activeCounter};
-            }
+        if (tryAcquire()) {
+            co_return AdmissionGuard{&activeCounter};
         }
 
         if (std::chrono::steady_clock::now() >= deadline) {
@@ -894,6 +1008,29 @@ RequestDispatcher::acquireSearchAdmission(uint32_t concurrencyCap) {
 
     serviceManager_->onSearchRequestQueued();
     const auto maxWaitMs = std::max<uint32_t>(1000u, TuneAdvisor::listAdmissionWaitMs());
+
+    if (searchWaitQueue_) {
+#ifdef TRACY_ENABLE
+        const auto waitStart = std::chrono::steady_clock::now();
+#endif
+        const bool ok = co_await searchWaitQueue_->acquire(
+            [mgr = serviceManager_, concurrencyCap]() {
+                return mgr->tryStartSearchRequest(concurrencyCap);
+            },
+            std::chrono::milliseconds(maxWaitMs));
+#ifdef TRACY_ENABLE
+        const auto waitUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - waitStart)
+                                .count();
+        YAMS_PLOT("dispatcher::search_admission_wait_us", static_cast<int64_t>(waitUs));
+#endif
+        if (ok) {
+            co_return SearchAdmissionGuard{serviceManager_, true, searchWaitQueue_};
+        }
+        recordRejected(state_->stats.searchRequestsRejected);
+        co_return SearchAdmissionGuard{serviceManager_, false};
+    }
+
     auto executor = co_await boost::asio::this_coro::executor;
     boost::asio::steady_timer timer(executor);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxWaitMs);
