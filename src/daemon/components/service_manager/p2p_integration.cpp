@@ -1,5 +1,6 @@
 #define YAMS_DAEMON_TEST_HOOKS_IMPL 1
 #include <yams/daemon/components/ServiceManager.h>
+#include <yams/daemon/p2p/p2p_manager.h>
 
 #include <algorithm>
 #include <cctype>

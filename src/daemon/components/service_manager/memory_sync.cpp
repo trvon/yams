@@ -1,5 +1,7 @@
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/components/TuneAdvisor.h>
+#include <yams/daemon/p2p/p2p_manager.h>
+#include <yams/memory_sync/memory_sync_service.h>
 #include <yams/profiling.h>
 
 #include <algorithm>
@@ -49,6 +51,10 @@
 #include <yams/vector/vector_sync_adapter.h>
 
 namespace yams::daemon {
+
+struct ServiceManager::SettledMemorySyncApplyInputs {
+    memory_sync::MemorySyncService::AdapterInputs value;
+};
 
 namespace {
 
@@ -713,7 +719,7 @@ void ServiceManager::applyMemorySyncWinners() noexcept {
         // Only a peer's change needs an inbound pass: this node's own publishes (the outbound
         // backfill, local ingest) came from local state and apply back as no-ops.
         inputsUnchanged = applyInputs && lastSettledMemorySyncApplyInputs_ &&
-                          applyInputs->sameForeignInputsAs(*lastSettledMemorySyncApplyInputs_,
+                          applyInputs->sameForeignInputsAs(lastSettledMemorySyncApplyInputs_->value,
                                                            memorySync_->localNodeId());
         // Deferred topology edges wait on their endpoint nodes, which can also appear locally.
         if (inputsUnchanged && lastSettledTopologyDeferredKgGeneration_) {
@@ -932,7 +938,8 @@ void ServiceManager::applyMemorySyncWinners() noexcept {
             nextMemorySyncFullApply_ = cycleStart + memorySyncFullApplyInterval_;
         }
         applyInputs->view.reset(); // keep the name only; never hold an old store open
-        lastSettledMemorySyncApplyInputs_ = std::move(applyInputs);
+        lastSettledMemorySyncApplyInputs_ =
+            std::make_shared<SettledMemorySyncApplyInputs>(std::move(*applyInputs));
         lastSettledTopologyDeferredKgGeneration_ =
             topologyDeferred ? kgGenerationBeforeStages : std::nullopt;
         if (topologyDeferred && !lastSettledTopologyDeferredKgGeneration_) {

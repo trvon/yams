@@ -9,7 +9,7 @@
 #include <yams/daemon/p2p/p2p_admission.h>
 #include <yams/daemon/p2p/peer_registry.h>
 
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 #include <chrono>
 #include <cstddef>

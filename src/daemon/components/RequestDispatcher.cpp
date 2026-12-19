@@ -16,6 +16,7 @@
 #include <sstream>
 #include <thread>
 #include <type_traits>
+#include <yams/daemon/p2p/p2p_manager.h>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN 1
