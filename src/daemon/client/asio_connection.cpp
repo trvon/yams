@@ -179,70 +179,73 @@ boost::asio::awaitable<Result<void>> AsioConnection::async_write_frame(std::vect
         co_return Error{ErrorCode::OperationCancelled, "Operation cancelled"};
     }
 
-    // Dispatch to strand for thread-safe access to write_queue and writing flag
-    co_await boost::asio::dispatch(strand, use_awaitable);
-    write_queue.emplace_back(std::move(frame));
-    if (writing)
-        co_return Result<void>();
-    writing = true;
-
-    // We must re-acquire strand after each suspension point to maintain thread safety.
-    // The while loop accesses write_queue which is shared state.
-    while (true) {
-        // Re-acquire strand at the start of each iteration since async_write suspends
-        co_await boost::asio::dispatch(strand, use_awaitable);
-
-        // Check if queue is empty (must be done while holding strand)
-        if (write_queue.empty()) {
-            writing = false;
+    // Guard write_queue and writing flag with write_mutex (callers may run on different
+    // executors, so co_await dispatch(strand, use_awaitable) resumes on the caller's executor
+    // rather than staying on strand).
+    {
+        std::lock_guard<std::mutex> lk(write_mutex);
+        write_queue.emplace_back(std::move(frame));
+        if (writing)
             co_return Result<void>();
-        }
-        // close() resets the socket on this strand; frames still queued behind it cannot be sent.
-        if (!socket || !socket->is_open()) {
-            write_queue.clear();
-            writing = false;
-            co_return Error{ErrorCode::NetworkError, "Transport socket closed"};
-        }
+        writing = true;
+    }
 
+    while (true) {
         // Check cancellation at each iteration
         cs = co_await this_coro::cancellation_state;
         if (cs.cancelled() != boost::asio::cancellation_type::none) {
+            std::lock_guard<std::mutex> lk(write_mutex);
             writing = false;
             co_return Error{ErrorCode::OperationCancelled, "Operation cancelled"};
         }
-        auto cap = batch_cap.load(std::memory_order_relaxed);
+
         std::size_t batched = 0;
         std::size_t frames = 0;
         auto frames_batch = std::make_shared<std::vector<std::vector<uint8_t>>>();
         auto buffers = std::make_shared<std::vector<boost::asio::const_buffer>>();
-        frames_batch->reserve(write_queue.size());
-        buffers->reserve(write_queue.size());
-        while (!write_queue.empty() && (batched < cap || frames == 0)) {
-            auto frame_data = std::move(write_queue.front());
-            write_queue.pop_front();
-            batched += frame_data.size();
-            frames_batch->emplace_back(std::move(frame_data));
-            auto& stored = frames_batch->back();
-            buffers->emplace_back(boost::asio::buffer(stored));
-            frames++;
-        }
-        total_bytes_written.fetch_add(batched, std::memory_order_relaxed);
-        total_batches.fetch_add(1, std::memory_order_relaxed);
-        total_frames.fetch_add(frames, std::memory_order_relaxed);
-        auto now = std::chrono::steady_clock::now();
-        if (now - last_adjust > std::chrono::seconds(10)) {
-            last_adjust = now;
-            auto avg = total_bytes_written.load(std::memory_order_relaxed) /
-                       std::max<uint64_t>(total_batches.load(std::memory_order_relaxed), 1);
-            if (avg > cap && cap < (4ULL * 1024 * 1024)) {
-                batch_cap.store(std::min<std::size_t>(cap * 2, 4ULL * 1024 * 1024),
-                                std::memory_order_relaxed);
-            } else if (avg < (cap / 4) && cap > (64ULL * 1024)) {
-                batch_cap.store(std::max<std::size_t>(cap / 2, 64ULL * 1024),
-                                std::memory_order_relaxed);
+
+        {
+            std::lock_guard<std::mutex> lk(write_mutex);
+            if (write_queue.empty()) {
+                writing = false;
+                co_return Result<void>();
             }
-            total_bytes_written.store(0, std::memory_order_relaxed);
-            total_batches.store(0, std::memory_order_relaxed);
+            if (!socket || !socket->is_open()) {
+                write_queue.clear();
+                writing = false;
+                co_return Error{ErrorCode::NetworkError, "Transport socket closed"};
+            }
+
+            auto cap = batch_cap.load(std::memory_order_relaxed);
+            frames_batch->reserve(write_queue.size());
+            buffers->reserve(write_queue.size());
+            while (!write_queue.empty() && (batched < cap || frames == 0)) {
+                auto frame_data = std::move(write_queue.front());
+                write_queue.pop_front();
+                batched += frame_data.size();
+                frames_batch->emplace_back(std::move(frame_data));
+                auto& stored = frames_batch->back();
+                buffers->emplace_back(boost::asio::buffer(stored));
+                frames++;
+            }
+            total_bytes_written.fetch_add(batched, std::memory_order_relaxed);
+            total_batches.fetch_add(1, std::memory_order_relaxed);
+            total_frames.fetch_add(frames, std::memory_order_relaxed);
+            auto now = std::chrono::steady_clock::now();
+            if (now - last_adjust > std::chrono::seconds(10)) {
+                last_adjust = now;
+                auto avg = total_bytes_written.load(std::memory_order_relaxed) /
+                           std::max<uint64_t>(total_batches.load(std::memory_order_relaxed), 1);
+                if (avg > cap && cap < (4ULL * 1024 * 1024)) {
+                    batch_cap.store(std::min<std::size_t>(cap * 2, 4ULL * 1024 * 1024),
+                                    std::memory_order_relaxed);
+                } else if (avg < (cap / 4) && cap > (64ULL * 1024)) {
+                    batch_cap.store(std::max<std::size_t>(cap / 2, 64ULL * 1024),
+                                    std::memory_order_relaxed);
+                }
+                total_bytes_written.store(0, std::memory_order_relaxed);
+                total_batches.store(0, std::memory_order_relaxed);
+            }
         }
         spdlog::debug("AsioConnection::async_write_frame: writing {} frames, {} bytes total",
                       frames, batched);
@@ -301,19 +304,12 @@ boost::asio::awaitable<Result<void>> AsioConnection::async_write_frame(std::vect
         if (write_result.index() == 1) {
             spdlog::error("AsioConnection::async_write_frame: write timeout after {}ms",
                           opts.requestTimeout.count());
-            // Re-acquire strand before modifying shared state
-            co_await boost::asio::dispatch(strand, use_awaitable);
-            writing = false;
-            alive = false;
-            boost::system::error_code close_ec;
-            if (socket) {
-                // NOLINTNEXTLINE(bugprone-unused-return-value): result is in ec
-                (void)socket->close(close_ec);
+            {
+                std::lock_guard<std::mutex> lk(write_mutex);
+                writing = false;
             }
-            if (close_ec) {
-                spdlog::debug("AsioConnection::async_write_frame: close after timeout failed: {}",
-                              close_ec.message());
-            }
+            alive.store(false, std::memory_order_release);
+            closeSocketOnStrand(/*cancelFirst=*/true, /*resetSocket=*/false);
             co_return Error{ErrorCode::Timeout, "Write timeout"};
         }
 
@@ -327,19 +323,21 @@ boost::asio::awaitable<Result<void>> AsioConnection::async_write_frame(std::vect
                 spdlog::error("AsioConnection::async_write_frame: write error: {}",
                               write_ec.message());
             }
-            // Re-acquire strand before modifying shared state
-            co_await boost::asio::dispatch(strand, use_awaitable);
-            writing = false;
-            alive = false;
+            {
+                std::lock_guard<std::mutex> lk(write_mutex);
+                writing = false;
+            }
+            alive.store(false, std::memory_order_release);
             co_return Error{ErrorCode::NetworkError, detail::describeWriteError(write_ec)};
         }
         if (result != batched) {
             spdlog::error("AsioConnection::async_write_frame: short write {} != {}", result,
                           batched);
-            // Re-acquire strand before modifying shared state
-            co_await boost::asio::dispatch(strand, use_awaitable);
-            writing = false;
-            alive = false;
+            {
+                std::lock_guard<std::mutex> lk(write_mutex);
+                writing = false;
+            }
+            alive.store(false, std::memory_order_release);
             co_return Error{ErrorCode::NetworkError, "Short write on transport socket"};
         }
         spdlog::debug("AsioConnection::async_write_frame: successfully wrote {} bytes", result);

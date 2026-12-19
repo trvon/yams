@@ -78,6 +78,7 @@ struct AsioConnection : std::enable_shared_from_this<AsioConnection> {
     std::atomic<bool> in_use{false};
     std::atomic<int64_t> last_health_check_ns{0}; // steady_clock ns; reset on release
     std::future<void> read_loop_future;
+    std::mutex handlers_mutex;
     std::unordered_set<uint64_t> timed_out_requests;
 
     struct UnaryHandler {
@@ -108,6 +109,7 @@ struct AsioConnection : std::enable_shared_from_this<AsioConnection> {
     };
 
     std::unordered_map<uint64_t, Handler> handlers;
+    std::mutex write_mutex;
     std::deque<std::vector<uint8_t>> write_queue;
     bool writing{false};
     std::atomic<uint64_t> total_bytes_written{0};
