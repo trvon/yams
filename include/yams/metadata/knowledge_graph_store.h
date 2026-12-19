@@ -439,6 +439,28 @@ public:
                           std::optional<std::string_view> relation = std::nullopt,
                           std::size_t limit = 400) = 0;
 
+    // Batch version of getEdgesBidirectional: returns incoming and outgoing edges per anchor node
+    // in one query, ordered identically to getEdgesBidirectional (weight DESC, created_time DESC,
+    // id DESC) and capped at limitPerNode per anchor node.
+    virtual Result<std::unordered_map<std::int64_t, std::vector<KGEdge>>>
+    getEdgesBidirectionalBatch(const std::vector<std::int64_t>& nodeIds,
+                               std::optional<std::string_view> relation = std::nullopt,
+                               std::size_t limitPerNode = 256) {
+        std::unordered_map<std::int64_t, std::vector<KGEdge>> out;
+        out.reserve(nodeIds.size());
+        for (const auto nodeId : nodeIds) {
+            if (out.contains(nodeId)) {
+                continue;
+            }
+            auto res = getEdgesBidirectional(nodeId, relation, limitPerNode);
+            if (!res) {
+                return res.error();
+            }
+            out.emplace(nodeId, std::move(res.value()));
+        }
+        return out;
+    }
+
     // Stream lightweight edge tuples for a relation. The callback returns false to stop early.
     // This avoids materializing relation/properties strings for corpus-wide maintenance passes.
     virtual Result<void>

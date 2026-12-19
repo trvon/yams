@@ -265,9 +265,17 @@ static std::size_t annotateResultRelations(std::vector<GrepFileResult>& results,
     }
 
     const std::size_t count = std::min(results.size(), maxFiles);
-    std::size_t enriched = 0;
+    std::vector<metadata::FileRelationQuery> queries;
+    queries.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
-        auto summary = metadata::collectFileRelationSummary(kgStore, results[i].file);
+        queries.push_back(
+            metadata::FileRelationQuery{.path = results[i].file, .hash = std::nullopt});
+    }
+
+    const auto summaries = metadata::collectFileRelationSummariesBatch(kgStore, queries);
+    std::size_t enriched = 0;
+    for (std::size_t i = 0; i < count && i < summaries.size(); ++i) {
+        const auto& summary = summaries[i];
         if (!summary.has_value()) {
             continue;
         }

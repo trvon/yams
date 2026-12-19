@@ -123,43 +123,12 @@ std::string normalizeRelationName(std::string relation) {
     return relation;
 }
 
-std::optional<KGRelationSummary> collectFileRelationSummary(KnowledgeGraphStore* kgStore,
-                                                            std::string_view path,
-                                                            std::optional<std::string_view> hash,
-                                                            std::size_t edgeLimit,
-                                                            std::size_t topLimit) {
-    if (!kgStore) {
-        return std::nullopt;
-    }
+namespace {
 
-    std::vector<std::string> nodeKeys;
-    nodeKeys.reserve(4);
-    appendFileNodeKeys(path, nodeKeys);
-    if (hash.has_value()) {
-        appendHashNodeKeys(*hash, nodeKeys);
-    }
-
-    if (nodeKeys.empty()) {
-        return std::nullopt;
-    }
-
-    std::vector<std::int64_t> nodeIds;
-    nodeIds.reserve(nodeKeys.size());
-    std::unordered_set<std::int64_t> seenNodeIds;
-
-    for (const auto& nodeKey : nodeKeys) {
-        auto nodeResult = kgStore->getNodeByKey(nodeKey);
-        if (!nodeResult || !nodeResult.value().has_value()) {
-            continue;
-        }
-
-        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-        const auto nodeId = nodeResult.value()->id;
-        if (seenNodeIds.insert(nodeId).second) {
-            nodeIds.push_back(nodeId);
-        }
-    }
-
+std::optional<KGRelationSummary>
+summarizeEdgesForNodeIds(const std::vector<std::int64_t>& nodeIds,
+                         const std::unordered_map<std::int64_t, std::vector<KGEdge>>& edgesByNode,
+                         std::size_t topLimit) {
     if (nodeIds.empty()) {
         return std::nullopt;
     }
@@ -170,12 +139,11 @@ std::optional<KGRelationSummary> collectFileRelationSummary(KnowledgeGraphStore*
     std::size_t totalEdges = 0;
 
     for (const auto nodeId : nodeIds) {
-        auto edgesResult = kgStore->getEdgesBidirectional(nodeId, std::nullopt, edgeLimit);
-        if (!edgesResult) {
+        auto it = edgesByNode.find(nodeId);
+        if (it == edgesByNode.end()) {
             continue;
         }
-
-        for (const auto& edge : edgesResult.value()) {
+        for (const auto& edge : it->second) {
             if (edge.id > 0) {
                 if (!seenEdgeIds.insert(edge.id).second) {
                     continue;
@@ -219,6 +187,98 @@ std::optional<KGRelationSummary> collectFileRelationSummary(KnowledgeGraphStore*
     summary.totalEdges = totalEdges;
     summary.topRelations = std::move(sorted);
     return summary;
+}
+
+} // namespace
+
+std::vector<std::optional<KGRelationSummary>>
+collectFileRelationSummariesBatch(KnowledgeGraphStore* kgStore,
+                                  const std::vector<FileRelationQuery>& queries,
+                                  std::size_t edgeLimit, std::size_t topLimit) {
+    std::vector<std::optional<KGRelationSummary>> results(queries.size());
+    if (!kgStore || queries.empty()) {
+        return results;
+    }
+
+    std::vector<std::vector<std::string>> perQueryKeys(queries.size());
+    std::vector<std::string> allNodeKeys;
+    allNodeKeys.reserve(queries.size() * 4);
+
+    for (std::size_t i = 0; i < queries.size(); ++i) {
+        auto& keys = perQueryKeys[i];
+        keys.reserve(4);
+        appendFileNodeKeys(queries[i].path, keys);
+        if (queries[i].hash.has_value()) {
+            appendHashNodeKeys(*queries[i].hash, keys);
+        }
+        for (const auto& key : keys) {
+            allNodeKeys.push_back(key);
+        }
+    }
+
+    if (allNodeKeys.empty()) {
+        return results;
+    }
+
+    auto nodesResult = kgStore->getNodesByKeys(allNodeKeys);
+    if (!nodesResult || nodesResult.value().empty()) {
+        return results;
+    }
+
+    std::unordered_map<std::string, std::int64_t> keyToNodeId;
+    keyToNodeId.reserve(nodesResult.value().size());
+    for (const auto& node : nodesResult.value()) {
+        keyToNodeId.emplace(node.nodeKey, node.id);
+    }
+
+    std::vector<std::vector<std::int64_t>> perQueryNodeIds(queries.size());
+    std::vector<std::int64_t> allNodeIds;
+    allNodeIds.reserve(nodesResult.value().size());
+
+    for (std::size_t i = 0; i < queries.size(); ++i) {
+        auto& nodeIds = perQueryNodeIds[i];
+        std::unordered_set<std::int64_t> seenNodeIds;
+        for (const auto& key : perQueryKeys[i]) {
+            auto it = keyToNodeId.find(key);
+            if (it == keyToNodeId.end()) {
+                continue;
+            }
+            if (seenNodeIds.insert(it->second).second) {
+                nodeIds.push_back(it->second);
+                allNodeIds.push_back(it->second);
+            }
+        }
+    }
+
+    if (allNodeIds.empty()) {
+        return results;
+    }
+
+    auto edgesResult = kgStore->getEdgesBidirectionalBatch(allNodeIds, std::nullopt, edgeLimit);
+    if (!edgesResult) {
+        return results;
+    }
+
+    const auto& edgesByNode = edgesResult.value();
+    for (std::size_t i = 0; i < queries.size(); ++i) {
+        results[i] = summarizeEdgesForNodeIds(perQueryNodeIds[i], edgesByNode, topLimit);
+    }
+    return results;
+}
+
+std::optional<KGRelationSummary> collectFileRelationSummary(KnowledgeGraphStore* kgStore,
+                                                            std::string_view path,
+                                                            std::optional<std::string_view> hash,
+                                                            std::size_t edgeLimit,
+                                                            std::size_t topLimit) {
+    if (!kgStore) {
+        return std::nullopt;
+    }
+
+    std::vector<FileRelationQuery> queries;
+    queries.push_back(FileRelationQuery{.path = path, .hash = hash});
+    auto batch = collectFileRelationSummariesBatch(kgStore, queries, edgeLimit, topLimit);
+    return batch.empty() ? std::nullopt : std::move(batch.front());
 }
 
 std::string formatRelationSummary(const std::vector<std::pair<std::string, std::size_t>>& pairs,

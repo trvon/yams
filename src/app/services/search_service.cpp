@@ -99,10 +99,20 @@ std::size_t annotateResultRelations(std::vector<SearchItem>& results,
     }
 
     const std::size_t count = std::min(results.size(), maxItems);
-    std::size_t enriched = 0;
+    std::vector<metadata::FileRelationQuery> queries;
+    queries.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
-        auto summary =
-            metadata::collectFileRelationSummary(kgStore, results[i].path, results[i].hash);
+        std::optional<std::string_view> hashOpt;
+        if (!results[i].hash.empty()) {
+            hashOpt = std::string_view(results[i].hash);
+        }
+        queries.push_back(metadata::FileRelationQuery{.path = results[i].path, .hash = hashOpt});
+    }
+
+    const auto summaries = metadata::collectFileRelationSummariesBatch(kgStore, queries);
+    std::size_t enriched = 0;
+    for (std::size_t i = 0; i < count && i < summaries.size(); ++i) {
+        const auto& summary = summaries[i];
         if (!summary.has_value()) {
             continue;
         }
