@@ -4,45 +4,54 @@
 // These interfaces define stable contracts for search, grep, document, and restore operations,
 // enabling strict feature parity between CLI tools and the MCP server.
 
+#include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
-#include <yams/api/content_store.h>
-#include <yams/core/task.h>
 #include <yams/core/types.h>
 #include <yams/downloader/downloader.hpp>
-#include <yams/metadata/kg_write_buffer.h>
-#include <yams/metadata/metadata_insert_writer.h>
-#include <yams/metadata/metadata_repository.h>
 #include <yams/search/query_concept_extractor.h>
-#include <yams/search/search_engine.h>
-#include <yams/search/search_execution_context.h>
-// Required for yams::extraction::IContentExtractor
-#include <yams/extraction/content_extractor.h>
+#include <yams/search/search_results.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
-#include <boost/asio/any_io_executor.hpp>
 
-// Forward declarations for LLM-optimized utilities
-// Forward declare daemon ServiceManager used in AppContext
+// Forward declarations to avoid pulling heavy transitive headers into every service consumer.
+namespace yams::api {
+class IContentStore;
+}
+
 namespace yams::daemon {
 class ServiceManager;
 class WriteCoordinator;
 } // namespace yams::daemon
 
-// Forward declare KnowledgeGraphStore for AppContext
-namespace yams::metadata {
-class KnowledgeGraphStore;
+namespace yams::extraction {
+class IContentExtractor;
 }
 
-// Forward declare VectorDatabase for AppContext
+namespace yams::metadata {
+class KGWriteBuffer;
+class KnowledgeGraphStore;
+class MetadataInsertWriter;
+class MetadataRepository;
+} // namespace yams::metadata
+
+namespace yams::search {
+class SearchEngine;
+struct SearchExecutionContext;
+} // namespace yams::search
+
 namespace yams::vector {
 class VectorDatabase;
 }

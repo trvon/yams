@@ -5,11 +5,13 @@
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
+#include <yams/api/content_store.h>
 #include <yams/app/services/services.hpp>
 #include <yams/app/services/session_service.hpp>
 #include <yams/common/fs_utils.h>
 #include <yams/config/config_helpers.h>
 #include <yams/core/uuid.h>
+#include <yams/metadata/metadata_repository.h>
 
 namespace yams::app::services {
 

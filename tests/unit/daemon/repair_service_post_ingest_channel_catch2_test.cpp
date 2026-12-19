@@ -28,6 +28,7 @@
 #endif
 #endif
 
+#include <yams/api/content_store.h>
 #include <yams/daemon/components/DaemonLifecycleFsm.h>
 #include <yams/daemon/components/DaemonMetrics.h>
 #include <yams/daemon/components/InternalEventBus.h>

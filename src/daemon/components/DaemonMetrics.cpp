@@ -28,6 +28,7 @@
 #include <boost/asio/detached.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <yams/api/content_store.h>
 #include <yams/app/services/session_service.hpp>
 #include <yams/daemon/components/admission_control.h>
 #include <yams/daemon/components/CheckpointManager.h>

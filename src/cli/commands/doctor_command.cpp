@@ -115,9 +115,6 @@ static const char* dlerror() {
 #include <string>
 #include <string_view>
 #include <thread>
-#ifndef _WIN32
-#include <unistd.h>
-#endif
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>

@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <span>
 #include <sstream>
+#include <yams/api/content_store.h>
 #include <yams/app/services/services.hpp>
 #include <yams/common/gitignore.h>
 #include <yams/common/pattern_utils.h>
@@ -14,6 +15,7 @@
 #include <yams/crypto/hasher.h>
 #include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/ServiceManager.h>
+#include <yams/metadata/kg_write_buffer.h>
 #include <yams/metadata/tree_builder.h>
 #include <yams/storage/storage_engine.h>
 
