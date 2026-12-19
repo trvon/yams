@@ -35,6 +35,12 @@ public:
     static constexpr std::size_t kNumShards = 16;
     static constexpr std::size_t kDefaultMaxTotalBytes = 32ULL * 1024ULL * 1024ULL;
     static constexpr std::size_t kDefaultMaxEntryBytes = 512ULL * 1024ULL;
+#if defined(__APPLE__) && defined(__aarch64__)
+    // Apple Silicon M-series uses 128-byte L1/L2 cache lines; 64B alignment false-shares shards.
+    static constexpr std::size_t kShardAlignmentBytes = 128;
+#else
+    static constexpr std::size_t kShardAlignmentBytes = 64;
+#endif
 
     struct CachedBlob {
         std::shared_ptr<const std::vector<std::byte>> data;
@@ -66,18 +72,19 @@ public:
 
     [[nodiscard]] std::optional<CachedBlob> getEntry(std::string_view hash) {
         if (maxTotalBytes_ == 0 || hash.empty()) {
-            misses_.fetch_add(1, std::memory_order_relaxed);
+            bypassMisses_.fetch_add(1, std::memory_order_relaxed);
             return std::nullopt;
         }
         auto& shard = shards_[shardIndex(hash)];
         std::lock_guard<std::mutex> lock(shard.mutex);
         auto it = shard.index.find(hash);
         if (it == shard.index.end()) {
-            misses_.fetch_add(1, std::memory_order_relaxed);
+            shard.misses.store(shard.misses.load(std::memory_order_relaxed) + 1,
+                               std::memory_order_relaxed);
             return std::nullopt;
         }
         shard.lru.splice(shard.lru.begin(), shard.lru, it->second);
-        hits_.fetch_add(1, std::memory_order_relaxed);
+        shard.hits.store(shard.hits.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         return CachedBlob{it->second->data, it->second->hasCarriageReturn};
     }
 
@@ -107,26 +114,30 @@ public:
             return;
         }
 
-        while (!shard.lru.empty() && shard.bytes + entrySize > shardBudget_) {
+        std::size_t shardBytes = shard.bytes.load(std::memory_order_relaxed);
+        std::size_t shardEntries = shard.entryCount.load(std::memory_order_relaxed);
+        std::uint64_t shardEvictions = shard.evictions.load(std::memory_order_relaxed);
+        while (!shard.lru.empty() && shardBytes + entrySize > shardBudget_) {
             const auto& victim = shard.lru.back();
-            shard.bytes -= victim.size;
-            currentBytes_.fetch_sub(victim.size, std::memory_order_relaxed);
-            entryCount_.fetch_sub(1, std::memory_order_relaxed);
-            evictions_.fetch_add(1, std::memory_order_relaxed);
+            shardBytes -= victim.size;
+            --shardEntries;
+            ++shardEvictions;
             shard.index.erase(victim.key);
             shard.lru.pop_back();
         }
+        shard.evictions.store(shardEvictions, std::memory_order_relaxed);
 
-        if (shard.bytes + entrySize > shardBudget_) {
+        if (shardBytes + entrySize > shardBudget_) {
+            shard.bytes.store(shardBytes, std::memory_order_relaxed);
+            shard.entryCount.store(shardEntries, std::memory_order_relaxed);
             return;
         }
 
         std::string key(hash);
         shard.lru.push_front(Entry{key, std::move(data), entrySize, hasCR});
         shard.index.emplace(std::move(key), shard.lru.begin());
-        shard.bytes += entrySize;
-        currentBytes_.fetch_add(entrySize, std::memory_order_relaxed);
-        entryCount_.fetch_add(1, std::memory_order_relaxed);
+        shard.bytes.store(shardBytes + entrySize, std::memory_order_relaxed);
+        shard.entryCount.store(shardEntries + 1, std::memory_order_relaxed);
     }
 
     void erase(std::string_view hash) {
@@ -140,9 +151,10 @@ public:
             return;
         }
         const std::size_t removedSize = it->second->size;
-        shard.bytes -= removedSize;
-        currentBytes_.fetch_sub(removedSize, std::memory_order_relaxed);
-        entryCount_.fetch_sub(1, std::memory_order_relaxed);
+        shard.bytes.store(shard.bytes.load(std::memory_order_relaxed) - removedSize,
+                          std::memory_order_relaxed);
+        shard.entryCount.store(shard.entryCount.load(std::memory_order_relaxed) - 1,
+                               std::memory_order_relaxed);
         shard.lru.erase(it->second);
         shard.index.erase(it);
     }
@@ -150,25 +162,23 @@ public:
     void clear() {
         for (auto& shard : shards_) {
             std::lock_guard<std::mutex> lock(shard.mutex);
-            if (shard.bytes > 0) {
-                currentBytes_.fetch_sub(shard.bytes, std::memory_order_relaxed);
-            }
-            if (!shard.lru.empty()) {
-                entryCount_.fetch_sub(shard.lru.size(), std::memory_order_relaxed);
-            }
             shard.index.clear();
             shard.lru.clear();
-            shard.bytes = 0;
+            shard.bytes.store(0, std::memory_order_relaxed);
+            shard.entryCount.store(0, std::memory_order_relaxed);
         }
     }
 
     [[nodiscard]] Stats stats() const noexcept {
         Stats s;
-        s.hits = hits_.load(std::memory_order_relaxed);
-        s.misses = misses_.load(std::memory_order_relaxed);
-        s.evictions = evictions_.load(std::memory_order_relaxed);
-        s.currentBytes = currentBytes_.load(std::memory_order_relaxed);
-        s.entryCount = entryCount_.load(std::memory_order_relaxed);
+        s.misses = bypassMisses_.load(std::memory_order_relaxed);
+        for (const auto& shard : shards_) {
+            s.hits += shard.hits.load(std::memory_order_relaxed);
+            s.misses += shard.misses.load(std::memory_order_relaxed);
+            s.evictions += shard.evictions.load(std::memory_order_relaxed);
+            s.currentBytes += shard.bytes.load(std::memory_order_relaxed);
+            s.entryCount += shard.entryCount.load(std::memory_order_relaxed);
+        }
         s.maxTotalBytes = maxTotalBytes_;
         s.maxEntryBytes = maxEntryBytes_;
         return s;
@@ -192,13 +202,20 @@ private:
         bool hasCarriageReturn{false};
     };
 
-    struct alignas(64) Shard {
+    // Per-shard lock + counters on dedicated cache-line-aligned storage so concurrent hits
+    // never bounce a shared global hit/miss atomic across cores. Single writer (shard.mutex
+    // holder) updates counters with relaxed load+store; stats() reads them lock-free.
+    struct alignas(kShardAlignmentBytes) Shard {
         std::mutex mutex;
         std::list<Entry> lru;
         std::unordered_map<std::string, std::list<Entry>::iterator, TransparentStringHash,
                            std::equal_to<>>
             index;
-        std::size_t bytes{0};
+        std::atomic<std::size_t> bytes{0};
+        std::atomic<std::size_t> entryCount{0};
+        std::atomic<std::uint64_t> hits{0};
+        std::atomic<std::uint64_t> misses{0};
+        std::atomic<std::uint64_t> evictions{0};
     };
 
     static std::size_t shardIndex(std::string_view hash) noexcept {
@@ -223,12 +240,8 @@ private:
     std::size_t maxTotalBytes_{0};
     std::size_t maxEntryBytes_{0};
     std::size_t shardBudget_{0};
+    alignas(kShardAlignmentBytes) std::atomic<std::uint64_t> bypassMisses_{0};
     std::array<Shard, kNumShards> shards_{};
-    std::atomic<std::uint64_t> hits_{0};
-    std::atomic<std::uint64_t> misses_{0};
-    std::atomic<std::uint64_t> evictions_{0};
-    std::atomic<std::size_t> currentBytes_{0};
-    std::atomic<std::size_t> entryCount_{0};
 };
 
 } // namespace yams::app::services
