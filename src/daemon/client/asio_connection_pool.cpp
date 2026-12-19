@@ -1010,17 +1010,20 @@ awaitable<void> AsioConnectionPool::ensure_read_loop_started(std::shared_ptr<Asi
                             e.message = formatIpcFailure(IpcFailureKind::Eof, e.message);
                         }
                     }
-                    // Acquire strand before accessing handlers map
-                    co_await boost::asio::dispatch(conn->strand, use_awaitable);
-                    for (auto& [rid, h] : conn->handlers) {
+                    // Drain handlers under handlers_mutex, then notify outside the lock.
+                    std::unordered_map<uint64_t, AsioConnection::Handler> pending;
+                    {
+                        std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+                        pending.swap(conn->handlers);
+                    }
+                    for (auto& [rid, h] : pending) {
                         if (h.unary) {
                             try {
                                 h.unary->promise->set_value(Result<Response>(e));
-                            } catch (const std::future_error& e) {
+                            } catch (const std::future_error& ex) {
                                 log_pool_debug("Promise already satisfied while completing handler",
-                                               e);
+                                               ex);
                             }
-                            // Cancel timer to wake up waiter
                             if (h.unary->notify_timer) {
                                 h.unary->notify_timer->cancel();
                             }
@@ -1029,17 +1032,15 @@ awaitable<void> AsioConnectionPool::ensure_read_loop_started(std::shared_ptr<Asi
                             h.streaming->onError(e);
                             try {
                                 h.streaming->done_promise->set_value(Result<void>(e));
-                            } catch (const std::future_error& e) {
+                            } catch (const std::future_error& ex) {
                                 log_pool_debug("Promise already satisfied while completing handler",
-                                               e);
+                                               ex);
                             }
-                            // Cancel timer to wake up waiter
                             if (h.streaming->notify_timer) {
                                 h.streaming->notify_timer->cancel();
                             }
                         }
                     }
-                    conn->handlers.clear();
                     conn->alive = false;
                     conn->streaming_started.store(false, std::memory_order_relaxed);
                     if (auto pool = weak_pool.lock()) {
@@ -1076,9 +1077,13 @@ awaitable<void> AsioConnectionPool::ensure_read_loop_started(std::shared_ptr<Asi
                                 e.message = formatIpcFailure(IpcFailureKind::Eof, e.message);
                             }
                         }
-                        // Acquire strand before accessing handlers map
-                        co_await boost::asio::dispatch(conn->strand, use_awaitable);
-                        for (auto& [rid, h] : conn->handlers) {
+                        // Drain handlers under handlers_mutex, then notify outside the lock.
+                        std::unordered_map<uint64_t, AsioConnection::Handler> pending;
+                        {
+                            std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+                            pending.swap(conn->handlers);
+                        }
+                        for (auto& [rid, h] : pending) {
                             if (h.unary) {
                                 try {
                                     h.unary->promise->set_value(Result<Response>(e));
@@ -1086,7 +1091,6 @@ awaitable<void> AsioConnectionPool::ensure_read_loop_started(std::shared_ptr<Asi
                                     log_pool_debug(
                                         "Promise already satisfied while completing handler", ex);
                                 }
-                                // Cancel timer to wake up waiter
                                 if (h.unary->notify_timer) {
                                     h.unary->notify_timer->cancel();
                                 }
@@ -1099,13 +1103,11 @@ awaitable<void> AsioConnectionPool::ensure_read_loop_started(std::shared_ptr<Asi
                                     log_pool_debug(
                                         "Promise already satisfied while completing handler", ex);
                                 }
-                                // Cancel timer to wake up waiter
                                 if (h.streaming->notify_timer) {
                                     h.streaming->notify_timer->cancel();
                                 }
                             }
                         }
-                        conn->handlers.clear();
                         conn->alive = false;
                         conn->streaming_started.store(false, std::memory_order_relaxed);
                         if (auto pool = weak_pool.lock()) {
@@ -1131,17 +1133,20 @@ awaitable<void> AsioConnectionPool::ensure_read_loop_started(std::shared_ptr<Asi
                     }
 
                     Error e{ErrorCode::InvalidData, "Failed to parse daemon response frame"};
-                    // Acquire strand before accessing handlers map
-                    co_await boost::asio::dispatch(conn->strand, use_awaitable);
-                    for (auto& [rid, h] : conn->handlers) {
+                    // Drain handlers under handlers_mutex, then notify outside the lock.
+                    std::unordered_map<uint64_t, AsioConnection::Handler> pending;
+                    {
+                        std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+                        pending.swap(conn->handlers);
+                    }
+                    for (auto& [rid, h] : pending) {
                         if (h.unary) {
                             try {
                                 h.unary->promise->set_value(Result<Response>(e));
-                            } catch (const std::future_error& e) {
+                            } catch (const std::future_error& ex) {
                                 log_pool_debug("Promise already satisfied while completing handler",
-                                               e);
+                                               ex);
                             }
-                            // Cancel timer to wake up waiter
                             if (h.unary->notify_timer) {
                                 h.unary->notify_timer->cancel();
                             }
@@ -1150,17 +1155,15 @@ awaitable<void> AsioConnectionPool::ensure_read_loop_started(std::shared_ptr<Asi
                             h.streaming->onError(e);
                             try {
                                 h.streaming->done_promise->set_value(Result<void>(e));
-                            } catch (const std::future_error& e) {
+                            } catch (const std::future_error& ex) {
                                 log_pool_debug("Promise already satisfied while completing handler",
-                                               e);
+                                               ex);
                             }
-                            // Cancel timer to wake up waiter
                             if (h.streaming->notify_timer) {
                                 h.streaming->notify_timer->cancel();
                             }
                         }
                     }
-                    conn->handlers.clear();
                     conn->alive = false;
                     conn->streaming_started.store(false, std::memory_order_relaxed);
                     if (auto pool = weak_pool.lock()) {
@@ -1198,21 +1201,31 @@ awaitable<void> AsioConnectionPool::ensure_read_loop_started(std::shared_ptr<Asi
                     co_return;
                 }
 
-                // Re-acquire strand protection before accessing handlers map
-                // to prevent race with concurrent emplace() from send_request
-                co_await boost::asio::dispatch(conn->strand, use_awaitable);
+                bool isChunked = header.is_chunked();
+                bool isHeaderOnly = header.is_header_only();
+                bool isLast = header.is_last_chunk();
 
-                AsioConnection::Handler* handlerPtr = nullptr;
-                if (auto it = conn->handlers.find(reqId); it != conn->handlers.end()) {
-                    handlerPtr = &it->second;
-                }
-                if (!handlerPtr) {
-                    bool wasTimedOut = false;
-                    if (auto it = conn->timed_out_requests.find(reqId);
-                        it != conn->timed_out_requests.end()) {
+                std::optional<AsioConnection::Handler> extractedHandler;
+                bool wasTimedOut = false;
+                {
+                    std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+                    if (auto it = conn->handlers.find(reqId); it != conn->handlers.end()) {
+                        if (!isChunked) {
+                            extractedHandler.emplace(std::move(it->second));
+                            conn->handlers.erase(it);
+                        } else {
+                            // Copy streaming callbacks/promise out so callbacks never execute
+                            // under handlers_mutex.
+                            extractedHandler.emplace(it->second);
+                        }
+                    } else if (auto tit = conn->timed_out_requests.find(reqId);
+                               tit != conn->timed_out_requests.end()) {
                         wasTimedOut = true;
-                        conn->timed_out_requests.erase(it);
+                        conn->timed_out_requests.erase(tit);
                     }
+                }
+
+                if (!extractedHandler) {
                     try {
                         if (wasTimedOut) {
                             spdlog::debug("ASIO read loop: late daemon response after timeout "
@@ -1233,62 +1246,58 @@ awaitable<void> AsioConnectionPool::ensure_read_loop_started(std::shared_ptr<Asi
                     continue;
                 }
 
-                bool isChunked = header.is_chunked();
-                bool isHeaderOnly = header.is_header_only();
-                bool isLast = header.is_last_chunk();
-
                 // Move the response to avoid copying large vectors (e.g., DeleteResponse with
                 // many results)
                 Response r = std::move(std::get<Response>(msg.payload));
                 if (!isChunked) {
-                    if (handlerPtr->unary) {
+                    if (extractedHandler->unary) {
                         try {
-                            handlerPtr->unary->promise->set_value(Result<Response>(std::move(r)));
+                            extractedHandler->unary->promise->set_value(
+                                Result<Response>(std::move(r)));
                         } catch (const std::future_error& e) {
                             log_pool_debug("Promise already satisfied while completing handler", e);
                         }
-                        // Cancel the notify timer to wake up the waiter immediately
-                        if (handlerPtr->unary->notify_timer) {
-                            handlerPtr->unary->notify_timer->cancel();
+                        if (extractedHandler->unary->notify_timer) {
+                            extractedHandler->unary->notify_timer->cancel();
                         }
-                        conn->handlers.erase(reqId);
-                    } else if (handlerPtr->streaming) {
-                        handlerPtr->streaming->onHeader(r);
-                        handlerPtr->streaming->onComplete();
+                    } else if (extractedHandler->streaming) {
+                        extractedHandler->streaming->onHeader(r);
+                        extractedHandler->streaming->onComplete();
                         try {
-                            handlerPtr->streaming->done_promise->set_value(Result<void>());
+                            extractedHandler->streaming->done_promise->set_value(Result<void>());
                         } catch (const std::future_error& e) {
                             log_pool_debug("Promise already satisfied while completing handler", e);
                         }
-                        // Cancel timer to wake up waiter
-                        if (handlerPtr->streaming->notify_timer) {
-                            handlerPtr->streaming->notify_timer->cancel();
+                        if (extractedHandler->streaming->notify_timer) {
+                            extractedHandler->streaming->notify_timer->cancel();
                         }
-                        conn->handlers.erase(reqId);
                         conn->streaming_started.store(false, std::memory_order_relaxed);
                     }
                     continue;
                 }
 
-                if (handlerPtr->streaming) {
+                if (extractedHandler->streaming) {
                     if (isHeaderOnly) {
                         conn->streaming_started.store(true, std::memory_order_relaxed);
-                        handlerPtr->streaming->onHeader(r);
+                        extractedHandler->streaming->onHeader(r);
                     } else {
-                        bool cont = handlerPtr->streaming->onChunk(r, isLast);
+                        bool cont = extractedHandler->streaming->onChunk(r, isLast);
                         if (!cont || isLast) {
-                            handlerPtr->streaming->onComplete();
+                            {
+                                std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+                                conn->handlers.erase(reqId);
+                            }
+                            extractedHandler->streaming->onComplete();
                             try {
-                                handlerPtr->streaming->done_promise->set_value(Result<void>());
+                                extractedHandler->streaming->done_promise->set_value(
+                                    Result<void>());
                             } catch (const std::future_error& e) {
                                 log_pool_debug("Promise already satisfied while completing handler",
                                                e);
                             }
-                            // Cancel timer to wake up waiter
-                            if (handlerPtr->streaming->notify_timer) {
-                                handlerPtr->streaming->notify_timer->cancel();
+                            if (extractedHandler->streaming->notify_timer) {
+                                extractedHandler->streaming->notify_timer->cancel();
                             }
-                            conn->handlers.erase(reqId);
                             conn->streaming_started.store(false, std::memory_order_relaxed);
                         }
                     }
