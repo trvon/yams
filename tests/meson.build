@@ -713,6 +713,15 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
+    'name': 'admission_wait_queue',
+    'sources': files('unit/daemon/admission_wait_queue_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'concurrency'],
+    'timeout': 60,
+    'is_parallel': false,
+  }]
+
+  catch2_test_table += [{
     'name': 'request_dispatcher_search_offload',
     'sources': files('unit/daemon/request_dispatcher_search_offload_catch2_test.cpp'),
     'deps': test_deps,

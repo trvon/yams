@@ -74,8 +74,8 @@ src/cli/commands/search_command.cpp:1106:portability/env-read # reviewed raw env
 src/cli/commands/update_command.cpp:567:portability/env-read # reviewed raw environment read
 src/daemon/components/DaemonMetrics.cpp:225:portability/env-read # reviewed raw environment read
 src/daemon/components/DaemonMetrics.cpp:2186:portability/env-read # reviewed raw environment read
-src/daemon/components/RequestDispatcher.cpp:1086:portability/env-read # reviewed raw environment read
-src/daemon/components/RequestDispatcher.cpp:1089:portability/env-read # reviewed raw environment read
+src/daemon/components/RequestDispatcher.cpp:1223:portability/env-read # reviewed raw environment read
+src/daemon/components/RequestDispatcher.cpp:1226:portability/env-read # reviewed raw environment read
 src/metadata/connection_pool.cpp:1040:portability/jthread # feature-test guarded std::jthread
 src/metadata/database.cpp:478:portability/path-cstr # std::string filename, not filesystem::path
 src/metadata/migration.cpp:1606:portability/env-read # reviewed raw environment read
