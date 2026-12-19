@@ -1,3 +1,4 @@
+#include <yams/app/services/services.hpp>
 #include <yams/cli/doctor/benchmark.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>

@@ -18,6 +18,7 @@
 #include <unordered_set>
 #include <vector>
 #include "file_history_json.h"
+#include <yams/api/content_store.h>
 #include <yams/app/services/factory.hpp>
 #include <yams/app/services/list_input_resolver.hpp>
 #include <yams/app/services/retrieval_service.h>

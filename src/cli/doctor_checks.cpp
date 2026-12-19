@@ -6,6 +6,7 @@
 #include <yams/config/config_helpers.h>
 #include <yams/daemon/components/ConfigResolver.h>
 #include <yams/daemon/daemon.h>
+#include <yams/metadata/database.h>
 
 // Namespace alias for vector utilities (avoid collision with yams::vector)
 namespace vecutil = yams::cli::vecutil;
