@@ -272,6 +272,10 @@ private:
     MessageResult handlePromptGet(const nlohmann::json& id, const std::string& name,
                                   const nlohmann::json& args);
     void initializeToolRegistry();
+#if !defined(YAMS_WASI)
+    void registerDocumentToolRegistry();
+    void registerSessionAndGraphToolRegistry();
+#endif
     nlohmann::json createResponse(const nlohmann::json& id, const nlohmann::json& result);
     nlohmann::json createError(const nlohmann::json& id, int code, const std::string& message);
     void sendResponse(const nlohmann::json& message);
