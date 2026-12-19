@@ -634,6 +634,8 @@ private:
     mutable std::uint64_t cachedDocumentsExtracted_{0};
     mutable std::uint64_t cachedDocumentsEmbedded_{0};
     mutable std::uint64_t cachedVectorRows_{0};
+    mutable std::uint64_t cachedVectorDbSizeBytes_{0};
+    mutable bool hasVectorDbSizeCache_{false};
     uint32_t docCountsTtlMs_{5000}; // 5s TTL for document counts
 
     // TTL cache for SearchTuner state (avoid re-instantiation on every poll - yams-fbtq)
