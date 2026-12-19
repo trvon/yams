@@ -38,6 +38,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -2557,6 +2558,165 @@ boost::asio::awaitable<Result<DeleteResponse>> DaemonClient::remove(const Delete
 boost::asio::awaitable<Result<DeleteResponse>>
 DaemonClient::unlinkPath(const UnlinkPathRequest& req) {
     co_return co_await call<UnlinkPathRequest>(req);
+}
+
+boost::asio::awaitable<Result<GetInitResponse>> DaemonClient::getInit(const GetInitRequest& req) {
+    return call<GetInitRequest>(req);
+}
+
+boost::asio::awaitable<Result<GetChunkResponse>>
+DaemonClient::getChunk(const GetChunkRequest& req) {
+    return call<GetChunkRequest>(req);
+}
+
+boost::asio::awaitable<Result<SuccessResponse>> DaemonClient::getEnd(const GetEndRequest& req) {
+    return call<GetEndRequest>(req);
+}
+
+boost::asio::awaitable<Result<ListSnapshotsResponse>>
+DaemonClient::listSnapshots(const ListSnapshotsRequest& req) {
+    return call<ListSnapshotsRequest>(req);
+}
+
+boost::asio::awaitable<Result<RestoreSnapshotResponse>>
+DaemonClient::restoreSnapshot(const RestoreSnapshotRequest& req) {
+    return call<RestoreSnapshotRequest>(req);
+}
+
+boost::asio::awaitable<Result<GraphRepairResponse>>
+DaemonClient::graphRepair(const GraphRepairRequest& req) {
+    return call<GraphRepairRequest>(req);
+}
+
+boost::asio::awaitable<Result<GraphValidateResponse>>
+DaemonClient::graphValidate(const GraphValidateRequest& req) {
+    return call<GraphValidateRequest>(req);
+}
+
+boost::asio::awaitable<Result<DownloadResponse>>
+DaemonClient::downloadStatus(const DownloadStatusRequest& req) {
+    return call<DownloadStatusRequest>(req);
+}
+
+boost::asio::awaitable<Result<DownloadResponse>>
+DaemonClient::cancelDownloadJob(const CancelDownloadJobRequest& req) {
+    return call<CancelDownloadJobRequest>(req);
+}
+
+boost::asio::awaitable<Result<ListDownloadJobsResponse>>
+DaemonClient::listDownloadJobs(const ListDownloadJobsRequest& req) {
+    return call<ListDownloadJobsRequest>(req);
+}
+
+boost::asio::awaitable<Result<PrepareSessionResponse>>
+DaemonClient::prepareSession(const PrepareSessionRequest& req) {
+    return call<PrepareSessionRequest>(req);
+}
+
+boost::asio::awaitable<Result<CatResponse>> DaemonClient::cat(const CatRequest& req) {
+    return call<CatRequest>(req);
+}
+
+boost::asio::awaitable<Result<EmbedDocumentsResponse>>
+DaemonClient::call(const EmbedDocumentsRequest& req) {
+    co_return co_await streamingEmbedDocuments(req);
+}
+
+boost::asio::awaitable<Result<void>> DaemonClient::getToStdout(const GetInitRequest& req) {
+    if (auto c = co_await connect(); !c)
+        co_return c.error();
+    auto init = co_await call<GetInitRequest>(req);
+    if (!init)
+        co_return init.error();
+    const auto& ir = init.value();
+    if (req.metadataOnly) {
+        co_return Result<void>();
+    }
+    uint64_t remaining = ir.totalSize;
+    if (req.maxBytes > 0 && req.maxBytes < remaining)
+        remaining = req.maxBytes;
+    uint64_t offset = 0;
+    const uint32_t step = ir.chunkSize > 0 ? ir.chunkSize : req.chunkSize;
+    while (remaining > 0) {
+        uint32_t ask = static_cast<uint32_t>(std::min<uint64_t>(remaining, step));
+        GetChunkRequest creq{ir.transferId, offset, ask};
+        auto cres = co_await call<GetChunkRequest>(creq);
+        if (!cres)
+            co_return cres.error();
+        auto& chunk = cres.value();
+        if (!chunk.data.empty()) {
+            std::cout.write(chunk.data.data(), static_cast<std::streamsize>(chunk.data.size()));
+        }
+        uint64_t wrote = chunk.data.size();
+        if (wrote == 0 && chunk.bytesRemaining == remaining)
+            break;
+        offset += wrote;
+        if (remaining >= wrote)
+            remaining -= wrote;
+        else
+            remaining = 0;
+        if (chunk.bytesRemaining < remaining)
+            remaining = chunk.bytesRemaining;
+    }
+    if (ir.transferId != 0) {
+        GetEndRequest ereq{ir.transferId};
+        (void)co_await call<GetEndRequest>(ereq);
+    }
+    if (config_.singleUseConnections) {
+        disconnect();
+    }
+    co_return Result<void>();
+}
+
+boost::asio::awaitable<Result<void>>
+DaemonClient::getToFile(const GetInitRequest& req, const std::filesystem::path& outputPath) {
+    if (auto c = co_await connect(); !c)
+        co_return c.error();
+    auto init = co_await call<GetInitRequest>(req);
+    if (!init)
+        co_return init.error();
+    const auto& ir = init.value();
+    if (req.metadataOnly) {
+        co_return Result<void>();
+    }
+    std::ofstream out(outputPath, std::ios::binary);
+    if (!out)
+        co_return Error{ErrorCode::WriteError, "Failed to open output path"};
+    uint64_t remaining = ir.totalSize;
+    if (req.maxBytes > 0 && req.maxBytes < remaining)
+        remaining = req.maxBytes;
+    uint64_t offset = 0;
+    const uint32_t step = ir.chunkSize > 0 ? ir.chunkSize : req.chunkSize;
+    while (remaining > 0) {
+        uint32_t ask = static_cast<uint32_t>(std::min<uint64_t>(remaining, step));
+        GetChunkRequest creq{ir.transferId, offset, ask};
+        auto cres = co_await call<GetChunkRequest>(creq);
+        if (!cres)
+            co_return cres.error();
+        auto& chunk = cres.value();
+        if (!chunk.data.empty()) {
+            out.write(chunk.data.data(), static_cast<std::streamsize>(chunk.data.size()));
+        }
+        uint64_t wrote = chunk.data.size();
+        if (wrote == 0 && chunk.bytesRemaining == remaining)
+            break;
+        offset += wrote;
+        if (remaining >= wrote)
+            remaining -= wrote;
+        else
+            remaining = 0;
+        if (chunk.bytesRemaining < remaining)
+            remaining = chunk.bytesRemaining;
+    }
+    out.close();
+    if (ir.transferId != 0) {
+        GetEndRequest ereq{ir.transferId};
+        (void)co_await call<GetEndRequest>(ereq);
+    }
+    if (config_.singleUseConnections) {
+        disconnect();
+    }
+    co_return Result<void>();
 }
 
 } // namespace yams::daemon
