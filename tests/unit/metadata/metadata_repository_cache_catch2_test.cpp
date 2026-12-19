@@ -784,3 +784,68 @@ TEST_CASE("MetadataRepository: immutable path heads, locked metadata keys, reser
     std::error_code ec;
     std::filesystem::remove(dbPath, ec);
 }
+
+TEST_CASE("MetadataRepositoryCache: unfiltered countDocuments cache invalidates on writes and TTL",
+          "[unit][metadata][cache]") {
+    auto dbPath = tempDbPath("repo_count_cache_catch2_");
+    ConnectionPool pool(dbPath.string());
+    REQUIRE(pool.initialize().has_value());
+    MetadataRepository repo(pool);
+
+    DocumentQueryOptions unfilteredPathOpts;
+    unfilteredPathOpts.usePathLocations = true;
+    unfilteredPathOpts.currentPathsOnly = false;
+    unfilteredPathOpts.includeExpired = false;
+
+    DocumentQueryOptions includeExpiredOpts = unfilteredPathOpts;
+    includeExpiredOpts.includeExpired = true;
+
+    DocumentQueryOptions filteredOpts = unfilteredPathOpts;
+    filteredOpts.extension = ".md";
+
+    auto c0 = repo.countDocuments(unfilteredPathOpts);
+    REQUIRE(c0.has_value());
+    CHECK(c0.value() == 0);
+
+    auto id1 = repo.insertDocument(mk("/cnt/a.md", "CNT_H1"));
+    REQUIRE(id1.has_value());
+    auto id2 = repo.insertDocument(mk("/cnt/b.txt", "CNT_H2"));
+    REQUIRE(id2.has_value());
+
+    // Write immediately invalidates cached count.
+    auto c1 = repo.countDocuments(unfilteredPathOpts);
+    REQUIRE(c1.has_value());
+    CHECK(c1.value() == 2);
+    // Repeated call serves exact cached count.
+    auto c1Repeat = repo.countDocuments(unfilteredPathOpts);
+    REQUIRE(c1Repeat.has_value());
+    CHECK(c1Repeat.value() == 2);
+
+    // Filtered query must never hit unfiltered cache.
+    auto cMd = repo.countDocuments(filteredOpts);
+    REQUIRE(cMd.has_value());
+    CHECK(cMd.value() == 1);
+
+    // Delete invalidates cached count.
+    REQUIRE(repo.deleteDocument(id2.value()).has_value());
+    auto c2 = repo.countDocuments(unfilteredPathOpts);
+    REQUIRE(c2.has_value());
+    CHECK(c2.value() == 1);
+
+    // TTL expiry invalidates non-expired count while includeExpired stays constant.
+    auto expDoc = mk("/cnt/ephemeral.txt", "CNT_H3");
+    expDoc.expiresAt = floor<seconds>(system_clock::now()) + seconds(2);
+    auto id3 = repo.insertDocument(expDoc);
+    REQUIRE(id3.has_value());
+
+    REQUIRE(repo.countDocuments(unfilteredPathOpts).value() == 2);
+    REQUIRE(repo.countDocuments(includeExpiredOpts).value() == 2);
+
+    std::this_thread::sleep_for(milliseconds(2200));
+    CHECK(repo.countDocuments(unfilteredPathOpts).value() == 1);
+    CHECK(repo.countDocuments(includeExpiredOpts).value() == 2);
+
+    pool.shutdown();
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
+}

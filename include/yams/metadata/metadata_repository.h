@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <concepts>
@@ -1601,6 +1602,17 @@ private:
     static constexpr std::chrono::seconds kValueCountsCacheTtl{120};
     mutable std::unique_ptr<MetadataValueCountsCache> cachedValueCounts_;
     mutable std::shared_mutex valueCountsCacheMutex_;
+
+    // Exact cache for unfiltered countDocuments() calls, indexed by
+    // (usePathLocations << 2) | (currentPathsOnly << 1) | includeExpired and
+    // invalidated on every metadataChangeCounter_ bump (including TTL expiry).
+    struct UnfilteredCountCacheEntry {
+        uint64_t changeSequence{0};
+        int64_t count{0};
+        bool valid{false};
+    };
+    mutable std::array<UnfilteredCountCacheEntry, 8> unfilteredCountCache_{};
+    mutable std::mutex unfilteredCountCacheMutex_;
 
     std::string generateValueCountsCacheKey(const std::vector<std::string>& keys,
                                             const DocumentQueryOptions& options) const;
