@@ -117,3 +117,36 @@ TEST_CASE("VerifiedBlobCache is thread-safe under concurrent read/write/evict/cl
     const auto st = cache.stats();
     REQUIRE(st.currentBytes <= st.maxTotalBytes);
 }
+
+TEST_CASE("VerifiedBlobCache precomputes carriage-return presence per cached blob",
+          "[services][cache][grep]") {
+    VerifiedBlobCache cache(/*maxTotalBytes=*/4096, /*maxEntryBytes=*/256);
+    auto makeStrBlob = [](std::string_view s) {
+        auto v = std::make_shared<std::vector<std::byte>>(s.size());
+        for (std::size_t i = 0; i < s.size(); ++i) {
+            (*v)[i] = static_cast<std::byte>(static_cast<unsigned char>(s[i]));
+        }
+        return std::shared_ptr<const std::vector<std::byte>>(std::move(v));
+    };
+
+    cache.put("a_lf", makeStrBlob("line1\nline2\n"));
+    cache.put("b_crlf", makeStrBlob("line1\r\nline2\r\n"));
+    cache.put("c_cr", makeStrBlob("foo\rbar"));
+    cache.put("d_empty", makeStrBlob(""));
+
+    auto eLf = cache.getEntry("a_lf");
+    REQUIRE(eLf.has_value());
+    CHECK_FALSE(eLf->hasCarriageReturn);
+
+    auto eCrlf = cache.getEntry("b_crlf");
+    REQUIRE(eCrlf.has_value());
+    CHECK(eCrlf->hasCarriageReturn);
+
+    auto eCr = cache.getEntry("c_cr");
+    REQUIRE(eCr.has_value());
+    CHECK(eCr->hasCarriageReturn);
+
+    auto eEmpty = cache.getEntry("d_empty");
+    REQUIRE(eEmpty.has_value());
+    CHECK_FALSE(eEmpty->hasCarriageReturn);
+}

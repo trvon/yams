@@ -3,6 +3,7 @@
 #include <yams/api/content_store_builder.h>
 #include <yams/app/services/retrieval_path_policy.hpp>
 #include <yams/app/services/services.hpp>
+#include <yams/app/services/verified_blob_cache.hpp>
 #include <yams/compat/unistd.h>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
@@ -1353,6 +1354,87 @@ TEST_CASE(
         }
         CHECK(matched.contains("hit.cpp"));
         CHECK(matched.contains("crlf.cpp"));
+    }
+}
+
+TEST_CASE("GrepService match-jumping fast path preserves exact line numbers, multi-hits, and regex",
+          "[grep][perf][match-jump]") {
+    SKIP_GREP_ON_WINDOWS();
+
+    GrepFixture fixture;
+    // Line 1: match at byte 0
+    // Line 2: non-match
+    // Line 3: two occurrences on one line
+    // Line 4: consecutive match line
+    // Line 5: regex literal false-positive (has Needle but not Needle\d+)
+    // Line 6: non-match
+    // Line 7 (no trailing newline): match at EOF
+    const std::string body = "Needle1 first line\n"
+                             "plain filler line\n"
+                             "double Needle2 and Needle3 here\n"
+                             "Needle4 consecutive\n"
+                             "NeedleWithoutDigit only\n"
+                             "another filler line\n"
+                             "tail Needle9";
+    fixture.addDocument("jump.cpp", body);
+
+    auto cache = std::make_shared<VerifiedBlobCache>();
+    AppContext ctx;
+    ctx.store = fixture.store_;
+    ctx.metadataRepo = fixture.repo_;
+    ctx.verifiedBlobCache = cache;
+    auto service = makeGrepService(ctx);
+
+    SECTION("Literal match-jumping reports exact 1-based line numbers and multi-hit count") {
+        // Run twice: first populates VerifiedBlobCache, second exercises cached hasCarriageReturn.
+        for (int pass = 0; pass < 2; ++pass) {
+            GrepRequest req;
+            req.pattern = "Needle";
+            req.literalText = true;
+            req.regexOnly = true;
+            auto res = service->grep(req);
+            REQUIRE(res.has_value());
+            REQUIRE(res.value().results.size() == 1);
+            const auto& file = res.value().results.front();
+            CHECK(file.matchCount == 6); // 1 + 2 + 1 + 1 + 1
+            REQUIRE(file.matches.size() == 5);
+            CHECK(file.matches[0].lineNumber == 1);
+            CHECK(file.matches[1].lineNumber == 3);
+            CHECK(file.matches[2].lineNumber == 4);
+            CHECK(file.matches[3].lineNumber == 5);
+            CHECK(file.matches[4].lineNumber == 7);
+            CHECK(file.matches[4].line == "tail Needle9");
+        }
+        CHECK(cache->stats().hits >= 1);
+    }
+
+    SECTION(
+        "Regex with required literal skips non-matching candidate lines without drifting lines") {
+        GrepRequest req;
+        req.pattern = "Needle[0-9]+";
+        req.regexOnly = true;
+        auto res = service->grep(req);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value().results.size() == 1);
+        const auto& file = res.value().results.front();
+        CHECK(file.matchCount == 5); // Line 5 ("NeedleWithoutDigit") excluded
+        REQUIRE(file.matches.size() == 4);
+        CHECK(file.matches[0].lineNumber == 1);
+        CHECK(file.matches[1].lineNumber == 3);
+        CHECK(file.matches[2].lineNumber == 4);
+        CHECK(file.matches[3].lineNumber == 7);
+    }
+
+    SECTION("maxCount stops cleanly under match-jumping") {
+        GrepRequest req;
+        req.pattern = "Needle";
+        req.literalText = true;
+        req.regexOnly = true;
+        req.maxCount = 3;
+        auto res = service->grep(req);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value().results.size() == 1);
+        CHECK(res.value().results.front().matches.size() == 2); // Line 1 (1) + Line 3 (2) = 3
     }
 }
 
