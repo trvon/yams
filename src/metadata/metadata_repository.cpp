@@ -2079,6 +2079,30 @@ Result<int64_t> MetadataRepository::countDocuments(const DocumentQueryOptions& r
     options.orderByNameAsc = false;
     options.orderByIdAsc = false;
 
+    // Fast-path exact cache for unfiltered document counts (e.g., paginated `yams list --limit N`),
+    // keyed on getChangeSequence() (which advances on every write and TTL expiry) and the 3
+    // boolean view flags (usePathLocations, currentPathsOnly, includeExpired).
+    std::optional<std::size_t> unfilteredCacheSlot;
+    uint64_t cacheChangeSeq = 0;
+    {
+        std::vector<std::string> probeConditions;
+        std::vector<BindParam> probeParams;
+        appendDocumentQueryFilters(options, false, hasPathIndexing_, probeConditions, probeParams,
+                                   false, /*hasExpiresAt=*/false);
+        if (probeConditions.empty()) {
+            const std::size_t slot = (static_cast<std::size_t>(options.usePathLocations) << 2) |
+                                     (static_cast<std::size_t>(options.currentPathsOnly) << 1) |
+                                     static_cast<std::size_t>(options.includeExpired);
+            cacheChangeSeq = getChangeSequence();
+            std::lock_guard<std::mutex> lock(unfilteredCountCacheMutex_);
+            const auto& entry = unfilteredCountCache_[slot];
+            if (entry.valid && entry.changeSequence == cacheChangeSeq) {
+                return entry.count;
+            }
+            unfilteredCacheSlot = slot;
+        }
+    }
+
     constexpr std::size_t kMaxDocumentIdChunkSize = 300;
     if (options.documentIds.size() > kMaxDocumentIdChunkSize) {
         std::vector<int64_t> uniqueIds = options.documentIds;
@@ -2104,7 +2128,7 @@ Result<int64_t> MetadataRepository::countDocuments(const DocumentQueryOptions& r
         }
     }
 
-    return executeReadQuery<int64_t>([&](Database& db) -> Result<int64_t> {
+    auto result = executeReadQuery<int64_t>([&](Database& db) -> Result<int64_t> {
         const auto runOnce = [&](bool useFts) -> Result<int64_t> {
             const bool joinFtsForContains = useFts && options.containsFragment &&
                                             !options.containsFragment->empty() && pathFtsAvailable_;
@@ -2195,6 +2219,18 @@ Result<int64_t> MetadataRepository::countDocuments(const DocumentQueryOptions& r
         }
         return execResult;
     });
+
+    if (result && unfilteredCacheSlot.has_value()) {
+        // Populate only when no concurrent write or expiry advanced the sequence mid-query.
+        if (metadataChangeCounter_.load(std::memory_order_acquire) == cacheChangeSeq) {
+            std::lock_guard<std::mutex> lock(unfilteredCountCacheMutex_);
+            auto& entry = unfilteredCountCache_[*unfilteredCacheSlot];
+            entry.changeSequence = cacheChangeSeq;
+            entry.count = result.value();
+            entry.valid = true;
+        }
+    }
+    return result;
 }
 
 Result<std::vector<DocumentInfo>>

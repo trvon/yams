@@ -1,9 +1,6 @@
 #pragma once
 
 #include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <ostream>
 #include <yams/core/types.h>
 #include <yams/daemon/client/client_config.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
@@ -47,37 +44,23 @@ public:
     // High-level request methods
     boost::asio::awaitable<Result<SearchResponse>> search(const SearchRequest& req);
     boost::asio::awaitable<Result<GetResponse>> get(const GetRequest& req);
-    boost::asio::awaitable<Result<GetInitResponse>> getInit(const GetInitRequest& req) {
-        return call<GetInitRequest>(req);
-    }
-    boost::asio::awaitable<Result<GetChunkResponse>> getChunk(const GetChunkRequest& req) {
-        return call<GetChunkRequest>(req);
-    }
-    boost::asio::awaitable<Result<SuccessResponse>> getEnd(const GetEndRequest& req) {
-        return call<GetEndRequest>(req);
-    }
+    boost::asio::awaitable<Result<GetInitResponse>> getInit(const GetInitRequest& req);
+    boost::asio::awaitable<Result<GetChunkResponse>> getChunk(const GetChunkRequest& req);
+    boost::asio::awaitable<Result<SuccessResponse>> getEnd(const GetEndRequest& req);
     boost::asio::awaitable<Result<ListResponse>> list(const ListRequest& req);
     boost::asio::awaitable<Result<GrepResponse>> grep(const GrepRequest& req);
     boost::asio::awaitable<Result<FileHistoryResponse>> fileHistory(const FileHistoryRequest& req);
 
     // Snapshot operations (PBI-066) - collections use generic metadata query
     boost::asio::awaitable<Result<ListSnapshotsResponse>>
-    listSnapshots(const ListSnapshotsRequest& req) {
-        return call<ListSnapshotsRequest>(req);
-    }
+    listSnapshots(const ListSnapshotsRequest& req);
     boost::asio::awaitable<Result<RestoreSnapshotResponse>>
-    restoreSnapshot(const RestoreSnapshotRequest& req) {
-        return call<RestoreSnapshotRequest>(req);
-    }
+    restoreSnapshot(const RestoreSnapshotRequest& req);
 
     // Graph maintenance operations (PBI-009)
-    boost::asio::awaitable<Result<GraphRepairResponse>> graphRepair(const GraphRepairRequest& req) {
-        return call<GraphRepairRequest>(req);
-    }
+    boost::asio::awaitable<Result<GraphRepairResponse>> graphRepair(const GraphRepairRequest& req);
     boost::asio::awaitable<Result<GraphValidateResponse>>
-    graphValidate(const GraphValidateRequest& req) {
-        return call<GraphValidateRequest>(req);
-    }
+    graphValidate(const GraphValidateRequest& req);
 
     // Streaming path for AddDocument (header-first, final-only chunk)
     boost::asio::awaitable<Result<AddDocumentResponse>>
@@ -86,125 +69,23 @@ public:
     boost::asio::awaitable<Result<UpdateDocumentResponse>>
     updateDocument(const UpdateDocumentRequest& req);
     boost::asio::awaitable<Result<DownloadResponse>>
-    downloadStatus(const DownloadStatusRequest& req) {
-        return call<DownloadStatusRequest>(req);
-    }
+    downloadStatus(const DownloadStatusRequest& req);
     boost::asio::awaitable<Result<DownloadResponse>>
-    cancelDownloadJob(const CancelDownloadJobRequest& req) {
-        return call<CancelDownloadJobRequest>(req);
-    }
+    cancelDownloadJob(const CancelDownloadJobRequest& req);
     boost::asio::awaitable<Result<ListDownloadJobsResponse>>
-    listDownloadJobs(const ListDownloadJobsRequest& req) {
-        return call<ListDownloadJobsRequest>(req);
-    }
+    listDownloadJobs(const ListDownloadJobsRequest& req);
     boost::asio::awaitable<Result<PrepareSessionResponse>>
-    prepareSession(const PrepareSessionRequest& req) {
-        return call<PrepareSessionRequest>(req);
-    }
+    prepareSession(const PrepareSessionRequest& req);
 
     // High-level streaming helpers
-    boost::asio::awaitable<Result<void>> getToStdout(const GetInitRequest& req) {
-        if (auto c = co_await connect(); !c)
-            co_return c.error();
-        auto init = co_await call<GetInitRequest>(req);
-        if (!init)
-            co_return init.error();
-        const auto& ir = init.value();
-        if (req.metadataOnly) {
-            co_return Result<void>();
-        }
-        uint64_t remaining = ir.totalSize;
-        if (req.maxBytes > 0 && req.maxBytes < remaining)
-            remaining = req.maxBytes;
-        uint64_t offset = 0;
-        const uint32_t step = ir.chunkSize > 0 ? ir.chunkSize : req.chunkSize;
-        while (remaining > 0) {
-            uint32_t ask = static_cast<uint32_t>(std::min<uint64_t>(remaining, step));
-            GetChunkRequest creq{ir.transferId, offset, ask};
-            auto cres = co_await call<GetChunkRequest>(creq);
-            if (!cres)
-                co_return cres.error();
-            auto& chunk = cres.value();
-            if (!chunk.data.empty()) {
-                std::cout.write(chunk.data.data(), static_cast<std::streamsize>(chunk.data.size()));
-            }
-            uint64_t wrote = chunk.data.size();
-            if (wrote == 0 && chunk.bytesRemaining == remaining)
-                break;
-            offset += wrote;
-            if (remaining >= wrote)
-                remaining -= wrote;
-            else
-                remaining = 0;
-            if (chunk.bytesRemaining < remaining)
-                remaining = chunk.bytesRemaining;
-        }
-        if (ir.transferId != 0) {
-            GetEndRequest ereq{ir.transferId};
-            (void)co_await call<GetEndRequest>(ereq);
-        }
-        if (config_.singleUseConnections) {
-            disconnect();
-        }
-        co_return Result<void>();
-    }
+    boost::asio::awaitable<Result<void>> getToStdout(const GetInitRequest& req);
 
     // Streaming grep helper method
     boost::asio::awaitable<Result<GrepResponse>> streamingGrep(const GrepRequest& req);
 
     boost::asio::awaitable<Result<void>> getToFile(const GetInitRequest& req,
-                                                   const std::filesystem::path& outputPath) {
-        if (auto c = co_await connect(); !c)
-            co_return c.error();
-        auto init = co_await call<GetInitRequest>(req);
-        if (!init)
-            co_return init.error();
-        const auto& ir = init.value();
-        if (req.metadataOnly) {
-            co_return Result<void>();
-        }
-        std::ofstream out(outputPath, std::ios::binary);
-        if (!out)
-            co_return Error{ErrorCode::WriteError, "Failed to open output path"};
-        uint64_t remaining = ir.totalSize;
-        if (req.maxBytes > 0 && req.maxBytes < remaining)
-            remaining = req.maxBytes;
-        uint64_t offset = 0;
-        const uint32_t step = ir.chunkSize > 0 ? ir.chunkSize : req.chunkSize;
-        while (remaining > 0) {
-            uint32_t ask = static_cast<uint32_t>(std::min<uint64_t>(remaining, step));
-            GetChunkRequest creq{ir.transferId, offset, ask};
-            auto cres = co_await call<GetChunkRequest>(creq);
-            if (!cres)
-                co_return cres.error();
-            auto& chunk = cres.value();
-            if (!chunk.data.empty()) {
-                out.write(chunk.data.data(), static_cast<std::streamsize>(chunk.data.size()));
-            }
-            uint64_t wrote = chunk.data.size();
-            if (wrote == 0 && chunk.bytesRemaining == remaining)
-                break;
-            offset += wrote;
-            if (remaining >= wrote)
-                remaining -= wrote;
-            else
-                remaining = 0;
-            if (chunk.bytesRemaining < remaining)
-                remaining = chunk.bytesRemaining;
-        }
-        out.close();
-        if (ir.transferId != 0) {
-            GetEndRequest ereq{ir.transferId};
-            (void)co_await call<GetEndRequest>(ereq);
-        }
-        if (config_.singleUseConnections) {
-            disconnect();
-        }
-        co_return Result<void>();
-    }
-    boost::asio::awaitable<Result<CatResponse>> cat(const CatRequest& req) {
-        return call<CatRequest>(req);
-    }
+                                                   const std::filesystem::path& outputPath);
+    boost::asio::awaitable<Result<CatResponse>> cat(const CatRequest& req);
     boost::asio::awaitable<Result<DeleteResponse>> remove(const DeleteRequest& req);
     // Exact location retirement. Never fall back to the legacy hash-delete operation.
     boost::asio::awaitable<Result<DeleteResponse>> unlinkPath(const UnlinkPathRequest& req);
@@ -224,9 +105,7 @@ public:
     boost::asio::awaitable<Result<EmbedDocumentsResponse>>
     streamingEmbedDocuments(const EmbedDocumentsRequest& req);
     // Unified call overload for embeddings: uses streaming under the hood
-    boost::asio::awaitable<Result<EmbedDocumentsResponse>> call(const EmbedDocumentsRequest& req) {
-        co_return co_await streamingEmbedDocuments(req);
-    }
+    boost::asio::awaitable<Result<EmbedDocumentsResponse>> call(const EmbedDocumentsRequest& req);
 
     // Collect progress events for embeddings (no stdout printing)
     boost::asio::awaitable<Result<std::vector<EmbeddingEvent>>>

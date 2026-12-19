@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <thread>
 #include <type_traits>
 
@@ -163,8 +164,19 @@ public:
     }
 
 private:
+    // Apple Silicon uses 128-byte cache lines (sysctl hw.cachelinesize == 128), while some
+    // toolchains report 64 for std::hardware_destructive_interference_size. Guard explicitly so
+    // adjacent FsmMetricsRegistry shards never straddle or share a cache line.
+#if defined(__APPLE__) && defined(__aarch64__)
+    static constexpr std::size_t kCacheLineBytes = 128;
+#elif defined(__cpp_lib_hardware_interference_size)
+    static constexpr std::size_t kCacheLineBytes = std::hardware_destructive_interference_size;
+#else
+    static constexpr std::size_t kCacheLineBytes = 64;
+#endif
+
     // Cache-line-aligned shard to avoid false sharing under contention
-    struct alignas(64) Shard {
+    struct alignas(kCacheLineBytes) Shard {
         std::atomic<uint64_t> transitions{0};
         std::atomic<uint64_t> headerReads{0};
         std::atomic<uint64_t> payloadReads{0};
