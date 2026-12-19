@@ -169,6 +169,7 @@ std::string YamsCLI::closestCommandName(std::string_view typed) {
 std::vector<std::string> YamsCLI::unrecognizedArguments(const RunParsePlan& plan,
                                                         std::string_view subcmd) const {
     YamsCLI probe(executor_);
+    probe.skipGlobalTeardown_ = true;
     // The probe collects what no command recognises instead of throwing, so the caller can
     // name the argument and suggest a command. Set before the commands are created: they
     // inherit it.
@@ -358,8 +359,15 @@ YamsCLI::~YamsCLI() {
         }
         database_.reset();
     }
-    yams::cli::shutdown_cli_daemon_client_pool();
-    (void)yams::daemon::GlobalIOContext::safe_restart();
+    if (!skipGlobalTeardown_) {
+        yams::cli::shutdown_cli_daemon_client_pool();
+        // In one-shot CLI invocations the process exits immediately after ~YamsCLI() and
+        // GlobalIOContext's destructor tears down its threads once. Only restart the global
+        // IO context for multi-instance in-process callers (such as Catch2 suites).
+        if (!yams::cli::cli_one_shot_enabled()) {
+            (void)yams::daemon::GlobalIOContext::safe_restart();
+        }
+    }
 }
 
 bool YamsCLI::hasExplicitDataDir() const {

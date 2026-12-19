@@ -288,6 +288,7 @@ private:
     void printCommandError(const Error& error) const;
     ICommand* pendingCommand_ = nullptr;
     std::string errorHint_;
+    bool skipGlobalTeardown_ = false;
 };
 
 } // namespace yams::cli
