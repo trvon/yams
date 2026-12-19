@@ -5,7 +5,7 @@
 //           metadata rows, scoped lookup latency, and parent-dir subtree coverage.
 //   Part 2: Search direction arms (Arm 0 control, Arm 1 pushdown, Arm 2 dir_lex_prior,
 //           Arm 3 dir_centroid_prior, Arm 4 dir_hybrid_prior, Arm 5 dir_routed_rescue)
-//           over real FTS5 + SimeonLexical + Simeon VectorDatabase + executeSearchV2
+//           over real FTS5 + SimeonLexical + Simeon VectorDatabase + executeSearch
 //           across 60 stratified judged queries (Classes A/B/C/D, repeats=3).
 //   Part 3: Flat-corpus self-gating non-regression gate on BEIR scifact.
 
@@ -32,14 +32,14 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include "../../../src/search/directory_prior_internal.h"
 #include <yams/config/config_helpers.h>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/search/corpus_auto_tuner.h>
 #include <yams/search/query_router.h>
+#include <yams/search/search_engine.h>
 #include <yams/search/search_engine_config.h>
-#include <yams/search/search_engine_v2.h>
-#include "../../../src/search/directory_prior_internal.h"
 #include <yams/search/simeon_lexical_backend.h>
 #include <yams/vector/embedding_generator.h>
 #include <yams/vector/simeon_embedding_backend.h>
@@ -685,8 +685,8 @@ runArmQuery(const ArmSpec& arm, const JudgedQuery& q,
                 nullptr) {
     const bool isScoped = !q.scopeDir.empty();
 
-    // Arm 0 (control): executeSearchV2 with directory prior disabled (pre-change baseline).
-    // Arm 0 (stock): executeSearchV2 with default directory prior + cached DirectoryPriorIndex.
+    // Arm 0 (control): executeSearch with directory prior disabled (pre-change baseline).
+    // Arm 0 (stock): executeSearch with default directory prior + cached DirectoryPriorIndex.
     if (arm.kind == SearchArmKind::Arm0_Control || arm.kind == SearchArmKind::Arm0_StockEngine) {
         SearchParams params;
         params.limit = 10;
@@ -698,8 +698,8 @@ runArmQuery(const ArmSpec& arm, const JudgedQuery& q,
         if (arm.gamma > 0.0) {
             cfg.directoryPriorWeight = static_cast<float>(arm.gamma);
         }
-        auto resp = executeSearchV2(repo, vectorDb, embGen, simeonLex, {}, q.text, cfg, params,
-                                    cfg.enableDirectoryPrior ? cachedDirPrior : nullptr);
+        auto resp = executeSearch(repo, vectorDb, embGen, simeonLex, {}, q.text, cfg, params,
+                                  cfg.enableDirectoryPrior ? cachedDirPrior : nullptr);
         std::vector<std::string> ranked;
         if (resp) {
             for (const auto& r : resp.value().results)
@@ -735,7 +735,7 @@ runArmQuery(const ArmSpec& arm, const JudgedQuery& q,
         }
     }
 
-    // Compute query embedding ONLY when needed (matching executeSearchV2's activeAlphaPrior < 1.0f
+    // Compute query embedding ONLY when needed (matching executeSearch's activeAlphaPrior < 1.0f
     // gate, or when a centroid-based routing arm requests it).
     const float activeAlphaPrior = isCodeLike
                                        ? v2.codeLexicalWeight.value_or(profile.codeLexicalWeight)
@@ -906,7 +906,7 @@ runArmQuery(const ArmSpec& arm, const JudgedQuery& q,
         }
     }
 
-    // Stage 1B: Dense Vector leg (only when activeAlphaPrior < 1.0f, matching executeSearchV2!)
+    // Stage 1B: Dense Vector leg (only when activeAlphaPrior < 1.0f, matching executeSearch!)
     if (needVectorLeg && !queryEmb.empty()) {
         Result<std::vector<ComponentResult>> vecRes =
             (isScoped && pushedHashes) ? yams::search::detail::queryVectorIndexPipeline(

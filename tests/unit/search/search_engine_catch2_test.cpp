@@ -4,7 +4,8 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <yams/search/corpus_auto_tuner.h>
-#include <yams/search/search_engine_v2.h>
+#include <yams/search/query_router.h>
+#include <yams/search/search_engine.h>
 
 #include <chrono>
 #include <limits>
@@ -131,7 +132,7 @@ TEST_CASE("CorpusAutoTuner QPP confidence and dynamic alpha avoid the Fusion Tax
     CHECK(alphaDown >= 0.68);
 }
 
-TEST_CASE("SearchEngine V2 normalizeLegScores handles edge cases", "[search][search_v2]") {
+TEST_CASE("SearchEngine normalizeLegScores handles edge cases", "[search][search_engine]") {
     CHECK(normalizeLegScores({}).scores.empty());
 
     std::vector<SearchLegCandidate> single = {makeCandidate(1, "h1", "/a.md", 7.5)};
@@ -153,8 +154,8 @@ TEST_CASE("SearchEngine V2 normalizeLegScores handles edge cases", "[search][sea
     CHECK(norm.scores[3] == Catch::Approx(0.0));
 }
 
-TEST_CASE("SearchEngine V2 convex fusion, hard filters, and Stage 3 rerank",
-          "[search][search_v2]") {
+TEST_CASE("SearchEngine convex fusion, hard filters, and Stage 3 rerank",
+          "[search][search_engine]") {
     CorpusSearchProfile profile;
     profile.proseLexicalWeight = 0.40f;
     profile.codeLexicalWeight = 0.85f;

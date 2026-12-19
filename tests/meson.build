@@ -2011,7 +2011,7 @@ if catch2_dep.found()
     'sources': files(
       'unit/search/cross_rerank_catch2_test.cpp',
       'unit/search/final_result_order_catch2_test.cpp',
-      'unit/search/search_engine_v2_catch2_test.cpp',
+      'unit/search/search_engine_catch2_test.cpp',
     ),
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'search', 'concurrency'],
