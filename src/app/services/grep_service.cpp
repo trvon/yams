@@ -1004,31 +1004,13 @@ public:
                     break;
 
                 std::unordered_map<int64_t, metadata::DocumentContent> extractedContentBatch;
-                if (ctx_.metadataRepo) {
-                    std::vector<int64_t> extractedDocIds;
-                    extractedDocIds.reserve(docBatchIndices.size());
-                    for (size_t docIndex : docBatchIndices) {
-                        const auto& candidate = docs[docIndex];
-                        if (candidate.contentExtracted) {
-                            extractedDocIds.push_back(candidate.id);
-                        }
-                    }
-                    if (!extractedDocIds.empty()) {
-                        const auto batchStart = GrepClock::now();
-                        auto batchResult = retryMetadataOp(
-                            [&]() { return ctx_.metadataRepo->batchGetContent(extractedDocIds); },
-                            4, std::chrono::milliseconds(25), &metadataTelemetry);
-                        localContentRetrievalMs += static_cast<std::uint64_t>(
-                            std::chrono::duration_cast<std::chrono::milliseconds>(GrepClock::now() -
-                                                                                  batchStart)
-                                .count());
-                        if (batchResult) {
-                            extractedContentBatch = std::move(batchResult.value());
-                        }
-                    }
-                }
+                bool fetchedExtractedFallback = false;
 
-                for (size_t docIndex : docBatchIndices) {
+                for (size_t batchPos = 0; batchPos < docBatchIndices.size(); ++batchPos) {
+                    if (stop.load(std::memory_order_relaxed)) {
+                        break;
+                    }
+                    const size_t docIndex = docBatchIndices[batchPos];
                     const auto& doc = docs[docIndex];
                     ++localDocsScanned;
 
@@ -1261,74 +1243,115 @@ public:
                         const size_t dataSize = bytes.size();
                         localBytesScanned += dataSize;
 
-                        const char* p = data;
-                        const char* end = data + dataSize;
-                        std::string lineBuffer;
-                        while (p < end) {
-                            if (stop.load(std::memory_order_relaxed))
-                                break;
-                            size_t remaining = static_cast<size_t>(end - p);
-                            size_t nlOffset = SimdNewlineScanner::findNewline(p, remaining);
-
-                            const char* lineEnd = (nlOffset < remaining) ? (p + nlOffset) : end;
-                            size_t lineLen = static_cast<size_t>(lineEnd - p);
-
-                            size_t trimLen = lineLen;
-                            if (trimLen > 0 && p[trimLen - 1] == '\r')
-                                --trimLen;
-
-                            if (trimLen > 0 && memchr(p, '\r', trimLen) != nullptr) {
-                                lineBuffer.clear();
-                                const char* q = p;
-                                const char* segEnd = p + trimLen;
-                                while (q < segEnd) {
-                                    const char* r = static_cast<const char*>(
-                                        memchr(q, '\r', static_cast<size_t>(segEnd - q)));
-                                    if (!r) {
-                                        lineBuffer.append(q, segEnd);
-                                        break;
-                                    }
-                                    lineBuffer.append(q, r);
-                                    q = r + 1;
-                                }
-                                onLine(lineBuffer);
-                            } else {
-                                std::string line(p, trimLen);
-                                onLine(line);
-                            }
-
-                            if (req.maxCount > 0 &&
-                                static_cast<int>(fileResult.matchCount) >= req.maxCount &&
-                                pendingAfterMatchIdx.empty())
-                                break;
-
-                            p = (nlOffset < remaining) ? (p + nlOffset + 1) : end;
-                        }
-                    } else if (auto extractedIt = extractedContentBatch.find(doc.id);
-                               extractedIt != extractedContentBatch.end()) {
-                        localBytesScanned += extractedIt->second.contentText.size();
-                        std::istringstream iss(extractedIt->second.contentText);
-                        std::string line;
-                        while (std::getline(iss, line)) {
-                            if (!line.empty() && line.back() == '\r')
-                                line.pop_back();
-                            onLine(line);
-                            if (req.maxCount > 0 &&
-                                static_cast<int>(fileResult.matchCount) >= req.maxCount &&
-                                pendingAfterMatchIdx.empty())
-                                break;
-                            if (budget_ms > 0) {
-                                auto e2 = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    GrepClock::now() - start_time);
-                                if (e2.count() >= budget_ms) {
-                                    budgetExpired.store(true, std::memory_order_relaxed);
-                                    stop.store(true, std::memory_order_relaxed);
+                        // Whole-buffer literal pre-check: when no '\r' exists to fuse across CR
+                        // stripping and the required BMH literal does not appear anywhere in the
+                        // file, no line can match.
+                        const bool skipWholeFile =
+                            !req.invert && bmhSearcher != nullptr &&
+                            memchr(data, '\r', dataSize) == nullptr &&
+                            bmhSearcher->find(std::string_view(data, dataSize)) ==
+                                std::string::npos;
+                        if (skipWholeFile) {
+                            ++localBmhPrefilterSkips;
+                        } else {
+                            const char* p = data;
+                            const char* end = data + dataSize;
+                            std::string lineBuffer;
+                            while (p < end) {
+                                if (stop.load(std::memory_order_relaxed))
                                     break;
+                                size_t remaining = static_cast<size_t>(end - p);
+                                size_t nlOffset = SimdNewlineScanner::findNewline(p, remaining);
+
+                                const char* lineEnd = (nlOffset < remaining) ? (p + nlOffset) : end;
+                                size_t lineLen = static_cast<size_t>(lineEnd - p);
+
+                                size_t trimLen = lineLen;
+                                if (trimLen > 0 && p[trimLen - 1] == '\r')
+                                    --trimLen;
+
+                                if (trimLen > 0 && memchr(p, '\r', trimLen) != nullptr) {
+                                    lineBuffer.clear();
+                                    const char* q = p;
+                                    const char* segEnd = p + trimLen;
+                                    while (q < segEnd) {
+                                        const char* r = static_cast<const char*>(
+                                            memchr(q, '\r', static_cast<size_t>(segEnd - q)));
+                                        if (!r) {
+                                            lineBuffer.append(q, segEnd);
+                                            break;
+                                        }
+                                        lineBuffer.append(q, r);
+                                        q = r + 1;
+                                    }
+                                    onLine(lineBuffer);
+                                } else {
+                                    lineBuffer.assign(p, trimLen);
+                                    onLine(lineBuffer);
                                 }
+
+                                if (req.maxCount > 0 &&
+                                    static_cast<int>(fileResult.matchCount) >= req.maxCount &&
+                                    pendingAfterMatchIdx.empty())
+                                    break;
+
+                                p = (nlOffset < remaining) ? (p + nlOffset + 1) : end;
                             }
                         }
                     } else {
-                        continue;
+                        if (!fetchedExtractedFallback && doc.contentExtracted &&
+                            ctx_.metadataRepo) {
+                            fetchedExtractedFallback = true;
+                            std::vector<int64_t> extractedDocIds;
+                            extractedDocIds.reserve(docBatchIndices.size() - batchPos);
+                            for (size_t j = batchPos; j < docBatchIndices.size(); ++j) {
+                                const auto& candidate = docs[docBatchIndices[j]];
+                                if (candidate.contentExtracted) {
+                                    extractedDocIds.push_back(candidate.id);
+                                }
+                            }
+                            if (!extractedDocIds.empty()) {
+                                const auto batchStart = GrepClock::now();
+                                auto batchResult = retryMetadataOp(
+                                    [&]() {
+                                        return ctx_.metadataRepo->batchGetContent(extractedDocIds);
+                                    },
+                                    4, std::chrono::milliseconds(25), &metadataTelemetry);
+                                localContentRetrievalMs += static_cast<std::uint64_t>(
+                                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        GrepClock::now() - batchStart)
+                                        .count());
+                                if (batchResult) {
+                                    extractedContentBatch = std::move(batchResult.value());
+                                }
+                            }
+                        }
+                        if (auto extractedIt = extractedContentBatch.find(doc.id);
+                            extractedIt != extractedContentBatch.end()) {
+                            localBytesScanned += extractedIt->second.contentText.size();
+                            std::istringstream iss(extractedIt->second.contentText);
+                            std::string line;
+                            while (std::getline(iss, line)) {
+                                if (!line.empty() && line.back() == '\r')
+                                    line.pop_back();
+                                onLine(line);
+                                if (req.maxCount > 0 &&
+                                    static_cast<int>(fileResult.matchCount) >= req.maxCount &&
+                                    pendingAfterMatchIdx.empty())
+                                    break;
+                                if (budget_ms > 0) {
+                                    auto e2 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        GrepClock::now() - start_time);
+                                    if (e2.count() >= budget_ms) {
+                                        budgetExpired.store(true, std::memory_order_relaxed);
+                                        stop.store(true, std::memory_order_relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            continue;
+                        }
                     }
 
                     // Early exit shaping for files-only/paths-only
