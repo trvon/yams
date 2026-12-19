@@ -199,12 +199,22 @@ if get_option('enable-profiling')
   _tracy_dep = dependency('tracy', modules: ['Tracy::TracyClient'], required: false, static: true)
   if _tracy_dep.found()
     # Link a real zone: an empty program never pulls TracyClient's objects and passes even
-    # when the client needs libraries that are missing.
+    # when the client needs libraries that are missing. Prefer TRACY_ON_DEMAND (Conan builds),
+    # and fall back to TRACY_ENABLE alone when a system package (e.g., Homebrew tracy) was built
+    # without TRACY_ON_DEMAND (mangled as OD0 vs OD1 in Tracy >= 0.12).
     _tracy_args = ['-DTRACY_ENABLE', '-DTRACY_ON_DEMAND']
     _tracy_probe = '#include <tracy/Tracy.hpp>\nint main() { ZoneScopedN("yams-tracy-link-check"); return 0; }\n'
     yams_tracy_deps = [_tracy_dep]
     _tracy_links = cpp.links(_tracy_probe, args: _tracy_args, dependencies: yams_tracy_deps,
                              name: 'tracy-link-check')
+    if not _tracy_links
+      _tracy_args_always = ['-DTRACY_ENABLE']
+      if cpp.links(_tracy_probe, args: _tracy_args_always, dependencies: yams_tracy_deps,
+                   name: 'tracy-link-check-no-on-demand')
+        _tracy_args = _tracy_args_always
+        _tracy_links = true
+      endif
+    endif
     # A Tracy built against ROCm needs rocprofiler-sdk at link time. Add it only then, so
     # builds that do not need it carry no ROCm runtime dependency.
     _rocprof_opt = get_option('enable-rocprofiler-tracy')
@@ -221,6 +231,14 @@ if get_option('enable-profiling')
         yams_tracy_deps += _rocprof_dep
         _tracy_links = cpp.links(_tracy_probe, args: _tracy_args, dependencies: yams_tracy_deps,
                                  name: 'tracy-rocprofiler-link-check')
+        if not _tracy_links and _tracy_args.contains('-DTRACY_ON_DEMAND')
+          _tracy_args_always = ['-DTRACY_ENABLE']
+          if cpp.links(_tracy_probe, args: _tracy_args_always, dependencies: yams_tracy_deps,
+                       name: 'tracy-rocprofiler-link-check-no-on-demand')
+            _tracy_args = _tracy_args_always
+            _tracy_links = true
+          endif
+        endif
       else
         warning('Tracy needs rocprofiler-sdk, which was not found')
       endif
@@ -995,6 +1013,7 @@ summary({
   'cpp_std': get_option('cpp_std'),
   'build_cli': yams_build_cli,
   'build_mcp_server': yams_build_mcp,
+  'tracy_profiling': yams_tracy_enabled,
 }, section: 'YAMS Meson configuration', bool_yn: true)
 
 if get_option('b_coverage')
