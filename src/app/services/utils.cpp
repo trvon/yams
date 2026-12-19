@@ -1,5 +1,6 @@
 #include <yams/app/services/retrieval_path_policy.hpp>
 #include <yams/app/services/services.hpp>
+#include <yams/app/services/simd_memmem.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -84,6 +85,12 @@ std::size_t findAsciiCaseInsensitive(std::string_view haystack, std::string_view
     if (lowerNeedle.empty() || startPos > haystack.size() ||
         lowerNeedle.size() > haystack.size() - startPos) {
         return std::string_view::npos;
+    }
+
+    if (lowerNeedle.size() >= 2) {
+        const std::size_t rel = simdMemmemCI(haystack.data() + startPos, haystack.size() - startPos,
+                                             lowerNeedle.data(), lowerNeedle.size());
+        return (rel == kMemmemNpos) ? std::string_view::npos : startPos + rel;
     }
 
     const unsigned char firstLo = static_cast<unsigned char>(lowerNeedle.front());

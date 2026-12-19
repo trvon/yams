@@ -311,3 +311,55 @@ TEST_CASE("SimdNewlineScanner: null non-empty buffer is treated as no data", "[s
     REQUIRE_FALSE(SimdNewlineScanner::containsNewline(nullptr, 8));
     REQUIRE(SimdNewlineScanner::countNewlines(nullptr, 8) == 0);
 }
+
+TEST_CASE("simdMemmem and simdMemmemCI: exhaustive 64-byte unrolled lane sweep",
+          "[simd_memmem][ci][boundary]") {
+    constexpr std::size_t kHayLen = 256;
+    const std::vector<std::string> needles = {"z", "ab", "xyz", "alpha", "RequestDispatcher"};
+    for (const auto& needle : needles) {
+        for (std::size_t pos = 0; pos + needle.size() <= kHayLen; ++pos) {
+            std::string hay(kHayLen, '.');
+            hay.replace(pos, needle.size(), needle);
+            REQUIRE(simdMemmem(hay.data(), hay.size(), needle.data(), needle.size()) == pos);
+
+            std::string lowerNeedle = needle;
+            std::transform(lowerNeedle.begin(), lowerNeedle.end(), lowerNeedle.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            std::string upperNeedle = needle;
+            std::transform(upperNeedle.begin(), upperNeedle.end(), upperNeedle.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            std::string hayUpper(kHayLen, '.');
+            hayUpper.replace(pos, upperNeedle.size(), upperNeedle);
+            REQUIRE(simdMemmemCI(hayUpper.data(), hayUpper.size(), lowerNeedle.data(),
+                                 lowerNeedle.size()) == pos);
+        }
+        std::string miss(kHayLen, '.');
+        std::string lowerNeedle = needle;
+        std::transform(lowerNeedle.begin(), lowerNeedle.end(), lowerNeedle.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        REQUIRE(simdMemmem(miss.data(), miss.size(), needle.data(), needle.size()) == kMemmemNpos);
+        REQUIRE(simdMemmemCI(miss.data(), miss.size(), lowerNeedle.data(), lowerNeedle.size()) ==
+                kMemmemNpos);
+    }
+}
+
+TEST_CASE("SimdNewlineScanner::countNewlines handles 64B chunks and >3840B accumulator flush",
+          "[simd_newline][boundary]") {
+    const std::vector<std::size_t> sizes = {0, 1, 15, 16, 17, 63, 64, 65, 3839, 3840, 3841, 10000};
+    for (std::size_t sz : sizes) {
+        // Dense all-newline buffer exercises the 240-iteration uint8x16 accumulator overflow guard.
+        std::string allNl(sz, '\n');
+        REQUIRE(SimdNewlineScanner::countNewlines(allNl.data(), allNl.size()) == sz);
+
+        // Sparse patterned buffer verifies exact count across SIMD + scalar tails.
+        std::string sparse(sz, 'x');
+        std::size_t expected = 0;
+        for (std::size_t i = 0; i < sz; ++i) {
+            if ((i % 7) == 0 || (i % 31) == 0) {
+                sparse[i] = '\n';
+                ++expected;
+            }
+        }
+        REQUIRE(SimdNewlineScanner::countNewlines(sparse.data(), sparse.size()) == expected);
+    }
+}

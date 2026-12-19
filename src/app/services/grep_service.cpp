@@ -32,6 +32,7 @@
 #include <functional>
 #include <future>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #ifndef _WIN32
 #include <unistd.h>
@@ -70,18 +71,55 @@ struct PathTreeConfigSettings {
 };
 
 static PathTreeConfigSettings loadPathTreeConfigSettings() {
+    struct CachedTomlSettings {
+        std::shared_mutex mutex;
+        bool initialized{false};
+        std::filesystem::path path;
+        bool exists{false};
+        std::filesystem::file_time_type mtime{};
+        PathTreeConfigSettings fileDefaults{};
+    };
+    static CachedTomlSettings s_cache;
+
     PathTreeConfigSettings cfg;
-    if (const auto cfgPath = yams::config::get_config_path(); std::filesystem::exists(cfgPath)) {
-        auto values = yams::config::parse_simple_toml(cfgPath);
-        if (auto it = values.find("search.path_tree.enable"); it != values.end()) {
-            auto v = yams::common::asciiToLowerCopy(it->second);
-            cfg.enabled = (v == "1" || v == "true" || v == "yes" || v == "on");
+    const auto cfgPath = yams::config::get_config_path();
+    std::error_code mtimeEc;
+    const auto currentMtime = std::filesystem::last_write_time(cfgPath, mtimeEc);
+    const bool currentExists = !mtimeEc;
+
+    bool cacheHit = false;
+    {
+        std::shared_lock<std::shared_mutex> lock(s_cache.mutex);
+        if (s_cache.initialized && s_cache.path == cfgPath && s_cache.exists == currentExists &&
+            (!currentExists || s_cache.mtime == currentMtime)) {
+            cfg = s_cache.fileDefaults;
+            cacheHit = true;
         }
-        if (auto it = values.find("search.path_tree.mode"); it != values.end()) {
-            auto v = yams::common::asciiToLowerCopy(it->second);
-            if (v == "preferred" || v == "fallback")
-                cfg.mode = v;
+    }
+
+    if (!cacheHit) {
+        PathTreeConfigSettings parsed;
+        if (currentExists) {
+            auto values = yams::config::parse_simple_toml(cfgPath);
+            if (auto it = values.find("search.path_tree.enable"); it != values.end()) {
+                auto v = yams::common::asciiToLowerCopy(it->second);
+                parsed.enabled = (v == "1" || v == "true" || v == "yes" || v == "on");
+            }
+            if (auto it = values.find("search.path_tree.mode"); it != values.end()) {
+                auto v = yams::common::asciiToLowerCopy(it->second);
+                if (v == "preferred" || v == "fallback")
+                    parsed.mode = v;
+            }
         }
+        {
+            std::unique_lock<std::shared_mutex> lock(s_cache.mutex);
+            s_cache.initialized = true;
+            s_cache.path = cfgPath;
+            s_cache.exists = currentExists;
+            s_cache.mtime = currentMtime;
+            s_cache.fileDefaults = parsed;
+        }
+        cfg = std::move(parsed);
     }
 
     if (const auto envEnable = yams::config::getenv_optional("YAMS_GREP_PATH_TREE")) {
@@ -1310,17 +1348,8 @@ public:
                                         --lineStart;
                                     }
                                     // Advance ln_counter across skipped non-matching lines.
-                                    const char* nlScan = data + countedOffset;
-                                    const char* nlStop = data + lineStart;
-                                    while (nlScan < nlStop) {
-                                        const auto* nl = static_cast<const char*>(memchr(
-                                            nlScan, '\n', static_cast<size_t>(nlStop - nlScan)));
-                                        if (!nl) {
-                                            break;
-                                        }
-                                        ++ln_counter;
-                                        nlScan = nl + 1;
-                                    }
+                                    ln_counter += SimdNewlineScanner::countNewlines(
+                                        data + countedOffset, lineStart - countedOffset);
                                     const size_t relNl = SimdNewlineScanner::findNewline(
                                         data + hitPos, dataSize - hitPos);
                                     const size_t lineEnd = hitPos + relNl;

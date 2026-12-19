@@ -1,7 +1,7 @@
-#include <optional>
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <optional>
 #include <yams/app/services/literal_extractor.hpp>
 #include <yams/app/services/simd_memmem.hpp>
 #include <yams/common/string_utils.h>
@@ -312,7 +312,8 @@ size_t BMHSearcher::findFast(std::string_view text, size_t startPos) const {
         return (result == kMemmemNpos) ? std::string::npos : startPos + result;
     }
 
-    return text.find(pattern_, startPos);
+    const size_t result = simdMemmem(text.data() + startPos, n - startPos, pattern_.data(), m);
+    return (result == kMemmemNpos) ? std::string::npos : startPos + result;
 }
 
 size_t BMHSearcher::findBMH(std::string_view text, size_t startPos) const {
@@ -329,7 +330,8 @@ size_t BMHSearcher::findBMH(std::string_view text, size_t startPos) const {
         return (result == kMemmemNpos) ? std::string::npos : startPos + result;
     }
 
-    return text.find(pattern_, startPos);
+    const size_t result = simdMemmem(text.data() + startPos, n - startPos, pattern_.data(), m);
+    return (result == kMemmemNpos) ? std::string::npos : startPos + result;
 }
 
 std::vector<size_t> BMHSearcher::findAll(std::string_view text) const {
