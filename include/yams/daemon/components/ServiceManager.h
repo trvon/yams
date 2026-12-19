@@ -39,7 +39,6 @@
 #include <yams/daemon/components/DatabaseManager.h>
 #include <yams/daemon/components/EmbeddingLifecycleManager.h>
 #include <yams/daemon/components/EmbeddingProviderFsm.h>
-#include <yams/daemon/components/EmbeddingService.h>
 #include <yams/daemon/components/IComponent.h>
 #include <yams/daemon/components/IngestMetricsPublisher.h>
 #include <yams/daemon/components/InternalEventBus.h>
@@ -59,10 +58,7 @@
 #include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/components/TuningConfig.h>
 #include <yams/daemon/components/VectorSystemManager.h>
-#include <yams/daemon/components/WorkCoordinator.h>
-#include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/daemon/daemon.h>
-#include <yams/daemon/ipc/retrieval_session.h>
 #include <yams/daemon/resource/external_plugin_host.h>
 #include <yams/daemon/resource/plugin_host.h>
 #include <yams/memory_sync/apply_health.h>
@@ -110,6 +106,8 @@ namespace yams::daemon {
 
 class AbiEntityExtractorAdapter;
 class CheckpointManager;
+class EmbeddingPhaseTimingSink;
+class EmbeddingService;
 class ExternalPluginHost;
 class GrepTrigramIndexer;
 class IModelProvider;
@@ -119,6 +117,8 @@ class SearchComponent;
 class TuningManager;
 class BackgroundTaskManager;
 class VectorIndexCoordinator;
+class WorkCoordinator;
+class WriteCoordinator;
 } // namespace yams::daemon
 
 namespace yams::daemon {
@@ -443,7 +443,8 @@ public:
         return SessionWatcher::targets(sessions);
     }
 #ifdef YAMS_TESTING
-    void __test_setWriteCoordinator(std::unique_ptr<WriteCoordinator> coordinator) {
+    template <typename CoordinatorT = WriteCoordinator>
+    void __test_setWriteCoordinator(std::unique_ptr<CoordinatorT> coordinator) {
         writeCoordinator_ = std::move(coordinator);
     }
     yams::memory_sync::MemorySyncService* testingMemorySyncService() const noexcept {
@@ -656,9 +657,7 @@ public:
     SearchComponent* getSearchComponent() const { return searchComponent_.get(); }
 
     std::size_t getWorkerActive() const { return metricsPublisher_.workerActive(); }
-    std::size_t getWorkerThreads() const {
-        return workCoordinator_ ? workCoordinator_->getWorkerCount() : 0;
-    }
+    std::size_t getWorkerThreads() const;
 
     std::size_t getEmbeddingInFlightJobs() const { return embeddingLifecycle_.inFlightJobs(); }
     std::size_t getEmbeddingQueuedJobs() const { return embeddingLifecycle_.queuedJobs(); }
@@ -684,11 +683,7 @@ public:
     uint64_t getEmbeddingSemanticUpdateErrors() const {
         return embeddingLifecycle_.semanticUpdateErrors();
     }
-    void setEmbeddingPhaseTimingSink(std::shared_ptr<EmbeddingPhaseTimingSink> sink) {
-        if (auto svc = embeddingService_.load(std::memory_order_acquire)) {
-            svc->setPhaseTimingSink(std::move(sink));
-        }
-    }
+    void setEmbeddingPhaseTimingSink(std::shared_ptr<EmbeddingPhaseTimingSink> sink);
 
     RetrievalSessionManager* getRetrievalSessionManager() const { return retrievalSessions_.get(); }
 
@@ -738,10 +733,7 @@ public:
 
     /// Resolved live daemon log file path (empty when the daemon was not configured with one).
     const std::filesystem::path& getResolvedLogFilePath() const { return config_.logFile; }
-    std::string getMetadataDatabasePath() const {
-        auto db = database_.load(std::memory_order_acquire);
-        return db ? db->path() : std::string{};
-    }
+    std::string getMetadataDatabasePath() const;
     std::string getVectorDatabasePath() const;
     Result<bool> adoptModelProviderFromHosts(const std::string& preferredName = "");
 
@@ -790,7 +782,8 @@ public:
             databaseManager_->setKgStore(std::move(store));
         }
     }
-    void __test_setRetrievalSessionManager(std::unique_ptr<RetrievalSessionManager> sessions) {
+    template <typename SessionsT = RetrievalSessionManager>
+    void __test_setRetrievalSessionManager(std::unique_ptr<SessionsT> sessions) {
         retrievalSessions_ = std::move(sessions);
     }
     void __test_setGraphQueryService(

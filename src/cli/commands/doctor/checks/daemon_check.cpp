@@ -11,6 +11,7 @@
 #include <yams/daemon/components/DaemonLifecycleFsm.h>
 
 #include <sqlite3.h>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <chrono>

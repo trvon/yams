@@ -32,10 +32,11 @@
 #include <yams/daemon/ipc/fsm_metrics_registry.h>
 #include <yams/daemon/ipc/mux_metrics_registry.h>
 #include <yams/daemon/resource/onnx_registry_spdlog_sink.h>
+#include <yams/metadata/metadata_repository.h>
 #undef YAMS_DAEMON_TEST_HOOKS_IMPL
 #include <yams/daemon/resource/OnnxConcurrencyRegistry.h>
-#include <yams/vector/vector_database.h>
 #include <yams/profiling.h>
+#include <yams/vector/vector_database.h>
 
 namespace yams::daemon {
 

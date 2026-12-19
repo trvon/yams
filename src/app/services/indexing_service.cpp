@@ -15,7 +15,9 @@
 #include <yams/crypto/hasher.h>
 #include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/ServiceManager.h>
+#include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/metadata/kg_write_buffer.h>
+#include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/tree_builder.h>
 #include <yams/storage/storage_engine.h>
 

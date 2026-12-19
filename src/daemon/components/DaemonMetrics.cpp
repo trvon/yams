@@ -50,6 +50,7 @@
 #include <yams/daemon/ipc/stream_metrics_registry.h>
 #include <yams/daemon/metric_keys.h>
 #include <yams/daemon/resource/OnnxConcurrencyRegistry.h>
+#include <yams/metadata/metadata_repository.h>
 #include <yams/search/search_engine.h>
 #include <yams/search/search_tuner.h>
 #include <yams/storage/disk_pressure.h>

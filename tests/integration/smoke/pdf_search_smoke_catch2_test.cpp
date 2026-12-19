@@ -7,6 +7,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <boost/asio/detached.hpp>
+
 #include <yams/app/services/document_ingestion_service.h>
 #include <yams/app/services/factory.hpp>
 #include <yams/app/services/services.hpp>

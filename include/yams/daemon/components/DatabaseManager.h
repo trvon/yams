@@ -5,8 +5,8 @@
 
 #include <yams/core/cpp23_features.hpp>
 
-#include "../../core/types.h"
-#include "IComponent.h"
+#include <yams/core/types.h>
+#include <yams/daemon/components/IComponent.h>
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>

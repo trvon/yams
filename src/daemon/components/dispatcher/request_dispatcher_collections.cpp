@@ -12,6 +12,7 @@
 #include <yams/daemon/components/dispatch_response.hpp>
 #include <yams/daemon/components/RequestDispatcher.h>
 #include <yams/daemon/components/ServiceManager.h>
+#include <yams/metadata/metadata_repository.h>
 #undef YAMS_DAEMON_TEST_HOOKS_IMPL
 
 namespace yams::daemon {
