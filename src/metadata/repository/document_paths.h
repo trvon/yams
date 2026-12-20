@@ -48,7 +48,8 @@ std::string documentPathQueryCte(
     bool currentOnly, bool includeExpired = false, bool hasExpiresAt = true, int topKLimit = 0,
     bool orderByIndexedDesc = false, bool orderByNameAsc = false,
     const std::vector<std::pair<std::string, std::string>>* metadataFilters = nullptr,
-    std::vector<BindParam>* cteParams = nullptr, std::span<const int64_t> documentIds = {});
+    std::vector<BindParam>* cteParams = nullptr, std::span<const int64_t> documentIds = {},
+    bool includeLegacyPathless = true, bool includeHistoricalVersions = true);
 
 // Upsert a single document_path_heads row inside an already-active write transaction.
 Result<void> upsertDocumentPathHeadInTransaction(

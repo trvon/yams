@@ -586,7 +586,10 @@ Result<int64_t> MetadataRepository::insertDocument(const DocumentInfo& info) {
         int64_t docId = 0;
 
         if (changes > 0) {
-            // New document inserted
+            // New document inserted without a document_path_heads entry; keep legacy/history CTE
+            // branches enabled so queries see this row until path heads catch up.
+            hasLegacyPathlessDocs_.store(true, std::memory_order_release);
+            hasHistoricalPathVersions_.store(true, std::memory_order_release);
             docId = db.lastInsertRowId();
 
             // Update component-owned metrics
@@ -757,6 +760,12 @@ public:
                                 const InsertDocumentWithMetadataResult& update,
                                 bool treatPathHeadAsMetadataWrite) {
         if (update.insertedNewDocument) {
+            if (!update.pathHeadRecorded) {
+                repo.hasLegacyPathlessDocs_.store(true, std::memory_order_release);
+                repo.hasHistoricalPathVersions_.store(true, std::memory_order_release);
+            } else if (!update.pathSeriesInitialized) {
+                repo.hasHistoricalPathVersions_.store(true, std::memory_order_release);
+            }
             repo.cachedDocumentCount_.fetch_add(1, std::memory_order_relaxed);
             repo.cachedTotalSizeBytes_.fetch_add(
                 static_cast<uint64_t>(std::max<int64_t>(info.fileSize, 0)),
@@ -1308,7 +1317,8 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
                                                     pathSeriesInitialized,
                                                     metadataTagDelta,
                                                     metadataWriteCount,
-                                                    expiryModified};
+                                                    expiryModified,
+                                                    hasDocumentPaths_};
         });
 
     if (!result) {
@@ -1954,6 +1964,7 @@ Result<void> MetadataRepository::updateDocument(const DocumentInfo& info) {
                             nextDerived.parentHash, nextDerived.pathDepth, nextRevision,
                             info.indexedTime, info.modifiedTime, metadataJson));
                         YAMS_TRY(upsertNewHead->execute());
+                        hasHistoricalPathVersions_.store(true, std::memory_order_release);
                     }
                 }
             }

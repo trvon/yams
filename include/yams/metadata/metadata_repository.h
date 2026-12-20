@@ -1479,6 +1479,11 @@ private:
     bool hasDocumentPaths_{false};
     bool hasExpiresAt_{false};
     bool pathFtsAvailable_{false};
+    // Conservative fast-path flags for documentPathQueryCte(): initialized at startup and latched
+    // to true whenever a write inserts a legacy pathless document or creates/advances a historical
+    // version at an existing path. While false, empty UNION ALL branches are omitted safely.
+    mutable std::atomic<bool> hasLegacyPathlessDocs_{true};
+    mutable std::atomic<bool> hasHistoricalPathVersions_{true};
     yams::features::AtomicSharedPtr<KnowledgeGraphStore>
         kgStore_;                                     // PBI-043: tree diff KG integration
     TreeDiffAppliedCallback treeDiffAppliedCallback_; // PBI-009: centralized graph ops hook
@@ -1500,6 +1505,7 @@ private:
         bool valid{false};
     };
     mutable GrepCandidatesCache grepCandidatesCache_;
+    mutable std::mutex grepCandidatesRefreshMutex_;
 
     struct GrepTrigramUncoveredCache {
         std::mutex mutex;
@@ -1639,6 +1645,7 @@ private:
     };
     mutable std::array<UnfilteredCountCacheEntry, 8> unfilteredCountCache_{};
     mutable std::mutex unfilteredCountCacheMutex_;
+    mutable std::mutex unfilteredCountRefreshMutex_;
 
     std::string generateValueCountsCacheKey(const std::vector<std::string>& keys,
                                             const DocumentQueryOptions& options) const;

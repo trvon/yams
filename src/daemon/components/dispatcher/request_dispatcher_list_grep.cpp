@@ -446,9 +446,11 @@ boost::asio::awaitable<Response> RequestDispatcher::handleGrepRequest(const Grep
                 response.queryInfo = serviceResp.queryInfo;
                 response.searchStats.insert(serviceResp.searchStats.begin(),
                                             serviceResp.searchStats.end());
-                response.filesWith = serviceResp.filesWith;
-                response.filesWithout = serviceResp.filesWithout;
-                response.pathsOnly = serviceResp.pathsOnly;
+                response.filesWith = std::move(serviceResp.filesWith);
+                if (req.filesWithoutMatch) {
+                    response.filesWithout = std::move(serviceResp.filesWithout);
+                }
+                response.pathsOnly = std::move(serviceResp.pathsOnly);
                 for (const auto& path : serviceResp.pathsOnly) {
                     GrepMatch dm;
                     dm.file = path;
@@ -506,9 +508,11 @@ boost::asio::awaitable<Response> RequestDispatcher::handleGrepRequest(const Grep
             response.searchStats["result_window_truncated"] =
                 std::to_string(selection.stats.uniqueMatches - selection.stats.emittedMatches);
             response.searchStats["result_window_limit"] = std::to_string(window);
-            response.filesWith = serviceResp.filesWith;
-            response.filesWithout = serviceResp.filesWithout;
-            response.pathsOnly = serviceResp.pathsOnly;
+            response.filesWith = std::move(serviceResp.filesWith);
+            if (req.filesWithoutMatch) {
+                response.filesWithout = std::move(serviceResp.filesWithout);
+            }
+            response.pathsOnly = std::move(serviceResp.pathsOnly);
             co_return response;
         });
 }
