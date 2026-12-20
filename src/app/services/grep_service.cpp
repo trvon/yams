@@ -488,9 +488,31 @@ public:
         // --- Candidate Document Discovery ---
         std::vector<metadata::GrepCandidateProjection> docs;
         std::unordered_set<std::string> seenPaths;
+        const auto canSkipSeenPathsAfterQuery = [&]() noexcept {
+            return ctx_.metadataRepo->supportsDocumentPaths() &&
+                   !ctx_.metadataRepo->hasLegacyPathlessDocs();
+        };
 
-        auto addDocs = [&](std::vector<metadata::GrepCandidateProjection> newDocs) {
-            seenPaths.reserve(seenPaths.size() + newDocs.size());
+        auto addDocs = [&](std::vector<metadata::GrepCandidateProjection> newDocs,
+                           bool preDeduplicated = false) {
+            if (newDocs.empty()) {
+                return;
+            }
+            // Fast-path: when candidate discovery runs a single query over document_path_heads
+            // (PRIMARY KEY on normalized file_path, no legacy pathless rows), avoid allocating
+            // an unordered_set of thousands of path strings and scanning every path.
+            if (docs.empty() && preDeduplicated) {
+                docs = std::move(newDocs);
+                return;
+            }
+            if (seenPaths.empty() && !docs.empty()) {
+                seenPaths.reserve(docs.size() + newDocs.size());
+                for (const auto& existing : docs) {
+                    seenPaths.insert(normalizePathForCompare(existing.filePath));
+                }
+            } else {
+                seenPaths.reserve(seenPaths.size() + newDocs.size());
+            }
             docs.reserve(docs.size() + newDocs.size());
             for (auto& d : newDocs) {
                 if (seenPaths.insert(normalizePathForCompare(d.filePath)).second) {
@@ -601,6 +623,7 @@ public:
                               "uncovered -> short-circuit empty");
                 return true;
             }
+            const bool singleChunkCandidates = candidateIds.size() <= 300;
             metadata::DocumentQueryOptions opts;
             opts.usePathLocations = true;
             opts.currentPathsOnly = true;
@@ -612,7 +635,8 @@ public:
             if (!candidatesRes) {
                 return false;
             }
-            addDocs(std::move(candidatesRes.value()));
+            addDocs(std::move(candidatesRes.value()),
+                    singleChunkCandidates && canSkipSeenPathsAfterQuery());
             trigramPreFiltered = true;
             spdlog::debug("[GrepService] Trigram-first candidate discovery: {} hits + {} uncovered "
                           "-> {} candidate docs",
@@ -711,7 +735,7 @@ public:
                         },
                         4, std::chrono::milliseconds(25), &metadataTelemetry);
                     if (allDocsRes) {
-                        addDocs(std::move(allDocsRes.value()));
+                        addDocs(std::move(allDocsRes.value()), canSkipSeenPathsAfterQuery());
                     }
                 }
             } else if (!req.includePatterns.empty()) {
@@ -735,7 +759,7 @@ public:
                     },
                     4, std::chrono::milliseconds(25), &metadataTelemetry);
                 if (allDocsRes) {
-                    addDocs(std::move(allDocsRes.value()));
+                    addDocs(std::move(allDocsRes.value()), canSkipSeenPathsAfterQuery());
                 }
             }
         }

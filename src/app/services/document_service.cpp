@@ -19,6 +19,7 @@
 #include <yams/app/services/graph_query_service.hpp>
 #include <yams/app/services/path_projection.hpp>
 #include <yams/app/services/service_utils.hpp>
+#include <yams/app/services/verified_blob_cache.hpp>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/compression_utils.h>
 #include <yams/compression/compressor_interface.h>
@@ -975,8 +976,9 @@ buildDocumentInfo(const StoreDocumentRequest& req, const std::string& usePath,
         info.fileExtension = np.extension().string();
     }
     std::error_code ec;
-    info.fileSize = static_cast<int64_t>(
-        std::filesystem::exists(p, ec) ? std::filesystem::file_size(p, ec) : req.content.size());
+    info.fileSize = static_cast<int64_t>((!usePath.empty() && std::filesystem::exists(p, ec))
+                                             ? std::filesystem::file_size(p, ec)
+                                             : req.content.size());
     info.sha256Hash = hash;
     // Detect MIME when not provided or generic (unless --no-auto-mime is requested)
     info.mimeType = !req.mimeType.empty() ? req.mimeType : "";
@@ -990,7 +992,7 @@ buildDocumentInfo(const StoreDocumentRequest& req, const std::string& usePath,
                     triedDetection = true;
                 }
             }
-            if (!triedDetection) {
+            if (!triedDetection && !usePath.empty()) {
                 try {
                     (void)yams::detection::FileTypeDetector::initializeWithMagicNumbers();
                     auto& det = yams::detection::FileTypeDetector::instance();
@@ -1013,15 +1015,17 @@ buildDocumentInfo(const StoreDocumentRequest& req, const std::string& usePath,
             }
         }
         if (info.mimeType.empty() || info.mimeType == "application/octet-stream") {
-            // For extensionless inline content, sniff the provided bytes instead of
-            // assuming everything piped on stdin is text.
-            if (!req.content.empty() && info.fileExtension.empty()) {
+            // For inline content whose extension did not yield a concrete MIME type, sniff the
+            // provided bytes in memory instead of round-tripping through a temporary file.
+            if (!req.content.empty() && (usePath.empty() || info.fileExtension.empty())) {
                 try {
                     (void)yams::detection::FileTypeDetector::initializeWithMagicNumbers();
                     auto& det = yams::detection::FileTypeDetector::instance();
                     auto bytes = std::as_bytes(std::span(req.content.data(), req.content.size()));
                     if (auto sig = det.detectFromBuffer(bytes)) {
-                        info.mimeType = sig.value().mimeType;
+                        if (!sig.value().mimeType.empty()) {
+                            info.mimeType = sig.value().mimeType;
+                        }
                     }
                 } catch (const std::exception& e) {
                     spdlog::debug(
@@ -1033,8 +1037,10 @@ buildDocumentInfo(const StoreDocumentRequest& req, const std::string& usePath,
                                   req.name);
                     info.mimeType = "application/octet-stream";
                 }
-            } else if (info.mimeType.empty())
+            }
+            if (info.mimeType.empty()) {
                 info.mimeType = "application/octet-stream";
+            }
         }
     } else if (info.mimeType.empty()) {
         info.mimeType = "application/octet-stream";
@@ -1407,6 +1413,9 @@ private:
                              target.name, storeResult.error().message);
             } else if (storeResult.value()) {
                 r.contentRemoved = true;
+                if (ctx_.verifiedBlobCache) {
+                    ctx_.verifiedBlobCache->erase(target.hash);
+                }
             } else {
                 spdlog::debug("Content absent for {}; cleaning metadata/KG", target.name);
             }
@@ -1440,6 +1449,9 @@ private:
             r.error = "Document not found in store";
             resp.errors.push_back(r);
             return;
+        }
+        if (ctx_.verifiedBlobCache) {
+            ctx_.verifiedBlobCache->erase(target.hash);
         }
 
         r.contentRemoved = true;
@@ -1892,12 +1904,22 @@ public:
             req.snapshotId.empty() ? yams::core::generateSnapshotId() : req.snapshotId;
         auto md = buildStoreContentMetadata(req, snapshotId);
 
-        auto input = resolveStoreInput(req);
-        if (!input) {
-            return input.error();
+        const bool isInlineStore = req.path.empty() && !req.content.empty();
+        std::string usePath;
+        std::optional<std::filesystem::path> tmpToRemove;
+        if (isInlineStore) {
+            if (req.name.empty()) {
+                return Error{ErrorCode::InvalidArgument,
+                             "Provide either 'path' or 'content' + 'name'"};
+            }
+        } else {
+            auto input = resolveStoreInput(req);
+            if (!input) {
+                return input.error();
+            }
+            usePath = std::move(input.value().usePath);
+            tmpToRemove = std::move(input.value().tmpToRemove);
         }
-        std::string usePath = std::move(input.value().usePath);
-        std::optional<std::filesystem::path> tmpToRemove = std::move(input.value().tmpToRemove);
         struct TempInputGuard {
             std::optional<std::filesystem::path>* path;
             ~TempInputGuard() {
@@ -1909,7 +1931,11 @@ public:
         } tmpGuard{&tmpToRemove};
 
         const auto contentStoreStart = std::chrono::steady_clock::now();
-        auto storeRes = ctx_.store->store(usePath, md);
+        auto storeRes =
+            isInlineStore
+                ? ctx_.store->storeBytes(
+                      std::as_bytes(std::span(req.content.data(), req.content.size())), md)
+                : ctx_.store->store(usePath, md);
         recordDocumentStorePhase("content_store", contentStoreStart);
         if (!storeRes) {
             // Preserve upstream error code when meaningful; enrich FileNotFound with guidance.
@@ -2078,6 +2104,13 @@ public:
                     }
                 }
             }
+        }
+
+        if (isInlineStore && ctx_.verifiedBlobCache && !out.hash.empty() &&
+            req.content.size() <= ctx_.verifiedBlobCache->maxEntryBytes()) {
+            auto cachedBytes = std::make_shared<std::vector<std::byte>>(req.content.size());
+            std::memcpy(cachedBytes->data(), req.content.data(), req.content.size());
+            ctx_.verifiedBlobCache->put(out.hash, std::move(cachedBytes));
         }
 
         recordDocumentStorePhase("store_total", storeTotalStart);
@@ -3170,18 +3203,36 @@ public:
                     }
                 }
             } else {
-                auto bytesResult = ctx_.store->retrieveBytes(resolvedHash);
-                if (!bytesResult) {
-                    if (doc.size == 0) {
-                        doc.content.emplace();
-                        markUncompressed(doc, 0);
-                    } else {
-                        return Error{bytesResult.error().code, "Document content not found"};
+                bool servedFromCache = false;
+                if (ctx_.verifiedBlobCache) {
+                    if (auto cached = ctx_.verifiedBlobCache->getEntry(resolvedHash)) {
+                        doc.content.emplace(reinterpret_cast<const char*>(cached->data->data()),
+                                            cached->data->size());
+                        markUncompressed(doc, static_cast<uint64_t>(cached->data->size()));
+                        servedFromCache = true;
                     }
-                } else {
-                    auto data = std::move(bytesResult.value());
-                    doc.content.emplace(reinterpret_cast<const char*>(data.data()), data.size());
-                    markUncompressed(doc, static_cast<uint64_t>(data.size()));
+                }
+                if (!servedFromCache) {
+                    auto bytesResult = ctx_.store->retrieveBytes(resolvedHash);
+                    if (!bytesResult) {
+                        if (doc.size == 0) {
+                            doc.content.emplace();
+                            markUncompressed(doc, 0);
+                        } else {
+                            return Error{bytesResult.error().code, "Document content not found"};
+                        }
+                    } else {
+                        auto data = std::move(bytesResult.value());
+                        doc.content.emplace(reinterpret_cast<const char*>(data.data()),
+                                            data.size());
+                        markUncompressed(doc, static_cast<uint64_t>(data.size()));
+                        if (ctx_.verifiedBlobCache &&
+                            data.size() <= ctx_.verifiedBlobCache->maxEntryBytes()) {
+                            ctx_.verifiedBlobCache->put(
+                                resolvedHash,
+                                std::make_shared<const std::vector<std::byte>>(std::move(data)));
+                        }
+                    }
                 }
             }
         }
@@ -3835,10 +3886,11 @@ public:
             hydrateOpts.tagsOnly = req.showTags && !req.showMetadata;
             hydrateOpts.includeSnippets = wantsSnippets;
             if (wantsSnippets) {
+                const int clampedReqLen = std::max(0, req.snippetLength);
                 const int scaledSnippetLength =
-                    req.snippetLength > (std::numeric_limits<int>::max() / 8)
+                    clampedReqLen > (std::numeric_limits<int>::max() / 8)
                         ? std::numeric_limits<int>::max()
-                        : (req.snippetLength * 8);
+                        : (clampedReqLen * 8);
                 hydrateOpts.previewMaxChars = std::clamp(scaledSnippetLength, 256, 8192);
             }
             auto batchRes = ctx_.metadataRepo->hydrateListDocumentsBatch(pageKeys, hydrateOpts);

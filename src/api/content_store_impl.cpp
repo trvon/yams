@@ -815,9 +815,16 @@ public:
         // For small data with no existing manifest, store directly without chunking while
         // still tracking persistent reference counts so duplicate stores and restarts remain safe.
         if (data.size() <= config_.chunkSize) {
-            auto storeResult = storage_->store(dataHash, data);
-            if (!storeResult) {
-                return Result<StoreResult>(storeResult.error());
+            auto existedRes = storage_->exists(dataHash);
+            if (!existedRes) {
+                return Result<StoreResult>(existedRes.error());
+            }
+            const bool existed = existedRes.value();
+            if (!existed) {
+                auto storeResult = storage_->store(dataHash, data);
+                if (!storeResult) {
+                    return Result<StoreResult>(storeResult.error());
+                }
             }
 
             if (refCounter_) {
@@ -830,7 +837,7 @@ public:
                     return Result<StoreResult>(commitRes.error());
                 }
                 // Re-verify presence after ref_count >= 1 is committed in case GC collected a
-                // previously zero-ref direct object between store() and tx->commit().
+                // previously zero-ref direct object between exists()/store() and tx->commit().
                 auto stillThere = storage_->exists(dataHash);
                 if (!stillThere) {
                     return Result<StoreResult>(stillThere.error());
@@ -849,7 +856,9 @@ public:
                 metadataStore_[dataHash] = metadata;
             }
 
-            updateStats(data.size(), 0, 0, 1, 1, 0, 0);
+            const uint64_t newBytes = existed ? 0 : data.size();
+            const uint64_t dedupBytes = existed ? data.size() : 0;
+            updateStats(newBytes, dedupBytes, 0, 1, 1, 0, 0);
 
             auto endTime = std::chrono::steady_clock::now();
             auto duration =
@@ -857,7 +866,7 @@ public:
 
             return StoreResult{.contentHash = dataHash,
                                .bytesStored = data.size(),
-                               .bytesDeduped = 0,
+                               .bytesDeduped = dedupBytes,
                                .duration = duration};
         }
 

@@ -1425,6 +1425,9 @@ public:
     };
 
     bool supportsDocumentPaths() const { return hasDocumentPaths_; }
+    [[nodiscard]] bool hasLegacyPathlessDocs() const noexcept {
+        return hasLegacyPathlessDocs_.load(std::memory_order_acquire);
+    }
     Result<void>
     recordDocumentPath(const DocumentInfo& info, int64_t documentId,
                        const std::vector<std::pair<std::string, MetadataValue>>& metadata);
@@ -1533,6 +1536,7 @@ private:
 
     struct GrepTrigramUncoveredCache {
         std::mutex mutex;
+        std::mutex refreshMutex;
         uint64_t changeSeq{0};
         uint64_t trigramVersion{0};
         std::size_t limit{0};

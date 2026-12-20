@@ -204,70 +204,120 @@ MetadataRepository::searchFullText(const std::string& query, int limit, int offs
         const bool includeSnippet = includeSearchSnippets();
         const bool lightweightCandidates = !computeTotalCount;
         auto runFtsQuery = [&](const std::string& queryText, SearchResults& out) -> Result<bool> {
-            using yams::metadata::sql::QuerySpec;
-            QuerySpec spec{};
-            spec.table = "documents_fts";
-            spec.from = std::optional<std::string>{"documents_fts fts JOIN documents d ON d.id = "
-                                                   "fts.rowid"};
-            if (lightweightCandidates) {
-                spec.columns = {"d.id", "bm25(documents_fts, 1.0, 10.0) as score", "d.file_path",
-                                "d.file_name", "d.sha256_hash"};
+            const bool unfiltered = (!docIds || docIds->empty());
+            std::optional<CachedStatement> cachedStmt;
+            std::optional<Statement> ownedStmt;
+            Statement* stmtPtr = nullptr;
+
+            if (unfiltered) {
+                static constexpr const char* kLightNoSnip =
+                    "SELECT d.id, bm25(documents_fts, 1.0, 10.0) as score, d.file_path, "
+                    "d.file_name, d.sha256_hash "
+                    "FROM documents_fts fts JOIN documents d ON d.id = fts.rowid "
+                    "WHERE documents_fts MATCH ? ORDER BY score LIMIT ? OFFSET ?";
+                static constexpr const char* kLightSnip =
+                    "SELECT d.id, snippet(documents_fts, 0, '<b>', '</b>', '...', 16) as snippet, "
+                    "bm25(documents_fts, 1.0, 10.0) as score, d.file_path, d.file_name, "
+                    "d.sha256_hash "
+                    "FROM documents_fts fts JOIN documents d ON d.id = fts.rowid "
+                    "WHERE documents_fts MATCH ? ORDER BY score LIMIT ? OFFSET ?";
+                static constexpr const char* kFullNoSnip =
+                    "SELECT d.id, bm25(documents_fts, 1.0, 10.0) as score, d.file_path, "
+                    "d.file_name, d.file_extension, d.file_size, d.sha256_hash, d.mime_type, "
+                    "d.created_time, d.modified_time, d.indexed_time, d.content_extracted, "
+                    "d.extraction_status, d.extraction_error "
+                    "FROM documents_fts fts JOIN documents d ON d.id = fts.rowid "
+                    "WHERE documents_fts MATCH ? ORDER BY score LIMIT ? OFFSET ?";
+                static constexpr const char* kFullSnip =
+                    "SELECT d.id, snippet(documents_fts, 0, '<b>', '</b>', '...', 16) as snippet, "
+                    "bm25(documents_fts, 1.0, 10.0) as score, d.file_path, d.file_name, "
+                    "d.file_extension, d.file_size, d.sha256_hash, d.mime_type, d.created_time, "
+                    "d.modified_time, d.indexed_time, d.content_extracted, d.extraction_status, "
+                    "d.extraction_error "
+                    "FROM documents_fts fts JOIN documents d ON d.id = fts.rowid "
+                    "WHERE documents_fts MATCH ? ORDER BY score LIMIT ? OFFSET ?";
+                const char* sql = lightweightCandidates
+                                      ? (includeSnippet ? kLightSnip : kLightNoSnip)
+                                      : (includeSnippet ? kFullSnip : kFullNoSnip);
+                auto cached = db.prepareCached(sql);
+                if (!cached) {
+                    spdlog::debug("FTS5 search prepareCached failed: {}", cached.error().message);
+                    return false;
+                }
+                cachedStmt.emplace(std::move(cached).value());
+                stmtPtr = cachedStmt->operator->();
+                if (auto r = stmtPtr->reset(); !r)
+                    return r.error();
+                if (auto r = stmtPtr->clearBindings(); !r)
+                    return r.error();
+                if (auto r = stmtPtr->bind(1, queryText); !r)
+                    return r.error();
+                if (auto r = stmtPtr->bind(2, static_cast<int64_t>(effectiveLimit)); !r)
+                    return r.error();
+                if (auto r = stmtPtr->bind(3, static_cast<int64_t>(offset)); !r)
+                    return r.error();
             } else {
-                spec.columns = {"d.id",
-                                "bm25(documents_fts, 1.0, 10.0) as score",
-                                "d.file_path",
-                                "d.file_name",
-                                "d.file_extension",
-                                "d.file_size",
-                                "d.sha256_hash",
-                                "d.mime_type",
-                                "d.created_time",
-                                "d.modified_time",
-                                "d.indexed_time",
-                                "d.content_extracted",
-                                "d.extraction_status",
-                                "d.extraction_error"};
-            }
-            if (includeSnippet) {
-                spec.columns.insert(spec.columns.begin() + 1,
-                                    "snippet(documents_fts, 0, '<b>', '</b>', '...', 16) as "
-                                    "snippet");
-            }
-            spec.conditions.emplace_back("documents_fts MATCH ?");
-            std::string idIn;
-            if (docIds && !docIds->empty()) {
-                idIn = "d.id IN (";
+                using yams::metadata::sql::QuerySpec;
+                QuerySpec spec{};
+                spec.table = "documents_fts";
+                spec.from = std::optional<std::string>{"documents_fts fts JOIN documents d ON "
+                                                       "d.id = fts.rowid"};
+                if (lightweightCandidates) {
+                    spec.columns = {"d.id", "bm25(documents_fts, 1.0, 10.0) as score",
+                                    "d.file_path", "d.file_name", "d.sha256_hash"};
+                } else {
+                    spec.columns = {"d.id",
+                                    "bm25(documents_fts, 1.0, 10.0) as score",
+                                    "d.file_path",
+                                    "d.file_name",
+                                    "d.file_extension",
+                                    "d.file_size",
+                                    "d.sha256_hash",
+                                    "d.mime_type",
+                                    "d.created_time",
+                                    "d.modified_time",
+                                    "d.indexed_time",
+                                    "d.content_extracted",
+                                    "d.extraction_status",
+                                    "d.extraction_error"};
+                }
+                if (includeSnippet) {
+                    spec.columns.insert(spec.columns.begin() + 1,
+                                        "snippet(documents_fts, 0, '<b>', '</b>', '...', 16) as "
+                                        "snippet");
+                }
+                spec.conditions.emplace_back("documents_fts MATCH ?");
+                std::string idIn = "d.id IN (";
                 for (size_t i = 0; i < docIds->size(); ++i) {
                     if (i > 0)
                         idIn += ',';
                     idIn += '?';
                 }
                 idIn += ')';
-                spec.conditions.push_back(idIn);
-            }
-            spec.orderBy = std::optional<std::string>{"score"};
-            spec.limit = effectiveLimit;
-            spec.offset = offset;
-            auto sql = yams::metadata::sql::buildSelect(spec);
+                spec.conditions.push_back(std::move(idIn));
+                spec.orderBy = std::optional<std::string>{"score"};
+                spec.limit = effectiveLimit;
+                spec.offset = offset;
+                auto sql = yams::metadata::sql::buildSelect(spec);
 
-            auto stmtResult = db.prepare(sql);
-            if (!stmtResult) {
-                spdlog::debug("FTS5 search prepare failed: {}", stmtResult.error().message);
-                return false;
-            }
-
-            Statement stmt = std::move(stmtResult).value();
-            int bindIndex = 1;
-            auto b1 = stmt.bind(bindIndex++, queryText);
-            if (!b1)
-                return b1.error();
-            if (docIds && !docIds->empty()) {
+                auto stmtResult = db.prepare(sql);
+                if (!stmtResult) {
+                    spdlog::debug("FTS5 search prepare failed: {}", stmtResult.error().message);
+                    return false;
+                }
+                ownedStmt.emplace(std::move(stmtResult).value());
+                stmtPtr = &(*ownedStmt);
+                int bindIndex = 1;
+                auto b1 = stmtPtr->bind(bindIndex++, queryText);
+                if (!b1)
+                    return b1.error();
                 for (auto id : *docIds) {
-                    auto b = stmt.bind(bindIndex++, static_cast<int64_t>(id));
+                    auto b = stmtPtr->bind(bindIndex++, static_cast<int64_t>(id));
                     if (!b)
                         return b.error();
                 }
             }
+            Statement& stmt = *stmtPtr;
 
             const int scoreIndex = includeSnippet ? 2 : 1;
             const int docStartIndex = includeSnippet ? 3 : 2;
@@ -319,54 +369,71 @@ MetadataRepository::searchFullText(const std::string& query, int limit, int offs
                     out.totalCount = static_cast<int64_t>(resultSize);
                 } else {
                     constexpr int64_t kMaxCountLimit = 10000;
-                    std::string countSql = R"(
-                            SELECT COUNT(*) FROM (
-                                SELECT 1
-                                FROM documents_fts fts
-                                JOIN documents d ON d.id = fts.rowid
-                                WHERE documents_fts MATCH ?
-                        )";
-                    if (docIds && !docIds->empty()) {
-                        countSql += " AND d.id IN (";
+                    std::optional<CachedStatement> cachedCountStmt;
+                    std::optional<Statement> ownedCountStmt;
+                    Statement* countStmtPtr = nullptr;
+                    bool countReady = false;
+                    if (unfiltered) {
+                        static constexpr const char* kUnfilteredCountSql =
+                            "SELECT COUNT(*) FROM ("
+                            "SELECT 1 FROM documents_fts fts "
+                            "JOIN documents d ON d.id = fts.rowid "
+                            "WHERE documents_fts MATCH ? LIMIT ?)";
+                        if (auto cached = db.prepareCached(kUnfilteredCountSql); cached) {
+                            cachedCountStmt.emplace(std::move(cached).value());
+                            countStmtPtr = cachedCountStmt->operator->();
+                            if (countStmtPtr->reset() && countStmtPtr->clearBindings() &&
+                                countStmtPtr->bind(1, queryText) &&
+                                countStmtPtr->bind(2, kMaxCountLimit)) {
+                                countReady = true;
+                            }
+                        }
+                    } else {
+                        std::string countSql = "SELECT COUNT(*) FROM ("
+                                               "SELECT 1 FROM documents_fts fts "
+                                               "JOIN documents d ON d.id = fts.rowid "
+                                               "WHERE documents_fts MATCH ? AND d.id IN (";
                         for (size_t i = 0; i < docIds->size(); ++i) {
                             if (i > 0) {
                                 countSql += ',';
                             }
                             countSql += '?';
                         }
-                        countSql += ')';
-                    }
-                    countSql += " LIMIT ? )";
-
-                    auto countStmtResult = db.prepare(countSql);
-
-                    if (countStmtResult) {
-                        Statement countStmt = std::move(countStmtResult).value();
-                        int countBindIndex = 1;
-                        auto bindRes1 = countStmt.bind(countBindIndex++, queryText);
-                        bool bindOk = bindRes1.has_value();
-                        if (bindOk && docIds && !docIds->empty()) {
-                            for (auto id : *docIds) {
-                                auto bindDoc =
-                                    countStmt.bind(countBindIndex++, static_cast<int64_t>(id));
-                                if (!bindDoc.has_value()) {
-                                    bindOk = false;
-                                    break;
+                        countSql += ") LIMIT ? )";
+                        if (auto countStmtResult = db.prepare(countSql); countStmtResult) {
+                            ownedCountStmt.emplace(std::move(countStmtResult).value());
+                            countStmtPtr = &(*ownedCountStmt);
+                            int countBindIndex = 1;
+                            bool bindOk =
+                                countStmtPtr->bind(countBindIndex++, queryText).has_value();
+                            if (bindOk) {
+                                for (auto id : *docIds) {
+                                    if (!countStmtPtr
+                                             ->bind(countBindIndex++, static_cast<int64_t>(id))
+                                             .has_value()) {
+                                        bindOk = false;
+                                        break;
+                                    }
                                 }
+                            }
+                            if (bindOk &&
+                                countStmtPtr->bind(countBindIndex++, kMaxCountLimit).has_value()) {
+                                countReady = true;
                             }
                         }
-                        auto bindRes2 = countStmt.bind(countBindIndex++, kMaxCountLimit);
-                        if (bindOk && bindRes2.has_value()) {
-                            auto stepRes = countStmt.step();
-                            if (stepRes.has_value() && stepRes.value()) {
-                                int64_t boundedCount = countStmt.getInt64(0);
-                                out.totalCount = boundedCount;
-                                if (boundedCount >= kMaxCountLimit) {
-                                    spdlog::debug(
-                                        "Search matched >{} results, using approximate count",
-                                        kMaxCountLimit);
-                                }
+                    }
+
+                    if (countReady && countStmtPtr != nullptr) {
+                        auto stepRes = countStmtPtr->step();
+                        if (stepRes.has_value() && stepRes.value()) {
+                            int64_t boundedCount = countStmtPtr->getInt64(0);
+                            out.totalCount = boundedCount;
+                            if (boundedCount >= kMaxCountLimit) {
+                                spdlog::debug("Search matched >{} results, using approximate count",
+                                              kMaxCountLimit);
                             }
+                        } else {
+                            out.totalCount = static_cast<int64_t>(resultSize);
                         }
                     } else {
                         out.totalCount = static_cast<int64_t>(resultSize);

@@ -1210,7 +1210,11 @@ private:
             co_return;
         }
 
-        // Collect all hashes and paths that need hydration
+        // Collect all document IDs, hashes (when id is unavailable), and paths needing hydration.
+        std::vector<int64_t> docIds;
+        docIds.reserve(hydrateCount);
+        std::unordered_map<int64_t, std::vector<size_t>> docIdToIndices;
+        docIdToIndices.reserve(hydrateCount);
         std::vector<std::string> hashes;
         hashes.reserve(hydrateCount);
         std::unordered_map<std::string, std::vector<size_t>> hashToIndices;
@@ -1223,7 +1227,13 @@ private:
             const auto& it = resp.results[i];
             if (it.snippet.empty()) {
                 ++missingCount;
-                if (!it.hash.empty()) {
+                if (it.id > 0) {
+                    auto& bucket = docIdToIndices[it.id];
+                    if (bucket.empty()) {
+                        docIds.push_back(it.id);
+                    }
+                    bucket.push_back(i);
+                } else if (!it.hash.empty()) {
                     if (hashToIndices[it.hash].empty()) {
                         hashes.push_back(it.hash);
                     }
@@ -1236,17 +1246,19 @@ private:
         resp.searchStats["snippet_hydration_missing"] = std::to_string(missingCount);
         resp.searchStats["snippet_hydrated_results"] = "0";
 
-        if (hashes.empty() && pathToIndices.empty()) {
+        if (docIds.empty() && hashes.empty() && pathToIndices.empty()) {
             finishHydrationTiming();
             co_return;
         }
 
         YAMS_ZONE_END(hydrationPrepZone);
 
-        // Batch fetch documents by hash (1 query instead of N)
+        // Batch fetch documents by hash only for items lacking a resolved document ID.
         const auto lookupStart = std::chrono::steady_clock::now();
         std::unordered_map<std::string, metadata::DocumentInfo> docsMap;
-        docsMap.reserve(hashes.size() + pathToIndices.size());
+        if (!hashes.empty() || !pathToIndices.empty()) {
+            docsMap.reserve(hashes.size() + pathToIndices.size());
+        }
         if (!hashes.empty()) {
             auto docsResult = co_await retryMetadataOp(
                 [&]() { return ctx_.metadataRepo->batchGetDocumentsByHash(hashes); }, 4,
@@ -1278,10 +1290,6 @@ private:
         resp.componentTimingMicros["snippet_lookup"] = lookupElapsed;
         YAMS_PLOT("search_service::snippet_lookup_us", static_cast<double>(lookupElapsed));
 
-        // Collect all document IDs for content fetch
-        std::vector<int64_t> docIds;
-        std::unordered_map<int64_t, std::vector<size_t>> docIdToIndices;
-
         const auto snippetBudget =
             std::chrono::milliseconds(std::max<int>(0, req.snippetHydrationTimeoutMs));
         const bool budgetEnabled = snippetBudget.count() > 0;
@@ -1309,14 +1317,16 @@ private:
         YAMS_PLOT("search_service::snippet_budget_ms", static_cast<double>(snippetBudget.count()));
         YAMS_PLOT("search_service::snippet_hydrate_cap", static_cast<double>(hydrateCount));
 
-        YAMS_PLOT("search_service::snippet_docs", static_cast<double>(docsMap.size()));
         for (const auto& [hash, doc] : docsMap) {
-            docIds.push_back(doc.id);
+            auto& dest = docIdToIndices[doc.id];
+            if (dest.empty()) {
+                docIds.push_back(doc.id);
+            }
             if (auto it = hashToIndices.find(hash); it != hashToIndices.end()) {
-                auto& dest = docIdToIndices[doc.id];
                 dest.insert(dest.end(), it->second.begin(), it->second.end());
             }
         }
+        YAMS_PLOT("search_service::snippet_docs", static_cast<double>(docIds.size()));
 
         // Batch fetch content for all documents (1 query instead of N)
         if (!docIds.empty()) {

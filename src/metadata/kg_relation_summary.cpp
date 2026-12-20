@@ -338,11 +338,17 @@ collectFileRelationSummariesBatch(KnowledgeGraphStore* kgStore,
     if (lookupSucceeded && kgStore->changeGeneration() == generation) {
         auto& reg = relationSummaryCache();
         std::unique_lock<std::shared_mutex> lk(reg.mutex);
+        if (kgStore->changeGeneration() != generation) {
+            return results;
+        }
         if (reg.stores.size() >= RelationSummaryCacheRegistry::kMaxStores &&
             reg.stores.find(storeId) == reg.stores.end()) {
             reg.stores.clear();
         }
         auto& bucket = reg.stores[storeId];
+        if (bucket.generation > generation) {
+            return results;
+        }
         if (bucket.generation != generation ||
             bucket.entries.size() + missIndices.size() >
                 RelationSummaryCacheRegistry::kMaxEntriesPerStore) {
