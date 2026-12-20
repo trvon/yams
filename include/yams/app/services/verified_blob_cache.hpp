@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -76,15 +77,18 @@ public:
             return std::nullopt;
         }
         auto& shard = shards_[shardIndex(hash)];
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        std::shared_lock<std::shared_mutex> lock(shard.mutex);
         auto it = shard.index.find(hash);
         if (it == shard.index.end()) {
-            shard.misses.store(shard.misses.load(std::memory_order_relaxed) + 1,
-                               std::memory_order_relaxed);
+            shard.misses.fetch_add(1, std::memory_order_relaxed);
             return std::nullopt;
         }
-        shard.lru.splice(shard.lru.begin(), shard.lru, it->second);
-        shard.hits.store(shard.hits.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        // 2nd-chance clock mark: check before storing so hot concurrent hits never dirty the
+        // entry's cache line or take an exclusive shard lock.
+        if (!it->second->referenced.load(std::memory_order_relaxed)) {
+            it->second->referenced.store(true, std::memory_order_relaxed);
+        }
+        shard.hits.fetch_add(1, std::memory_order_relaxed);
         return CachedBlob{it->second->data, it->second->hasCarriageReturn};
     }
 
@@ -107,10 +111,10 @@ public:
         // memchr('\r') on every cached LF-only file.
         const bool hasCR = entrySize > 0 && std::memchr(data->data(), '\r', entrySize) != nullptr;
         auto& shard = shards_[shardIndex(hash)];
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        std::unique_lock<std::shared_mutex> lock(shard.mutex);
         if (auto it = shard.index.find(hash); it != shard.index.end()) {
-            // Content is hash-addressed and immutable; promote existing entry.
-            shard.lru.splice(shard.lru.begin(), shard.lru, it->second);
+            // Content is hash-addressed and immutable; mark referenced.
+            it->second->referenced.store(true, std::memory_order_relaxed);
             return;
         }
 
@@ -118,7 +122,11 @@ public:
         std::size_t shardEntries = shard.entryCount.load(std::memory_order_relaxed);
         std::uint64_t shardEvictions = shard.evictions.load(std::memory_order_relaxed);
         while (!shard.lru.empty() && shardBytes + entrySize > shardBudget_) {
-            const auto& victim = shard.lru.back();
+            auto& victim = shard.lru.back();
+            if (victim.referenced.exchange(false, std::memory_order_relaxed)) {
+                shard.lru.splice(shard.lru.begin(), shard.lru, std::prev(shard.lru.end()));
+                continue;
+            }
             shardBytes -= victim.size;
             --shardEntries;
             ++shardEvictions;
@@ -134,7 +142,7 @@ public:
         }
 
         std::string key(hash);
-        shard.lru.push_front(Entry{key, std::move(data), entrySize, hasCR});
+        shard.lru.emplace_front(key, std::move(data), entrySize, hasCR);
         shard.index.emplace(std::move(key), shard.lru.begin());
         shard.bytes.store(shardBytes + entrySize, std::memory_order_relaxed);
         shard.entryCount.store(shardEntries + 1, std::memory_order_relaxed);
@@ -145,7 +153,7 @@ public:
             return;
         }
         auto& shard = shards_[shardIndex(hash)];
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        std::unique_lock<std::shared_mutex> lock(shard.mutex);
         auto it = shard.index.find(hash);
         if (it == shard.index.end()) {
             return;
@@ -161,7 +169,7 @@ public:
 
     void clear() {
         for (auto& shard : shards_) {
-            std::lock_guard<std::mutex> lock(shard.mutex);
+            std::unique_lock<std::shared_mutex> lock(shard.mutex);
             shard.index.clear();
             shard.lru.clear();
             shard.bytes.store(0, std::memory_order_relaxed);
@@ -200,13 +208,17 @@ private:
         std::shared_ptr<const std::vector<std::byte>> data;
         std::size_t size{0};
         bool hasCarriageReturn{false};
+        std::atomic<bool> referenced{false};
+
+        Entry(std::string k, std::shared_ptr<const std::vector<std::byte>> d, std::size_t sz,
+              bool cr)
+            : key(std::move(k)), data(std::move(d)), size(sz), hasCarriageReturn(cr) {}
     };
 
-    // Per-shard lock + counters on dedicated cache-line-aligned storage so concurrent hits
-    // never bounce a shared global hit/miss atomic across cores. Single writer (shard.mutex
-    // holder) updates counters with relaxed load+store; stats() reads them lock-free.
+    // Per-shard shared_mutex + counters on dedicated cache-line-aligned storage so concurrent
+    // grep readers share the shard lock without mutex contention or LRU list mutation.
     struct alignas(kShardAlignmentBytes) Shard {
-        std::mutex mutex;
+        std::shared_mutex mutex;
         std::list<Entry> lru;
         std::unordered_map<std::string, std::list<Entry>::iterator, TransparentStringHash,
                            std::equal_to<>>

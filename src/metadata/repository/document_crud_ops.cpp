@@ -1309,6 +1309,13 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
                     /*skipLegacyVersionLookup=*/!docIsCanonical, hasExpiresAt_));
             }
 
+            if (enforcePathProtection) {
+                hasActivePathProtections_.store(true, std::memory_order_release);
+            }
+            for (const auto& [k, v] : tags) {
+                (void)v;
+                noteMetadataKeyWritten(k);
+            }
             YAMS_TRY(commitOrRollback(db));
             committed = true;
 
@@ -1489,6 +1496,9 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
             const auto dedupedMetadataWrites =
                 repository::deduplicateMetadataWrites(metadataWrites);
 
+            for (const auto& entry : dedupedMetadataWrites) {
+                noteMetadataKeyWritten(std::get<1>(entry));
+            }
             YAMS_TRY_UNWRAP(metadataTagDelta,
                             applyDocumentMetadataWrites(db, dedupedMetadataWrites, docId,
                                                         item.info.filePath, insertedNewDocument));

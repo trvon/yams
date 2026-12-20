@@ -521,6 +521,14 @@ MetadataRepository::recordDocumentPathsBatch(std::span<const DocumentPathRecordI
         });
     });
     if (result) {
+        for (const auto& entry : entries) {
+            if (entry.metadata) {
+                for (const auto& [k, v] : *entry.metadata) {
+                    (void)v;
+                    noteMetadataKeyWritten(k);
+                }
+            }
+        }
         hasHistoricalPathVersions_.store(true, std::memory_order_release);
         bumpChangeSequence(1);
     }
@@ -843,6 +851,11 @@ Result<void> MetadataRepository::applyDocumentPathMetadata(
         });
     });
     if (result) {
+        for (const auto& [k, v] : changes) {
+            if (v) {
+                noteMetadataKeyWritten(k);
+            }
+        }
         hasHistoricalPathVersions_.store(true, std::memory_order_release);
         bumpChangeSequence(1);
     }
@@ -934,6 +947,9 @@ Result<bool> MetadataRepository::isPathImmutable(const std::string& path) {
     if (path.empty()) {
         return false;
     }
+    if (!hasActivePathProtections_.load(std::memory_order_acquire)) {
+        return false;
+    }
     const auto derived = computePathDerivedValues(path);
     std::vector<std::string> candidatePaths;
     auto addCandidate = [&](std::string c) {
@@ -1001,6 +1017,9 @@ Result<bool> MetadataRepository::isPathImmutable(const std::string& path) {
     if (headCheck.value().has_value()) {
         return *headCheck.value();
     }
+    if (!hasLegacyPathlessDocs_.load(std::memory_order_acquire)) {
+        return false;
+    }
     auto legacyDoc = findDocumentByExactPath(path);
     if (!legacyDoc) {
         return legacyDoc.error();
@@ -1013,6 +1032,9 @@ Result<bool> MetadataRepository::isPathImmutable(const std::string& path) {
 
 Result<bool> MetadataRepository::hasActivePathProtection(const std::string& path) {
     if (path.empty()) {
+        return false;
+    }
+    if (!hasActivePathProtections_.load(std::memory_order_acquire)) {
         return false;
     }
     const auto derived = computePathDerivedValues(path);
@@ -1083,6 +1105,9 @@ Result<bool> MetadataRepository::hasActivePathProtection(const std::string& path
     }
     if (headCheck.value().has_value()) {
         return *headCheck.value();
+    }
+    if (!hasLegacyPathlessDocs_.load(std::memory_order_acquire)) {
+        return false;
     }
     auto legacyDoc = findDocumentByExactPath(path);
     if (!legacyDoc || !legacyDoc.value().has_value()) {

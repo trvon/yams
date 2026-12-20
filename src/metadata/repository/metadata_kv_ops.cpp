@@ -154,6 +154,7 @@ Result<void> MetadataRepository::setMetadata(int64_t documentId, const std::stri
     }
 
     signalCorpusStatsStale();
+    noteMetadataKeyWritten(key);
     applyMetadataTagDelta(cachedTagCount_, cachedDocsWithTags_, cachedDocumentCount_,
                           result.value());
     bumpChangeSequence(1);
@@ -176,6 +177,9 @@ Result<void> MetadataRepository::setMetadataBatch(
                              std::chrono::steady_clock::now() - phaseStart)
                              .count();
     phaseStart = std::chrono::steady_clock::now();
+    for (const auto& entry : dedupedEntries) {
+        noteMetadataKeyWritten(std::get<1>(entry));
+    }
     const auto pendingTagKeysByDoc = repository::collectPendingTagKeysByDoc(dedupedEntries);
     const auto collectTagsUs = std::chrono::duration_cast<std::chrono::microseconds>(
                                    std::chrono::steady_clock::now() - phaseStart)
@@ -248,6 +252,9 @@ Result<void> MetadataRepository::setMetadataBatchCas(
         entries.emplace_back(documentId, key, value);
     }
     const auto dedupedEntries = repository::deduplicateMetadataWrites(entries);
+    for (const auto& entry : dedupedEntries) {
+        noteMetadataKeyWritten(std::get<1>(entry));
+    }
     const auto pendingTagKeysByDoc = repository::collectPendingTagKeysByDoc(dedupedEntries);
 
     for (const auto& [entryDocId, key, val] : dedupedEntries) {
@@ -636,6 +643,7 @@ Result<void> MetadataRepository::removeMetadata(int64_t documentId, const std::s
     }
 
     signalCorpusStatsStale();
+    noteMetadataKeyWritten(key);
     applyMetadataTagDelta(cachedTagCount_, cachedDocsWithTags_, cachedDocumentCount_,
                           result.value());
     bumpChangeSequence(1);

@@ -864,6 +864,31 @@ public:
                     dotPos != std::string_view::npos && dotPos < filePathView.size() - 1) {
                     ext = filePathView.substr(dotPos + 1);
                 }
+                // Fast-path common source/text extensions that are never binary build artifacts.
+                auto isCommonSourceExt = [](std::string_view e) noexcept -> bool {
+                    switch (e.size()) {
+                        case 1:
+                            return e == "c" || e == "h";
+                        case 2:
+                            return e == "cc" || e == "hh" || e == "py" || e == "rs" || e == "go" ||
+                                   e == "ts" || e == "js" || e == "md" || e == "sh";
+                        case 3:
+                            return e == "cpp" || e == "hpp" || e == "cxx" || e == "hxx" ||
+                                   e == "txt" || e == "yml" || e == "xml" || e == "sql" ||
+                                   e == "css" || e == "tsx" || e == "jsx" || e == "lua";
+                        case 4:
+                            return e == "json" || e == "yaml" || e == "toml" || e == "html" ||
+                                   e == "java" || e == "conf";
+                        case 5:
+                            return e == "build" || e == "meson" || e == "cmake" || e == "swift" ||
+                                   e == "proto";
+                        default:
+                            return false;
+                    }
+                };
+                if (isCommonSourceExt(ext)) {
+                    return false;
+                }
 
                 std::string_view leafName = filePathView;
                 if (const auto slashPos = filePathView.find_last_of("/\\");
@@ -1055,6 +1080,18 @@ public:
         workerBreakdowns.reserve(workers);
 
         constexpr size_t kContentBatchSize = 32;
+#ifdef TRACY_ENABLE
+        const bool collectDetailedTiming = true;
+#else
+        const bool collectDetailedTiming = spdlog::should_log(spdlog::level::debug);
+#endif
+        const auto extractBasename = [](std::string_view p) noexcept -> std::string_view {
+            while (!p.empty() && (p.back() == '/' || p.back() == '\\')) {
+                p.remove_suffix(1);
+            }
+            const auto pos = p.find_last_of("/\\");
+            return (pos == std::string_view::npos) ? p : p.substr(pos + 1);
+        };
 
         auto worker = [&]() {
             YAMS_ZONE_SCOPED_N("grep_service::worker_thread");
@@ -1153,7 +1190,8 @@ public:
                         const char* lineData = line.c_str();
                         const size_t lineLen = line.size();
                         size_t searchOffset = 0;
-                        const auto regexScanStart = GrepClock::now();
+                        const auto regexScanStart =
+                            collectDetailedTiming ? GrepClock::now() : GrepClock::time_point{};
                         while (searchOffset <= lineLen) {
                             ++localRegexSearchCalls;
                             auto m = re.findNext(lineData, lineLen, searchOffset);
@@ -1163,17 +1201,16 @@ public:
                                 ++count;
                             searchOffset = m->position + std::max<size_t>(m->length, 1);
                         }
-                        localRegexScanNs += static_cast<std::uint64_t>(
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(GrepClock::now() -
-                                                                                 regexScanStart)
-                                .count());
+                        if (collectDetailedTiming) {
+                            localRegexScanNs += static_cast<std::uint64_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    GrepClock::now() - regexScanStart)
+                                    .count());
+                        }
                         return count;
                     };
 
                     GrepFileResult fileResult;
-                    fileResult.file = doc.filePath;
-                    fileResult.hash = doc.sha256Hash;
-                    fileResult.fileName = std::filesystem::path(doc.filePath).filename().string();
                     fileResult.matchCount = 0;
                     size_t ln_counter = 0;
                     const size_t beforeCtx = static_cast<size_t>(
@@ -1194,7 +1231,7 @@ public:
                         if (stop.load(std::memory_order_relaxed))
                             return;
                         ++ln_counter;
-                        if (budget_ms > 0 && (ln_counter % 64 == 0)) {
+                        if (budget_ms > 0 && (ln_counter & 511U) == 0) {
                             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 GrepClock::now() - start_time);
                             if (elapsed.count() >= budget_ms) {
@@ -1263,7 +1300,8 @@ public:
                         ++fileResult.matchedLines;
                         if (req.count)
                             return;
-                        const auto renderFieldsStart = GrepClock::now();
+                        const auto renderFieldsStart =
+                            collectDetailedTiming ? GrepClock::now() : GrepClock::time_point{};
                         GrepMatch gm;
                         gm.matchType =
                             req.literalText ? std::string("literal") : std::string("regex");
@@ -1271,22 +1309,27 @@ public:
                         // Always report the real line; lineNumbers only controls display.
                         gm.lineNumber = ln_counter;
                         gm.line = yams::common::sanitizeUtf8(line);
-                        localMatchRenderNs += static_cast<std::uint64_t>(
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(GrepClock::now() -
-                                                                                 renderFieldsStart)
-                                .count());
+                        if (collectDetailedTiming) {
+                            localMatchRenderNs += static_cast<std::uint64_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    GrepClock::now() - renderFieldsStart)
+                                    .count());
+                        }
                         if (!req.invert && !req.literalText) {
-                            const auto regexScanStart = GrepClock::now();
+                            const auto regexScanStart =
+                                collectDetailedTiming ? GrepClock::now() : GrepClock::time_point{};
                             ++localRegexSearchCalls;
                             auto firstMatch = re.findFirst(line);
                             if (firstMatch) {
                                 gm.columnStart = firstMatch->position + 1;
                                 gm.columnEnd = gm.columnStart + firstMatch->length;
                             }
-                            localRegexScanNs += static_cast<std::uint64_t>(
-                                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                    GrepClock::now() - regexScanStart)
-                                    .count());
+                            if (collectDetailedTiming) {
+                                localRegexScanNs += static_cast<std::uint64_t>(
+                                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        GrepClock::now() - regexScanStart)
+                                        .count());
+                            }
                         } else if (!req.invert && req.literalText) {
                             auto pos = line.find(rawPattern);
                             if (pos != std::string::npos) {
@@ -1294,7 +1337,8 @@ public:
                                 gm.columnEnd = gm.columnStart + rawPattern.size();
                             }
                         }
-                        const auto renderAppendStart = GrepClock::now();
+                        const auto renderAppendStart =
+                            collectDetailedTiming ? GrepClock::now() : GrepClock::time_point{};
                         if (beforeCtx > 0 && !recentBefore.empty()) {
                             gm.before.assign(recentBefore.begin(), recentBefore.end());
                         }
@@ -1307,25 +1351,19 @@ public:
                         if (beforeCtx > 0) {
                             pushBefore(sanitizedMatchLine);
                         }
-                        localMatchRenderNs += static_cast<std::uint64_t>(
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(GrepClock::now() -
-                                                                                 renderAppendStart)
-                                .count());
+                        if (collectDetailedTiming) {
+                            localMatchRenderNs += static_cast<std::uint64_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    GrepClock::now() - renderAppendStart)
+                                    .count());
+                        }
                         ++localMatchesRendered;
                     };
 
                     // Consolidated scan path: prefer indexed blob bytes, then fall back to
                     // extracted indexed text if blob retrieval is unavailable.
-                    if (budget_ms > 0) {
-                        auto e3 = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            GrepClock::now() - start_time);
-                        if (e3.count() >= budget_ms) {
-                            budgetExpired.store(true, std::memory_order_relaxed);
-                            stop.store(true, std::memory_order_relaxed);
-                            break;
-                        }
-                    }
-                    const auto retrievalStart = GrepClock::now();
+                    const auto retrievalStart =
+                        collectDetailedTiming ? GrepClock::now() : GrepClock::time_point{};
                     std::shared_ptr<const std::vector<std::byte>> cachedBytes;
                     bool fileHasCR = false;
                     bool knownCRStatus = false;
@@ -1364,10 +1402,12 @@ public:
                             hasBytes = true;
                         }
                     }
-                    localContentRetrievalMs += static_cast<std::uint64_t>(
-                        std::chrono::duration_cast<std::chrono::milliseconds>(GrepClock::now() -
-                                                                              retrievalStart)
-                            .count());
+                    if (collectDetailedTiming) {
+                        localContentRetrievalMs += static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(GrepClock::now() -
+                                                                                  retrievalStart)
+                                .count());
+                    }
 
                     if (hasBytes) {
                         localBytesScanned += dataSize;
@@ -1541,6 +1581,9 @@ public:
                     localLinesScanned += ln_counter;
 
                     if (fileResult.matchCount > 0) {
+                        fileResult.file = doc.filePath;
+                        fileResult.hash = doc.sha256Hash;
+                        fileResult.fileName = std::string(extractBasename(doc.filePath));
                         std::lock_guard<std::mutex> lk(outMutex);
                         spdlog::debug("[GrepService] matched '{}' count={}", fileResult.file,
                                       fileResult.matchCount);
