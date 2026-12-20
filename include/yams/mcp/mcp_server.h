@@ -2,31 +2,20 @@
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
-#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/strand.hpp>
-#include <boost/asio/use_future.hpp>
 #if !defined(YAMS_WASI)
-#include <yams/api/content_store.h>
-#include <yams/app/services/document_ingestion_service.h>
-#include <yams/app/services/factory.hpp>
-#include <yams/app/services/list_input_resolver.hpp>
-#include <yams/app/services/retrieval_service.h>
 #include <yams/app/services/services.hpp>
+#include <yams/daemon/client/client_config.h>
 #endif
-#if !defined(YAMS_WASI)
+#if defined(YAMS_TESTING) && !defined(YAMS_WASI)
+#include <yams/app/services/document_ingestion_service.h>
+#include <yams/app/services/retrieval_service.h>
 #include <yams/cli/daemon_helpers.h>
 #endif
 #include <yams/core/types.h>
-#if !defined(YAMS_WASI)
-#include <yams/daemon/client/daemon_client.h>
-#endif
 #include <yams/mcp/error_handling.h>
 #include <yams/mcp/mode_router.h>
 #include <yams/mcp/tool_registry.h>
-#if !defined(YAMS_WASI)
-#include <yams/metadata/metadata_repository.h>
-#include <yams/search/search_engine.h>
-#endif
 #include <yams/version.hpp>
 
 #include <nlohmann/json.hpp>
@@ -43,6 +32,31 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+
+#if !defined(YAMS_WASI)
+namespace yams::api {
+class IContentStore;
+} // namespace yams::api
+
+namespace yams::app::services {
+class DocumentIngestionService;
+class RetrievalService;
+} // namespace yams::app::services
+
+namespace yams::daemon {
+class DaemonClient;
+struct StatusResponse;
+} // namespace yams::daemon
+
+namespace yams::metadata {
+class ConnectionPool;
+class MetadataRepository;
+} // namespace yams::metadata
+
+namespace yams::search {
+class SearchEngine;
+} // namespace yams::search
+#endif
 
 namespace yams::mcp {
 
@@ -598,35 +612,7 @@ private:
 public:
     // Process a single JSON-RPC message. For requests (with id), returns a JSON-RPC response.
     // For notifications (no id), returns an error for no response expected.
-    MessageResult processMessage(const json& message) {
-        auto result = json_utils::validate_jsonrpc_message(message);
-        if (!result) {
-            return result.error();
-        }
-
-        const auto& request = result.value();
-        if (request.is_object() && request.value("method", std::string{}) == "tools/call") {
-#if defined(YAMS_WASI)
-            auto future =
-                boost::asio::co_spawn(boost::asio::system_executor(), handleRequestAsync(request),
-                                      boost::asio::use_future);
-#else
-            auto future =
-                boost::asio::co_spawn(yams::daemon::GlobalIOContext::global_executor(),
-                                      handleRequestAsync(request), boost::asio::use_future);
-#endif
-            auto status = future.wait_for(std::chrono::seconds(30));
-            if (status != std::future_status::ready) {
-                return json{
-                    {"jsonrpc", "2.0"},
-                    {"error", {{"code", -32603}, {"message", "Tool call timed out after 30s"}}},
-                    {"id", request.value("id", nullptr)}};
-            }
-            return future.get();
-        }
-
-        return handleRequest(request);
-    }
+    MessageResult processMessage(const json& message);
 };
 
 struct OversizedResponseTrimResult {

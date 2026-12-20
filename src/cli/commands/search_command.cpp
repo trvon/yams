@@ -16,17 +16,13 @@
 #include <yams/cli/cli_perf_trace.h>
 #include <yams/cli/command.h>
 #include <yams/cli/graph_helpers.h>
-#include <yams/cli/result_helpers.h>
 #include <yams/cli/result_renderer.h>
 #include <yams/cli/session_store.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
 #include <yams/common/string_utils.h>
 #include <yams/common/utf8_utils.h>
-#include <yams/config/config_helpers.h>
 #include <yams/metadata/kg_relation_summary.h>
-#include <yams/metadata/metadata_repository.h>
-#include <yams/profiling.h>
 // Daemon client API for daemon-first search
 #include <yams/cli/daemon_helpers.h>
 #include <yams/daemon/client/daemon_client.h>

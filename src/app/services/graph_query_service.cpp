@@ -1,7 +1,8 @@
 #include <yams/app/services/graph_query_service.hpp>
-#include <yams/metadata/path_utils.h>
-
 #include <yams/metadata/kg_relation_summary.h>
+#include <yams/metadata/knowledge_graph_store.h>
+#include <yams/metadata/metadata_repository.h>
+#include <yams/metadata/path_utils.h>
 
 #include <algorithm>
 #include <cctype>

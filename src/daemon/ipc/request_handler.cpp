@@ -13,12 +13,6 @@
 // Server tuning knobs
 #include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/components/TuneAdvisor.h>
-// Repair streaming
-#include <yams/daemon/components/dispatch_response.hpp>
-#include <yams/daemon/components/RepairService.h>
-#include <yams/daemon/components/ServiceManager.h>
-#include <yams/daemon/components/VectorIndexCoordinator.h>
-#include <yams/repair/embedding_repair_util.h>
 
 #include <spdlog/spdlog.h>
 #include <array>

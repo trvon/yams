@@ -4,6 +4,8 @@
 #include <yams/cli/graph_scope_support.h>
 #include <yams/cli/yams_cli.h>
 #include <yams/metadata/connection_pool.h>
+#include <yams/metadata/knowledge_graph_store.h>
+#include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/path_utils.h>
 #include <yams/topology/topology_metadata_store.h>
 

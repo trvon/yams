@@ -14,7 +14,6 @@
 #include <sstream>
 #include <thread>
 #include <utility>
-#include <yams/api/content_metadata.h>
 #include <yams/cli/command.h>
 #include <yams/cli/error_hints.h>
 #include <yams/cli/metadata_arg_parser.h>
@@ -24,7 +23,6 @@
 #include <yams/detection/file_type_detector.h>
 #include <yams/metadata/document_metadata.h>
 #include <yams/metadata/metadata_repository.h>
-#include <yams/vector/embedding_service.h>
 // App services for service-based architecture
 #include <yams/app/services/services.hpp>
 #include <yams/app/services/session_service.hpp>

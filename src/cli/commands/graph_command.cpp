@@ -33,12 +33,8 @@
 #include <yams/common/fs_utils.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
-#include <yams/metadata/connection_pool.h>
-#include <yams/metadata/knowledge_graph_store.h>
-#include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/node_key_utils.h>
 #include <yams/metadata/path_utils.h>
-#include <yams/topology/topology_metadata_store.h>
 
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>

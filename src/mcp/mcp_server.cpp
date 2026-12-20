@@ -1,5 +1,4 @@
 #include <yams/common/fs_utils.h>
-#include <yams/core/uuid.h>
 #include <yams/mcp/error_handling.h>
 #include <yams/mcp/mcp_server.h>
 #include <yams/profiling.h>
@@ -7,35 +6,18 @@
 #if !defined(YAMS_WASI)
 #include "mcp_retrieval_options.h"
 
-#include <yams/app/services/document_ingestion_service.h>
-#include <yams/app/services/retrieval_service.h>
 #include <yams/app/services/services.hpp>
-#include <yams/cli/daemon_helpers.h>
-#include <yams/cli/graph_helpers.h>
-#include <yams/compression/compression_header.h>
-#include <yams/compression/compressor_interface.h>
 #include <yams/config/config_helpers.h>
-#include <yams/config/config_migration.h>
-#include <yams/core/task.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/client/global_io_context.h>
-#include <yams/daemon/components/TuneAdvisor.h>
-#include <yams/daemon/daemon.h>
-#include <yams/daemon/ipc/socket_utils.h>
-#include <yams/downloader/downloader.hpp>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
-#include <yams/metadata/migration.h>
+#include <yams/metadata/metadata_repository.h>
 #endif
 
 #include <boost/asio/co_spawn.hpp>
-#include <boost/asio/detached.hpp>
-#if !defined(YAMS_WASI)
-#include <boost/asio/local/stream_protocol.hpp>
-#endif
-#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/system_executor.hpp>
-#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_future.hpp>
 
 #include <cmath>
 #include <future>
@@ -810,6 +792,33 @@ json MCPServer::buildServerCapabilities() const {
     }
 
     return caps;
+}
+
+MessageResult MCPServer::processMessage(const json& message) {
+    auto result = json_utils::validate_jsonrpc_message(message);
+    if (!result) {
+        return result.error();
+    }
+
+    const auto& request = result.value();
+    if (request.is_object() && request.value("method", std::string{}) == "tools/call") {
+#if defined(YAMS_WASI)
+        auto future = boost::asio::co_spawn(boost::asio::system_executor(),
+                                            handleRequestAsync(request), boost::asio::use_future);
+#else
+        auto future = boost::asio::co_spawn(yams::daemon::GlobalIOContext::global_executor(),
+                                            handleRequestAsync(request), boost::asio::use_future);
+#endif
+        auto status = future.wait_for(std::chrono::seconds(30));
+        if (status != std::future_status::ready) {
+            return json{{"jsonrpc", "2.0"},
+                        {"error", {{"code", -32603}, {"message", "Tool call timed out after 30s"}}},
+                        {"id", request.value("id", nullptr)}};
+        }
+        return future.get();
+    }
+
+    return handleRequest(request);
 }
 
 } // namespace yams::mcp

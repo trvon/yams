@@ -59,9 +59,9 @@ plugins/ort_runtime/ort_runtime_loader.cpp:140:portability/env-read # reviewed r
 plugins/ort_runtime/ort_runtime_loader.cpp:148:portability/env-read # reviewed raw environment read
 src/app/services/document_service.cpp:1617:portability/env-read # reviewed raw environment read
 src/app/services/search_service.cpp:530:portability/env-read # reviewed raw environment read
-src/cli/commands/add_command.cpp:341:portability/env-read # reviewed raw environment read
-src/cli/commands/search_command.cpp:1098:portability/env-read # reviewed raw environment read
-src/cli/commands/search_command.cpp:1106:portability/env-read # reviewed raw environment read
+src/cli/commands/add_command.cpp:339:portability/env-read # reviewed raw environment read
+src/cli/commands/search_command.cpp:1094:portability/env-read # reviewed raw environment read
+src/cli/commands/search_command.cpp:1102:portability/env-read # reviewed raw environment read
 src/cli/commands/update_command.cpp:567:portability/env-read # reviewed raw environment read
 src/daemon/components/DaemonMetrics.cpp:229:portability/env-read # reviewed raw environment read
 src/daemon/components/DaemonMetrics.cpp:2195:portability/env-read # reviewed raw environment read
