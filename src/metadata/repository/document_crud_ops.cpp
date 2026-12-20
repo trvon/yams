@@ -1475,15 +1475,22 @@ MetadataRepository::batchInsertDocumentsWithMetadata(std::vector<BatchDocumentIn
                     hasPriorPath = hasOther;
                 }
                 if (!hasPriorPath && hasDocumentPaths_) {
-                    YAMS_TRY_UNWRAP(headRevStmt,
-                                    db.prepareCached("SELECT revision FROM document_path_heads "
-                                                     "WHERE file_path = ? LIMIT 1"));
-                    YAMS_TRY(headRevStmt->reset());
-                    YAMS_TRY(headRevStmt->clearBindings());
-                    YAMS_TRY(headRevStmt->bind(1, itemDerived.normalizedPath));
-                    YAMS_TRY_UNWRAP(hasHeadRow, headRevStmt->step());
-                    if (hasHeadRow && !headRevStmt->isNull(0)) {
-                        initialSeriesVersion = std::max<int64_t>(1, headRevStmt->getInt64(0)) + 1;
+                    if (hasKnownHead) {
+                        if (knownHead.exists) {
+                            initialSeriesVersion = std::max<int64_t>(1, knownHead.revision) + 1;
+                        }
+                    } else {
+                        YAMS_TRY_UNWRAP(headRevStmt,
+                                        db.prepareCached("SELECT revision FROM document_path_heads "
+                                                         "WHERE file_path = ? LIMIT 1"));
+                        YAMS_TRY(headRevStmt->reset());
+                        YAMS_TRY(headRevStmt->clearBindings());
+                        YAMS_TRY(headRevStmt->bind(1, itemDerived.normalizedPath));
+                        YAMS_TRY_UNWRAP(hasHeadRow, headRevStmt->step());
+                        if (hasHeadRow && !headRevStmt->isNull(0)) {
+                            initialSeriesVersion =
+                                std::max<int64_t>(1, headRevStmt->getInt64(0)) + 1;
+                        }
                     }
                 }
                 pathSeriesInitialized = !hasPriorPath;

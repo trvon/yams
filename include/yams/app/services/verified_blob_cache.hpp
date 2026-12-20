@@ -10,11 +10,10 @@
 #include <cstring>
 #include <list>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -77,7 +76,7 @@ public:
             return std::nullopt;
         }
         auto& shard = shards_[shardIndex(hash)];
-        std::shared_lock<std::shared_mutex> lock(shard.mutex);
+        SharedGuard lock(shard.mutex);
         auto it = shard.index.find(hash);
         if (it == shard.index.end()) {
             shard.misses.fetch_add(1, std::memory_order_relaxed);
@@ -111,7 +110,7 @@ public:
         // memchr('\r') on every cached LF-only file.
         const bool hasCR = entrySize > 0 && std::memchr(data->data(), '\r', entrySize) != nullptr;
         auto& shard = shards_[shardIndex(hash)];
-        std::unique_lock<std::shared_mutex> lock(shard.mutex);
+        ExclusiveGuard lock(shard.mutex);
         if (auto it = shard.index.find(hash); it != shard.index.end()) {
             // Content is hash-addressed and immutable; mark referenced.
             it->second->referenced.store(true, std::memory_order_relaxed);
@@ -153,7 +152,7 @@ public:
             return;
         }
         auto& shard = shards_[shardIndex(hash)];
-        std::unique_lock<std::shared_mutex> lock(shard.mutex);
+        ExclusiveGuard lock(shard.mutex);
         auto it = shard.index.find(hash);
         if (it == shard.index.end()) {
             return;
@@ -169,7 +168,7 @@ public:
 
     void clear() {
         for (auto& shard : shards_) {
-            std::unique_lock<std::shared_mutex> lock(shard.mutex);
+            ExclusiveGuard lock(shard.mutex);
             shard.index.clear();
             shard.lru.clear();
             shard.bytes.store(0, std::memory_order_relaxed);
@@ -215,10 +214,92 @@ private:
             : key(std::move(k)), data(std::move(d)), size(sz), hasCarriageReturn(cr) {}
     };
 
-    // Per-shard shared_mutex + counters on dedicated cache-line-aligned storage so concurrent
-    // grep readers share the shard lock without mutex contention or LRU list mutation.
+    // Lightweight user-space read-write spinlock for ~50ns hash lookups.
+    // On macOS/libc++, std::shared_mutex wraps a pthread_mutex_t locked twice per read
+    // (lock_shared + unlock_shared), causing heavy __psynch_mutexwait contention under 64 agents.
+    // Bit 31 marks an exclusive writer (active or waiting); bits 0..30 hold active reader count.
+    class AtomicRWLock {
+    public:
+        static constexpr std::uint32_t kWriterBit = 1u << 31;
+
+        void lockShared() noexcept {
+            unsigned spins = 0;
+            for (;;) {
+                while ((state_.load(std::memory_order_relaxed) & kWriterBit) != 0u) {
+                    backoff(spins);
+                }
+                const std::uint32_t prev = state_.fetch_add(1u, std::memory_order_acquire);
+                if ((prev & kWriterBit) == 0u) {
+                    return;
+                }
+                state_.fetch_sub(1u, std::memory_order_relaxed);
+                backoff(spins);
+            }
+        }
+
+        void unlockShared() noexcept { state_.fetch_sub(1u, std::memory_order_release); }
+
+        void lockExclusive() noexcept {
+            unsigned spins = 0;
+            while ((state_.fetch_or(kWriterBit, std::memory_order_acquire) & kWriterBit) != 0u) {
+                backoff(spins);
+            }
+            spins = 0;
+            while ((state_.load(std::memory_order_acquire) & ~kWriterBit) != 0u) {
+                backoff(spins);
+            }
+        }
+
+        void unlockExclusive() noexcept {
+            state_.fetch_and(~kWriterBit, std::memory_order_release);
+        }
+
+    private:
+        static void backoff(unsigned& spins) noexcept {
+            if (++spins < 16u) {
+#if (defined(__aarch64__) || defined(__arm64__)) && !defined(_MSC_VER)
+                asm volatile("yield" ::: "memory");
+#elif (defined(__x86_64__) || defined(__i386__)) && !defined(_MSC_VER)
+                __builtin_ia32_pause();
+#else
+                std::this_thread::yield();
+#endif
+            } else {
+                std::this_thread::yield();
+            }
+        }
+
+        std::atomic<std::uint32_t> state_{0};
+    };
+
+    class SharedGuard {
+    public:
+        explicit SharedGuard(AtomicRWLock& lock) noexcept : lock_(lock) { lock_.lockShared(); }
+        ~SharedGuard() { lock_.unlockShared(); }
+        SharedGuard(const SharedGuard&) = delete;
+        SharedGuard& operator=(const SharedGuard&) = delete;
+
+    private:
+        AtomicRWLock& lock_;
+    };
+
+    class ExclusiveGuard {
+    public:
+        explicit ExclusiveGuard(AtomicRWLock& lock) noexcept : lock_(lock) {
+            lock_.lockExclusive();
+        }
+        ~ExclusiveGuard() { lock_.unlockExclusive(); }
+        ExclusiveGuard(const ExclusiveGuard&) = delete;
+        ExclusiveGuard& operator=(const ExclusiveGuard&) = delete;
+
+    private:
+        AtomicRWLock& lock_;
+    };
+
+    // Per-shard user-space RW lock + counters on dedicated cache-line-aligned storage so
+    // concurrent grep/get readers share the shard without syscalls or LRU list mutation.
     struct alignas(kShardAlignmentBytes) Shard {
-        std::shared_mutex mutex;
+        AtomicRWLock mutex;
         std::list<Entry> lru;
         std::unordered_map<std::string, std::list<Entry>::iterator, TransparentStringHash,
                            std::equal_to<>>

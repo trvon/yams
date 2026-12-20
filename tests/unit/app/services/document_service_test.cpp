@@ -15,6 +15,7 @@
 #include <yams/app/services/graph_query_service.hpp>
 #include <yams/app/services/services.hpp>
 #include <yams/app/services/session_service.hpp>
+#include <yams/app/services/verified_blob_cache.hpp>
 #include <yams/compat/unistd.h>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/framed_payload.h>
@@ -3170,4 +3171,56 @@ TEST_CASE("DocumentService: KG-backed delete keeps MetadataRepository counters a
     auto lookupAfter = fixture.metadataRepo_->findDocumentByExactPath("kg_sync/alpha.txt");
     REQUIRE(lookupAfter.has_value());
     CHECK_FALSE(lookupAfter.value().has_value());
+}
+
+TEST_CASE("Inline DocumentService::store uses storeBytes, warms VerifiedBlobCache, and retrieve "
+          "respects deletion",
+          "[app][document_service][store][retrieve][cache][catch2]") {
+    DocumentFixture fixture;
+    auto blobCache = std::make_shared<VerifiedBlobCache>(1024 * 1024, 64 * 1024);
+
+    AppContext ctx;
+    ctx.store = fixture.contentStore_;
+    ctx.metadataRepo = fixture.metadataRepo_;
+    ctx.metadataInsertWriter =
+        std::make_shared<metadata::MetadataInsertWriter>(fixture.metadataRepo_);
+    ctx.verifiedBlobCache = blobCache;
+    auto svc = makeDocumentService(ctx);
+
+    StoreDocumentRequest storeReq;
+    storeReq.name = "inline_fast/hello.txt";
+    storeReq.content = "inline direct storeBytes payload\nsecond line";
+    storeReq.tags = {"fast"};
+    auto stored = svc->store(storeReq);
+    REQUIRE(stored.has_value());
+    REQUIRE_FALSE(stored.value().hash.empty());
+
+    // Inline store must warm VerifiedBlobCache after metadata commit succeeds.
+    CHECK(blobCache->stats().entryCount == 1);
+
+    // Uncompressed retrieve() must hit VerifiedBlobCache cleanly with exact bytes.
+    RetrieveDocumentRequest getReq;
+    getReq.hash = stored.value().hash;
+    getReq.includeContent = true;
+    auto got = svc->retrieve(getReq);
+    REQUIRE(got.has_value());
+    REQUIRE(got.value().document.has_value());
+    REQUIRE(got.value().document->content.has_value());
+    CHECK(*got.value().document->content == storeReq.content);
+    CHECK(blobCache->stats().hits >= 1);
+
+    // Deleting the document must cause retrieve() to report NotFound even if hash stays cached.
+    DeleteByNameRequest delReq;
+    delReq.name = "inline_fast/hello.txt";
+    delReq.exactPathOnly = true;
+    delReq.force = true;
+    auto delRes = svc->deleteByName(delReq);
+    REQUIRE(delRes.has_value());
+
+    auto gotAfterDelete = svc->retrieve(getReq);
+    if (gotAfterDelete.has_value()) {
+        CHECK_FALSE(gotAfterDelete.value().document.has_value());
+    } else {
+        CHECK(gotAfterDelete.error().code == ErrorCode::NotFound);
+    }
 }
