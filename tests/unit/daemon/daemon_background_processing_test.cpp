@@ -336,7 +336,10 @@ public:
     Result<api::StoreResult> store(const std::filesystem::path& path, const api::ContentMetadata&,
                                    api::ProgressCallback) override {
         singleCalls_.fetch_add(1, std::memory_order_relaxed);
-        storedItems_.fetch_add(1, std::memory_order_release);
+        {
+            std::lock_guard lock(storeMutex_);
+            storedItems_.fetch_add(1, std::memory_order_release);
+        }
         storeCv_.notify_all();
 
         api::StoreResult result;
@@ -356,9 +359,19 @@ public:
                                          api::ProgressCallback) override {
         return ErrorCode::NotImplemented;
     }
-    Result<api::StoreResult> storeBytes(std::span<const std::byte>,
+    Result<api::StoreResult> storeBytes(std::span<const std::byte> data,
                                         const api::ContentMetadata&) override {
-        return ErrorCode::NotImplemented;
+        singleCalls_.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard lock(storeMutex_);
+            storedItems_.fetch_add(1, std::memory_order_release);
+        }
+        storeCv_.notify_all();
+
+        api::StoreResult result;
+        result.contentHash = "single-hash";
+        result.bytesStored = data.size();
+        return result;
     }
     Result<bool> exists(const std::string&) const override { return ErrorCode::NotImplemented; }
     Result<bool> remove(const std::string&) override { return ErrorCode::NotImplemented; }
