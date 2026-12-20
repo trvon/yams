@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.26.0](https://github.com/trvon/yams/compare/v0.25.0...v0.26.0) (2026-12-20)
+
+### Added
+
+* **search,cli:** replaced legacy `SearchEngine` with the corpus-adaptive convex engine (`search_engine.{h,cpp}`, removing >22k LOC of dead modules and knobs) and added path-tree directory tags with directory-prior search routing (#817, #827, #873).
+* **p2p,sync:** added Hybrid PQNoise (`PQKK`) transport, `SealedBackend`, signed `yams-invite-v1` tokens, runtime trust store with counter revocation and reader role, `yams p2p pair` (QR/URI and `--watch`), `yams p2p pause|resume`, `yams doctor --sync`, and authenticated remote query RPC with `publish_tags` selective sync (#779, #780, #788, #799, #818, #838–#845).
+* **mobile:** added `yams_mobile_sync_*` C ABI (status, invite generation/acceptance, peer revocation, sync trigger, remote search/fetch), `yams_mobile_list_versions`, `yams_mobile_export_document_to_file`, PDF word layout and `zpdf` text indexing, and upgraded `yams_mobile_diff` to Myers unified diff (#730, #777, #783, #786, #838).
+* **metadata,config:** added optional `schemas.toml` metadata validation profiles, reserved `yams:*` key protection, `--immutable` path heads, `--lock-meta`, and `--max-active` lease caps on `yams add` (#736, #762).
+* **cli,graph:** added reactive `yams list --wait` / `--after-seq` long-poll cursor, ETag short-circuit on `list`, default JSON metadata with `--no-truncate` / `--collection` / `-m` filters, fast `yams status --probe`, and `yams graph link` / unlink daemon IPC for custom typed edges (#734, #760, #762, #848).
+
+### Performance
+
+* **daemon,concurrency:** added RTT-gradient adaptive foreground concurrency limiters, FIFO `AdmissionWaitQueue` replacing 5 ms admission polling, `SQLITE_CONFIG_MEMSTATUS` disablement, read-pool scaling, and `multi_agent_capacity_bench` for N-agent scaling (#876, #892).
+* **grep,storage,cache:** added host-owned sharded `VerifiedBlobCache` (128B aligned, user-space `AtomicRWLock`, Clock eviction, precomputed CR bit), NEON vectorized `memmem`/LF scanning, whole-buffer BMH skipping, cached unfiltered grep candidates, direct POSIX `StorageEngine::retrieveRaw`, and inline `DocumentService::store()` via `storeBytes()` (#876, #894, #896, #898).
+* **metadata,search,diff:** added zero-alloc `prepareCached(string_view)` FTS5 queries, fused `hydrateListDocumentsBatch`, omitted empty path-CTE branches, cached `countDocuments()` and KG file relation summaries, batched search history and `TreeDiffer` / unified diff optimizations, and fixed prose code-routing tail spikes (#755, #757, #823, #892, #894, #896, #898).
+* **cli,build:** added one-shot minimal command registration, `stat()`-based socket fast path avoiding redundant pre-flight `PingRequest`, teardown without `GlobalIOContext` restart sleeps, cached `YAMS_CLI_PERF_TRACE` with JSONL output, Conan `ccache` layering, and header pruning / TU splits across daemon, MCP, and CLI (#833, #834, #876, #891, #893, #895, #897).
+
+### Changed
+
+* **daemon,ipc,formal:** clean-room rewrites of `PostIngestQueue` (with `ExtractionRouter`), `RepairTaskRegistry`, `EmbedStagePipeline`, `CoalescedBatchLane`, `FairWriter`, `RequestHandler`, and `TopologyManager::runRebuild` (with inter-phase `ResourceGovernor` yields), backed by TLA+ specs (`SqliteWriteLane`, `IpcSessionLifecycle`, `EmbeddingPipeline`, `RepairPipeline`, `PostIngestPipeline`, `SearchEnginePipeline`, `GovernorShutdownDrain`, `MobileSyncPairing`, `TrustRevocationRing`, `StorageGcReplace`) (#733, #745, #801, #803, #819, #821, #828, #829, #831, #832, #835, #836).
+* **deps:** upgraded protobuf to 7.36.2, refreshed core Conan packages (`spdlog`, `sqlite3`, `zstd`, `nlohmann_json`, `cli11`, `libcurl`, `libarchive`, `catch2`, OpenSSL 3.5.10 for mobile), aligned Docker Conan to 2.34.0, and defaulted `plugin-onnx` to `false` (#786, #813, #833, #834, #901).
+
+### Fixed
+
+* **daemon,repair,windows:** gated full-corpus repair scans on `ResourceGovernor` with mid-scan yields, offloaded search execution off the IPC request executor, enforced write admission on graph RPCs, protected SQLite WAL/SHM sidecars and shared hashes on prune, made `doctor` dim/vector checks backend-aware for Simeon and ONNX, fixed MSVC right-to-left `std::move` evaluation crashes in `PostIngestQueue` and `AdmissionWaitQueue`, and added Windows `MoveFileExW` sharing-violation retries (#743, #753, #767, #769, #820, #856–#859, #865, #899).
+* **mcp,cli:** fixed `MCPServer` teardown ordering and concurrent local-service snapshot races, hardened restore path containment, honored `dry_run` on `update` and trimmed oversized MCP responses, honored `--json` and stderr consistency across `config`/`plugin`, preserved TOML formatting/types in `config set`, and fixed CLI outcome-path reachability across `daemon`, `search`, `list`, and `grep` (#712, #852–#855, #860, #861, #865, #873).
+* **security,mobile:** capped zstd decompression allocations, fixed HTML entity O(N²) DoS and libmagic/FTS5 NEAR edge cases, validated untrusted JSON types in P2P/sync/topology codecs, and hardened `libyams_mobile` C ABI exception guards and FFI lifetimes (#794–#798, #811, #825, #830, #847).
+
 ## [0.25.0](https://github.com/trvon/yams/compare/v0.24.0...v0.25.0) (2026-12-04)
 
 ### Added
