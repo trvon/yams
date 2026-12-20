@@ -496,7 +496,7 @@ namespace detail {
     }
 
     const std::wstring destW = toWin32LongPath(destPath);
-    DWORD lastErr = ERROR_SUCCESS;
+    lastErr = ERROR_SUCCESS;
     if (!detail::moveFileReplaceWithRetryWin32(tempGuard.path.c_str(), destW.c_str(), lastErr)) {
         return Error{ErrorCode::IOError,
                      "MoveFileExW failed (err=" + std::to_string(lastErr) + ")"};
