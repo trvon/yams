@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.26.1 (2026-12-20)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### Other Changes
+* fix(release): raise yams-mcp-server size budget and enable plugin-onnx in setup.ps1 by @trvon in https://github.com/trvon/yams/pull/904
+
+
+**Full Changelog**: https://github.com/trvon/yams/compare/v0.26.0...v0.26.1
+
 ## [0.26.0](https://github.com/trvon/yams/compare/v0.25.0...v0.26.0) (2026-12-20)
 
 ### Added
