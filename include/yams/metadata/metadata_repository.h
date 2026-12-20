@@ -4,8 +4,6 @@
 #include <atomic>
 #include <chrono>
 #include <concepts>
-#include <cstdio>
-#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <mutex>

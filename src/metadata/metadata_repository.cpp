@@ -1,22 +1,16 @@
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <iostream>
 #include <limits>
-#include <map>
 #include <optional>
-#include <random>
 #include <span>
-#include <sstream>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -24,7 +18,6 @@
 #include <yams/common/utf8_utils.h>
 #include <yams/config/config_helpers.h>
 #include <yams/core/assert.hpp>
-#include <yams/core/atomic_utils.h>
 #include <yams/metadata/document_metadata.h>
 #include <yams/metadata/knowledge_graph_store.h>
 #include <yams/metadata/metadata_repository.h>
@@ -34,7 +27,6 @@
 #include <yams/profiling.h>
 #include <yams/search/symspell_search.h>
 #include <yams/storage/corpus_stats.h>
-#include <yams/storage/sqlite_retry.h>
 
 // Phase 2: MetadataRepository refactor - ADR-0004
 // Using result helpers for reduced error handling boilerplate
