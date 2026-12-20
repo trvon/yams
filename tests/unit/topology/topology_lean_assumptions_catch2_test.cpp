@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Checks the hypotheses the Lean topology contracts (formal/topology) take about the C++ engines
-// and router. A Lean theorem says something about YAMS only when the C++ code satisfies the
-// definitions it is stated over, so each case below names the Lean definition it stands in for.
-//
-// Property cases run the engines over small seeded random inputs. A case tagged [!shouldfail]
-// pins a place where the C++ behaviour does not satisfy the Lean definition as written and says
-// why; none is left in this file. When one is added and the code or the model changes so that
-// the definition holds, Catch2 reports the case as failed and the tag has to be removed.
+// Checks contract invariants assumed about the C++ topology engines and router over small
+// seeded random inputs (retained after retiring the standalone formal/topology Lean proofs).
 
 #include <catch2/catch_test_macros.hpp>
 

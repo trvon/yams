@@ -2798,7 +2798,7 @@ if catch2_dep.found()
     'timeout': 60,
   }]
 
-  # Hypotheses the Lean topology contracts (formal/topology) take about the C++ engines.
+  # Runtime contract invariants checked against the C++ topology engines and router.
   catch2_test_table += [{
     'name': 'topology_lean_assumptions',
     'sources': files('unit/topology/topology_lean_assumptions_catch2_test.cpp'),

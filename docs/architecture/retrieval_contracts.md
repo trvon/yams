@@ -1,12 +1,10 @@
 # Retrieval contracts and measurement boundaries
 
-The Lean provenance model and the bounded C++ retriever have different proof
-obligations. `formal/topology/Yams/Topology/AllowedSetRetrieval.lean` models the
-allowed-set operator used by fast narrowing. Its protected-document preservation
-theorem explicitly requires scorer completeness after each route's quota. Neither
-cover membership nor zero misses on held-out queries proves this condition for
-every future query. The earlier filter-based model remains a specification of
-post-filtering an existing global list.
+Fast narrowing applies an allowed-set operator before bounded scoring.
+Protected-document preservation requires scorer completeness after each route's
+quota. Neither cover membership nor zero misses on held-out queries proves this
+condition for every future query. Post-filtering an existing global list has
+different guarantees from pre-filtering before bounded retrieval.
 
 Construction identity describes topology membership and structural inputs.
 Calibration identity must additionally describe the representatives and effective
