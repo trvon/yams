@@ -167,7 +167,9 @@ void CommandRegistry::registerAllCommands(YamsCLI* cli) {
 }
 
 bool CommandRegistry::registerMinimalCommandSet(YamsCLI* cli, std::string_view commandName) {
-    if (cli == nullptr || commandName.empty()) {
+    // `completion` introspects the entire CLI command tree to generate shell scripts, so it must
+    // fall back to full command registration.
+    if (cli == nullptr || commandName.empty() || commandName == "completion") {
         return false;
     }
 

@@ -84,6 +84,7 @@ TEST_CASE("VerifiedBlobCache is thread-safe under concurrent read/write/evict/cl
     std::vector<std::thread> threads;
     threads.reserve(kThreads);
     std::atomic<int> completed{0};
+    std::atomic<int> badSizeCount{0};
 
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&, t]() {
@@ -100,8 +101,8 @@ TEST_CASE("VerifiedBlobCache is thread-safe under concurrent read/write/evict/cl
                     cache.clear();
                 } else {
                     auto blob = cache.get(key);
-                    if (blob) {
-                        REQUIRE(blob->size() == 128);
+                    if (blob && blob->size() != 128) {
+                        badSizeCount.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
             }
@@ -113,6 +114,7 @@ TEST_CASE("VerifiedBlobCache is thread-safe under concurrent read/write/evict/cl
         th.join();
     }
 
+    REQUIRE(badSizeCount.load(std::memory_order_acquire) == 0);
     REQUIRE(completed.load(std::memory_order_acquire) == kThreads);
     const auto st = cache.stats();
     REQUIRE(st.currentBytes <= st.maxTotalBytes);

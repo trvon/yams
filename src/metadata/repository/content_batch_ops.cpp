@@ -1103,7 +1103,7 @@ Result<MetadataRepository::ListHydrationBatch> MetadataRepository::hydrateListDo
                             MetadataValue mv(val);
                             if (typeStr == "integer") {
                                 try {
-                                    mv = MetadataValue(std::stoll(val));
+                                    mv = MetadataValue(static_cast<int64_t>(std::stoll(val)));
                                 } catch (...) {
                                 }
                             } else if (typeStr == "real") {
