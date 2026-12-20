@@ -21,7 +21,7 @@
 #include <vector>
 
 // pi-lens-ignore: fatal error
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 #include <yams/core/types.h>
 #include <yams/crypto/hasher.h>

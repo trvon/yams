@@ -7,6 +7,7 @@
 #include <mutex>
 #include <vector>
 
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 #include <yams/common/fs_utils.h>
 #include <yams/config/config_helpers.h>

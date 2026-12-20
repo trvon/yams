@@ -3,6 +3,7 @@
 #include <yams/memory_sync/memory_sync.h>
 #include <yams/profiling.h>
 
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 #include <yams/memory_sync/sync_failure_reporter.h>
 

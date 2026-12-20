@@ -638,6 +638,7 @@ public:
     std::shared_ptr<boost::asio::steady_timer> grepTrigramTimer_;
     void startGrepTrigramIndexerOn(const boost::asio::any_io_executor& executor);
     void stopGrepTrigramIndexerForShutdown();
+    void stopMemorySyncForShutdown();
     boost::asio::awaitable<void> co_runGrepTrigramIndexer();
     std::chrono::milliseconds runGrepTrigramIteration();
     yams::compat::stop_source sessionWatchStopSource_;
@@ -1074,7 +1075,7 @@ private:
 
     // P2P memory-sync service (version-vector + LWW over a shared store).
     // Started after storage/content-store init, stopped during shutdown.
-    std::unique_ptr<yams::memory_sync::MemorySyncService> memorySync_;
+    std::shared_ptr<yams::memory_sync::MemorySyncService> memorySync_;
     // Published by the recovery thread; read by IPC status/peer commands. Guarded by
     // p2pManagerMutex_. Lock order: p2pRecoveryMutex_ before p2pManagerMutex_.
     std::shared_ptr<yams::daemon::p2p::P2pManager> p2pManager_;

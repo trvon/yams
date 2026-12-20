@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include <nlohmann/json.hpp>
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -634,6 +635,10 @@ Result<RuntimeTrustStore> RuntimeTrustStore::fromJson(const nlohmann::json& json
     } catch (const std::exception&) {
         return Error{ErrorCode::InvalidData, "runtime trust store JSON is malformed"};
     }
+}
+
+std::string RuntimeTrustStore::toJsonString() const {
+    return toJson().dump();
 }
 
 Result<RuntimeTrustStore> RuntimeTrustStore::fromJsonString(std::string_view jsonText) {

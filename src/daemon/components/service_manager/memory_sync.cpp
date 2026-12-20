@@ -1763,4 +1763,12 @@ Result<void> ServiceManager::initializeMemorySync(const std::filesystem::path& d
     }
 }
 
+void ServiceManager::stopMemorySyncForShutdown() {
+    if (memorySync_) {
+        memorySync_->stop();
+        memorySync_.reset();
+        spdlog::info("[ServiceManager] Phase 1.9: memory_sync stopped before worker teardown");
+    }
+}
+
 } // namespace yams::daemon

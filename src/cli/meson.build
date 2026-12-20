@@ -34,6 +34,7 @@ yams_cli_sources = [
   'commands/delete_command.cpp',
   'commands/list_command.cpp',
   'commands/status_command.cpp',
+  'commands/status_command_render.cpp',
   'commands/update_command.cpp',
   'commands/session_command.cpp',
   'commands/completion_command.cpp',
