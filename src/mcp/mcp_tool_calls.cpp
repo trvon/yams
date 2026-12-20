@@ -1,6 +1,7 @@
 #include <yams/mcp/mcp_server.h>
 
 #if !defined(YAMS_WASI)
+#include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/client/global_io_context.h>
 #endif
 

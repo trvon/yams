@@ -4,7 +4,6 @@
 #include <yams/core/types.h>
 #include <yams/daemon/client/client_config.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
-#include <yams/daemon/ipc/message_framing.h>
 #include <yams/daemon/ipc/response_of.hpp>
 
 #include <chrono>

@@ -1,6 +1,10 @@
 #include <yams/mcp/mcp_server.h>
 
 #if !defined(YAMS_WASI)
+#include <yams/api/content_store.h>
+#include <yams/cli/daemon_helpers.h>
+#include <yams/daemon/client/daemon_client.h>
+#include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/query_helpers.h>
 #endif
 

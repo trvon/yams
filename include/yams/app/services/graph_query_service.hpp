@@ -1,8 +1,6 @@
 #pragma once
 
 #include <yams/core/types.h>
-#include <yams/metadata/knowledge_graph_store.h>
-#include <yams/metadata/metadata_repository.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +9,11 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+namespace yams::metadata {
+class KnowledgeGraphStore;
+class MetadataRepository;
+} // namespace yams::metadata
 
 namespace yams::app::services {
 

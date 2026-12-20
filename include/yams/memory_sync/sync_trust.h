@@ -16,9 +16,10 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <yams/core/types.h>
-#include <yams/memory_sync/version_vector.h>
 
 namespace yams::memory_sync {
+
+using NodeId = std::string;
 
 enum class SyncRole : std::uint8_t {
     Writer = 0,

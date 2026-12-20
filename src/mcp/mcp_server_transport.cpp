@@ -4,22 +4,18 @@
 #include <yams/mcp/mcp_server.h>
 
 #if !defined(YAMS_WASI)
+#include <yams/api/content_store.h>
 #include <yams/api/content_store_builder.h>
 #include <yams/app/services/document_ingestion_service.h>
+#include <yams/app/services/factory.hpp>
 #include <yams/app/services/retrieval_service.h>
 #include <yams/app/services/services.hpp>
 #include <yams/cli/daemon_helpers.h>
-#include <yams/cli/graph_helpers.h>
-#include <yams/compression/compression_header.h>
-#include <yams/compression/compressor_interface.h>
 #include <yams/config/config_helpers.h>
-#include <yams/core/task.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/client/global_io_context.h>
-#include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/daemon.h>
 #include <yams/daemon/ipc/socket_utils.h>
-#include <yams/downloader/downloader.hpp>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
 #include <yams/metadata/metadata_repository.h>
@@ -28,9 +24,6 @@
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
-#if !defined(YAMS_WASI)
-#include <boost/asio/local/stream_protocol.hpp>
-#endif
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/system_executor.hpp>
 #include <boost/asio/this_coro.hpp>

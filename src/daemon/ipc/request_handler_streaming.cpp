@@ -8,14 +8,10 @@
 #include <yams/daemon/ipc/fsm_helpers.h>
 #include <yams/daemon/ipc/fsm_metrics_registry.h>
 #include <yams/daemon/ipc/mux_metrics_registry.h>
-#include <yams/daemon/ipc/proto_serializer.h>
 #include <yams/daemon/ipc/request_context_registry.h>
 #include <yams/daemon/ipc/request_handler.h>
 #include <yams/daemon/ipc/stream_metrics_registry.h>
 #include <yams/daemon/ipc/streaming_processor.h>
-// Server tuning knobs
-#include <yams/daemon/components/ResourceGovernor.h>
-#include <yams/daemon/components/TuneAdvisor.h>
 // Repair streaming
 #include <yams/daemon/components/dispatch_response.hpp>
 #include <yams/daemon/components/RepairService.h>
@@ -48,7 +44,6 @@
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <yams/compat/thread_stop_compat.h>
-#include <yams/profiling.h>
 
 namespace yams::daemon {
 
