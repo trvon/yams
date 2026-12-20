@@ -3,6 +3,7 @@
 
 #include <yams/daemon/components/TopologyTuner.h>
 
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <cmath>
