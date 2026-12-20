@@ -39,16 +39,54 @@ milliseconds, as JSON:
 
 ## Development Memory
 
-Store development audits, plans, decisions, and handoffs in YAMS with task/source/
-phase metadata, not as new local Markdown documents. Keep repository instructions
-here; keep executable tests and raw benchmark artifacts in their normal locations.
-Before removing a local note after ingestion, hydrate its returned hash and verify
-the content. An add acknowledgement is not a successful read-back. If hydration
-fails, report the blocker and preserve the only recoverable copy until it is safe
-to remove; do not describe the migration as complete.
-Evolve mutable notes/boards in place with `--expect-hash <prev|none>` + `--hash-only`,
-flip state/tags with `yams update --name <n> --latest --tags ... --remove-tags ...`,
-and inspect deltas with `yams diff <name>` / `yams cat <name> --version N`.
+Store development audits, plans, decisions, and handoffs in YAMS (`project=yams`)
+with `project`/`task`/`source`/`phase`/`owner`/`status` metadata, not as new local
+Markdown documents. Keep repository instructions here; keep executable tests and
+raw benchmark artifacts in their normal locations.
+Before removing a local note after ingestion, hydrate its returned hash
+(`yams cat --hash <hash>`) and verify the content. An add acknowledgement is not
+a successful read-back. If hydration fails, report the blocker and preserve the
+only recoverable copy until it is safe to remove; do not describe the migration as
+complete.
+
+## Multi-Agent Coordination Protocol (CAS + TTL)
+
+All swarm and parallel subagent workers MUST coordinate through these four
+race-free YAMS primitives (adapted from `../family-tree/AGENTS.md`):
+
+1. **Atomic Slice Leases (zero duplicate work):** Claim a slice before auditing,
+   editing, or benchmarking (`--if-not-exists --ttl 30m`). On `Conflict`, another
+   agent holds an unexpired lease—immediately pick an unclaimed slice:
+   ```bash
+   printf 'owner=%s slice=%s scope=%s\n' "$OWNER" "$SLICE" "$SCOPE" | yams add - \
+     --name "slice:$SLICE" --if-not-exists --ttl 30m --global --hash-only \
+     --metadata "project=yams,task=$TASK,phase=start,owner=$OWNER,source=note,status=open"
+   ```
+2. **Optimistic CAS Coordination Board (`board/yams-active` or `board/yams-perf`):**
+   Read the current head via `yams list --latest-per-name --format json --show-metadata --metadata "project=yams"`
+   and `yams cat --hash <head>`, merge updates, and write back atomically:
+   ```bash
+   printf '%s\n' "$UPDATED_BOARD" | yams add - \
+     --name "board/yams-active" --expect-hash "${HEAD:-none}" --global --sync --hash-only \
+     --metadata "project=yams,task=$TASK,phase=checkpoint,owner=$OWNER,source=note,status=open"
+   ```
+   On `Conflict`, re-read the new head, merge, and retry. Inspect deltas with
+   `yams diff "board/yams-active"` / `yams cat "board/yams-active" --version N`.
+3. **Verified Durable Findings & Non-Fixes:** Persist audits, baselines, and
+   ruled-out hypotheses with `project=yams,task=...,phase=checkpoint|complete,owner=...,source=benchmark|research|evidence|decision,status=open|corroborated|ruled_out`
+   and verify read-back with `yams cat --hash <returned-hash>`.
+4. **Atomic Status / Corroboration Flip (stop pile-ons):** Enforce a 2-agent
+   corroboration cap (1 discoverer + 1 corroborator) and race-free status flips:
+   ```bash
+   yams update --hash <finding-hash> --expect-meta status=open \
+     --metadata "status=corroborated" --metadata "corroborated_by=$OWNER"
+   ```
+5. **Single-Writer Guardrails:** Parallel editing workers use isolated worktrees
+   (`workspace:"share"` / `git worktree`) and publish findings to YAMS. Never run
+   concurrent `meson compile` invocations against the same build directory
+   (`build/debug`, `build/release`, `build/profiling`), and designate a single
+   benchmark/profiler owner so `xctrace` / `xplan` / `multi_agent_capacity_bench`
+   runs are never contaminated by parallel builds.
 
 ## Mobile Host Consumers
 
