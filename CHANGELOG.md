@@ -1,5 +1,169 @@
 # Changelog
 
+## 0.26.0 (2026-12-20)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### Other Changes
+* chore: back-merge main (v0.25.0) into experimental by @trvon in https://github.com/trvon/yams/pull/713
+* chore(release): use GitHub PR-based changelog notes in Release Please by @trvon in https://github.com/trvon/yams/pull/711
+* fix(versioning): use explicit --name as canonical filePath/series_key for file adds by @trvon in https://github.com/trvon/yams/pull/712
+* test(search): omit explicit name override for file-backed adds in hybrid_search_integration by @trvon in https://github.com/trvon/yams/pull/718
+* docs(agents): codify readability, intent expression, and debloat guidance by @trvon in https://github.com/trvon/yams/pull/720
+* test(daemon,ipc): expand ProtoSerializer round-trip and error coverage by @trvon in https://github.com/trvon/yams/pull/714
+* perf(services,cli): batch hydration, stats scan dedup, and cleanup by @trvon in https://github.com/trvon/yams/pull/715
+* test(search): expand Catch2 coverage for graph_expansion by @trvon in https://github.com/trvon/yams/pull/716
+* test(vector): expand Catch2 coverage for VectorDatabase edge and entity paths by @trvon in https://github.com/trvon/yams/pull/717
+* test(mcp): expand Catch2 coverage for tool_registry DTOs and wrappers by @trvon in https://github.com/trvon/yams/pull/719
+* chore: remove dead internal methods and undefined declarations by @trvon in https://github.com/trvon/yams/pull/721
+* chore: consolidate duplicated common utilities by @trvon in https://github.com/trvon/yams/pull/722
+* fix(ci): grant contents:write to release-candidate for generate-notes preview by @trvon in https://github.com/trvon/yams/pull/725
+* refactor(cli,daemon): reland db_repair and TuningManager::tick_once cleanup (#724) by @trvon in https://github.com/trvon/yams/pull/726
+* fix(tests): clear vector disable env vars in StatsService::getStats test by @trvon in https://github.com/trvon/yams/pull/727
+* test(ci): accept contents:write in release-candidate permission guard by @trvon in https://github.com/trvon/yams/pull/731
+* fix(daemon): include <sys/sysctl.h> at file scope in gpu_info.h by @trvon in https://github.com/trvon/yams/pull/729
+* refactor(daemon): extract FairWriter; fix mux drain double-count by @trvon in https://github.com/trvon/yams/pull/728
+* feat(mobile): upgrade yams_mobile_diff to Myers unified diff engine by @trvon in https://github.com/trvon/yams/pull/730
+* refactor(daemon): unify RequestHandler write paths onto FairWriter by @trvon in https://github.com/trvon/yams/pull/733
+* feat(list): populate JSON metadata by default, add --no-truncate, --collection, and -m filters by @trvon in https://github.com/trvon/yams/pull/734
+* feat(graph): add yams graph link subcommand and surface custom typed edges by @trvon in https://github.com/trvon/yams/pull/735
+* feat(config): add optional schemas.toml metadata validation profiles by @trvon in https://github.com/trvon/yams/pull/736
+* chore(debloat): remove dead IPC binary templates, tl-expected, modules infra, and legacy shims (-7.1k LOC) by @trvon in https://github.com/trvon/yams/pull/738
+* perf(core,metadata,daemon): C++20/23 hot-path efficiency pack (std::invocable, TransparentStringHash, byteswap/to_underlying, std::span) by @trvon in https://github.com/trvon/yams/pull/739
+* refactor(debloat): remove obsolete ML provider registry, duplicate glob/await helpers, and dead storage/concept shims (-724 LOC) by @trvon in https://github.com/trvon/yams/pull/740
+* fix(daemon,vector,metadata,search): eliminate 3x VectorInit BLOB scan, chunk KG batch lookups, and bound simeon-lexical concept-mining RAM by @trvon in https://github.com/trvon/yams/pull/741
+* fix(daemon): avoid WAL TRUNCATE stall during CheckpointManager::stop() by @trvon in https://github.com/trvon/yams/pull/742
+* fix(cli,doctor,vector): make dim-check, model/health checks, and vector repair Simeon & ONNX Runtime aware by @trvon in https://github.com/trvon/yams/pull/743
+* refactor(topology): split TopologyManager::runRebuild phases and enforce inter-phase pressure yields by @trvon in https://github.com/trvon/yams/pull/745
+* refactor(vector): split SqliteVecBackend::Impl across 4 cohesive TUs by @trvon in https://github.com/trvon/yams/pull/746
+* refactor(daemon): extract EmbedJobChunkPlanner and EmbedResultFlusher from EmbeddingService by @trvon in https://github.com/trvon/yams/pull/747
+* refactor(search): extract search_fusion_stage and search_rerank_stage from SearchEngine by @trvon in https://github.com/trvon/yams/pull/748
+* fix(vector): harden SqliteVecBackend locking, error propagation, and legacy dim handling by @trvon in https://github.com/trvon/yams/pull/749
+* refactor(search): extract search_fanout_executor, harden async lifetimes, and make KGScorer per-call thread-safe by @trvon in https://github.com/trvon/yams/pull/751
+* refactor(daemon,vector): dedup embed chunk selection, conserve mid-stop accounting, and harden dropTableGroups rollback by @trvon in https://github.com/trvon/yams/pull/752
+* fix(storage,daemon): protect shared hashes on prune, fix multi-chunk manifest leak, and sync KG delete caches by @trvon in https://github.com/trvon/yams/pull/753
+* perf(metadata,daemon): eliminate full-table scans in lineage, CAS versioning, and retention by @trvon in https://github.com/trvon/yams/pull/754
+* perf(diff,metadata,prune): optimize unified diff, recursive TreeDiffer, and SQL prune filtering by @trvon in https://github.com/trvon/yams/pull/755
+* fix(metadata): sync document_path_heads in updateDocument by @trvon in https://github.com/trvon/yams/pull/758
+* perf(search): fix prose code-routing tail spike, FTS5 NL-OR fusion, and redundant Simeon rerank by @trvon in https://github.com/trvon/yams/pull/757
+* feat(cli,daemon): add fast status --probe and ETag short-circuit on list by @trvon in https://github.com/trvon/yams/pull/760
+* feat(list): reactive long-poll --wait and --after-seq cursor by @trvon in https://github.com/trvon/yams/pull/761
+* feat(metadata): reserved yams:* guard, --immutable heads, --lock-meta, and --max-active lease cap by @trvon in https://github.com/trvon/yams/pull/762
+* chore: bump yams-repo to origin/main; register mux_writer on Windows by @trvon in https://github.com/trvon/yams/pull/764
+* docs: add YAMS Cloud coming-soon page with email waitlist by @trvon in https://github.com/trvon/yams/pull/765
+* fix(daemon): pick the reranker from the embedding provider, and fix shutdown use-after-free by @trvon in https://github.com/trvon/yams/pull/767
+* fix(cli): give write-guard refusals their own hint and class by @trvon in https://github.com/trvon/yams/pull/768
+* fix(client): queue the socket close instead of waiting on an I/O thread by @trvon in https://github.com/trvon/yams/pull/769
+* Land #771 and #772 on experimental by @trvon in https://github.com/trvon/yams/pull/773
+* Merge main into experimental by @trvon in https://github.com/trvon/yams/pull/774
+* ci(tests): fix ccache stats, collect sanitizer miss data; bump zpdf by @trvon in https://github.com/trvon/yams/pull/775
+* fix(metadata,ipc): unblock portability_policy and stabilize macOS mux_writer test by @trvon in https://github.com/trvon/yams/pull/776
+* fix(mobile): harden PDF layout/text extraction and batch list_versions metadata by @trvon in https://github.com/trvon/yams/pull/777
+* ci(tests): drop sanitizer CCACHE_DEBUG and enable ccache on linux-arm64 and Windows by @trvon in https://github.com/trvon/yams/pull/782
+* Add sync invite tokens, runtime trust store, counter revocation, and reader role by @trvon in https://github.com/trvon/yams/pull/780
+* Add Hybrid PQNoise (PQKK), SealedBackend, MailboxHttpBackend, and memory_sync fetch cache by @trvon in https://github.com/trvon/yams/pull/779
+* Add capability-token HTTP MailboxServer with byte quotas and ETag/304 by @trvon in https://github.com/trvon/yams/pull/784
+* Add MailboxBridge and multi-writer causal delta relay by @trvon in https://github.com/trvon/yams/pull/781
+* feat(p2p): split standalone yams_p2p library with client-only mode by @trvon in https://github.com/trvon/yams/pull/785
+* feat(p2p): add multi-corpus ring router, per-ring policies, and fork-preserving portable series by @trvon in https://github.com/trvon/yams/pull/787
+* Add yams_mobile_sync_* C ABI for pairing, runtime trust, status, and sync trigger by @trvon in https://github.com/trvon/yams/pull/783
+* feat(mobile): bump Conan OpenSSL to 3.5.10 and add streaming file export ABI by @trvon in https://github.com/trvon/yams/pull/786
+* fix(memory_sync): guard non-UTF-8 strings in SyncInviteToken JSON serialization by @trvon in https://github.com/trvon/yams/pull/790
+* feat(cli): add yams p2p pair QR/URI, pause/resume, doctor --sync, and status sync summary by @trvon in https://github.com/trvon/yams/pull/788
+* feat(fuzz): add P2P invite/trust and ingestion fuzz harnesses, dicts, seeds, and campaign runner by @trvon in https://github.com/trvon/yams/pull/789
+* feat(p2p,mobile): wire P2pManager MultiCorpusRouter and live mobile sync via EmbeddedSyncClient and MailboxBridge by @trvon in https://github.com/trvon/yams/pull/793
+* fix(mobile): harden C ABI exception guards, eliminate g_temp_string UAF, and fix FFI seams by @trvon in https://github.com/trvon/yams/pull/794
+* fix(crypto): harden SHA256Hasher, PqNoise TransportState, ScopedCleanse, and WriterAuth by @trvon in https://github.com/trvon/yams/pull/795
+* fix(extraction): fix HTML entity O(N^2) DoS, signed-char UB, int overflow, and PluginProcess/JsonRpcClient seams by @trvon in https://github.com/trvon/yams/pull/796
+* fix(compression,detection): cap zstd decompression allocations, fix libmagic nullptr/races, and harden file detection by @trvon in https://github.com/trvon/yams/pull/797
+* fix(storage): harden URL/Filesystem/Mailbox/GC/ReferenceCounter seams and deduplicate atomic/sync helpers by @trvon in https://github.com/trvon/yams/pull/798
+* feat(cli): mint signed yams-invite-v1 tokens and extend QR capacity in yams p2p pair by @trvon in https://github.com/trvon/yams/pull/799
+* feat(formal): add TLA+ models for MailboxBridge, TrustRevocationRing, and StorageGcReplace by @trvon in https://github.com/trvon/yams/pull/801
+* chore(tests): skip unregistered diag/bench builds by default and split search_submodule by @trvon in https://github.com/trvon/yams/pull/802
+* feat(formal): add TLA+ models for GovernorShutdownDrain and MobileSyncPairing by @trvon in https://github.com/trvon/yams/pull/803
+* refactor(common,tests): deduplicate protected file/atomic replace/TempDirGuard, split daemon test bundles, and fix P2pManager::stop lost wakeup by @trvon in https://github.com/trvon/yams/pull/804
+* refactor(crypto,tests): consolidate Ed25519 helpers, deduplicate TempDirGuard, and align ReferenceCounter restore tests by @trvon in https://github.com/trvon/yams/pull/805
+* refactor: consolidate fsync, hex encoding, and test TempDirGuard helpers by @trvon in https://github.com/trvon/yams/pull/806
+* docs: update p2p pairing commands and trim stale governor notes by @trvon in https://github.com/trvon/yams/pull/808
+* perf(memory_sync): avoid duplicate payload copies in mailbox pull and p2p receive by @trvon in https://github.com/trvon/yams/pull/809
+* fix(fuzzing,metadata): fix FTS5 NEAR sanitization, handshake memcpy UB, and fuzz sqlite3 dep by @trvon in https://github.com/trvon/yams/pull/811
+* fix(common): include <fstream> in fs_utils.h for Windows readProtectedFile by @trvon in https://github.com/trvon/yams/pull/812
+* chore(build): default plugin-onnx option to false to match enable-onnx=disabled by @trvon in https://github.com/trvon/yams/pull/813
+* refactor(search): decompose searchInternal post-rerank telemetry and trace phases by @trvon in https://github.com/trvon/yams/pull/814
+* refactor(search): prune 15 dead/constant knobs from SearchEngineConfig and TunedParams by @trvon in https://github.com/trvon/yams/pull/815
+* feat(search): replace legacy SearchEngine with corpus-adaptive convex engine (-14k LOC) by @trvon in https://github.com/trvon/yams/pull/817
+* fix(p2p,mobile,cli): E2E mobile LAN sync materialization and pair --watch TUI by @trvon in https://github.com/trvon/yams/pull/818
+* refactor(daemon,formal): clean-room PostIngestQueue with dynamic ExtractionRouter and TLA+ specs by @trvon in https://github.com/trvon/yams/pull/819
+* fix(daemon,metadata): prevent SQLite WAL/SHM sidecar unlinking and merge series metadata on add by @trvon in https://github.com/trvon/yams/pull/820
+* refactor(metadata,ingest): clean-room CoalescedBatchLane, single-txn DocumentService store, canonical PathProtection, and SqliteWriteLane TLA+ by @trvon in https://github.com/trvon/yams/pull/821
+* refactor(metadata): zero-alloc prepareCached(string_view), DocumentCommitPipeline, and snapshot_ops extraction by @trvon in https://github.com/trvon/yams/pull/823
+* fix(p2p): validate untrusted JSON field types in delta and handshake control frames by @trvon in https://github.com/trvon/yams/pull/825
+* fix(daemon): preserve PostIngestQueue capacity, stage mask, and in-flight drain lease by @trvon in https://github.com/trvon/yams/pull/824
+* fix(ci,search,metadata): stabilize configuration policy, mobile build, v2 corpus stats tests, and extraction counter clamp by @trvon in https://github.com/trvon/yams/pull/826
+* refactor(search): remove 8.5k LOC of unreachable legacy search modules and dead tests by @trvon in https://github.com/trvon/yams/pull/827
+* refactor(daemon,formal): C++23 RepairTaskRegistry, PeriodicMaintenanceScheduler, and RepairPipeline TLA+ spec by @trvon in https://github.com/trvon/yams/pull/828
+* refactor(daemon,formal): C++23 EmbedStagePipeline, InferBatchTracker, micro-TU fold, and EmbeddingPipeline TLA+ spec by @trvon in https://github.com/trvon/yams/pull/829
+* build(deps): refresh core Conan packages (spdlog, sqlite3, zstd, json, cli11, curl, libarchive, catch2) by @trvon in https://github.com/trvon/yams/pull/833
+* build(deps): upgrade protobuf to 7.36.2 and link libprotobuf-lite by @trvon in https://github.com/trvon/yams/pull/834
+* refactor(ipc): clean-room proto_serializer decode dispatch and status/graph bindings (-775 LOC) by @trvon in https://github.com/trvon/yams/pull/835
+* refactor(ipc,formal): clean-room RequestHandler streaming/timeout/lease paths and IpcSessionLifecycle TLA+ spec (-394 prod LOC) by @trvon in https://github.com/trvon/yams/pull/836
+* fix(topology): validate JSON unsigned and float ranges in topology_codec by @trvon in https://github.com/trvon/yams/pull/830
+* refactor(daemon): unify semantic neighbor graph, AdaptiveBatchPolicy, and shutdown mutex safety in EmbeddingService by @trvon in https://github.com/trvon/yams/pull/831
+* refactor(daemon): unify SqliteMaintenanceHandle, RepairEvent emission, and fold repair_health_probe TU by @trvon in https://github.com/trvon/yams/pull/832
+* feat(p2p,mobile): add authenticated remote query RPC and selective publish_tags sync by @trvon in https://github.com/trvon/yams/pull/838
+* fix(p2p): require operator pins and fail-closed query tag scope by @trvon in https://github.com/trvon/yams/pull/839
+* fix(memory_sync): harden publish_tags configuration and selective sync by @trvon in https://github.com/trvon/yams/pull/840
+* fix(p2p): propagate query deadlines and bound remote fetch budgets by @trvon in https://github.com/trvon/yams/pull/841
+* fix(mobile): validate remote query options and harden offline saves by @trvon in https://github.com/trvon/yams/pull/842
+* fix(p2p,mobile): harden P2P lifecycle, query cancellation, tag matching, and mobile offline sync by @trvon in https://github.com/trvon/yams/pull/844
+* refactor(p2p,storage,mobile): remove unwired multi-corpus/mailbox stacks and allow sync-pinned queries by @trvon in https://github.com/trvon/yams/pull/845
+* fix(memory_sync): reject JSON floats and out-of-range ints in sync_trust by @trvon in https://github.com/trvon/yams/pull/847
+* feat(graph): add graph link and unlink daemon IPC by @trvon in https://github.com/trvon/yams/pull/848
+* fix(grep): let callers set the daemon's cross-file result window by @trvon in https://github.com/trvon/yams/pull/850
+* chore(deps): bump opencode-blackboard submodule to v2.0.0 by @trvon in https://github.com/trvon/yams/pull/849
+* fix(mcp): honor dry_run for update by hash and name by @trvon in https://github.com/trvon/yams/pull/852
+* fix(mcp): trim oversized responses instead of failing with -32603 by @trvon in https://github.com/trvon/yams/pull/853
+* fix(cli): fail nonzero to stderr on plugin command errors by @trvon in https://github.com/trvon/yams/pull/854
+* fix(config): preserve TOML formatting/types in set and unify validate by @trvon in https://github.com/trvon/yams/pull/855
+* fix(daemon): offload search execution off the IPC request executor by @trvon in https://github.com/trvon/yams/pull/856
+* fix(daemon): scale grep admission with workers and raise list admission wait by @trvon in https://github.com/trvon/yams/pull/857
+* fix(daemon): enforce write admission and batch cap on graph RPCs by @trvon in https://github.com/trvon/yams/pull/858
+* fix(daemon): gate full-corpus repair scans on ResourceGovernor and host pressure by @trvon in https://github.com/trvon/yams/pull/859
+* fix(mcp): lazily initialize local MCPServer services and harden restore safety by @trvon in https://github.com/trvon/yams/pull/860
+* fix(cli): honor --json on config/plugin commands and unify stderr error output by @trvon in https://github.com/trvon/yams/pull/861
+* fix(mcp,daemon,cli): harden MCPServer lifetime/restore safety, repair scan governance, and CLI hints by @trvon in https://github.com/trvon/yams/pull/865
+* feat(search,cli,daemon): land stacked PRs #866, #867, #869, #870, #871, #872 onto experimental by @trvon in https://github.com/trvon/yams/pull/873
+* fix(tests): land stranded PR #864 (unblock macOS/Windows CI in request handler IPC tests) by @trvon in https://github.com/trvon/yams/pull/874
+* fix(tests): resolve post-merge CI drift in policy allowlist, graph smoke stderr, and MCP resource isolation by @trvon in https://github.com/trvon/yams/pull/875
+* perf(cli,daemon): harden profiling infrastructure and cut CLI/daemon hot-path latency by @0xkite in https://github.com/trvon/yams/pull/876
+* perf(daemon,metadata): out-of-line DaemonClient, cache countDocuments, align FSM shards by @0xkite in https://github.com/trvon/yams/pull/877
+* perf(search,grep,storage): consolidate search_engine, quarantine json.hpp, and speed up grep/CAS reads by @0xkite in https://github.com/trvon/yams/pull/878
+* perf(search,kg,build): quarantine daemon headers, optimize query snippets, and batch KG relation lookups by @trvon in https://github.com/trvon/yams/pull/879
+* perf(build,cli): zero-warning Release build, hidden inline exports, single-pass CLI parse, and fast socket preflight by @trvon in https://github.com/trvon/yams/pull/881
+* perf(daemon,grep,client): close profiling gaps and scale single-daemon multi-agent capacity 4x by @trvon in https://github.com/trvon/yams/pull/882
+* perf(grep,metadata): match-jump LF scans and cache unfiltered grep candidates to pass 64-agent SLO by @trvon in https://github.com/trvon/yams/pull/883
+* perf(build,grep,mcp): slim services.hpp, split MCP tool registry, and vectorize NEON grep/snippet paths by @trvon in https://github.com/trvon/yams/pull/885
+* perf(build): slim yams_cli.h and ServiceManager.h and split dispatcher/client critical-path TUs by @trvon in https://github.com/trvon/yams/pull/886
+* perf(daemon,concurrency): add RTT-gradient adaptive foreground concurrency limiters by @trvon in https://github.com/trvon/yams/pull/887
+* perf(build): out-of-line CLI daemon helpers and prune ServiceManager headers by @trvon in https://github.com/trvon/yams/pull/888
+* perf(grep,metadata): optimize prune category, path compare, and path metadata lookup by @trvon in https://github.com/trvon/yams/pull/889
+* docs(agents): adopt YAMS CAS+TTL multi-agent coordination protocol by @trvon in https://github.com/trvon/yams/pull/890
+* perf(build): layer ccache for Conan native builds, extern-template DaemonClient::call, and split request_handler by @trvon in https://github.com/trvon/yams/pull/891
+* perf(search,metadata): cache KG relation summaries, batch search history, and scale read pool by @trvon in https://github.com/trvon/yams/pull/892
+* perf(build): split status_command render helpers and prune ServiceManager json/memory_sync includes by @trvon in https://github.com/trvon/yams/pull/893
+* perf(metadata,grep): omit empty path-CTE branches, coalesce count/grep refreshes, and streamline grep hot path by @trvon in https://github.com/trvon/yams/pull/894
+* perf(build): prune unused headers in doctor, RepairService, daemon_command, and metadata_repository by @trvon in https://github.com/trvon/yams/pull/895
+* perf(grep,list,store): shared-lock blob cache, fused list hydration, and fast-path store checks by @trvon in https://github.com/trvon/yams/pull/896
+* perf(build): prune MCP, request_handler, CLI, and public header umbrella includes by @trvon in https://github.com/trvon/yams/pull/897
+* perf(cache,store,search,grep): user-space blob RW lock, direct inline storeBytes, and cached FTS5 queries by @trvon in https://github.com/trvon/yams/pull/898
+* fix(ci,cli,metadata): fix LP64 MetadataValue cast, completion registration, and blob cache test by @trvon in https://github.com/trvon/yams/pull/899
+* chore: promote experimental to main (v0.26.0 candidate) by @trvon in https://github.com/trvon/yams/pull/900
+* fix(docker): upgrade Conan to 2.34.0 in Dockerfile for libcurl 8.24.0 by @trvon in https://github.com/trvon/yams/pull/901
+
+
+**Full Changelog**: https://github.com/trvon/yams/compare/v0.25.0...v0.26.0
+
 ## [0.25.0](https://github.com/trvon/yams/compare/v0.24.0...v0.25.0) (2026-12-04)
 
 ### Added
