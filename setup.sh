@@ -892,6 +892,25 @@ if [[ -n "${MESON_TOOLCHAIN_ARG}" ]]; then
 	MESON_ARGS+=("${MESON_TOOLCHAIN_ARG}" "${MESON_TOOLCHAIN_FILE}")
 fi
 
+# Conan's conan_meson_native.ini explicitly sets [binaries] c/cpp, which overrides
+# CC/CXX environment variables in Meson. Layer a tiny native file after Conan's so
+# ccache actually wraps native C/C++ compilations unless YAMS_SKIP_CCACHE=1.
+if [[ "${YAMS_SKIP_CCACHE:-}" != "1" && "${MESON_TOOLCHAIN_ARG}" == "--native-file" && -f "${MESON_TOOLCHAIN_FILE}" ]] && command -v ccache >/dev/null 2>&1; then
+	CCACHE_NATIVE_FILE="${BUILD_DIR}/ccache_native.ini"
+	CCACHE_BIN="$(command -v ccache)"
+	CONAN_C_BIN="$(awk -F= '/^[[:space:]]*c[[:space:]]*=/ { val=$2; gsub(/^[[:space:]]*[\x27"]|[\x27"][[:space:]]*$/, "", val); print val; exit }' "${MESON_TOOLCHAIN_FILE}")"
+	CONAN_CPP_BIN="$(awk -F= '/^[[:space:]]*cpp[[:space:]]*=/ { val=$2; gsub(/^[[:space:]]*[\x27"]|[\x27"][[:space:]]*$/, "", val); print val; exit }' "${MESON_TOOLCHAIN_FILE}")"
+	if [[ -n "${CONAN_C_BIN}" && -n "${CONAN_CPP_BIN}" && "${CONAN_C_BIN}" != *ccache* && "${CONAN_CPP_BIN}" != *ccache* && "${CONAN_C_BIN}" != "["* && "${CONAN_CPP_BIN}" != "["* ]]; then
+		cat >"${CCACHE_NATIVE_FILE}" <<EOF
+[binaries]
+c = ['${CCACHE_BIN}', '${CONAN_C_BIN}']
+cpp = ['${CCACHE_BIN}', '${CONAN_CPP_BIN}']
+EOF
+		MESON_EXTRA_NATIVE_FILES+=("${CCACHE_NATIVE_FILE}")
+		echo "--- Layered ccache native file: ${CCACHE_NATIVE_FILE} ---"
+	fi
+fi
+
 if [[ ${#MESON_EXTRA_NATIVE_FILES[@]} -gt 0 ]]; then
 	for extra_native_file in "${MESON_EXTRA_NATIVE_FILES[@]}"; do
 		MESON_ARGS+=("--native-file" "${extra_native_file}")

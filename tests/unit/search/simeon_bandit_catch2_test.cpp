@@ -11,6 +11,7 @@
 //   - Both exploration and exploitation phases
 //   - Bandit state serialization round-trip
 
+#include <nlohmann/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
