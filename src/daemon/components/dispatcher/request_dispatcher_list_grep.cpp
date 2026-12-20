@@ -432,7 +432,7 @@ boost::asio::awaitable<Response> RequestDispatcher::handleGrepRequest(const Grep
                 co_return yams::daemon::dispatch::makeErrorResponse(result.error().code,
                                                                     result.error().message);
             }
-            const auto& serviceResp = result.value();
+            auto& serviceResp = result.value();
             // Special handling: when pathsOnly is requested, the app-level GrepService
             // intentionally omits per-file match details and instead populates the shared
             // pathsOnly projection. Map those paths into lightweight GrepMatch entries so daemon
@@ -451,7 +451,7 @@ boost::asio::awaitable<Response> RequestDispatcher::handleGrepRequest(const Grep
                     response.filesWithout = std::move(serviceResp.filesWithout);
                 }
                 response.pathsOnly = std::move(serviceResp.pathsOnly);
-                for (const auto& path : serviceResp.pathsOnly) {
+                for (const auto& path : response.pathsOnly) {
                     GrepMatch dm;
                     dm.file = path;
                     dm.lineNumber = 0;

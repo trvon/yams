@@ -666,3 +666,54 @@ TEST_CASE("hasActivePathProtection and isPathImmutable latch across metadata wri
     CHECK(reopened.hasActivePathProtection("/prot/imm.txt").value());
     CHECK(reopened.isPathImmutable("/prot/imm.txt").value());
 }
+
+TEST_CASE("CAS overwrite and deleteDocument preserve historical and legacy path visibility",
+          "[metadata][cas][path_cte][catch2]") {
+    TrigramFixture f;
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+
+    auto makeDoc = [&](std::string path, std::string hash, std::chrono::sys_seconds ts) {
+        DocumentInfo d;
+        d.filePath = std::move(path);
+        d.fileName = std::filesystem::path(d.filePath).filename().string();
+        d.fileExtension = ".txt";
+        d.fileSize = 32;
+        d.sha256Hash = std::move(hash);
+        d.mimeType = "text/plain";
+        auto derived = computePathDerivedValues(d.filePath);
+        d.pathPrefix = derived.pathPrefix;
+        d.reversePath = derived.reversePath;
+        d.pathHash = derived.pathHash;
+        d.parentHash = derived.parentHash;
+        d.pathDepth = derived.pathDepth;
+        d.createdTime = d.modifiedTime = d.indexedTime = ts;
+        return d;
+    };
+
+    auto v1 = f.repo->insertDocumentWithMetadataCas(makeDoc("/board/active.txt", "hash_v1", now),
+                                                    {}, "none", nullptr, false,
+                                                    /*initializePathSeriesInTransaction=*/true);
+    REQUIRE(v1.has_value());
+
+    auto v2 = f.repo->insertDocumentWithMetadataCas(
+        makeDoc("/board/active.txt", "hash_v2", now + std::chrono::seconds(1)), {}, "hash_v1",
+        nullptr, false, /*initializePathSeriesInTransaction=*/true);
+    REQUIRE(v2.has_value());
+
+    DocumentQueryOptions allOpts;
+    allOpts.usePathLocations = true;
+    allOpts.currentPathsOnly = false;
+    allOpts.limit = 10;
+
+    DocumentQueryOptions curOpts = allOpts;
+    curOpts.currentPathsOnly = true;
+
+    CHECK(f.repo->countDocuments(curOpts).value() == 1);
+    CHECK(f.repo->countDocuments(allOpts).value() == 2);
+    CHECK(f.repo->queryDocumentsForListProjection(allOpts).value().size() == 2);
+
+    // Deleting v2 cascades document_path_heads; v1 must remain visible via legacy branch latch.
+    REQUIRE(f.repo->deleteDocument(v2.value()).has_value());
+    CHECK(f.repo->countDocuments(curOpts).value() == 1);
+    CHECK(f.repo->queryDocumentsForListProjection(curOpts).value().size() == 1);
+}

@@ -432,8 +432,10 @@ MetadataRepository::searchFullText(const std::string& query, int limit, int offs
                                 spdlog::debug("Search matched >{} results, using approximate count",
                                               kMaxCountLimit);
                             }
+                        } else {
+                            out.totalCount = static_cast<int64_t>(resultSize);
                         }
-                    } else if (countStmtPtr == nullptr) {
+                    } else {
                         out.totalCount = static_cast<int64_t>(resultSize);
                         spdlog::debug("Count query failed, using result size as count");
                     }

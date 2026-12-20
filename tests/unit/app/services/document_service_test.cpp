@@ -3197,6 +3197,23 @@ TEST_CASE("Inline DocumentService::store uses storeBytes, warms VerifiedBlobCach
 
     // Inline store must warm VerifiedBlobCache after metadata commit succeeds.
     CHECK(blobCache->stats().entryCount == 1);
+    CHECK(stored.value().bytesDeduped == 0);
+
+    // Duplicate inline payload at a second path must deduplicate cleanly (bytesDeduped == size).
+    StoreDocumentRequest dupReq;
+    dupReq.name = "inline_fast/hello_dup.txt";
+    dupReq.content = storeReq.content;
+    auto dupStored = svc->store(dupReq);
+    REQUIRE(dupStored.has_value());
+    CHECK(dupStored.value().hash == stored.value().hash);
+    CHECK(dupStored.value().bytesDeduped == storeReq.content.size());
+
+    // Delete the duplicate alias first so the final delete removes the blob and evicts cache.
+    DeleteByNameRequest delDup;
+    delDup.name = "inline_fast/hello_dup.txt";
+    delDup.exactPathOnly = true;
+    delDup.force = true;
+    REQUIRE(svc->deleteByName(delDup).has_value());
 
     // Uncompressed retrieve() must hit VerifiedBlobCache cleanly with exact bytes.
     RetrieveDocumentRequest getReq;
@@ -3209,13 +3226,14 @@ TEST_CASE("Inline DocumentService::store uses storeBytes, warms VerifiedBlobCach
     CHECK(*got.value().document->content == storeReq.content);
     CHECK(blobCache->stats().hits >= 1);
 
-    // Deleting the document must cause retrieve() to report NotFound even if hash stays cached.
+    // Deleting the final document must evict VerifiedBlobCache and report NotFound on retrieve().
     DeleteByNameRequest delReq;
     delReq.name = "inline_fast/hello.txt";
     delReq.exactPathOnly = true;
     delReq.force = true;
     auto delRes = svc->deleteByName(delReq);
     REQUIRE(delRes.has_value());
+    CHECK_FALSE(blobCache->getEntry(stored.value().hash).has_value());
 
     auto gotAfterDelete = svc->retrieve(getReq);
     if (gotAfterDelete.has_value()) {

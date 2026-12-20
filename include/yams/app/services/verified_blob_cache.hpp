@@ -3,11 +3,13 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <list>
 #include <memory>
 #include <optional>
@@ -232,7 +234,7 @@ private:
                 if ((prev & kWriterBit) == 0u) {
                     return;
                 }
-                state_.fetch_sub(1u, std::memory_order_relaxed);
+                state_.fetch_sub(1u, std::memory_order_release);
                 backoff(spins);
             }
         }
@@ -241,7 +243,13 @@ private:
 
         void lockExclusive() noexcept {
             unsigned spins = 0;
-            while ((state_.fetch_or(kWriterBit, std::memory_order_acquire) & kWriterBit) != 0u) {
+            for (;;) {
+                while ((state_.load(std::memory_order_relaxed) & kWriterBit) != 0u) {
+                    backoff(spins);
+                }
+                if ((state_.fetch_or(kWriterBit, std::memory_order_acquire) & kWriterBit) == 0u) {
+                    break;
+                }
                 backoff(spins);
             }
             spins = 0;

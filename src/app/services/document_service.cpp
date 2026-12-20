@@ -1413,6 +1413,9 @@ private:
                              target.name, storeResult.error().message);
             } else if (storeResult.value()) {
                 r.contentRemoved = true;
+                if (ctx_.verifiedBlobCache) {
+                    ctx_.verifiedBlobCache->erase(target.hash);
+                }
             } else {
                 spdlog::debug("Content absent for {}; cleaning metadata/KG", target.name);
             }
@@ -1446,6 +1449,9 @@ private:
             r.error = "Document not found in store";
             resp.errors.push_back(r);
             return;
+        }
+        if (ctx_.verifiedBlobCache) {
+            ctx_.verifiedBlobCache->erase(target.hash);
         }
 
         r.contentRemoved = true;
@@ -3880,10 +3886,11 @@ public:
             hydrateOpts.tagsOnly = req.showTags && !req.showMetadata;
             hydrateOpts.includeSnippets = wantsSnippets;
             if (wantsSnippets) {
+                const int clampedReqLen = std::max(0, req.snippetLength);
                 const int scaledSnippetLength =
-                    req.snippetLength > (std::numeric_limits<int>::max() / 8)
+                    clampedReqLen > (std::numeric_limits<int>::max() / 8)
                         ? std::numeric_limits<int>::max()
-                        : (req.snippetLength * 8);
+                        : (clampedReqLen * 8);
                 hydrateOpts.previewMaxChars = std::clamp(scaledSnippetLength, 256, 8192);
             }
             auto batchRes = ctx_.metadataRepo->hydrateListDocumentsBatch(pageKeys, hydrateOpts);

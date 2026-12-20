@@ -488,8 +488,10 @@ public:
         // --- Candidate Document Discovery ---
         std::vector<metadata::GrepCandidateProjection> docs;
         std::unordered_set<std::string> seenPaths;
-        const bool pathHeadsGuaranteedUnique = ctx_.metadataRepo->supportsDocumentPaths() &&
-                                               !ctx_.metadataRepo->hasLegacyPathlessDocs();
+        const auto canSkipSeenPathsAfterQuery = [&]() noexcept {
+            return ctx_.metadataRepo->supportsDocumentPaths() &&
+                   !ctx_.metadataRepo->hasLegacyPathlessDocs();
+        };
 
         auto addDocs = [&](std::vector<metadata::GrepCandidateProjection> newDocs,
                            bool preDeduplicated = false) {
@@ -621,6 +623,7 @@ public:
                               "uncovered -> short-circuit empty");
                 return true;
             }
+            const bool singleChunkCandidates = candidateIds.size() <= 300;
             metadata::DocumentQueryOptions opts;
             opts.usePathLocations = true;
             opts.currentPathsOnly = true;
@@ -632,7 +635,8 @@ public:
             if (!candidatesRes) {
                 return false;
             }
-            addDocs(std::move(candidatesRes.value()), pathHeadsGuaranteedUnique);
+            addDocs(std::move(candidatesRes.value()),
+                    singleChunkCandidates && canSkipSeenPathsAfterQuery());
             trigramPreFiltered = true;
             spdlog::debug("[GrepService] Trigram-first candidate discovery: {} hits + {} uncovered "
                           "-> {} candidate docs",
@@ -731,7 +735,7 @@ public:
                         },
                         4, std::chrono::milliseconds(25), &metadataTelemetry);
                     if (allDocsRes) {
-                        addDocs(std::move(allDocsRes.value()), pathHeadsGuaranteedUnique);
+                        addDocs(std::move(allDocsRes.value()), canSkipSeenPathsAfterQuery());
                     }
                 }
             } else if (!req.includePatterns.empty()) {
@@ -755,7 +759,7 @@ public:
                     },
                     4, std::chrono::milliseconds(25), &metadataTelemetry);
                 if (allDocsRes) {
-                    addDocs(std::move(allDocsRes.value()), pathHeadsGuaranteedUnique);
+                    addDocs(std::move(allDocsRes.value()), canSkipSeenPathsAfterQuery());
                 }
             }
         }

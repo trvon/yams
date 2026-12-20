@@ -1309,6 +1309,12 @@ Result<int64_t> MetadataRepository::insertDocumentWithMetadataCas(
                     /*skipLegacyVersionLookup=*/!docIsCanonical, hasExpiresAt_));
             }
 
+            const bool advancedExistingPathHead =
+                (hadPathHeadRow && knownHead.documentId != docId) ||
+                (liveDocId.has_value() && *liveDocId != docId);
+            if (advancedExistingPathHead) {
+                hasHistoricalPathVersions_.store(true, std::memory_order_release);
+            }
             if (enforcePathProtection) {
                 hasActivePathProtections_.store(true, std::memory_order_release);
             }
@@ -1709,6 +1715,12 @@ Result<void> MetadataRepository::replaceDocumentAndMetadata(
         return result.error();
     }
 
+    hasLegacyPathlessDocs_.store(true, std::memory_order_release);
+    hasHistoricalPathVersions_.store(true, std::memory_order_release);
+    for (const auto& [key, value] : metadata) {
+        (void)value;
+        noteMetadataKeyWritten(key);
+    }
     invalidatePathCache({priorFilePath, info.filePath});
     signalCorpusStatsStale();
     bumpChangeSequence(1);
@@ -2173,6 +2185,9 @@ void MetadataRepository::notifyDocumentDeleted(const ExternalDocumentDeleteSnaps
         invalidatePathCache(stalePaths);
     }
 
+    // Deleting a document cascades to document_path_heads via ON DELETE CASCADE, which can
+    // expose an older document row at the same path without a path-head entry.
+    hasLegacyPathlessDocs_.store(true, std::memory_order_release);
     invalidateQueryCache();
     bumpChangeSequence(1);
     signalCorpusStatsStale();
@@ -2291,7 +2306,9 @@ Result<void> MetadataRepository::deleteDocument(int64_t id) {
         invalidatePathCache(deleteResult.removedFilePath);
     }
 
-    // Signal enumeration & FTS query cache invalidation (document deletion cascades to metadata)
+    // Signal enumeration & FTS query cache invalidation (document deletion cascades to metadata
+    // and document_path_heads, which can expose older rows without a path-head entry).
+    hasLegacyPathlessDocs_.store(true, std::memory_order_release);
     invalidateQueryCache();
     bumpChangeSequence(1);
     return Result<void>();
@@ -2473,6 +2490,9 @@ Result<size_t> MetadataRepository::deleteDocumentsBatch(const std::vector<int64_
         applyMetadataTagDelta(cachedTagCount_, cachedDocsWithTags_, cachedDocumentCount_,
                               batchResult.metadataTagDelta);
 
+        if (batchResult.deletedCount > 0) {
+            hasLegacyPathlessDocs_.store(true, std::memory_order_release);
+        }
         invalidatePathCache(batchResult.removedFilePaths);
         invalidateQueryCache();
 

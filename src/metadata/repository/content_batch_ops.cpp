@@ -1068,17 +1068,33 @@ Result<MetadataRepository::ListHydrationBatch> MetadataRepository::hydrateListDo
                     "WHERE document_id = ? "
                     "AND key NOT GLOB 'snapshot_id:*' "
                     "AND key NOT GLOB 'snapshot_time:*'";
-                if (auto metaStmtRes = db.prepareCached(kFallbackMetaSql); metaStmtRes) {
+                static constexpr const char* kFallbackMetaUnhintedSql =
+                    "SELECT key, value, value_type FROM metadata "
+                    "WHERE document_id = ? "
+                    "AND key NOT GLOB 'snapshot_id:*' "
+                    "AND key NOT GLOB 'snapshot_time:*'";
+                auto metaStmtRes = db.prepareCached(kFallbackMetaSql);
+                if (!metaStmtRes) {
+                    metaStmtRes = db.prepareCached(kFallbackMetaUnhintedSql);
+                }
+                if (!metaStmtRes) {
+                    out.pathMetadataFailed = true;
+                } else {
                     auto& metaStmt = *metaStmtRes.value();
                     for (int64_t docId : missingDocIds) {
                         if (!metaStmt.reset() || !metaStmt.clearBindings() ||
                             !metaStmt.bind(1, docId)) {
-                            continue;
+                            out.pathMetadataFailed = true;
+                            break;
                         }
                         auto& docMap = out.fallbackMetadata[docId];
                         while (true) {
                             auto stepRes = metaStmt.step();
-                            if (!stepRes || !stepRes.value()) {
+                            if (!stepRes) {
+                                out.pathMetadataFailed = true;
+                                break;
+                            }
+                            if (!stepRes.value()) {
                                 break;
                             }
                             std::string key = metaStmt.getString(0);
