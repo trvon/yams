@@ -1,44 +1,21 @@
 #include <boost/asio/awaitable.hpp>
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/detached.hpp>
-#include <yams/app/services/services.hpp>
 #include <yams/cli/command.h>
 #include <yams/cli/daemon_helpers.h>
-#include <yams/cli/doctor_checks.h>
 #include <yams/cli/p2p_pair_ux.h>
-#include <yams/cli/plugin_util.h>
 #include <yams/cli/recommendation_util.h>
 #include <yams/cli/result_helpers.h>
 #include <yams/cli/tune_runner.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/vector_db_util.h>
 #include <yams/cli/yams_cli.h>
-#include <yams/common/fs_utils.h>
 #include <yams/config/config_helpers.h>
-#include <yams/core/magic_numbers.hpp>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/client/process_discovery.h>
 #include <yams/daemon/components/ConfigResolver.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
-#include <yams/daemon/resource/abi_plugin_loader.h>
-#include <yams/daemon/resource/model_provider.h>
-#include <yams/extraction/extraction_util.h>
-#include <yams/metadata/knowledge_graph_store.h>
-#include <yams/metadata/metadata_repository.h>
-#include <yams/metadata/query_helpers.h>
-#include <yams/repair/embedding_repair_util.h>
-#include <yams/search/benchmark_history_store.h>
-#include <yams/search/internal_benchmark.h>
-#include <yams/search/relevance_label_store.h>
-#include <yams/search/search_engine.h>
-#include <yams/search/search_tuner.h>
-#include <yams/storage/storage_runtime_resolver.h>
 #include <yams/vector/embedding_generator.h>
 #include <yams/vector/simeon_embedding_backend.h>
-#include <yams/vector/sqlite_vec_backend.h>
-#include <yams/vector/vector_database.h>
 #include <yams/vector/vector_schema_repair.h>
-#include <yams/vector/vector_utils.h>
 
 #include <yams/cli/doctor/benchmark.h>
 #include <yams/cli/doctor/checks/daemon_check.h>
@@ -52,82 +29,31 @@
 #include <yams/cli/doctor/checks/storage_blob_check.h>
 #include <yams/cli/doctor/checks/vec0_check.h>
 #include <yams/cli/doctor/doctor_context.h>
-#include <yams/cli/doctor/plugin_trust.h>
 #include <yams/cli/doctor/prune.h>
 #include <yams/cli/doctor/rendering/display.h>
 #include <yams/cli/doctor/rendering/render.h>
 #include <yams/cli/doctor/repairs/db_repair.h>
 #include <yams/cli/doctor/repairs/dedupe.h>
-#include <yams/cli/doctor/repairs/dedupe_helpers.h>
 #include <yams/cli/doctor/repairs/vector_fix.h>
 
-#include "yams/cli/prompt_util.h"
-#include <sqlite3.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+#include <yams/cli/prompt_util.h>
 
-extern "C" int sqlite3_vec_init(sqlite3* db, char** pzErrMsg, const sqlite3_api_routines* pApi);
 #include <charconv>
-#include <cstdlib>
-#include <fstream>
-#include <limits>
-#ifdef _WIN32
-#include <windows.h>
-#define RTLD_LAZY 0
-#define RTLD_LOCAL 0
-
-static void* dlopen(const char* filename, int flags) {
-    return LoadLibraryA(filename);
-}
-
-static void* dlopen(const wchar_t* filename, int flags) {
-    return LoadLibraryW(filename);
-}
-
-static void* dlsym(void* handle, const char* symbol) {
-    return (void*)GetProcAddress((HMODULE)handle, symbol);
-}
-
-static int dlclose(void* handle) {
-    return FreeLibrary((HMODULE)handle) ? 0 : -1;
-}
-
-static const char* dlerror() {
-    static char buf[128];
-    FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, GetLastError(),
-                   MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), buf, sizeof(buf), NULL);
-    return buf;
-}
-
-#else
-#include <dlfcn.h>
-#include <unistd.h>
-#endif
 #include <filesystem>
-#include <future>
-#include <iomanip>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <optional>
-#include <regex>
-#include <set>
 #include <sstream>
-#include <stdexcept>
 #include <string>
-#include <string_view>
-#include <thread>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 #include <CLI/CLI.hpp>
-#include <yams/plugins/model_provider_v1.h>
 
 namespace yams::cli {
 
 namespace {
-
-using SemanticDedupeMatch = doctor::SemanticDedupeMatch;
-using SemanticDedupeGroupPlan = doctor::SemanticDedupeGroupPlan;
-using SemanticDedupeAnalysis = doctor::SemanticDedupeAnalysis;
 
 // `cosineSimilarity`, `normalizeTextForTokens`, `tokenSet`, and
 // `jaccardOverlap` were copy-pasted into
@@ -379,49 +305,11 @@ private:
         }
     }
 
-    Result<void> initVecModule(yams::vector::SqliteVecBackend& be, int timeout_ms) {
-        auto vecOpt = runWithSpinner(
-            "Initializing sqlite-vec", [&]() { return be.ensureVecLoaded(); }, timeout_ms);
-        if (!vecOpt)
-            return Error{ErrorCode::Timeout, "vec init timeout"};
-        return *vecOpt;
-    }
-
     static void writeVectorSentinel(const std::filesystem::path& dataDir, size_t dim) {
         vecutil::writeVectorSentinel(dataDir, dim);
     }
 
     using R2KeychainStatus = doctor::R2ConfigStatus;
-
-    // Run a blocking function with a console spinner and timeout.
-    // Returns optional result; nullopt indicates timeout.
-    std::optional<Result<void>> runWithSpinner(const std::string& label,
-                                               const std::function<Result<void>()>& fn,
-                                               int timeout_ms) {
-        using namespace std::chrono;
-        if (!yams::cli::ui::stdout_is_tty()) {
-            auto r = fn();
-            return r;
-        }
-        auto fut = std::async(std::launch::async, fn);
-        auto start = steady_clock::now();
-        const char frames[] = {'|', '/', '-', '\\'};
-        size_t idx = 0;
-        while (true) {
-            if (fut.wait_for(0ms) == std::future_status::ready) {
-                auto r = fut.get();
-                std::cout << "\r" << label << " ... done    \n";
-                return r;
-            }
-            auto now = steady_clock::now();
-            if (duration_cast<milliseconds>(now - start).count() >= timeout_ms) {
-                std::cout << "\r" << label << " ... timeout after " << timeout_ms << " ms    \n";
-                return std::nullopt;
-            }
-            std::cout << "\r" << label << " " << frames[idx++ % 4] << std::flush;
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-    }
 
     void runRepair() {
         if (fixAll_) {
@@ -533,15 +421,6 @@ private:
                                    std::optional<yams::daemon::GetStatsResponse>& cachedStats) {
         (void)cachedStatus;
         (void)cachedStats;
-    }
-
-    static bool isTrustedPath(const std::filesystem::path& p,
-                              const std::set<std::filesystem::path>& roots) {
-        return doctor::PluginTrust::isTrustedPath(p, roots);
-    }
-
-    static std::optional<std::filesystem::path> resolveByName(const std::string& name) {
-        return doctor::PluginTrust::resolveByName(name);
     }
 
     // Perform local dlopen + symbol/iface probes

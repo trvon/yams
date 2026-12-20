@@ -13,50 +13,42 @@
 #include <yams/metadata/document_metadata.h>
 #include <yams/metadata/knowledge_graph_store.h>
 
-#include <yams/compat/thread_stop_compat.h>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/framed_payload.h>
 #include <yams/config/config_helpers.h>
 #include <yams/daemon/components/GraphComponent.h>
 #include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/ResourceGovernor.h>
-#include <yams/daemon/components/ServiceManager.h>
-#include <yams/daemon/components/sqlite_vacuum.h>
 #include <yams/daemon/components/StateComponent.h>
 #include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/components/TuningManager.h>
 #include <yams/daemon/components/TuningSnapshot.h>
 #include <yams/daemon/components/VectorIndexCoordinator.h>
 #include <yams/daemon/metric_keys.h>
+#include <yams/daemon/resource/model_provider.h>
 #include <yams/detection/file_type_detector.h>
 #include <yams/extraction/content_extractor.h>
 #include <yams/extraction/extraction_util.h>
 #include <yams/metadata/metadata_repository.h>
-#include <yams/metadata/path_tree_repair.h>
 #include <yams/metadata/query_helpers.h>
 #include <yams/repair/embedding_repair_util.h>
 #include <yams/storage/block_reference_repair.h>
-#include <yams/vector/sqlite_vec_backend.h>
 #include <yams/vector/vector_database.h>
-
-#include <yams/core/repair_fsm.h>
-#include <yams/daemon/components/ConfigResolver.h>
 
 #include <spdlog/spdlog.h>
 #include <yams/profiling.h>
 
-#include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/thread_pool.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/use_future.hpp>
 
 #include <sqlite3.h>
 #include <algorithm>
 #include <cctype>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -428,35 +420,6 @@ queueWithBackoff(std::shared_ptr<SpscQueue<JobT>> queue, JobT&& job,
 // ============================================================================
 // Construction / Destruction / Lifecycle
 // ============================================================================
-
-RepairServiceContext makeRepairServiceContext(ServiceManager* services) {
-    RepairServiceContext ctx;
-    if (!services)
-        return ctx;
-    ctx.getMetadataRepo = [services] { return services->getMetadataRepo(); };
-    ctx.getContentStore = [services] { return services->getContentStore(); };
-    ctx.getVectorDatabase = [services] { return services->getVectorDatabase(); };
-    ctx.getKgStore = [services] { return services->getKgStore(); };
-    ctx.getGraphComponent = [services] { return services->getGraphComponent(); };
-    ctx.getPostIngestQueue = [services] { return services->getPostIngestQueue(); };
-    ctx.getModelProvider = [services] { return services->getModelProvider(); };
-    ctx.getEmbeddingQueuedJobs = [services] { return services->getEmbeddingQueuedJobs(); };
-    ctx.getEmbeddingInFlightJobs = [services] { return services->getEmbeddingInFlightJobs(); };
-    ctx.getContentExtractors = [services] { return services->getContentExtractors(); };
-    ctx.resolvePreferredModel = [services] { return services->resolvePreferredModel(); };
-    ctx.getEmbeddingModelName = [services] { return services->getEmbeddingModelName(); };
-    ctx.rebuildTopologyArtifacts = [services](const std::string& reason, bool dryRun,
-                                              const std::vector<std::string>& hashes) {
-        return services->rebuildTopologyArtifacts(reason, dryRun, hashes);
-    };
-    ctx.rebuildSemanticNeighborGraph = [services](const std::string& reason,
-                                                  const std::string& modelName) {
-        return services->rebuildSemanticNeighborGraph(reason, modelName);
-    };
-    ctx.vectorIndexCoordinator = services->getVectorIndexCoordinator().get();
-    ctx.getWriteCoordinator = [services] { return services->getWriteCoordinator(); };
-    return ctx;
-}
 
 RepairService::RepairService(ServiceManager* services, StateComponent* state,
                              std::function<size_t()> activeConnFn, Config cfg)

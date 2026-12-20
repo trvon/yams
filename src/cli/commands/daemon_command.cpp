@@ -1,18 +1,11 @@
 // pi-lens-ignore: fatal error
 #include <nlohmann/json.hpp>
 #include <boost/asio/awaitable.hpp>
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/detached.hpp>
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/use_future.hpp>
 #include <yams/cli/command.h>
 #include <yams/cli/daemon_helpers.h>
 #include <yams/cli/daemon_status_render.h>
 #include <yams/cli/error_hints.h>
 #include <yams/cli/p2p_pair_ux.h>
-#include <yams/cli/pipeline_stage_render.h>
-#include <yams/cli/result_helpers.h>
-#include <yams/cli/status_metrics.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
 #include <yams/common/fs_utils.h>
@@ -22,7 +15,6 @@
 #include <yams/daemon/client/process_discovery.h>
 #include <yams/daemon/client/systemd_user_unit.h>
 #include <yams/daemon/ipc/socket_utils.h>
-#include <yams/daemon/metric_keys.h>
 #include <yams/daemon/shutdown_budget.h>
 #include <yams/version.hpp>
 
@@ -36,11 +28,8 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
-#include <deque>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>

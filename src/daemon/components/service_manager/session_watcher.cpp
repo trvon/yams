@@ -1,3 +1,4 @@
+#include <yams/daemon/components/RepairService.h>
 #include <yams/daemon/components/ServiceManager.h>
 
 #include <algorithm>
@@ -155,6 +156,35 @@ ServiceManager::co_runSessionWatcher(const yams::compat::stop_token& token) {
         sessionWatcherTimer_.reset();
     }
     co_return;
+}
+
+RepairServiceContext makeRepairServiceContext(ServiceManager* services) {
+    RepairServiceContext ctx;
+    if (!services)
+        return ctx;
+    ctx.getMetadataRepo = [services] { return services->getMetadataRepo(); };
+    ctx.getContentStore = [services] { return services->getContentStore(); };
+    ctx.getVectorDatabase = [services] { return services->getVectorDatabase(); };
+    ctx.getKgStore = [services] { return services->getKgStore(); };
+    ctx.getGraphComponent = [services] { return services->getGraphComponent(); };
+    ctx.getPostIngestQueue = [services] { return services->getPostIngestQueue(); };
+    ctx.getModelProvider = [services] { return services->getModelProvider(); };
+    ctx.getEmbeddingQueuedJobs = [services] { return services->getEmbeddingQueuedJobs(); };
+    ctx.getEmbeddingInFlightJobs = [services] { return services->getEmbeddingInFlightJobs(); };
+    ctx.getContentExtractors = [services] { return services->getContentExtractors(); };
+    ctx.resolvePreferredModel = [services] { return services->resolvePreferredModel(); };
+    ctx.getEmbeddingModelName = [services] { return services->getEmbeddingModelName(); };
+    ctx.rebuildTopologyArtifacts = [services](const std::string& reason, bool dryRun,
+                                              const std::vector<std::string>& hashes) {
+        return services->rebuildTopologyArtifacts(reason, dryRun, hashes);
+    };
+    ctx.rebuildSemanticNeighborGraph = [services](const std::string& reason,
+                                                  const std::string& modelName) {
+        return services->rebuildSemanticNeighborGraph(reason, modelName);
+    };
+    ctx.vectorIndexCoordinator = services->getVectorIndexCoordinator().get();
+    ctx.getWriteCoordinator = [services] { return services->getWriteCoordinator(); };
+    return ctx;
 }
 
 } // namespace yams::daemon
