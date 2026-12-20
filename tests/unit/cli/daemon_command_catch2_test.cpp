@@ -481,6 +481,7 @@ TEST_CASE("DaemonCommand - implicit status injection preserves flags and global 
     CHECK(output.find("YAMS daemon is ") != std::string::npos);
 }
 
+#if !defined(_WIN32)
 TEST_CASE("DaemonCommand - doctor exits non-zero when socket path exceeds sun_path limit",
           "[cli][daemon][catch2]") {
     CliTestHelper helper;
@@ -492,6 +493,7 @@ TEST_CASE("DaemonCommand - doctor exits non-zero when socket path exceeds sun_pa
     CHECK(rc == 1);
     CHECK(output.find("Socket path too long") != std::string::npos);
 }
+#endif
 
 #if !defined(__linux__)
 TEST_CASE("DaemonCommand - install fails fast on non-Linux platforms", "[cli][daemon][catch2]") {

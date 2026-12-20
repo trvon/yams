@@ -340,7 +340,10 @@ void PostIngestQueue::signalWake(Stage stage) {
         return;
     }
     try {
-        boost::asio::post(timer->get_executor(), [timer = std::move(timer)]() {
+        // Capture executor before moving `timer` into the lambda (MSVC evaluates arguments
+        // right-to-left, which would dereference a moved-from shared_ptr).
+        auto exec = timer->get_executor();
+        boost::asio::post(exec, [timer = std::move(timer)]() {
             try {
                 timer->cancel();
             } catch (...) {
@@ -361,7 +364,8 @@ void PostIngestQueue::signalAllWakes() {
             continue;
         }
         try {
-            boost::asio::post(timer->get_executor(), [timer = std::move(timer)]() {
+            auto exec = timer->get_executor();
+            boost::asio::post(exec, [timer = std::move(timer)]() {
                 try {
                     timer->cancel();
                 } catch (...) {

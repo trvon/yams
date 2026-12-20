@@ -1210,13 +1210,11 @@ TEST_CASE("FilesystemBackend - Concurrency", "[storage][backend][filesystem][con
         std::vector<std::thread> readers;
         for (int r = 0; r < 4; ++r) {
             readers.emplace_back([&]() {
-                while (running || writeSuccess < 50) {
+                while (running.load(std::memory_order_acquire)) {
                     auto result = backend->retrieve("concurrent_rw");
                     if (result) {
                         ++readSuccess;
                     }
-                    if (writeSuccess >= 50)
-                        break;
                 }
             });
         }

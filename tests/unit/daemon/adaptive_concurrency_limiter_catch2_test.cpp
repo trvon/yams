@@ -127,13 +127,15 @@ TEST_CASE("AdaptiveConcurrencyLimiter is thread-safe under concurrent readers an
     std::vector<std::thread> threads;
     threads.reserve(kThreads);
     std::atomic<int> done{0};
+    std::atomic<int> outOfRange{0};
 
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&, t]() {
             for (int i = 0; i < kIters; ++i) {
                 const uint32_t lim = limiter.effectiveLimit(24);
-                REQUIRE(lim >= 2);
-                REQUIRE(lim <= 24);
+                if (lim < 2 || lim > 24) {
+                    outOfRange.fetch_add(1, std::memory_order_relaxed);
+                }
                 const uint64_t rttUs = ((t + i) % 11 == 0) ? 18000 : 2000;
                 limiter.recordSample(rttUs, lim, 24, (i % 53) == 0);
             }
@@ -144,6 +146,7 @@ TEST_CASE("AdaptiveConcurrencyLimiter is thread-safe under concurrent readers an
         th.join();
     }
 
+    REQUIRE(outOfRange.load(std::memory_order_acquire) == 0);
     REQUIRE(done.load(std::memory_order_acquire) == kThreads);
     const auto snap = limiter.snapshot();
     CHECK(snap.samples == static_cast<std::uint64_t>(kThreads * kIters));

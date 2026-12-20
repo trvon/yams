@@ -348,6 +348,32 @@ namespace detail {
 
 } // namespace detail
 
+#ifdef _WIN32
+namespace detail {
+[[nodiscard]] inline bool moveFileReplaceWithRetryWin32(const wchar_t* src, const wchar_t* dst,
+                                                        DWORD& lastError) noexcept {
+    constexpr int kMaxRetries = 16;
+    DWORD backoffMs = 1;
+    for (int attempt = 0; attempt <= kMaxRetries; ++attempt) {
+        if (::MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            lastError = ERROR_SUCCESS;
+            return true;
+        }
+        lastError = ::GetLastError();
+        if (lastError != ERROR_ACCESS_DENIED && lastError != ERROR_SHARING_VIOLATION &&
+            lastError != ERROR_LOCK_VIOLATION) {
+            return false;
+        }
+        if (attempt < kMaxRetries) {
+            ::Sleep(backoffMs);
+            backoffMs = (backoffMs < 5) ? (backoffMs * 2) : 5;
+        }
+    }
+    return false;
+}
+} // namespace detail
+#endif
+
 /**
  * Atomically write `bytes` to `destPath` using a sibling temporary file and atomic rename.
  *
@@ -470,10 +496,10 @@ namespace detail {
     }
 
     const std::wstring destW = toWin32LongPath(destPath);
-    if (!MoveFileExW(tempGuard.path.c_str(), destW.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    lastErr = ERROR_SUCCESS;
+    if (!detail::moveFileReplaceWithRetryWin32(tempGuard.path.c_str(), destW.c_str(), lastErr)) {
         return Error{ErrorCode::IOError,
-                     "MoveFileExW failed (err=" + std::to_string(GetLastError()) + ")"};
+                     "MoveFileExW failed (err=" + std::to_string(lastErr) + ")"};
     }
     tempGuard.release();
     return {};
@@ -702,11 +728,12 @@ namespace detail {
 [[nodiscard]] inline Result<void> atomicReplaceFile(const std::filesystem::path& srcPath,
                                                     const std::filesystem::path& destPath) {
 #ifdef _WIN32
-    if (!::MoveFileExW(srcPath.wstring().c_str(), destPath.wstring().c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        return Error{ErrorCode::IOError,
-                     "MoveFileExW() failed (win32 error " +
-                         std::to_string(static_cast<unsigned long>(::GetLastError())) + ")"};
+    DWORD lastErr = ERROR_SUCCESS;
+    if (!detail::moveFileReplaceWithRetryWin32(srcPath.wstring().c_str(),
+                                               destPath.wstring().c_str(), lastErr)) {
+        return Error{ErrorCode::IOError, "MoveFileExW() failed (win32 error " +
+                                             std::to_string(static_cast<unsigned long>(lastErr)) +
+                                             ")"};
     }
     return {};
 #else
