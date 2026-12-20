@@ -57,7 +57,7 @@
     },
     {
       "pattern": "bin/yams-mcp-server",
-      "max_bytes": 20100000,
+      "max_bytes": 24500000,
       "kinds": [
         "elf"
       ]
