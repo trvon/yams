@@ -56,7 +56,7 @@ RUN set -eux; \
 
 RUN python3 -m venv /opt/venv \
   && /opt/venv/bin/pip install --upgrade pip \
-  && /opt/venv/bin/pip install "conan==2.5.*" "meson==1.4.*" "ninja==1.11.*"
+  && /opt/venv/bin/pip install "conan==2.34.0" "meson==1.4.*" "ninja==1.11.*"
 ENV PATH="/opt/venv/bin:${PATH}"
 WORKDIR /src
 
