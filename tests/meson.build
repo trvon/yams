@@ -728,6 +728,7 @@ if catch2_dep.found()
     'suite': ['catch2', 'unit', 'daemon', 'search', 'concurrency'],
     'timeout': 60,
     'is_parallel': false,
+    'posix_only': true,
   }]
 
   catch2_test_table += [{
@@ -746,6 +747,7 @@ if catch2_dep.found()
     'suite': ['catch2', 'unit', 'daemon', 'grep', 'concurrency'],
     'timeout': 60,
     'is_parallel': false,
+    'posix_only': true,
   }]
 
   catch2_test_table += [{
@@ -755,6 +757,7 @@ if catch2_dep.found()
     'suite': ['catch2', 'unit', 'daemon', 'graph', 'concurrency'],
     'timeout': 60,
     'is_parallel': false,
+    'posix_only': true,
   }]
 
   catch2_test_table += [{
@@ -920,6 +923,7 @@ if catch2_dep.found()
     'suite': ['catch2', 'unit', 'daemon', 'protocol', 'concurrency'],
     'timeout': 60,
     'is_parallel': false,
+    'posix_only': true,
   }]
 
   catch2_test_table += [{

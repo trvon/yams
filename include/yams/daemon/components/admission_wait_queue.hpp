@@ -182,7 +182,9 @@ public:
             }
         }
         if (toWake) {
-            boost::asio::post(toWake->strand, [w = std::move(toWake)]() {
+            // Capture strand before moving `toWake` (MSVC evaluates arguments right-to-left).
+            auto strand = toWake->strand;
+            boost::asio::post(strand, [w = std::move(toWake)]() {
                 if (!w->finished) {
                     w->timer->cancel();
                 }
