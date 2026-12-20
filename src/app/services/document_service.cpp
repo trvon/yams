@@ -1648,16 +1648,6 @@ private:
         return entry;
     }
 
-    static std::vector<int64_t>
-    collectDocumentIds(const std::vector<metadata::DocumentInfo>& docs) {
-        std::vector<int64_t> ids;
-        ids.reserve(docs.size());
-        for (const auto& doc : docs) {
-            ids.push_back(doc.id);
-        }
-        return ids;
-    }
-
     Result<MetadataMap> listMetadataForPath(const metadata::DocumentInfo& doc) {
         auto location = ctx_.metadataRepo->getDocumentPathMetadata(doc.filePath, doc.id);
         if (!location)
@@ -1795,34 +1785,6 @@ private:
                 return a.id < b.id;
             });
         }
-    }
-
-    MetadataCache hydrateListMetadata(const std::vector<int64_t>& ids) {
-        if (ids.empty()) {
-            return {};
-        }
-        auto metaRes = ctx_.metadataRepo->getMetadataForDocuments(std::span<const int64_t>(ids));
-        if (!metaRes) {
-            return {};
-        }
-        return std::move(metaRes.value());
-    }
-
-    std::pair<SnippetPreviewCache, bool> hydrateListSnippets(const std::vector<int64_t>& ids,
-                                                             int snippetLength) {
-        if (ids.empty()) {
-            return {SnippetPreviewCache{}, false};
-        }
-        int scaledSnippetLength = 0;
-        if (core::mulOverflow(snippetLength, 8, scaledSnippetLength)) {
-            scaledSnippetLength = snippetLength > 0 ? 8192 : 0;
-        }
-        const int previewChars = std::clamp(scaledSnippetLength, 256, 8192);
-        auto previewRes = ctx_.metadataRepo->batchGetContentPreview(ids, previewChars, 0);
-        if (previewRes) {
-            return {std::move(previewRes.value()), false};
-        }
-        return {SnippetPreviewCache{}, true};
     }
 
     DocumentEntry buildHydratedListEntry(const ListDocumentsRequest& req,
@@ -2107,7 +2069,9 @@ public:
                 {
                     const int64_t docId = out.documentId;
                     applyStorePathTree(req, info, docId);
-                    syncStoreKnowledgeGraph(info, snapshotId);
+                    const bool knownNewPath =
+                        ins.value().insertedNewDocument && ins.value().pathSeriesInitialized;
+                    syncStoreKnowledgeGraph(info, snapshotId, knownNewPath);
                     enqueueStoreFuzzyTerms(info);
                     if (!ins.value().inlineContentIndexed) {
                         applyStoreInlineContentIndex(req, info, docId, usePath);
@@ -2625,15 +2589,15 @@ public:
         }
     }
 
-    void syncStoreKnowledgeGraph(const metadata::DocumentInfo& info,
-                                 const std::string& snapshotId) {
+    void syncStoreKnowledgeGraph(const metadata::DocumentInfo& info, const std::string& snapshotId,
+                                 bool knownNewPath = false) {
         // Keep the lightweight corpus graph in sync for single-document stores so
         // embedded/mobile graph queries can resolve the stored document immediately.
         const auto kgSyncStart = std::chrono::steady_clock::now();
         if (ctx_.kgStore) {
             try {
                 auto* writeCoord = getWriteCoordinator();
-                const bool versionUnchanged = pathVersionUnchanged(info);
+                const bool versionUnchanged = knownNewPath ? false : pathVersionUnchanged(info);
                 if (writeCoord) {
                     std::string blobNodeKey = std::string("blob:") + info.sha256Hash;
                     std::string docNodeKey = std::string("doc:") + info.sha256Hash;
@@ -3854,40 +3818,49 @@ public:
         if (listCanceled()) {
             return canceledError();
         }
-        const std::vector<int64_t> docIds = collectDocumentIds(page);
         MetadataCache metadataCache;
         std::vector<std::optional<MetadataMap>> pathMetadataCache;
         bool hasPrefetchedPathMetadata = false;
         bool pathMetadataFetchFailed = false;
-        if (wantsMetadata) {
-            metadataCache = hydrateListMetadata(docIds);
-            if (listCanceled()) {
-                return canceledError();
-            }
-            if (ctx_.metadataRepo && !page.empty()) {
-                std::vector<std::pair<std::string, int64_t>> pathKeys;
-                pathKeys.reserve(page.size());
-                for (const auto& doc : page) {
-                    pathKeys.emplace_back(doc.filePath, doc.id);
-                }
-                auto batchLoc = ctx_.metadataRepo->getDocumentPathMetadataBatch(pathKeys);
-                if (batchLoc) {
-                    pathMetadataCache = std::move(batchLoc).value();
-                    hasPrefetchedPathMetadata = (pathMetadataCache.size() == page.size());
-                } else {
-                    pathMetadataFetchFailed = true;
-                    spdlog::debug("Failed to batch-hydrate path metadata ({} docs): {}",
-                                  page.size(), batchLoc.error().message);
-                }
-            }
-        }
-
         SnippetPreviewCache snippetPreviewCache;
         bool snippetFetchFailed = false;
-        if (wantsSnippets) {
-            auto hydrated = hydrateListSnippets(docIds, req.snippetLength);
-            snippetPreviewCache = std::move(hydrated.first);
-            snippetFetchFailed = hydrated.second;
+        if ((wantsMetadata || wantsSnippets) && ctx_.metadataRepo && !page.empty()) {
+            std::vector<std::pair<std::string, int64_t>> pageKeys;
+            pageKeys.reserve(page.size());
+            for (const auto& doc : page) {
+                pageKeys.emplace_back(doc.filePath, doc.id);
+            }
+            metadata::MetadataRepository::ListHydrationOptions hydrateOpts;
+            hydrateOpts.includeMetadata = wantsMetadata;
+            hydrateOpts.tagsOnly = req.showTags && !req.showMetadata;
+            hydrateOpts.includeSnippets = wantsSnippets;
+            if (wantsSnippets) {
+                const int scaledSnippetLength =
+                    req.snippetLength > (std::numeric_limits<int>::max() / 8)
+                        ? std::numeric_limits<int>::max()
+                        : (req.snippetLength * 8);
+                hydrateOpts.previewMaxChars = std::clamp(scaledSnippetLength, 256, 8192);
+            }
+            auto batchRes = ctx_.metadataRepo->hydrateListDocumentsBatch(pageKeys, hydrateOpts);
+            if (batchRes) {
+                auto& hydrated = batchRes.value();
+                if (wantsMetadata) {
+                    metadataCache = std::move(hydrated.fallbackMetadata);
+                    pathMetadataCache = std::move(hydrated.pathMetadata);
+                    pathMetadataFetchFailed = hydrated.pathMetadataFailed;
+                    hasPrefetchedPathMetadata =
+                        !pathMetadataFetchFailed && (pathMetadataCache.size() == page.size());
+                }
+                if (wantsSnippets) {
+                    snippetPreviewCache = std::move(hydrated.contentPreviews);
+                    snippetFetchFailed = hydrated.snippetFetchFailed;
+                }
+            } else {
+                pathMetadataFetchFailed = wantsMetadata;
+                snippetFetchFailed = wantsSnippets;
+                spdlog::debug("Failed to batch-hydrate list page ({} docs): {}", page.size(),
+                              batchRes.error().message);
+            }
             if (listCanceled()) {
                 return canceledError();
             }

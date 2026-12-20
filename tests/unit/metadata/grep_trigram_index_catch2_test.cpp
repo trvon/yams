@@ -490,3 +490,179 @@ TEST_CASE("Path CTE fast path stays exact across path-head, legacy, and historic
     CHECK(f.repo->queryDocumentsForListProjection(curOpts).value().size() == 4);
     CHECK(f.repo->queryDocumentsForListProjection(allOpts).value().size() == 5);
 }
+
+TEST_CASE("hydrateListDocumentsBatch fuses path metadata, legacy fallback, tagsOnly, and previews",
+          "[metadata][list][hydrate][catch2]") {
+    TrigramFixture f;
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+
+    auto makeDoc = [&](std::string path, std::string hash, std::chrono::sys_seconds ts) {
+        DocumentInfo d;
+        d.filePath = std::move(path);
+        d.fileName = std::filesystem::path(d.filePath).filename().string();
+        d.fileExtension = ".txt";
+        d.fileSize = 64;
+        d.sha256Hash = std::move(hash);
+        d.mimeType = "text/plain";
+        d.contentExtracted = true;
+        auto derived = computePathDerivedValues(d.filePath);
+        d.pathPrefix = derived.pathPrefix;
+        d.reversePath = derived.reversePath;
+        d.pathHash = derived.pathHash;
+        d.parentHash = derived.parentHash;
+        d.pathDepth = derived.pathDepth;
+        d.createdTime = d.modifiedTime = d.indexedTime = ts;
+        return d;
+    };
+
+    // 1. Modern path-head document WITH a tag + non-tag metadata.
+    std::vector<BatchDocumentInsert> batch;
+    {
+        BatchDocumentInsert item;
+        item.info = makeDoc("/list/tagged.txt", "hash_tagged", now);
+        item.tags = {{"tag:alpha", MetadataValue("alpha")}, {"owner", MetadataValue("alice")}};
+        item.recordPathHeadInTransaction = true;
+        item.initializePathSeriesInTransaction = true;
+        batch.push_back(std::move(item));
+    }
+    // 2. Modern path-head document WITHOUT any tags.
+    {
+        BatchDocumentInsert item;
+        item.info = makeDoc("/list/plain.txt", "hash_plain", now + std::chrono::seconds(1));
+        item.tags = {{"owner", MetadataValue("bob")}};
+        item.recordPathHeadInTransaction = true;
+        item.initializePathSeriesInTransaction = true;
+        batch.push_back(std::move(item));
+    }
+    auto batchRes = f.repo->batchInsertDocumentsWithMetadata(batch);
+    REQUIRE(batchRes.has_value());
+    REQUIRE(batchRes.value().size() == 2);
+    const int64_t taggedId = batchRes.value()[0].documentId;
+    const int64_t plainId = batchRes.value()[1].documentId;
+
+    DocumentContent c1;
+    c1.documentId = taggedId;
+    c1.contentText = "tagged content preview body";
+    c1.contentLength = static_cast<int64_t>(c1.contentText.size());
+    REQUIRE(f.repo->insertContent(c1).has_value());
+
+    // A) Modern-only tagsOnly + snippets: plain.txt skips JSON parse cleanly, tagged.txt keeps tag.
+    std::vector<std::pair<std::string, int64_t>> modernLocs = {
+        {"/list/tagged.txt", taggedId},
+        {"/list/plain.txt", plainId},
+    };
+    MetadataRepository::ListHydrationOptions tagsOnlyOpts;
+    tagsOnlyOpts.includeMetadata = true;
+    tagsOnlyOpts.tagsOnly = true;
+    tagsOnlyOpts.includeSnippets = true;
+    tagsOnlyOpts.previewMaxChars = 256;
+
+    auto resTagsOnly = f.repo->hydrateListDocumentsBatch(modernLocs, tagsOnlyOpts);
+    REQUIRE(resTagsOnly.has_value());
+    REQUIRE(resTagsOnly.value().pathMetadata.size() == 2);
+    REQUIRE(resTagsOnly.value().pathMetadata[0].has_value());
+    CHECK(resTagsOnly.value().pathMetadata[0]->contains("tag:alpha"));
+    CHECK_FALSE(resTagsOnly.value().pathMetadata[0]->contains("owner"));
+    REQUIRE(resTagsOnly.value().pathMetadata[1].has_value());
+    CHECK(resTagsOnly.value().pathMetadata[1]->empty());
+    // All locations resolved via document_path_heads, so fallback metadata map stays empty.
+    CHECK(resTagsOnly.value().fallbackMetadata.empty());
+    CHECK(resTagsOnly.value().contentPreviews.at(taggedId) == "tagged content preview body");
+
+    // B) Full metadata (tagsOnly=false) returns both tag and non-tag keys.
+    MetadataRepository::ListHydrationOptions fullOpts;
+    fullOpts.includeMetadata = true;
+    fullOpts.tagsOnly = false;
+    auto resFull = f.repo->hydrateListDocumentsBatch(modernLocs, fullOpts);
+    REQUIRE(resFull.has_value());
+    REQUIRE(resFull.value().pathMetadata[0].has_value());
+    CHECK(resFull.value().pathMetadata[0]->at("owner").asString() == "alice");
+    REQUIRE(resFull.value().pathMetadata[1].has_value());
+    CHECK(resFull.value().pathMetadata[1]->at("owner").asString() == "bob");
+
+    // C) Legacy pathless document falls back to metadata table cleanly.
+    auto legacyIdRes = f.repo->insertDocument(
+        makeDoc("/list/legacy.txt", "hash_legacy", now + std::chrono::seconds(2)));
+    REQUIRE(legacyIdRes.has_value());
+    const int64_t legacyId = legacyIdRes.value();
+    REQUIRE(f.repo->setMetadata(legacyId, "tag:legacy", MetadataValue("legacy")).has_value());
+
+    auto mixedLocs = modernLocs;
+    mixedLocs.emplace_back("/list/legacy.txt", legacyId);
+    auto resMixed = f.repo->hydrateListDocumentsBatch(mixedLocs, fullOpts);
+    REQUIRE(resMixed.has_value());
+    REQUIRE(resMixed.value().pathMetadata.size() == 3);
+    CHECK(resMixed.value().pathMetadata[0].has_value());
+    CHECK(resMixed.value().pathMetadata[1].has_value());
+    CHECK_FALSE(resMixed.value().pathMetadata[2].has_value());
+    REQUIRE(resMixed.value().fallbackMetadata.contains(legacyId));
+    CHECK(resMixed.value().fallbackMetadata.at(legacyId).at("tag:legacy").asString() == "legacy");
+}
+
+TEST_CASE("hasActivePathProtection and isPathImmutable latch across metadata write paths",
+          "[metadata][protection][catch2]") {
+    TrigramFixture f;
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+
+    auto makeDoc = [&](std::string path, std::string hash) {
+        DocumentInfo d;
+        d.filePath = std::move(path);
+        d.fileName = std::filesystem::path(d.filePath).filename().string();
+        d.fileExtension = ".txt";
+        d.fileSize = 32;
+        d.sha256Hash = std::move(hash);
+        d.mimeType = "text/plain";
+        auto derived = computePathDerivedValues(d.filePath);
+        d.pathPrefix = derived.pathPrefix;
+        d.reversePath = derived.reversePath;
+        d.pathHash = derived.pathHash;
+        d.parentHash = derived.parentHash;
+        d.pathDepth = derived.pathDepth;
+        d.createdTime = d.modifiedTime = d.indexedTime = now;
+        return d;
+    };
+
+    // Fresh DB: fast-path returns false.
+    CHECK_FALSE(f.repo->hasActivePathProtection("/prot/a.txt").value());
+    CHECK_FALSE(f.repo->isPathImmutable("/prot/a.txt").value());
+
+    // Insert a normal document with no protection keys: still false.
+    BatchDocumentInsert normalItem;
+    normalItem.info = makeDoc("/prot/normal.txt", "hash_norm");
+    normalItem.tags = {{"owner", MetadataValue("dev")}};
+    normalItem.recordPathHeadInTransaction = true;
+    normalItem.initializePathSeriesInTransaction = true;
+    std::vector<BatchDocumentInsert> normalBatch{std::move(normalItem)};
+    auto normRes = f.repo->batchInsertDocumentsWithMetadata(normalBatch);
+    REQUIRE(normRes.has_value());
+    const int64_t normId = normRes.value()[0].documentId;
+    CHECK_FALSE(f.repo->hasActivePathProtection("/prot/normal.txt").value());
+
+    // Apply locked_keys via applyDocumentPathMetadata: latch must flip to true immediately.
+    REQUIRE(f.repo
+                ->applyDocumentPathMetadata(normId, {{std::string(kLockedKeysMetadataKey),
+                                                      std::optional<std::string>("owner")}})
+                .has_value());
+    CHECK(f.repo->hasActivePathProtection("/prot/normal.txt").value());
+    CHECK_FALSE(f.repo->isPathImmutable("/prot/normal.txt").value());
+
+    // Insert an immutable path via batchInsertDocumentsWithMetadata on a fresh DB to verify batch
+    // insert latch independently.
+    TrigramFixture f2;
+    CHECK_FALSE(f2.repo->hasActivePathProtection("/prot/imm.txt").value());
+    BatchDocumentInsert immItem;
+    immItem.info = makeDoc("/prot/imm.txt", "hash_imm");
+    immItem.tags = {{std::string(kImmutableMetadataKey), MetadataValue("1")}};
+    immItem.recordPathHeadInTransaction = true;
+    immItem.initializePathSeriesInTransaction = true;
+    std::vector<BatchDocumentInsert> immBatch{std::move(immItem)};
+    REQUIRE(f2.repo->batchInsertDocumentsWithMetadata(immBatch).has_value());
+    CHECK(f2.repo->hasActivePathProtection("/prot/imm.txt").value());
+    CHECK(f2.repo->isPathImmutable("/prot/imm.txt").value());
+
+    // Fresh MetadataRepository instance reopened on f2's DB must detect existing protection on
+    // startup probe.
+    MetadataRepository reopened(*f2.pool);
+    CHECK(reopened.hasActivePathProtection("/prot/imm.txt").value());
+    CHECK(reopened.isPathImmutable("/prot/imm.txt").value());
+}

@@ -1438,6 +1438,26 @@ public:
     getReferencedDocumentIds(std::span<const int64_t> documentIds);
     Result<std::optional<std::unordered_map<std::string, MetadataValue>>>
     getDocumentPathMetadata(const std::string& path, int64_t documentId);
+    struct ListHydrationOptions {
+        bool includeMetadata{false};
+        bool tagsOnly{false};
+        bool includeSnippets{false};
+        int previewMaxChars{256};
+    };
+
+    struct ListHydrationBatch {
+        std::vector<std::optional<std::unordered_map<std::string, MetadataValue>>> pathMetadata;
+        std::unordered_map<int64_t, std::unordered_map<std::string, MetadataValue>>
+            fallbackMetadata;
+        std::unordered_map<int64_t, std::string> contentPreviews;
+        bool pathMetadataFailed{false};
+        bool snippetFetchFailed{false};
+    };
+
+    Result<ListHydrationBatch>
+    hydrateListDocumentsBatch(const std::vector<std::pair<std::string, int64_t>>& items,
+                              const ListHydrationOptions& options);
+
     Result<std::vector<std::optional<std::unordered_map<std::string, MetadataValue>>>>
     getDocumentPathMetadataBatch(const std::vector<std::pair<std::string, int64_t>>& items);
     /// Apply metadata changes to every live location of a document. A location's metadata is
@@ -1482,6 +1502,12 @@ private:
     // version at an existing path. While false, empty UNION ALL branches are omitted safely.
     mutable std::atomic<bool> hasLegacyPathlessDocs_{true};
     mutable std::atomic<bool> hasHistoricalPathVersions_{true};
+    mutable std::atomic<bool> hasActivePathProtections_{true};
+    void noteMetadataKeyWritten(std::string_view key) const noexcept {
+        if (key == kImmutableMetadataKey || key == kLockedKeysMetadataKey) {
+            hasActivePathProtections_.store(true, std::memory_order_release);
+        }
+    }
     yams::features::AtomicSharedPtr<KnowledgeGraphStore>
         kgStore_;                                     // PBI-043: tree diff KG integration
     TreeDiffAppliedCallback treeDiffAppliedCallback_; // PBI-009: centralized graph ops hook

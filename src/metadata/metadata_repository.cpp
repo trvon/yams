@@ -872,6 +872,39 @@ MetadataRepository::MetadataRepository(ConnectionPool& pool, ConnectionPool* rea
                                                          std::memory_order_release);
                     }
                 }
+                bool anyProtected = false;
+                bool protProbeOk = true;
+                if (auto headProt =
+                        db.prepare("SELECT 1 FROM document_path_heads WHERE deleted = 0 "
+                                   "AND (metadata_json LIKE '%yams:immutable%' "
+                                   "OR metadata_json LIKE '%yams:locked_keys%') LIMIT 1");
+                    headProt) {
+                    if (auto stepped = headProt.value().step(); stepped) {
+                        anyProtected = anyProtected || stepped.value();
+                    } else {
+                        protProbeOk = false;
+                    }
+                } else {
+                    protProbeOk = false;
+                }
+                if (protProbeOk && !anyProtected) {
+                    if (auto metaProt =
+                            db.prepare("SELECT 1 FROM metadata "
+                                       "WHERE (key = 'yams:immutable' AND value = '1') "
+                                       "OR (key = 'yams:locked_keys' AND value != '') LIMIT 1");
+                        metaProt) {
+                        if (auto stepped = metaProt.value().step(); stepped) {
+                            anyProtected = anyProtected || stepped.value();
+                        } else {
+                            protProbeOk = false;
+                        }
+                    } else {
+                        protProbeOk = false;
+                    }
+                }
+                if (protProbeOk) {
+                    hasActivePathProtections_.store(anyProtected, std::memory_order_release);
+                }
             }
         }
 
