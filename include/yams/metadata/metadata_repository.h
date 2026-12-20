@@ -1,9 +1,9 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
-#include <cstdio>
-#include <cstdlib>
+#include <concepts>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -115,6 +115,77 @@ struct DocumentSnapshotEntry {
     std::int64_t snapshotTimeMicros = 0; // unix epoch microseconds; 0 when unknown
 };
 
+// Reserved metadata namespace and integrity keys managed by YAMS.
+// User-supplied writes to keys starting with "yams:" are rejected at service/CLI boundaries.
+inline constexpr std::string_view kReservedMetadataPrefix = "yams:";
+inline constexpr std::string_view kImmutableMetadataKey = "yams:immutable";
+inline constexpr std::string_view kLockedKeysMetadataKey = "yams:locked_keys";
+
+[[nodiscard]] inline bool isReservedMetadataKey(std::string_view key) noexcept {
+    return key.starts_with(kReservedMetadataPrefix);
+}
+
+[[nodiscard]] inline bool isNonInheritableSeriesMetadataKey(std::string_view key) noexcept {
+    return isReservedMetadataKey(key) || key == "version" || key == "is_latest" ||
+           key == "series_key" || key == "content_hash" || key == "snapshot_id" ||
+           key == "snapshot_time" || key == "snapshot_label" || key == "mime_type" ||
+           key == "no_embeddings";
+}
+
+[[nodiscard]] inline bool isValidLockMetaKey(std::string_view key) noexcept {
+    if (key.empty() || isReservedMetadataKey(key)) {
+        return false;
+    }
+    for (const char c : key) {
+        if (c == ',' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\0') {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline std::vector<std::string> parseLockedMetadataKeys(std::string_view encoded) {
+    std::vector<std::string> out;
+    std::size_t pos = 0;
+    while (pos < encoded.size()) {
+        const std::size_t comma = encoded.find(',', pos);
+        const std::string_view token = (comma == std::string_view::npos)
+                                           ? encoded.substr(pos)
+                                           : encoded.substr(pos, comma - pos);
+        if (!token.empty()) {
+            std::string key(token);
+            if (std::find(out.begin(), out.end(), key) == out.end()) {
+                out.push_back(std::move(key));
+            }
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    return out;
+}
+
+[[nodiscard]] inline std::string encodeLockedMetadataKeys(std::vector<std::string> keys) {
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    std::string out;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out += keys[i];
+    }
+    return out;
+}
+
+/// Optional cooperative active-lease cap enforced atomically during insertDocumentWithMetadataCas.
+struct ActiveLeaseCap {
+    uint32_t maxActive = 0; // 0 = disabled
+    std::string pathPrefix; // Optional normalized path-segment prefix (e.g., "lease/")
+    std::vector<std::pair<std::string, std::string>> metadataFilters; // e.g., owner=swarm-2
+};
+
 /// Snapshot entries encoded in legacy metadata: the latest snapshot_id/snapshot_time pair and
 /// per-snapshot snapshot_id:<id>/snapshot_time:<id> keys. A snapshot's time is its own
 /// snapshot_time:<id>, else the latest snapshot_time, else 0. Sorted by snapshot id.
@@ -127,12 +198,16 @@ struct BatchDocumentInsert {
     std::optional<TreeSnapshotRecord> snapshot;
     bool updatePathTreeInTransaction = false;
     bool initializePathSeriesInTransaction = false;
+    bool recordPathHeadInTransaction = false;
+    std::optional<BatchContentEntry> inlineContent{};
 };
 
 struct DocumentInsertOutcome {
     int64_t documentId{0};
     bool insertedNewDocument{false};
     bool pathSeriesInitialized{false};
+    bool pathHeadRecorded{false};
+    bool inlineContentIndexed{false};
 };
 
 /**
@@ -190,6 +265,12 @@ struct PathTreeNode {
     std::vector<float> centroid;
 };
 
+struct DirectoryTagEntry {
+    std::string fullPath;
+    int64_t docCount{0};
+    std::vector<std::string> tags;
+};
+
 struct DocumentQueryOptions {
     std::optional<std::string> exactPath;
     std::optional<std::string> pathPrefix{};
@@ -199,7 +280,10 @@ struct DocumentQueryOptions {
     std::optional<std::string> fileNamePattern;
     std::optional<std::string> extension{};
     std::vector<std::string> extensions{};
+    bool extensionsCaseInsensitive{false};
     std::optional<std::string> mimeType{};
+    std::optional<int64_t> minFileSize{};
+    std::optional<int64_t> maxFileSize{};
     bool textOnly{false};
     bool binaryOnly{false};
     std::vector<std::string> tags{};
@@ -231,6 +315,9 @@ struct DocumentQueryOptions {
     std::vector<std::pair<std::string, std::string>> metadataFilters{};
     // Optional OR group, combined with metadataFilters and all other filters using AND.
     std::vector<std::pair<std::string, std::string>> metadataAnyFilters{};
+    /// Optional OR group matching any tag name via normalized `tag:<name>` keys or legacy
+    /// `key='tag', value=<name>` rows, case-insensitively on the tag name.
+    std::vector<std::string> metadataAnyTags{};
 
     // --- Repair / health-check filters (added for targeted stuck-doc detection) ---
     /// Filter by extraction status (e.g., Failed, Pending). Multiple values → OR.
@@ -399,6 +486,7 @@ public:
     // grep scans, so grep can skip documents that cannot contain a required literal. Defaults
     // report it unavailable; grep then scans every document as before.
     virtual bool grepTrigramIndexAvailable() { return false; }
+    virtual bool grepTrigramHasCoverage() { return grepTrigramIndexAvailable(); }
     /// Replace a document's indexed trigrams with those of `bytes` (the content grep scans) and
     /// record `sha256Hash` as the covered content.
     virtual Result<void> indexGrepTrigrams(int64_t /*documentId*/, std::string_view /*sha256Hash*/,
@@ -533,6 +621,33 @@ public:
         return Error{ErrorCode::NotImplemented, "getDocumentSnapshots"};
     }
 
+    /// Batch variant of getDocumentSnapshots across multiple document IDs (replaces N+1 queries).
+    virtual Result<std::unordered_map<int64_t, std::vector<DocumentSnapshotEntry>>>
+    getDocumentSnapshotsBatch(std::span<const int64_t> documentIds) {
+        std::unordered_map<int64_t, std::vector<DocumentSnapshotEntry>> out;
+        out.reserve(documentIds.size());
+        for (const int64_t id : documentIds) {
+            if (out.contains(id)) {
+                continue;
+            }
+            auto single = getDocumentSnapshots(id);
+            if (!single) {
+                return single.error();
+            }
+            out.emplace(id, std::move(single).value());
+        }
+        return out;
+    }
+
+    /// Returns series_key values whose version count exceeds keepLatest using covering index
+    /// idx_metadata_key_value without scanning documents. When limit > 0, stops after limit keys.
+    virtual Result<std::vector<std::string>> findOverCapVersionSeries(std::size_t keepLatest,
+                                                                      std::size_t limit = 0) {
+        (void)keepLatest;
+        (void)limit;
+        return Error{ErrorCode::NotImplemented, "findOverCapVersionSeries"};
+    }
+
     /// Move up to maxSnapshots legacy snapshot_id:<id>/snapshot_time:<id> metadata pairs into
     /// document_snapshots and delete them. Returns how many were moved; 0 means none remain.
     virtual Result<std::size_t> migrateLegacySnapshotKeys(std::size_t maxSnapshots) {
@@ -582,6 +697,26 @@ public:
     /// This is a lightweight operation that just sets a flag - actual recomputation
     /// is deferred to the next getCorpusStats() call.
     virtual void signalCorpusStatsStale() = 0;
+
+    virtual Result<bool> isDocumentImmutable(int64_t /*documentId*/) { return false; }
+    virtual Result<bool> isPathImmutable(const std::string& /*path*/) { return false; }
+    virtual Result<bool> hasActivePathProtection(const std::string& /*path*/) { return false; }
+
+    /// Monotonic counter incremented on document/metadata mutations and TTL expiries.
+    /// Used for O(1) ETag / conditional list checks.
+    virtual uint64_t getChangeSequence() { return 0; }
+    /// Lock-free hint indicating whether a known TTL expiry has elapsed and getChangeSequence()
+    /// may perform a read query to refresh the next upcoming expiry.
+    virtual bool hasElapsedExpiry() const { return false; }
+    /// Non-blocking change sequence read that never touches SQLite. Returns std::nullopt when an
+    /// elapsed TTL expiry requires an offloaded refresh via getChangeSequence().
+    virtual std::optional<uint64_t> tryGetChangeSequence() const { return std::nullopt; }
+    /// Returns the earliest known upcoming document expiry epoch (seconds), or 0 if none.
+    virtual int64_t getNextExpiryEpoch() const { return 0; }
+    /// Register a lightweight callback invoked outside internal locks when change sequence
+    /// advances. Returns an opaque listener ID (0 if unsupported).
+    virtual uint64_t addChangeListener(std::function<void(uint64_t)> /*callback*/) { return 0; }
+    virtual void removeChangeListener(uint64_t /*listenerId*/) {}
 
     // Repositories without attempt fencing fail closed rather than publishing legacy readiness.
     virtual Result<EmbeddingDerivationToken> beginDocumentEmbeddingDerivation(const std::string&,
@@ -665,6 +800,25 @@ public:
     virtual Result<std::vector<DocumentInfo>>
     findDocumentsByPathTreePrefix(std::string_view pathPrefix, bool includeSubdirectories = true,
                                   int limit = 0) = 0;
+
+    /// Attach explicit semantic tags to a directory node in path_tree_nodes (creating ancestor
+    /// nodes as needed). Descendant documents inherit these tags without per-document duplication.
+    virtual Result<void> setPathTreeNodeTags(std::string_view /*fullPath*/,
+                                             const std::vector<std::string>& /*tags*/) {
+        return Result<void>{};
+    }
+
+    /// Return directory nodes that hold documents or explicit tags along with their attached tags.
+    virtual Result<std::vector<DirectoryTagEntry>>
+    listPathTreeDirectoriesWithTags(std::size_t /*maxDirs*/ = 4096) {
+        return std::vector<DirectoryTagEntry>{};
+    }
+
+    /// Resolve documents residing under any path_tree_nodes entry tagged with `tag`.
+    virtual Result<std::vector<DocumentInfo>> findDocumentsByDirectoryTag(std::string_view /*tag*/,
+                                                                          int /*limit*/ = 0) {
+        return std::vector<DocumentInfo>{};
+    }
     // Tree diff persistence (PBI-043)
     virtual Result<void> upsertTreeSnapshot(const TreeSnapshotRecord& record) = 0;
     virtual Result<std::optional<TreeSnapshotRecord>>
@@ -729,7 +883,9 @@ public:
     Result<int64_t> insertDocumentWithMetadataCas(
         const DocumentInfo& info, const std::vector<std::pair<std::string, MetadataValue>>& tags,
         const std::string& expectHash, TreeSnapshotRecord* snapshot = nullptr,
-        bool updatePathTreeInTransaction = false, bool initializePathSeriesInTransaction = false);
+        bool updatePathTreeInTransaction = false, bool initializePathSeriesInTransaction = false,
+        const std::optional<ActiveLeaseCap>& leaseCap = std::nullopt,
+        bool enforcePathProtection = false);
 
     /**
      * @brief Insert multiple documents (+metadata/+snapshot/+path-tree) in ONE transaction.
@@ -756,6 +912,31 @@ public:
                                const std::vector<std::pair<std::string, MetadataValue>>& metadata);
     Result<void> deleteDocument(int64_t id) override;
     Result<size_t> deleteDocumentsBatch(const std::vector<int64_t>& ids) override;
+
+    /// Pre-delete counter snapshot for callers that delete a `documents` row directly in a
+    /// coordinated SQLite transaction (e.g., `KnowledgeGraphStore::deleteDocumentGraphData`).
+    struct ExternalDocumentDeleteSnapshot {
+        int64_t documentId{0};
+        bool found{false};
+        uint64_t fileSize{0};
+        uint64_t pathDepth{0};
+        uint64_t cachedPathDepthMaxBefore{0};
+        bool wasExtracted{false};
+        bool wasIndexed{false};
+        bool wasEmbedded{false};
+        std::string fileExtension;
+        std::string filePath;
+        int64_t tagCountDelta{0};
+        int64_t docsWithTagsDelta{0};
+    };
+
+    /// Capture document counters/tags before an external SQLite delete commits.
+    ExternalDocumentDeleteSnapshot snapshotDocumentForExternalDelete(int64_t id);
+
+    /// Synchronize cached counters, path/query/enumeration caches, and CorpusStats after an
+    /// external SQLite transaction has deleted the document row described by @p snapshot.
+    void notifyDocumentDeleted(const ExternalDocumentDeleteSnapshot& snapshot,
+                               const std::string& fallbackFilePath = {});
     Result<size_t> updateDocumentsMimeBatch(
         const std::vector<std::pair<int64_t, std::string>>& idMimePairs) override;
 
@@ -860,6 +1041,7 @@ public:
                                              const std::string& contentType) override;
     Result<void> removeFromIndex(int64_t documentId) override;
     bool grepTrigramIndexAvailable() override;
+    bool grepTrigramHasCoverage() override;
     Result<void> indexGrepTrigrams(int64_t documentId, std::string_view sha256Hash,
                                    std::string_view bytes) override;
     Result<void> removeGrepTrigrams(int64_t documentId) override;
@@ -881,8 +1063,7 @@ public:
 
     /// Keyword search entry point. Same as search(), except that a natural-language query whose
     /// implicit-AND match returns less than a full page is rerun as a BM25-ranked OR over the
-    /// same terms. Candidate generators (hybrid text, grep prefilter) keep using search().
-    /// YAMS_FTS_NL_OR_FALLBACK=0/1 overrides the default of either entry point.
+    /// same terms. YAMS_FTS_NL_OR_FALLBACK=0/1 overrides the default of either entry point.
     Result<SearchResults>
     searchKeyword(const std::string& query, int limit = 50, int offset = 0,
                   const std::optional<std::vector<int64_t>>& docIds = std::nullopt);
@@ -893,6 +1074,13 @@ public:
     Result<SearchResults>
     searchCandidates(const std::string& query, int limit = 50, int offset = 0,
                      const std::optional<std::vector<int64_t>>& docIds = std::nullopt);
+
+    /// Overload of searchCandidates() that explicitly controls whether sparse natural-language
+    /// implicit-AND matches fall back to a BM25-ranked OR query (ABI-compatible with the 4-arg
+    /// entry point above).
+    Result<SearchResults> searchCandidates(const std::string& query, int limit, int offset,
+                                           const std::optional<std::vector<int64_t>>& docIds,
+                                           bool nlOrFallback);
 
     // Fuzzy search operations
     Result<SearchResults>
@@ -947,6 +1135,10 @@ public:
     Result<std::vector<DocumentInfo>>
     findDocumentsBySnapshotLabel(const std::string& snapshotLabel) override;
     Result<std::vector<DocumentSnapshotEntry>> getDocumentSnapshots(int64_t documentId) override;
+    Result<std::unordered_map<int64_t, std::vector<DocumentSnapshotEntry>>>
+    getDocumentSnapshotsBatch(std::span<const int64_t> documentIds) override;
+    Result<std::vector<std::string>> findOverCapVersionSeries(std::size_t keepLatest,
+                                                              std::size_t limit = 0) override;
     Result<std::size_t> migrateLegacySnapshotKeys(std::size_t maxSnapshots) override;
 
     Result<std::optional<DocumentInfo>> findDocumentByExactPath(const std::string& path) override;
@@ -992,6 +1184,15 @@ public:
     Result<int64_t> getDocumentCountByExtractionStatus(ExtractionStatus status) override;
     Result<storage::CorpusStats> getCorpusStats() override;
     void signalCorpusStatsStale() override;
+    Result<bool> isDocumentImmutable(int64_t documentId) override;
+    Result<bool> isPathImmutable(const std::string& path) override;
+    Result<bool> hasActivePathProtection(const std::string& path) override;
+    uint64_t getChangeSequence() override;
+    bool hasElapsedExpiry() const override;
+    std::optional<uint64_t> tryGetChangeSequence() const override;
+    int64_t getNextExpiryEpoch() const override;
+    uint64_t addChangeListener(std::function<void(uint64_t)> callback) override;
+    void removeChangeListener(uint64_t listenerId) override;
 
     // Component-owned metrics (lock-free, updated on insert/delete)
     uint64_t getCachedDocumentCount() const noexcept {
@@ -1146,6 +1347,12 @@ public:
     Result<std::vector<DocumentInfo>>
     findDocumentsByPathTreePrefix(std::string_view pathPrefix, bool includeSubdirectories = true,
                                   int limit = 0) override;
+    Result<void> setPathTreeNodeTags(std::string_view fullPath,
+                                     const std::vector<std::string>& tags) override;
+    Result<std::vector<DirectoryTagEntry>>
+    listPathTreeDirectoriesWithTags(std::size_t maxDirs = 4096) override;
+    Result<std::vector<DocumentInfo>> findDocumentsByDirectoryTag(std::string_view tag,
+                                                                  int limit = 0) override;
 
     // Tree diff persistence
     Result<void> upsertTreeSnapshot(const TreeSnapshotRecord& record) override;
@@ -1203,7 +1410,7 @@ public:
     Result<uint64_t> countDocsMissingPathTree();
 
     void setKnowledgeGraphStore(std::shared_ptr<KnowledgeGraphStore> kgStore) {
-        std::atomic_store_explicit(&kgStore_, std::move(kgStore), std::memory_order_release);
+        kgStore_.store(std::move(kgStore), std::memory_order_release);
     }
 
     using TreeDiffAppliedCallback =
@@ -1218,6 +1425,9 @@ public:
     };
 
     bool supportsDocumentPaths() const { return hasDocumentPaths_; }
+    [[nodiscard]] bool hasLegacyPathlessDocs() const noexcept {
+        return hasLegacyPathlessDocs_.load(std::memory_order_acquire);
+    }
     Result<void>
     recordDocumentPath(const DocumentInfo& info, int64_t documentId,
                        const std::vector<std::pair<std::string, MetadataValue>>& metadata);
@@ -1225,8 +1435,32 @@ public:
     Result<void> retireDocumentPath(const std::string& path);
     Result<std::optional<int64_t>> getPathHeadRevision(const std::string& path);
     Result<std::vector<DocumentInfo>> getDocumentPathReferences(int64_t documentId);
+    /// Batch version of getDocumentPathReferences emptiness check: returns the subset of
+    /// `documentIds` that still have at least one live path reference.
+    Result<std::unordered_set<int64_t>>
+    getReferencedDocumentIds(std::span<const int64_t> documentIds);
     Result<std::optional<std::unordered_map<std::string, MetadataValue>>>
     getDocumentPathMetadata(const std::string& path, int64_t documentId);
+    struct ListHydrationOptions {
+        bool includeMetadata{false};
+        bool tagsOnly{false};
+        bool includeSnippets{false};
+        int previewMaxChars{256};
+    };
+
+    struct ListHydrationBatch {
+        std::vector<std::optional<std::unordered_map<std::string, MetadataValue>>> pathMetadata;
+        std::unordered_map<int64_t, std::unordered_map<std::string, MetadataValue>>
+            fallbackMetadata;
+        std::unordered_map<int64_t, std::string> contentPreviews;
+        bool pathMetadataFailed{false};
+        bool snippetFetchFailed{false};
+    };
+
+    Result<ListHydrationBatch>
+    hydrateListDocumentsBatch(const std::vector<std::pair<std::string, int64_t>>& items,
+                              const ListHydrationOptions& options);
+
     Result<std::vector<std::optional<std::unordered_map<std::string, MetadataValue>>>>
     getDocumentPathMetadataBatch(const std::vector<std::pair<std::string, int64_t>>& items);
     /// Apply metadata changes to every live location of a document. A location's metadata is
@@ -1241,12 +1475,24 @@ public:
                                      const std::string& fileName, const std::string& fileExtension);
 
     std::shared_ptr<KnowledgeGraphStore> getKnowledgeGraphStore() const {
-        return std::atomic_load_explicit(&kgStore_, std::memory_order_acquire);
+        return kgStore_.load(std::memory_order_acquire);
     }
 
 private:
     friend struct MetadataRepositoryTestAccess;
     class ContentBatchOps;
+    class DocumentCommitPipeline;
+    struct InlineContentBatchDelta {
+        uint64_t newlyExtracted{0};
+        uint64_t newlyIndexed{0};
+        uint64_t invalidatedEmbeddings{0};
+        uint64_t metadataWrites{0};
+        std::vector<int64_t> indexedDocIds;
+    };
+    Result<InlineContentBatchDelta>
+    applyInlineContentEntriesInTransaction(Database& db,
+                                           const std::vector<BatchContentEntry>& entries);
+    void applyInlineContentPostCommit(const InlineContentBatchDelta& delta);
 
     ConnectionPool& pool_;
     ConnectionPool* readPool_{nullptr};
@@ -1254,12 +1500,50 @@ private:
     bool hasDocumentPaths_{false};
     bool hasExpiresAt_{false};
     bool pathFtsAvailable_{false};
-    std::shared_ptr<KnowledgeGraphStore> kgStore_;    // PBI-043: tree diff KG integration
+    // Conservative fast-path flags for documentPathQueryCte(): initialized at startup and latched
+    // to true whenever a write inserts a legacy pathless document or creates/advances a historical
+    // version at an existing path. While false, empty UNION ALL branches are omitted safely.
+    mutable std::atomic<bool> hasLegacyPathlessDocs_{true};
+    mutable std::atomic<bool> hasHistoricalPathVersions_{true};
+    mutable std::atomic<bool> hasActivePathProtections_{true};
+    void noteMetadataKeyWritten(std::string_view key) const noexcept {
+        if (key == kImmutableMetadataKey || key == kLockedKeysMetadataKey) {
+            hasActivePathProtections_.store(true, std::memory_order_release);
+        }
+    }
+    yams::features::AtomicSharedPtr<KnowledgeGraphStore>
+        kgStore_;                                     // PBI-043: tree diff KG integration
     TreeDiffAppliedCallback treeDiffAppliedCallback_; // PBI-009: centralized graph ops hook
 
     // Component-owned metrics (updated on insert/delete, read by DaemonMetrics)
     // -1 unknown, 0 absent, 1 present: whether the grep trigram table exists in this database.
     std::atomic<int> grepTrigramAvailable_{-1};
+    // -1 unknown, 0 empty, 1 non-empty: whether grep_trigram_coverage has at least one row.
+    mutable std::atomic<int> grepTrigramHasCoverage_{-1};
+    mutable std::atomic<uint64_t> grepTrigramVersion_{0};
+
+    struct GrepCandidatesCache {
+        std::mutex mutex;
+        uint64_t changeSeq{0};
+        bool usePathLocations{false};
+        bool currentPathsOnly{false};
+        bool excludeBinaryMimeTypes{false};
+        std::vector<GrepCandidateProjection> items;
+        bool valid{false};
+    };
+    mutable GrepCandidatesCache grepCandidatesCache_;
+    mutable std::mutex grepCandidatesRefreshMutex_;
+
+    struct GrepTrigramUncoveredCache {
+        std::mutex mutex;
+        std::mutex refreshMutex;
+        uint64_t changeSeq{0};
+        uint64_t trigramVersion{0};
+        std::size_t limit{0};
+        std::vector<int64_t> ids;
+        bool valid{false};
+    };
+    mutable GrepTrigramUncoveredCache grepTrigramUncoveredCache_;
     mutable std::atomic<uint64_t> cachedDocumentCount_{0};
     mutable std::atomic<uint64_t> cachedIndexedCount_{0};
     mutable std::atomic<uint64_t> cachedExtractedCount_{0};
@@ -1304,8 +1588,7 @@ private:
         std::chrono::steady_clock::time_point timestamp{std::chrono::steady_clock::now()};
         uint64_t buildSeq{0};
     };
-    // Use atomic_load/atomic_store free functions for shared_ptr
-    mutable std::shared_ptr<PathCacheSnapshot> pathCacheSnapshot_{
+    mutable yams::features::AtomicSharedPtr<PathCacheSnapshot> pathCacheSnapshot_{
         std::make_shared<PathCacheSnapshot>()};
     std::size_t pathCacheCapacity_ = 1024;
     struct PathCacheWriteBuffer {
@@ -1329,7 +1612,8 @@ private:
     using QueryCacheMap = std::unordered_map<std::string, QueryCacheEntry>;
     static constexpr std::chrono::seconds kQueryCacheTtl{300};
     static constexpr std::size_t kQueryCacheCapacity = 512;
-    mutable std::shared_ptr<QueryCacheMap> queryCacheSnapshot_{std::make_shared<QueryCacheMap>()};
+    mutable yams::features::AtomicSharedPtr<QueryCacheMap> queryCacheSnapshot_{
+        std::make_shared<QueryCacheMap>()};
     mutable std::mutex queryCacheMutex_;
 
     // CorpusStats cache (invalidated on document changes, TTL 30s base)
@@ -1353,7 +1637,18 @@ private:
     };
     mutable std::unique_ptr<EnumerationCache> cachedEnumerations_;
     mutable std::shared_mutex enumerationCacheMutex_;
-    mutable std::atomic<uint64_t> metadataChangeCounter_{0};
+    // Starts at 1 so every valid change_seq is non-zero and 0 unambiguously means "unset".
+    mutable std::atomic<uint64_t> metadataChangeCounter_{1};
+    mutable std::atomic<int64_t> nextExpiryEpoch_{0};
+    mutable std::mutex nextExpiryRefreshMutex_;
+    mutable std::mutex leaseCapMutex_;
+    mutable std::mutex changeListenersMutex_;
+    std::unordered_map<uint64_t, std::function<void(uint64_t)>> changeListeners_;
+    std::atomic<uint64_t> nextChangeListenerId_{1};
+    std::atomic<std::size_t> changeListenerCount_{0};
+    void bumpChangeSequence(uint64_t delta = 1) const;
+    void noteDocumentExpiry(const std::optional<std::chrono::sys_seconds>& expiresAt) const;
+    void refreshNextExpiryEpochLocked(int64_t nowEpoch);
     static constexpr std::chrono::seconds kEnumerationCacheTtl{60};
 
     // Value counts cache (for getMetadataValueCounts)
@@ -1367,6 +1662,18 @@ private:
     static constexpr std::chrono::seconds kValueCountsCacheTtl{120};
     mutable std::unique_ptr<MetadataValueCountsCache> cachedValueCounts_;
     mutable std::shared_mutex valueCountsCacheMutex_;
+
+    // Exact cache for unfiltered countDocuments() calls, indexed by
+    // (usePathLocations << 2) | (currentPathsOnly << 1) | includeExpired and
+    // invalidated on every metadataChangeCounter_ bump (including TTL expiry).
+    struct UnfilteredCountCacheEntry {
+        uint64_t changeSequence{0};
+        int64_t count{0};
+        bool valid{false};
+    };
+    mutable std::array<UnfilteredCountCacheEntry, 8> unfilteredCountCache_{};
+    mutable std::mutex unfilteredCountCacheMutex_;
+    mutable std::mutex unfilteredCountRefreshMutex_;
 
     std::string generateValueCountsCacheKey(const std::vector<std::string>& keys,
                                             const DocumentQueryOptions& options) const;
@@ -1391,8 +1698,6 @@ private:
     Result<std::vector<DocumentInfo>>
     queryDocumentsBySpec(Database& db, const sql::QuerySpec& spec,
                          const std::function<Result<void>(Statement&)>& binder) const;
-
-    Result<void> ensureFuzzyIndexInitialized();
 
     Result<int64_t> queryTotalSizeBytesForInitialization();
     Result<std::unordered_map<std::string, int64_t>> queryExtensionCountsForInitialization();
@@ -1431,14 +1736,26 @@ private:
     mutable std::vector<int64_t> ftsIndexedIdsCache_;
     mutable std::atomic<bool> ftsIndexedIdsCacheReady_{false};
 
+    // Batched search_history buffer so high-QPS read-only search workloads do not commit a
+    // SQLite write transaction on every search RPC (which advances WalIndexHdr and resets
+    // every reader's 32 MiB page cache). Flushed on batch/age threshold, getRecentSearches(),
+    // and shutdown().
+    void flushPendingSearchHistory();
+    mutable std::mutex searchHistoryFlushMutex_;
+    mutable std::mutex searchHistoryMutex_;
+    std::vector<SearchHistoryEntry> pendingSearchHistory_;
+    std::size_t pendingSearchHistoryMaxEntries_{0};
+    std::chrono::steady_clock::time_point lastSearchHistoryFlush_{std::chrono::steady_clock::now()};
+
     // Helper method to execute queries on a pool with retry for lock errors.
     // Emits detailed timing when YAMS_METADATA_TRACE=1:
     //   - acquire_ms: pool connection acquisition latency
     //   - query_ms: function execution latency on the acquired connection
     //   - total_ms: attempt total latency
-    template <typename T>
-    Result<T> executeQueryOnPool(ConnectionPool& pool, std::string_view route,
-                                 const std::function<Result<T>(Database&)>& func) {
+    template <typename T, typename Fn>
+    requires std::invocable<Fn&, Database&> &&
+             std::convertible_to<std::invoke_result_t<Fn&, Database&>, Result<T>>
+    Result<T> executeQueryOnPool(ConnectionPool& pool, std::string_view route, Fn&& func) {
         // Retry lock errors with exponential backoff.
         // IMPORTANT: std::this_thread::sleep_for() blocks the calling worker thread,
         // so aggressive retries cause system-wide starvation when all WorkCoordinator
@@ -1498,7 +1815,7 @@ private:
 
                 const auto queryStart = std::chrono::steady_clock::now();
                 try {
-                    result = func(**conn);
+                    result = std::invoke(func, **conn);
                 } catch (const std::exception& e) {
                     result = Error{ErrorCode::DatabaseError, e.what()};
                 }
@@ -1554,14 +1871,23 @@ private:
             // Holding the single write connection while sleeping would serialize unrelated
             // writes behind this failed attempt and amplify WriteCoordinator queue waits.
 
-            // Check if it's a lock error that we should retry
-            bool isLockError = storage::sqlite_retry::isBusyOrLockedMessage(result.error().message);
+            // Policy / client precondition errors (PermissionDenied, Conflict, ResourceExhausted,
+            // InvalidArgument, NotFound) are deterministic and must never be misclassified as
+            // transient SQLite lock contention (e.g., error text mentioning "locked" metadata).
+            const auto errCode = result.error().code;
+            const bool isDeterministicPolicyError =
+                errCode == ErrorCode::PermissionDenied || errCode == ErrorCode::Conflict ||
+                errCode == ErrorCode::ResourceExhausted || errCode == ErrorCode::InvalidArgument ||
+                errCode == ErrorCode::NotFound;
+            bool isLockError = !isDeterministicPolicyError &&
+                               storage::sqlite_retry::isBusyOrLockedMessage(result.error().message);
             // Only FOREIGN KEY constraint failures can be transient (a referenced row may
             // not have committed yet on a concurrent connection). UNIQUE / NOT NULL / CHECK /
             // PRIMARY KEY failures are deterministic and never succeed on retry, so retrying
             // them only burns the budget and backs up the WriteCoordinator queue.
-            bool isRetryable = isLockError || storage::sqlite_retry::isTransientConstraintMessage(
-                                                  result.error().message);
+            bool isRetryable = !isDeterministicPolicyError &&
+                               (isLockError || storage::sqlite_retry::isTransientConstraintMessage(
+                                                   result.error().message));
 
             if (!isRetryable || attempt == retryPolicy.maxRetries - 1) {
                 // Non-retryable error or final attempt - report and return error
@@ -1591,35 +1917,41 @@ private:
         return Error{ErrorCode::DatabaseError, "executeQueryOnPool: unexpected retry loop exit"};
     }
 
-    template <typename T>
-    Result<T> executeReadQuery(const std::function<Result<T>(Database&)>& func) {
+    template <typename T, typename Fn>
+    requires std::invocable<Fn&, Database&> &&
+             std::convertible_to<std::invoke_result_t<Fn&, Database&>, Result<T>>
+    Result<T> executeReadQuery(Fn&& func) {
         ConnectionPool& readPool = (readPool_ != nullptr) ? *readPool_ : pool_;
         if (current_metadata_op().empty()) {
             MetadataOpScope opScope("read_query");
-            return executeQueryOnPool<T>(readPool, "read", func);
+            return executeQueryOnPool<T>(readPool, "read", std::forward<Fn>(func));
         }
-        return executeQueryOnPool<T>(readPool, "read", func);
+        return executeQueryOnPool<T>(readPool, "read", std::forward<Fn>(func));
     }
 
     // An untagged write is named after its calling method, so pool waits, traces and timeout
     // holder lists say which repository operation queued for the single write connection.
-    template <typename T>
-    Result<T> executeWriteQuery(const std::function<Result<T>(Database&)>& func,
+    template <typename T, typename Fn>
+    requires std::invocable<Fn&, Database&> &&
+             std::convertible_to<std::invoke_result_t<Fn&, Database&>, Result<T>>
+    Result<T> executeWriteQuery(Fn&& func,
                                 std::source_location caller = std::source_location::current()) {
         ensureCountersInitialized();
         if (current_metadata_op().empty()) {
             MetadataOpScope opScope(caller.function_name());
-            return executeQueryOnPool<T>(pool_, "write", func);
+            return executeQueryOnPool<T>(pool_, "write", std::forward<Fn>(func));
         }
-        return executeQueryOnPool<T>(pool_, "write", func);
+        return executeQueryOnPool<T>(pool_, "write", std::forward<Fn>(func));
     }
 
     /// Best-effort write: single attempt with no retries. If the database is locked,
     /// the operation is dropped rather than blocking the calling thread. Used for
     /// non-critical telemetry like feedback events where write contention would
     /// otherwise starve worker threads under concurrent load.
-    template <typename T>
-    Result<T> executeBestEffortWrite(const std::function<Result<T>(Database&)>& func) {
+    template <typename T, typename Fn>
+    requires std::invocable<Fn&, Database&> &&
+             std::convertible_to<std::invoke_result_t<Fn&, Database&>, Result<T>>
+    Result<T> executeBestEffortWrite(Fn&& func) {
         const bool hasExistingOp = !current_metadata_op().empty();
         std::string_view prevOp{};
         if (!hasExistingOp) {
@@ -1649,7 +1981,7 @@ private:
 
         Result<T> result;
         try {
-            result = func(**conn);
+            result = std::invoke(func, **conn);
         } catch (const std::exception& e) {
             result = Error{ErrorCode::DatabaseError, e.what()};
         }
@@ -1677,10 +2009,12 @@ private:
         return Error{result.error()};
     }
 
-    template <typename T>
-    Result<T> executeQuery(std::function<Result<T>(Database&)> func,
+    template <typename T, typename Fn>
+    requires std::invocable<Fn&, Database&> &&
+             std::convertible_to<std::invoke_result_t<Fn&, Database&>, Result<T>>
+    Result<T> executeQuery(Fn&& func,
                            std::source_location caller = std::source_location::current()) {
-        return executeWriteQuery<T>(std::move(func), caller);
+        return executeWriteQuery<T>(std::forward<Fn>(func), caller);
     }
 };
 

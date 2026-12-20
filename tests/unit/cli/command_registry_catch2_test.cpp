@@ -79,13 +79,17 @@ private:
 
 } // namespace
 
-TEST_CASE("CommandRegistry - minimal fast path names stay registered", "[cli][registry][catch2]") {
-    yams::cli::YamsCLI cli;
+TEST_CASE("CommandRegistry - minimal fast path registers all built-in commands and aliases",
+          "[cli][registry][catch2]") {
+    for (const char* cmd : {"status", "list", "search", "daemon", "grep", "cat", "get", "add",
+                            "graph", "rm", "ls", "stats", "plugins"}) {
+        yams::cli::YamsCLI cli;
+        INFO(cmd);
+        CHECK(yams::cli::CommandRegistry::registerMinimalCommandSet(&cli, cmd));
+    }
 
-    CHECK(yams::cli::CommandRegistry::registerMinimalCommandSet(&cli, "status"));
-    CHECK(yams::cli::CommandRegistry::registerMinimalCommandSet(&cli, "list"));
-    CHECK(yams::cli::CommandRegistry::registerMinimalCommandSet(&cli, "search"));
-    CHECK_FALSE(yams::cli::CommandRegistry::registerMinimalCommandSet(&cli, "graph"));
+    yams::cli::YamsCLI cli;
+    CHECK_FALSE(yams::cli::CommandRegistry::registerMinimalCommandSet(&cli, ""));
     CHECK_FALSE(yams::cli::CommandRegistry::registerMinimalCommandSet(&cli, "missing"));
 }
 
@@ -98,6 +102,10 @@ TEST_CASE("YamsCLI rejects unknown arguments instead of silently ignoring them",
     }
     SECTION("Unknown command option") {
         CHECK(helper.runCommand({"yams", "completion", "bash", "--definitely-invalid"}) != 0);
+    }
+    SECTION("Unknown subcommand option fails before callback runs") {
+        yams::test::ScopedEnvVar oneShot{"YAMS_CLI_ONE_SHOT", std::optional<std::string>("1")};
+        CHECK(helper.runCommand({"yams", "daemon", "stop", "--definitely-invalid"}) == 2);
     }
     SECTION("Multiple top-level commands") {
         CHECK(helper.runCommand({"yams", "completion", "bash", "completion", "zsh"}) != 0);
@@ -156,7 +164,7 @@ std::vector<std::vector<std::string>> helpListedCommandNames(const std::string& 
     std::string line;
     bool inSubcommands = false;
     while (std::getline(in, line)) {
-        if (line.rfind("Subcommands:", 0) == 0) {
+        if (line.rfind("Subcommands:", 0) == 0 || line.rfind("SUBCOMMANDS:", 0) == 0) {
             inSubcommands = true;
             continue;
         }

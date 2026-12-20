@@ -7,11 +7,14 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
+#include <limits>
 #include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 
 namespace yams::app::services {
 
@@ -33,15 +36,35 @@ std::string normalizeExtension(std::string_view ext) {
     return out;
 }
 
-magic::PruneCategory
-classifyPruneCandidate(const metadata::DocumentInfo& doc,
-                       const std::shared_ptr<api::IContentStore>& contentStore) {
+template <typename MatchPred>
+magic::PruneCategory classifyPruneCandidate(const metadata::DocumentInfo& doc,
+                                            const std::shared_ptr<api::IContentStore>& contentStore,
+                                            bool allowSignatureProbe,
+                                            const MatchPred& matchesCategory) {
     auto category = magic::getPruneCategory(doc.filePath, doc.fileExtension, doc.mimeType);
     // For extensionless files, a definitive signature is more specific than a generic path rule
     // such as a parent build directory.
     const bool needsSignature =
         doc.fileExtension.empty() || std::filesystem::path(doc.filePath).extension().empty();
-    if (!needsSignature || !contentStore || doc.sha256Hash.empty()) {
+    if (!needsSignature) {
+        return category;
+    }
+
+    // Skip blob reads when metadata already carries a specific MIME type (anything other than
+    // empty or generic application/octet-stream).
+    const bool hasSpecificMime =
+        !doc.mimeType.empty() && doc.mimeType != "application/octet-stream";
+    if (hasSpecificMime) {
+        const auto mimeCategory = magic::getPruneCategory({}, {}, doc.mimeType);
+        return mimeCategory != magic::PruneCategory::None ? mimeCategory : category;
+    }
+
+    // Only probe magic bytes if the signature result can change whether this document matches:
+    // either requested categories can match a signature-derived category (BuildExecutable or
+    // BuildObject), or the path-derived category already matches and a binary signature would
+    // override and exclude it (e.g., an ELF binary under .cache/ when pruning --category cache).
+    const bool mayChangeMatch = allowSignatureProbe || matchesCategory(category);
+    if (!mayChangeMatch || !contentStore || doc.sha256Hash.empty()) {
         return category;
     }
 
@@ -58,6 +81,8 @@ classifyPruneCandidate(const metadata::DocumentInfo& doc,
 
 std::vector<PruneCandidate>
 buildPruneCandidates(std::span<const metadata::DocumentInfo> docs, const PruneConfig& config,
+                     std::chrono::system_clock::time_point now,
+                     const std::unordered_set<std::string>& normalizedExtensions,
                      const std::shared_ptr<api::IContentStore>& contentStore) {
     std::vector<PruneCandidate> candidates;
 
@@ -69,10 +94,15 @@ buildPruneCandidates(std::span<const metadata::DocumentInfo> docs, const PruneCo
         });
     };
 
+    // Signature sniffing via magic::detect_mime_type -> magic::getPruneCategory({}, {}, mime) can
+    // only yield BuildExecutable or BuildObject. Skip content reads when neither is requested.
+    const bool allowSignatureProbe = config.categories.empty() ||
+                                     matchesCategory(magic::PruneCategory::BuildExecutable) ||
+                                     matchesCategory(magic::PruneCategory::BuildObject);
+
     auto meetsAgeCriteria = [&](const metadata::DocumentInfo& doc) -> bool {
         if (config.minAge.count() == 0)
             return true;
-        auto now = std::chrono::system_clock::now();
         auto fileAge = std::chrono::duration_cast<std::chrono::seconds>(now - doc.modifiedTime);
         return fileAge >= config.minAge;
     };
@@ -82,12 +112,9 @@ buildPruneCandidates(std::span<const metadata::DocumentInfo> docs, const PruneCo
     };
 
     auto meetsExtensionCriteria = [&](const metadata::DocumentInfo& doc) -> bool {
-        if (config.extensions.empty())
+        if (normalizedExtensions.empty())
             return true;
-        const auto docExtension = normalizeExtension(doc.fileExtension);
-        return std::ranges::any_of(config.extensions, [&](const auto& ext) {
-            return docExtension == normalizeExtension(ext);
-        });
+        return normalizedExtensions.contains(normalizeExtension(doc.fileExtension));
     };
 
     for (const auto& doc : docs) {
@@ -97,7 +124,8 @@ buildPruneCandidates(std::span<const metadata::DocumentInfo> docs, const PruneCo
             continue;
         if (!meetsExtensionCriteria(doc))
             continue;
-        const auto category = classifyPruneCandidate(doc, contentStore);
+        const auto category =
+            classifyPruneCandidate(doc, contentStore, allowSignatureProbe, matchesCategory);
         if (!matchesCategory(category))
             continue;
 
@@ -119,7 +147,41 @@ buildPruneCandidates(std::span<const metadata::DocumentInfo> docs, const PruneCo
 Result<std::vector<PruneCandidate>>
 queryPruneCandidates(metadata::MetadataRepository& repo, const PruneConfig& config,
                      const std::shared_ptr<api::IContentStore>& contentStore) {
-    auto docsResult = repo.queryDocuments(metadata::DocumentQueryOptions{});
+    const auto now = std::chrono::system_clock::now();
+
+    std::unordered_set<std::string> normalizedExtensions;
+    metadata::DocumentQueryOptions queryOptions;
+    if (repo.supportsDocumentPaths()) {
+        queryOptions.usePathLocations = true;
+        queryOptions.currentPathsOnly = true;
+    }
+
+    if (config.minAge.count() > 0) {
+        const auto cutoff = std::chrono::floor<std::chrono::seconds>(now - config.minAge);
+        queryOptions.modifiedBefore = cutoff.time_since_epoch().count();
+    }
+    if (config.minSize > 0) {
+        queryOptions.minFileSize = config.minSize;
+    }
+    if (config.maxSize < std::numeric_limits<int64_t>::max()) {
+        queryOptions.maxFileSize = config.maxSize;
+    }
+    if (!config.extensions.empty()) {
+        queryOptions.extensionsCaseInsensitive = true;
+        normalizedExtensions.reserve(config.extensions.size());
+        queryOptions.extensions.reserve(config.extensions.size() * 2);
+        for (const auto& ext : config.extensions) {
+            auto norm = normalizeExtension(ext);
+            if (normalizedExtensions.insert(norm).second) {
+                queryOptions.extensions.push_back(norm);
+                if (!norm.empty()) {
+                    queryOptions.extensions.push_back("." + norm);
+                }
+            }
+        }
+    }
+
+    auto docsResult = repo.queryDocuments(queryOptions);
     if (!docsResult) {
         return Error{docsResult.error().code,
                      "Failed to query documents for prune: " + docsResult.error().message};
@@ -128,7 +190,8 @@ queryPruneCandidates(metadata::MetadataRepository& repo, const PruneConfig& conf
     auto& allDocs = docsResult.value();
     spdlog::debug("Prune query: scanning {} documents", allDocs.size());
 
-    auto candidates = buildPruneCandidates(allDocs, config, contentStore);
+    auto candidates =
+        buildPruneCandidates(allDocs, config, now, normalizedExtensions, contentStore);
 
     spdlog::info("Prune query: found {} candidates", candidates.size());
     return candidates;

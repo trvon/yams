@@ -82,6 +82,14 @@ RUN if [ "$(uname -m)" = "aarch64" ]; then \
         printf -- '--gcc-triple=%s\n' "$(gcc -dumpmachine)" > /usr/bin/arm64-pc-linux.cfg; \
     fi
 
+# Arch Linux ARM GCC 16.1.1 shipped libstdc++.modules.json with "/include/c++/..." missing
+# its "/usr" prefix, breaking CMake 4.5 module discovery during try_compile.
+RUN for f in /usr/lib*/libstdc++.modules.json /usr/lib/gcc/*/*/libstdc++.modules.json; do \
+        if [ -f "$f" ] && grep -q '"/include/c++/' "$f" && [ ! -d /include/c++ ] && [ -d /usr/include/c++ ]; then \
+            sed -i 's|"/include/c++/|"/usr/include/c++/|g' "$f"; \
+        fi; \
+    done
+
 # Configure Conan baseline profile
 RUN conan profile detect --force && \
     conan remote list 2>/dev/null || conan remote add conancenter https://center.conan.io && \

@@ -19,6 +19,8 @@ if get_option('wasi')
   yams_mcp_sources += 'mcp_wasi_handlers.cpp'
 else
   yams_mcp_sources += [
+    'mcp_server_tool_registry_documents.cpp',
+    'mcp_server_tool_registry_session_graph.cpp',
     'mcp_handlers_query.cpp',
     'mcp_handlers_write.cpp',
     'mcp_handlers_graph_session.cpp',

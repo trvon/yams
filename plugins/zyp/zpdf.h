@@ -33,6 +33,17 @@ typedef struct {
     double font_size;      /**< Font size in points */
 } CTextSpan;
 
+/**
+ * A word and its box in PDF user space (y up), from glyph metrics and the
+ * page's text and graphics matrices. Used by zpdf_extract_words().
+ */
+typedef struct {
+    double x0, y0, x1, y1; /**< Box in user space */
+    const uint8_t* text;   /**< UTF-8 text (not null-terminated) */
+    size_t text_len;       /**< Length of text in bytes */
+    double font_size;      /**< Em size in user space */
+} CWord;
+
 /* ============================================================================
  * Document Lifecycle
  * ============================================================================ */
@@ -195,6 +206,27 @@ void zpdf_free_buffer(uint8_t* ptr, size_t len);
  * @param count Number of spans
  */
 void zpdf_free_bounds(CTextSpan* ptr, size_t count);
+
+/**
+ * Words on a page in content order, with boxes in user space.
+ *
+ * @param handle Document handle
+ * @param page_num 0-based page
+ * @param out_count Receives the word count (0 when the page has no text)
+ * @return Array to free with zpdf_free_words(), or NULL
+ */
+CWord* zpdf_extract_words(ZpdfDocument* handle, int page_num, size_t* out_count);
+
+/** Free an array returned by zpdf_extract_words(). */
+void zpdf_free_words(CWord* ptr, size_t count);
+
+/**
+ * Page boxes as [x0, y0, x1, y1] in user space and /Rotate in degrees.
+ *
+ * @return 0 on success, -1 on error
+ */
+int zpdf_get_page_geometry(ZpdfDocument* handle, int page_num, double media_box[4],
+                           double crop_box[4], int* rotation);
 
 #ifdef __cplusplus
 }

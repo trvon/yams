@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yams/core/cpp23_features.hpp>
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -17,7 +19,6 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-#include "IComponent.h"
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -30,27 +31,22 @@
 #include <boost/asio/use_future.hpp>
 #include <yams/app/services/services.hpp>
 #include <yams/app/services/session_service.hpp>
-#include <yams/common/pattern_utils.h>
 #include <yams/compat/thread_stop_compat.h>
 #include <yams/core/types.h>
 #include <yams/daemon/components/AsyncInitOrchestrator.h>
-#include <yams/daemon/components/CheckpointManager.h>
 #include <yams/daemon/components/ConfigResolver.h>
 #include <yams/daemon/components/DaemonLifecycleFsm.h>
 #include <yams/daemon/components/DatabaseManager.h>
 #include <yams/daemon/components/EmbeddingLifecycleManager.h>
 #include <yams/daemon/components/EmbeddingProviderFsm.h>
-#include <yams/daemon/components/EmbeddingService.h>
-#include <yams/daemon/components/GrepTrigramIndexer.h>
+#include <yams/daemon/components/IComponent.h>
 #include <yams/daemon/components/IngestMetricsPublisher.h>
 #include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/PluginHostFsm.h>
 #include <yams/daemon/components/PluginManager.h>
 #include <yams/daemon/components/PostIngestQueue.h>
 #include <yams/daemon/components/RepairServiceHost.h>
-#include <yams/daemon/components/RequestExecutor.h>
 #include <yams/daemon/components/SearchAdmissionController.h>
-#include <yams/daemon/components/SearchComponent.h>
 #include <yams/daemon/components/SearchEngineFsm.h>
 #include <yams/daemon/components/SearchEngineManager.h>
 #include <yams/daemon/components/ServiceManagerFsm.h>
@@ -62,21 +58,12 @@
 #include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/components/TuningConfig.h>
 #include <yams/daemon/components/VectorSystemManager.h>
-#include <yams/daemon/components/WorkCoordinator.h>
-#include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/daemon/daemon.h>
-#include <yams/daemon/ipc/retrieval_session.h>
-#include <yams/daemon/p2p/p2p_manager.h>
-#include <yams/daemon/resource/abi_entity_extractor_adapter.h>
 #include <yams/daemon/resource/external_plugin_host.h>
 #include <yams/daemon/resource/plugin_host.h>
-#include <yams/extraction/content_extractor.h>
 #include <yams/memory_sync/apply_health.h>
-#include <yams/memory_sync/memory_sync_service.h>
 #include <yams/profiling.h>
-#include <yams/search/search_engine.h>
 #include <yams/search/search_execution_context.h>
-#include <yams/vector/vector_database.h>
 
 // Forward declarations for services
 namespace yams::api {
@@ -90,7 +77,15 @@ class MetadataRepository;
 } // namespace yams::metadata
 namespace yams::memory_sync {
 class MemorySyncService;
+enum class EraseReadinessProbe : std::uint8_t;
 } // namespace yams::memory_sync
+
+namespace yams::daemon::p2p {
+class P2pManager;
+struct P2pLocalIdentity;
+struct P2pSyncResult;
+struct PeerRegistryRecord;
+} // namespace yams::daemon::p2p
 namespace yams::search {
 class SearchEngine;
 class SearchEngineBuilder;
@@ -103,14 +98,27 @@ namespace simeon {
 class StaticEmbedding;
 }
 
+namespace yams::extraction {
+class IContentExtractor;
+}
+
 namespace yams::daemon {
 
+class AbiEntityExtractorAdapter;
+class CheckpointManager;
+class EmbeddingPhaseTimingSink;
+class EmbeddingService;
 class ExternalPluginHost;
+class GrepTrigramIndexer;
 class IModelProvider;
+class RequestExecutor;
 class RetrievalSessionManager;
+class SearchComponent;
 class TuningManager;
 class BackgroundTaskManager;
 class VectorIndexCoordinator;
+class WorkCoordinator;
+class WriteCoordinator;
 } // namespace yams::daemon
 
 namespace yams::daemon {
@@ -146,6 +154,12 @@ public:
     }
 
     void shutdown() override;
+    /// True when shutdown() kept the request executor alive because WorkCoordinator workers
+    /// did not quiesce. Request frames it holds may still own sockets and strands bound to the
+    /// daemon's I/O context, so that context must outlive the process too.
+    bool requestExecutorRetained() const noexcept {
+        return requestExecutorRetained_.load(std::memory_order_acquire);
+    }
 
     void prepareForRestart() {
         serviceFsm_.reset();
@@ -187,8 +201,9 @@ public:
     }
     WorkCoordinator* getWorkCoordinator() const { return workCoordinator_.get(); }
     boost::asio::any_io_executor getCliExecutor() const;
+    boost::asio::any_io_executor getSearchExecutor();
     std::shared_ptr<PostIngestQueue> getPostIngestQueue() const {
-        return std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+        return postIngest_.load(std::memory_order_acquire);
     }
 
     struct MemorySyncStatus {
@@ -325,53 +340,7 @@ public:
                snapshot.postIngestQueued == 0 && snapshot.postIngestInFlight == 0;
     }
 
-    yams::search::IndexFreshnessSnapshot getIndexFreshnessSnapshot() const {
-        yams::search::IndexFreshnessSnapshot snapshot;
-        const auto ingest = getIngestMetricsSnapshot();
-        snapshot.ingestQueued = static_cast<std::uint32_t>(
-            std::min<std::size_t>(ingest.queued, std::numeric_limits<std::uint32_t>::max()));
-        snapshot.ingestInFlight = static_cast<std::uint32_t>(
-            std::min<std::size_t>(ingest.active, std::numeric_limits<std::uint32_t>::max()));
-        if (auto postIngest = getPostIngestQueue()) {
-            snapshot.postIngestQueued = static_cast<std::uint32_t>(std::min<std::size_t>(
-                postIngest->size(), std::numeric_limits<std::uint32_t>::max()));
-            snapshot.postIngestInFlight = static_cast<std::uint32_t>(std::min<std::size_t>(
-                postIngest->totalInFlight(), std::numeric_limits<std::uint32_t>::max()));
-        }
-        const auto lexicalDelta = searchEngineManager_.getLexicalDeltaSnapshot();
-        snapshot.lexicalDeltaQueuedEpoch = lexicalDelta.queuedEpoch;
-        snapshot.lexicalDeltaPublishedEpoch = lexicalDelta.publishedEpoch;
-        snapshot.lexicalDeltaPendingDocs = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            lexicalDelta.pendingDocs, std::numeric_limits<std::uint32_t>::max()));
-        snapshot.lexicalDeltaPublishedDocs = lexicalDelta.publishedDocs;
-        snapshot.lexicalDeltaRecentDocs = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            lexicalDelta.recentDocs, std::numeric_limits<std::uint32_t>::max()));
-        const auto topology = topologyManager_.getTelemetrySnapshot();
-        snapshot.topologyStatusKnown = true;
-        snapshot.topologyEpoch = topologyManager_.publishedEpoch();
-        snapshot.topologyArtifactsFresh = topology.artifactsFresh;
-        snapshot.topologyRebuildRunning = topology.rebuildRunning;
-        snapshot.topologyDirtyDocuments = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            topology.dirtyDocumentCount, std::numeric_limits<std::uint32_t>::max()));
-        const auto searchSnapshot = searchEngineManager_.getSnapshot();
-        snapshot.awaitingDrain = searchSnapshot.state == SearchEngineState::AwaitingDrain;
-        snapshot.lexicalReady = searchSnapshot.state == SearchEngineState::Ready;
-        snapshot.vectorReady = searchSnapshot.vectorEnabled && snapshot.lexicalReady;
-        snapshot.kgReady = snapshot.lexicalReady && snapshot.postIngestQueued == 0 &&
-                           snapshot.postIngestInFlight == 0;
-        snapshot.topologyReady = isTopologyRoutingReady(snapshot);
-        if (auto engine = searchEngineManager_.getCachedEngine()) {
-            const auto lexical = engine->getSimeonLexicalStatus();
-            snapshot.simeonLexicalConfigured = lexical.configured;
-            snapshot.simeonLexicalReady = lexical.ready;
-            snapshot.simeonLexicalBuilding = lexical.building;
-            snapshot.simeonFragmentGeometryReady = lexical.fragmentGeometryReady;
-            snapshot.simeonLexicalConceptMiningEnabled = lexical.conceptMiningEnabled;
-            snapshot.simeonLexicalDocCount = lexical.docCount;
-            snapshot.simeonLexicalConceptCount = lexical.conceptCount;
-        }
-        return snapshot;
-    }
+    yams::search::IndexFreshnessSnapshot getIndexFreshnessSnapshot() const;
     std::vector<std::string> getRecentLexicalDeltaHashes() const {
         return searchEngineManager_.getRecentLexicalDeltaHashes();
     }
@@ -409,7 +378,7 @@ public:
         [[maybe_unused]] auto publication = TuneAdvisor::beginConfiguredOverridePublication();
         auto applied = cfg;
         const auto previous = getTuningConfig();
-        auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+        auto piq = postIngest_.load(std::memory_order_acquire);
         if (piq) {
             // Channel capacity is construction-time state. Preserve the effective value during a
             // live update so configuration/status cannot claim a resize that did not occur.
@@ -444,7 +413,7 @@ public:
     }
 
     bool hasTitleExtractor() const {
-        auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+        auto piq = postIngest_.load(std::memory_order_acquire);
         return piq && piq->hasTitleExtractor();
     }
 
@@ -474,14 +443,15 @@ public:
         return SessionWatcher::targets(sessions);
     }
 #ifdef YAMS_TESTING
-    void __test_setWriteCoordinator(std::unique_ptr<WriteCoordinator> coordinator) {
+    template <typename CoordinatorT = WriteCoordinator>
+    void __test_setWriteCoordinator(std::unique_ptr<CoordinatorT> coordinator) {
         writeCoordinator_ = std::move(coordinator);
     }
     yams::memory_sync::MemorySyncService* testingMemorySyncService() const noexcept {
         return memorySync_.get();
     }
-    void
-    testingSetMemorySyncService(std::unique_ptr<yams::memory_sync::MemorySyncService> service) {
+    template <typename ServiceT = yams::memory_sync::MemorySyncService>
+    void testingSetMemorySyncService(std::unique_ptr<ServiceT> service) {
         memorySync_ = std::move(service);
     }
     void testingSetMemorySyncStageObserver(std::function<void(std::string_view)> observer) {
@@ -668,6 +638,7 @@ public:
     std::shared_ptr<boost::asio::steady_timer> grepTrigramTimer_;
     void startGrepTrigramIndexerOn(const boost::asio::any_io_executor& executor);
     void stopGrepTrigramIndexerForShutdown();
+    void stopMemorySyncForShutdown();
     boost::asio::awaitable<void> co_runGrepTrigramIndexer();
     std::chrono::milliseconds runGrepTrigramIteration();
     yams::compat::stop_source sessionWatchStopSource_;
@@ -687,9 +658,7 @@ public:
     SearchComponent* getSearchComponent() const { return searchComponent_.get(); }
 
     std::size_t getWorkerActive() const { return metricsPublisher_.workerActive(); }
-    std::size_t getWorkerThreads() const {
-        return workCoordinator_ ? workCoordinator_->getWorkerCount() : 0;
-    }
+    std::size_t getWorkerThreads() const;
 
     std::size_t getEmbeddingInFlightJobs() const { return embeddingLifecycle_.inFlightJobs(); }
     std::size_t getEmbeddingQueuedJobs() const { return embeddingLifecycle_.queuedJobs(); }
@@ -715,11 +684,7 @@ public:
     uint64_t getEmbeddingSemanticUpdateErrors() const {
         return embeddingLifecycle_.semanticUpdateErrors();
     }
-    void setEmbeddingPhaseTimingSink(std::shared_ptr<EmbeddingPhaseTimingSink> sink) {
-        if (embeddingService_) {
-            embeddingService_->setPhaseTimingSink(std::move(sink));
-        }
-    }
+    void setEmbeddingPhaseTimingSink(std::shared_ptr<EmbeddingPhaseTimingSink> sink);
 
     RetrievalSessionManager* getRetrievalSessionManager() const { return retrievalSessions_.get(); }
 
@@ -758,7 +723,7 @@ public:
     // Expose resolved daemon configuration for components that need paths
     const DaemonConfig& getConfig() const { return config_; }
     std::shared_ptr<const ResolvedEmbeddingConfig> getResolvedEmbeddingConfig() const {
-        return std::atomic_load_explicit(&embeddingConfig_, std::memory_order_acquire);
+        return embeddingConfig_.load(std::memory_order_acquire);
     }
     const StateComponent& getState() const { return state_; }
     /// Owning snapshot: bootstrap/fallback may republish the active root while metrics reads it.
@@ -769,14 +734,8 @@ public:
 
     /// Resolved live daemon log file path (empty when the daemon was not configured with one).
     const std::filesystem::path& getResolvedLogFilePath() const { return config_.logFile; }
-    std::string getMetadataDatabasePath() const {
-        auto db = std::atomic_load_explicit(&database_, std::memory_order_acquire);
-        return db ? db->path() : std::string{};
-    }
-    std::string getVectorDatabasePath() const {
-        auto vectorDb = getVectorDatabase();
-        return vectorDb ? vectorDb->getConfig().database_path : std::string{};
-    }
+    std::string getMetadataDatabasePath() const;
+    std::string getVectorDatabasePath() const;
     Result<bool> adoptModelProviderFromHosts(const std::string& preferredName = "");
 
     boost::asio::awaitable<Result<size_t>> autoloadPluginsNow();
@@ -798,8 +757,6 @@ public:
     void clearModelProviderError();
 
     boost::asio::awaitable<void> co_enableEmbeddingsAndRebuild();
-
-    Result<void> ensureEmbeddingGeneratorFor(const std::string& modelName);
 
     boost::asio::awaitable<Result<void>> initializeAsyncAwaitable(yams::compat::stop_token token);
 
@@ -826,7 +783,8 @@ public:
             databaseManager_->setKgStore(std::move(store));
         }
     }
-    void __test_setRetrievalSessionManager(std::unique_ptr<RetrievalSessionManager> sessions) {
+    template <typename SessionsT = RetrievalSessionManager>
+    void __test_setRetrievalSessionManager(std::unique_ptr<SessionsT> sessions) {
         retrievalSessions_ = std::move(sessions);
     }
     void __test_setGraphQueryService(
@@ -899,20 +857,19 @@ private:
     void scheduleTopologyRebuildRetry(const std::string& reason, std::chrono::milliseconds delay);
 
     std::shared_ptr<GraphComponent> loadGraphComponent() const {
-        return std::atomic_load_explicit(&graphComponent_, std::memory_order_acquire);
+        return graphComponent_.load(std::memory_order_acquire);
     }
 
     void storeGraphComponent(std::shared_ptr<GraphComponent> component) {
-        std::atomic_store_explicit(&graphComponent_, std::move(component),
-                                   std::memory_order_release);
+        graphComponent_.store(std::move(component), std::memory_order_release);
     }
 
     std::shared_ptr<IModelProvider> loadModelProvider() const {
-        return std::atomic_load_explicit(&modelProvider_, std::memory_order_acquire);
+        return modelProvider_.load(std::memory_order_acquire);
     }
 
     void storeModelProvider(std::shared_ptr<IModelProvider> provider) {
-        std::atomic_store_explicit(&modelProvider_, std::move(provider), std::memory_order_release);
+        modelProvider_.store(std::move(provider), std::memory_order_release);
     }
 
     size_t getEmbeddingDimension() const { return embeddingLifecycle_.getEmbeddingDimension(); }
@@ -1031,10 +988,10 @@ private:
     StateComponent& state_;
 
     // All the services managed by this component
-    std::shared_ptr<metadata::Database> database_;
-    std::shared_ptr<GraphComponent> graphComponent_;
+    yams::features::AtomicSharedPtr<metadata::Database> database_;
+    yams::features::AtomicSharedPtr<GraphComponent> graphComponent_;
     std::shared_ptr<app::services::IGraphQueryService> graphQueryServiceOverride_;
-    std::shared_ptr<IModelProvider> modelProvider_;
+    yams::features::AtomicSharedPtr<IModelProvider> modelProvider_;
     std::shared_ptr<IModelProvider> simeonRerankerProvider_;
     // Static-embedding table from <dataDir>/models/static/*.smstat, loaded once (see
     // loadStaticEmbeddingTable()).
@@ -1053,7 +1010,7 @@ private:
     SearchAdmissionController searchAdmission_;
     IngestMetricsPublisher metricsPublisher_;
 
-    std::shared_ptr<const ResolvedEmbeddingConfig> embeddingConfig_;
+    yams::features::AtomicSharedPtr<const ResolvedEmbeddingConfig> embeddingConfig_;
     EmbeddingLifecycleManager embeddingLifecycle_;
 
     boost::asio::cancellation_signal shutdownSignal_;
@@ -1061,6 +1018,7 @@ private:
     /// so long request loops return OperationCancelled instead of pinning WorkCoordinator workers.
     std::shared_ptr<std::atomic<bool>> shutdownCancellation_ =
         std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<app::services::VerifiedBlobCache> verifiedBlobCache_;
 
     std::unique_ptr<WorkCoordinator> workCoordinator_;
     /// Dedicated thread pool for blocking I/O (database open, migrations).
@@ -1074,10 +1032,10 @@ private:
     std::optional<boost::asio::strand<boost::asio::any_io_executor>> modelStrand_;
     mutable std::mutex resolvedDataDirMutex_;
     std::filesystem::path resolvedDataDir_;
-    std::shared_ptr<PostIngestQueue> postIngest_;
-    std::shared_ptr<EmbeddingService> embeddingService_;
+    yams::features::AtomicSharedPtr<PostIngestQueue> postIngest_;
+    yams::features::AtomicSharedPtr<EmbeddingService> embeddingService_;
     std::unique_ptr<WriteCoordinator> writeCoordinator_;
-    std::shared_ptr<metadata::MetadataInsertWriter> metadataInsertWriter_;
+    yams::features::AtomicSharedPtr<metadata::MetadataInsertWriter> metadataInsertWriter_;
     RepairServiceHost repairServiceHost_;
     TopologyManager topologyManager_;
     mutable std::mutex contentExtractorsMutex_;
@@ -1090,6 +1048,7 @@ private:
     std::atomic<uint32_t> ingestStoreBatchSize_{64};
 
     std::atomic<bool> shutdownInvoked_{false};
+    std::atomic<bool> requestExecutorRetained_{false};
     std::atomic<bool> databaseIntegrityStampEligible_{false};
     std::mutex maintenanceMutex_;
     std::atomic<bool> semanticTopologyMaintenanceScheduled_{false};
@@ -1116,7 +1075,7 @@ private:
 
     // P2P memory-sync service (version-vector + LWW over a shared store).
     // Started after storage/content-store init, stopped during shutdown.
-    std::unique_ptr<yams::memory_sync::MemorySyncService> memorySync_;
+    std::shared_ptr<yams::memory_sync::MemorySyncService> memorySync_;
     // Published by the recovery thread; read by IPC status/peer commands. Guarded by
     // p2pManagerMutex_. Lock order: p2pRecoveryMutex_ before p2pManagerMutex_.
     std::shared_ptr<yams::daemon::p2p::P2pManager> p2pManager_;
@@ -1125,6 +1084,7 @@ private:
     std::mutex p2pRecoveryMutex_;
     std::condition_variable p2pRecoveryCv_;
     bool p2pRecoveryStop_{false}; // guarded by p2pRecoveryMutex_
+    std::shared_ptr<std::atomic<bool>> p2pCancelSignal_{std::make_shared<std::atomic<bool>>(false)};
     mutable std::mutex memorySyncDeleteOutboxMutex_;
     mutable std::mutex memorySyncDeleteOutboxObserverMutex_;
     std::function<void(std::string_view)> memorySyncDeleteOutboxObserver_;
@@ -1178,6 +1138,13 @@ private:
         };
 
         std::int64_t documentIdCursor{0};
+        std::string publishTagsSignature;
+        // Selective publish rescans selected documents when local metadata changes, using a
+        // separate cursor so periodic rescans do not starve the forward document pass.
+        std::int64_t selectiveRescanCursor{0};
+        bool selectiveRescanPending{false};
+        std::uint64_t selectiveChangeSequence{0};
+        std::chrono::steady_clock::time_point lastSelectiveRescan{};
         // The committed document being published and the last of its chunks already published.
         std::string committedVectorDocument;
         std::string committedVectorChunkCursor;
@@ -1224,7 +1191,8 @@ private:
     // replicated record deleted or changed locally) is repaired within that bound. Guarded by
     // memorySyncApplyMutex_. Holds the last settled pass's overlay rows (bounded by the
     // merged-cache limit).
-    std::optional<memory_sync::MemorySyncService::AdapterInputs> lastSettledMemorySyncApplyInputs_;
+    struct SettledMemorySyncApplyInputs;
+    std::shared_ptr<SettledMemorySyncApplyInputs> lastSettledMemorySyncApplyInputs_;
     // Graph change generation after the last settled pass, set only when that pass deferred
     // topology edges; a different reading means an endpoint may have appeared locally.
     std::optional<std::uint64_t> lastSettledTopologyDeferredKgGeneration_;
@@ -1239,7 +1207,7 @@ private:
     // Cached GLiNER query concept extraction function.
     mutable search::EntityExtractionFunc cachedQueryConceptExtractor_;
 
-    std::shared_ptr<PluginStatusSnapshot> pluginStatusSnapshot_{};
+    yams::features::AtomicSharedPtr<PluginStatusSnapshot> pluginStatusSnapshot_{};
 };
 
 } // namespace yams::daemon

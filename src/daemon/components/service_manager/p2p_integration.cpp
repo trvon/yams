@@ -1,19 +1,20 @@
 #define YAMS_DAEMON_TEST_HOOKS_IMPL 1
 #include <yams/daemon/components/ServiceManager.h>
+#include <yams/daemon/p2p/p2p_manager.h>
 
 #include <algorithm>
-#include <array>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -24,15 +25,22 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include <yams/api/content_store.h>
 #include <yams/common/fs_utils.h>
+#include <yams/common/utf8_utils.h>
 #include <yams/daemon/components/ResourceGovernor.h>
+#include <yams/daemon/p2p/p2p_daemon_admission.h>
 #include <yams/memory_sync/memory_sync_config.h>
 #include <yams/memory_sync/memory_sync_service.h>
+#include <yams/metadata/metadata_repository.h>
+#include <yams/search/search_engine.h>
+#include <yams/search/search_execution_context.h>
 #include <yams/storage/storage_runtime_resolver.h>
 
 #ifdef _WIN32
 #include <aclapi.h>
 #include <io.h>
+#include <limits>
 #include <windows.h>
 #define getpid _getpid
 #else
@@ -272,59 +280,7 @@ yams::Result<std::string> readProtectedP2pFile(const std::filesystem::path& keyP
 #else
 yams::Result<std::string> readProtectedP2pFile(const std::filesystem::path& keyPath,
                                                bool ownerOnlyRead, std::size_t maxBytes) {
-    int flags = O_RDONLY;
-#ifdef O_CLOEXEC
-    flags |= O_CLOEXEC;
-#endif
-#ifdef O_NOFOLLOW
-    flags |= O_NOFOLLOW;
-#endif
-    const int file = ::open(keyPath.c_str(), flags);
-    if (file < 0) {
-        const auto openError = errno;
-        return yams::Error{
-            openError == ELOOP ? yams::ErrorCode::Unauthorized : yams::ErrorCode::IOError,
-            openError == ELOOP ? "P2P identity key must not be a symbolic link"
-                               : "cannot open P2P identity key: " + systemErrorMessage(openError)};
-    }
-    const auto closeFile = [&] { (void)::close(file); };
-    struct stat info{};
-    if (::fstat(file, &info) != 0) {
-        const auto message = systemErrorMessage(errno);
-        closeFile();
-        return yams::Error{yams::ErrorCode::IOError, "cannot inspect P2P identity key: " + message};
-    }
-    const mode_t unsafePermissions = ownerOnlyRead ? mode_t{0077} : mode_t{0022};
-    if (!S_ISREG(info.st_mode) || info.st_uid != ::geteuid() ||
-        (info.st_mode & unsafePermissions) != 0) {
-        closeFile();
-        return yams::Error{yams::ErrorCode::Unauthorized,
-                           "P2P trust file must be an effective-user-owned regular file without "
-                           "unsafe permissions"};
-    }
-    if (info.st_size <= 0 ||
-        static_cast<std::uintmax_t>(info.st_size) > static_cast<std::uintmax_t>(maxBytes)) {
-        closeFile();
-        return yams::Error{yams::ErrorCode::InvalidArgument,
-                           "P2P identity key is empty or oversized"};
-    }
-    std::string content(static_cast<std::size_t>(info.st_size), '\0');
-    std::size_t offset = 0;
-    while (offset < content.size()) {
-        const auto read = ::read(file, content.data() + offset, content.size() - offset);
-        if (read < 0 && errno == EINTR) {
-            continue;
-        }
-        if (read <= 0) {
-            const auto message = systemErrorMessage(errno);
-            closeFile();
-            return yams::Error{yams::ErrorCode::IOError,
-                               "cannot read complete P2P identity key: " + message};
-        }
-        offset += static_cast<std::size_t>(read);
-    }
-    closeFile();
-    return content;
+    return yams::common::readProtectedFile(keyPath, maxBytes, "P2P trust file", ownerOnlyRead);
 }
 #endif
 
@@ -629,20 +585,301 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
         spdlog::warn("[ServiceManager] memory_sync.allow_first_contact=true permits unsolicited "
                      "P2P peer enrollment; use operator-pinned enrollment instead");
     }
-    auto manager = p2p::P2pManager::create(
-        p2p::P2pManagerOptions{.nodeId = policy.nodeId,
-                               .corpusId = policy.corpusId,
-                               .corpusEpoch = policy.corpusEpoch,
-                               .privateKeyPem = std::move(privateKey.value()),
-                               .databasePath = dataDir / "yams.db",
-                               .listenHost = listen.value().host,
-                               .listenPort = listen.value().port,
-                               .allowFirstContact = policy.allowFirstContact,
-                               .maxPeers = policy.maxPeers,
-                               .reconnectInterval =
-                                   std::chrono::milliseconds(policy.syncIntervalMs),
-                               .timeout = std::chrono::seconds(10)},
-        *memorySync_);
+    auto truncateUtf8 = [](std::string_view sv, std::size_t maxBytes) -> std::string {
+        if (sv.size() <= maxBytes) {
+            return std::string(sv);
+        }
+        const auto* data = reinterpret_cast<const unsigned char*>(sv.data());
+        std::size_t cut = 0;
+        while (cut < maxBytes) {
+            const std::size_t len = yams::common::wellFormedUtf8Length(data, cut, sv.size());
+            const std::size_t step = len > 0 ? len : 1U;
+            if (cut + step > maxBytes) {
+                break;
+            }
+            cut += step;
+        }
+        return std::string(sv.substr(0, cut));
+    };
+
+    auto extractDocumentTags = [](const std::shared_ptr<metadata::MetadataRepository>& repo,
+                                  std::int64_t docId) -> std::vector<std::string> {
+        std::vector<std::string> tags;
+        if (!repo || docId <= 0) {
+            return tags;
+        }
+        const std::int64_t id = docId;
+        auto tagsRes = repo->batchGetDocumentTags(std::span<const std::int64_t>(&id, 1));
+        if (!tagsRes) {
+            return tags;
+        }
+        const auto it = tagsRes.value().find(docId);
+        if (it != tagsRes.value().end()) {
+            tags = it->second;
+            if (tags.size() > p2p::kMaxP2pRemoteSearchTags) {
+                tags.resize(p2p::kMaxP2pRemoteSearchTags);
+            }
+        }
+        return tags;
+    };
+
+    const auto asciiLower = [](std::string_view value) {
+        std::string out(value);
+        std::ranges::transform(
+            out, out.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        return out;
+    };
+    const auto containsTag = [asciiLower](const std::vector<std::string>& tags,
+                                          std::string_view tag) {
+        const std::string needle = asciiLower(tag);
+        return std::ranges::any_of(
+            tags, [&](const std::string& candidate) { return asciiLower(candidate) == needle; });
+    };
+    auto matchesAnyTag = [containsTag](const std::vector<std::string>& docTags,
+                                       const std::vector<std::string>& allowedTags) -> bool {
+        if (allowedTags.empty()) {
+            return false;
+        }
+        return std::ranges::any_of(
+            docTags, [&](const std::string& tag) { return containsTag(allowedTags, tag); });
+    };
+    auto visibleTags = [containsTag](const std::vector<std::string>& docTags,
+                                     const std::vector<std::string>& queryTags) {
+        std::vector<std::string> out;
+        for (const auto& tag : docTags) {
+            if ((queryTags.empty() || containsTag(queryTags, tag)) && !containsTag(out, tag)) {
+                out.push_back(tag);
+            }
+        }
+        return out;
+    };
+
+    const std::vector<std::string> queryTags = policy.queryTags;
+
+    auto onRemoteSearch =
+        [this, extractDocumentTags, matchesAnyTag, visibleTags, truncateUtf8,
+         queryTags](const nlohmann::json& req,
+                    const p2p::P2pQueryContext& context) -> Result<nlohmann::json> {
+        if (context.cancelled()) {
+            return Error{ErrorCode::OperationCancelled, "remote search deadline exceeded"};
+        }
+        const std::string query = req.value("query", std::string{});
+        const std::size_t limit =
+            std::clamp<std::size_t>(req.value("limit", std::size_t{20}), 1U, 50U);
+        const std::string searchType = req.value("search_type", std::string{"hybrid"});
+        std::vector<std::string> filterTags;
+        if (const auto it = req.find("tags"); it != req.end() && it->is_array()) {
+            for (const auto& t : *it) {
+                if (t.is_string() && !t.get_ref<const std::string&>().empty()) {
+                    filterTags.push_back(t.get<std::string>());
+                }
+            }
+        }
+
+        auto repo = getMetadataRepo();
+        auto searchEngine = getSearchEngineSnapshot();
+        nlohmann::json resultsArr = nlohmann::json::array();
+        std::size_t runningJsonBytes = 160U + query.size();
+        bool truncated = false;
+
+        auto appendResult = [&](const metadata::SearchResult& hit) -> bool {
+            if (context.cancelled()) {
+                return false;
+            }
+            if (resultsArr.size() >= limit) {
+                return false;
+            }
+            const auto docTags = extractDocumentTags(repo, hit.document.id);
+            if ((!queryTags.empty() && !matchesAnyTag(docTags, queryTags)) ||
+                (!filterTags.empty() && !matchesAnyTag(docTags, filterTags))) {
+                return true;
+            }
+            const auto responseTags = visibleTags(docTags, queryTags);
+            const auto modifiedSec = static_cast<std::uint64_t>(
+                std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::seconds>(
+                                              hit.document.modifiedTime.time_since_epoch())
+                                              .count()));
+            const std::string title = truncateUtf8(
+                !hit.document.fileName.empty() ? hit.document.fileName : hit.document.filePath,
+                256U);
+            const std::string boundedPath = truncateUtf8(hit.document.filePath, 512U);
+            const std::string boundedSnippet = truncateUtf8(hit.snippet, 1024U);
+            nlohmann::json hitJson{
+                {"hash", hit.document.sha256Hash},
+                {"title", title},
+                {"path", boundedPath},
+                {"mime_type", hit.document.mimeType},
+                {"size",
+                 static_cast<std::uint64_t>(std::max<std::int64_t>(0, hit.document.fileSize))},
+                {"score", hit.score},
+                {"snippet", boundedSnippet},
+                {"tags", responseTags},
+                {"modified_unix_sec", modifiedSec},
+            };
+            const std::size_t hitBytes =
+                hitJson.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).size() + 1U;
+            if (runningJsonBytes + hitBytes > p2p::kMaxP2pQueryResultBytes) {
+                truncated = true;
+                return false;
+            }
+            runningJsonBytes += hitBytes;
+            resultsArr.push_back(std::move(hitJson));
+            return resultsArr.size() < limit;
+        };
+
+        const int fetchLimit = std::min<int>(200, static_cast<int>(limit * 4U));
+
+        if (searchType == "semantic" && !searchEngine) {
+            return Error{ErrorCode::InvalidState, "semantic search backend is unavailable"};
+        }
+
+        bool usedEngine = false;
+        if (searchEngine && searchType != "fts") {
+            search::SearchParams params;
+            params.limit = fetchLimit;
+            params.tags = queryTags;
+            params.matchAllTags = false;
+            params.semanticOnly = (searchType == "semantic");
+            auto execContext = search::defaultSearchExecutionContext();
+            execContext.cancellationSignal = context.cancellationSignal;
+            execContext.concurrencyLimit = 1;
+            execContext.recommendedWorkers = 1;
+            search::SearchExecutionContextGuard executionGuard(execContext);
+            auto res = searchEngine->search(query, params);
+            if (context.cancelled()) {
+                return Error{ErrorCode::OperationCancelled, "remote search deadline exceeded"};
+            }
+            if (res) {
+                usedEngine = true;
+                for (const auto& hit : res.value()) {
+                    if (!appendResult(hit)) {
+                        break;
+                    }
+                }
+            } else if (res.error().code == ErrorCode::OperationCancelled ||
+                       searchType == "semantic") {
+                return res.error();
+            }
+        }
+        if (!usedEngine) {
+            if (!repo) {
+                return Error{ErrorCode::InvalidState, "search backend is unavailable"};
+            }
+            auto res = repo->search(query, fetchLimit, 0);
+            if (!res) {
+                return res.error();
+            }
+            for (const auto& hit : res.value().results) {
+                if (!appendResult(hit)) {
+                    break;
+                }
+            }
+        }
+
+        if (context.cancelled()) {
+            return Error{ErrorCode::OperationCancelled, "remote search deadline exceeded"};
+        }
+        nlohmann::json out{
+            {"type", "remote_search_result"},
+            {"ok", true},
+            {"query", query},
+            {"total", resultsArr.size()},
+            {"results", std::move(resultsArr)},
+        };
+        if (truncated) {
+            out["truncated"] = true;
+        }
+        return out;
+    };
+
+    auto onRemoteFetch = [this, extractDocumentTags, matchesAnyTag, visibleTags, truncateUtf8,
+                          queryTags](const nlohmann::json& req, const p2p::P2pQueryContext& context)
+        -> Result<std::pair<nlohmann::json, std::vector<std::byte>>> {
+        if (context.cancelled()) {
+            return Error{ErrorCode::OperationCancelled, "remote fetch deadline exceeded"};
+        }
+        auto repo = getMetadataRepo();
+        auto store = getContentStore();
+        if (!repo || !store) {
+            return Error{ErrorCode::InvalidState, "document storage is unavailable"};
+        }
+        const std::string hash = req.value("hash", std::string{});
+        const std::size_t maxBytes = std::min<std::size_t>(
+            req.value("max_bytes", p2p::kP2pMaxValuePayloadBytes), p2p::kP2pMaxValuePayloadBytes);
+        auto docRes = repo->getDocumentByHash(hash);
+        if (!docRes) {
+            return docRes.error();
+        }
+        if (!docRes.value().has_value()) {
+            return Error{ErrorCode::NotFound, "document not found"};
+        }
+        const auto& doc = *docRes.value();
+        const auto docTags = extractDocumentTags(repo, doc.id);
+        if (!queryTags.empty() && !matchesAnyTag(docTags, queryTags)) {
+            return Error{ErrorCode::Unauthorized, "document is outside allowed query_tags scope"};
+        }
+        if (doc.fileSize > 0 && static_cast<std::uint64_t>(doc.fileSize) > maxBytes) {
+            return Error{ErrorCode::InvalidArgument, "document exceeds max_bytes limit"};
+        }
+        // Bounded prefix read ensures we never load an oversized blob into memory even if
+        // doc.fileSize is <= 0 or stale in metadata.
+        auto bytesRes = store->retrieveBytesPrefix(hash, maxBytes + 1U);
+        if (!bytesRes) {
+            return bytesRes.error();
+        }
+        if (context.cancelled()) {
+            return Error{ErrorCode::OperationCancelled, "remote fetch deadline exceeded"};
+        }
+        if (bytesRes.value().size() > maxBytes) {
+            return Error{ErrorCode::InvalidArgument, "document payload exceeds max_bytes limit"};
+        }
+        const auto modifiedSec = static_cast<std::uint64_t>(std::max<std::int64_t>(
+            0, std::chrono::duration_cast<std::chrono::seconds>(doc.modifiedTime.time_since_epoch())
+                   .count()));
+        const std::string title =
+            truncateUtf8(!doc.fileName.empty() ? doc.fileName : doc.filePath, 256U);
+        const std::string boundedPath = truncateUtf8(doc.filePath, 512U);
+        const auto responseTags = visibleTags(docTags, queryTags);
+        nlohmann::json meta{
+            {"type", "remote_fetch_meta"},
+            {"ok", true},
+            {"hash", doc.sha256Hash},
+            {"title", title},
+            {"path", boundedPath},
+            {"mime_type", doc.mimeType},
+            {"size", bytesRes.value().size()},
+            {"tags", responseTags},
+            {"modified_unix_sec", modifiedSec},
+        };
+        return std::make_pair(std::move(meta), std::move(bytesRes.value()));
+    };
+
+    p2pCancelSignal_->store(false, std::memory_order_release);
+    p2p::P2pManagerOptions managerOptions{
+        .nodeId = policy.nodeId,
+        .corpusId = policy.corpusId,
+        .corpusEpoch = policy.corpusEpoch,
+        .privateKeyPem = std::move(privateKey.value()),
+        .databasePath = dataDir / "yams.db",
+        .listenHost = listen.value().host,
+        .listenPort = listen.value().port,
+        .allowFirstContact = policy.allowFirstContact,
+        .maxPeers = policy.maxPeers,
+        .reconnectInterval = std::chrono::milliseconds(policy.syncIntervalMs),
+        .timeout = std::chrono::seconds(10),
+        .canAdmitWork = p2p::makeDaemonOutboundAdmission(),
+        .canAdmitInbound = p2p::makeDaemonInboundAdmission(),
+        .isCancelled = [signal = p2pCancelSignal_]() -> bool {
+            return signal && signal->load(std::memory_order_acquire);
+        },
+        .cancellationSignal = p2pCancelSignal_,
+        // Empty query_tags searches the full corpus for operator-pinned peers; non-empty
+        // query_tags restricts remote search/fetch to those tags (publish_tags scopes
+        // automatic replication only).
+        .onRemoteSearch = std::move(onRemoteSearch),
+        .onRemoteFetch = std::move(onRemoteFetch),
+    };
+    auto manager = p2p::P2pManager::create(std::move(managerOptions), *memorySync_);
     if (!manager) {
         return manager.error();
     }
@@ -759,6 +996,9 @@ void ServiceManager::startDirectP2pRecovery(std::filesystem::path dataDir) {
 }
 
 void ServiceManager::stopDirectP2pRecovery() noexcept {
+    if (p2pCancelSignal_) {
+        p2pCancelSignal_->store(true, std::memory_order_release);
+    }
     {
         std::lock_guard lock(p2pRecoveryMutex_);
         p2pRecoveryStop_ = true;

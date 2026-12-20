@@ -3,11 +3,14 @@
 // (--hash, a resolver target) may be as short as 6. Both live in one header so the numbers
 // cannot drift apart again.
 
+#include <string>
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <yams/common/hash_predicates.h>
 
 using yams::common::isHexDigits;
+using yams::common::isSha256Hex;
 using yams::common::looksLikeHashQueryToken;
 using yams::common::looksLikePartialHashArgument;
 
@@ -37,4 +40,16 @@ TEST_CASE("explicit hash arguments may be as short as 6 hex characters", "[commo
     CHECK(looksLikePartialHashArgument(std::string(64, 'f')));
     CHECK_FALSE(looksLikePartialHashArgument(std::string(65, 'f')));
     CHECK_FALSE(looksLikePartialHashArgument("abcdez"));
+}
+
+TEST_CASE("isSha256Hex requires exactly 64 hex characters", "[common][hash][catch2]") {
+    CHECK_FALSE(isSha256Hex(""));
+    CHECK_FALSE(isSha256Hex(std::string(63, 'a')));
+    CHECK(isSha256Hex(std::string(64, 'a')));
+    CHECK(isSha256Hex(std::string(32, 'a') + std::string(32, 'F')));
+    CHECK(isSha256Hex("0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789ABCDEF"));
+    CHECK_FALSE(isSha256Hex(std::string(65, 'a')));
+    CHECK_FALSE(isSha256Hex(std::string(63, 'a') + 'g'));
+    CHECK_FALSE(isSha256Hex(std::string(63, 'a') + ' '));
+    CHECK_FALSE(isSha256Hex(std::string(63, 'a') + static_cast<char>(0xff)));
 }

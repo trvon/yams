@@ -1160,11 +1160,12 @@ Result<void> MetadataRepository::updateDocumentExtractionStatus(int64_t document
     if (delta.newlyUnextracted > 0) {
         core::saturating_sub(cachedExtractedCount_, delta.newlyUnextracted);
     }
-    YAMS_DCHECK(cachedExtractedCount_.load(std::memory_order_relaxed) <=
-                    cachedDocumentCount_.load(std::memory_order_relaxed),
-                "metadata: extracted count must not exceed total document count after "
-                "extraction status update");
+    // Note: cachedExtractedCount_ and cachedDocumentCount_ are independent relaxed atomics
+    // updated outside a shared lock; a concurrent deleteDocument() decrements
+    // cachedDocumentCount_ before cachedExtractedCount_, so a pointwise cross-atomic check
+    // or clamp here would either false-fire or undercount.
     if (delta.rowsUpdated > 0) {
+        bumpChangeSequence(1);
         signalCorpusStatsStale();
     }
 
@@ -1334,11 +1335,12 @@ Result<void> MetadataRepository::batchUpdateDocumentExtractionStatuses(
     if (delta.newlyUnextracted > 0) {
         core::saturating_sub(cachedExtractedCount_, delta.newlyUnextracted);
     }
-    YAMS_DCHECK(cachedExtractedCount_.load(std::memory_order_relaxed) <=
-                    cachedDocumentCount_.load(std::memory_order_relaxed),
-                "metadata: extracted count must not exceed total document count after "
-                "extraction status update");
+    // Note: cachedExtractedCount_ and cachedDocumentCount_ are independent relaxed atomics
+    // updated outside a shared lock; a concurrent deleteDocument() decrements
+    // cachedDocumentCount_ before cachedExtractedCount_, so a pointwise cross-atomic check
+    // or clamp here would either false-fire or undercount.
     if (delta.rowsUpdated > 0) {
+        bumpChangeSequence(1);
         signalCorpusStatsStale();
     }
 

@@ -5,6 +5,7 @@
 #include "tests/integration/daemon/test_daemon_harness.h"
 #include <catch2/catch_test_macros.hpp>
 #include <yams/daemon/client/daemon_client.h>
+#include <yams/daemon/components/PostIngestQueue.h>
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/daemon.h>
 #include <yams/metadata/metadata_repository.h>
@@ -118,6 +119,32 @@ public:
     }
     const std::filesystem::path& dataDir() const { return harness_.dataDir(); }
 
+    // Wait for asynchronous post-ingest extraction/indexing (including FTS5 writes) to drain so
+    // subsequent searches observe a stable index instead of racing background commits.
+    bool waitForPostIngestQuiescent(std::chrono::milliseconds timeout = 10s) {
+        auto* serviceManager = daemonServiceManager();
+        auto queue = serviceManager ? serviceManager->getPostIngestQueue() : nullptr;
+        if (!queue) {
+            return true;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        int quietPolls = 0;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const bool quiet = queue->size() == 0 && queue->totalInFlight() == 0 &&
+                               queue->kgQueueDepth() == 0 && queue->entityQueueDepth() == 0 &&
+                               queue->titleQueueDepth() == 0;
+            if (quiet) {
+                if (++quietPolls >= 2) {
+                    return true;
+                }
+            } else {
+                quietPolls = 0;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        return false;
+    }
+
     std::vector<SeededDocument> seedModelFreeHybridCorpus() {
         struct FixtureSpec {
             std::string name;
@@ -154,10 +181,10 @@ public:
             output.close();
             REQUIRE(output.good());
 
+            // File-backed add without an explicit logical --name override preserves the
+            // canonical filesystem path in filePath and derives fileName from it.
             AddDocumentRequest request;
             request.path = path.string();
-            request.name = fixture.name;
-            request.content = fixture.content;
             request.tags = fixture.tags;
             request.noEmbeddings = true;
             request.waitForProcessing = true;
@@ -181,6 +208,7 @@ public:
             REQUIRE(document.filePath == expectedPath);
             seeded.push_back({addResult.value().hash, expectedPath});
         }
+        REQUIRE(waitForPostIngestQuiescent());
         return seeded;
     }
 
@@ -463,10 +491,10 @@ TEST_CASE("HybridSearch - workspace scope filters engine and path-pattern result
     };
     for (const auto& [path, content] : files) {
         std::ofstream(path, std::ios::binary | std::ios::trunc) << content;
+        // File-backed add without an explicit logical --name override preserves the
+        // canonical filesystem path so workspace scopePathPrefix filtering matches it.
         AddDocumentRequest add;
         add.path = path.string();
-        add.name = path.filename().string();
-        add.content = content;
         add.noEmbeddings = true;
         add.waitForProcessing = true;
         auto added = cli::run_sync(fixture.client()->streamingAddDocument(add), 10s);
@@ -474,10 +502,13 @@ TEST_CASE("HybridSearch - workspace scope filters engine and path-pattern result
         auto document = metadataRepo->getDocumentByHash(added.value().hash);
         REQUIRE(document);
         REQUIRE(document.value().has_value());
+        REQUIRE(document.value()->filePath == std::filesystem::canonical(path).string());
         REQUIRE(metadataRepo
-                    ->indexDocumentContent(document.value()->id, add.name, content, "text/plain")
+                    ->indexDocumentContent(document.value()->id, path.filename().string(), content,
+                                           "text/plain")
                     .has_value());
     }
+    REQUIRE(fixture.waitForPostIngestQuiescent());
     const auto canonicalScope = std::filesystem::canonical(inScope).string();
 
     SearchRequest request;

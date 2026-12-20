@@ -352,6 +352,45 @@ WHERE node_id = ?
     return statement.execute();
 }
 
+Result<void> PeerRegistry::updateInboundPeerState(std::string_view nodeId,
+                                                  std::string_view corpusId,
+                                                  std::uint64_t corpusEpoch,
+                                                  const memory_sync::VersionVector& lastSeenVersion,
+                                                  std::int64_t lastConnectedMs) {
+    if (nodeId.empty() || corpusId.empty() || corpusEpoch == 0 ||
+        corpusEpoch > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+        lastConnectedMs < 0) {
+        return Error{ErrorCode::InvalidArgument, "invalid persisted p2p peer state"};
+    }
+    auto encodedVersion = serializeVersion(lastSeenVersion);
+    if (!encodedVersion) {
+        return encodedVersion.error();
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto existing = findPinLocked(nodeId);
+    if (!existing) {
+        return existing.error();
+    }
+    if (!existing.value()) {
+        return Error{ErrorCode::NotFound, "p2p peer is not pinned"};
+    }
+    auto prepared = database_->prepare(R"sql(
+UPDATE p2p_peers
+SET corpus_id = ?, corpus_epoch = ?, last_seen_vv = ?, last_connected_ms = ?
+WHERE node_id = ?
+)sql");
+    if (!prepared) {
+        return prepared.error();
+    }
+    auto statement = std::move(prepared.value());
+    if (auto bound = statement.bindAll(corpusId, static_cast<std::int64_t>(corpusEpoch),
+                                       encodedVersion.value(), lastConnectedMs, nodeId);
+        !bound) {
+        return bound.error();
+    }
+    return statement.execute();
+}
+
 Result<std::vector<PeerRegistryRecord>> PeerRegistry::listPeers() const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto prepared = database_->prepare(R"sql(

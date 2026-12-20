@@ -1,13 +1,9 @@
 #pragma once
 
 #include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <ostream>
 #include <yams/core/types.h>
 #include <yams/daemon/client/client_config.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
-#include <yams/daemon/ipc/message_framing.h>
 #include <yams/daemon/ipc/response_of.hpp>
 
 #include <chrono>
@@ -47,37 +43,23 @@ public:
     // High-level request methods
     boost::asio::awaitable<Result<SearchResponse>> search(const SearchRequest& req);
     boost::asio::awaitable<Result<GetResponse>> get(const GetRequest& req);
-    boost::asio::awaitable<Result<GetInitResponse>> getInit(const GetInitRequest& req) {
-        return call<GetInitRequest>(req);
-    }
-    boost::asio::awaitable<Result<GetChunkResponse>> getChunk(const GetChunkRequest& req) {
-        return call<GetChunkRequest>(req);
-    }
-    boost::asio::awaitable<Result<SuccessResponse>> getEnd(const GetEndRequest& req) {
-        return call<GetEndRequest>(req);
-    }
+    boost::asio::awaitable<Result<GetInitResponse>> getInit(const GetInitRequest& req);
+    boost::asio::awaitable<Result<GetChunkResponse>> getChunk(const GetChunkRequest& req);
+    boost::asio::awaitable<Result<SuccessResponse>> getEnd(const GetEndRequest& req);
     boost::asio::awaitable<Result<ListResponse>> list(const ListRequest& req);
     boost::asio::awaitable<Result<GrepResponse>> grep(const GrepRequest& req);
     boost::asio::awaitable<Result<FileHistoryResponse>> fileHistory(const FileHistoryRequest& req);
 
     // Snapshot operations (PBI-066) - collections use generic metadata query
     boost::asio::awaitable<Result<ListSnapshotsResponse>>
-    listSnapshots(const ListSnapshotsRequest& req) {
-        return call<ListSnapshotsRequest>(req);
-    }
+    listSnapshots(const ListSnapshotsRequest& req);
     boost::asio::awaitable<Result<RestoreSnapshotResponse>>
-    restoreSnapshot(const RestoreSnapshotRequest& req) {
-        return call<RestoreSnapshotRequest>(req);
-    }
+    restoreSnapshot(const RestoreSnapshotRequest& req);
 
     // Graph maintenance operations (PBI-009)
-    boost::asio::awaitable<Result<GraphRepairResponse>> graphRepair(const GraphRepairRequest& req) {
-        return call<GraphRepairRequest>(req);
-    }
+    boost::asio::awaitable<Result<GraphRepairResponse>> graphRepair(const GraphRepairRequest& req);
     boost::asio::awaitable<Result<GraphValidateResponse>>
-    graphValidate(const GraphValidateRequest& req) {
-        return call<GraphValidateRequest>(req);
-    }
+    graphValidate(const GraphValidateRequest& req);
 
     // Streaming path for AddDocument (header-first, final-only chunk)
     boost::asio::awaitable<Result<AddDocumentResponse>>
@@ -86,125 +68,23 @@ public:
     boost::asio::awaitable<Result<UpdateDocumentResponse>>
     updateDocument(const UpdateDocumentRequest& req);
     boost::asio::awaitable<Result<DownloadResponse>>
-    downloadStatus(const DownloadStatusRequest& req) {
-        return call<DownloadStatusRequest>(req);
-    }
+    downloadStatus(const DownloadStatusRequest& req);
     boost::asio::awaitable<Result<DownloadResponse>>
-    cancelDownloadJob(const CancelDownloadJobRequest& req) {
-        return call<CancelDownloadJobRequest>(req);
-    }
+    cancelDownloadJob(const CancelDownloadJobRequest& req);
     boost::asio::awaitable<Result<ListDownloadJobsResponse>>
-    listDownloadJobs(const ListDownloadJobsRequest& req) {
-        return call<ListDownloadJobsRequest>(req);
-    }
+    listDownloadJobs(const ListDownloadJobsRequest& req);
     boost::asio::awaitable<Result<PrepareSessionResponse>>
-    prepareSession(const PrepareSessionRequest& req) {
-        return call<PrepareSessionRequest>(req);
-    }
+    prepareSession(const PrepareSessionRequest& req);
 
     // High-level streaming helpers
-    boost::asio::awaitable<Result<void>> getToStdout(const GetInitRequest& req) {
-        if (auto c = co_await connect(); !c)
-            co_return c.error();
-        auto init = co_await call<GetInitRequest>(req);
-        if (!init)
-            co_return init.error();
-        const auto& ir = init.value();
-        if (req.metadataOnly) {
-            co_return Result<void>();
-        }
-        uint64_t remaining = ir.totalSize;
-        if (req.maxBytes > 0 && req.maxBytes < remaining)
-            remaining = req.maxBytes;
-        uint64_t offset = 0;
-        const uint32_t step = ir.chunkSize > 0 ? ir.chunkSize : req.chunkSize;
-        while (remaining > 0) {
-            uint32_t ask = static_cast<uint32_t>(std::min<uint64_t>(remaining, step));
-            GetChunkRequest creq{ir.transferId, offset, ask};
-            auto cres = co_await call<GetChunkRequest>(creq);
-            if (!cres)
-                co_return cres.error();
-            auto& chunk = cres.value();
-            if (!chunk.data.empty()) {
-                std::cout.write(chunk.data.data(), static_cast<std::streamsize>(chunk.data.size()));
-            }
-            uint64_t wrote = chunk.data.size();
-            if (wrote == 0 && chunk.bytesRemaining == remaining)
-                break;
-            offset += wrote;
-            if (remaining >= wrote)
-                remaining -= wrote;
-            else
-                remaining = 0;
-            if (chunk.bytesRemaining < remaining)
-                remaining = chunk.bytesRemaining;
-        }
-        if (ir.transferId != 0) {
-            GetEndRequest ereq{ir.transferId};
-            (void)co_await call<GetEndRequest>(ereq);
-        }
-        if (config_.singleUseConnections) {
-            disconnect();
-        }
-        co_return Result<void>();
-    }
+    boost::asio::awaitable<Result<void>> getToStdout(const GetInitRequest& req);
 
     // Streaming grep helper method
     boost::asio::awaitable<Result<GrepResponse>> streamingGrep(const GrepRequest& req);
 
     boost::asio::awaitable<Result<void>> getToFile(const GetInitRequest& req,
-                                                   const std::filesystem::path& outputPath) {
-        if (auto c = co_await connect(); !c)
-            co_return c.error();
-        auto init = co_await call<GetInitRequest>(req);
-        if (!init)
-            co_return init.error();
-        const auto& ir = init.value();
-        if (req.metadataOnly) {
-            co_return Result<void>();
-        }
-        std::ofstream out(outputPath, std::ios::binary);
-        if (!out)
-            co_return Error{ErrorCode::WriteError, "Failed to open output path"};
-        uint64_t remaining = ir.totalSize;
-        if (req.maxBytes > 0 && req.maxBytes < remaining)
-            remaining = req.maxBytes;
-        uint64_t offset = 0;
-        const uint32_t step = ir.chunkSize > 0 ? ir.chunkSize : req.chunkSize;
-        while (remaining > 0) {
-            uint32_t ask = static_cast<uint32_t>(std::min<uint64_t>(remaining, step));
-            GetChunkRequest creq{ir.transferId, offset, ask};
-            auto cres = co_await call<GetChunkRequest>(creq);
-            if (!cres)
-                co_return cres.error();
-            auto& chunk = cres.value();
-            if (!chunk.data.empty()) {
-                out.write(chunk.data.data(), static_cast<std::streamsize>(chunk.data.size()));
-            }
-            uint64_t wrote = chunk.data.size();
-            if (wrote == 0 && chunk.bytesRemaining == remaining)
-                break;
-            offset += wrote;
-            if (remaining >= wrote)
-                remaining -= wrote;
-            else
-                remaining = 0;
-            if (chunk.bytesRemaining < remaining)
-                remaining = chunk.bytesRemaining;
-        }
-        out.close();
-        if (ir.transferId != 0) {
-            GetEndRequest ereq{ir.transferId};
-            (void)co_await call<GetEndRequest>(ereq);
-        }
-        if (config_.singleUseConnections) {
-            disconnect();
-        }
-        co_return Result<void>();
-    }
-    boost::asio::awaitable<Result<CatResponse>> cat(const CatRequest& req) {
-        return call<CatRequest>(req);
-    }
+                                                   const std::filesystem::path& outputPath);
+    boost::asio::awaitable<Result<CatResponse>> cat(const CatRequest& req);
     boost::asio::awaitable<Result<DeleteResponse>> remove(const DeleteRequest& req);
     // Exact location retirement. Never fall back to the legacy hash-delete operation.
     boost::asio::awaitable<Result<DeleteResponse>> unlinkPath(const UnlinkPathRequest& req);
@@ -224,9 +104,7 @@ public:
     boost::asio::awaitable<Result<EmbedDocumentsResponse>>
     streamingEmbedDocuments(const EmbedDocumentsRequest& req);
     // Unified call overload for embeddings: uses streaming under the hood
-    boost::asio::awaitable<Result<EmbedDocumentsResponse>> call(const EmbedDocumentsRequest& req) {
-        co_return co_await streamingEmbedDocuments(req);
-    }
+    boost::asio::awaitable<Result<EmbedDocumentsResponse>> call(const EmbedDocumentsRequest& req);
 
     // Collect progress events for embeddings (no stdout printing)
     boost::asio::awaitable<Result<std::vector<EmbeddingEvent>>>
@@ -307,6 +185,10 @@ public:
         uint64_t totalCount_ = 0;
         std::string queryInfo_;
         std::map<std::string, std::string> listStats_;
+        uint64_t changeSeq_ = 0;
+        std::string etag_;
+        bool unchanged_ = false;
+        bool timedOut_ = false;
     };
 
     // Streaming response handler for grep
@@ -387,82 +269,64 @@ private:
     // Legacy POSIX helpers removed; AsioTransportAdapter handles framing.
 };
 
-// Generic typed call helper using ResponseOf trait
-template <class Req>
-boost::asio::awaitable<Result<ResponseOfT<Req>>> DaemonClient::call(const Req& req) {
-    static_assert(
-        std::disjunction_v<
-            std::is_same<Req, SearchRequest>, std::is_same<Req, GetRequest>,
-            std::is_same<Req, GetInitRequest>, std::is_same<Req, GetChunkRequest>,
-            std::is_same<Req, GetEndRequest>, std::is_same<Req, DeleteRequest>,
-            std::is_same<Req, UnlinkPathRequest>, std::is_same<Req, ListRequest>,
-            std::is_same<Req, ShutdownRequest>, std::is_same<Req, StatusRequest>,
-            std::is_same<Req, PingRequest>, std::is_same<Req, GenerateEmbeddingRequest>,
-            std::is_same<Req, BatchEmbeddingRequest>, std::is_same<Req, LoadModelRequest>,
-            std::is_same<Req, UnloadModelRequest>, std::is_same<Req, ModelStatusRequest>,
-            std::is_same<Req, AddDocumentRequest>, std::is_same<Req, GrepRequest>,
-            std::is_same<Req, FileHistoryRequest>, std::is_same<Req, UpdateDocumentRequest>,
-            std::is_same<Req, DownloadRequest>, std::is_same<Req, DownloadStatusRequest>,
-            std::is_same<Req, CancelDownloadJobRequest>, std::is_same<Req, ListDownloadJobsRequest>,
-            std::is_same<Req, GetStatsRequest>, std::is_same<Req, PrepareSessionRequest>,
-            std::is_same<Req, EmbedDocumentsRequest>,
-            // Plugin management requests
-            std::is_same<Req, PluginScanRequest>, std::is_same<Req, PluginLoadRequest>,
-            std::is_same<Req, PluginUnloadRequest>, std::is_same<Req, PluginTrustListRequest>,
-            std::is_same<Req, PluginTrustAddRequest>, std::is_same<Req, PluginTrustRemoveRequest>,
-            // Doctor commands
-            std::is_same<Req, PruneRequest>,
-            // Snapshot operations (PBI-066) - collections use generic metadata query
-            std::is_same<Req, ListSnapshotsRequest>, std::is_same<Req, RestoreCollectionRequest>,
-            std::is_same<Req, RestoreSnapshotRequest>,
-            // Graph maintenance operations (PBI-009)
-            std::is_same<Req, GraphRepairRequest>, std::is_same<Req, GraphValidateRequest>,
-            // Graph query operations
-            std::is_same<Req, GraphQueryRequest>, std::is_same<Req, GraphExploreRequest>,
-            // Graph navigation operations
-            std::is_same<Req, GraphSymbolLookupRequest>, std::is_same<Req, GraphTraceRequest>,
-            // KG ingest and scoped removal operations
-            std::is_same<Req, KgIngestRequest>, std::is_same<Req, KgRemoveRequest>,
-            // Cat operations
-            std::is_same<Req, CatRequest>,
-            // Generic metadata value counts query (MCP client mode)
-            std::is_same<Req, MetadataValueCountsRequest>,
-            // Lifecycle-owned memory sync control
-            std::is_same<Req, MemorySyncRequest>,
-            // Document repair
-            std::is_same<Req, RepairRequest>>,
-        "Req must be a valid daemon Request alternative");
+// Explicit template declarations for DaemonClient::call<Req> (instantiated once in
+// src/daemon/client/daemon_client_calls.cpp) to avoid emitting 53-alt Request and 48-alt
+// Response std::variant visitation tables in every CLI/MCP/service TU.
+#define YAMS_DECLARE_DAEMON_CLIENT_CALL(ReqType)                                                   \
+    extern template boost::asio::awaitable<Result<ResponseOfT<ReqType>>>                           \
+    DaemonClient::call<ReqType>(const ReqType&)
 
-    // Force streaming for streaming-capable requests
-    if constexpr (std::is_same_v<Req, SearchRequest>) {
-        co_return co_await streamingSearch(req);
-    } else if constexpr (std::is_same_v<Req, ListRequest>) {
-        co_return co_await streamingList(req);
-    } else if constexpr (std::is_same_v<Req, GrepRequest>) {
-        co_return co_await streamingGrep(req);
-    } else if constexpr (std::is_same_v<Req, RepairRequest>) {
-        co_return co_await callRepair(req);
-    }
+YAMS_DECLARE_DAEMON_CLIENT_CALL(SearchRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(GetRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(GetInitRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(GetChunkRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(GetEndRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(DeleteRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(UnlinkPathRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(ListRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(StatusRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(PingRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(GenerateEmbeddingRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(BatchEmbeddingRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(LoadModelRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(UnloadModelRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(ModelStatusRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(AddDocumentRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(GrepRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(FileHistoryRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(UpdateDocumentRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(DownloadRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(DownloadStatusRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(CancelDownloadJobRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(ListDownloadJobsRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(GetStatsRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(PrepareSessionRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(EmbedDocumentsRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(PluginScanRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(PluginLoadRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(PluginUnloadRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(PluginTrustListRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(PluginTrustAddRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(PluginTrustRemoveRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(PruneRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(ListSnapshotsRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(RestoreCollectionRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(RestoreSnapshotRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(GraphRepairRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(GraphValidateRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(GraphQueryRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(GraphExploreRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(GraphSymbolLookupRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(GraphTraceRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(KgIngestRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(KgRemoveRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(GraphLinkRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(GraphUnlinkRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(CatRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(MetadataValueCountsRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(MemorySyncRequest);
+YAMS_DECLARE_DAEMON_CLIENT_CALL(RepairRequest);
 
-    Request request{req};
-    auto r = co_await sendRequest(std::move(request));
-    if (!r)
-        co_return r.error();
-    auto& payload = r.value();
-    if (auto* ok = std::get_if<ResponseOfT<Req>>(&payload))
-        co_return *ok;
-    if (auto* er = std::get_if<ErrorResponse>(&payload)) {
-        Error err{er->code, er->message};
-        err.detailsJson = er->detailsJson;
-        co_return err;
-    }
-
-    const auto requestName = getRequestName(Request{req});
-    const auto expectedName = getResponseName(Response{ResponseOfT<Req>{}});
-    co_return Error{ErrorCode::InvalidData,
-                    "Unexpected response type for " + requestName + ": expected " + expectedName +
-                        ", received " + getResponseName(payload) +
-                        ". Possible CLI/daemon protocol mismatch; run 'yams daemon restart'"};
-}
+#undef YAMS_DECLARE_DAEMON_CLIENT_CALL
 
 } // namespace yams::daemon

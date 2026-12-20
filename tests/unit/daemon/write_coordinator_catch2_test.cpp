@@ -248,7 +248,6 @@ TEST_CASE("PostIngestQueue: rejected KG dispatch retains durable pending intent"
     TuneAdvisor::setPostIngestPendingKgMax(1);
     PostIngestQueue queue({}, meta, {}, fix.kg, graph, nullptr, nullptr, 8);
     queue.testing_detachKgChannel();
-    queue.testing_deferKgJob(InternalEventBus::KgJob{}); // Full synchronously; no worker needed.
     PostIngestQueue::PreparedMetadataEntry prepared;
     prepared.documentId = id.value();
     prepared.hash = doc.sha256Hash;
@@ -1695,6 +1694,135 @@ TEST_CASE("WriteCoordinator: a failed savepoint rollback aborts the whole apply"
         INFO(key);
         CHECK_FALSE(node.value().has_value());
     }
+}
+
+TEST_CASE("WriteCoordinator: graph unlink removes only owned edges and honors dry-run",
+          "[unit][daemon][write-coordinator][kg][graph-link]") {
+    KgCoordinatorFixture fix("wc_kg_graph_unlink_");
+    REQUIRE(fix.kg->upsertNodes({nsNode("paper:src", "pb"), nsNode("paper:dst", "pb")}));
+    GraphCoordinatorRun run(fix.kg);
+
+    auto ingest = std::make_shared<yams::daemon::GraphIngestCompletion>();
+    auto ingested = ingest->promise.get_future();
+    auto ingestBatch = std::make_unique<WriteBatch>();
+    ingestBatch->source = "test/graph_unlink_seed";
+    yams::daemon::IngestGraphOp ingestOp;
+    ingestOp.skipExistingNodes = true;
+    ingestOp.ns = "opencode-blackboard";
+    ingestOp.edges.push_back(makeDeferredEdge("paper:src", "paper:dst", "supports", 1.0f,
+                                              std::string(R"({"ns":"opencode-blackboard"})")));
+    ingestOp.completion = ingest;
+    ingestBatch->ops.emplace_back(std::move(ingestOp));
+    run.coordinator->enqueue(std::move(ingestBatch));
+    REQUIRE(ingested.wait_for(std::chrono::seconds{10}) == std::future_status::ready);
+    REQUIRE(ingested.get().has_value());
+
+    const auto unlink = [&](const std::string& ns, bool dryRun) {
+        auto completion = std::make_shared<yams::daemon::GraphUnlinkCompletion>();
+        auto future = completion->promise.get_future();
+        auto batch = std::make_unique<WriteBatch>();
+        batch->source = "test/graph_unlink";
+        yams::daemon::DeleteGraphEdgeOp op;
+        op.srcNodeKey = "paper:src";
+        op.dstNodeKey = "paper:dst";
+        op.relation = "supports";
+        op.ns = ns;
+        op.dryRun = dryRun;
+        op.completion = completion;
+        batch->ops.emplace_back(std::move(op));
+        run.coordinator->enqueue(std::move(batch));
+        REQUIRE(run.coordinator->flush(std::chrono::seconds{10}).has_value());
+        REQUIRE(future.wait_for(std::chrono::seconds{10}) == std::future_status::ready);
+        auto result = future.get();
+        REQUIRE(result.has_value());
+        return result.value();
+    };
+
+    auto wrong = unlink("other", false);
+    CHECK(wrong.matched);
+    CHECK(wrong.refused);
+    CHECK(wrong.refuseReason == "ns_mismatch");
+    CHECK_FALSE(wrong.removed);
+    CHECK(queryEdgesForRelation(fix.dbPath, "supports").count == 1);
+
+    auto dry = unlink("opencode-blackboard", true);
+    CHECK(dry.matched);
+    CHECK_FALSE(dry.removed);
+    CHECK(dry.dryRun);
+    CHECK(queryEdgesForRelation(fix.dbPath, "supports").count == 1);
+
+    auto removed = unlink("opencode-blackboard", false);
+    CHECK(removed.matched);
+    CHECK(removed.removed);
+    CHECK_FALSE(removed.refused);
+    CHECK(queryEdgesForRelation(fix.dbPath, "supports").count == 0);
+
+    auto again = unlink("opencode-blackboard", false);
+    CHECK_FALSE(again.matched);
+
+    // Empty namespace/relation are rejected without touching the edge.
+    auto malformed = [&](const std::string& ns, const std::string& relation) {
+        auto completion = std::make_shared<yams::daemon::GraphUnlinkCompletion>();
+        auto future = completion->promise.get_future();
+        auto batch = std::make_unique<WriteBatch>();
+        batch->source = "test/graph_unlink_malformed";
+        yams::daemon::DeleteGraphEdgeOp op;
+        op.srcNodeKey = "paper:src";
+        op.dstNodeKey = "paper:dst";
+        op.relation = relation;
+        op.ns = ns;
+        op.completion = completion;
+        batch->ops.emplace_back(std::move(op));
+        run.coordinator->enqueue(std::move(batch));
+        REQUIRE(run.coordinator->flush(std::chrono::seconds{10}).has_value());
+        REQUIRE(future.wait_for(std::chrono::seconds{10}) == std::future_status::ready);
+        return future.get();
+    };
+    auto emptyNs = malformed("", "supports");
+    REQUIRE_FALSE(emptyNs.has_value());
+    CHECK(emptyNs.error().code == yams::ErrorCode::InvalidArgument);
+    auto emptyRelation = malformed("opencode-blackboard", "");
+    REQUIRE_FALSE(emptyRelation.has_value());
+    CHECK(emptyRelation.error().code == yams::ErrorCode::InvalidArgument);
+
+    // An un-namespaced edge is refused as unowned, and dry-run/refused do not count deletions.
+    REQUIRE(fix.kg->upsertNodes(
+        {nsNode("paper:unowned-src", "pb"), nsNode("paper:unowned-dst", "pb")}));
+    auto unownedIngest = std::make_shared<yams::daemon::GraphIngestCompletion>();
+    auto unownedFuture = unownedIngest->promise.get_future();
+    auto unownedBatch = std::make_unique<WriteBatch>();
+    unownedBatch->source = "test/graph_unlink_unowned_seed";
+    yams::daemon::IngestGraphOp unownedOp;
+    unownedOp.skipExistingNodes = true;
+    unownedOp.edges.push_back(
+        makeDeferredEdge("paper:unowned-src", "paper:unowned-dst", "mentions", 1.0f));
+    unownedOp.completion = unownedIngest;
+    unownedBatch->ops.emplace_back(std::move(unownedOp));
+    run.coordinator->enqueue(std::move(unownedBatch));
+    REQUIRE(unownedFuture.wait_for(std::chrono::seconds{10}) == std::future_status::ready);
+    REQUIRE(unownedFuture.get().has_value());
+
+    const auto statsBefore = run.coordinator->getStats();
+    auto unownedCompletion = std::make_shared<yams::daemon::GraphUnlinkCompletion>();
+    auto unownedFutureResult = unownedCompletion->promise.get_future();
+    auto unownedDeleteBatch = std::make_unique<WriteBatch>();
+    unownedDeleteBatch->source = "test/graph_unlink_unowned";
+    yams::daemon::DeleteGraphEdgeOp unownedOpDelete;
+    unownedOpDelete.srcNodeKey = "paper:unowned-src";
+    unownedOpDelete.dstNodeKey = "paper:unowned-dst";
+    unownedOpDelete.relation = "mentions";
+    unownedOpDelete.ns = "opencode-blackboard";
+    unownedOpDelete.completion = unownedCompletion;
+    unownedDeleteBatch->ops.emplace_back(std::move(unownedOpDelete));
+    run.coordinator->enqueue(std::move(unownedDeleteBatch));
+    REQUIRE(run.coordinator->flush(std::chrono::seconds{10}).has_value());
+    REQUIRE(unownedFutureResult.wait_for(std::chrono::seconds{10}) == std::future_status::ready);
+    auto unownedResult = unownedFutureResult.get();
+    REQUIRE(unownedResult.has_value());
+    CHECK(unownedResult.value().matched);
+    CHECK(unownedResult.value().refused);
+    CHECK(unownedResult.value().refuseReason == "unowned");
+    CHECK(run.coordinator->getStats().edgesDeleted == statsBefore.edgesDeleted);
 }
 
 TEST_CASE("WriteCoordinator: graph ops without a KG store fail with a KG error",

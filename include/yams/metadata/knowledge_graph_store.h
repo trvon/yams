@@ -2,6 +2,7 @@
 
 #include <yams/core/types.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -316,6 +317,9 @@ public:
     // fresh counts without a full document-table reconcile.
     virtual void initializeEntityCountSnapshot() {}
 
+    // Monotonic per-instance identifier preventing ABA pointer reuse in external caches.
+    [[nodiscard]] std::uint64_t instanceId() const noexcept { return instanceId_; }
+
     // Count of write transactions this store has committed (single writes and write batches).
     // Two equal readings mean no write landed through this store in between, so a scan that
     // completed at one reading has nothing new to find at the other. Reads never move it.
@@ -438,6 +442,28 @@ public:
     getEdgesBidirectional(std::int64_t nodeId,
                           std::optional<std::string_view> relation = std::nullopt,
                           std::size_t limit = 400) = 0;
+
+    // Batch version of getEdgesBidirectional: returns incoming and outgoing edges per anchor node
+    // in one query, ordered identically to getEdgesBidirectional (weight DESC, created_time DESC,
+    // id DESC) and capped at limitPerNode per anchor node.
+    virtual Result<std::unordered_map<std::int64_t, std::vector<KGEdge>>>
+    getEdgesBidirectionalBatch(const std::vector<std::int64_t>& nodeIds,
+                               std::optional<std::string_view> relation = std::nullopt,
+                               std::size_t limitPerNode = 256) {
+        std::unordered_map<std::int64_t, std::vector<KGEdge>> out;
+        out.reserve(nodeIds.size());
+        for (const auto nodeId : nodeIds) {
+            if (out.contains(nodeId)) {
+                continue;
+            }
+            auto res = getEdgesBidirectional(nodeId, relation, limitPerNode);
+            if (!res) {
+                return res.error();
+            }
+            out.emplace(nodeId, std::move(res.value()));
+        }
+        return out;
+    }
 
     // Stream lightweight edge tuples for a relation. The callback returns false to stop early.
     // This avoids materializing relation/properties strings for corpus-wide maintenance passes.
@@ -685,6 +711,13 @@ public:
         }
         return types;
     }
+
+private:
+    static std::uint64_t nextInstanceId() noexcept {
+        static std::atomic<std::uint64_t> sNext{1};
+        return sNext.fetch_add(1, std::memory_order_relaxed);
+    }
+    std::uint64_t instanceId_{nextInstanceId()};
 };
 
 /**

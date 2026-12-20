@@ -19,6 +19,8 @@
 #define NOMINMAX 1
 #endif
 #include <Windows.h>
+
+#include <Psapi.h>
 #endif
 // pi-lens-ignore: fatal error
 #include <boost/asio/as_tuple.hpp>
@@ -26,6 +28,7 @@
 #include <boost/asio/detached.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <yams/api/content_store.h>
 #include <yams/app/services/session_service.hpp>
 #include <yams/daemon/components/admission_control.h>
 #include <yams/daemon/components/CheckpointManager.h>
@@ -34,6 +37,7 @@
 #include <yams/daemon/components/dispatch_utils.hpp>
 #include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/ResourceGovernor.h>
+#include <yams/daemon/components/SearchComponent.h>
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/components/SocketServer.h>
 #include <yams/daemon/components/StateComponent.h>
@@ -46,28 +50,16 @@
 #include <yams/daemon/ipc/stream_metrics_registry.h>
 #include <yams/daemon/metric_keys.h>
 #include <yams/daemon/resource/OnnxConcurrencyRegistry.h>
+#include <yams/metadata/metadata_repository.h>
+#include <yams/search/search_engine.h>
 #include <yams/search/search_tuner.h>
 #include <yams/storage/disk_pressure.h>
 #include <yams/vector/embedding_generator.h>
 #include <yams/vector/vector_database.h>
+#include <yams/profiling.h>
 #include <yams/version.hpp>
 #ifdef __unix__
 #include <sys/stat.h>
-#endif
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN 1
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX 1
-#endif
-#include <Windows.h>
-
-#include <Psapi.h>
-
-#endif
-#if defined(TRACY_ENABLE)
-#include <tracy/Tracy.hpp>
 #endif
 
 #ifdef __APPLE__
@@ -1022,9 +1014,24 @@ boost::asio::awaitable<void> DaemonMetrics::pollingLoop() {
             }
 
             if (updateCounts) {
+                std::uint64_t vecDbSize = 0;
+                bool sampledVecDbSize = false;
+                if (services_) {
+                    auto dd = services_->getResolvedDataDir();
+                    if (!dd.empty()) {
+                        std::error_code ec;
+                        const auto sz = std::filesystem::file_size(dd / "vectors.db", ec);
+                        vecDbSize = ec ? 0 : static_cast<std::uint64_t>(sz);
+                        sampledVecDbSize = true;
+                    }
+                }
                 {
                     std::unique_lock lock(cacheMutex_);
                     lastDocCountsAt_ = now;
+                    if (sampledVecDbSize) {
+                        cachedVectorDbSizeBytes_ = vecDbSize;
+                        hasVectorDbSizeCache_ = true;
+                    }
                 }
                 // Check if search engine needs re-tuning based on corpus growth
                 // Delegate to SearchComponent which handles rate limiting and atomic guards
@@ -1095,11 +1102,6 @@ boost::asio::awaitable<void> DaemonMetrics::pollingLoop() {
             // not starved. dispatchDetailedCollect coalesces concurrent requests.
             if (refreshDetailed) {
                 dispatchDetailedCollect();
-            }
-            try {
-            } catch (...) {
-                spdlog::debug(
-                    "[DaemonMetrics] best-effort metric probe failed with unknown exception");
             }
         } catch (const std::exception& e) {
             spdlog::warn("DaemonMetrics: polling iteration failed: {}", e.what());
@@ -1434,6 +1436,7 @@ void DaemonMetrics::scheduleBackgroundRefresh(bool detailed) const {
 }
 
 MetricsSnapshot DaemonMetrics::collectSnapshot(bool detailed) const {
+    YAMS_ZONE_SCOPED_N("DaemonMetrics::collectSnapshot");
     SnapshotSectionTimer timer(detailed ? "collect.detailed" : "collect.fast");
     MetricsSnapshot out;
     out.version = YAMS_VERSION_STRING;
@@ -1632,24 +1635,7 @@ void DaemonMetrics::populateWorkerPipelineSnapshot(MetricsSnapshot& out) const {
                     TuneAdvisor::postEntityConcurrent() + TuneAdvisor::postTitleConcurrent();
                 out.enrichInflight = pq->entityInFlight() + pq->titleInFlight();
                 out.enrichQueueDepth = pq->entityQueueDepth() + pq->titleQueueDepth();
-
-                // Gradient limiter per-stage metrics
-                out.gradientLimitersEnabled = TuneAdvisor::enableGradientLimiters();
-                if (out.gradientLimitersEnabled) {
-                    auto readLimiter =
-                        [](GradientLimiter* lim) -> MetricsSnapshot::GradientLimiterMetrics {
-                        if (!lim)
-                            return {};
-                        auto m = lim->metrics();
-                        return {m.limit,    m.smoothedRtt,  m.gradient,
-                                m.inFlight, m.acquireCount, m.rejectCount};
-                    };
-                    out.glExtraction = readLimiter(pq->extractionLimiter());
-                    out.glKg = readLimiter(pq->kgLimiter());
-                    out.glEntity = readLimiter(pq->entityLimiter());
-                    out.glTitle = readLimiter(pq->titleLimiter());
-                    out.glEmbed = readLimiter(pq->embedLimiter());
-                }
+                out.gradientLimitersEnabled = false;
             }
             auto& bus = InternalEventBus::instance();
             out.kgQueued = bus.kgQueued();
@@ -1888,10 +1874,8 @@ void DaemonMetrics::populateRuntimeCounterSnapshot(MetricsSnapshot& out) const {
         out.muxActiveHandlers = msnap.activeHandlers;
         out.muxQueuedBytes = msnap.queuedBytes;
         out.muxWriterBudgetBytes = msnap.writerBudgetBytes;
-#if defined(TRACY_ENABLE)
-        TracyPlot("mux.queued.bytes", static_cast<double>(out.muxQueuedBytes));
-        TracyPlot("mux.writer.budget", static_cast<double>(out.muxWriterBudgetBytes));
-#endif
+        YAMS_PLOT("mux.queued.bytes", static_cast<double>(out.muxQueuedBytes));
+        YAMS_PLOT("mux.writer.budget", static_cast<double>(out.muxWriterBudgetBytes));
         // Fallback to a sane non-zero default when snapshot hasn't been initialized yet.
         if (out.muxWriterBudgetBytes == 0) {
             try {
@@ -1917,6 +1901,11 @@ void DaemonMetrics::populateRuntimeCounterSnapshot(MetricsSnapshot& out) const {
             out.searchConcurrencyLimit = searchLoad.concurrencyLimit;
         }
         if (state_) {
+            const auto adaptiveSearch =
+                state_->stats.searchAdaptiveLimit.load(std::memory_order_relaxed);
+            if (adaptiveSearch > 0) {
+                out.searchConcurrencyLimit = adaptiveSearch;
+            }
             out.listActive = state_->stats.listRequestsActive.load(std::memory_order_relaxed);
             out.listRejected = state_->stats.listRequestsRejected.load(std::memory_order_relaxed);
             out.grepActive = state_->stats.grepRequestsActive.load(std::memory_order_relaxed);
@@ -1961,10 +1950,8 @@ void DaemonMetrics::populateResourceVectorSnapshot(MetricsSnapshot& out, bool de
         }
         out.diagnosticCounters["database_integrity_fast_path"] =
             state_->readiness.databaseIntegrityFastPath.load(std::memory_order_acquire) ? 1u : 0u;
-#if defined(TRACY_ENABLE)
-        TracyPlot("daemon.mem.mb", out.memoryUsageMb);
-        TracyPlot("daemon.cpu.pct", out.cpuUsagePercent);
-#endif
+        YAMS_PLOT("daemon.mem.mb", out.memoryUsageMb);
+        YAMS_PLOT("daemon.cpu.pct", out.cpuUsagePercent);
     } catch (...) {
         spdlog::debug("[DaemonMetrics] best-effort metric probe failed with unknown exception");
     }
@@ -1985,31 +1972,39 @@ void DaemonMetrics::populateResourceVectorSnapshot(MetricsSnapshot& out, bool de
             // and even cheap getters can block health checks. Use only cached counters and
             // readiness atomics here so status remains responsive while startup progresses.
             std::size_t liveVectorRows = 0;
-            // Size via filepath
-            try {
-                auto dd = services_->getResolvedDataDir();
-                if (!dd.empty()) {
-                    auto vdb = dd / "vectors.db";
-                    if (std::filesystem::exists(vdb)) {
-                        out.vectorDbSizeBytes = std::filesystem::file_size(vdb);
-                    }
-                }
-            } catch (...) {
-                spdlog::debug(
-                    "[DaemonMetrics] best-effort metric probe failed with unknown exception");
-            }
-            // Exact rows via cached value ONLY (updated periodically in background)
+            // Exact rows and file size via cached values (updated periodically in background).
+            bool needVectorDbSizeFallback = false;
             {
                 std::shared_lock lock(cacheMutex_);
                 out.vectorRowsExact = std::max<std::uint64_t>(cachedVectorRows_, liveVectorRows);
+                if (hasVectorDbSizeCache_) {
+                    out.vectorDbSizeBytes = static_cast<std::size_t>(cachedVectorDbSizeBytes_);
+                } else {
+                    needVectorDbSizeFallback = true;
+                }
             }
-#if defined(TRACY_ENABLE)
+            if (needVectorDbSizeFallback) {
+                try {
+                    auto dd = services_->getResolvedDataDir();
+                    if (!dd.empty()) {
+                        std::error_code ec;
+                        const auto sz = std::filesystem::file_size(dd / "vectors.db", ec);
+                        if (!ec) {
+                            out.vectorDbSizeBytes = static_cast<std::size_t>(sz);
+                        }
+                    }
+                } catch (...) {
+                    spdlog::debug(
+                        "[DaemonMetrics] best-effort metric probe failed with unknown exception");
+                }
+            }
             // Per-subsystem plots (vector DB rows and file size bytes)
-            if (out.vectorRowsExact > 0)
-                TracyPlot("vector.rows", static_cast<double>(out.vectorRowsExact));
-            if (out.vectorDbSizeBytes > 0)
-                TracyPlot("vector.db.bytes", static_cast<double>(out.vectorDbSizeBytes));
-#endif
+            if (out.vectorRowsExact > 0) {
+                YAMS_PLOT("vector.rows", static_cast<double>(out.vectorRowsExact));
+            }
+            if (out.vectorDbSizeBytes > 0) {
+                YAMS_PLOT("vector.db.bytes", static_cast<double>(out.vectorDbSizeBytes));
+            }
         }
     } catch (...) {
         spdlog::debug("[DaemonMetrics] best-effort metric probe failed with unknown exception");

@@ -37,6 +37,7 @@
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/daemon.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
+#include <yams/metadata/metadata_repository.h>
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;

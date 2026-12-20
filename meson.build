@@ -58,6 +58,11 @@ if host_machine.system() == 'windows'
   add_project_arguments('-DWIN32_LEAN_AND_MEAN', language: 'cpp')
   # Large source files like mcp_server.cpp exceed MSVC's default section limit
   add_project_arguments('/bigobj', language: 'cpp')
+  if get_option('debug') and cpp.get_id() == 'msvc'
+    # Embed debug info in .obj files rather than shared vc140.pdb so MSVC compilations
+    # avoid mspdbsrv.exe serialization and are cacheable by ccache/sccache.
+    add_project_arguments('/Z7', language: ['c', 'cpp'])
+  endif
 endif
 
 # --- libc++ hardening mode ---
@@ -108,7 +113,7 @@ enable_asan = yams_sanitize_address
 # Standalone UBSan lanes abort on the first report; with ASan it stays recoverable.
 enable_ubsan = yams_sanitize_undefined and not enable_asan and not enable_tsan
 enable_dcheck = get_option('enable-dcheck')
-foreach _alias : [['enable-tsan', yams_sanitize_thread, 'thread'], ['enable-asan', yams_sanitize_address, 'address'], ['enable-ubsan', yams_sanitize_undefined, 'undefined']]
+foreach _alias : [['enable-tsan', yams_sanitize_thread, 'thread'], ['enable-asan', yams_sanitize_address, 'address']]
   if get_option(_alias[0]) and not _alias[1]
     warning('-D@0@=true does not enable a sanitizer; configure -Db_sanitize=@1@'.format(_alias[0], _alias[2]))
   endif
@@ -149,7 +154,7 @@ if enable_asan
   # Check if compiler supports ASan
   if cpp.has_argument('-fsanitize=address')
     # Use additional flags for better stack traces (sanitizer is set via b_sanitize option)
-    asan_extra_flags = ['-fno-omit-frame-pointer']
+    asan_extra_flags = ['-fno-omit-frame-pointer', '-DPROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT']
     add_project_arguments(asan_extra_flags, language: 'cpp')
     add_project_arguments(asan_extra_flags, language: 'c')
     message('AddressSanitizer enabled - memory errors will fail fast')
@@ -194,12 +199,22 @@ if get_option('enable-profiling')
   _tracy_dep = dependency('tracy', modules: ['Tracy::TracyClient'], required: false, static: true)
   if _tracy_dep.found()
     # Link a real zone: an empty program never pulls TracyClient's objects and passes even
-    # when the client needs libraries that are missing.
+    # when the client needs libraries that are missing. Prefer TRACY_ON_DEMAND (Conan builds),
+    # and fall back to TRACY_ENABLE alone when a system package (e.g., Homebrew tracy) was built
+    # without TRACY_ON_DEMAND (mangled as OD0 vs OD1 in Tracy >= 0.12).
     _tracy_args = ['-DTRACY_ENABLE', '-DTRACY_ON_DEMAND']
     _tracy_probe = '#include <tracy/Tracy.hpp>\nint main() { ZoneScopedN("yams-tracy-link-check"); return 0; }\n'
     yams_tracy_deps = [_tracy_dep]
     _tracy_links = cpp.links(_tracy_probe, args: _tracy_args, dependencies: yams_tracy_deps,
                              name: 'tracy-link-check')
+    if not _tracy_links
+      _tracy_args_always = ['-DTRACY_ENABLE']
+      if cpp.links(_tracy_probe, args: _tracy_args_always, dependencies: yams_tracy_deps,
+                   name: 'tracy-link-check-no-on-demand')
+        _tracy_args = _tracy_args_always
+        _tracy_links = true
+      endif
+    endif
     # A Tracy built against ROCm needs rocprofiler-sdk at link time. Add it only then, so
     # builds that do not need it carry no ROCm runtime dependency.
     _rocprof_opt = get_option('enable-rocprofiler-tracy')
@@ -216,6 +231,14 @@ if get_option('enable-profiling')
         yams_tracy_deps += _rocprof_dep
         _tracy_links = cpp.links(_tracy_probe, args: _tracy_args, dependencies: yams_tracy_deps,
                                  name: 'tracy-rocprofiler-link-check')
+        if not _tracy_links and _tracy_args.contains('-DTRACY_ON_DEMAND')
+          _tracy_args_always = ['-DTRACY_ENABLE']
+          if cpp.links(_tracy_probe, args: _tracy_args_always, dependencies: yams_tracy_deps,
+                       name: 'tracy-rocprofiler-link-check-no-on-demand')
+            _tracy_args = _tracy_args_always
+            _tracy_links = true
+          endif
+        endif
       else
         warning('Tracy needs rocprofiler-sdk, which was not found')
       endif
@@ -317,8 +340,12 @@ add_project_link_arguments(hardening_link_args, language: ['cpp', 'c'])
 # carry, and the link probe drops it on toolchains that cannot emit it.
 # Debug/-O0 and coverage builds are left alone.
 yams_size_cflags = []
+yams_size_cxxflags = []
 yams_size_ldflags = []
 if get_option('optimization') not in ['0', 'g'] and not get_option('b_coverage') and cpp.get_id() not in ['msvc', 'clang-cl']
+  # Keep inline/template instantiations out of dynamic export tables in optimized
+  # builds without hiding explicitly exported library APIs.
+  yams_size_cxxflags += cpp.get_supported_arguments('-fvisibility-inlines-hidden')
   if host_machine.system() == 'darwin'
     yams_size_ldflags += cpp.get_supported_link_arguments('-Wl,-dead_strip')
   elif host_machine.system() != 'windows'
@@ -339,6 +366,7 @@ if get_option('optimization') not in ['0', 'g'] and not get_option('b_coverage')
   endif
 endif
 add_project_arguments(yams_size_cflags, language: ['cpp', 'c'])
+add_project_arguments(yams_size_cxxflags, language: 'cpp')
 add_project_link_arguments(yams_size_ldflags, language: ['cpp', 'c'])
 
 # --- Fuzzing engine selection ---
@@ -366,7 +394,7 @@ if get_option('build-fuzzers') and not wasi_enabled
     _fuzz_instrument_args = ['-fsanitize=fuzzer-no-link', '-fno-omit-frame-pointer']
     if '@0@'.format(get_option('b_sanitize')) in ['none', '[]']
       _fuzz_sanitizers = '-fsanitize=address,undefined'
-      _fuzz_instrument_args += [_fuzz_sanitizers, '-fno-sanitize-recover=undefined']
+      _fuzz_instrument_args += [_fuzz_sanitizers, '-fno-sanitize-recover=undefined', '-DPROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT']
       add_project_link_arguments(_fuzz_sanitizers, language: ['cpp', 'c'])
     endif
     add_project_arguments(_fuzz_instrument_args, language: ['cpp', 'c'])
@@ -383,20 +411,6 @@ if host_machine.system() == 'darwin' and cpp.get_id() == 'clang'
   # consteval format-string checking inside spdlog headers.
   add_project_arguments('-DFMT_CONSTEVAL=', language: 'cpp')
   add_project_arguments('-Wno-macro-redefined', language: 'cpp')
-endif
-
-# --- C++20 Modules Support (Experimental) ---
-# Detect and configure C++20 module compilation when enabled
-yams_modules_enabled = get_option('enable-modules')
-yams_modules_supported = false
-yams_module_args = []
-yams_module_flags = []
-yams_use_modules_def = []
-yams_module_cpp_args = []
-
-if yams_modules_enabled
-  # Include module detection and configuration
-  subdir('meson')
 endif
 
 # --- Install prefix for plugin auto-trust ---
@@ -463,18 +477,18 @@ foreach base : conan_candidate_dirs
 endforeach
 
 # --- Shared dependency resolution ---
-cli11_resolved_dep = dependency('cli11', required: false, method: 'pkg-config')
+cli11_resolved_dep = dependency('cli11', required: false, method: 'pkg-config', include_type: 'system')
 if not cli11_resolved_dep.found()
-  cli11_resolved_dep = dependency('CLI11', required: false, method: 'pkg-config')
+  cli11_resolved_dep = dependency('CLI11', required: false, method: 'pkg-config', include_type: 'system')
 endif
 if not cli11_resolved_dep.found() and cli11_cmake_paths.length() > 0
-  cli11_resolved_dep = dependency('cli11', method: 'cmake', cmake_module_path: cli11_cmake_paths, required: false)
+  cli11_resolved_dep = dependency('cli11', method: 'cmake', cmake_module_path: cli11_cmake_paths, required: false, include_type: 'system')
   if not cli11_resolved_dep.found()
-    cli11_resolved_dep = dependency('CLI11', method: 'cmake', cmake_module_path: cli11_cmake_paths, required: false)
+    cli11_resolved_dep = dependency('CLI11', method: 'cmake', cmake_module_path: cli11_cmake_paths, required: false, include_type: 'system')
   endif
 endif
 if not cli11_resolved_dep.found()
-  cli11_resolved_dep = dependency('CLI11', method: 'cmake', required: false)
+  cli11_resolved_dep = dependency('CLI11', method: 'cmake', required: false, include_type: 'system')
 endif
 
 # ONNX Runtime is deprecated and opt-in: skip discovery entirely when disabled so a stray
@@ -759,15 +773,15 @@ endif
 # separators (boost-system.pc, boost-thread.pc), not underscores. pkg-config
 # resolves dependency names against the .pc filename, so we must match.
 boost_system_dep = dependency('boost-system', method: 'pkg-config',
-                              required: false)
+                              required: false, include_type: 'system')
 boost_thread_dep = dependency('boost-thread', method: 'pkg-config',
-                              required: false)
+                              required: false, include_type: 'system')
 if boost_system_dep.found() and boost_thread_dep.found()
   boost_dep = declare_dependency(
     dependencies: [boost_system_dep, boost_thread_dep])
 else
   boost_dep = dependency('boost', modules: ['system', 'thread'],
-                         required: true)
+                         required: true, include_type: 'system')
 endif
 meson.override_dependency('boost', boost_dep)
 
@@ -858,25 +872,6 @@ yams_build_mcp = get_option('build-mcp-server')
 # executables, so neither they nor their headers or pkg-config files are
 # installed. The only devel payload is the mobile C ABI (src/mobile), tagged
 # 'devel'. scripts/ci/check_install_surface.py enforces this.
-
-# --- tl-expected global resolution ---
-# tl-expected is a header-only library. Homebrew installs it without pkgconfig.
-# Resolve it once here and override for all subdirs.
-_tl_expected_dep = dependency('tl-expected', method: 'cmake', required: false)
-if not _tl_expected_dep.found()
-  _tl_expected_dep = dependency('tl-expected', method: 'pkg-config', required: false)
-endif
-if not _tl_expected_dep.found()
-  # Manual fallback for homebrew installation. Probe both brew prefixes
-  # (Apple Silicon + Intel) guarded by the header actually existing.
-  foreach _brew_prefix : ['/opt/homebrew', '/usr/local']
-    if not _tl_expected_dep.found() and fs.exists(_brew_prefix / 'include' / 'tl' / 'expected.hpp')
-      _tl_expected_inc = include_directories(_brew_prefix / 'include', is_system: true)
-      _tl_expected_dep = declare_dependency(include_directories: _tl_expected_inc)
-    endif
-  endforeach
-endif
-meson.override_dependency('tl-expected', _tl_expected_dep)
 
 # --- tinyfsm global resolution ---
 # tinyfsm is a single-header FSM library vendored under third_party/.
@@ -1023,6 +1018,7 @@ summary({
   'cpp_std': get_option('cpp_std'),
   'build_cli': yams_build_cli,
   'build_mcp_server': yams_build_mcp,
+  'tracy_profiling': yams_tracy_enabled,
 }, section: 'YAMS Meson configuration', bool_yn: true)
 
 if get_option('b_coverage')

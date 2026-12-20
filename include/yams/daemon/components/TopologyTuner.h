@@ -7,7 +7,7 @@
 #include <yams/daemon/components/TopologyManager.h>
 #include <yams/search/tuner_mab.h>
 
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 #include <chrono>
 #include <cstddef>

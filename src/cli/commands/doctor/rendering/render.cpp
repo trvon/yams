@@ -6,6 +6,7 @@
 #include <yams/cli/yams_cli.h>
 #include <yams/config/config_helpers.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
+#include <yams/metadata/database.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <filesystem>

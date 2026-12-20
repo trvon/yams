@@ -1,12 +1,6 @@
 #include <sqlite3.h>
-#include <spdlog/spdlog.h>
-#if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
-#include <format>
-namespace yamsfmt = std;
-#else
 #include <spdlog/fmt/fmt.h>
-namespace yamsfmt = fmt;
-#endif
+#include <spdlog/spdlog.h>
 #include <yams/config/config_helpers.h>
 #include <yams/core/types.h>
 #include <yams/metadata/db_lock_telemetry.h>
@@ -34,22 +28,9 @@ namespace yams::storage {
 
 namespace {
 
-bool db_lifetime_trace_enabled() {
-    static std::atomic<int> cached{-1};
-    int cachedValue = cached.load(std::memory_order_relaxed);
-    if (cachedValue >= 0) {
-        return cachedValue == 1;
-    }
-
-    const auto env = yams::config::getenv_nonempty("YAMS_TRACE_DB_LIFETIME");
-    bool enabled = env && *env != "0";
-    cached.store(enabled ? 1 : 0, std::memory_order_relaxed);
-    return enabled;
-}
-
 void trace_reference_db_lifetime(const char* event, const void* self, std::string_view path,
                                  sqlite3* db, int rc = SQLITE_OK, int liveStatements = -1) {
-    if (!db_lifetime_trace_enabled()) {
+    if (!yams::config::db_lifetime_trace_enabled()) {
         return;
     }
     std::fprintf(stderr, "[ReferenceDB:%s] this=%p sqlite=%p rc=%d stmts=%d path=%.*s\n", event,
@@ -88,7 +69,7 @@ Statement::Statement(sqlite3* db, const std::string& sql) : db_(db) {
     int rc = sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt_, nullptr);
     if (rc != SQLITE_OK) {
         throw std::runtime_error(
-            yamsfmt::format("Failed to prepare statement: {}", sqlite3_errmsg(db)));
+            fmt::format("Failed to prepare statement: {}", sqlite3_errmsg(db)));
     }
 }
 
@@ -160,7 +141,7 @@ bool Statement::step() {
         }
 
         throw std::runtime_error(
-            yamsfmt::format("Statement execution failed: {}", sqlite3_errmsg(db_)));
+            fmt::format("Statement execution failed: {}", sqlite3_errmsg(db_)));
     }
 
     metadata::reportDbLockError(); // Signal contention for adaptive scaling
@@ -211,7 +192,7 @@ Database::Database(const std::filesystem::path& path) : path_(path.string()) {
         if (openedDb) {
             sqlite3_close(openedDb);
         }
-        throw std::runtime_error(yamsfmt::format("Failed to open database: {}", errMsg));
+        throw std::runtime_error(fmt::format("Failed to open database: {}", errMsg));
     }
     db_ = openedDb;
 
@@ -291,7 +272,7 @@ void Database::execute(const std::string& sql) {
             continue;
         }
 
-        throw std::runtime_error(yamsfmt::format("SQL execution failed: {}", error));
+        throw std::runtime_error(fmt::format("SQL execution failed: {}", error));
     }
 
     metadata::reportDbLockError(); // Signal contention for adaptive scaling
@@ -380,7 +361,7 @@ void Database::backup(const std::filesystem::path& destPath) {
             sqlite3_close(destDb);
         }
         throw std::runtime_error(
-            yamsfmt::format("Failed to open backup destination '{}': {}", dest, errMsg));
+            fmt::format("Failed to open backup destination '{}': {}", dest, errMsg));
     }
 
     sqlite3_backup* backup = sqlite3_backup_init(destDb, "main", db_, "main");
@@ -388,16 +369,27 @@ void Database::backup(const std::filesystem::path& destPath) {
         std::string errMsg = sqlite3_errmsg(destDb);
         sqlite3_close(destDb);
         throw std::runtime_error(
-            yamsfmt::format("Failed to initialize backup to '{}': {}", dest, errMsg));
+            fmt::format("Failed to initialize backup to '{}': {}", dest, errMsg));
     }
 
-    // Copy entire database
-    rc = sqlite3_backup_step(backup, -1);
-    sqlite3_backup_finish(backup);
+    // Copy entire database, retrying transient lock contention.
+    constexpr int kMaxBackupRetries = 50;
+    int retries = 0;
+    do {
+        rc = sqlite3_backup_step(backup, -1);
+        if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) {
+            sqlite3_sleep(10);
+            ++retries;
+        }
+    } while ((rc == SQLITE_BUSY || rc == SQLITE_LOCKED) && retries < kMaxBackupRetries);
+
+    const int finishRc = sqlite3_backup_finish(backup);
+    const std::string errMsg = destDb ? sqlite3_errmsg(destDb) : "unknown error";
     sqlite3_close(destDb);
 
-    if (rc != SQLITE_DONE) {
-        throw std::runtime_error("Backup failed");
+    if (rc != SQLITE_DONE || finishRc != SQLITE_OK) {
+        throw std::runtime_error(fmt::format("Backup to '{}' failed (step={}, finish={}): {}", dest,
+                                             rc, finishRc, errMsg));
     }
 }
 

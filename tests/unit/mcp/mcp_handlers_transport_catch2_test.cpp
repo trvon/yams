@@ -2,11 +2,14 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <yams/api/content_store_builder.h>
 #include <yams/daemon/client/client_transport.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/client/global_io_context.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
 #include <yams/mcp/mcp_server.h>
+#include <yams/metadata/connection_pool.h>
+#include <yams/metadata/metadata_repository.h>
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/use_future.hpp>
@@ -17,12 +20,17 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <typeindex>
 #include <unordered_map>
 #include <vector>
+
+#include "../../common/test_helpers_catch2.h"
 
 namespace {
 
@@ -435,6 +443,9 @@ TEST_CASE("MCP transport: list defaults, sorting, pagination, type filters, and 
         e1.size = 42;
         e1.mimeType = "text/x-c++";
         e1.fileType = "code";
+        if (req.showMetadata) {
+            e1.metadata = {{"owner", "mcp"}, {"collection", "core"}, {"tag:pinned", "pinned"}};
+        }
         resp.items.push_back(std::move(e1));
         resp.totalCount = 1;
         return Response{std::move(resp)};
@@ -472,11 +483,14 @@ TEST_CASE("MCP transport: list defaults, sorting, pagination, type filters, and 
         CHECK_FALSE(sent[0].binaryOnly);
     }
 
-    SECTION("list changes, change_window, since, and metadata_filters parity") {
+    SECTION("list changes, change_window, since, collection, include_metadata, and "
+            "metadata_filters parity") {
         auto res =
             h.callQueryStep("list", json{{"changes", true},
                                          {"change_window", "7d"},
                                          {"since", "2026-01-01T00:00:00Z"},
+                                         {"collection", "core"},
+                                         {"include_metadata", true},
                                          {"metadata_filters", {{"owner", "mcp"}, {"env", "ci"}}},
                                          {"use_session", false}});
         REQUIRE_FALSE(isQueryStepError(res));
@@ -486,9 +500,19 @@ TEST_CASE("MCP transport: list defaults, sorting, pagination, type filters, and 
         CHECK(sent[0].showChanges);
         CHECK(sent[0].changeWindow == "7d");
         CHECK(sent[0].sinceTime == "2026-01-01T00:00:00Z");
+        CHECK(sent[0].collection == "core");
+        CHECK(sent[0].showMetadata);
         REQUIRE(sent[0].metadataFilters.size() == 2);
         CHECK(sent[0].metadataFilters.at("owner") == "mcp");
         CHECK(sent[0].metadataFilters.at("env") == "ci");
+
+        auto data = extractData(res);
+        REQUIRE(data["documents"].size() == 1);
+        REQUIRE(data["documents"][0].contains("metadata"));
+        const auto& meta = data["documents"][0]["metadata"];
+        CHECK(meta.value("owner", "") == "mcp");
+        CHECK(meta.value("collection", "") == "core");
+        CHECK_FALSE(meta.contains("tag:pinned"));
     }
 
     SECTION("list daemon error") {
@@ -629,16 +653,23 @@ TEST_CASE("MCP transport: update by hash/name, tags/metadata, and error",
         });
 
     h.transport->on<GetRequest>([](const GetRequest& req) -> Result<Response> {
+        if (req.hash == "missinghash" || req.name == "missing.md") {
+            return Error{ErrorCode::NotFound, "document not found"};
+        }
         GetResponse resp;
-        resp.hash = "resolvedhash123";
+        resp.hash = req.hash.empty() ? "resolvedhash123" : req.hash;
         resp.name = req.name.empty() ? "doc.md" : req.name;
         resp.path = "docs/" + resp.name;
         resp.fileName = resp.name;
         return Response{std::move(resp)};
     });
 
-    h.transport->on<ListRequest>([](const ListRequest&) -> Result<Response> {
+    h.transport->on<ListRequest>([](const ListRequest& req) -> Result<Response> {
         ListResponse resp;
+        if (req.namePattern.find("missing") != std::string::npos) {
+            resp.totalCount = 0;
+            return Response{std::move(resp)};
+        }
         ListEntry e;
         e.hash = "resolvedhash123";
         e.name = "doc.md";
@@ -675,6 +706,69 @@ TEST_CASE("MCP transport: update by hash/name, tags/metadata, and error",
     SECTION("update daemon error") {
         auto res = h.callExecuteOp("update", json{{"hash", "badhash"}, {"metadata", {{"k", "v"}}}});
         CHECK(isExecuteOpError(res));
+    }
+
+    SECTION("update by hash with dry_run probes existence without mutating") {
+        auto res = h.callExecuteOp("update", json{{"hash", "h123"},
+                                                  {"metadata", {{"status", "ready"}}},
+                                                  {"tags", json::array({"reviewed"})},
+                                                  {"dry_run", true}});
+        REQUIRE_FALSE(isExecuteOpError(res));
+
+        CHECK(h.transport->recordedOf<UpdateDocumentRequest>().empty());
+        CHECK(h.transport->recordedOf<ListRequest>().empty());
+
+        auto gets = h.transport->recordedOf<GetRequest>();
+        REQUIRE(gets.size() == 1);
+        CHECK(gets[0].hash == "h123");
+        CHECK_FALSE(gets[0].byName);
+        CHECK(gets[0].metadataOnly);
+        CHECK_FALSE(gets[0].includeContent);
+
+        auto data = firstExecuteData(res);
+        CHECK(data.value("success", false));
+        CHECK(data.value("matched", 0) == 1);
+        CHECK(data.value("updated", 1) == 0);
+        CHECK(data.value("message", "") == "Dry-run: would update 1 document(s)");
+        CHECK_FALSE(data.contains("updated_hashes"));
+    }
+
+    SECTION("update by missing hash with dry_run returns error without mutating") {
+        auto res = h.callExecuteOp(
+            "update", json{{"hash", "missinghash"}, {"metadata", {{"k", "v"}}}, {"dry_run", true}});
+        CHECK(isExecuteOpError(res));
+        CHECK(h.transport->recordedOf<GetRequest>().size() == 1);
+        CHECK(h.transport->recordedOf<UpdateDocumentRequest>().empty());
+    }
+
+    SECTION("update by name with dry_run resolves target without mutating") {
+        auto res = h.callExecuteOp("update", json{{"name", "doc.md"},
+                                                  {"metadata", {{"k", "v"}}},
+                                                  {"tags", json::array({"reviewed"})},
+                                                  {"use_session", false},
+                                                  {"dry_run", true}});
+        REQUIRE_FALSE(isExecuteOpError(res));
+
+        CHECK(h.transport->recordedOf<UpdateDocumentRequest>().empty());
+        for (const auto& lr : h.transport->recordedOf<ListRequest>()) {
+            CHECK(lr.tags.empty());
+        }
+
+        auto data = firstExecuteData(res);
+        CHECK(data.value("success", false));
+        CHECK(data.value("matched", 0) == 1);
+        CHECK(data.value("updated", 1) == 0);
+        CHECK(data.value("message", "") == "Dry-run: would update 1 document(s)");
+        CHECK_FALSE(data.contains("updated_hashes"));
+    }
+
+    SECTION("update by missing name with dry_run returns error without mutating") {
+        auto res = h.callExecuteOp("update", json{{"name", "missing.md"},
+                                                  {"metadata", {{"k", "v"}}},
+                                                  {"use_session", false},
+                                                  {"dry_run", true}});
+        CHECK(isExecuteOpError(res));
+        CHECK(h.transport->recordedOf<UpdateDocumentRequest>().empty());
     }
 }
 
@@ -1585,5 +1679,798 @@ TEST_CASE("MCP transport: diff hash mode, document version mode, gaps, truncatio
             "diff", json{{"hash_a", "hash_v1"}, {"hash_b", "hash_v2"}, {"context_lines", 10001}})));
         CHECK(h.transport->recordedOf<GetRequest>().empty());
         CHECK(h.transport->recordedOf<FileHistoryRequest>().empty());
+    }
+}
+
+TEST_CASE("MCP transport: oversized responses trim cleanly with truncated marker",
+          "[mcp][transport][response-trim]") {
+    constexpr std::size_t kBudget = 4096;
+
+    SECTION("oversized structuredContent.data arrays trim prefix without -32603") {
+        json matches = json::array();
+        for (int i = 0; i < 120; ++i) {
+            matches.push_back(json{{"file", "src/file_" + std::to_string(i) + ".cpp"},
+                                   {"line_number", i + 1},
+                                   {"line", std::string(120, 'a') + std::to_string(i)}});
+        }
+        json msg = {
+            {"jsonrpc", "2.0"},
+            {"id", 42},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", "Found 120 matches"}}})},
+              {"structuredContent",
+               {{"type", "tool_result"},
+                {"data", {{"total_matches", 120}, {"matches", std::move(matches)}}}}}}}};
+
+        auto trimmed = trimOversizedResponse(msg, kBudget);
+        REQUIRE(trimmed.trimmed);
+        REQUIRE(trimmed.serialized.size() <= kBudget);
+
+        auto parsed = json::parse(trimmed.serialized);
+        CHECK_FALSE(parsed.contains("error"));
+        REQUIRE(parsed.contains("result"));
+        CHECK(parsed["id"] == 42);
+        CHECK(parsed["result"].value("truncated", false));
+
+        const auto& data = parsed["result"]["structuredContent"]["data"];
+        CHECK(data.value("truncated", false));
+        CHECK(data.value("total_matches", 0) == 120);
+        REQUIRE(data.contains("matches"));
+        REQUIRE(data["matches"].is_array());
+        CHECK_FALSE(data["matches"].empty());
+        CHECK(data["matches"].size() < 120);
+    }
+
+    SECTION("multi-step query steps and single huge element trim cleanly") {
+        json steps = json::array();
+        json hugeList = json::array();
+        for (int i = 0; i < 80; ++i) {
+            hugeList.push_back(json{{"path", "docs/doc_" + std::to_string(i) + ".md"},
+                                    {"snippet", std::string(150, 'x')}});
+        }
+        steps.push_back(json{{"stepIndex", 0},
+                             {"op", "search"},
+                             {"isError", false},
+                             {"result", {{"total", 80}, {"results", std::move(hugeList)}}}});
+        steps.push_back(json{{"stepIndex", 1},
+                             {"op", "get"},
+                             {"isError", false},
+                             {"result", {{"content", std::string(3000, 'z')}}}});
+
+        json multiMsg = {
+            {"jsonrpc", "2.0"},
+            {"id", 43},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", "Pipeline: 2/2"}}})},
+              {"structuredContent",
+               {{"type", "tool_result"},
+                {"data",
+                 {{"steps", std::move(steps)}, {"totalSteps", 2}, {"completedSteps", 2}}}}}}}};
+
+        auto trimmedMulti = trimOversizedResponse(multiMsg, kBudget);
+        REQUIRE(trimmedMulti.trimmed);
+        REQUIRE(trimmedMulti.serialized.size() <= kBudget);
+        auto parsedMulti = json::parse(trimmedMulti.serialized);
+        CHECK_FALSE(parsedMulti.contains("error"));
+        CHECK(parsedMulti["result"].value("truncated", false));
+        CHECK(parsedMulti["result"]["structuredContent"]["data"].value("truncated", false));
+
+        json singleHuge = {
+            {"jsonrpc", "2.0"},
+            {"id", 44},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", "1 match"}}})},
+              {"structuredContent",
+               {{"type", "tool_result"},
+                {"data",
+                 {{"total", 1},
+                  {"results", json::array({json{{"path", "big.txt"},
+                                                {"snippet", std::string(8000, 'q')}}})}}}}}}}};
+
+        auto trimmedSingle = trimOversizedResponse(singleHuge, kBudget);
+        REQUIRE(trimmedSingle.trimmed);
+        REQUIRE(trimmedSingle.serialized.size() <= kBudget);
+        auto parsedSingle = json::parse(trimmedSingle.serialized);
+        CHECK_FALSE(parsedSingle.contains("error"));
+        CHECK(parsedSingle["result"].value("truncated", false));
+        const auto& sData = parsedSingle["result"]["structuredContent"]["data"];
+        CHECK(sData.value("truncated", false));
+        REQUIRE(sData["results"].size() == 1);
+        CHECK(sData["results"][0]["snippet"].get<std::string>().size() < 8000);
+    }
+
+    SECTION("oversized content[0].text JSON and UTF-8 escaped plain text trim safely") {
+        json largeInnerResults = json::array();
+        for (int i = 0; i < 100; ++i) {
+            largeInnerResults.push_back(
+                json{{"path", "src/item_" + std::to_string(i) + ".cpp"}, {"score", 0.9}});
+        }
+        json innerJson = {{"total", 100}, {"results", std::move(largeInnerResults)}};
+        json jsonTextMsg = {
+            {"jsonrpc", "2.0"},
+            {"id", 45},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", innerJson.dump()}}})}}}};
+
+        auto trimmedJsonText = trimOversizedResponse(jsonTextMsg, kBudget);
+        REQUIRE(trimmedJsonText.trimmed);
+        REQUIRE(trimmedJsonText.serialized.size() <= kBudget);
+        auto parsedJsonText = json::parse(trimmedJsonText.serialized);
+        CHECK_FALSE(parsedJsonText.contains("error"));
+        CHECK(parsedJsonText["result"].value("truncated", false));
+        auto innerParsed =
+            json::parse(parsedJsonText["result"]["content"][0]["text"].get<std::string>());
+        CHECK(innerParsed.value("truncated", false));
+        CHECK(innerParsed["results"].size() < 100);
+
+        std::string utf8Escaped;
+        for (int i = 0; i < 600; ++i) {
+            utf8Escaped += "\"\\€\n🚀";
+        }
+        json plainTextMsg = {
+            {"jsonrpc", "2.0"},
+            {"id", 46},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", utf8Escaped}}})}}}};
+
+        auto trimmedPlain = trimOversizedResponse(plainTextMsg, kBudget);
+        REQUIRE(trimmedPlain.trimmed);
+        REQUIRE(trimmedPlain.serialized.size() <= kBudget);
+        auto parsedPlain = json::parse(trimmedPlain.serialized);
+        CHECK_FALSE(parsedPlain.contains("error"));
+        CHECK(parsedPlain["result"].value("truncated", false));
+        const auto textOut = parsedPlain["result"]["content"][0]["text"].get<std::string>();
+        CHECK(textOut.find("...[truncated]") != std::string::npos);
+    }
+
+    SECTION("duplicate content[1] dropped before truncating structuredContent.data") {
+        json items = json::array();
+        for (int i = 0; i < 45; ++i) {
+            items.push_back(
+                json{{"path", "src/component_file_" + std::to_string(i) + ".cpp"}, {"line", i}});
+        }
+        json data = {{"total", 45}, {"results", items}};
+        // Under 4096 with one copy, over 4096 when duplicated with pretty indent=2 in content[1].
+        json msg = {{"jsonrpc", "2.0"},
+                    {"id", 47},
+                    {"result",
+                     {{"content", json::array({json{{"type", "text"}, {"text", "45 results"}},
+                                               json{{"type", "text"}, {"text", data.dump(2)}}})},
+                      {"structuredContent", {{"type", "tool_result"}, {"data", data}}}}}};
+        REQUIRE(msg.dump().size() > kBudget);
+
+        auto trimmed = trimOversizedResponse(msg, kBudget);
+        REQUIRE(trimmed.trimmed);
+        REQUIRE(trimmed.serialized.size() <= kBudget);
+        auto parsed = json::parse(trimmed.serialized);
+        CHECK_FALSE(parsed.contains("error"));
+        CHECK(parsed["result"]["content"].size() == 1);
+        CHECK(parsed["result"]["structuredContent"]["data"]["results"].size() == 45);
+        CHECK_FALSE(parsed["result"].value("truncated", false));
+        CHECK_FALSE(parsed["result"]["structuredContent"]["data"].value("truncated", false));
+    }
+
+    SECTION("oversized JSON-RPC error preserves original code and message") {
+        json errMsg = {{"jsonrpc", "2.0"},
+                       {"id", 48},
+                       {"error",
+                        {{"code", -32602},
+                         {"message", "Invalid parameters"},
+                         {"data", {{"toolResult", {{"blob", std::string(8000, 'e')}}}}}}}};
+
+        auto trimmed = trimOversizedResponse(errMsg, kBudget);
+        REQUIRE(trimmed.trimmed);
+        REQUIRE(trimmed.serialized.size() <= kBudget);
+        auto parsed = json::parse(trimmed.serialized);
+        REQUIRE(parsed.contains("error"));
+        CHECK(parsed["id"] == 48);
+        CHECK(parsed["error"]["code"] == -32602);
+        CHECK(parsed["error"]["message"] == "Invalid parameters");
+        CHECK(parsed["error"]["data"].value("truncated", false));
+    }
+
+    SECTION("end-to-end MCPServer::sendResponse via StdioTransport emits trimmed NDJSON") {
+        std::stringstream outputStream;
+        std::streambuf* originalCout = std::cout.rdbuf(outputStream.rdbuf());
+        struct CoutGuard {
+            std::streambuf* saved;
+            ~CoutGuard() { std::cout.rdbuf(saved); }
+        } coutGuard{originalCout};
+
+        yams::test::ScopedEnvVar maxOutEnv("YAMS_MCP_MAX_OUTPUT_BYTES", std::string("4096"));
+
+        auto server = std::make_shared<MCPServer>(std::make_unique<StdioTransport>());
+        auto daemonTransport = std::make_shared<ScriptedDaemonTransport>();
+        daemonTransport->on<GrepRequest>([](const GrepRequest&) -> Result<Response> {
+            GrepResponse resp;
+            resp.totalMatches = 120;
+            for (int i = 0; i < 120; ++i) {
+                GrepMatch m;
+                m.file = "src/grep_" + std::to_string(i) + ".cpp";
+                m.lineNumber = static_cast<uint64_t>(i + 1);
+                m.line = std::string(120, 'm') + std::to_string(i);
+                resp.matches.push_back(std::move(m));
+            }
+            return Response{std::move(resp)};
+        });
+        ClientConfig cfg;
+        cfg.transport = daemonTransport;
+        cfg.socketPath = "/tmp/yams-mcp-unit-test-no-socket.sock";
+        cfg.autoStart = false;
+        cfg.requestTimeout = std::chrono::milliseconds(2000);
+        server->testConfigureDaemonClient(cfg);
+
+        json rpcReq = {{"jsonrpc", "2.0"},
+                       {"id", 99},
+                       {"method", "tools/call"},
+                       {"params",
+                        {{"name", "query"},
+                         {"arguments",
+                          {{"steps", json::array({json{{"op", "grep"},
+                                                       {"params", {{"pattern", "foo"}}}}})}}}}}};
+        auto rpcRes = server->processMessage(rpcReq);
+        REQUIRE(rpcRes.has_value());
+        REQUIRE(rpcRes.value().dump().size() > 4096);
+
+        server->testSendResponse(rpcRes.value());
+
+        std::string line = outputStream.str();
+        REQUIRE_FALSE(line.empty());
+        if (!line.empty() && line.back() == '\n') {
+            line.pop_back();
+        }
+        CHECK(line.size() <= 4096);
+        auto wire = json::parse(line);
+        CHECK_FALSE(wire.contains("error"));
+        REQUIRE(wire.contains("result"));
+        CHECK(wire["id"] == 99);
+        CHECK(wire["result"].value("truncated", false));
+        CHECK(wire["result"]["structuredContent"]["data"].value("truncated", false));
+        CHECK_FALSE(wire["result"]["structuredContent"]["data"]["matches"].empty());
+
+        // Under-limit responses pass through unmodified with no truncated marker.
+        outputStream.str("");
+        outputStream.clear();
+        json smallResp = {
+            {"jsonrpc", "2.0"},
+            {"id", 100},
+            {"result", {{"content", json::array({json{{"type", "text"}, {"text", "ok"}}})}}}};
+        server->testSendResponse(smallResp);
+        std::string smallLine = outputStream.str();
+        if (!smallLine.empty() && smallLine.back() == '\n') {
+            smallLine.pop_back();
+        }
+        auto smallWire = json::parse(smallLine);
+        CHECK(smallWire == smallResp);
+    }
+
+    SECTION("multi-item content preserves short summary and trims huge sibling") {
+        json msg = {{"jsonrpc", "2.0"},
+                    {"id", 49},
+                    {"result",
+                     {{"content",
+                       json::array({json{{"type", "text"}, {"text", "hello"}},
+                                    json{{"type", "text"}, {"text", std::string(8000, 'b')}}})}}}};
+
+        auto trimmed = trimOversizedResponse(msg, kBudget);
+        REQUIRE(trimmed.trimmed);
+        REQUIRE(trimmed.serialized.size() <= kBudget);
+        auto parsed = json::parse(trimmed.serialized);
+        CHECK_FALSE(parsed.contains("error"));
+        CHECK(parsed["result"].value("truncated", false));
+        REQUIRE(parsed["result"]["content"].size() == 2);
+        CHECK(parsed["result"]["content"][0]["text"] == "hello");
+        CHECK(parsed["result"]["content"][1]["text"].get<std::string>().size() < 8000);
+    }
+
+    SECTION("convergence fallback handles unshrinkable scalar maps and sub-minimal budgets") {
+        json unshrinkable = {{"total", 200}};
+        for (int i = 0; i < 200; ++i) {
+            unshrinkable["metric_counter_number_" + std::to_string(i)] = i * 17;
+        }
+        json mapMsg = {
+            {"jsonrpc", "2.0"},
+            {"id", 50},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", "200 metrics"}}})},
+              {"structuredContent",
+               {{"type", "tool_result"}, {"data", std::move(unshrinkable)}}}}}};
+
+        auto trimmedMap = trimOversizedResponse(mapMsg, kBudget);
+        REQUIRE(trimmedMap.trimmed);
+        REQUIRE(trimmedMap.serialized.size() <= kBudget);
+        auto parsedMap = json::parse(trimmedMap.serialized);
+        CHECK_FALSE(parsedMap.contains("error"));
+        CHECK(parsedMap["result"].value("truncated", false));
+        CHECK(parsedMap["result"]["structuredContent"]["data"].value("truncated", false));
+        CHECK(parsedMap["result"]["structuredContent"]["data"].value("total", 0) == 200);
+
+        auto tinyFallback = trimOversizedResponse(mapMsg, 128);
+        REQUIRE(tinyFallback.trimmed);
+        auto parsedTiny = json::parse(tinyFallback.serialized);
+        REQUIRE(parsedTiny.contains("error"));
+        CHECK(parsedTiny["id"] == 50);
+        CHECK(parsedTiny["error"]["code"] == -32603);
+    }
+
+    SECTION("tight error.message truncation and non-bool truncated field do not throw") {
+        json longErr = {{"jsonrpc", "2.0"},
+                        {"id", 51},
+                        {"error", {{"code", -32602}, {"message", std::string(6000, 'm')}}}};
+        // Choose a budget just large enough for envelope + truncated message, tight on overhead.
+        auto trimmedErr = trimOversizedResponse(longErr, 256);
+        REQUIRE(trimmedErr.trimmed);
+        REQUIRE(trimmedErr.serialized.size() <= 256);
+        auto parsedErr = json::parse(trimmedErr.serialized);
+        REQUIRE(parsedErr.contains("error"));
+        CHECK(parsedErr["id"] == 51);
+        CHECK(parsedErr["error"]["code"] == -32602);
+        CHECK(parsedErr["error"]["message"].get<std::string>().find("...[truncated]") !=
+              std::string::npos);
+
+        json nullTruncated = json::array();
+        for (int i = 0; i < 80; ++i) {
+            nullTruncated.push_back(
+                json{{"path", "p" + std::to_string(i)}, {"snippet", std::string(100, 's')}});
+        }
+        json nullFlagMsg = {
+            {"jsonrpc", "2.0"},
+            {"id", 52},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", "80 hits"}}})},
+              {"structuredContent",
+               {{"type", "tool_result"},
+                {"data", {{"truncated", nullptr}, {"results", std::move(nullTruncated)}}}}}}}};
+
+        auto trimmedNull = trimOversizedResponse(nullFlagMsg, kBudget);
+        REQUIRE(trimmedNull.trimmed);
+        REQUIRE(trimmedNull.serialized.size() <= kBudget);
+        auto parsedNull = json::parse(trimmedNull.serialized);
+        CHECK_FALSE(parsedNull.contains("error"));
+        CHECK(parsedNull["result"].value("truncated", false));
+        CHECK(parsedNull["result"]["structuredContent"]["data"]["truncated"] == true);
+
+        // Also when data itself stays untouched (content[0] oversized) with "truncated": null.
+        json nullUntouched = {
+            {"jsonrpc", "2.0"},
+            {"id", 53},
+            {"result",
+             {{"content", json::array({json{{"type", "text"}, {"text", std::string(6000, 'u')}}})},
+              {"structuredContent",
+               {{"type", "tool_result"}, {"data", {{"truncated", nullptr}, {"total", 1}}}}}}}};
+        auto trimmedNullUntouched = trimOversizedResponse(nullUntouched, kBudget);
+        REQUIRE(trimmedNullUntouched.trimmed);
+        REQUIRE(trimmedNullUntouched.serialized.size() <= kBudget);
+        auto parsedNullUntouched = json::parse(trimmedNullUntouched.serialized);
+        CHECK_FALSE(parsedNullUntouched.contains("error"));
+        CHECK(parsedNullUntouched["result"].value("truncated", false));
+    }
+}
+
+TEST_CASE("MCPServer initializes local services lazily and enforces restore safety",
+          "[mcp][handlers][restore][security]") {
+    const auto tempRoot =
+        std::filesystem::temp_directory_path() /
+        ("yams_mcp_restore_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto dataDir = tempRoot / "data";
+    const auto outDir = tempRoot / "out";
+    std::filesystem::create_directories(dataDir);
+
+    struct Cleanup {
+        std::filesystem::path root;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    } cleanup{tempRoot};
+
+    // Seed a real local content store + metadata DB in dataDir.
+    {
+        auto storeRes = api::ContentStoreBuilder()
+                            .withStoragePath(dataDir)
+                            .withChunkSize(65536)
+                            .withCompression(false)
+                            .withDeduplication(true)
+                            .build();
+        REQUIRE(storeRes.has_value());
+        auto store = std::move(storeRes).value();
+
+        metadata::ConnectionPoolConfig poolCfg{};
+        poolCfg.minConnections = 1;
+        poolCfg.maxConnections = 2;
+        metadata::ConnectionPool pool((dataDir / "yams.db").string(), poolCfg);
+        REQUIRE(pool.initialize().has_value());
+        metadata::MetadataRepository repo(pool);
+
+        auto addDoc = [&](const std::string& name, const std::string& path,
+                          const std::string& collection) {
+            const std::string payload = "hello-mcp-restore:" + name;
+            auto putRes = store->storeBytes(std::span<const std::byte>(
+                reinterpret_cast<const std::byte*>(payload.data()), payload.size()));
+            REQUIRE(putRes.has_value());
+
+            metadata::DocumentInfo doc;
+            doc.fileName = name;
+            doc.filePath = path;
+            doc.fileExtension = ".md";
+            doc.sha256Hash = putRes.value().contentHash;
+            doc.mimeType = "text/markdown";
+            doc.fileSize = static_cast<int64_t>(payload.size());
+            auto idRes = repo.insertDocument(doc);
+            REQUIRE(idRes.has_value());
+            REQUIRE(
+                repo.setMetadata(idRes.value(), "collection", metadata::MetadataValue(collection))
+                    .has_value());
+        };
+
+        addDoc("notes.md", "/abs/dir/notes.md", "docs");
+        addDoc("notes_md", "/abs/dir/notes_md", "docs");
+        addDoc("foo[1].txt", "foo[1].txt", "brackets");
+        addDoc("../../evil.txt", "../../evil.txt", "evil");
+    }
+
+    MCPServer server(std::make_unique<NullMcpTransport>());
+    server.testSetDaemonClientDataDir(dataDir);
+
+    auto runRestore = [&](const MCPRestoreCollectionRequest& req) {
+        auto fut = boost::asio::co_spawn(
+            yams::daemon::GlobalIOContext::global_executor(),
+            [&server, req]() -> boost::asio::awaitable<Result<MCPRestoreCollectionResponse>> {
+                co_return co_await server.testHandleRestoreCollection(req);
+            },
+            boost::asio::use_future);
+        REQUIRE(fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        return fut.get();
+    };
+
+    SECTION("yams://recent and yams://stats lazily initialize local services") {
+        auto recent = server.testReadResource("yams://recent");
+        REQUIRE(recent.contains("contents"));
+        const std::string recentText = recent["contents"][0]["text"].get<std::string>();
+        CHECK(recentText.find("not initialized") == std::string::npos);
+        CHECK(recentText.find("notes.md") != std::string::npos);
+
+        auto stats = server.testReadResource("yams://stats");
+        REQUIRE(stats.contains("contents"));
+        const std::string statsText = stats["contents"][0]["text"].get<std::string>();
+        CHECK(statsText.find("not initialized") == std::string::npos);
+        CHECK(statsText.find("totalObjects") != std::string::npos);
+    }
+
+    SECTION("restore strips leading slash from {path}, escapes globs, and writes inside outDir") {
+        MCPRestoreCollectionRequest req;
+        req.collection = "docs";
+        req.outputDirectory = outDir.string();
+        req.layoutTemplate = "{path}";
+        req.includePatterns = {"*.md"};
+        req.createDirs = true;
+        req.overwrite = true;
+
+        auto res = runRestore(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().filesRestored == 1);
+        const auto expectedPath = outDir / "abs" / "dir" / "notes.md";
+        CHECK(std::filesystem::exists(expectedPath));
+        CHECK_FALSE(std::filesystem::exists(outDir / "abs" / "dir" / "notes_md"));
+    }
+
+    SECTION("wildcard patterns with regex metacharacters do not throw or over-match") {
+        MCPRestoreCollectionRequest req;
+        req.collection = "brackets";
+        req.outputDirectory = outDir.string();
+        req.layoutTemplate = "{name}";
+        req.includePatterns = {"foo[1].txt"};
+        req.createDirs = true;
+
+        auto res = runRestore(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().filesRestored == 1);
+        CHECK(std::filesystem::exists(outDir / "foo[1].txt"));
+    }
+
+    SECTION("path traversal via layoutTemplate or doc filename is rejected") {
+        std::filesystem::create_directories(outDir);
+
+        MCPRestoreCollectionRequest tplReq;
+        tplReq.collection = "docs";
+        tplReq.outputDirectory = outDir.string();
+        tplReq.layoutTemplate = "../../escape/{name}";
+        tplReq.createDirs = true;
+        auto tplRes = runRestore(tplReq);
+        REQUIRE_FALSE(tplRes.has_value());
+        CHECK(tplRes.error().code == ErrorCode::InvalidArgument);
+
+        MCPRestoreCollectionRequest docReq;
+        docReq.collection = "evil";
+        docReq.outputDirectory = outDir.string();
+        docReq.layoutTemplate = "{name}";
+        docReq.createDirs = true;
+        auto docRes = runRestore(docReq);
+        REQUIRE_FALSE(docRes.has_value());
+        CHECK(docRes.error().code == ErrorCode::InvalidArgument);
+        CHECK_FALSE(std::filesystem::exists(tempRoot / "evil.txt"));
+    }
+
+    SECTION("create_dirs=false fails cleanly when output or nested parent directory is missing") {
+        const auto missingOut = tempRoot / "does_not_exist";
+        MCPRestoreCollectionRequest req;
+        req.collection = "docs";
+        req.outputDirectory = missingOut.string();
+        req.layoutTemplate = "{name}";
+        req.createDirs = false;
+        auto res = runRestore(req);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::NotFound);
+        CHECK_FALSE(std::filesystem::exists(missingOut));
+
+        std::filesystem::create_directories(outDir);
+        MCPRestoreCollectionRequest nestedReq;
+        nestedReq.collection = "docs";
+        nestedReq.outputDirectory = outDir.string();
+        nestedReq.layoutTemplate = "nested/sub/{name}";
+        nestedReq.includePatterns = {"notes.md"};
+        nestedReq.createDirs = false;
+        auto nestedRes = runRestore(nestedReq);
+        REQUIRE_FALSE(nestedRes.has_value());
+        CHECK(nestedRes.error().code == ErrorCode::NotFound);
+        CHECK_FALSE(std::filesystem::exists(outDir / "nested"));
+    }
+
+    SECTION("trailing slash on non-existent outputDirectory succeeds in dry-run") {
+        const std::string trailingOut = (tempRoot / "dry_run_trailing").string() + "/";
+        MCPRestoreCollectionRequest req;
+        req.collection = "docs";
+        req.outputDirectory = trailingOut;
+        req.layoutTemplate = "{path}";
+        req.includePatterns = {"*.md"};
+        req.dryRun = true;
+
+        auto res = runRestore(req);
+        REQUIRE(res.has_value());
+        CHECK(res.value().filesRestored == 1);
+        REQUIRE(res.value().restoredPaths.size() == 1);
+        CHECK(res.value().restoredPaths[0].find("notes.md") != std::string::npos);
+    }
+
+    SECTION("relative dot paths and empty outputDirectory are rejected") {
+        std::filesystem::create_directories(outDir);
+
+        for (const char* tpl : {".", "./"}) {
+            MCPRestoreCollectionRequest dotReq;
+            dotReq.collection = "docs";
+            dotReq.outputDirectory = outDir.string();
+            dotReq.layoutTemplate = tpl;
+            dotReq.includePatterns = {"notes.md"};
+            dotReq.dryRun = true;
+            auto dotRes = runRestore(dotReq);
+            REQUIRE_FALSE(dotRes.has_value());
+            CHECK(dotRes.error().code == ErrorCode::InvalidArgument);
+            CHECK(dotRes.error().message.find("output directory itself") != std::string::npos);
+        }
+
+        MCPRestoreCollectionRequest emptyOutReq;
+        emptyOutReq.collection = "docs";
+        emptyOutReq.outputDirectory.clear();
+        emptyOutReq.layoutTemplate = "{name}";
+        emptyOutReq.dryRun = true;
+        auto emptyOutRes = runRestore(emptyOutReq);
+        REQUIRE_FALSE(emptyOutRes.has_value());
+        CHECK(emptyOutRes.error().code == ErrorCode::InvalidArgument);
+    }
+
+    SECTION("pre-existing symlinks (directory and dangling leaf) escaping outputDir are rejected") {
+        const auto outsideDir = tempRoot / "outside";
+        std::filesystem::create_directories(outDir);
+        std::filesystem::create_directories(outsideDir);
+
+        std::error_code symEc;
+        std::filesystem::create_directory_symlink(outsideDir, outDir / "link_dir", symEc);
+        REQUIRE_FALSE(symEc);
+
+        MCPRestoreCollectionRequest dirLinkReq;
+        dirLinkReq.collection = "docs";
+        dirLinkReq.outputDirectory = outDir.string();
+        dirLinkReq.layoutTemplate = "link_dir/{name}";
+        dirLinkReq.includePatterns = {"notes.md"};
+        dirLinkReq.createDirs = true;
+        dirLinkReq.overwrite = true;
+        auto dirLinkRes = runRestore(dirLinkReq);
+        REQUIRE_FALSE(dirLinkRes.has_value());
+        CHECK(dirLinkRes.error().code == ErrorCode::InvalidArgument);
+        CHECK_FALSE(std::filesystem::exists(outsideDir / "notes.md"));
+
+        // Dangling leaf symlink whose target does not exist yet must also be rejected.
+        std::filesystem::create_symlink(outsideDir / "pwned.txt", outDir / "notes.md", symEc);
+        REQUIRE_FALSE(symEc);
+
+        MCPRestoreCollectionRequest leafLinkReq;
+        leafLinkReq.collection = "docs";
+        leafLinkReq.outputDirectory = outDir.string();
+        leafLinkReq.layoutTemplate = "{name}";
+        leafLinkReq.includePatterns = {"notes.md"};
+        leafLinkReq.createDirs = true;
+        leafLinkReq.overwrite = true;
+        auto leafLinkRes = runRestore(leafLinkReq);
+        REQUIRE_FALSE(leafLinkRes.has_value());
+        CHECK(leafLinkRes.error().code == ErrorCode::InvalidArgument);
+        CHECK_FALSE(std::filesystem::exists(outsideDir / "pwned.txt"));
+    }
+}
+
+TEST_CASE("MCPServer local services: safe teardown order and race-free concurrent lazy init",
+          "[mcp][handlers][lifetime][concurrency]") {
+    const auto tempRoot =
+        std::filesystem::temp_directory_path() /
+        ("yams_mcp_concurrent_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto dataDir = tempRoot / "data";
+    const auto outDir = tempRoot / "out";
+    std::filesystem::create_directories(dataDir);
+
+    struct Cleanup {
+        std::filesystem::path root;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    } cleanup{tempRoot};
+
+    {
+        auto storeRes = api::ContentStoreBuilder()
+                            .withStoragePath(dataDir)
+                            .withChunkSize(65536)
+                            .withCompression(false)
+                            .withDeduplication(true)
+                            .build();
+        REQUIRE(storeRes.has_value());
+        auto store = std::move(storeRes).value();
+
+        metadata::ConnectionPoolConfig poolCfg{};
+        poolCfg.minConnections = 1;
+        poolCfg.maxConnections = 4;
+        metadata::ConnectionPool pool((dataDir / "yams.db").string(), poolCfg);
+        REQUIRE(pool.initialize().has_value());
+        metadata::MetadataRepository repo(pool);
+
+        const std::string payload = "concurrent-init-doc";
+        auto putRes = store->storeBytes(std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(payload.data()), payload.size()));
+        REQUIRE(putRes.has_value());
+
+        metadata::DocumentInfo doc;
+        doc.fileName = "alpha.txt";
+        doc.filePath = "/alpha.txt";
+        doc.fileExtension = ".txt";
+        doc.sha256Hash = putRes.value().contentHash;
+        doc.mimeType = "text/plain";
+        doc.fileSize = static_cast<int64_t>(payload.size());
+        auto idRes = repo.insertDocument(doc);
+        REQUIRE(idRes.has_value());
+        REQUIRE(repo.setMetadata(idRes.value(), "collection", metadata::MetadataValue("local_only"))
+                    .has_value());
+    }
+
+    SECTION("construction, lazy local init, and destruction tear down pool after repository") {
+        // Construct on the stack and destroy directly without resetting dataDir first.
+        MCPServer server(std::make_unique<NullMcpTransport>());
+        server.testSetDaemonClientDataDir(dataDir);
+
+        auto recent = server.testReadResource("yams://recent");
+        REQUIRE(recent.contains("contents"));
+        CHECK(recent["contents"][0]["text"].get<std::string>().find("alpha.txt") !=
+              std::string::npos);
+
+        auto stats = server.testReadResource("yams://stats");
+        REQUIRE(stats.contains("contents"));
+        CHECK(stats["contents"][0]["text"].get<std::string>().find("totalObjects") !=
+              std::string::npos);
+    }
+
+    SECTION("concurrent cold-start lazy init and handlers are race-free") {
+        MCPServer server(std::make_unique<NullMcpTransport>());
+        server.testSetDaemonClientDataDir(dataDir);
+
+        constexpr int kThreads = 6;
+        constexpr int kIterations = 4;
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::atomic<int> failures{0};
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&, t]() {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                for (int i = 0; i < kIterations; ++i) {
+                    if ((t + i) % 4 == 0) {
+                        auto r = server.testReadResource("yams://recent");
+                        if (!r.contains("contents") ||
+                            r["contents"][0]["text"].get<std::string>().find("alpha.txt") ==
+                                std::string::npos) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else if ((t + i) % 4 == 1) {
+                        auto s = server.testReadResource("yams://stats");
+                        if (!s.contains("contents") ||
+                            s["contents"][0]["text"].get<std::string>().find("totalObjects") ==
+                                std::string::npos) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else if ((t + i) % 4 == 2) {
+                        MCPRestoreCollectionRequest req;
+                        req.collection = "local_only";
+                        req.outputDirectory = outDir.string();
+                        req.layoutTemplate = "{name}";
+                        req.dryRun = true;
+                        auto fut = boost::asio::co_spawn(
+                            yams::daemon::GlobalIOContext::global_executor(),
+                            [&server, req]()
+                                -> boost::asio::awaitable<Result<MCPRestoreCollectionResponse>> {
+                                co_return co_await server.testHandleRestoreCollection(req);
+                            },
+                            boost::asio::use_future);
+                        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            auto res = fut.get();
+                            if (!res || res.value().filesRestored != 1) {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    } else {
+                        MCPSessionPinRequest pinReq;
+                        pinReq.path = "*nonexistent_pattern*";
+                        auto fut = boost::asio::co_spawn(
+                            yams::daemon::GlobalIOContext::global_executor(),
+                            [&server,
+                             pinReq]() -> boost::asio::awaitable<Result<MCPSessionPinResponse>> {
+                                co_return co_await server.testHandleSessionPin(pinReq);
+                            },
+                            boost::asio::use_future);
+                        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready ||
+                            !fut.get().has_value()) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            });
+        }
+
+        while (ready.load(std::memory_order_acquire) < kThreads) {
+            std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+        for (auto& w : workers) {
+            w.join();
+        }
+        CHECK(failures.load() == 0);
+    }
+
+    SECTION("list_collections stays daemon-routed even after lazy local services initialize") {
+        TestHarness h;
+        h.transport->on<MetadataValueCountsRequest>(
+            [](const MetadataValueCountsRequest&) -> Result<Response> {
+                MetadataValueCountsResponse resp;
+                resp.valueCounts["collection"] = {{"daemon_col", 3}};
+                return Response{std::move(resp)};
+            });
+
+        // Initialize local services against a DB with a distinct "local_only" collection.
+        h.server->testSetDaemonClientDataDir(dataDir);
+        auto recent = h.server->testReadResource("yams://recent");
+        REQUIRE(recent.contains("contents"));
+        CHECK(recent["contents"][0]["text"].get<std::string>().find("alpha.txt") !=
+              std::string::npos);
+
+        // Rebind daemon client to mock transport and verify list_collections still queries daemon.
+        auto res = h.callQueryStep("list_collections");
+        REQUIRE_FALSE(isQueryStepError(res));
+        auto data = extractData(res);
+        REQUIRE(data["collections"].size() == 1);
+        CHECK(data["collections"][0] == "daemon_col");
     }
 }

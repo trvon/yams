@@ -1,5 +1,7 @@
-tl_expected_dep = dependency('tl-expected', required: true)
-protobuf_dep = dependency('protobuf')
+protobuf_dep = dependency('protobuf-lite', required: false, include_type: 'system')
+if not protobuf_dep.found()
+  protobuf_dep = dependency('protobuf', include_type: 'system')
+endif
 nlohmann_json_dep = dependency('nlohmann_json')
 
 daemon_client_testing_cpp_args = []
@@ -35,9 +37,16 @@ if protobuf_dep.found()
     endif
   endif
 
-  # Normalize versions: protoc may report "34.1" while protobuf pkg-config
-  # reports "34.1.0". Treat them as matching if one is a prefix of the other.
-  _versions_match = protoc_version == protobuf_version or protobuf_version.startswith(protoc_version + '.') or protoc_version.startswith(protobuf_version + '.')
+  # Normalize versions:
+  # - Protobuf 3.x: protoc reports "3.21.12", pkg-config reports "3.21.12".
+  # - Protobuf 4.x+/7.x+: protoc reports "<release>" (e.g. "36.2"), while C++
+  #   pkg-config reports "<lang_major>.<release>" (e.g. "7.36.2").
+  _versions_match = (
+    protoc_version == protobuf_version
+    or protobuf_version.startswith(protoc_version + '.')
+    or protoc_version.startswith(protobuf_version + '.')
+    or protobuf_version.endswith('.' + protoc_version)
+  )
 
   if protoc_version != '' and not _versions_match
     fallback_ok = false
@@ -50,7 +59,12 @@ if protobuf_dep.found()
           fallback_version = fallback_version_text[1]
         endif
       endif
-      fallback_ok = fallback_version == protobuf_version or protobuf_version.startswith(fallback_version + '.') or fallback_version.startswith(protobuf_version + '.')
+      fallback_ok = (
+        fallback_version == protobuf_version
+        or protobuf_version.startswith(fallback_version + '.')
+        or fallback_version.startswith(protobuf_version + '.')
+        or protobuf_version.endswith('.' + fallback_version)
+      )
     endif
 
     if fallback_ok
@@ -87,6 +101,9 @@ yams_daemon_client_lib = static_library('yams_daemon_client',
     'asio_connection.cpp',
     'asio_connection_pool.cpp',
     'daemon_client.cpp',
+    'daemon_client_calls.cpp',
+    'daemon_client_streaming_ops.cpp',
+    'cli_daemon_helpers.cpp',
     'asio_transport.cpp',
     'process_discovery.cpp',
     'systemd_user_unit.cpp',
@@ -113,7 +130,6 @@ yams_daemon_client_lib = static_library('yams_daemon_client',
     # Re-invoking dependency('Boost'/'boost', modules: ...) here would bypass
     # meson's override_dependency on the modules: form (meson #14146).
     boost_dep,
-    tl_expected_dep,
     nlohmann_json_dep,
   ] + yams_tracy_deps,
   cpp_args: daemon_client_testing_cpp_args +
@@ -127,7 +143,6 @@ yams_daemon_client_dep = declare_dependency(
   include_directories: include_directories('../../../include'),
   dependencies: [
     boost_dep,
-    tl_expected_dep,
     dependency('yams_core'),
     dependency('yams_config'),
     dependency('yams_tune_advisor'),

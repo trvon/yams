@@ -15,6 +15,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <thread>
 
 using namespace yams::daemon;
@@ -331,9 +332,177 @@ TEST_CASE_METHOD(CheckpointManagerFixture,
     CHECK((repo->truncateCalls == 2));
 }
 
+TEST_CASE_METHOD(CheckpointManagerFixture,
+                 "CheckpointManager shutdown skips WAL checkpoint when disabled in config",
+                 "[daemon][components][checkpoint][catch2]") {
+    auto recorder = std::make_shared<WalCheckpointRecorder>();
+    auto cfg = makeConfig(60s);
+    cfg.checkpoint_wal_on_stop = false;
+    auto deps = makeDeps();
+    bindWalCallbacks(deps, recorder);
+    CheckpointManager mgr(cfg, deps);
+    mgr.start();
+    REQUIRE(mgr.isRunning());
+
+    mgr.stop();
+
+    CHECK_FALSE(mgr.isRunning());
+    CHECK(recorder->passiveCalls == 0);
+    CHECK(recorder->truncateCalls == 0);
+}
+
 TEST_CASE("CheckpointManager config defaults", "[daemon][components][checkpoint][catch2]") {
     CheckpointManager::Config cfg;
 
-    CHECK((cfg.checkpoint_interval.count() == 300));
-    CHECK((cfg.vector_index_insert_threshold == 1000));
+    CHECK(cfg.checkpoint_interval.count() == 300);
+    CHECK(cfg.vector_index_insert_threshold == 1000);
+    CHECK(cfg.checkpoint_wal_on_stop);
+}
+
+TEST_CASE_METHOD(CheckpointManagerFixture,
+                 "CheckpointManager stop interrupts watermark TRUNCATE retries",
+                 "[daemon][components][checkpoint][catch2]") {
+    constexpr std::uint64_t kWatermarkBytes = 256ULL * 1024ULL * 1024ULL;
+    createSparseFile(tempDir / "yams.db-wal", kWatermarkBytes + 1);
+
+    SECTION("stop requested during attempt 1 aborts before retry backoff") {
+        std::atomic<int> truncateAttempts{0};
+        std::promise<void> attempt1Entered;
+        auto attempt1EnteredFuture = attempt1Entered.get_future();
+        std::promise<void> releaseAttempt1;
+        auto releaseAttempt1Future = releaseAttempt1.get_future().share();
+
+        auto cfg = makeConfig(60s);
+        cfg.checkpoint_wal_on_stop = false;
+        auto deps = makeDeps();
+        deps.checkpointWalTruncate = [&]() -> yams::Result<void> {
+            const int n = truncateAttempts.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (n == 1) {
+                attempt1Entered.set_value();
+                releaseAttempt1Future.wait();
+            }
+            return yams::Error{yams::ErrorCode::DatabaseError, "database is locked"};
+        };
+
+        CheckpointManager mgr(cfg, deps);
+        mgr.start();
+
+        bool released = false;
+        std::thread checkpointWorker([&]() { (void)mgr.checkpointNow(); });
+        struct WorkerGuard {
+            CheckpointManager& mgr;
+            std::promise<void>& release;
+            bool& released;
+            std::thread& worker;
+            ~WorkerGuard() {
+                mgr.stop();
+                if (!released) {
+                    released = true;
+                    release.set_value();
+                }
+                if (worker.joinable()) {
+                    worker.join();
+                }
+            }
+        } guard{mgr, releaseAttempt1, released, checkpointWorker};
+
+        REQUIRE(attempt1EnteredFuture.wait_for(2s) == std::future_status::ready);
+        const auto stopStart = std::chrono::steady_clock::now();
+        mgr.stop();
+        released = true;
+        releaseAttempt1.set_value();
+        checkpointWorker.join();
+        const auto elapsed = std::chrono::steady_clock::now() - stopStart;
+
+        CHECK(elapsed < 450ms);
+        CHECK(truncateAttempts.load(std::memory_order_acquire) == 1);
+        CHECK(mgr.checkpointErrorCount() == 0);
+    }
+
+    SECTION("stop wakes retry backoff sleep without waiting full delay") {
+        std::atomic<int> truncateAttempts{0};
+        std::promise<void> attempt2Started;
+        auto attempt2StartedFuture = attempt2Started.get_future();
+
+        auto cfg = makeConfig(60s);
+        cfg.checkpoint_wal_on_stop = false;
+        auto deps = makeDeps();
+        deps.checkpointWalTruncate = [&]() -> yams::Result<void> {
+            const int n = truncateAttempts.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (n == 2) {
+                attempt2Started.set_value();
+            }
+            return yams::Error{yams::ErrorCode::DatabaseError, "database is locked"};
+        };
+
+        CheckpointManager mgr(cfg, deps);
+        mgr.start();
+
+        std::thread checkpointWorker([&]() { (void)mgr.checkpointNow(); });
+        struct WorkerGuard {
+            CheckpointManager& mgr;
+            std::thread& worker;
+            ~WorkerGuard() {
+                mgr.stop();
+                if (worker.joinable()) {
+                    worker.join();
+                }
+            }
+        } guard{mgr, checkpointWorker};
+
+        REQUIRE(attempt2StartedFuture.wait_for(2s) == std::future_status::ready);
+        // Allow attempt 2 to return and enter the 500ms retry backoff wait.
+        std::this_thread::sleep_for(20ms);
+
+        const auto stopStart = std::chrono::steady_clock::now();
+        mgr.stop();
+        checkpointWorker.join();
+        const auto elapsed = std::chrono::steady_clock::now() - stopStart;
+
+        CHECK(elapsed < 400ms);
+        CHECK(truncateAttempts.load(std::memory_order_acquire) == 2);
+        CHECK(mgr.checkpointErrorCount() == 0);
+    }
+}
+
+TEST_CASE_METHOD(CheckpointManagerFixture,
+                 "CheckpointManager manual checkpointNow retries TRUNCATE when not started",
+                 "[daemon][components][checkpoint][catch2]") {
+    constexpr std::uint64_t kWatermarkBytes = 256ULL * 1024ULL * 1024ULL;
+    createSparseFile(tempDir / "yams.db-wal", kWatermarkBytes + 1);
+
+    SECTION("succeeds on third attempt without start()") {
+        std::atomic<int> truncateAttempts{0};
+        auto cfg = makeConfig();
+        auto deps = makeDeps();
+        deps.checkpointWalTruncate = [&]() -> yams::Result<void> {
+            const int n = truncateAttempts.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (n < 3) {
+                return yams::Error{yams::ErrorCode::DatabaseError, "database is locked"};
+            }
+            return {};
+        };
+
+        CheckpointManager mgr(cfg, deps);
+        CHECK_FALSE(mgr.isRunning());
+        CHECK(mgr.checkpointNow());
+        CHECK((truncateAttempts.load(std::memory_order_acquire) == 3));
+        CHECK((mgr.checkpointErrorCount() == 0));
+    }
+
+    SECTION("exhausts all three attempts and records error when all fail") {
+        std::atomic<int> truncateAttempts{0};
+        auto cfg = makeConfig();
+        auto deps = makeDeps();
+        deps.checkpointWalTruncate = [&]() -> yams::Result<void> {
+            truncateAttempts.fetch_add(1, std::memory_order_acq_rel);
+            return yams::Error{yams::ErrorCode::DatabaseError, "database is locked"};
+        };
+
+        CheckpointManager mgr(cfg, deps);
+        CHECK_FALSE(mgr.isRunning());
+        CHECK_FALSE(mgr.checkpointNow());
+        CHECK((truncateAttempts.load(std::memory_order_acquire) == 3));
+        CHECK((mgr.checkpointErrorCount() == 1));
+    }
 }

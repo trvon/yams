@@ -131,6 +131,68 @@ PairResult runHandshake(PeerHandshakeConfig serverConfig, PeerHandshakeConfig cl
 
 } // namespace
 
+TEST_CASE("p2p query handshake requires an operator-pinned peer",
+          "[daemon][p2p][protocol][query]") {
+    using yams::daemon::p2p::detail::BufferFrameSource;
+    using yams::daemon::p2p::detail::ChannelIdentity;
+
+    auto clientKey = yams::memory_sync::generateWriterKeyPair();
+    REQUIRE(clientKey.has_value());
+    auto clientIdentity = identity("query-client", clientKey.value());
+    const std::string peerPin = clientIdentity.spkiPin();
+
+    auto queryConfig = config("query-server");
+    queryConfig.mode = "query";
+    queryConfig.allowFirstContact = false;
+
+    const nlohmann::json queryHello{
+        {"type", "hello"},
+        {"mode", "query"},
+        {"protocol", yams::daemon::p2p::kP2pProtocolVersion},
+        {"schema_version", yams::daemon::p2p::kP2pEnvelopeSchemaVersion},
+        {"node_id", clientIdentity.nodeId()},
+        {"corpus_id", queryConfig.corpusId},
+        {"corpus_epoch", queryConfig.corpusEpoch},
+        {"max_writer_advance", queryConfig.maxWriterAdvance},
+        {"max_writer_window_bytes", queryConfig.maxWriterWindowBytes},
+    };
+    const ChannelIdentity channel{
+        .localNodeId = queryConfig.nodeId,
+        .peerCertCn = clientIdentity.nodeId(),
+        .peerSpkiPin = peerPin,
+        .peerPublicKeyPem = {},
+    };
+    const std::vector<std::byte> emptyInput;
+    const auto runQueryHandshake = [&](InMemoryPeerTrustStore& trust, bool handlersConfigured) {
+        BufferFrameSource frames(std::span<const std::byte>(emptyInput), /*recordWrites=*/true);
+        return yams::daemon::p2p::detail::acceptQueryHandshakeWithHello(
+            frames, channel, queryConfig, trust, queryHello, handlersConfigured, false);
+    };
+
+    SECTION("unknown peer is rejected") {
+        InMemoryPeerTrustStore trust;
+        auto result = runQueryHandshake(trust, true);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code == yams::ErrorCode::Unauthorized);
+    }
+
+    SECTION("sync-pinned peer is accepted for query access") {
+        InMemoryPeerTrustStore trust;
+        REQUIRE(trust.verifyOrPin(clientIdentity.nodeId(), peerPin, true).has_value());
+        auto result = runQueryHandshake(trust, true);
+        REQUIRE(result.has_value());
+        CHECK(result.value() == clientIdentity.nodeId());
+    }
+
+    SECTION("operator-enrolled peer is accepted") {
+        InMemoryPeerTrustStore trust;
+        REQUIRE(trust.enrollOperatorPeer(clientIdentity.nodeId(), peerPin).has_value());
+        auto result = runQueryHandshake(trust, true);
+        REQUIRE(result.has_value());
+        CHECK(result.value() == clientIdentity.nodeId());
+    }
+}
+
 TEST_CASE("p2p handshake fuzz seam enforces protocol-v4 control bounds",
           "[daemon][p2p][protocol][fuzz]") {
     const nlohmann::json hello{{"type", "hello"},

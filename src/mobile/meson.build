@@ -1,5 +1,7 @@
 mobile_sources = [
   'mobile_bindings.cpp',
+  'mobile_sync.cpp',
+  'pdf_layout.cpp',
 ]
 
 # TSAN handling for mobile shared library:
@@ -7,6 +9,7 @@ mobile_sources = [
 # we need to ensure the TSAN runtime is explicitly linked.
 mobile_deps = [
   dependency('yams_app_services'),
+  dependency('yams_diff'),
   dependency('yams_metadata'),
   dependency('yams_api'),
   dependency('yams_search'),
@@ -15,7 +18,10 @@ mobile_deps = [
   dependency('yams_manifest'),
   dependency('yams_chunking'),
   dependency('yams_crypto'),
-  dependency('yams_daemon'),
+  dependency('yams_memory_sync'),
+  dependency('yams_p2p'),
+  dependency('yams_daemon_client'),
+  dependency('openssl', modules: ['crypto']),
   boost_dep,
   dependency('nlohmann_json'),
   dependency('sqlite3'),

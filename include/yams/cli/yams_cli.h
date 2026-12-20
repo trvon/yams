@@ -1,20 +1,34 @@
 #pragma once
 
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 #include <boost/asio/any_io_executor.hpp>
 #include <CLI/CLI.hpp>
-#include <yams/api/content_store.h>
-#include <yams/app/services/services.hpp>
 #include <yams/cli/command.h>
 #include <yams/cli/output_controls.h>
 #include <yams/cli/repo_files.h>
-#include <yams/metadata/connection_pool.h>
-#include <yams/metadata/database.h>
-#include <yams/metadata/knowledge_graph_store.h>
-#include <yams/metadata/metadata_repository.h>
+#include <yams/core/types.h>
+
+namespace yams::api {
+class IContentStore;
+}
+
+namespace yams::app::services {
+struct AppContext;
+}
+
+namespace yams::metadata {
+class ConnectionPool;
+class Database;
+class KnowledgeGraphStore;
+class MetadataRepository;
+struct MetadataValueCount;
+} // namespace yams::metadata
 
 namespace yams::vector {
 class EmbeddingGenerator;
@@ -232,7 +246,7 @@ private:
     /**
      * Check if config migration is needed and prompt user
      */
-    void checkConfigMigration();
+    void checkConfigMigration(bool suppressStdout = false);
 
     struct RunParsePlan {
         std::vector<char*> argv;
@@ -246,13 +260,11 @@ private:
     void parseRunPlan(const RunParsePlan& plan);
     // Arguments no command recognises, found by parsing `plan` with every
     // callback removed so nothing runs.
-    std::vector<std::string> unrecognizedArguments(const RunParsePlan& plan,
-                                                   std::string_view subcmd) const;
     int reportUnrecognizedArguments(const std::vector<std::string>& extra,
                                     std::string_view subcmd) const;
     void applyParsedLogLevel();
     void applyParsedDataDirPrecedence();
-    void runConfigMigrationPreflight(std::string_view subcmd);
+    void runConfigMigrationPreflight(std::string_view subcmd, bool suppressStdout = false);
     int runPendingCommand();
 
 private:
@@ -288,6 +300,7 @@ private:
     void printCommandError(const Error& error) const;
     ICommand* pendingCommand_ = nullptr;
     std::string errorHint_;
+    bool skipGlobalTeardown_ = false;
 };
 
 } // namespace yams::cli

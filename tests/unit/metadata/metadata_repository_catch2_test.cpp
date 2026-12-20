@@ -21,6 +21,7 @@
 
 #include "../../common/test_helpers_catch2.h"
 
+#include <nlohmann/json.hpp>
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 #include <boost/asio/io_context.hpp>
@@ -5395,18 +5396,18 @@ TEST_CASE("MetadataInsertWriter fallback preserves single-document insert outcom
 
     {
         MetadataInsertWriter writer(
-            repo, MetadataInsertWriter::Options{.maxBatchCount = 2,
-                                                .maxDelay = std::chrono::milliseconds{50}});
-        auto cleanFuture = writer.submit(clean);
-        auto poisonFuture = writer.submit(poison);
+            repo,
+            MetadataInsertWriter::Options{.maxBatchCount = 2, .maxDelay = std::chrono::seconds{5}});
+        auto futures = writer.submitBatch({clean, poison});
+        REQUIRE(futures.size() == 2);
 
-        auto cleanResult = cleanFuture.get();
+        auto cleanResult = futures[0].get();
         REQUIRE((cleanResult.has_value()));
         CHECK((cleanResult.value().documentId > 0));
         CHECK(cleanResult.value().insertedNewDocument);
         CHECK(cleanResult.value().pathSeriesInitialized);
 
-        auto poisonResult = poisonFuture.get();
+        auto poisonResult = futures[1].get();
         REQUIRE_FALSE((poisonResult.has_value()));
 
         REQUIRE(writer.flush());
@@ -6818,6 +6819,21 @@ TEST_CASE("Migration v52: transparent Zstd document_content compression, preview
                                    [](const Migration& m) { return m.version == 52; });
             REQUIRE(it != allMigrations.end());
             REQUIRE(it->upFunc(db).has_value());
+
+            // Upgrade from v52 to v53 creates covering index idx_metadata_doc_key_value and is
+            // idempotent.
+            REQUIRE(mm.migrateTo(53).has_value());
+            auto idxStmt = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND "
+                                      "name='idx_metadata_doc_key_value'");
+            REQUIRE(idxStmt.has_value());
+            auto hasIdx = idxStmt.value().step();
+            REQUIRE(hasIdx.has_value());
+            CHECK(hasIdx.value() == true);
+
+            auto it53 = std::find_if(allMigrations.begin(), allMigrations.end(),
+                                     [](const Migration& m) { return m.version == 53; });
+            REQUIRE(it53 != allMigrations.end());
+            REQUIRE(db.execute(it53->upSQL).has_value());
         }
 
         yams::test::remove_sqlite_artifacts(dbPath);
@@ -7027,4 +7043,48 @@ TEST_CASE("MetadataRepository::countDocuments matches filtered queryDocuments",
         }
         CHECK(checkMatchesQuery(chunked) == 2);
     }
+}
+
+TEST_CASE("normalizeStoredPath and getDocumentPathMetadataBatch direct-hit and fallback",
+          "[unit][metadata][path-metadata]") {
+    for (const std::string& sample :
+         {std::string{"/docs/a/b.cpp"}, std::string{"/docs//a/./b.cpp"},
+          std::string{"rel\\dir\\file.h"}, std::string{"r19/swarm/x"}}) {
+        CHECK(normalizeStoredPath(sample) == computePathDerivedValues(sample).normalizedPath);
+    }
+
+    MetadataRepositoryFixture fix;
+    auto doc = makeDocumentWithPath("/docs/alpha.cpp", "path-meta-hash-1");
+    auto idRes = fix.repository_->insertDocumentWithMetadata(doc, {}, nullptr);
+    REQUIRE(idRes.has_value());
+    const int64_t docId = idRes.value();
+
+    std::vector<std::pair<std::string, MetadataValue>> meta = {{"owner", MetadataValue("alice")}};
+    REQUIRE(fix.repository_->recordDocumentPath(doc, docId, meta).has_value());
+
+    const auto storedDoc = fix.repository_->getDocument(docId);
+    REQUIRE(storedDoc.has_value());
+    REQUIRE(storedDoc.value().has_value());
+    const std::string storedPath = storedDoc.value()->filePath;
+    const std::string unnormalizedPath = "/docs//./alpha.cpp";
+
+    auto singleDirect = fix.repository_->getDocumentPathMetadata(storedPath, docId);
+    REQUIRE(singleDirect.has_value());
+    REQUIRE(singleDirect.value().has_value());
+    CHECK(singleDirect.value()->at("owner").asString() == "alice");
+
+    auto singleFallback = fix.repository_->getDocumentPathMetadata(unnormalizedPath, docId);
+    REQUIRE(singleFallback.has_value());
+    REQUIRE(singleFallback.value().has_value());
+    CHECK(singleFallback.value()->at("owner").asString() == "alice");
+
+    auto batch = fix.repository_->getDocumentPathMetadataBatch(
+        {{storedPath, docId}, {unnormalizedPath, docId}, {"/docs/missing.cpp", docId}});
+    REQUIRE(batch.has_value());
+    REQUIRE(batch.value().size() == 3);
+    REQUIRE(batch.value()[0].has_value());
+    CHECK(batch.value()[0]->at("owner").asString() == "alice");
+    REQUIRE(batch.value()[1].has_value());
+    CHECK(batch.value()[1]->at("owner").asString() == "alice");
+    CHECK_FALSE(batch.value()[2].has_value());
 }

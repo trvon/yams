@@ -3,15 +3,18 @@
 #pragma once
 
 // pi-lens-ignore: fatal error
+#include <yams/common/transparent_hash.h>
 #include <yams/core/types.h>
 #include <yams/daemon/p2p/p2p_transport.h>
 #include <yams/memory_sync/memory_sync.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -27,6 +30,40 @@ inline constexpr std::size_t kMaxP2pReplicationWriters = 256;
 inline constexpr std::size_t kMaxP2pIdentityBytes = 256;
 inline constexpr std::size_t kMaxP2pWriterAdvance = 1024;
 inline constexpr std::size_t kMaxP2pWriterWindowBytes = std::size_t{64} * 1024 * 1024;
+inline constexpr std::size_t kMaxP2pQueryOpsPerSession = 16;
+inline constexpr std::size_t kMaxP2pQuerySessionBytes = std::size_t{32} * 1024 * 1024;
+inline constexpr std::size_t kMaxP2pQueryResultBytes = std::size_t{400} * 1024;
+inline constexpr std::size_t kMaxP2pRemoteSearchQueryBytes = 1024;
+inline constexpr std::size_t kMaxP2pRemoteSearchLimit = 50;
+inline constexpr std::size_t kMaxP2pRemoteSearchTags = 32;
+
+[[nodiscard]] inline bool isValidP2pSessionMode(std::string_view mode) noexcept {
+    return mode == "sync" || mode == "query";
+}
+
+/// Deadline and cancellation state propagated into read-only remote query handlers.
+struct P2pQueryContext {
+    std::chrono::steady_clock::time_point deadline{};
+    std::shared_ptr<const std::atomic<bool>> cancellationSignal{};
+    std::function<bool()> isCancelled{};
+
+    [[nodiscard]] bool cancelled() const noexcept {
+        if (cancellationSignal && cancellationSignal->load(std::memory_order_acquire)) {
+            return true;
+        }
+        if (isCancelled) {
+            try {
+                if (isCancelled()) {
+                    return true;
+                }
+            } catch (...) {
+                return true;
+            }
+        }
+        return deadline != std::chrono::steady_clock::time_point{} &&
+               std::chrono::steady_clock::now() >= deadline;
+    }
+};
 
 struct PeerTrustDecision {
     bool firstContactPinned{false};
@@ -62,8 +99,8 @@ public:
 
 private:
     mutable std::mutex mutex_;
-    std::map<std::string, std::string> pins_;
-    std::set<std::string> operatorPinnedNodes_;
+    yams::common::StringHashMap<std::string> pins_;
+    yams::common::StringHashSet operatorPinnedNodes_;
 };
 
 struct PeerHandshakeConfig {
@@ -84,6 +121,7 @@ struct PeerHandshakeConfig {
     std::size_t maxWriterAdvance{kMaxP2pWriterAdvance};
     std::size_t maxWriterWindowBytes{kMaxP2pWriterWindowBytes};
     bool allowFirstContact{false};
+    std::string mode{"sync"};
     std::chrono::milliseconds timeout{std::chrono::seconds(5)};
 };
 

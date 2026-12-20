@@ -1,4 +1,4 @@
-Param(
+﻿Param(
     [ValidateSet('Debug','Release','Profiling','Fuzzing')]
     [string]$BuildType = 'Release',
 
@@ -271,36 +271,7 @@ if (-not $cxx20ProbeOk) {
     Write-Error "C++20 support is required but not detected. Ensure MSVC toolset supports /std:c++20."
 }
 
-# C++20 Modules auto-detection
-if (-not $env:YAMS_ENABLE_MODULES) {
-    $enableModules = $false
-    $moduleTestCode = 'export module test; export int foo() { return 42; }'
-    $moduleTestFile = [System.IO.Path]::GetTempFileName() + '.cppm'
-    try {
-        $moduleTestCode | Out-File -FilePath $moduleTestFile -Encoding utf8
-        $clOutput = & cl.exe /std:c++20 /interface /TP /c $moduleTestFile /Fo:NUL 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            $enableModules = $true
-            Write-Host "Auto-detected C++20 module support (MSVC /interface)"
-        } else {
-            Write-Host "C++20 modules not fully supported by compiler, disabled"
-        }
-    } catch {
-        Write-Host "C++20 modules not fully supported by compiler, disabled"
-    } finally {
-        Remove-Item -Path $moduleTestFile -ErrorAction SilentlyContinue
-    }
-} else {
-    if ($env:YAMS_ENABLE_MODULES -eq 'true') {
-        $enableModules = $true
-        Write-Host "C++20 modules enabled via YAMS_ENABLE_MODULES=true"
-    } else {
-        $enableModules = $false
-        Write-Host "C++20 modules disabled via YAMS_ENABLE_MODULES=false"
-    }
-}
-
-Write-Host "Decision trace: VS=$vsVersion (install=$vsInstallVersion), MSVC=$msvcVersion, Toolset=$($env:VCToolsVersion), C++=$($env:YAMS_CPPSTD), Modules=$enableModules"
+Write-Host "Decision trace: VS=$vsVersion (install=$vsInstallVersion), MSVC=$msvcVersion, Toolset=$($env:VCToolsVersion), C++=$($env:YAMS_CPPSTD)"
 
 function Resolve-PythonExecutable {
     $candidates = [System.Collections.Generic.List[string]]::new()
@@ -970,8 +941,6 @@ if (-not (Test-Path (Join-Path $buildDir 'meson-private'))) {
         }
     }
     
-    $enableModulesFlag = if ($enableModules) { 'true' } else { 'false' }
-
     # Auto-enable zyp plugin if Zig 0.15.2+ is installed
     $enableZyp = $false
     if (Get-Command zig -ErrorAction SilentlyContinue) {
@@ -1073,13 +1042,23 @@ if (-not (Test-Path (Join-Path $buildDir 'meson-private'))) {
     }
 
     # Build meson command arguments as a proper array
-    $mesonArgs = @('setup', $buildDir, "--buildtype=$buildTypeLower", "--prefix=$InstallPrefix", "-Denable-modules=$enableModulesFlag", "-Ddatabase-backend=$dbBackend")
+    $mesonArgs = @('setup', $buildDir, "--buildtype=$buildTypeLower", "--prefix=$InstallPrefix", "-Ddatabase-backend=$dbBackend")
     if ($enableZyp) { $mesonArgs += '-Dplugin-zyp=true' }
     if ($enableGlint) { $mesonArgs += '-Dplugin-glint=true' }
     if ($enableOnnx) { $mesonArgs += '-Denable-onnx=enabled' } else { $mesonArgs += @('-Denable-onnx=disabled', '-Dplugin-onnx=false') }
     if ($enableMobileBindingsArg) { $mesonArgs += $enableMobileBindingsArg }
     if ($mesonToolchainArg) { $mesonArgs += $mesonToolchainArg }
     if ($mesonToolchainFile) { $mesonArgs += $mesonToolchainFile }
+    if ($env:YAMS_EXTRA_MESON_NATIVE_FILES) {
+        foreach ($extraNativeFile in ($env:YAMS_EXTRA_MESON_NATIVE_FILES -split ';')) {
+            $trimmedNativeFile = $extraNativeFile.Trim()
+            if (-not $trimmedNativeFile) { continue }
+            if (-not (Test-Path $trimmedNativeFile)) {
+                Write-Error "Extra Meson native file not found: $trimmedNativeFile"
+            }
+            $mesonArgs += @('--native-file', $trimmedNativeFile)
+        }
+    }
     if ($wrapMode -ne 'default') { $mesonArgs += @('--wrap-mode', $wrapMode) }
     if ($env:YAMS_PKG_CONFIG_PATH) { $mesonArgs += @('--pkg-config-path', $env:YAMS_PKG_CONFIG_PATH) }
     if ($env:YAMS_BUILD_PKG_CONFIG_PATH) { $mesonArgs += @('--build.pkg-config-path', $env:YAMS_BUILD_PKG_CONFIG_PATH) }
@@ -1181,6 +1160,16 @@ if (-not (Test-Path (Join-Path $buildDir 'meson-private'))) {
     $reconfigureArgs = @('setup', '--reconfigure', $buildDir, "-Dprefix=$InstallPrefix", "-Ddatabase-backend=$dbBackend")
     if ($mesonToolchainArg) { $reconfigureArgs += $mesonToolchainArg }
     if ($mesonToolchainFile) { $reconfigureArgs += $mesonToolchainFile }
+    if ($env:YAMS_EXTRA_MESON_NATIVE_FILES) {
+        foreach ($extraNativeFile in ($env:YAMS_EXTRA_MESON_NATIVE_FILES -split ';')) {
+            $trimmedNativeFile = $extraNativeFile.Trim()
+            if (-not $trimmedNativeFile) { continue }
+            if (-not (Test-Path $trimmedNativeFile)) {
+                Write-Error "Extra Meson native file not found: $trimmedNativeFile"
+            }
+            $reconfigureArgs += @('--native-file', $trimmedNativeFile)
+        }
+    }
     if ($enableMobileBindingsArg) { $reconfigureArgs += $enableMobileBindingsArg }
     if ($wrapMode -ne 'default') { $reconfigureArgs += @('--wrap-mode', $wrapMode) }
     if ($env:YAMS_PKG_CONFIG_PATH) { $reconfigureArgs += @('--pkg-config-path', $env:YAMS_PKG_CONFIG_PATH) }

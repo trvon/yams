@@ -6605,6 +6605,24 @@ struct BenchFixture {
                         yams::config::getenv_optional("YAMS_BENCH_LEXICAL_RERANK_DEPTH");
                     const auto benchLexicalRerankWeight =
                         yams::config::getenv_optional("YAMS_BENCH_LEXICAL_RERANK_WEIGHT");
+                    const auto benchV2ProseAlpha =
+                        yams::config::getenv_optional("YAMS_BENCH_V2_PROSE_ALPHA");
+                    const auto benchV2CodeAlpha =
+                        yams::config::getenv_optional("YAMS_BENCH_V2_CODE_ALPHA");
+                    const auto benchV2SimeonBlend =
+                        yams::config::getenv_optional("YAMS_BENCH_V2_SIMEON_BLEND");
+                    const auto benchV2EnableSimeon =
+                        yams::config::getenv_optional("YAMS_BENCH_V2_ENABLE_SIMEON");
+                    const auto benchV2EnableVector =
+                        yams::config::getenv_optional("YAMS_BENCH_V2_ENABLE_VECTOR");
+                    const auto benchV2AutoTune =
+                        yams::config::getenv_optional("YAMS_BENCH_V2_AUTO_TUNE");
+                    const auto benchV2EnableQpp =
+                        yams::config::getenv_optional("YAMS_BENCH_V2_ENABLE_QPP");
+                    const auto benchV2RerankTopK =
+                        yams::config::getenv_optional("YAMS_BENCH_V2_RERANK_TOP_K");
+                    const auto benchV2RerankBlend =
+                        yams::config::getenv_optional("YAMS_BENCH_V2_RERANK_BLEND");
                     if (envSet(simeonOuterMaxSimEnv) ||
                         (benchFusionStrategy && !benchFusionStrategy->empty()) ||
                         (benchRerankTopK && !benchRerankTopK->empty()) ||
@@ -6643,6 +6661,54 @@ struct BenchFixture {
                         if (benchLexicalRerankWeight && !benchLexicalRerankWeight->empty()) {
                             configOut << "lexical_rerank_weight = " << *benchLexicalRerankWeight
                                       << "\n";
+                        }
+                    }
+                    if ((benchV2ProseAlpha && !benchV2ProseAlpha->empty()) ||
+                        (benchV2CodeAlpha && !benchV2CodeAlpha->empty()) ||
+                        (benchV2SimeonBlend && !benchV2SimeonBlend->empty()) ||
+                        (benchV2EnableSimeon && !benchV2EnableSimeon->empty()) ||
+                        (benchV2EnableVector && !benchV2EnableVector->empty()) ||
+                        (benchV2AutoTune && !benchV2AutoTune->empty()) ||
+                        (benchV2EnableQpp && !benchV2EnableQpp->empty()) ||
+                        (benchV2RerankTopK && !benchV2RerankTopK->empty()) ||
+                        (benchV2RerankBlend && !benchV2RerankBlend->empty())) {
+                        configOut << "\n[search.v2]\n";
+                        if (benchV2ProseAlpha && !benchV2ProseAlpha->empty()) {
+                            configOut << "prose_lexical_weight = " << *benchV2ProseAlpha << "\n";
+                        }
+                        if (benchV2CodeAlpha && !benchV2CodeAlpha->empty()) {
+                            configOut << "code_lexical_weight = " << *benchV2CodeAlpha << "\n";
+                        }
+                        if (benchV2SimeonBlend && !benchV2SimeonBlend->empty()) {
+                            configOut << "simeon_lexical_blend = " << *benchV2SimeonBlend << "\n";
+                        }
+                        if (benchV2EnableSimeon && !benchV2EnableSimeon->empty()) {
+                            configOut
+                                << "enable_simeon_lexical = "
+                                << (envTruthy(benchV2EnableSimeon->c_str()) ? "true" : "false")
+                                << "\n";
+                        }
+                        if (benchV2EnableVector && !benchV2EnableVector->empty()) {
+                            configOut
+                                << "enable_vector = "
+                                << (envTruthy(benchV2EnableVector->c_str()) ? "true" : "false")
+                                << "\n";
+                        }
+                        if (benchV2AutoTune && !benchV2AutoTune->empty()) {
+                            configOut << "auto_tune_from_corpus = "
+                                      << (envTruthy(benchV2AutoTune->c_str()) ? "true" : "false")
+                                      << "\n";
+                        }
+                        if (benchV2EnableQpp && !benchV2EnableQpp->empty()) {
+                            configOut << "enable_qpp_alpha = "
+                                      << (envTruthy(benchV2EnableQpp->c_str()) ? "true" : "false")
+                                      << "\n";
+                        }
+                        if (benchV2RerankTopK && !benchV2RerankTopK->empty()) {
+                            configOut << "rerank_top_k = " << *benchV2RerankTopK << "\n";
+                        }
+                        if (benchV2RerankBlend && !benchV2RerankBlend->empty()) {
+                            configOut << "rerank_blend = " << *benchV2RerankBlend << "\n";
                         }
                     }
                     configOut << "\n[vector_database]\n";

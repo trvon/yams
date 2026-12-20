@@ -36,26 +36,78 @@ TEST_CASE("ErrorHints - FTS table error pattern detected", "[cli][error_hints][c
 TEST_CASE("ErrorHints - Embedding error pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::InternalError, "embedding generation failed");
     CHECK(hint.hint == "Embedding model or vector index issue detected");
-    CHECK(hint.command == "yams doctor --check-embeddings");
+    CHECK(hint.command == "yams doctor");
 }
 
 TEST_CASE("ErrorHints - Vector error pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::InternalError, "vector index corrupted");
     CHECK(hint.hint == "Embedding model or vector index issue detected");
-    CHECK(hint.command == "yams doctor --check-embeddings");
+    CHECK(hint.command == "yams doctor");
 }
 
 TEST_CASE("ErrorHints - Dimension mismatch pattern detected", "[cli][error_hints][catch2]") {
     auto hint =
         getErrorHint(ErrorCode::InvalidArgument, "dimension mismatch: expected 384, got 768");
     CHECK(hint.hint == "Embedding model or vector index issue detected");
-    CHECK(hint.command == "yams doctor --check-embeddings");
+    CHECK(hint.command == "yams doctor");
 }
 
 TEST_CASE("ErrorHints - Daemon error pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::NetworkError, "daemon not responding");
     CHECK(hint.hint == "Daemon connection issue detected");
     CHECK(hint.command == "yams daemon start");
+
+    // When already running `yams daemon ...`, point to diagnostics instead of self-referential
+    // start.
+    auto selfHint =
+        getErrorHint(ErrorCode::NetworkError, "Failed to start daemon: timeout", "daemon");
+    CHECK(selfHint.command == "yams daemon doctor");
+}
+
+TEST_CASE("ErrorHints - FTS5 syntax error suggests literal-text instead of corruption",
+          "[cli][error_hints][catch2]") {
+    auto hint = getErrorHint(ErrorCode::InvalidArgument, "fts5: syntax error near \"(\"", "search");
+    CHECK(hint.hint.find("-F/--literal-text") != std::string::npos);
+    CHECK(hint.command.empty());
+}
+
+TEST_CASE("ErrorHints - Config key containing 'daemon' does not trigger daemon connection hint",
+          "[cli][error_hints][catch2]") {
+    auto hint =
+        getErrorHint(ErrorCode::NotFound, "Key 'daemon.auto_start' not found in configuration");
+    CHECK(hint.hint != "Daemon connection issue detected");
+    CHECK(hint.command != "yams daemon start");
+}
+
+TEST_CASE("ErrorHints - Config key and config file errors bypass generic subsystem hints",
+          "[cli][error_hints][catch2]") {
+    SECTION("missing embeddings.model key does not trigger embedding or model-download hints") {
+        auto hint =
+            getErrorHint(ErrorCode::NotFound, "Key 'embeddings.model' not found in configuration");
+        CHECK(hint.hint.empty());
+        CHECK(hint.command.empty());
+    }
+
+    SECTION("missing search.fts_tokenizer key does not trigger FTS5 corruption hint") {
+        auto hint = getErrorHint(ErrorCode::NotFound,
+                                 "Key 'search.fts_tokenizer' not found in configuration");
+        CHECK(hint.hint.empty());
+        CHECK(hint.command.empty());
+    }
+
+    SECTION("missing configuration file with 'daemon' in path does not trigger daemon hint") {
+        auto hint =
+            getErrorHint(ErrorCode::FileNotFound, "Configuration file not found: /tmp/daemon.toml");
+        CHECK(hint.hint == "Verify the file path exists and is accessible");
+        CHECK(hint.command.empty());
+    }
+
+    SECTION("invalid configuration key containing subsystem words falls back to command help") {
+        auto hint = getErrorHint(ErrorCode::InvalidArgument,
+                                 "Invalid configuration key: 'vector.bad key'", "config");
+        CHECK(hint.hint.empty());
+        CHECK(hint.command == "yams config --help");
+    }
 }
 
 TEST_CASE("ErrorHints - Socket error pattern detected", "[cli][error_hints][catch2]") {
@@ -78,20 +130,20 @@ TEST_CASE("ErrorHints - Unique constraint pattern detected", "[cli][error_hints]
 
 TEST_CASE("ErrorHints - No such table pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::DatabaseError, "no such table: documents");
-    CHECK(hint.hint == "Database schema may need migration");
-    CHECK(hint.command == "yams migrate");
+    CHECK(hint.hint == "Database schema may need repair or migration");
+    CHECK(hint.command == "yams doctor --fix");
 }
 
 TEST_CASE("ErrorHints - Database locked pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::DatabaseError, "database is locked");
     CHECK(hint.hint == "Database is locked by another process");
-    CHECK(hint.command == "yams daemon stop && yams daemon start");
+    CHECK(hint.command == "yams daemon restart");
 }
 
 TEST_CASE("ErrorHints - SQLite busy pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::DatabaseError, "SQLITE_BUSY: database locked");
     CHECK(hint.hint == "Database is locked by another process");
-    CHECK(hint.command == "yams daemon stop && yams daemon start");
+    CHECK(hint.command == "yams daemon restart");
 }
 
 TEST_CASE("ErrorHints - Permission denied pattern detected", "[cli][error_hints][catch2]") {
@@ -103,7 +155,7 @@ TEST_CASE("ErrorHints - Permission denied pattern detected", "[cli][error_hints]
 TEST_CASE("ErrorHints - Model not found pattern detected", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::FileNotFound, "model not found: all-MiniLM-L6-v2");
     CHECK(hint.hint == "Embedding model may need to be downloaded");
-    CHECK(hint.command == "yams init --download-model");
+    CHECK(hint.command == "yams model --download");
 }
 
 TEST_CASE("ErrorHints - Not initialized pattern detected", "[cli][error_hints][catch2]") {
@@ -342,4 +394,108 @@ TEST_CASE("ErrorHints - IPC socket missing kind gives daemon start hint",
 TEST_CASE("ErrorHints - IPC timeout kind gives load hint", "[cli][error_hints][catch2]") {
     auto hint = getErrorHint(ErrorCode::Timeout, "[ipc:timeout] connect timed out");
     CHECK(hint.hint == std::string(kDaemonLoadMessage));
+}
+
+// ============================================================================
+// Write-guard rejections (--immutable, --lock-meta, --max-active, reserved keys)
+// ============================================================================
+
+namespace {
+bool mentions(const ErrorHint& h, std::string_view needle) {
+    return h.hint.find(needle) != std::string::npos;
+}
+} // namespace
+
+TEST_CASE("ErrorHints - immutable path guard", "[cli][error_hints][catch2]") {
+    for (const char* msg :
+         {"Failed to add 'b.txt': Path 'g/imm' is immutable and cannot be overwritten while active",
+          "Document is immutable and cannot be modified while active",
+          "Path 'g/imm' is immutable and cannot be deleted while active",
+          "Path 'g/imm' is immutable and cannot be retired while active"}) {
+        INFO(msg);
+        auto hint = getErrorHint(ErrorCode::PermissionDenied, msg);
+        CHECK(mentions(hint, "--immutable"));
+        // A head added without --ttl never expires, so the hint must not promise it will.
+        CHECK(mentions(hint, "if it has none"));
+        CHECK(hint.errorClass == "immutable_path");
+        CHECK(hint.command.empty());
+    }
+}
+
+TEST_CASE("ErrorHints - locked metadata key guard", "[cli][error_hints][catch2]") {
+    for (const char* msg :
+         {"Locked metadata key 'owner' cannot be modified or omitted when overwriting 'g/lk'",
+          "Locked metadata key 'owner' cannot be added when overwriting 'g/lk'",
+          "Metadata key 'owner' is locked and cannot be modified",
+          "Metadata key 'content_hash' is locked and cannot be modified"}) {
+        INFO(msg);
+        auto hint = getErrorHint(ErrorCode::PermissionDenied, msg);
+        CHECK(mentions(hint, "--lock-meta"));
+        CHECK(hint.errorClass == "metadata_key_locked");
+        CHECK(hint.command.empty());
+    }
+}
+
+TEST_CASE("ErrorHints - lease cap guard", "[cli][error_hints][catch2]") {
+    auto hint = getErrorHint(ErrorCode::ResourceExhausted,
+                             "Failed to add 'b.txt': active lease cap reached: active=1 "
+                             "max_active=1");
+    CHECK(mentions(hint, "--max-active"));
+    CHECK(hint.errorClass == "lease_cap_reached");
+    CHECK(hint.command.empty());
+}
+
+TEST_CASE("ErrorHints - reserved metadata namespace", "[cli][error_hints][catch2]") {
+    auto hint = getErrorHint(ErrorCode::PermissionDenied,
+                             "Metadata key 'yams:x' uses reserved 'yams:' namespace");
+    CHECK(mentions(hint, "reserved"));
+    CHECK(hint.errorClass == "reserved_metadata_key");
+    CHECK(hint.command.empty());
+}
+
+TEST_CASE("ErrorHints - CAS conflict", "[cli][error_hints][catch2]") {
+    auto hint = getErrorHint(ErrorCode::Conflict, "conflict: current_hash=abc123 owner=agent-2");
+    CHECK(mentions(hint, "--expect-hash"));
+    CHECK(hint.errorClass == "precondition_failed");
+}
+
+TEST_CASE("ErrorHints - --expect-meta conflict", "[cli][error_hints][catch2]") {
+    // The two forms metadata_kv_ops returns for a failed --expect-meta precondition.
+    for (const char* msg : {"conflict: metadata key 'owner' is missing (expected 'agent-1')",
+                            "conflict: metadata key 'owner' has value 'agent-2' (expected "
+                            "'agent-1')"}) {
+        INFO(msg);
+        auto hint = getErrorHint(ErrorCode::Conflict, msg);
+        CHECK(mentions(hint, "--expect-meta"));
+        CHECK(hint.errorClass == "precondition_failed");
+    }
+}
+
+TEST_CASE("ErrorHints - guard hints win over words in user paths and keys",
+          "[cli][error_hints][catch2]") {
+    auto imm = getErrorHint(ErrorCode::PermissionDenied,
+                            "Path 'daemon/vector/model-not found' is immutable and cannot be "
+                            "overwritten while active");
+    CHECK(mentions(imm, "--immutable"));
+    auto key = getErrorHint(ErrorCode::PermissionDenied,
+                            "Metadata key 'embedding_socket' is locked and cannot be modified");
+    CHECK(mentions(key, "--lock-meta"));
+}
+
+TEST_CASE("ErrorHints - real SQLite lock still gets the database hint",
+          "[cli][error_hints][catch2]") {
+    auto hint = getErrorHint(ErrorCode::DatabaseError, "database is locked");
+    CHECK(hint.hint == "Database is locked by another process");
+    CHECK(hint.errorClass.empty());
+    auto perm = getErrorHint(ErrorCode::PermissionDenied, "open: Permission denied");
+    CHECK(perm.hint == "Check file/directory permissions");
+    CHECK(perm.errorClass.empty());
+}
+
+TEST_CASE("ErrorHints - policy refusals print a class line", "[cli][error_hints][catch2]") {
+    auto out = formatErrorWithHint(ErrorCode::ResourceExhausted,
+                                   "active lease cap reached: active=1 max_active=1");
+    CHECK(out.find("\nclass: lease_cap_reached") != std::string::npos);
+    auto plain = formatErrorWithHint(ErrorCode::DatabaseError, "database is locked");
+    CHECK(plain.find("class:") == std::string::npos);
 }

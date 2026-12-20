@@ -9,7 +9,7 @@
 #include <yams/daemon/components/TuningConfig.h>
 #include <yams/daemon/resource/onnx_model_pool.h> // For DaemonConfig
 #include <yams/memory_sync/corpus_scope.h>
-#include <yams/memory_sync/memory_sync.h>
+#include <yams/memory_sync/memory_sync_limits.h>
 #include <yams/storage/disk_pressure.h>
 
 #include <atomic>
@@ -167,6 +167,10 @@ struct DaemonConfig {
         std::uint32_t temporarySessionTtlMs{0};
         bool writerAuthRequired{false};
         std::string writerAuthManifestPath;
+        std::vector<std::string> publishTags{};
+        bool publishTagsConfigured{false};
+        std::vector<std::string> queryTags{};
+        bool queryTagsConfigured{false};
     } memorySync;
 
     struct DownloadPolicy {
@@ -258,6 +262,7 @@ public:
     bool isStopRequested() const { return stopRequested_.load(); }
 
     const StateComponent& getState() const { return state_; }
+    std::size_t activeListWaiterCount() const;
     // Lifecycle FSM accessor
     const DaemonLifecycleFsm& getLifecycle() const { return lifecycleFsm_; }
     // Mark or clear subsystem degradation (sticky until cleared by operator action)
@@ -376,8 +381,11 @@ public:
 
     void reapCompletedShutdownThread();
 
-    // Tear down the IPC layer (SocketServer + IOCoordinator); see teardownSocketServer().
+    // Stop the IPC layer (SocketServer + IOCoordinator) without freeing it; see
+    // stopSocketServer(). Free it with releaseIpcLayer() after ServiceManager::shutdown(): the
+    // request coroutines it destroys still own sockets and strands bound to the I/O context.
     void shutdownIpcLayer() noexcept;
+    void releaseIpcLayer() noexcept;
 };
 
 } // namespace yams::daemon

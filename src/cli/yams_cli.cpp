@@ -5,6 +5,7 @@
 #include <map>
 #include <set>
 #include <yams/api/content_store_builder.h>
+#include <yams/app/services/services.hpp>
 #include <yams/cli/cli_perf_trace.h>
 #include <yams/cli/command_catalog.h>
 #include <yams/cli/command_registry.h>
@@ -12,6 +13,7 @@
 #include <yams/cli/env_utils.h>
 #include <yams/cli/plugin_util.h>
 #include <yams/cli/result_helpers.h>
+#include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
 #include <yams/common/fs_utils.h>
 #include <yams/config/config_helpers.h>
@@ -23,8 +25,11 @@
 #include <yams/daemon/daemon.h>
 #include <yams/daemon/resource/abi_model_provider_adapter.h>
 #include <yams/daemon/resource/abi_plugin_loader.h>
+#include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
+#include <yams/metadata/kg_write_buffer.h>
 #include <yams/metadata/knowledge_graph_store.h>
+#include <yams/metadata/metadata_insert_writer.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/migration.h>
 #include <yams/plugins/model_provider_v1.h>
@@ -120,15 +125,20 @@ std::size_t editDistance(std::string_view a, std::string_view b) {
     return row[b.size()];
 }
 
-void clearCallbacks(CLI::App& app) {
-    app.preparse_callback(std::function<void(std::size_t)>{});
-    app.parse_complete_callback(std::function<void()>{});
-    app.final_callback(std::function<void()>{});
-    for (auto* sub : app.get_subcommands([](const CLI::App*) { return true; })) {
-        if (sub != nullptr)
-            clearCallbacks(*sub);
+class YamsCliFormatter final : public CLI::Formatter {
+public:
+    std::string make_usage(const CLI::App* app, std::string name) const override {
+        std::string out = CLI::Formatter::make_usage(app, name);
+        const std::string prefix = get_label("Usage") + ":";
+        if (!name.empty() && out.find(prefix) == std::string::npos) {
+            const auto firstNonNl = out.find_first_not_of('\n');
+            if (firstNonNl != std::string::npos) {
+                out.insert(firstNonNl, prefix + " ");
+            }
+        }
+        return out;
     }
-}
+};
 
 } // namespace
 
@@ -148,23 +158,6 @@ std::string YamsCLI::closestCommandName(std::string_view typed) {
     // Suggest only near misses: one edit for short names, two otherwise.
     const std::size_t limit = typed.size() <= 4 ? 1 : 2;
     return bestDistance <= limit ? best : std::string{};
-}
-
-std::vector<std::string> YamsCLI::unrecognizedArguments(const RunParsePlan& plan,
-                                                        std::string_view subcmd) const {
-    YamsCLI probe(executor_);
-    // The probe collects what no command recognises instead of throwing, so the caller can
-    // name the argument and suggest a command. Set before the commands are created: they
-    // inherit it.
-    probe.app_->allow_extras();
-    probe.registerCommandsForRun(subcmd);
-    clearCallbacks(*probe.app_);
-    try {
-        probe.parseRunPlan(plan);
-    } catch (const CLI::ParseError&) {
-        return {}; // the real parse reports it
-    }
-    return probe.app_->remaining(true);
 }
 
 int YamsCLI::reportUnrecognizedArguments(const std::vector<std::string>& extra,
@@ -212,6 +205,7 @@ YamsCLI::YamsCLI(boost::asio::any_io_executor executor) : executor_(std::move(ex
     }
 
     app_ = std::make_unique<CLI::App>("YAMS", "yams");
+    app_->formatter(std::make_shared<YamsCliFormatter>());
     // Fallthrough lets global options follow a subcommand (`yams get X --json`).
     app_->fallthrough();
     // A later token that happens to name a command is an argument to the selected
@@ -341,8 +335,15 @@ YamsCLI::~YamsCLI() {
         }
         database_.reset();
     }
-    yams::cli::shutdown_cli_daemon_client_pool();
-    (void)yams::daemon::GlobalIOContext::safe_restart();
+    if (!skipGlobalTeardown_) {
+        yams::cli::shutdown_cli_daemon_client_pool();
+        // In one-shot CLI invocations the process exits immediately after ~YamsCLI() and
+        // GlobalIOContext's destructor tears down its threads once. Only restart the global
+        // IO context for multi-instance in-process callers (such as Catch2 suites).
+        if (!yams::cli::cli_one_shot_enabled()) {
+            (void)yams::daemon::GlobalIOContext::safe_restart();
+        }
+    }
 }
 
 bool YamsCLI::hasExplicitDataDir() const {
@@ -389,19 +390,50 @@ YamsCLI::buildRunParsePlan(int argc, char* argv[],
     static std::string queryFlag = std::string("--query");
     static std::string statusStr = std::string("status");
 
+    int daemonCmdIndex = -1;
     bool injectDaemonStatus = false;
-    if (argc > 1 && argv[1] && std::string_view(argv[1]) == "daemon") {
-        bool hasSub = false;
-        for (int i = 2; i < argc; ++i) {
+    {
+        auto isGlobalValueFlag = [](std::string_view tok) {
+            return tok == "--data-dir" || tok == "--storage" || tok == "--config" ||
+                   tok == "--log-level" || tok == "--socket";
+        };
+        for (int i = 1; i < argc; ++i) {
             if (argv[i] == nullptr)
                 continue;
-            if (!isFlag(argv[i])) {
-                hasSub = true;
-                break;
+            const std::string_view tok(argv[i]);
+            if (isGlobalValueFlag(tok)) {
+                ++i;
+                continue;
+            }
+            if (isFlag(argv[i]))
+                continue;
+            if (tok == "daemon") {
+                daemonCmdIndex = i;
+            }
+            break;
+        }
+        if (daemonCmdIndex > 0) {
+            static const std::array<std::string_view, 8> kDaemonSubcmds = {
+                "start", "stop", "status", "restart", "doctor", "log", "install", "uninstall"};
+            bool hasSubOrHelp = false;
+            for (int i = daemonCmdIndex + 1; i < argc; ++i) {
+                if (argv[i] == nullptr)
+                    continue;
+                const std::string_view tok(argv[i]);
+                if (tok == "-h" || tok == "--help") {
+                    hasSubOrHelp = true;
+                    break;
+                }
+                if (std::find(kDaemonSubcmds.begin(), kDaemonSubcmds.end(), tok) !=
+                    kDaemonSubcmds.end()) {
+                    hasSubOrHelp = true;
+                    break;
+                }
+            }
+            if (!hasSubOrHelp) {
+                injectDaemonStatus = true;
             }
         }
-        if (!hasSub)
-            injectDaemonStatus = true;
     }
 
     bool needsSearchQueryRewrite = false;
@@ -409,10 +441,64 @@ YamsCLI::buildRunParsePlan(int argc, char* argv[],
 
     if (argc > 2 && argv[1] && std::string_view(argv[1]) == "search" && !hasArg("-q") &&
         !hasArg("--query") && !hasArg("--stdin") && !hasArg("--query-file")) {
+        auto searchFlagTakesValue = [](std::string_view tok) {
+            if (tok.find('=') != std::string_view::npos)
+                return false;
+            static const std::array<std::string_view, 36> kValueFlags = {"-l",
+                                                                         "--limit",
+                                                                         "-t",
+                                                                         "--type",
+                                                                         "--similarity",
+                                                                         "--path",
+                                                                         "--include",
+                                                                         "--collection",
+                                                                         "--session",
+                                                                         "--tags",
+                                                                         "--tag",
+                                                                         "--ext",
+                                                                         "--extension",
+                                                                         "--mime",
+                                                                         "--mime-type",
+                                                                         "--file-type",
+                                                                         "--format",
+                                                                         "--versions",
+                                                                         "--versions-topk",
+                                                                         "--versions-sort",
+                                                                         "--worktree",
+                                                                         "--hash",
+                                                                         "--data-dir",
+                                                                         "--storage",
+                                                                         "--config",
+                                                                         "--log-level",
+                                                                         "--budget-chars",
+                                                                         "-A",
+                                                                         "-B",
+                                                                         "-C",
+                                                                         "--after",
+                                                                         "--before",
+                                                                         "--context",
+                                                                         "--header-timeout",
+                                                                         "--body-timeout",
+                                                                         "--chunk-size"};
+            if (tok.starts_with("--created-") || tok.starts_with("--modified-") ||
+                tok.starts_with("--indexed-")) {
+                return true;
+            }
+            return std::find(kValueFlags.begin(), kValueFlags.end(), tok) != kValueFlags.end();
+        };
         for (int i = 2; i < argc; ++i) {
-            if (argv[i] == nullptr || isFlag(argv[i]))
+            if (argv[i] == nullptr)
                 continue;
-            std::string_view token = argv[i];
+            const std::string_view token = argv[i];
+            if (token == "--") {
+                break;
+            }
+            if (isFlag(argv[i])) {
+                if (searchFlagTakesValue(token)) {
+                    ++i;
+                }
+                continue;
+            }
             auto it =
                 std::find(topLevelCommands.begin(), topLevelCommands.end(), std::string(token));
             if (it != topLevelCommands.end()) {
@@ -466,11 +552,13 @@ YamsCLI::buildRunParsePlan(int argc, char* argv[],
         plan.argv.push_back(nullptr);
         plan.argc = static_cast<int>(plan.argv.size() - 1);
         plan.perfLabel = "alias_rewrite";
-    } else if (injectDaemonStatus) {
-        plan.argv.reserve(argCount + 1);
-        for (int i = 0; i < argc; ++i)
+    } else if (injectDaemonStatus && daemonCmdIndex > 0) {
+        plan.argv.reserve(argCount + 2);
+        for (int i = 0; i <= daemonCmdIndex; ++i)
             plan.argv.push_back(argv[i]);
         plan.argv.push_back(const_cast<char*>(statusStr.c_str()));
+        for (int i = daemonCmdIndex + 1; i < argc; ++i)
+            plan.argv.push_back(argv[i]);
         plan.argv.push_back(nullptr);
         plan.argc = static_cast<int>(plan.argv.size() - 1);
         plan.perfLabel = "daemon_status_injected";
@@ -560,6 +648,7 @@ void YamsCLI::applyParsedLogLevel() {
 }
 
 void YamsCLI::applyParsedDataDirPrecedence() {
+    CliPerfTraceScope perfScope("cli.data_dir_resolve");
     yams::config::RuntimePathOverrides overrides;
     if (storageOpt_ && storageOpt_->count() > 0) {
         overrides.dataDir = dataPath_;
@@ -575,11 +664,12 @@ void YamsCLI::applyParsedDataDirPrecedence() {
     }
 }
 
-void YamsCLI::runConfigMigrationPreflight(std::string_view subcmd) {
+void YamsCLI::runConfigMigrationPreflight(std::string_view subcmd, bool suppressStdout) {
     if (subcmd == "completion") {
         return;
     }
-    checkConfigMigration();
+    CliPerfTraceScope perfScope("cli.config_migration_preflight");
+    checkConfigMigration(suppressStdout);
 }
 
 int YamsCLI::runPendingCommand() {
@@ -621,8 +711,9 @@ int YamsCLI::runPendingCommand() {
 }
 
 void YamsCLI::printCommandError(const Error& error) const {
+    const std::string cmdName = pendingCommand_ ? pendingCommand_->getName() : std::string{};
     if (errorHint_.empty()) {
-        std::cerr << formatErrorWithHint(error.code, error.message) << "\n";
+        std::cerr << formatErrorWithHint(error.code, error.message, cmdName) << "\n";
     } else {
         std::cerr << "error: " << error.message << "\nhint: " << errorHint_ << "\n";
     }
@@ -755,61 +846,99 @@ int YamsCLI::run(int argc, char* argv[]) {
             }
             return 2;
         }
-        // CLI11 runs command callbacks during parse, so check a callback-free
-        // parse first: `daemon stop --nope` must fail before it stops anything.
-        if (const auto extra = unrecognizedArguments(parsePlan, routedSubcmd); !extra.empty()) {
-            return reportUnrecognizedArguments(extra, routedSubcmd);
-        }
-
+        // Enable extras collection before registering commands so every subcommand
+        // inherits it, then reject leftovers and multiple top-level subcommands in
+        // parse_complete_callback() before CLI11 invokes any subcommand callback
+        // (e.g., `daemon stop --nope` must fail before stopping the daemon).
+        struct UnrecognizedArgsAbort {
+            std::vector<std::string> extra;
+        };
+        struct MultiSubcommandAbort {
+            std::vector<std::string> active;
+        };
+        app_->allow_extras();
         registerCommandsForRun(routedSubcmd);
-        parseRunPlan(parsePlan);
-
-        // Backstop for anything the validation parse could not see.
-        if (const auto extra = app_->remaining(true); !extra.empty()) {
-            return reportUnrecognizedArguments(extra, routedSubcmd);
-        }
-
-        // Disallow multiple top-level subcommands (e.g., "yams search graph"),
-        // which can accidentally treat query terms as commands.
-        {
+        app_->parse_complete_callback([this]() {
+            if (auto extra = app_->remaining(true); !extra.empty()) {
+                throw UnrecognizedArgsAbort{std::move(extra)};
+            }
             std::vector<std::string> active;
             for (const auto* sub : app_->get_subcommands()) {
                 if (sub && sub->count() > 0) {
                     active.push_back(sub->get_name());
                 }
             }
-            // Global options alone (`yams --json`) run nothing; that is a usage error.
-            if (active.empty() && pendingCommand_ == nullptr) {
-                std::cerr << app_->help();
-                return 2;
-            }
             if (active.size() > 1) {
-                std::cerr << "error: several subcommands given: ";
-                for (size_t i = 0; i < active.size(); ++i) {
-                    if (i)
-                        std::cerr << ", ";
-                    std::cerr << active[i];
-                }
-                std::cerr << "\n";
-                auto isSearch = std::find(active.begin(), active.end(), "search") != active.end();
-                if (isSearch) {
-                    for (const auto& name : active) {
-                        if (name != "search") {
-                            std::cerr << "hint: if '" << name
-                                      << "' is your search term, use --query (e.g., "
-                                         "`yams search --query "
-                                      << name << "`).\n";
-                            break;
-                        }
+                throw MultiSubcommandAbort{std::move(active)};
+            }
+        });
+
+        try {
+            parseRunPlan(parsePlan);
+        } catch (const UnrecognizedArgsAbort& abort) {
+            return reportUnrecognizedArguments(abort.extra, routedSubcmd);
+        } catch (const MultiSubcommandAbort& abort) {
+            std::cerr << "error: several subcommands given: ";
+            for (size_t i = 0; i < abort.active.size(); ++i) {
+                if (i)
+                    std::cerr << ", ";
+                std::cerr << abort.active[i];
+            }
+            std::cerr << "\n";
+            auto isSearch =
+                std::find(abort.active.begin(), abort.active.end(), "search") != abort.active.end();
+            if (isSearch) {
+                for (const auto& name : abort.active) {
+                    if (name != "search") {
+                        std::cerr << "hint: if '" << name
+                                  << "' is your search term, use --query (e.g., "
+                                     "`yams search --query "
+                                  << name << "`).\n";
+                        break;
                     }
                 }
+            }
+            return 2;
+        }
+
+        // Backstop for anything parse_complete_callback did not see.
+        if (const auto extra = app_->remaining(true); !extra.empty()) {
+            return reportUnrecognizedArguments(extra, routedSubcmd);
+        }
+
+        // Global options alone (`yams --json`) run nothing; that is a usage error.
+        {
+            bool anyActive = false;
+            for (const auto* sub : app_->get_subcommands()) {
+                if (sub && sub->count() > 0) {
+                    anyActive = true;
+                    break;
+                }
+            }
+            if (!anyActive && pendingCommand_ == nullptr) {
+                std::cerr << app_->help();
                 return 2;
             }
         }
 
+        bool jsonArgPresent = jsonOutput_;
+        if (!jsonArgPresent) {
+            for (int i = 1; i < argc; ++i) {
+                if (argv[i] == nullptr) {
+                    continue;
+                }
+                const std::string_view arg(argv[i]);
+                if (arg == "--json" || arg == "--format=json" ||
+                    (arg == "--format" && i + 1 < argc && argv[i + 1] != nullptr &&
+                     std::string_view(argv[i + 1]) == "json")) {
+                    jsonArgPresent = true;
+                    break;
+                }
+            }
+        }
         applyParsedLogLevel();
         applyParsedDataDirPrecedence();
-        runConfigMigrationPreflight(routedSubcmd);
+        runConfigMigrationPreflight(routedSubcmd, jsonArgPresent);
 
         // Storage initialization is performed lazily by commands via ensureStorageInitialized()
 
@@ -1525,48 +1654,42 @@ YamsCLI::fastMetadataValueCounts(const std::vector<std::string>& keys, int limit
             return openResult.error();
         }
 
-        // Build query
-        std::string sql = "SELECT key, value, count FROM metadata_value_counts WHERE key IN (";
-        for (size_t i = 0; i < keys.size(); ++i) {
-            if (i > 0)
-                sql += ",";
-            sql += "?";
-        }
-        sql += ") ORDER BY count DESC, value ASC";
+        // Query each key independently so `limit` applies per key (matching --metadata-values-limit
+        // docs) instead of letting high-cardinality keys starve subsequent keys.
+        std::string sql =
+            "SELECT value, count FROM metadata_value_counts WHERE key = ? ORDER BY count DESC, "
+            "value ASC";
         if (limit > 0) {
             sql += " LIMIT " + std::to_string(limit);
         }
 
-        // Prepare and execute
         auto stmtResult = db.prepare(sql);
         if (!stmtResult) {
             return stmtResult.error();
         }
-
         auto stmt = std::move(stmtResult).value();
-        for (size_t i = 0; i < keys.size(); ++i) {
-            auto bindResult = stmt.bind(static_cast<int>(i + 1), keys[i]);
+
+        std::unordered_map<std::string, std::vector<metadata::MetadataValueCount>> result;
+        for (const auto& key : keys) {
+            stmt.reset();
+            auto bindResult = stmt.bind(1, key);
             if (!bindResult) {
                 return bindResult.error();
             }
-        }
-
-        // Collect results
-        std::unordered_map<std::string, std::vector<metadata::MetadataValueCount>> result;
-        while (true) {
-            auto stepResult = stmt.step();
-            if (!stepResult) {
-                return stepResult.error();
+            auto& bucket = result[key];
+            while (true) {
+                auto stepResult = stmt.step();
+                if (!stepResult) {
+                    return stepResult.error();
+                }
+                if (!stepResult.value()) {
+                    break;
+                }
+                metadata::MetadataValueCount row;
+                row.value = stmt.getString(0);
+                row.count = stmt.getInt64(1);
+                bucket.push_back(std::move(row));
             }
-            if (!stepResult.value()) {
-                break;
-            }
-
-            metadata::MetadataValueCount row;
-            row.value = stmt.getString(1);
-            row.count = stmt.getInt64(2);
-            const std::string& key = stmt.getString(0);
-            result[key].push_back(std::move(row));
         }
 
         return result;
@@ -1721,7 +1844,7 @@ const daemon::ResolvedEmbeddingConfig& YamsCLI::getEmbeddingPolicy() {
     return *embeddingPolicy_;
 }
 
-void YamsCLI::checkConfigMigration() {
+void YamsCLI::checkConfigMigration(bool suppressStdout) {
     try {
         auto configPath = getConfigPath();
         config::ConfigMigrator migrator;
@@ -1735,12 +1858,12 @@ void YamsCLI::checkConfigMigration() {
         }
 
         if (needsResult.value()) {
-            // In non-interactive mode (tests, CI), auto-accept migration
-            bool autoMigrate = false;
+            // In non-interactive mode (tests, CI, --json, or non-TTY stdin/stdout), never block
+            // on stdin or pollute stdout with interactive migration prompts.
             const auto nonInteractive = yams::config::getenv_copy("YAMS_NON_INTERACTIVE");
-            if (envValueTruthy(nonInteractive.c_str())) {
-                autoMigrate = true;
-            }
+            const bool quietNonInteractive =
+                suppressStdout || jsonOutput_ || !ui::stdin_is_tty() || !ui::stdout_is_tty();
+            bool autoMigrate = envValueTruthy(nonInteractive.c_str()) || quietNonInteractive;
 
             if (!autoMigrate) {
                 std::cout << "\nConfiguration Migration Required\n";
@@ -1758,12 +1881,20 @@ void YamsCLI::checkConfigMigration() {
 
             if (autoMigrate) {
                 auto migrateResult = migrator.migrateToLatest(configPath, true);
-                if (migrateResult) {
+                if (quietNonInteractive) {
+                    if (migrateResult) {
+                        spdlog::debug("Configuration automatically migrated to v3: {}",
+                                      configPath.string());
+                    } else {
+                        spdlog::warn("Automatic configuration migration failed: {}",
+                                     migrateResult.error().message);
+                    }
+                } else if (migrateResult) {
                     std::cout << "✅ Configuration successfully migrated to v3\n\n";
                 } else {
                     std::cout << "❌ Migration failed: " << migrateResult.error().message << "\n\n";
                 }
-            } else {
+            } else if (!quietNonInteractive) {
                 std::cout << "Migration skipped. Some features may not work correctly.\n\n";
             }
         }

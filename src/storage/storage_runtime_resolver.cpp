@@ -6,6 +6,7 @@
 #include <yams/storage/storage_backend.h>
 #include <yams/storage/storage_backend_engine_adapter.h>
 
+#include <nlohmann/json.hpp>
 #include <curl/curl.h>
 
 #if defined(__APPLE__)
@@ -25,25 +26,15 @@ namespace yams::storage {
 
 namespace {
 
-std::string trim(std::string_view value) {
-    const auto first = value.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) {
-        return {};
-    }
-    const auto last = value.find_last_not_of(" \t\r\n");
-    return std::string(value.substr(first, last - first + 1));
-}
-
-std::string toLower(std::string value) {
-    return yams::common::asciiToLowerCopy(std::move(value));
-}
+using yams::common::asciiToLowerCopy;
+using yams::common::trimCopy;
 
 std::string expandTilde(std::string_view value) {
     return yams::config::expand_tilde(std::string(value)).string();
 }
 
 std::string normalizeS3Endpoint(std::string endpoint) {
-    endpoint = trim(endpoint);
+    endpoint = trimCopy(endpoint);
     if (endpoint.empty()) {
         return endpoint;
     }
@@ -81,7 +72,7 @@ bool isHexAccountId(std::string_view value) {
 }
 
 std::optional<std::string> parseS3BucketFromUrl(std::string_view url) {
-    std::string value = trim(std::string(url));
+    std::string value = trimCopy(std::string(url));
     if (value.rfind("s3://", 0) != 0) {
         return std::nullopt;
     }
@@ -91,7 +82,7 @@ std::optional<std::string> parseS3BucketFromUrl(std::string_view url) {
     }
     const auto slash = rest.find('/');
     std::string bucket = (slash == std::string::npos) ? rest : rest.substr(0, slash);
-    bucket = trim(bucket);
+    bucket = trimCopy(bucket);
     if (bucket.empty()) {
         return std::nullopt;
     }
@@ -99,27 +90,47 @@ std::optional<std::string> parseS3BucketFromUrl(std::string_view url) {
 }
 
 std::string stripBearerPrefix(std::string value) {
-    value = trim(value);
+    value = trimCopy(value);
     if (value.size() >= 7) {
-        std::string prefix = toLower(value.substr(0, 7));
+        std::string prefix = asciiToLowerCopy(value.substr(0, 7));
         if (prefix == "bearer ") {
-            return trim(value.substr(7));
+            return trimCopy(value.substr(7));
         }
     }
     return value;
 }
 
+constexpr size_t kMaxCloudflareResponseBytes = 4ULL * 1024ULL * 1024ULL;
+
+struct CloudflareResponseBuffer {
+    std::string body;
+    bool overflowed{false};
+};
+
 size_t writeResponse(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    if (!userdata) {
+        return 0;
+    }
+    auto* buf = static_cast<CloudflareResponseBuffer*>(userdata);
     if (size != 0 && nmemb > std::numeric_limits<size_t>::max() / size) {
+        buf->overflowed = true;
         return 0;
     }
     const size_t bytes = size * nmemb;
-    if (!userdata || !ptr || bytes == 0) {
+    if (bytes == 0) {
         return 0;
     }
-    auto* out = static_cast<std::string*>(userdata);
-    out->append(ptr, bytes);
-    return bytes;
+    if (!ptr || bytes > kMaxCloudflareResponseBytes - buf->body.size()) {
+        buf->overflowed = true;
+        return 0;
+    }
+    try {
+        buf->body.append(ptr, bytes);
+        return bytes;
+    } catch (...) {
+        buf->overflowed = true;
+        return 0;
+    }
 }
 
 struct CloudflareApiResponse {
@@ -168,7 +179,7 @@ Result<CloudflareApiResponse> callCloudflareApi(const std::string& method, const
         return Error{ErrorCode::InternalError, "Failed to initialize curl"};
     }
 
-    std::string responseBody;
+    CloudflareResponseBuffer responseBuf;
     std::string requestBody;
     struct curl_slist* headers = nullptr;
     auto cleanup = [&]() {
@@ -182,8 +193,8 @@ Result<CloudflareApiResponse> callCloudflareApi(const std::string& method, const
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeResponse);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBody);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBuf);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
 
     std::string authHeader = "Authorization: Bearer " + bearerToken;
     headers = curl_slist_append(headers, authHeader.c_str());
@@ -209,6 +220,12 @@ Result<CloudflareApiResponse> callCloudflareApi(const std::string& method, const
     long httpStatus = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpStatus);
 
+    if (responseBuf.overflowed) {
+        cleanup();
+        return Error{ErrorCode::ResourceExhausted,
+                     "Cloudflare API response exceeded maximum allowed size"};
+    }
+
     if (performCode != CURLE_OK) {
         std::string err =
             std::string("Cloudflare API request failed: ") + curl_easy_strerror(performCode);
@@ -219,21 +236,21 @@ Result<CloudflareApiResponse> callCloudflareApi(const std::string& method, const
     if (httpStatus >= 400) {
         std::string message =
             "Cloudflare API request failed (HTTP " + std::to_string(httpStatus) + ")";
-        message += ": " + extractCloudflareErrorMessage(responseBody);
+        message += ": " + extractCloudflareErrorMessage(responseBuf.body);
         cleanup();
         return Error{ErrorCode::PermissionDenied, message};
     }
 
-    if (!cloudflareCallSucceeded(responseBody)) {
+    if (!cloudflareCallSucceeded(responseBuf.body)) {
         std::string message = "Cloudflare API returned success=false: ";
-        message += extractCloudflareErrorMessage(responseBody);
+        message += extractCloudflareErrorMessage(responseBuf.body);
         cleanup();
         return Error{ErrorCode::PermissionDenied, message};
     }
 
     CloudflareApiResponse response;
     response.statusCode = httpStatus;
-    response.body = std::move(responseBody);
+    response.body = std::move(responseBuf.body);
     cleanup();
     return response;
 }
@@ -276,11 +293,11 @@ Result<R2TemporaryCredentials>
 requestR2TemporaryCredentials(const std::string& accountId, const std::string& bucket,
                               const std::string& apiToken, const std::string& parentAccessKeyId,
                               const std::string& permission, int ttlSeconds) {
-    std::string payload = "{"
-                          "\"bucket\":\"" +
-                          bucket + "\"," + "\"parentAccessKeyId\":\"" + parentAccessKeyId + "\"," +
-                          "\"permission\":\"" + permission + "\"," +
-                          "\"ttlSeconds\":" + std::to_string(ttlSeconds) + "}";
+    const std::string payload = nlohmann::json{
+        {"bucket", bucket},
+        {"parentAccessKeyId", parentAccessKeyId},
+        {"permission", permission},
+        {"ttlSeconds", ttlSeconds}}.dump();
 
     auto response = callCloudflareApi("POST",
                                       "https://api.cloudflare.com/client/v4/accounts/" + accountId +
@@ -315,47 +332,86 @@ std::string getOrDefault(const std::map<std::string, std::string>& cfg, const st
     if (it == cfg.end()) {
         return fallback;
     }
-    return trim(it->second);
+    return trimCopy(it->second);
 }
 
 } // namespace
 
 std::size_t testingWriteResponse(char* ptr, std::size_t size, std::size_t nmemb, void* userdata) {
-    return writeResponse(ptr, size, nmemb, userdata);
+    if (!userdata) {
+        return writeResponse(ptr, size, nmemb, nullptr);
+    }
+    auto* out = static_cast<std::string*>(userdata);
+    CloudflareResponseBuffer buf;
+    buf.body = std::move(*out);
+    const std::size_t written = writeResponse(ptr, size, nmemb, &buf);
+    *out = std::move(buf.body);
+    return written;
 }
 
 Result<std::string> loadCloudflareApiTokenFromKeychain(std::string_view accountIdView) {
 #if defined(__APPLE__) && TARGET_OS_OSX
-    const std::string accountId = trim(std::string(accountIdView));
+    const std::string accountId = trimCopy(std::string(accountIdView));
     if (accountId.empty()) {
         return Error{ErrorCode::InvalidArgument,
                      "Account id is required for keychain token lookup"};
     }
 
     constexpr const char* kService = "ai.yams.r2.api_token";
-    UInt32 passwordLen = 0;
-    void* passwordData = nullptr;
-    OSStatus status = SecKeychainFindGenericPassword(
-        nullptr, static_cast<UInt32>(std::char_traits<char>::length(kService)), kService,
-        static_cast<UInt32>(accountId.size()), accountId.c_str(), &passwordLen, &passwordData,
-        nullptr);
+    CFStringRef serviceRef =
+        CFStringCreateWithCString(kCFAllocatorDefault, kService, kCFStringEncodingUTF8);
+    CFStringRef accountRef =
+        CFStringCreateWithCString(kCFAllocatorDefault, accountId.c_str(), kCFStringEncodingUTF8);
+    if (serviceRef == nullptr || accountRef == nullptr) {
+        if (serviceRef != nullptr)
+            CFRelease(serviceRef);
+        if (accountRef != nullptr)
+            CFRelease(accountRef);
+        return Error{ErrorCode::InternalError, "Failed to allocate CoreFoundation keychain keys"};
+    }
+
+    const void* keys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecReturnData,
+                          kSecMatchLimit};
+    const void* values[] = {kSecClassGenericPassword, serviceRef, accountRef, kCFBooleanTrue,
+                            kSecMatchLimitOne};
+    CFDictionaryRef query =
+        CFDictionaryCreate(kCFAllocatorDefault, keys, values, static_cast<CFIndex>(std::size(keys)),
+                           &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFRelease(serviceRef);
+    CFRelease(accountRef);
+    if (query == nullptr) {
+        return Error{ErrorCode::InternalError, "Failed to build keychain lookup query"};
+    }
+
+    CFTypeRef resultRef = nullptr;
+    const OSStatus status = SecItemCopyMatching(query, &resultRef);
+    CFRelease(query);
     if (status == errSecItemNotFound) {
+        if (resultRef != nullptr)
+            CFRelease(resultRef);
         return Error{ErrorCode::NotFound, "No keychain token found for account id " + accountId};
     }
     if (status != errSecSuccess) {
+        if (resultRef != nullptr)
+            CFRelease(resultRef);
         return Error{ErrorCode::PermissionDenied,
                      "Keychain lookup failed (status " + std::to_string(status) + ")"};
     }
 
     std::string token;
-    if (passwordData && passwordLen > 0) {
-        token.assign(static_cast<const char*>(passwordData), passwordLen);
+    if (resultRef != nullptr && CFGetTypeID(resultRef) == CFDataGetTypeID()) {
+        auto dataRef = static_cast<CFDataRef>(resultRef);
+        const auto len = CFDataGetLength(dataRef);
+        const auto* ptr = CFDataGetBytePtr(dataRef);
+        if (ptr != nullptr && len > 0) {
+            token.assign(reinterpret_cast<const char*>(ptr), static_cast<std::size_t>(len));
+        }
     }
-    if (passwordData) {
-        SecKeychainItemFreeContent(nullptr, passwordData);
+    if (resultRef != nullptr) {
+        CFRelease(resultRef);
     }
 
-    token = trim(token);
+    token = trimCopy(token);
     if (token.empty()) {
         return Error{ErrorCode::InvalidData,
                      "Keychain token entry is empty for account id " + accountId};
@@ -370,8 +426,8 @@ Result<std::string> loadCloudflareApiTokenFromKeychain(std::string_view accountI
 Result<void> storeCloudflareApiTokenInKeychain(std::string_view accountIdView,
                                                std::string_view apiTokenView) {
 #if defined(__APPLE__) && TARGET_OS_OSX
-    const std::string accountId = trim(std::string(accountIdView));
-    const std::string apiToken = trim(std::string(apiTokenView));
+    const std::string accountId = trimCopy(std::string(accountIdView));
+    const std::string apiToken = trimCopy(std::string(apiTokenView));
     if (accountId.empty()) {
         return Error{ErrorCode::InvalidArgument,
                      "Account id is required for keychain token storage"};
@@ -382,23 +438,67 @@ Result<void> storeCloudflareApiTokenInKeychain(std::string_view accountIdView,
     }
 
     constexpr const char* kService = "ai.yams.r2.api_token";
-    OSStatus status = SecKeychainAddGenericPassword(
-        nullptr, static_cast<UInt32>(std::char_traits<char>::length(kService)), kService,
-        static_cast<UInt32>(accountId.size()), accountId.c_str(),
-        static_cast<UInt32>(apiToken.size()), apiToken.data(), nullptr);
-    if (status == errSecDuplicateItem) {
-        SecKeychainItemRef itemRef = nullptr;
-        status = SecKeychainFindGenericPassword(
-            nullptr, static_cast<UInt32>(std::char_traits<char>::length(kService)), kService,
-            static_cast<UInt32>(accountId.size()), accountId.c_str(), nullptr, nullptr, &itemRef);
-        if (status != errSecSuccess || itemRef == nullptr) {
-            return Error{ErrorCode::PermissionDenied,
-                         "Keychain update lookup failed (status " + std::to_string(status) + ")"};
-        }
-        status = SecKeychainItemModifyAttributesAndData(
-            itemRef, nullptr, static_cast<UInt32>(apiToken.size()), apiToken.data());
-        CFRelease(itemRef);
+    CFStringRef serviceRef =
+        CFStringCreateWithCString(kCFAllocatorDefault, kService, kCFStringEncodingUTF8);
+    CFStringRef accountRef =
+        CFStringCreateWithCString(kCFAllocatorDefault, accountId.c_str(), kCFStringEncodingUTF8);
+    CFDataRef valueRef =
+        CFDataCreate(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(apiToken.data()),
+                     static_cast<CFIndex>(apiToken.size()));
+    if (serviceRef == nullptr || accountRef == nullptr || valueRef == nullptr) {
+        if (serviceRef != nullptr)
+            CFRelease(serviceRef);
+        if (accountRef != nullptr)
+            CFRelease(accountRef);
+        if (valueRef != nullptr)
+            CFRelease(valueRef);
+        return Error{ErrorCode::InternalError, "Failed to allocate CoreFoundation keychain data"};
     }
+
+    const void* addKeys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecValueData};
+    const void* addValues[] = {kSecClassGenericPassword, serviceRef, accountRef, valueRef};
+    CFDictionaryRef addDict = CFDictionaryCreate(
+        kCFAllocatorDefault, addKeys, addValues, static_cast<CFIndex>(std::size(addKeys)),
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (addDict == nullptr) {
+        CFRelease(serviceRef);
+        CFRelease(accountRef);
+        CFRelease(valueRef);
+        return Error{ErrorCode::InternalError, "Failed to build keychain add dictionary"};
+    }
+
+    OSStatus status = SecItemAdd(addDict, nullptr);
+    CFRelease(addDict);
+    if (status == errSecDuplicateItem) {
+        const void* matchKeys[] = {kSecClass, kSecAttrService, kSecAttrAccount};
+        const void* matchValues[] = {kSecClassGenericPassword, serviceRef, accountRef};
+        const void* updateKeys[] = {kSecValueData};
+        const void* updateValues[] = {valueRef};
+        CFDictionaryRef matchQuery = CFDictionaryCreate(
+            kCFAllocatorDefault, matchKeys, matchValues, static_cast<CFIndex>(std::size(matchKeys)),
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDictionaryRef updateAttrs =
+            CFDictionaryCreate(kCFAllocatorDefault, updateKeys, updateValues,
+                               static_cast<CFIndex>(std::size(updateKeys)),
+                               &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (matchQuery == nullptr || updateAttrs == nullptr) {
+            if (matchQuery != nullptr)
+                CFRelease(matchQuery);
+            if (updateAttrs != nullptr)
+                CFRelease(updateAttrs);
+            CFRelease(serviceRef);
+            CFRelease(accountRef);
+            CFRelease(valueRef);
+            return Error{ErrorCode::InternalError, "Failed to build keychain update query"};
+        }
+        status = SecItemUpdate(matchQuery, updateAttrs);
+        CFRelease(matchQuery);
+        CFRelease(updateAttrs);
+    }
+
+    CFRelease(serviceRef);
+    CFRelease(accountRef);
+    CFRelease(valueRef);
 
     if (status != errSecSuccess) {
         return Error{ErrorCode::PermissionDenied,
@@ -413,12 +513,12 @@ Result<void> storeCloudflareApiTokenInKeychain(std::string_view accountIdView,
 }
 
 bool looksLikeCloudflareApiBearerToken(std::string_view value) {
-    std::string raw = trim(std::string(value));
+    std::string raw = trimCopy(std::string(value));
     if (raw.empty()) {
         return false;
     }
 
-    std::string lowered = toLower(raw);
+    std::string lowered = asciiToLowerCopy(raw);
     if (lowered.rfind("bearer ", 0) == 0) {
         return true;
     }
@@ -440,7 +540,7 @@ bool looksLikeCloudflareApiBearerToken(std::string_view value) {
 }
 
 std::string extractCloudflareR2AccountId(std::string_view endpointHost) {
-    std::string host = toLower(normalizeS3Endpoint(std::string(endpointHost)));
+    std::string host = asciiToLowerCopy(normalizeS3Endpoint(std::string(endpointHost)));
     if (host.empty()) {
         return {};
     }
@@ -471,7 +571,7 @@ bool isCloudflareR2EndpointHost(std::string_view endpointHost) {
 }
 
 std::optional<RemoteFallbackPolicy> parseRemoteFallbackPolicy(std::string value) {
-    value = toLower(trim(value));
+    value = asciiToLowerCopy(trimCopy(value));
     if (value.empty() || value == "strict") {
         return RemoteFallbackPolicy::Strict;
     }
@@ -500,9 +600,9 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
     decision.activeDataDir = requestedDataDir;
 
     const auto cfg = yams::config::parse_simple_toml(configPath);
-    std::string configuredEngine = engineOverride
-                                       ? toLower(*engineOverride)
-                                       : toLower(getOrDefault(cfg, "storage.engine", "local"));
+    std::string configuredEngine =
+        engineOverride ? asciiToLowerCopy(*engineOverride)
+                       : asciiToLowerCopy(getOrDefault(cfg, "storage.engine", "local"));
     if (configuredEngine.empty()) {
         configuredEngine = "local";
     }
@@ -537,7 +637,7 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
     backendConfig.url = getOrDefault(cfg, "storage.s3.url", "");
     backendConfig.region = getOrDefault(cfg, "storage.s3.region", "us-east-1");
     backendConfig.usePathStyle = parseBool(getOrDefault(cfg, "storage.s3.use_path_style", "false"));
-    const auto endpointRaw = trim(getOrDefault(cfg, "storage.s3.endpoint", ""));
+    const auto endpointRaw = trimCopy(getOrDefault(cfg, "storage.s3.endpoint", ""));
     const auto endpointHost = normalizeS3Endpoint(endpointRaw);
     backendConfig.credentials["endpoint"] = endpointRaw.empty() ? endpointHost : endpointRaw;
 
@@ -567,7 +667,7 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
 
     const auto r2AuthModeRaw = getOrDefault(cfg, "storage.s3.r2.auth_mode",
                                             getOrDefault(cfg, "storage.s3.r2_auth_mode", "direct"));
-    std::string r2AuthMode = toLower(trim(r2AuthModeRaw));
+    std::string r2AuthMode = asciiToLowerCopy(trimCopy(r2AuthModeRaw));
     if (r2AuthMode.empty()) {
         r2AuthMode = "direct";
     }
@@ -599,7 +699,7 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
 
         std::string accountId = getOrDefault(cfg, "storage.s3.r2.account_id",
                                              getOrDefault(cfg, "storage.s3.r2_account_id", ""));
-        accountId = trim(accountId);
+        accountId = trimCopy(accountId);
         const std::string endpointAccountId = extractCloudflareR2AccountId(endpointHost);
         if (!accountId.empty() && !endpointAccountId.empty() && accountId != endpointAccountId) {
             return failWithOrFallback(
@@ -638,7 +738,7 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
                                           keychainToken.error().message);
             }
         }
-        apiToken = trim(apiToken);
+        apiToken = trimCopy(apiToken);
         if (apiToken.empty()) {
             return failWithOrFallback(
                 "storage.s3.r2.auth_mode is 'temp_credentials' but no API token is configured "
@@ -649,7 +749,7 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
         std::string parentAccessKeyId =
             getOrDefault(cfg, "storage.s3.r2.parent_access_key_id",
                          getOrDefault(cfg, "storage.s3.r2_parent_access_key_id", ""));
-        parentAccessKeyId = trim(parentAccessKeyId);
+        parentAccessKeyId = trimCopy(parentAccessKeyId);
         if (parentAccessKeyId.empty()) {
             auto parentId = resolveCloudflareTokenId(accountId, apiToken);
             if (!parentId) {
@@ -660,9 +760,9 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
             parentAccessKeyId = parentId.value();
         }
 
-        std::string permission = toLower(
-            trim(getOrDefault(cfg, "storage.s3.r2.permission",
-                              getOrDefault(cfg, "storage.s3.r2_permission", "object-read-write"))));
+        std::string permission = asciiToLowerCopy(trimCopy(
+            getOrDefault(cfg, "storage.s3.r2.permission",
+                         getOrDefault(cfg, "storage.s3.r2_permission", "object-read-write"))));
         if (permission.empty()) {
             permission = "object-read-write";
         }
@@ -674,7 +774,7 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
 
         std::string ttlRaw = getOrDefault(cfg, "storage.s3.r2.ttl_seconds",
                                           getOrDefault(cfg, "storage.s3.r2_ttl_seconds", "3600"));
-        ttlRaw = trim(ttlRaw);
+        ttlRaw = trimCopy(ttlRaw);
         if (ttlRaw.empty()) {
             ttlRaw = "3600";
         }
@@ -693,7 +793,7 @@ resolveStorageBootstrapDecision(const std::filesystem::path& configPath,
         backendConfig.credentials["access_key"] = tempCreds.value().accessKeyId;
         backendConfig.credentials["secret_key"] = tempCreds.value().secretAccessKey;
         backendConfig.credentials["session_token"] = tempCreds.value().sessionToken;
-        if (toLower(backendConfig.region) == "us-east-1") {
+        if (asciiToLowerCopy(backendConfig.region) == "us-east-1") {
             backendConfig.region = "auto";
         }
     } else {

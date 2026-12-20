@@ -4,15 +4,19 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <random>
 #include <regex>
 #include <sstream>
 #include <thread>
 #include <type_traits>
+#include <yams/daemon/p2p/p2p_manager.h>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN 1
@@ -34,6 +38,8 @@
 #include <yams/app/services/services.hpp>
 #include <yams/app/services/session_service.hpp>
 #include <yams/common/name_resolver.h>
+#include <yams/daemon/components/AdaptiveConcurrencyLimiter.h>
+#include <yams/daemon/components/admission_wait_queue.hpp>
 #include <yams/daemon/components/DaemonLifecycleFsm.h>
 #include <yams/daemon/components/DaemonMetrics.h>
 #include <yams/daemon/components/dispatch_response.hpp>
@@ -58,6 +64,10 @@
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/dispatch.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/redirect_error.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <yams/extraction/extraction_util.h>
 #include <yams/metadata/metadata_repository.h>
@@ -133,6 +143,8 @@ DEFINE_REQUEST_HANDLER(GraphRepairRequest, handleGraphRepairRequest);
 DEFINE_REQUEST_HANDLER(GraphValidateRequest, handleGraphValidateRequest);
 DEFINE_REQUEST_HANDLER(KgIngestRequest, handleKgIngestRequest);
 DEFINE_REQUEST_HANDLER(KgRemoveRequest, handleKgRemoveRequest);
+DEFINE_REQUEST_HANDLER(GraphLinkRequest, handleGraphLinkRequest);
+DEFINE_REQUEST_HANDLER(GraphUnlinkRequest, handleGraphUnlinkRequest);
 DEFINE_REQUEST_HANDLER(MetadataValueCountsRequest, handleMetadataValueCountsRequest);
 DEFINE_REQUEST_HANDLER(MemorySyncRequest, handleMemorySyncRequest);
 template <> struct RequestHandlerTraits<RepairRequest> {
@@ -145,13 +157,510 @@ template <> struct RequestHandlerTraits<RepairRequest> {
 
 #undef DEFINE_REQUEST_HANDLER
 
+namespace {
+uint64_t makeDispatcherEtagEpoch() {
+    static std::atomic<uint64_t> instanceCounter{1};
+    std::random_device rd;
+    const uint64_t r0 = static_cast<uint64_t>(rd());
+    const uint64_t r1 = static_cast<uint64_t>(rd());
+    const uint64_t seq = instanceCounter.fetch_add(1, std::memory_order_relaxed);
+    // Mix random bits with monotonic instance id so back-to-back instances never collide.
+    const uint64_t mixed = (r0 << 32) ^ r1 ^ (seq * 0x9e3779b97f4a7c15ULL);
+    return mixed == 0 ? seq : mixed;
+}
+
+void fnv1aMixBytes(uint64_t& h, const void* data, std::size_t len) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    for (std::size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(bytes[i]);
+        h *= 1099511628211ULL;
+    }
+}
+
+void fnv1aMixString(uint64_t& h, std::string_view s) {
+    const uint64_t len = static_cast<uint64_t>(s.size());
+    fnv1aMixBytes(h, &len, sizeof(len));
+    if (!s.empty()) {
+        fnv1aMixBytes(h, s.data(), s.size());
+    }
+}
+
+template <typename T> void fnv1aMixPod(uint64_t& h, const T& v) {
+    fnv1aMixBytes(h, &v, sizeof(v));
+}
+} // namespace
+
+struct RequestDispatcher::ListWaitHub
+    : std::enable_shared_from_this<RequestDispatcher::ListWaitHub> {
+    struct Waiter {
+        boost::asio::strand<boost::asio::any_io_executor> strand;
+        std::shared_ptr<boost::asio::steady_timer> timer;
+        uint64_t targetSeq{0};
+        std::atomic<bool> notified{false};
+        std::atomic<bool> cancelled{false};
+        bool finished{false}; // Accessed strictly on strand
+
+        Waiter(boost::asio::strand<boost::asio::any_io_executor> s, uint64_t target)
+            : strand(std::move(s)), timer(std::make_shared<boost::asio::steady_timer>(strand)),
+              targetSeq(target) {}
+    };
+
+    static constexpr std::size_t kMaxWaiters = 64;
+
+    mutable std::mutex mutex_;
+    std::condition_variable drainCv_;
+    bool shuttingDown_{false};
+    std::size_t activeCalls_{0};
+    std::weak_ptr<metadata::IMetadataRepository> repo_;
+    uint64_t listenerId_{0};
+    std::vector<std::shared_ptr<Waiter>> waiters_;
+
+    bool isShuttingDown() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return shuttingDown_;
+    }
+
+    std::size_t activeWaiterCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return waiters_.size();
+    }
+
+    bool tryBeginCall() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shuttingDown_) {
+            return false;
+        }
+        ++activeCalls_;
+        return true;
+    }
+
+    void endCall() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (activeCalls_ > 0) {
+            --activeCalls_;
+        }
+        if (activeCalls_ == 0) {
+            drainCv_.notify_all();
+        }
+    }
+
+    void ensureListener(const std::shared_ptr<metadata::IMetadataRepository>& repo) {
+        if (!repo) {
+            return;
+        }
+        std::shared_ptr<metadata::IMetadataRepository> oldRepo;
+        uint64_t oldId = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (shuttingDown_) {
+                return;
+            }
+            auto existing = repo_.lock();
+            if (existing.get() == repo.get() && listenerId_ != 0) {
+                return;
+            }
+            oldRepo = std::move(existing);
+            oldId = listenerId_;
+            repo_.reset();
+            listenerId_ = 0;
+        }
+        if (oldRepo && oldId != 0) {
+            oldRepo->removeChangeListener(oldId);
+        }
+        std::weak_ptr<ListWaitHub> weakSelf = shared_from_this();
+        const uint64_t newId = repo->addChangeListener([weakSelf](uint64_t newSeq) {
+            if (auto self = weakSelf.lock()) {
+                self->onSequenceChanged(newSeq);
+            }
+        });
+        std::shared_ptr<metadata::IMetadataRepository> staleRepo;
+        uint64_t staleId = 0;
+        bool undoNew = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto existing = repo_.lock();
+            if (shuttingDown_ || (existing.get() == repo.get() && listenerId_ != 0)) {
+                undoNew = true;
+            } else {
+                if (existing && listenerId_ != 0) {
+                    staleRepo = std::move(existing);
+                    staleId = listenerId_;
+                }
+                repo_ = repo;
+                listenerId_ = newId;
+            }
+        }
+        if (staleRepo && staleId != 0) {
+            staleRepo->removeChangeListener(staleId);
+        }
+        if (undoNew && newId != 0) {
+            repo->removeChangeListener(newId);
+        }
+    }
+
+    bool registerWaiter(const std::shared_ptr<Waiter>& waiter) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shuttingDown_ || waiters_.size() >= kMaxWaiters) {
+            return false;
+        }
+        waiters_.push_back(waiter);
+        return true;
+    }
+
+    void unregisterWaiter(const Waiter* waiter) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        waiters_.erase(std::remove_if(waiters_.begin(), waiters_.end(),
+                                      [waiter](const std::shared_ptr<Waiter>& w) {
+                                          return w.get() == waiter;
+                                      }),
+                       waiters_.end());
+    }
+
+    void onSequenceChanged(uint64_t newSeq) {
+        std::vector<std::shared_ptr<Waiter>> toWake;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = waiters_.begin();
+            while (it != waiters_.end()) {
+                if (newSeq > (*it)->targetSeq) {
+                    (*it)->notified.store(true, std::memory_order_release);
+                    toWake.push_back(std::move(*it));
+                    it = waiters_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto& w : toWake) {
+            boost::asio::post(w->strand, [w]() {
+                if (!w->finished) {
+                    w->timer->cancel();
+                }
+            });
+        }
+    }
+
+    bool shutdown(std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+        std::vector<std::shared_ptr<Waiter>> toWake;
+        std::shared_ptr<metadata::IMetadataRepository> repo;
+        uint64_t listenerId = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            shuttingDown_ = true;
+            toWake.swap(waiters_);
+            repo = repo_.lock();
+            listenerId = listenerId_;
+            repo_.reset();
+            listenerId_ = 0;
+        }
+        if (repo && listenerId != 0) {
+            repo->removeChangeListener(listenerId);
+        }
+        for (auto& w : toWake) {
+            w->cancelled.store(true, std::memory_order_release);
+            boost::asio::post(w->strand, [w]() {
+                if (!w->finished) {
+                    w->timer->cancel();
+                }
+            });
+        }
+        // Bounded checked drain: wait until active waitForListChange coroutines unwind.
+        // Callers observe the return value so shutdown can re-verify after IPC teardown.
+        std::unique_lock<std::mutex> lock(mutex_);
+        const bool drained =
+            drainCv_.wait_for(lock, timeout, [this]() { return activeCalls_ == 0; });
+        if (!drained) {
+            spdlog::warn("ListWaitHub::shutdown timed out after {}ms with {} active wait call(s)",
+                         timeout.count(), activeCalls_);
+        }
+        return drained;
+    }
+};
+
+namespace {
+std::shared_ptr<AdaptiveConcurrencyLimiter> makeLaneLimiter(uint32_t baseline) {
+    const uint32_t hw = std::max<uint32_t>(1u, TuneAdvisor::hardwareConcurrency());
+    const uint32_t init = std::max<uint32_t>(1u, baseline);
+    const uint32_t maxLim = std::clamp<uint32_t>(std::max(init, hw), init, 16u);
+    const uint32_t minLim = std::max<uint32_t>(2u, std::min<uint32_t>(init, (init + 1u) / 2u));
+    return std::make_shared<AdaptiveConcurrencyLimiter>(AdaptiveConcurrencyLimiter::Config{
+        .initialLimit = init,
+        .minLimit = std::min(minLim, init),
+        .maxLimit = maxLim,
+    });
+}
+
+uint32_t computeAdaptiveHardCap(uint32_t governorCap, const AdaptiveConcurrencyLimiter& limiter) {
+    if (governorCap == 0) {
+        return 0;
+    }
+    if (ResourceGovernor::instance().getPressureLevel() == ResourcePressureLevel::Normal) {
+        return std::max(governorCap, limiter.maxLimit());
+    }
+    return governorCap;
+}
+} // namespace
+
 RequestDispatcher::RequestDispatcher(IDaemonLifecycle* lifecycle, ServiceManager* serviceManager,
                                      StateComponent* state)
-    : lifecycle_(lifecycle), serviceManager_(serviceManager), state_(state) {}
+    : lifecycle_(lifecycle), serviceManager_(serviceManager), state_(state),
+      etagEpoch_(makeDispatcherEtagEpoch()), listWaitHub_(std::make_shared<ListWaitHub>()),
+      searchWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
+      listWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
+      grepWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
+      searchLimiter_(makeLaneLimiter(TuneAdvisor::searchConcurrencyLimit())),
+      listLimiter_(makeLaneLimiter(TuneAdvisor::listInflightLimit())),
+      grepLimiter_(makeLaneLimiter(TuneAdvisor::grepInflightLimit())) {}
 
 RequestDispatcher::RequestDispatcher(IDaemonLifecycle* lifecycle, ServiceManager* serviceManager,
                                      StateComponent* state, DaemonMetrics* metrics)
-    : lifecycle_(lifecycle), serviceManager_(serviceManager), state_(state), metrics_(metrics) {}
+    : lifecycle_(lifecycle), serviceManager_(serviceManager), state_(state), metrics_(metrics),
+      etagEpoch_(makeDispatcherEtagEpoch()), listWaitHub_(std::make_shared<ListWaitHub>()),
+      searchWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
+      listWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
+      grepWaitQueue_(std::make_shared<AdmissionWaitQueue>()),
+      searchLimiter_(makeLaneLimiter(TuneAdvisor::searchConcurrencyLimit())),
+      listLimiter_(makeLaneLimiter(TuneAdvisor::listInflightLimit())),
+      grepLimiter_(makeLaneLimiter(TuneAdvisor::grepInflightLimit())) {}
+
+RequestDispatcher::~RequestDispatcher() {
+    (void)cancelPendingWaits();
+}
+
+bool RequestDispatcher::cancelPendingWaits(std::chrono::milliseconds timeout) {
+    if (searchWaitQueue_) {
+        searchWaitQueue_->cancelAll();
+    }
+    if (listWaitQueue_) {
+        listWaitQueue_->cancelAll();
+    }
+    if (grepWaitQueue_) {
+        grepWaitQueue_->cancelAll();
+    }
+    return listWaitHub_ ? listWaitHub_->shutdown(timeout) : true;
+}
+
+std::size_t RequestDispatcher::activeListWaiterCount() const {
+    return listWaitHub_ ? listWaitHub_->activeWaiterCount() : 0;
+}
+
+boost::asio::awaitable<RequestDispatcher::ListWaitOutcome>
+RequestDispatcher::waitForListChange(const std::shared_ptr<metadata::IMetadataRepository>& metaRepo,
+                                     uint64_t baselineSeq, uint32_t waitTimeoutMs,
+                                     const std::shared_ptr<RequestContext>& requestContext) {
+    auto hub = listWaitHub_;
+    auto* svcMgr = serviceManager_;
+    if (!metaRepo || !hub || waitTimeoutMs == 0) {
+        co_return ListWaitOutcome::TimedOut;
+    }
+    if (requestContext && requestContext->canceled.load(std::memory_order_acquire)) {
+        co_return ListWaitOutcome::Canceled;
+    }
+    if (!hub->tryBeginCall()) {
+        co_return ListWaitOutcome::ShuttingDown;
+    }
+    struct ActiveCallGuard {
+        std::shared_ptr<ListWaitHub> hub;
+        ~ActiveCallGuard() {
+            if (hub) {
+                hub->endCall();
+            }
+        }
+    } activeCallGuard{hub};
+
+    if (!ResourceGovernor::instance().canAdmitWork()) {
+        co_return ListWaitOutcome::Busy;
+    }
+
+    constexpr uint32_t kMaxWaitMs = 60000;
+    const uint32_t clampedMs = std::min(waitTimeoutMs, kMaxWaitMs);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(clampedMs);
+
+    hub->ensureListener(metaRepo);
+    auto callerExec = co_await boost::asio::this_coro::executor;
+
+    auto fetchSeq = [hub, svcMgr, metaRepo, baselineSeq]() -> boost::asio::awaitable<uint64_t> {
+        if (auto fastSeq = metaRepo->tryGetChangeSequence(); fastSeq.has_value()) {
+            co_return *fastSeq;
+        }
+        if (hub->isShuttingDown() || !svcMgr) {
+            co_return baselineSeq;
+        }
+        auto seqRes = co_await yams::daemon::dispatch::offload_to_worker(
+            svcMgr, "documents.list.wait_seq",
+            [metaRepo]() -> Result<uint64_t> { return metaRepo->getChangeSequence(); });
+        if (seqRes) {
+            co_return seqRes.value();
+        }
+        co_return baselineSeq;
+    };
+
+    for (;;) {
+        if (hub->isShuttingDown()) {
+            co_return ListWaitOutcome::ShuttingDown;
+        }
+        if (requestContext && requestContext->canceled.load(std::memory_order_acquire)) {
+            co_return ListWaitOutcome::Canceled;
+        }
+        const uint64_t currentSeq = co_await fetchSeq();
+        if (currentSeq > baselineSeq) {
+            co_return ListWaitOutcome::Changed;
+        }
+
+        const auto nowSteady = std::chrono::steady_clock::now();
+        if (nowSteady >= deadline) {
+            co_return ListWaitOutcome::TimedOut;
+        }
+
+        const int64_t remainingMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - nowSteady).count();
+        if (remainingMs <= 0) {
+            co_return ListWaitOutcome::TimedOut;
+        }
+
+        // Cap sleep to the nearest TTL document expiry so waiters wake promptly when a lease/TTL
+        // expires without any concurrent write. Guard multiplication against int64 overflow.
+        int64_t sleepMs = remainingMs;
+        const int64_t nextExp = metaRepo->getNextExpiryEpoch();
+        if (nextExp > 0) {
+            const int64_t nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
+                                         std::chrono::system_clock::now().time_since_epoch())
+                                         .count();
+            if (nextExp <= nowEpoch) {
+                const uint64_t seqAfterExp = co_await fetchSeq();
+                if (seqAfterExp > baselineSeq) {
+                    co_return ListWaitOutcome::Changed;
+                }
+                sleepMs = std::min<int64_t>(sleepMs, 100);
+            } else {
+                const int64_t deltaSec = nextExp - nowEpoch;
+                if (deltaSec <= (sleepMs / 1000) + 1) {
+                    const int64_t msUntilExp = deltaSec * 1000 + 50;
+                    sleepMs = std::min<int64_t>(sleepMs, std::max<int64_t>(50, msUntilExp));
+                }
+            }
+        }
+
+        auto strand = boost::asio::make_strand(callerExec);
+        auto waiter = std::make_shared<ListWaitHub::Waiter>(strand, baselineSeq);
+        if (!hub->registerWaiter(waiter)) {
+            if (hub->isShuttingDown()) {
+                co_return ListWaitOutcome::ShuttingDown;
+            }
+            co_return ListWaitOutcome::Busy;
+        }
+
+        if (requestContext) {
+            std::weak_ptr<ListWaitHub::Waiter> weakWaiter = waiter;
+            requestContext->setCancelCallback([weakWaiter]() {
+                if (auto w = weakWaiter.lock()) {
+                    w->cancelled.store(true, std::memory_order_release);
+                    boost::asio::post(w->strand, [w]() {
+                        if (!w->finished) {
+                            w->timer->cancel();
+                        }
+                    });
+                }
+            });
+        }
+
+        struct WaiterCleanup {
+            std::shared_ptr<ListWaitHub> hub;
+            std::shared_ptr<ListWaitHub::Waiter> waiter;
+            std::shared_ptr<RequestContext> reqCtx;
+            ~WaiterCleanup() {
+                if (reqCtx) {
+                    reqCtx->setCancelCallback(nullptr);
+                }
+                if (hub && waiter) {
+                    hub->unregisterWaiter(waiter.get());
+                }
+            }
+        } cleanup{hub, waiter, requestContext};
+
+        // Lost-wakeup guard: re-check sequence after registering in hub.
+        if (co_await fetchSeq() > baselineSeq) {
+            co_return ListWaitOutcome::Changed;
+        }
+        if (hub->isShuttingDown()) {
+            co_return ListWaitOutcome::ShuttingDown;
+        }
+        if (requestContext && requestContext->canceled.load(std::memory_order_acquire)) {
+            co_return ListWaitOutcome::Canceled;
+        }
+
+        auto waitOnStrand = [waiter, sleepMs]() -> boost::asio::awaitable<void> {
+            if (waiter->notified.load(std::memory_order_acquire) ||
+                waiter->cancelled.load(std::memory_order_acquire)) {
+                waiter->finished = true;
+                co_return;
+            }
+            waiter->timer->expires_after(std::chrono::milliseconds(sleepMs));
+            boost::system::error_code ec;
+            co_await waiter->timer->async_wait(
+                boost::asio::redirect_error(boost::asio::use_awaitable, ec));
+            waiter->finished = true;
+        };
+        co_await boost::asio::co_spawn(strand, std::move(waitOnStrand), boost::asio::use_awaitable);
+    }
+}
+
+bool RequestDispatcher::listRequestHasRelativeTimeFilter(const ListRequest& req) {
+    return req.showChanges || !req.sinceTime.empty() || !req.createdAfter.empty() ||
+           !req.createdBefore.empty() || !req.modifiedAfter.empty() ||
+           !req.modifiedBefore.empty() || !req.indexedAfter.empty() || !req.indexedBefore.empty();
+}
+
+uint64_t RequestDispatcher::hashListRequestFilters(const ListRequest& req) {
+    uint64_t h = 14695981039346656037ULL;
+    fnv1aMixPod(h, req.limit);
+    fnv1aMixPod(h, req.offset);
+    fnv1aMixPod(h, req.recentCount);
+    fnv1aMixPod(h, req.recent);
+    fnv1aMixPod(h, req.reverse);
+    fnv1aMixPod(h, req.verbose);
+    fnv1aMixPod(h, req.showSnippets);
+    fnv1aMixPod(h, req.noSnippets);
+    fnv1aMixPod(h, req.snippetLength);
+    fnv1aMixPod(h, req.showMetadata);
+    fnv1aMixPod(h, req.showTags);
+    fnv1aMixPod(h, req.groupBySession);
+    fnv1aMixPod(h, req.pathsOnly);
+    fnv1aMixPod(h, req.binaryOnly);
+    fnv1aMixPod(h, req.textOnly);
+    fnv1aMixPod(h, req.showDeleted);
+    fnv1aMixPod(h, req.matchAllTags);
+    fnv1aMixPod(h, req.matchAllMetadata);
+    fnv1aMixPod(h, req.latestPerName);
+    fnv1aMixString(h, req.sortBy);
+    fnv1aMixString(h, req.fileType);
+    fnv1aMixString(h, req.mimeType);
+    fnv1aMixString(h, req.extensions);
+    fnv1aMixString(h, req.filterTags);
+    fnv1aMixString(h, req.namePattern);
+    fnv1aMixString(h, req.sessionId);
+    fnv1aMixString(h, req.collection);
+    const uint64_t tagCount = static_cast<uint64_t>(req.tags.size());
+    fnv1aMixPod(h, tagCount);
+    for (const auto& t : req.tags) {
+        fnv1aMixString(h, t);
+    }
+    const uint64_t metaCount = static_cast<uint64_t>(req.metadataFilters.size());
+    fnv1aMixPod(h, metaCount);
+    for (const auto& [k, v] : req.metadataFilters) {
+        fnv1aMixString(h, k);
+        fnv1aMixString(h, v);
+    }
+    return h;
+}
+
+std::string RequestDispatcher::formatListEtag(uint64_t seq, const ListRequest& req) const {
+    char buf[64];
+    const uint64_t queryHash = hashListRequestFilters(req);
+    std::snprintf(buf, sizeof(buf), "%llx-%llx-%llu", static_cast<unsigned long long>(etagEpoch_),
+                  static_cast<unsigned long long>(queryHash), static_cast<unsigned long long>(seq));
+    return std::string(buf);
+}
 
 ServiceManager* RequestDispatcher::getServiceManager() const {
     return serviceManager_;
@@ -365,17 +874,89 @@ RequestDispatcher::handleMemorySyncRequest(const MemorySyncRequest& req) {
     co_return response;
 }
 
+RequestDispatcher::AdmissionGuard::AdmissionGuard(std::atomic<uint64_t>* counter,
+                                                  std::shared_ptr<AdmissionWaitQueue> waitQueue)
+    : counter_(counter), waitQueue_(std::move(waitQueue)) {}
+
+RequestDispatcher::AdmissionGuard::~AdmissionGuard() {
+    release();
+}
+
+RequestDispatcher::AdmissionGuard::AdmissionGuard(AdmissionGuard&& other) noexcept {
+    move_from(std::move(other));
+}
+
+RequestDispatcher::AdmissionGuard&
+RequestDispatcher::AdmissionGuard::operator=(AdmissionGuard&& other) noexcept {
+    if (this != &other) {
+        release();
+        move_from(std::move(other));
+    }
+    return *this;
+}
+
+void RequestDispatcher::AdmissionGuard::release() {
+    if (counter_ != nullptr) {
+        counter_->fetch_sub(1, std::memory_order_acq_rel);
+        counter_ = nullptr;
+        auto q = std::move(waitQueue_);
+        if (q) {
+            q->notifyOne();
+        }
+    } else {
+        waitQueue_.reset();
+    }
+}
+
+void RequestDispatcher::AdmissionGuard::move_from(AdmissionGuard&& other) noexcept {
+    counter_ = other.counter_;
+    waitQueue_ = std::move(other.waitQueue_);
+    other.counter_ = nullptr;
+}
+
+RequestDispatcher::SearchAdmissionGuard::SearchAdmissionGuard(
+    ServiceManager* serviceManager, bool started, std::shared_ptr<AdmissionWaitQueue> waitQueue)
+    : serviceManager_(serviceManager), started_(started), waitQueue_(std::move(waitQueue)) {}
+
+RequestDispatcher::SearchAdmissionGuard::SearchAdmissionGuard(
+    SearchAdmissionGuard&& other) noexcept {
+    move_from(std::move(other));
+}
+
+RequestDispatcher::SearchAdmissionGuard&
+RequestDispatcher::SearchAdmissionGuard::operator=(SearchAdmissionGuard&& other) noexcept {
+    if (this != &other) {
+        release();
+        move_from(std::move(other));
+    }
+    return *this;
+}
+
 void RequestDispatcher::SearchAdmissionGuard::release() {
     if (serviceManager_ == nullptr) {
+        waitQueue_.reset();
         return;
     }
-    if (started_) {
+    const bool wasStarted = started_;
+    if (wasStarted) {
         serviceManager_->onSearchRequestFinished();
     } else {
         serviceManager_->onSearchRequestRejected();
     }
     serviceManager_ = nullptr;
     started_ = false;
+    auto q = std::move(waitQueue_);
+    if (wasStarted && q) {
+        q->notifyOne();
+    }
+}
+
+void RequestDispatcher::SearchAdmissionGuard::move_from(SearchAdmissionGuard&& other) noexcept {
+    serviceManager_ = other.serviceManager_;
+    started_ = other.started_;
+    waitQueue_ = std::move(other.waitQueue_);
+    other.serviceManager_ = nullptr;
+    other.started_ = false;
 }
 
 RequestDispatcher::SearchAdmissionGuard::~SearchAdmissionGuard() {
@@ -385,13 +966,43 @@ RequestDispatcher::SearchAdmissionGuard::~SearchAdmissionGuard() {
 boost::asio::awaitable<RequestDispatcher::AdmissionGuard>
 RequestDispatcher::acquireBoundedAdmission(std::atomic<uint64_t>& activeCounter,
                                            std::atomic<uint64_t>& rejectedCounter, uint32_t limit,
-                                           uint32_t maxWaitMs,
-                                           std::atomic<uint64_t>* testOverride) {
+                                           uint32_t maxWaitMs, std::atomic<uint64_t>* testOverride,
+                                           std::shared_ptr<AdmissionWaitQueue> waitQueue) {
     if (limit == 0) {
         co_return AdmissionGuard{};
     }
 
     if (testOverride != nullptr && testOverride->load(std::memory_order_acquire) >= limit) {
+        rejectedCounter.fetch_add(1, std::memory_order_acq_rel);
+        co_return AdmissionGuard{};
+    }
+
+    auto tryAcquire = [&activeCounter, limit]() noexcept -> bool {
+        auto current = activeCounter.load(std::memory_order_acquire);
+        while (current < limit) {
+            if (activeCounter.compare_exchange_weak(current, current + 1, std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (waitQueue) {
+#ifdef TRACY_ENABLE
+        const auto waitStart = std::chrono::steady_clock::now();
+#endif
+        const bool ok = co_await waitQueue->acquire(
+            tryAcquire, std::chrono::milliseconds(std::max<uint32_t>(1, maxWaitMs)));
+#ifdef TRACY_ENABLE
+        const auto waitUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - waitStart)
+                                .count();
+        YAMS_PLOT("dispatcher::bounded_admission_wait_us", static_cast<int64_t>(waitUs));
+#endif
+        if (ok) {
+            co_return AdmissionGuard{&activeCounter, std::move(waitQueue)};
+        }
         rejectedCounter.fetch_add(1, std::memory_order_acq_rel);
         co_return AdmissionGuard{};
     }
@@ -402,12 +1013,8 @@ RequestDispatcher::acquireBoundedAdmission(std::atomic<uint64_t>& activeCounter,
     boost::asio::steady_timer timer(executor);
 
     while (true) {
-        auto current = activeCounter.load(std::memory_order_acquire);
-        while (current < limit) {
-            if (activeCounter.compare_exchange_weak(current, current + 1, std::memory_order_acq_rel,
-                                                    std::memory_order_acquire)) {
-                co_return AdmissionGuard{&activeCounter};
-            }
+        if (tryAcquire()) {
+            co_return AdmissionGuard{&activeCounter};
         }
 
         if (std::chrono::steady_clock::now() >= deadline) {
@@ -424,6 +1031,126 @@ void RequestDispatcher::recordRejected(std::atomic<uint64_t>& counter) {
     counter.fetch_add(1, std::memory_order_acq_rel);
 }
 
+uint32_t RequestDispatcher::effectiveSearchConcurrencyLimit() const {
+    const uint32_t govCap = ResourceGovernor::instance().maxSearchConcurrency();
+    if (!searchLimiter_ || TuneAdvisor::hasExplicitSearchConcurrencyOverride()) {
+        const uint32_t explicitLim = TuneAdvisor::searchConcurrencyLimit();
+        const uint32_t limit = govCap > 0 ? std::min(explicitLim, govCap) : explicitLim;
+        if (state_) {
+            state_->stats.searchAdaptiveLimit.store(limit, std::memory_order_relaxed);
+        }
+        return limit;
+    }
+    const uint32_t hardCap = computeAdaptiveHardCap(govCap, *searchLimiter_);
+    const uint32_t limit = searchLimiter_->effectiveLimit(hardCap);
+    if (state_) {
+        state_->stats.searchAdaptiveLimit.store(limit, std::memory_order_relaxed);
+    }
+    YAMS_PLOT("admission::search_limit", static_cast<int64_t>(limit));
+    return limit;
+}
+
+uint32_t RequestDispatcher::effectiveListConcurrencyLimit() const {
+    const uint32_t govCap = ResourceGovernor::instance().maxListConcurrency();
+    if (!listLimiter_ || TuneAdvisor::hasExplicitListInflightOverride()) {
+        const uint32_t explicitLim = TuneAdvisor::listInflightLimit();
+        const uint32_t limit = govCap > 0 ? std::min(explicitLim, govCap) : explicitLim;
+        if (state_) {
+            state_->stats.listAdaptiveLimit.store(limit, std::memory_order_relaxed);
+        }
+        return limit;
+    }
+    const uint32_t hardCap = computeAdaptiveHardCap(govCap, *listLimiter_);
+    const uint32_t limit = listLimiter_->effectiveLimit(hardCap);
+    if (state_) {
+        state_->stats.listAdaptiveLimit.store(limit, std::memory_order_relaxed);
+    }
+    YAMS_PLOT("admission::list_limit", static_cast<int64_t>(limit));
+    return limit;
+}
+
+uint32_t RequestDispatcher::effectiveGrepConcurrencyLimit() const {
+    const uint32_t govCap = ResourceGovernor::instance().maxGrepConcurrency();
+    if (!grepLimiter_ || TuneAdvisor::hasExplicitGrepInflightOverride()) {
+        const uint32_t explicitLim = TuneAdvisor::grepInflightLimit();
+        const uint32_t limit = govCap > 0 ? std::min(explicitLim, govCap) : explicitLim;
+        if (state_) {
+            state_->stats.grepAdaptiveLimit.store(limit, std::memory_order_relaxed);
+        }
+        return limit;
+    }
+    const uint32_t hardCap = computeAdaptiveHardCap(govCap, *grepLimiter_);
+    const uint32_t limit = grepLimiter_->effectiveLimit(hardCap);
+    if (state_) {
+        state_->stats.grepAdaptiveLimit.store(limit, std::memory_order_relaxed);
+    }
+    YAMS_PLOT("admission::grep_limit", static_cast<int64_t>(limit));
+    return limit;
+}
+
+void RequestDispatcher::recordSearchLatencySample(uint64_t rttUs, uint32_t inFlight,
+                                                  bool contention) {
+    if (!searchLimiter_ || TuneAdvisor::hasExplicitSearchConcurrencyOverride()) {
+        return;
+    }
+    const uint32_t govCap = ResourceGovernor::instance().maxSearchConcurrency();
+    const uint32_t hardCap = computeAdaptiveHardCap(govCap, *searchLimiter_);
+    const uint32_t prevLimit = searchLimiter_->effectiveLimit(hardCap);
+    searchLimiter_->recordSample(rttUs, inFlight, hardCap, contention);
+    const uint32_t nextLimit = searchLimiter_->effectiveLimit(hardCap);
+    if (nextLimit > prevLimit && searchWaitQueue_) {
+        for (uint32_t i = prevLimit; i < nextLimit; ++i) {
+            searchWaitQueue_->notifyOne();
+        }
+    }
+    if (state_) {
+        state_->stats.searchAdaptiveLimit.store(nextLimit, std::memory_order_relaxed);
+    }
+    YAMS_PLOT("admission::search_limit", static_cast<int64_t>(nextLimit));
+}
+
+void RequestDispatcher::recordListLatencySample(uint64_t rttUs, uint32_t inFlight,
+                                                bool contention) {
+    if (!listLimiter_ || TuneAdvisor::hasExplicitListInflightOverride()) {
+        return;
+    }
+    const uint32_t govCap = ResourceGovernor::instance().maxListConcurrency();
+    const uint32_t hardCap = computeAdaptiveHardCap(govCap, *listLimiter_);
+    const uint32_t prevLimit = listLimiter_->effectiveLimit(hardCap);
+    listLimiter_->recordSample(rttUs, inFlight, hardCap, contention);
+    const uint32_t nextLimit = listLimiter_->effectiveLimit(hardCap);
+    if (nextLimit > prevLimit && listWaitQueue_) {
+        for (uint32_t i = prevLimit; i < nextLimit; ++i) {
+            listWaitQueue_->notifyOne();
+        }
+    }
+    if (state_) {
+        state_->stats.listAdaptiveLimit.store(nextLimit, std::memory_order_relaxed);
+    }
+    YAMS_PLOT("admission::list_limit", static_cast<int64_t>(nextLimit));
+}
+
+void RequestDispatcher::recordGrepLatencySample(uint64_t rttUs, uint32_t inFlight,
+                                                bool contention) {
+    if (!grepLimiter_ || TuneAdvisor::hasExplicitGrepInflightOverride()) {
+        return;
+    }
+    const uint32_t govCap = ResourceGovernor::instance().maxGrepConcurrency();
+    const uint32_t hardCap = computeAdaptiveHardCap(govCap, *grepLimiter_);
+    const uint32_t prevLimit = grepLimiter_->effectiveLimit(hardCap);
+    grepLimiter_->recordSample(rttUs, inFlight, hardCap, contention);
+    const uint32_t nextLimit = grepLimiter_->effectiveLimit(hardCap);
+    if (nextLimit > prevLimit && grepWaitQueue_) {
+        for (uint32_t i = prevLimit; i < nextLimit; ++i) {
+            grepWaitQueue_->notifyOne();
+        }
+    }
+    if (state_) {
+        state_->stats.grepAdaptiveLimit.store(nextLimit, std::memory_order_relaxed);
+    }
+    YAMS_PLOT("admission::grep_limit", static_cast<int64_t>(nextLimit));
+}
+
 boost::asio::awaitable<RequestDispatcher::SearchAdmissionGuard>
 RequestDispatcher::acquireSearchAdmission(uint32_t concurrencyCap) {
     if (serviceManager_ == nullptr) {
@@ -432,6 +1159,29 @@ RequestDispatcher::acquireSearchAdmission(uint32_t concurrencyCap) {
 
     serviceManager_->onSearchRequestQueued();
     const auto maxWaitMs = std::max<uint32_t>(1000u, TuneAdvisor::listAdmissionWaitMs());
+
+    if (searchWaitQueue_) {
+#ifdef TRACY_ENABLE
+        const auto waitStart = std::chrono::steady_clock::now();
+#endif
+        const bool ok = co_await searchWaitQueue_->acquire(
+            [mgr = serviceManager_, concurrencyCap]() {
+                return mgr->tryStartSearchRequest(concurrencyCap);
+            },
+            std::chrono::milliseconds(maxWaitMs));
+#ifdef TRACY_ENABLE
+        const auto waitUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - waitStart)
+                                .count();
+        YAMS_PLOT("dispatcher::search_admission_wait_us", static_cast<int64_t>(waitUs));
+#endif
+        if (ok) {
+            co_return SearchAdmissionGuard{serviceManager_, true, searchWaitQueue_};
+        }
+        recordRejected(state_->stats.searchRequestsRejected);
+        co_return SearchAdmissionGuard{serviceManager_, false};
+    }
+
     auto executor = co_await boost::asio::this_coro::executor;
     boost::asio::steady_timer timer(executor);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxWaitMs);
@@ -594,6 +1344,16 @@ boost::asio::any_io_executor RequestDispatcher::getCliExecutor() const {
         spdlog::trace("RequestDispatcher: CLI executor unavailable");
     }
     return getWorkerExecutor();
+}
+
+boost::asio::any_io_executor RequestDispatcher::getSearchExecutor() const {
+    try {
+        if (serviceManager_) {
+            return serviceManager_->getSearchExecutor();
+        }
+    } catch (...) { // NOLINT(bugprone-empty-catch): fall through to throw
+    }
+    throw std::runtime_error("RequestDispatcher: ServiceManager not available");
 }
 std::function<void(bool)> RequestDispatcher::getWorkerJobSignal() const {
     try {

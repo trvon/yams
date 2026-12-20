@@ -243,6 +243,7 @@ TEST_CASE("Repo client does not follow redirects when TLS verification is off",
         config.verifyTls = false;
         auto client = makePluginRepoClient(config);
         auto listed = client->list();
+        INFO("list error: " << (listed ? std::string{} : listed.error().message));
         CHECK_FALSE(listed.has_value());
         CHECK(redirector.connections() == 1);
         CHECK(target.connections() == 0);
@@ -251,7 +252,8 @@ TEST_CASE("Repo client does not follow redirects when TLS verification is off",
     SECTION("verification on: the redirect is followed (shows the listener would be reached)") {
         config.verifyTls = true;
         auto client = makePluginRepoClient(config);
-        (void)client->list();
+        auto listed = client->list();
+        INFO("list error: " << (listed ? std::string{} : listed.error().message));
         CHECK(redirector.connections() == 1);
         CHECK(target.connections() == 1);
     }

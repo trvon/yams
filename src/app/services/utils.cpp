@@ -1,9 +1,11 @@
 #include <yams/app/services/retrieval_path_policy.hpp>
 #include <yams/app/services/services.hpp>
+#include <yams/app/services/simd_memmem.hpp>
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <mutex>
@@ -14,6 +16,7 @@
 #include <vector>
 
 #include <yams/common/fs_utils.h>
+#include <yams/common/pattern_utils.h>
 #include <yams/common/string_utils.h>
 #include <yams/core/magic_numbers.hpp>
 #include <yams/detection/file_type_detector.h>
@@ -26,16 +29,6 @@ namespace yams::app::services::utils {
 // Pattern is matched against the entire text.
 namespace {
 
-std::string trimCopy(const std::string& value) {
-    const auto isSpace = [](unsigned char c) { return std::isspace(c) != 0; };
-    auto begin = std::find_if_not(value.begin(), value.end(), isSpace);
-    auto end = std::find_if_not(value.rbegin(), value.rend(), isSpace).base();
-    if (begin >= end) {
-        return {};
-    }
-    return std::string(begin, end);
-}
-
 std::int64_t nowEpochSeconds() {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -45,6 +38,14 @@ std::int64_t nowEpochSeconds() {
 bool allDigits(const std::string& value) {
     return !value.empty() && std::all_of(value.begin(), value.end(),
                                          [](unsigned char c) { return std::isdigit(c) != 0; });
+}
+
+constexpr unsigned char asciiLowerByte(unsigned char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c | 0x20u) : c;
+}
+
+constexpr bool isAsciiAlnumOrUnderscore(unsigned char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
 
 std::vector<std::string> querySnippetTerms(std::string_view query) {
@@ -61,8 +62,8 @@ std::vector<std::string> querySnippetTerms(std::string_view query) {
         current.clear();
     };
     for (const unsigned char c : query) {
-        if (std::isalnum(c) != 0 || c == '_') {
-            current.push_back(static_cast<char>(std::tolower(c)));
+        if (isAsciiAlnumOrUnderscore(c)) {
+            current.push_back(static_cast<char>(asciiLowerByte(c)));
         } else {
             flush();
             if (terms.size() >= kMaxTerms) {
@@ -77,13 +78,109 @@ std::vector<std::string> querySnippetTerms(std::string_view query) {
     return terms;
 }
 
-std::string lowerAsciiPrefix(std::string_view content, std::size_t limit) {
-    std::string lower;
-    lower.reserve(limit);
-    for (std::size_t i = 0; i < limit; ++i) {
-        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(content[i]))));
+// Case-insensitive ASCII search for a pre-lowercased needle without allocating a lowered copy
+// of haystack. Uses std::memchr to skip ahead to the earliest lower/upper match of needle[0].
+std::size_t findAsciiCaseInsensitive(std::string_view haystack, std::string_view lowerNeedle,
+                                     std::size_t startPos = 0) noexcept {
+    if (lowerNeedle.empty() || startPos > haystack.size() ||
+        lowerNeedle.size() > haystack.size() - startPos) {
+        return std::string_view::npos;
     }
-    return lower;
+
+    if (lowerNeedle.size() >= 2) {
+        const std::size_t rel = simdMemmemCI(haystack.data() + startPos, haystack.size() - startPos,
+                                             lowerNeedle.data(), lowerNeedle.size());
+        return (rel == kMemmemNpos) ? std::string_view::npos : startPos + rel;
+    }
+
+    const unsigned char firstLo = static_cast<unsigned char>(lowerNeedle.front());
+    const bool hasUpper = (firstLo >= 'a' && firstLo <= 'z');
+    const unsigned char firstHi = hasUpper ? static_cast<unsigned char>(firstLo - 32u) : firstLo;
+    const char* const base = haystack.data();
+    const std::size_t lastStart = haystack.size() - lowerNeedle.size();
+
+    std::size_t pos = startPos;
+    while (pos <= lastStart) {
+        const char* cur = base + pos;
+        const std::size_t rem = lastStart - pos + 1;
+        const char* pLo = static_cast<const char*>(std::memchr(cur, firstLo, rem));
+        const char* hit = pLo;
+        if (hasUpper) {
+            const std::size_t hiLimit = pLo ? static_cast<std::size_t>(pLo - cur) : rem;
+            if (hiLimit > 0) {
+                if (const char* pHi =
+                        static_cast<const char*>(std::memchr(cur, firstHi, hiLimit))) {
+                    hit = pHi;
+                }
+            }
+        }
+        if (hit == nullptr) {
+            return std::string_view::npos;
+        }
+        const std::size_t idx = static_cast<std::size_t>(hit - base);
+        bool matched = true;
+        for (std::size_t j = 1; j < lowerNeedle.size(); ++j) {
+            if (asciiLowerByte(static_cast<unsigned char>(base[idx + j])) !=
+                static_cast<unsigned char>(lowerNeedle[j])) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            return idx;
+        }
+        pos = idx + 1;
+    }
+    return std::string_view::npos;
+}
+
+std::string createSnippetView(std::string_view content, size_t maxLength,
+                              bool preserveWordBoundary) {
+    if (content.empty() || maxLength == 0) {
+        return std::string();
+    }
+
+    // Collapse whitespace and strip control chars for a compact snippet
+    std::string cleaned;
+    cleaned.reserve(std::min<size_t>(content.size(), maxLength * 2));
+    bool lastWasSpace = false;
+    for (char ch : content) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\v' || c == '\f') {
+            if (!lastWasSpace) {
+                cleaned.push_back(' ');
+                lastWasSpace = true;
+            }
+        } else if (c >= 0x20u && c <= 0x7Eu) {
+            cleaned.push_back(static_cast<char>(c));
+            lastWasSpace = false;
+        }
+        if (cleaned.size() > maxLength * 2) {
+            break; // safety bound
+        }
+    }
+
+    if (cleaned.size() <= maxLength) {
+        return cleaned;
+    }
+
+    // Truncate with optional word boundary preservation
+    size_t cut = maxLength;
+    if (preserveWordBoundary) {
+        // Try to find the last space within the last 30% of the window
+        const size_t windowStart = static_cast<size_t>(static_cast<double>(maxLength) * 0.7);
+        const size_t pos = cleaned.rfind(' ', maxLength);
+        if (pos != std::string::npos && pos >= windowStart) {
+            cut = pos;
+        }
+    }
+    std::string out = cleaned.substr(0, cut);
+    // Trim trailing spaces
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    out.append("...");
+    return out;
 }
 
 Result<std::int64_t> parseIso8601ish(std::string value) {
@@ -91,7 +188,7 @@ Result<std::int64_t> parseIso8601ish(std::string value) {
     // YYYY-MM-DD
     // YYYY-MM-DD HH:MM:SS
     // YYYY-MM-DDTHH:MM:SS[Z]
-    value = trimCopy(value);
+    value = yams::common::trimCopy(value);
     if (!value.empty() && (value.back() == 'Z' || value.back() == 'z')) {
         value.pop_back();
     }
@@ -135,31 +232,6 @@ bool hasPathWildcards(const std::string& path) {
 
 namespace {
 
-bool matchGlobRaw(const std::string& text, const std::string& pattern) {
-    const char* s = text.c_str();
-    const char* p = pattern.c_str();
-    const char* star = nullptr;
-    const char* ss = nullptr;
-
-    while (*s) {
-        if (*p == '?' || *p == *s) {
-            ++s;
-            ++p;
-        } else if (*p == '*') {
-            star = p++;
-            ss = s;
-        } else if (star) {
-            p = star + 1;
-            s = ++ss;
-        } else {
-            return false;
-        }
-    }
-    while (*p == '*')
-        ++p;
-    return *p == '\0';
-}
-
 bool containsDoubleStarDir(std::string_view pattern) {
     return pattern.find("/**/") != std::string_view::npos ||
            pattern.find("\\**\\") != std::string_view::npos || pattern.rfind("**/", 0) == 0 ||
@@ -187,7 +259,7 @@ std::string collapseDoubleStarDir(const std::string& pattern) {
 } // namespace
 
 Result<std::int64_t> parseTimeExpression(const std::string& timeExpr) {
-    const std::string trimmed = trimCopy(timeExpr);
+    const std::string trimmed = yams::common::trimCopy(timeExpr);
     if (trimmed.empty()) {
         return Error{ErrorCode::InvalidArgument, "Time expression is empty"};
     }
@@ -272,11 +344,11 @@ Result<std::int64_t> parseTimeExpression(const std::string& timeExpr) {
 }
 
 bool matchGlob(const std::string& text, const std::string& pattern) {
-    if (matchGlobRaw(text, pattern))
+    if (yams::common::wildcard_match(text, pattern))
         return true;
     if (containsDoubleStarDir(pattern)) {
         auto collapsed = collapseDoubleStarDir(pattern);
-        if (collapsed != pattern && matchGlobRaw(text, collapsed))
+        if (collapsed != pattern && yams::common::wildcard_match(text, collapsed))
             return true;
     }
     return false;
@@ -284,47 +356,7 @@ bool matchGlob(const std::string& text, const std::string& pattern) {
 
 // Create a short content snippet with basic cleanup and optional word-boundary preservation.
 std::string createSnippet(const std::string& content, size_t maxLength, bool preserveWordBoundary) {
-    if (content.empty() || maxLength == 0)
-        return std::string();
-
-    // Collapse whitespace and strip control chars for a compact snippet
-    std::string cleaned;
-    cleaned.reserve(std::min<size_t>(content.size(), maxLength * 2));
-    bool lastWasSpace = false;
-    for (char ch : content) {
-        unsigned char c = static_cast<unsigned char>(ch);
-        if (c == '\n' || c == '\r' || c == '\t' || std::isspace(c)) {
-            if (!lastWasSpace) {
-                cleaned.push_back(' ');
-                lastWasSpace = true;
-            }
-        } else if (std::isprint(c)) {
-            cleaned.push_back(static_cast<char>(c));
-            lastWasSpace = false;
-        }
-        if (cleaned.size() > maxLength * 2)
-            break; // safety bound
-    }
-
-    if (cleaned.size() <= maxLength)
-        return cleaned;
-
-    // Truncate with optional word boundary preservation
-    size_t cut = maxLength;
-    if (preserveWordBoundary) {
-        // Try to find the last space within the last 30% of the window
-        size_t windowStart = static_cast<size_t>(static_cast<double>(maxLength) * 0.7);
-        size_t pos = cleaned.rfind(' ', maxLength);
-        if (pos != std::string::npos && pos >= windowStart) {
-            cut = pos;
-        }
-    }
-    std::string out = cleaned.substr(0, cut);
-    // Trim trailing spaces
-    while (!out.empty() && std::isspace(static_cast<unsigned char>(out.back())))
-        out.pop_back();
-    out.append("...");
-    return out;
+    return createSnippetView(content, maxLength, preserveWordBoundary);
 }
 
 QuerySnippetResult createQuerySnippet(const std::string& content, const std::string& query,
@@ -334,51 +366,71 @@ QuerySnippetResult createQuerySnippet(const std::string& content, const std::str
     }
     const auto terms = querySnippetTerms(query);
     if (terms.empty()) {
-        return {.text = createSnippet(content, maxLength, preserveWordBoundary)};
+        return {.text = createSnippetView(content, maxLength, preserveWordBoundary)};
     }
 
     constexpr std::size_t kMaxScanBytes = 128ULL * 1024;
     constexpr std::size_t kMaxOccurrencesPerTerm = 32;
     const auto scanBytes = std::min(content.size(), kMaxScanBytes);
-    const auto lowerContent = lowerAsciiPrefix(content, scanBytes);
+    const std::string_view scanView(content.data(), scanBytes);
     const auto scaledCoverage = maxLength >= kMaxScanBytes / 3 ? kMaxScanBytes : maxLength * 3;
     const auto coverageWindow = std::max<std::size_t>(256, scaledCoverage);
 
     std::optional<std::size_t> bestPosition;
     std::size_t bestCoverage = 0;
     std::size_t bestMatchedChars = 0;
-    for (const auto& anchorTerm : terms) {
-        std::size_t offset = 0;
-        for (std::size_t occurrence = 0; occurrence < kMaxOccurrencesPerTerm; ++occurrence) {
-            const auto position = lowerContent.find(anchorTerm, offset);
-            if (position == std::string::npos) {
+
+    if (terms.size() == 1) {
+        if (const auto position = findAsciiCaseInsensitive(scanView, terms.front(), 0);
+            position != std::string_view::npos) {
+            bestPosition = position;
+            bestCoverage = 1;
+        }
+    } else {
+        for (const auto& anchorTerm : terms) {
+            std::size_t offset = 0;
+            for (std::size_t occurrence = 0; occurrence < kMaxOccurrencesPerTerm; ++occurrence) {
+                const auto position = findAsciiCaseInsensitive(scanView, anchorTerm, offset);
+                if (position == std::string_view::npos) {
+                    break;
+                }
+                const auto windowStart =
+                    position > coverageWindow / 4 ? position - coverageWindow / 4 : 0;
+                const auto windowEnd = std::min(scanBytes, windowStart + coverageWindow);
+                std::size_t coverage = 0;
+                std::size_t matchedChars = 0;
+                std::size_t firstMatch = windowEnd;
+                for (const auto& term : terms) {
+                    // Match any occurrence starting in [windowStart, windowEnd) without scanning
+                    // past windowEnd.
+                    const auto termWindowEnd = std::min(scanBytes, windowEnd + term.size() - 1);
+                    const std::string_view termWindow =
+                        scanView.substr(windowStart, termWindowEnd - windowStart);
+                    const auto relMatch = findAsciiCaseInsensitive(termWindow, term, 0);
+                    if (relMatch != std::string_view::npos) {
+                        ++coverage;
+                        matchedChars += term.size();
+                        firstMatch = std::min(firstMatch, windowStart + relMatch);
+                    }
+                }
+                if (!bestPosition.has_value() || coverage > bestCoverage ||
+                    (coverage == bestCoverage && matchedChars > bestMatchedChars)) {
+                    bestPosition = firstMatch;
+                    bestCoverage = coverage;
+                    bestMatchedChars = matchedChars;
+                    if (bestCoverage == terms.size()) {
+                        break;
+                    }
+                }
+                offset = position + 1;
+            }
+            if (bestCoverage == terms.size()) {
                 break;
             }
-            const auto windowStart =
-                position > coverageWindow / 4 ? position - coverageWindow / 4 : 0;
-            const auto windowEnd = std::min(scanBytes, windowStart + coverageWindow);
-            std::size_t coverage = 0;
-            std::size_t matchedChars = 0;
-            std::size_t firstMatch = windowEnd;
-            for (const auto& term : terms) {
-                const auto match = lowerContent.find(term, windowStart);
-                if (match != std::string::npos && match < windowEnd) {
-                    ++coverage;
-                    matchedChars += term.size();
-                    firstMatch = std::min(firstMatch, match);
-                }
-            }
-            if (!bestPosition.has_value() || coverage > bestCoverage ||
-                (coverage == bestCoverage && matchedChars > bestMatchedChars)) {
-                bestPosition = firstMatch;
-                bestCoverage = coverage;
-                bestMatchedChars = matchedChars;
-            }
-            offset = position + 1;
         }
     }
     if (!bestPosition.has_value()) {
-        return {.text = createSnippet(content, maxLength, preserveWordBoundary)};
+        return {.text = createSnippetView(content, maxLength, preserveWordBoundary)};
     }
 
     auto snippetStart = *bestPosition > maxLength / 4 ? *bestPosition - maxLength / 4 : 0;
@@ -388,8 +440,8 @@ QuerySnippetResult createQuerySnippet(const std::string& content, const std::str
     }
     const auto scaledSlice = maxLength >= kMaxScanBytes / 2 ? kMaxScanBytes : maxLength * 2;
     const auto sliceLength = std::min(content.size() - snippetStart, scaledSlice);
-    auto snippet =
-        createSnippet(content.substr(snippetStart, sliceLength), maxLength, preserveWordBoundary);
+    auto snippet = createSnippetView(std::string_view(content).substr(snippetStart, sliceLength),
+                                     maxLength, preserveWordBoundary);
     if (snippetStart != 0 && !snippet.empty()) {
         snippet.insert(0, "... ");
     }

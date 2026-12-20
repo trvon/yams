@@ -5,14 +5,8 @@
 #include <yams/storage/reference_db.h>
 #include <yams/storage/storage_engine.h>
 
-#include <spdlog/spdlog.h>
-#if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
-#include <format>
-namespace yamsfmt = std;
-#else
 #include <spdlog/fmt/fmt.h>
-namespace yamsfmt = fmt;
-#endif
+#include <spdlog/spdlog.h>
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -177,6 +171,10 @@ struct ReferenceCounter::Impl {
     static constexpr auto INSERT_TRANSACTION_STMT = "insert_transaction";
     static constexpr auto UPDATE_TRANSACTION_STMT = "update_transaction";
     static constexpr auto INSERT_OP_STMT = "insert_op";
+    static constexpr auto INCREMENT_MANIFEST_STMT = "increment_manifest";
+    static constexpr auto DECREMENT_MANIFEST_STMT = "decrement_manifest";
+    static constexpr auto PRUNE_MANIFEST_STMT = "prune_manifest";
+    static constexpr auto GET_MANIFEST_REF_COUNT_STMT = "get_manifest_ref_count";
 
     explicit Impl(Config cfg) : config(std::move(cfg)) {}
 };
@@ -306,6 +304,15 @@ constexpr auto kInlineReferenceSchemaSql = R"(
         CHECK (ref_count >= 0),
         CHECK (block_size > 0),
         CHECK (uncompressed_size IS NULL OR uncompressed_size >= block_size)
+    );
+
+    -- Separate manifest reference counts (independent of shared chunk ref counts)
+    CREATE TABLE IF NOT EXISTS manifest_references (
+        manifest_hash TEXT PRIMARY KEY,
+        ref_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        last_accessed INTEGER NOT NULL,
+        CHECK (ref_count >= 0)
     );
 
     -- Transaction log for crash recovery and atomicity
@@ -478,6 +485,14 @@ constexpr auto kInlineReferenceSchemaSql = R"(
 constexpr auto kReferenceSchemaBootstrapSql = R"(
     CREATE INDEX IF NOT EXISTS idx_unref_order ON block_references(ref_count, last_accessed);
 
+    CREATE TABLE IF NOT EXISTS manifest_references (
+        manifest_hash TEXT PRIMARY KEY,
+        ref_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        last_accessed INTEGER NOT NULL,
+        CHECK (ref_count >= 0)
+    );
+
     -- Ensure total_uncompressed_bytes stat exists (for schema upgrades)
     INSERT OR IGNORE INTO ref_statistics (stat_name, stat_value, updated_at)
     VALUES ('total_uncompressed_bytes', 0, strftime('%s', 'now'));
@@ -553,10 +568,10 @@ void configureReferenceDatabase(Database& db, const ReferenceCounter::Config& co
         db.execute("PRAGMA journal_mode = WAL");
     }
 
-    db.execute(yamsfmt::format("PRAGMA cache_size = {}",
-                               config.cacheSize)); // nosemgrep: yams.cpp.dynamic-sql-execute
-    db.execute(yamsfmt::format("PRAGMA busy_timeout = {}",
-                               config.busyTimeout)); // nosemgrep: yams.cpp.dynamic-sql-execute
+    db.execute(fmt::format("PRAGMA cache_size = {}",
+                           config.cacheSize)); // nosemgrep: yams.cpp.dynamic-sql-execute
+    db.execute(fmt::format("PRAGMA busy_timeout = {}",
+                           config.busyTimeout)); // nosemgrep: yams.cpp.dynamic-sql-execute
     db.execute("PRAGMA synchronous = FULL");
     db.execute("PRAGMA temp_store = MEMORY");
 }
@@ -629,6 +644,29 @@ std::unique_ptr<StatementCache> createReferenceStatementCache(Database& db) {
             updated_at = strftime('%s', 'now')
         WHERE stat_name = ?
     )");
+
+    stmtCache->get("increment_manifest", R"(
+        INSERT INTO manifest_references (manifest_hash, ref_count, created_at, last_accessed)
+        VALUES (?, 1, strftime('%s', 'now'), strftime('%s', 'now'))
+        ON CONFLICT(manifest_hash) DO UPDATE SET
+            ref_count = ref_count + 1,
+            last_accessed = strftime('%s', 'now')
+    )");
+
+    stmtCache->get("decrement_manifest", R"(
+        UPDATE manifest_references
+        SET ref_count = ref_count - 1,
+            last_accessed = strftime('%s', 'now')
+        WHERE manifest_hash = ? AND ref_count > 0
+    )");
+
+    stmtCache->get("prune_manifest", R"(
+        DELETE FROM manifest_references
+        WHERE manifest_hash = ? AND ref_count = 0
+    )");
+
+    stmtCache->get("get_manifest_ref_count",
+                   "SELECT ref_count FROM manifest_references WHERE manifest_hash = ?");
 
     return stmtCache;
 }
@@ -741,8 +779,14 @@ Result<void> ReferenceCounter::increment(std::string_view blockHash, size_t comp
     if (uncompressedSize < compressedSize) {
         return Error{ErrorCode::InvalidArgument, "Uncompressed size must be >= compressed size"};
     }
+    if (!pImpl) {
+        return Result<void>(ErrorCode::NotInitialized);
+    }
     try {
         std::unique_lock lock(pImpl->dbMutex);
+        if (!pImpl->db || !pImpl->stmtCache) {
+            return Result<void>(ErrorCode::DatabaseError);
+        }
 
         auto stmt = pImpl->stmtCache->get(Impl::INCREMENT_STMT, "");
         stmt.bind(1, blockHash);
@@ -759,8 +803,14 @@ Result<void> ReferenceCounter::increment(std::string_view blockHash, size_t comp
 
 // Single decrement operation
 Result<void> ReferenceCounter::decrement(std::string_view blockHash) {
+    if (!pImpl) {
+        return Result<void>(ErrorCode::NotInitialized);
+    }
     try {
         std::unique_lock lock(pImpl->dbMutex);
+        if (!pImpl->db || !pImpl->stmtCache) {
+            return Result<void>(ErrorCode::DatabaseError);
+        }
 
         auto stmt = pImpl->stmtCache->get(Impl::DECREMENT_STMT, "");
         stmt.bind(1, blockHash);
@@ -782,9 +832,15 @@ Result<void> ReferenceCounter::decrement(std::string_view blockHash) {
 
 // Get reference count
 Result<uint64_t> ReferenceCounter::getRefCount(std::string_view blockHash) const {
+    if (!pImpl) {
+        return Result<uint64_t>(ErrorCode::NotInitialized);
+    }
     try {
         // Serialize access to the SQLite handle; shared access can race on Windows builds
         std::unique_lock lock(pImpl->dbMutex);
+        if (!pImpl->db || !pImpl->stmtCache) {
+            return Result<uint64_t>(ErrorCode::DatabaseError);
+        }
 
         auto stmt = pImpl->stmtCache->get(Impl::GET_REF_COUNT_STMT, "");
         stmt.bind(1, blockHash);
@@ -809,41 +865,121 @@ Result<bool> ReferenceCounter::hasReferences(std::string_view blockHash) const {
     return result.value() > 0;
 }
 
+Result<std::optional<uint64_t>>
+ReferenceCounter::getManifestRefCount(std::string_view manifestHash) const {
+    if (!pImpl) {
+        return Result<std::optional<uint64_t>>(ErrorCode::NotInitialized);
+    }
+    try {
+        std::unique_lock lock(pImpl->dbMutex);
+        if (!pImpl->db || !pImpl->stmtCache) {
+            return Result<std::optional<uint64_t>>(ErrorCode::DatabaseError);
+        }
+
+        auto stmt = pImpl->stmtCache->get(Impl::GET_MANIFEST_REF_COUNT_STMT, "");
+        stmt.bind(1, manifestHash);
+
+        if (stmt.step()) {
+            return std::optional<uint64_t>{static_cast<uint64_t>(stmt.getInt64(0))};
+        }
+
+        return std::optional<uint64_t>{std::nullopt};
+    } catch (const std::exception& e) {
+        spdlog::error("Failed to get manifest reference count for {}: {}", manifestHash, e.what());
+        return Result<std::optional<uint64_t>>(ErrorCode::DatabaseError);
+    }
+}
+
+Result<void> ReferenceCounter::deleteManifestRef(std::string_view manifestHash) {
+    if (!pImpl) {
+        return Result<void>(ErrorCode::NotInitialized);
+    }
+    try {
+        std::unique_lock lock(pImpl->dbMutex);
+        if (!pImpl->db || !pImpl->stmtCache) {
+            return Result<void>(ErrorCode::DatabaseError);
+        }
+
+        auto stmt = pImpl->stmtCache->get(Impl::PRUNE_MANIFEST_STMT, "");
+        stmt.bind(1, manifestHash);
+        stmt.execute();
+        return {};
+    } catch (const std::exception& e) {
+        spdlog::error("Failed to delete manifest reference row for {}: {}", manifestHash, e.what());
+        return Result<void>(ErrorCode::DatabaseError);
+    }
+}
+
 Result<bool>
 ReferenceCounter::collectIfUnreferenced(std::string_view blockHash,
                                         const std::function<Result<void>()>& removeBlock) {
+    if (!pImpl) {
+        return Result<bool>(ErrorCode::NotInitialized);
+    }
     try {
         std::unique_lock lock(pImpl->dbMutex);
-
-        auto stmt = pImpl->stmtCache->get(Impl::GET_REF_COUNT_STMT, "");
-        stmt.bind(1, blockHash);
-        if (!stmt.step()) {
-            return false;
-        }
-        const auto refCount = stmt.getInt64(0);
-        stmt.reset();
-        if (refCount > 0) {
-            return false;
+        if (!pImpl->db || !pImpl->stmtCache) {
+            return Result<bool>(ErrorCode::DatabaseError);
         }
 
-        auto removeRes = removeBlock();
-        if (!removeRes) {
-            if (removeRes.error().code == ErrorCode::ChunkNotFound) {
-                // File already absent on disk; still prune the zero-ref row to prevent GC
-                // starvation, while returning the missing-block error to the caller.
-                auto pruneStmt = pImpl->stmtCache->get(Impl::PRUNE_REF_STMT, "");
-                pruneStmt.bind(1, blockHash);
-                pruneStmt.execute();
-                pImpl->statsCache.reset();
+        // Acquire SQLite RESERVED write lock before checking ref_count so a concurrent process
+        // cannot increment 0 -> 1 between the check and removeBlock().
+        pImpl->db->execute("BEGIN IMMEDIATE");
+        bool txOpen = true;
+        auto rollbackIfOpen = [&]() noexcept {
+            if (txOpen) {
+                txOpen = false;
+                try {
+                    pImpl->db->rollback();
+                } catch (...) {
+                    // Best-effort rollback on error path.
+                }
             }
-            return Result<bool>(removeRes.error());
-        }
+        };
 
-        auto pruneStmt = pImpl->stmtCache->get(Impl::PRUNE_REF_STMT, "");
-        pruneStmt.bind(1, blockHash);
-        pruneStmt.execute();
-        pImpl->statsCache.reset();
-        return true;
+        try {
+            auto stmt = pImpl->stmtCache->get(Impl::GET_REF_COUNT_STMT, "");
+            stmt.bind(1, blockHash);
+            if (!stmt.step()) {
+                stmt.reset();
+                rollbackIfOpen();
+                return false;
+            }
+            const auto refCount = stmt.getInt64(0);
+            stmt.reset();
+            if (refCount > 0) {
+                rollbackIfOpen();
+                return false;
+            }
+
+            auto removeRes = removeBlock();
+            if (!removeRes) {
+                if (removeRes.error().code == ErrorCode::ChunkNotFound) {
+                    // File already absent on disk; still prune the zero-ref row to prevent GC
+                    // starvation, while returning the missing-block error to the caller.
+                    auto pruneStmt = pImpl->stmtCache->get(Impl::PRUNE_REF_STMT, "");
+                    pruneStmt.bind(1, blockHash);
+                    pruneStmt.execute();
+                    pImpl->db->commit();
+                    txOpen = false;
+                    pImpl->statsCache.reset();
+                } else {
+                    rollbackIfOpen();
+                }
+                return Result<bool>(removeRes.error());
+            }
+
+            auto pruneStmt = pImpl->stmtCache->get(Impl::PRUNE_REF_STMT, "");
+            pruneStmt.bind(1, blockHash);
+            pruneStmt.execute();
+            pImpl->db->commit();
+            txOpen = false;
+            pImpl->statsCache.reset();
+            return true;
+        } catch (...) {
+            rollbackIfOpen();
+            throw;
+        }
     } catch (const std::exception& e) {
         spdlog::error("Failed to collect unreferenced block {}: {}", blockHash, e.what());
         return Result<bool>(ErrorCode::DatabaseError);
@@ -956,12 +1092,18 @@ Result<RefCountStats> ReferenceCounter::getStats() const {
 // Get unreferenced blocks
 Result<std::vector<std::string>>
 ReferenceCounter::getUnreferencedBlocks(size_t limit, std::chrono::seconds minAge) const {
+    if (!pImpl) {
+        return Result<std::vector<std::string>>(ErrorCode::NotInitialized);
+    }
     try {
         // Serialize access to the single SQLite handle
         std::unique_lock lock(pImpl->dbMutex);
+        if (!pImpl->db || !pImpl->stmtCache) {
+            return Result<std::vector<std::string>>(ErrorCode::DatabaseError);
+        }
 
         std::vector<std::string> blocks;
-        blocks.reserve(limit);
+        blocks.reserve(std::min<size_t>(limit, 4096));
 
         // Get a fresh statement (cache now returns by value)
         auto stmt = pImpl->stmtCache->get(Impl::GET_UNREFERENCED_STMT, "");
@@ -1011,7 +1153,7 @@ ReferenceCounter::Transaction::Transaction(ReferenceCounter* counter, int64_t id
         spdlog::debug("Started reference counting transaction {}", transactionId_);
     } catch (const std::exception& e) {
         active_ = false;
-        throw std::runtime_error(yamsfmt::format("Failed to start transaction: {}", e.what()));
+        throw std::runtime_error(fmt::format("Failed to start transaction: {}", e.what()));
     }
 }
 
@@ -1109,6 +1251,32 @@ void ReferenceCounter::Transaction::pruneReference(std::string_view blockHash) {
     prunedHashes_.emplace_back(blockHash);
 }
 
+void ReferenceCounter::Transaction::incrementManifest(std::string_view manifestHash) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    YAMS_DCHECK(active_, "Transaction must be active for incrementManifest");
+    if (!active_) {
+        throw std::runtime_error("Transaction is not active");
+    }
+    operations_.push_back({.type = Operation::Type::IncrementManifest,
+                           .blockHash = std::string(manifestHash),
+                           .compressedSize = 0,
+                           .uncompressedSize = 0,
+                           .delta = 1});
+}
+
+void ReferenceCounter::Transaction::decrementManifest(std::string_view manifestHash) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    YAMS_DCHECK(active_, "Transaction must be active for decrementManifest");
+    if (!active_) {
+        throw std::runtime_error("Transaction is not active");
+    }
+    operations_.push_back({.type = Operation::Type::DecrementManifest,
+                           .blockHash = std::string(manifestHash),
+                           .compressedSize = 0,
+                           .uncompressedSize = 0,
+                           .delta = -1});
+}
+
 // Commit transaction
 Result<void> ReferenceCounter::Transaction::commit() {
     std::lock_guard<std::mutex> stateLock(stateMutex_);
@@ -1116,10 +1284,20 @@ Result<void> ReferenceCounter::Transaction::commit() {
         return Result<void>(ErrorCode::TransactionFailed);
     }
 
+    if (!counter_ || !counter_->pImpl) {
+        active_ = false;
+        return Result<void>(ErrorCode::TransactionFailed);
+    }
+
     try {
         const auto dbMutexWaitStart = std::chrono::steady_clock::now();
         std::unique_lock lock(counter_->pImpl->dbMutex);
         recordRefCounterCommitPhase("db_mutex_wait", dbMutexWaitStart);
+
+        if (!counter_->pImpl->db || !counter_->pImpl->stmtCache) {
+            active_ = false;
+            return Result<void>(ErrorCode::TransactionFailed);
+        }
 
         if (counter_->pImpl->dbGeneration_.load(std::memory_order_acquire) != dbGeneration_) {
             active_ = false;
@@ -1137,18 +1315,47 @@ Result<void> ReferenceCounter::Transaction::commit() {
             // Apply all queued operations atomically
             const auto applyOpsStart = std::chrono::steady_clock::now();
             for (const auto& op : operations_) {
-                if (op.type == Operation::Type::Increment) {
-                    auto stmt =
-                        counter_->pImpl->stmtCache->get(ReferenceCounter::Impl::INCREMENT_STMT, "");
-                    stmt.bind(1, op.blockHash);
-                    stmt.bind(2, static_cast<int64_t>(op.compressedSize));
-                    stmt.bind(3, static_cast<int64_t>(op.uncompressedSize));
-                    stmt.execute();
-                } else {
-                    auto stmt =
-                        counter_->pImpl->stmtCache->get(ReferenceCounter::Impl::DECREMENT_STMT, "");
-                    stmt.bind(1, op.blockHash);
-                    stmt.execute();
+                switch (op.type) {
+                    case Operation::Type::Increment: {
+                        if (op.compressedSize == 0) {
+                            throw std::invalid_argument("Compressed block size must be positive");
+                        }
+                        if (op.uncompressedSize < op.compressedSize) {
+                            throw std::invalid_argument(
+                                "Uncompressed size must be >= compressed size");
+                        }
+                        auto stmt = counter_->pImpl->stmtCache->get(
+                            ReferenceCounter::Impl::INCREMENT_STMT, "");
+                        stmt.bind(1, op.blockHash);
+                        stmt.bind(2, static_cast<int64_t>(op.compressedSize));
+                        stmt.bind(3, static_cast<int64_t>(op.uncompressedSize));
+                        stmt.execute();
+                        break;
+                    }
+                    case Operation::Type::Decrement: {
+                        auto stmt = counter_->pImpl->stmtCache->get(
+                            ReferenceCounter::Impl::DECREMENT_STMT, "");
+                        stmt.bind(1, op.blockHash);
+                        stmt.execute();
+                        break;
+                    }
+                    case Operation::Type::IncrementManifest: {
+                        auto stmt = counter_->pImpl->stmtCache->get(
+                            ReferenceCounter::Impl::INCREMENT_MANIFEST_STMT, "");
+                        stmt.bind(1, op.blockHash);
+                        stmt.execute();
+                        break;
+                    }
+                    case Operation::Type::DecrementManifest: {
+                        // Leave ref_count = 0 durably in manifest_references until physical
+                        // manifest removal succeeds and calls deleteManifestRef(), so a retry
+                        // after failed physical cleanup skips committed chunk decrements.
+                        auto stmt = counter_->pImpl->stmtCache->get(
+                            ReferenceCounter::Impl::DECREMENT_MANIFEST_STMT, "");
+                        stmt.bind(1, op.blockHash);
+                        stmt.execute();
+                        break;
+                    }
                 }
             }
             recordRefCounterCommitPhase("apply_ops", applyOpsStart);
@@ -1167,12 +1374,16 @@ Result<void> ReferenceCounter::Transaction::commit() {
             recordRefCounterCommitPhase("prune_refs", pruneRefsStart);
 
             if (auditEnabled) {
-                // Record all operations in audit log during commit
+                // Record block operations in audit log during commit
                 const auto auditRowsStart = std::chrono::steady_clock::now();
                 if (!operations_.empty()) {
                     auto stmt =
                         counter_->pImpl->stmtCache->get(ReferenceCounter::Impl::INSERT_OP_STMT, "");
                     for (const auto& op : operations_) {
+                        if (op.type != Operation::Type::Increment &&
+                            op.type != Operation::Type::Decrement) {
+                            continue;
+                        }
                         stmt.reset();
                         stmt.bind(1, transactionId_);
                         stmt.bind(2, op.blockHash);
@@ -1337,6 +1548,8 @@ ReferenceCounter::commitTransactionBatches(std::span<const RefTransactionBatch> 
             auto incrementStmt = pImpl->stmtCache->get(Impl::INCREMENT_STMT, "");
             auto decrementStmt = pImpl->stmtCache->get(Impl::DECREMENT_STMT, "");
             auto pruneStmt = pImpl->stmtCache->get(Impl::PRUNE_REF_STMT, "");
+            auto incrementManifestStmt = pImpl->stmtCache->get(Impl::INCREMENT_MANIFEST_STMT, "");
+            auto decrementManifestStmt = pImpl->stmtCache->get(Impl::DECREMENT_MANIFEST_STMT, "");
             auto updateStatsStmt = pImpl->stmtCache->get(Impl::UPDATE_STATS_STMT, "");
 
             for (const auto& batch : batches) {
@@ -1367,6 +1580,16 @@ ReferenceCounter::commitTransactionBatches(std::span<const RefTransactionBatch> 
                             pruneStmt.bind(1, op.blockHash);
                             pruneStmt.execute();
                             break;
+                        case RefDelta::Type::IncrementManifest:
+                            incrementManifestStmt.reset();
+                            incrementManifestStmt.bind(1, op.blockHash);
+                            incrementManifestStmt.execute();
+                            break;
+                        case RefDelta::Type::DecrementManifest:
+                            decrementManifestStmt.reset();
+                            decrementManifestStmt.bind(1, op.blockHash);
+                            decrementManifestStmt.execute();
+                            break;
                     }
                     detail::recordRefCounterWriterValue("committed_ops", 1);
                 }
@@ -1376,9 +1599,10 @@ ReferenceCounter::commitTransactionBatches(std::span<const RefTransactionBatch> 
                     const auto auditRowsStart = std::chrono::steady_clock::now();
                     for (const auto& op : batch.operations) {
                         // ref_transaction_ops enforces CHECK (operation IN ('INCREMENT',
-                        // 'DECREMENT')). Match Transaction::commit() by omitting Prune from the
-                        // audit table.
-                        if (op.type == RefDelta::Type::Prune) {
+                        // 'DECREMENT')). Match Transaction::commit() by recording only block
+                        // increments and decrements.
+                        if (op.type != RefDelta::Type::Increment &&
+                            op.type != RefDelta::Type::Decrement) {
                             continue;
                         }
                         insertOpStmt->reset();
@@ -1396,6 +1620,8 @@ ReferenceCounter::commitTransactionBatches(std::span<const RefTransactionBatch> 
                                 insertOpStmt->bind(5, static_cast<int64_t>(op.compressedSize));
                                 break;
                             case RefDelta::Type::Prune:
+                            case RefDelta::Type::IncrementManifest:
+                            case RefDelta::Type::DecrementManifest:
                                 break;
                         }
                         insertOpStmt->execute();
@@ -1435,8 +1661,14 @@ ReferenceCounter::commitTransactionBatches(std::span<const RefTransactionBatch> 
 
 // Maintenance operations
 Result<void> ReferenceCounter::vacuum() {
+    if (!pImpl) {
+        return Result<void>(ErrorCode::NotInitialized);
+    }
     try {
         std::unique_lock lock(pImpl->dbMutex);
+        if (!pImpl->db) {
+            return Result<void>(ErrorCode::DatabaseError);
+        }
         pImpl->db->vacuum();
         spdlog::debug("Database vacuum completed");
         return {};
@@ -1447,8 +1679,14 @@ Result<void> ReferenceCounter::vacuum() {
 }
 
 Result<void> ReferenceCounter::checkpoint() {
+    if (!pImpl) {
+        return Result<void>(ErrorCode::NotInitialized);
+    }
     try {
         std::unique_lock lock(pImpl->dbMutex);
+        if (!pImpl->db) {
+            return Result<void>(ErrorCode::DatabaseError);
+        }
         pImpl->db->checkpoint();
         spdlog::debug("WAL checkpoint completed");
         return {};
@@ -1470,8 +1708,14 @@ bool ReferenceCounter::releaseIdleMemory() {
 }
 
 Result<void> ReferenceCounter::analyze() {
+    if (!pImpl) {
+        return Result<void>(ErrorCode::NotInitialized);
+    }
     try {
         std::unique_lock lock(pImpl->dbMutex);
+        if (!pImpl->db) {
+            return Result<void>(ErrorCode::DatabaseError);
+        }
         pImpl->db->analyze();
         spdlog::debug("Database analysis completed");
         return {};
@@ -1617,9 +1861,15 @@ Result<uint64_t> ReferenceCounter::pruneAuditHistory() {
 
 // Backup and restore
 Result<void> ReferenceCounter::backup(const std::filesystem::path& destPath) {
+    if (!pImpl) {
+        return Result<void>(ErrorCode::NotInitialized);
+    }
     try {
         // Integrity check must be exclusive on this connection
         std::unique_lock lock(pImpl->dbMutex);
+        if (!pImpl->db) {
+            return Result<void>(ErrorCode::DatabaseError);
+        }
         pImpl->db->backup(destPath);
         spdlog::debug("Database backed up to {}", destPath.string());
         return {};
@@ -1630,13 +1880,59 @@ Result<void> ReferenceCounter::backup(const std::filesystem::path& destPath) {
 }
 
 Result<void> ReferenceCounter::restore(const std::filesystem::path& srcPath) {
+    if (!pImpl) {
+        return Result<void>(ErrorCode::NotInitialized);
+    }
     try {
         std::unique_lock lock(pImpl->dbMutex);
 
-        // Invalidate before close/copy, including the copy_file failure path.
+        // Validate source backup BEFORE closing live DB or touching sidecars.
+        std::error_code srcEc;
+        if (!std::filesystem::exists(srcPath, srcEc) || srcEc ||
+            !std::filesystem::is_regular_file(srcPath, srcEc) || srcEc) {
+            return Error{ErrorCode::DatabaseError,
+                         "Restore source does not exist or is not a regular file: " +
+                             srcPath.string()};
+        }
+
+        // Stage backup into a unique sibling temp file and fsync it before swapping.
+        auto stagedPath = pImpl->config.databasePath;
+        stagedPath += ".restore.tmp." + yams::common::detail::randomTempSuffixHex();
+        std::error_code copyEc;
+        std::filesystem::copy_file(srcPath, stagedPath,
+                                   std::filesystem::copy_options::overwrite_existing, copyEc);
+        if (copyEc) {
+            std::error_code rmEc;
+            std::filesystem::remove(stagedPath, rmEc);
+            return Error{ErrorCode::IOError, "Failed to stage restore backup: " + copyEc.message()};
+        }
+        if (!yams::common::fsyncFile(stagedPath)) {
+            std::error_code rmEc;
+            std::filesystem::remove(stagedPath, rmEc);
+            return Error{ErrorCode::IOError, "Failed to fsync staged restore backup"};
+        }
+
+        // Validate the staged SQLite image before discarding the live database and sidecars.
+        try {
+            Database probeDb(stagedPath);
+            if (!probeDb.checkIntegrity()) {
+                std::error_code rmEc;
+                std::filesystem::remove(stagedPath, rmEc);
+                return Error{ErrorCode::InvalidData,
+                             "Staged restore backup failed SQLite integrity check"};
+            }
+        } catch (const std::exception& e) {
+            std::error_code rmEc;
+            std::filesystem::remove(stagedPath, rmEc);
+            return Error{ErrorCode::InvalidData,
+                         std::string("Staged restore backup is not a valid SQLite database: ") +
+                             e.what()};
+        }
+
+        // Invalidate and close live database only after the staged replacement is durable and
+        // valid.
         pImpl->dbGeneration_.fetch_add(1, std::memory_order_release);
         pImpl->statsCache.reset();
-        // Close current database
         pImpl->stmtCache.reset();
         pImpl->db.reset();
 
@@ -1646,12 +1942,30 @@ Result<void> ReferenceCounter::restore(const std::filesystem::path& srcPath) {
         walPath += "-wal";
         auto shmPath = pImpl->config.databasePath;
         shmPath += "-shm";
-        std::filesystem::remove(walPath, rmEc);
-        std::filesystem::remove(shmPath, rmEc);
+        for (const auto& sidecar : {walPath, shmPath}) {
+            std::error_code scRmEc;
+            std::filesystem::remove(sidecar, scRmEc);
+            std::error_code scExistsEc;
+            const bool stillExists = std::filesystem::exists(sidecar, scExistsEc);
+            if (scRmEc && (scExistsEc || stillExists)) {
+                std::filesystem::remove(stagedPath, rmEc);
+                return Error{ErrorCode::IOError, "Failed to remove stale database sidecar " +
+                                                     sidecar.string() + ": " + scRmEc.message()};
+            }
+        }
 
-        // Copy backup to database path
-        std::filesystem::copy_file(srcPath, pImpl->config.databasePath,
-                                   std::filesystem::copy_options::overwrite_existing);
+        // Atomically swap staged backup into place (Windows-safe replacement).
+        if (auto swapRes = yams::common::atomicReplaceFile(stagedPath, pImpl->config.databasePath);
+            !swapRes) {
+            std::filesystem::remove(stagedPath, rmEc);
+            return Error{ErrorCode::IOError, "Failed to replace database with staged backup: " +
+                                                 swapRes.error().message};
+        }
+
+        if (!yams::common::fsyncDirectory(pImpl->config.databasePath.parent_path())) {
+            spdlog::warn("Directory fsync failed after reference database restore at {}",
+                         pImpl->config.databasePath.parent_path().string());
+        }
 
         // Re-initialize
         return initializeDatabase();
@@ -1663,9 +1977,15 @@ Result<void> ReferenceCounter::restore(const std::filesystem::path& srcPath) {
 
 // Verify integrity
 Result<bool> ReferenceCounter::verifyIntegrity() const {
+    if (!pImpl) {
+        return Result<bool>(ErrorCode::NotInitialized);
+    }
     try {
         // Exclusive lock: underlying SQLite handle is NOMUTEX
         std::unique_lock lock(pImpl->dbMutex);
+        if (!pImpl->db) {
+            return Result<bool>(ErrorCode::DatabaseError);
+        }
         return pImpl->db->checkIntegrity();
     } catch (const std::exception& e) {
         spdlog::error("Failed to verify database integrity: {}", e.what());
@@ -1675,8 +1995,14 @@ Result<bool> ReferenceCounter::verifyIntegrity() const {
 
 #ifdef YAMS_TESTING
 Result<int> ReferenceCounter::testing_querySynchronousMode() const {
+    if (!pImpl) {
+        return Result<int>(ErrorCode::NotInitialized);
+    }
     try {
         std::unique_lock lock(pImpl->dbMutex);
+        if (!pImpl->db) {
+            return Result<int>(ErrorCode::DatabaseError);
+        }
         auto stmt = pImpl->db->prepare("PRAGMA synchronous");
         if (!stmt.step()) {
             return Result<int>(ErrorCode::DatabaseError);

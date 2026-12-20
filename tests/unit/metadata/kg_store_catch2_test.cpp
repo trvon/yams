@@ -1656,3 +1656,71 @@ TEST_CASE_METHOD(KGStoreFixture, "KG Store prunes only superseded snapshot versi
     REQUIRE(again.has_value());
     CHECK(again.value() == 0);
 }
+
+TEST_CASE("KG Store: getNodesByKeys and getNodesByIds chunk above SQLITE_MAX_VARIABLE_NUMBER",
+          "[unit][metadata][kg][batch-chunk]") {
+    KGStoreFixture fix;
+
+    std::vector<KGNode> seed;
+    for (int i = 0; i < 4; ++i) {
+        seed.push_back(KGNode{.id = 0,
+                              .nodeKey = "doc:chunk_seed_" + std::to_string(i),
+                              .label = std::string("seed_" + std::to_string(i)),
+                              .type = std::string("document")});
+    }
+    auto insertedIdsRes = fix.store_->upsertNodes(seed);
+    REQUIRE(insertedIdsRes.has_value());
+    const auto& insertedIds = insertedIdsRes.value();
+    REQUIRE(insertedIds.size() == 4);
+
+    // Exceed SQLite's default SQLITE_MAX_VARIABLE_NUMBER (32766) with duplicates spanning
+    // across chunk boundaries so both chunking and deduplication are exercised.
+    constexpr std::size_t kTotalQueries = 33'500;
+    std::vector<std::string> keys;
+    keys.reserve(kTotalQueries + 4);
+    keys.push_back("doc:chunk_seed_0");
+    for (std::size_t i = 0; i < kTotalQueries; ++i) {
+        keys.push_back("doc:missing_" + std::to_string(i));
+    }
+    keys.push_back("doc:chunk_seed_1");
+    keys.push_back("doc:chunk_seed_2");
+    keys.push_back("doc:chunk_seed_3");
+    keys.push_back("doc:chunk_seed_0"); // duplicate across chunk boundary
+
+    auto byKeys = fix.store_->getNodesByKeys(keys);
+    INFO("getNodesByKeys error: " << (byKeys ? "" : byKeys.error().message));
+    REQUIRE(byKeys.has_value());
+    REQUIRE(byKeys.value().size() == 4);
+
+    std::unordered_map<std::string, std::int64_t> keyToId;
+    for (const auto& node : byKeys.value()) {
+        CHECK(keyToId.emplace(node.nodeKey, node.id).second);
+    }
+    for (std::size_t i = 0; i < 4; ++i) {
+        CHECK(keyToId.at("doc:chunk_seed_" + std::to_string(i)) == insertedIds[i]);
+    }
+
+    std::vector<std::int64_t> ids;
+    ids.reserve(kTotalQueries + 4);
+    ids.push_back(insertedIds[0]);
+    for (std::size_t i = 0; i < kTotalQueries; ++i) {
+        ids.push_back(1'000'000 + static_cast<std::int64_t>(i));
+    }
+    ids.push_back(insertedIds[1]);
+    ids.push_back(insertedIds[2]);
+    ids.push_back(insertedIds[3]);
+    ids.push_back(insertedIds[0]); // duplicate across chunk boundary
+
+    auto byIds = fix.store_->getNodesByIds(ids);
+    INFO("getNodesByIds error: " << (byIds ? "" : byIds.error().message));
+    REQUIRE(byIds.has_value());
+    REQUIRE(byIds.value().size() == 4);
+
+    std::unordered_set<std::int64_t> returnedIds;
+    for (const auto& node : byIds.value()) {
+        CHECK(returnedIds.insert(node.id).second);
+    }
+    for (auto id : insertedIds) {
+        CHECK(returnedIds.contains(id));
+    }
+}

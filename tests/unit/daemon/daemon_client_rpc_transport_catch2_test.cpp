@@ -229,6 +229,8 @@ TEST_CASE("DaemonClient unary RPC wrappers and templated call<Req> matrix",
         verifyUnaryCallMatrix(GraphExploreRequest{}, GraphExploreResponse{});
         verifyUnaryCallMatrix(KgIngestRequest{}, KgIngestResponse{});
         verifyUnaryCallMatrix(KgRemoveRequest{}, KgRemoveResponse{});
+        verifyUnaryCallMatrix(GraphLinkRequest{}, GraphLinkResponse{});
+        verifyUnaryCallMatrix(GraphUnlinkRequest{}, GraphUnlinkResponse{});
         verifyUnaryCallMatrix(DownloadRequest{}, DownloadResponse{});
         verifyUnaryCallMatrix(DownloadStatusRequest{}, DownloadResponse{});
         verifyUnaryCallMatrix(CancelDownloadJobRequest{}, DownloadResponse{});

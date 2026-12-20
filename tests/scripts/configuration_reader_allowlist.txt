@@ -9,3 +9,4 @@ src/config/config_migration.cpp:writeTomlConfig
 src/config/config_resolver_policies.cpp:parseTomlFloat
 src/config/config_resolver_policies.cpp:parseTomlSize
 src/config/config_resolver_policies.cpp:parseTomlU32
+src/config/schema_profiles.cpp:parseTomlValue

@@ -21,12 +21,14 @@
 #include <vector>
 
 // pi-lens-ignore: fatal error
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 #include <yams/core/types.h>
 #include <yams/crypto/hasher.h>
 #include <yams/memory_sync/key_policy.h>
+#include <yams/memory_sync/memory_sync_limits.h>
 #include <yams/memory_sync/records.h>
+#include <yams/memory_sync/sync_trust.h>
 #include <yams/memory_sync/version_vector.h>
 #include <yams/memory_sync/writer_auth.h>
 #include <yams/storage/storage_backend.h>
@@ -35,13 +37,13 @@ namespace yams::memory_sync {
 
 struct MemorySyncControl {
     std::function<bool()> isCancelled{};
-    std::function<bool()> canAdmitRemoteWork;
+    std::function<bool()> canAdmitRemoteWork{};
     /// The loop is the backend's only writer (direct transport's local op store), so a
     /// complete scan stays valid until the loop itself stores or removes an object.
     bool exclusiveBackend{false};
     /// Cooperative local/background pacing. May wait briefly but must remain cancellable.
     /// Unlike admission rejection it preserves the current bounded sweep's progress.
-    std::function<Result<void>()> cooperate;
+    std::function<Result<void>()> cooperate{};
 };
 
 /// Tombstone collection is disabled unless the deployment supplies its complete,
@@ -52,33 +54,6 @@ struct TombstoneGcPolicy {
     // pi-lens-ignore: no-bit-fields
     std::chrono::milliseconds minRetention{
         std::chrono::milliseconds::max()}; // NOLINT(no-bit-fields)
-};
-
-/// Typed reconciliation/resource limits. These bound work retained or requested by
-/// one loop; callers tune them through MemorySyncConfig rather than environment knobs.
-struct MemorySyncLimits {
-    std::size_t maxIndexObjectsPerSync{512};
-    std::size_t maxEnvelopeBytes{std::size_t{64} * 1024};
-    std::size_t maxValueBytes{std::size_t{16} * 1024 * 1024};
-    std::size_t maxMergedKeys{4096};
-    std::size_t maxCacheBytes{std::size_t{64} * 1024 * 1024};
-    std::size_t maxTrackedIdentities{8192};
-    /// Envelopes whose signature this loop has already checked. The set holds the
-    /// envelope digest, so an entry is roughly 150 bytes at capacity.
-    std::size_t maxVerifiedEnvelopes{65536};
-    /// Maximum legacy index objects inspected while building missing counter entries.
-    std::size_t maxHistoryMigrationObjects{8192};
-    /// Maximum legacy envelope bytes retained while rebuilding one writer's counter index.
-    std::size_t maxHistoryMigrationBytes{std::size_t{64} * 1024 * 1024};
-    /// Aggregate encoded envelope + index-key bytes observed across a complete sweep,
-    /// charged before retaining causal identities (even for misplaced envelopes).
-    /// Together with maxTrackedIdentities (also the candidate-count ceiling), bounds
-    /// decoded scan state in proportion to input. Not an allocator/RSS ceiling.
-    std::size_t maxScanBytes{std::size_t{64} * 1024 * 1024};
-    /// A disk-backed sweep that exhausts maxScanBytes retries with a 4x larger budget, up to
-    /// this ceiling and the free space in its scratch directory, so a store that grows past the
-    /// starting budget still completes. The in-memory sweep keeps maxScanBytes fixed.
-    std::size_t maxScanBytesCeiling{std::size_t{8} * 1024 * 1024 * 1024};
 };
 
 struct MemoryDelta {
@@ -97,6 +72,7 @@ struct DeltaApplyResult {
     std::size_t received{0};
     std::size_t merged{0};
     std::size_t replayed{0};
+    std::size_t readerWritesRejected{0};
     std::map<std::string, std::string> quarantined{};
     VersionVector version;
 };
@@ -195,6 +171,37 @@ public:
                            bool lexicalTestBackend = false);
 #endif
 
+    /// Configure optional runtime-mutable peer trust and local role enforcement.
+    void setRuntimeTrust(std::shared_ptr<RuntimeTrustStore> trustStore,
+                         SyncRole localRole = SyncRole::Writer) noexcept {
+        runtimeTrust_ = std::move(trustStore);
+        localRole_ = localRole;
+        if (runtimeTrustHolder_) {
+            std::lock_guard<std::mutex> lock(runtimeTrustHolder_->mutex);
+            runtimeTrustHolder_->store = runtimeTrust_;
+        }
+    }
+
+    /// Enroll an authenticated peer's Ed25519 public key into the runtime trust store if the
+    /// peer is not already present (preserving any prior Reader restriction or Revocation).
+    Result<void> enrollRuntimePeer(std::string_view nodeId, std::string_view publicKeyPem,
+                                   SyncRole role = SyncRole::Writer) {
+        if (!runtimeTrust_) {
+            runtimeTrust_ = std::make_shared<RuntimeTrustStore>();
+            if (runtimeTrustHolder_) {
+                std::lock_guard<std::mutex> lock(runtimeTrustHolder_->mutex);
+                runtimeTrustHolder_->store = runtimeTrust_;
+            }
+        }
+        const std::string peerId(nodeId);
+        if (runtimeTrust_->getPeer(peerId).has_value()) {
+            return {};
+        }
+        return runtimeTrust_->enrollPeer(peerId, std::string(publicKeyPem), role);
+    }
+
+    [[nodiscard]] SyncRole localRole() const noexcept { return localRole_; }
+
     /// Publish `content` under `logicalKey`. Stores the content-addressed blob and
     /// an index record stamped with this node's version vector and hybrid timestamp.
     Result<void> publish(std::string_view logicalKey, std::span<const std::byte> content);
@@ -250,6 +257,16 @@ public:
     Result<MemoryDeltaBatch> exportLocalDeltasAfter(
         const VersionVector& peerVersion, std::size_t maxDeltas = 128,
         std::uint64_t maxWriterCounter = std::numeric_limits<std::uint64_t>::max());
+
+    /// Export durable operations from all non-quarantined writers (both local and
+    /// third-party origins) whose `(origin, counter)` exceeds `peerVersion[origin]`,
+    /// ordered causally so dependencies precede dependents while preserving each
+    /// original writer's Ed25519 signature without re-signing.
+    /// When `maxWriterCounters` is non-empty, each writer's export is capped at its
+    /// entry in `maxWriterCounters` (writers absent from the map are skipped).
+    Result<MemoryDeltaBatch>
+    exportAllDeltasAfter(const VersionVector& peerVersion, std::size_t maxDeltas = 128,
+                         const std::map<NodeId, std::uint64_t>& maxWriterCounters = {});
 
     /// Export the complete winner set at an exact handshake-frozen frontier. This is used only
     /// for bounded authenticated zero-state bootstrap; normal replication remains writer-local.
@@ -423,6 +440,16 @@ public:
     }
 #endif
 
+    /// Canonical object-store key and envelope serialization helpers shared across
+    /// sync transports to avoid format drift.
+    static std::string blobKey(std::string_view hash);
+    static std::string indexKey(std::string_view logicalKey, std::string_view hash);
+    static std::string logicalKeyFromIndexKey(std::string_view key);
+    static std::string recordHashFromIndexKey(std::string_view key);
+    static std::string hashContent(std::span<const std::byte> content);
+    static std::vector<std::byte> serialize(const MemoryIndexRecord& record);
+    static Result<MemoryIndexRecord> deserialize(std::span<const std::byte> bytes);
+
     Result<std::vector<std::byte>> read(std::string_view logicalKey);
     /// Read the last complete generation on demand without starting a new sweep.
     Result<std::vector<std::byte>> readCommitted(std::string_view logicalKey);
@@ -487,6 +514,14 @@ private:
 
     Result<std::optional<MemoryDelta>> loadLocalDelta(const std::string& key,
                                                       const VersionVector& peerVersion);
+
+    Result<std::optional<MemoryDelta>> loadWriterDelta(const std::string& key,
+                                                       std::string_view expectedOrigin,
+                                                       const VersionVector& peerVersion);
+
+    Result<std::optional<MemoryIndexRecord>> loadWriterRecord(const std::string& key,
+                                                              std::string_view expectedOrigin,
+                                                              const VersionVector& peerVersion);
 
     struct ValidatedDelta {
         // pi-lens-ignore: no-bit-fields
@@ -611,14 +646,6 @@ private:
 
     static std::string acknowledgementKey(std::string_view operationId, std::string_view peerId);
 
-    static std::string blobKey(std::string_view hash);
-
-    static std::string indexKey(std::string_view logicalKey, std::string_view hash);
-
-    static std::string logicalKeyFromIndexKey(std::string_view key);
-
-    static std::string recordHashFromIndexKey(std::string_view key);
-
     std::string historyScopeHash(std::string_view writerId) const;
 
     static std::string paddedCounter(std::uint64_t counter);
@@ -698,12 +725,6 @@ private:
     void removeQuarantinedWinners();
 
     void pruneUnreferencedCachedBlobs();
-
-    static std::string hashContent(std::span<const std::byte> content);
-
-    static std::vector<std::byte> serialize(const MemoryIndexRecord& record);
-
-    static Result<MemoryIndexRecord> deserialize(std::span<const std::byte> bytes);
 
     void quarantine(std::string_view key, std::string_view reason);
 
@@ -927,6 +948,13 @@ private:
     /// Verification attempts, cache hits included. Unconditional so the object layout
     /// stays identical in library and test translation units.
     std::size_t fixedLayoutVerifyAttempts_{0};
+    struct RuntimeTrustHolder {
+        mutable std::mutex mutex;
+        std::shared_ptr<RuntimeTrustStore> store;
+    };
+    std::shared_ptr<RuntimeTrustStore> runtimeTrust_{};
+    std::shared_ptr<RuntimeTrustHolder> runtimeTrustHolder_{std::make_shared<RuntimeTrustHolder>()};
+    SyncRole localRole_{SyncRole::Writer};
 };
 
 #ifdef YAMS_TESTING

@@ -1,5 +1,6 @@
 #include "storage_key.h"
 
+#include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 #include <yams/common/fs_utils.h>
 #include <yams/compat/thread_stop_compat.h>
@@ -9,13 +10,6 @@
 #include <yams/core/atomic_utils.h>
 #include <yams/crypto/hasher.h>
 #include <yams/storage/storage_engine.h>
-#if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
-#include <format>
-namespace yamsfmt = std;
-#else
-#include <spdlog/fmt/fmt.h>
-namespace yamsfmt = fmt;
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -36,6 +30,9 @@ namespace yamsfmt = fmt;
 #include <thread>
 #include <unordered_set>
 #include <yams/compat/unistd.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 #ifdef _WIN32
 #include <windows.h> // CreateFileW / FlushFileBuffers (NOMINMAX/WIN32_LEAN_AND_MEAN set project-wide)
 #endif
@@ -68,57 +65,10 @@ bool writeAllFd(int targetFd, const std::byte* ptr, size_t len) noexcept {
     return true;
 }
 
-bool syncFileDescriptor(int fd) noexcept {
-#if defined(__APPLE__) && defined(F_BARRIERFSYNC)
-    // F_BARRIERFSYNC enforces write-before-rename barrier ordering on APFS without flushing the
-    // entire NVMe drive cache on every single chunk/manifest write. Fall back to F_FULLFSYNC /
-    // fsync on filesystems that do not support barrier sync.
-    if (::fcntl(fd, F_BARRIERFSYNC) == 0) {
-        return true;
-    }
-    return ::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0;
-#elif defined(__APPLE__)
-    return ::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0;
+using yams::common::fsyncDirectory;
+using yams::common::syncFileDescriptor;
 #else
-    return ::fsync(fd) == 0;
-#endif
-}
-
-bool fsyncDirectory(const std::filesystem::path& dir) {
-    const std::filesystem::path targetDir = dir.empty() ? std::filesystem::path(".") : dir;
-    int flags = O_RDONLY;
-#ifdef O_DIRECTORY
-    flags |= O_DIRECTORY;
-#endif
-#ifdef O_CLOEXEC
-    flags |= O_CLOEXEC;
-#endif
-    const int dirFd = ::open(targetDir.c_str(), flags);
-    if (dirFd < 0) {
-        const int err = errno;
-        if (err == EINVAL || err == EROFS || err == ENOSYS || err == EOPNOTSUPP) {
-            return true;
-        }
-        spdlog::warn("Failed to open directory {} for fsync: {}", targetDir.string(),
-                     errnoMessage(err));
-        return false;
-    }
-
-    const int rc = ::fsync(dirFd);
-    const int syncErr = rc == 0 ? 0 : errno;
-    ::close(dirFd);
-
-    if (rc != 0 && syncErr != EINVAL && syncErr != EROFS && syncErr != ENOSYS &&
-        syncErr != EOPNOTSUPP) {
-        spdlog::warn("Directory fsync failed on {}: {}", targetDir.string(), errnoMessage(syncErr));
-        return false;
-    }
-    return true;
-}
-#else
-bool fsyncDirectory(const std::filesystem::path&) {
-    return true;
-}
+using yams::common::fsyncDirectory;
 #endif
 
 Result<std::optional<compression::CompressionHeader>>
@@ -194,19 +144,18 @@ Result<size_t> cleanupStaleTempFiles(const std::filesystem::path& tempDir) {
         return cleanedCount;
     }
 
-    for (const auto& entry : std::filesystem::directory_iterator(tempDir, ec)) {
-        if (ec) {
-            return Error{ErrorCode::IOError, "Failed to iterate temp directory: " +
-                                                 tempDir.string() + ": " + ec.message()};
-        }
-        if (!entry.is_regular_file()) {
+    for (std::filesystem::directory_iterator it(tempDir, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        const auto& entry = *it;
+        std::error_code entryEc;
+        if (!entry.is_regular_file(entryEc) || entryEc) {
             continue;
         }
 
-        const auto lastWrite = entry.last_write_time(ec);
-        if (ec) {
+        const auto lastWrite = entry.last_write_time(entryEc);
+        if (entryEc) {
             return Error{ErrorCode::IOError, "Failed to read temp file timestamp: " +
-                                                 entry.path().string() + ": " + ec.message()};
+                                                 entry.path().string() + ": " + entryEc.message()};
         }
 
         const auto now = std::filesystem::file_time_type::clock::now();
@@ -214,12 +163,16 @@ Result<size_t> cleanupStaleTempFiles(const std::filesystem::path& tempDir) {
             continue;
         }
 
-        std::filesystem::remove(entry.path(), ec);
-        if (ec) {
+        std::filesystem::remove(entry.path(), entryEc);
+        if (entryEc) {
             return Error{ErrorCode::IOError, "Failed to remove temp file: " +
-                                                 entry.path().string() + ": " + ec.message()};
+                                                 entry.path().string() + ": " + entryEc.message()};
         }
         ++cleanedCount;
+    }
+    if (ec) {
+        return Error{ErrorCode::IOError,
+                     "Failed to iterate temp directory: " + tempDir.string() + ": " + ec.message()};
     }
 
     return cleanedCount;
@@ -236,15 +189,16 @@ Result<size_t> pruneEmptyDirectories(const std::filesystem::path& root) {
     }
 
     std::vector<std::filesystem::path> directories;
-    for (std::filesystem::recursive_directory_iterator it(root, ec), end; it != end;
+    for (std::filesystem::recursive_directory_iterator it(root, ec), end; !ec && it != end;
          it.increment(ec)) {
-        if (ec) {
-            return Error{ErrorCode::IOError, "Failed to iterate directory tree: " + root.string() +
-                                                 ": " + ec.message()};
-        }
-        if (it->is_directory()) {
+        std::error_code entryEc;
+        if (it->is_directory(entryEc) && !entryEc) {
             directories.push_back(it->path());
         }
+    }
+    if (ec) {
+        return Error{ErrorCode::IOError,
+                     "Failed to iterate directory tree: " + root.string() + ": " + ec.message()};
     }
 
     std::ranges::sort(directories, [](const auto& lhs, const auto& rhs) {
@@ -455,12 +409,12 @@ struct StorageEngine::Impl {
         std::error_code ec;
         if (!yams::common::ensureDirectories(config.basePath / "objects", ec)) {
             throw std::runtime_error(
-                yamsfmt::format("Failed to create storage directory: {}", ec.message()));
+                fmt::format("Failed to create storage directory: {}", ec.message()));
         }
 
         if (!yams::common::ensureDirectories(config.basePath / "temp", ec)) {
             throw std::runtime_error(
-                yamsfmt::format("Failed to create temp directory: {}", ec.message()));
+                fmt::format("Failed to create temp directory: {}", ec.message()));
         }
     }
 };
@@ -506,14 +460,14 @@ std::filesystem::path StorageEngine::getObjectPath(std::string_view hash) const 
     return pImpl->config.basePath / "objects" / std::string(prefix) / std::string(suffix);
 }
 
-std::filesystem::path StorageEngine::getTempPath() const {
+Result<std::filesystem::path> StorageEngine::getTempPath() const {
     // Temp directories can disappear under external cleanup of ephemeral stores (for example
     // /tmp cleanup between construction and a later write). Cache known dirs on the hot path and
     // retry with cache invalidation if open() later reports ENOENT.
     std::error_code ec;
     if (!pImpl->ensureDirCached(pImpl->config.basePath / "temp", ec)) {
-        throw std::runtime_error(
-            yamsfmt::format("Failed to create temp directory: {}", ec.message()));
+        return Error{ErrorCode::PermissionDenied,
+                     fmt::format("Failed to create temp directory: {}", ec.message())};
     }
 
     // Generate random temp filename using pre-computed hex table
@@ -554,7 +508,11 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
     }
 
     // Write to temporary file
-    auto tempPath = getTempPath();
+    auto tempPathRes = getTempPath();
+    if (!tempPathRes) {
+        return tempPathRes.error();
+    }
+    auto tempPath = std::move(tempPathRes.value());
 
 #ifdef YAMS_TESTING
     if (gFileOpenFailure.load(std::memory_order_relaxed)) {
@@ -778,6 +736,10 @@ std::filesystem::path StorageEngine::getBasePath() const {
     return pImpl->config.basePath;
 }
 
+bool StorageEngine::verifyReadsEnabled() const noexcept {
+    return pImpl->config.verifyReads;
+}
+
 Result<void> StorageEngine::store(std::string_view hash, std::span<const std::byte> data) {
     // Allow manifest keys (hash.manifest) and regular hashes. Both forms must be hex-only
     // to keep sharded paths below the storage root.
@@ -868,6 +830,61 @@ Result<void> StorageEngine::replace(std::string_view hash, std::span<const std::
     return result;
 }
 
+Result<void> StorageEngine::replaceIfExists(std::string_view hash,
+                                            std::span<const std::byte> data) {
+    if (!isValidStorageKey(hash)) {
+        spdlog::error("Invalid storage key for replaceIfExists: expected hex hash or hex hash "
+                      "manifest, got '{}'",
+                      hash);
+        return Result<void>(ErrorCode::InvalidArgument);
+    }
+
+    auto objectPath = getObjectPath(hash);
+
+    // Block compaction from pruning shard directories while a write is in flight.
+    std::shared_lock<std::shared_mutex> storageLock(pImpl->globalMutex);
+
+    // Acquire per-hash write lock so GC remove() cannot interleave between exists check and write.
+    auto& hashMutex = pImpl->writeMutexPool.getMutex(hash);
+    std::lock_guard<std::mutex> lock(hashMutex);
+
+    std::error_code szEc;
+    const bool objectExists = std::filesystem::exists(objectPath, szEc);
+    if (szEc && szEc != std::errc::no_such_file_or_directory) {
+        return Error{ErrorCode::IOError, "Failed to stat object: " + szEc.message()};
+    }
+    if (!objectExists) {
+        return Error{ErrorCode::ChunkNotFound, "Object does not exist"};
+    }
+    szEc.clear();
+    uint64_t oldSize = std::filesystem::file_size(objectPath, szEc);
+    if (szEc) {
+        if (szEc == std::errc::no_such_file_or_directory) {
+            return Error{ErrorCode::ChunkNotFound, "Object does not exist"};
+        }
+        return Error{ErrorCode::IOError, "Failed to read object size: " + szEc.message()};
+    }
+
+    auto result = atomicWrite(objectPath, data, /*treatExistingAsSuccess=*/false);
+    if (result) {
+        if (data.size() >= oldSize) {
+            pImpl->stats.totalBytes.fetch_add(data.size() - oldSize, std::memory_order_relaxed);
+        } else {
+            const uint64_t delta = oldSize - data.size();
+            uint64_t cur = pImpl->stats.totalBytes.load(std::memory_order_relaxed);
+            while (!pImpl->stats.totalBytes.compare_exchange_weak(
+                cur, cur > delta ? cur - delta : 0, std::memory_order_relaxed)) {
+            }
+        }
+        pImpl->stats.writeOperations.fetch_add(1, std::memory_order_relaxed);
+        spdlog::debug("Replaced existing object {} ({} -> {} bytes)", hash, oldSize, data.size());
+    } else {
+        pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    return result;
+}
+
 std::vector<Result<void>> StorageEngine::storeBatch(
     const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) {
     if (items.empty())
@@ -927,14 +944,76 @@ Result<IStorageEngine::RawObject> StorageEngine::retrieveRaw(std::string_view ha
 
     auto objectPath = getObjectPath(hash);
 
+#ifndef _WIN32
+    // Fast POSIX read path: open + fstat + read avoids std::ifstream/filebuf heap buffers and
+    // multiple lseek syscalls on the hot CAS scan path.
+    const std::string pathStr = objectPath.string();
+    int fd = -1;
+    do {
+        fd = ::open(pathStr.c_str(), O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+
+    if (fd < 0) {
+        const int openErr = errno;
+        if (openErr == ENOENT || openErr == ENOTDIR) {
+            return Result<IStorageEngine::RawObject>(ErrorCode::ChunkNotFound);
+        }
+        pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
+        return Result<IStorageEngine::RawObject>(ErrorCode::PermissionDenied);
+    }
+
+    struct FdCloser {
+        int fd;
+        ~FdCloser() {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+    } fdGuard{fd};
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
+        return Result<IStorageEngine::RawObject>(ErrorCode::IOError);
+    }
+
+    const auto fileSize = static_cast<size_t>(st.st_size);
+    if (fileSize == 0) {
+        pImpl->stats.readOperations.fetch_add(1, std::memory_order_relaxed);
+        IStorageEngine::RawObject obj;
+        obj.header = std::nullopt;
+        return obj;
+    }
+
+    IStorageEngine::RawObject obj;
+    obj.data.resize(fileSize);
+    size_t offset = 0;
+    while (offset < fileSize) {
+        const ssize_t n = ::read(fd, obj.data.data() + offset, fileSize - offset);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
+            return Result<IStorageEngine::RawObject>(ErrorCode::IOError);
+        }
+        if (n == 0) {
+            pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
+            return Result<IStorageEngine::RawObject>(ErrorCode::CorruptedData);
+        }
+        offset += static_cast<size_t>(n);
+    }
+
+    YAMS_DCHECK(offset == fileSize, "File read should consume entire file");
+    pImpl->stats.readOperations.fetch_add(1, std::memory_order_relaxed);
+    obj.header = std::nullopt;
+    return obj;
+#else
     // Open directly without a separate stat() call on the hot path; distinguish NotFound
     // vs PermissionDenied only when opening fails.
-#ifdef _WIN32
     errno = 0;
     ::SetLastError(ERROR_SUCCESS);
-#endif
     std::ifstream file(objectPath, std::ios::binary | std::ios::ate);
-#ifdef _WIN32
     if (!file) {
         // Retry briefly on Windows in case an atomic replace (MoveFileExW) is in flight and
         // caused a transient sharing/access violation. Only retry when the file exists so
@@ -962,7 +1041,6 @@ Result<IStorageEngine::RawObject> StorageEngine::retrieveRaw(std::string_view ha
             file.open(objectPath, std::ios::binary | std::ios::ate);
         }
     }
-#endif
     if (!file) {
         std::error_code ec;
         if (!std::filesystem::exists(objectPath, ec) && !ec) {
@@ -1000,6 +1078,7 @@ Result<IStorageEngine::RawObject> StorageEngine::retrieveRaw(std::string_view ha
     pImpl->stats.readOperations.fetch_add(1, std::memory_order_relaxed);
     obj.header = std::nullopt;
     return obj;
+#endif
 }
 
 Result<std::vector<std::byte>> StorageEngine::retrieve(std::string_view hash) const {
@@ -1175,22 +1254,46 @@ StorageStats StorageEngine::getStats() const noexcept {
 }
 
 Result<uint64_t> StorageEngine::getStorageSize() const {
-    try {
-        uint64_t totalSize = 0;
-
-        for (const auto& entry :
-             std::filesystem::recursive_directory_iterator(pImpl->config.basePath / "objects")) {
-            if (entry.is_regular_file()) {
-                totalSize += entry.file_size();
-            }
+    uint64_t totalSize = 0;
+    std::error_code ec;
+    const auto objectsRoot = pImpl->config.basePath / "objects";
+    if (!std::filesystem::exists(objectsRoot, ec)) {
+        if (ec) {
+            spdlog::error("Failed to check objects directory: {}", ec.message());
+            return Error{ErrorCode::IOError, ec.message()};
         }
-
         return totalSize;
-
-    } catch (const std::exception& e) {
-        spdlog::error("Failed to calculate storage size: {}", e.what());
-        return Result<uint64_t>(ErrorCode::Unknown);
     }
+
+    for (std::filesystem::recursive_directory_iterator it(objectsRoot, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        std::error_code entryEc;
+        const bool isReg = it->is_regular_file(entryEc);
+        if (entryEc) {
+            if (entryEc == std::errc::no_such_file_or_directory) {
+                continue;
+            }
+            spdlog::error("Failed to stat storage object: {}", entryEc.message());
+            return Error{ErrorCode::IOError, entryEc.message()};
+        }
+        if (isReg) {
+            const auto sz = it->file_size(entryEc);
+            if (entryEc) {
+                if (entryEc == std::errc::no_such_file_or_directory) {
+                    continue;
+                }
+                spdlog::error("Failed to read storage object size: {}", entryEc.message());
+                return Error{ErrorCode::IOError, entryEc.message()};
+            }
+            totalSize += sz;
+        }
+    }
+    if (ec) {
+        spdlog::error("Failed to calculate storage size: {}", ec.message());
+        return Error{ErrorCode::IOError, ec.message()};
+    }
+
+    return totalSize;
 }
 
 Result<std::vector<std::string>> StorageEngine::list(std::string_view prefix) const {
@@ -1202,22 +1305,20 @@ Result<std::vector<std::string>> StorageEngine::list(std::string_view prefix) co
                                    bool manifests) -> Result<void> {
         std::error_code ec;
         if (!std::filesystem::exists(root, ec)) {
+            if (ec) {
+                return Error{ErrorCode::IOError, "Failed to check storage root: " + ec.message()};
+            }
             return {};
         }
-        if (ec) {
-            return Error{ErrorCode::IOError, "Failed to check storage root: " + ec.message()};
-        }
 
-        for (const auto& entry : std::filesystem::recursive_directory_iterator(root, ec)) {
-            if (ec) {
-                return Error{ErrorCode::IOError, "Failed to list storage root: " + ec.message()};
-            }
-            if (!entry.is_regular_file(ec) || ec) {
-                ec.clear();
+        for (std::filesystem::recursive_directory_iterator it(root, ec), end; !ec && it != end;
+             it.increment(ec)) {
+            std::error_code entryEc;
+            if (!it->is_regular_file(entryEc) || entryEc) {
                 continue;
             }
 
-            auto key = storageHashFromObjectPath(root, entry.path());
+            auto key = storageHashFromObjectPath(root, it->path());
             if (manifests && !key.ends_with(".manifest")) {
                 key += ".manifest";
             }
@@ -1227,6 +1328,9 @@ Result<std::vector<std::string>> StorageEngine::list(std::string_view prefix) co
             if (prefix.empty() || key.starts_with(prefix)) {
                 keys.push_back(std::move(key));
             }
+        }
+        if (ec) {
+            return Error{ErrorCode::IOError, "Failed to list storage root: " + ec.message()};
         }
         return {};
     };
@@ -1388,94 +1492,19 @@ AtomicFileWriter::generateTempName(const std::filesystem::path& target) const {
     constexpr int RAND_ID_MIN = 1000;
     constexpr int RAND_ID_MAX = 9999;
     std::uniform_int_distribution<> dist(RAND_ID_MIN, RAND_ID_MAX);
-    return {yamsfmt::format("{}.tmp.{}.{}", target.string(), timestamp, dist(gen))};
+    return {fmt::format("{}.tmp.{}.{}", target.string(), timestamp, dist(gen))};
 }
 
 auto AtomicFileWriter::writeImpl(const std::filesystem::path& path, std::span<const std::byte> data)
     -> Result<void> {
-    auto tempPath = generateTempName(path);
-
-    // RAII cleanup guard
-    struct TempFileGuard {
-        std::filesystem::path path;
-        bool success = false;
-
-        ~TempFileGuard() {
-            if (!success) {
-                std::error_code removeError;
-                std::filesystem::remove(path, removeError);
-            }
-        }
-    } guard{.path = tempPath};
-
-    // Write and sync temp file before rename
-#ifdef _WIN32
-    {
-        std::ofstream file(tempPath, std::ios::binary);
-        if (!file) {
-            return Result<void>(ErrorCode::PermissionDenied);
-        }
-
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): Required by ofstream::write
-        file.write(reinterpret_cast<const char*>(data.data()),
-                   static_cast<std::streamsize>(data.size()));
-        file.flush();
-        if (!file) {
-            return {ErrorCode::IOError};
-        }
+    const std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(data.data()),
+                                              data.size());
+    if (auto res = yams::common::atomicWriteFile(path, bytes,
+                                                 {.restrictiveMode = false, .fsyncFile = true});
+        !res) {
+        return res.error();
     }
-    {
-        HANDLE h = ::CreateFileW(tempPath.wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
-                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            return Result<void>(ErrorCode::PermissionDenied);
-        }
-        const bool flushed = ::FlushFileBuffers(h) != 0;
-        ::CloseHandle(h);
-        if (!flushed) {
-            return {ErrorCode::IOError};
-        }
-    }
-#else
-    constexpr int kOpenFlags = O_WRONLY | O_CREAT | O_TRUNC
-#ifdef O_CLOEXEC
-                               | O_CLOEXEC
-#endif
-        ;
-    const int fd = ::open(tempPath.c_str(), kOpenFlags, 0644);
-    if (fd < 0) {
-        return Result<void>(ErrorCode::PermissionDenied);
-    }
-
-    if (!writeAllFd(fd, data.data(), data.size())) {
-        ::close(fd);
-        return {ErrorCode::IOError};
-    }
-
-    if (!syncFileDescriptor(fd)) {
-        const int syncErr = errno;
-        spdlog::warn("fsync failed on {}: {}", tempPath.string(), errnoMessage(syncErr));
-        ::close(fd);
-        return {ErrorCode::IOError};
-    }
-
-    if (::close(fd) != 0) {
-        return {ErrorCode::IOError};
-    }
-#endif
-
-    // Atomic rename
-    std::error_code renameError;
-    std::filesystem::rename(tempPath, path, renameError);
-
-    if (renameError) {
-        return {ErrorCode::Unknown};
-    }
-
     (void)fsyncDirectory(path.parent_path());
-
-    guard.success = true;
     return {};
 }
 

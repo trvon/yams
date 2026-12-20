@@ -27,29 +27,14 @@ std::string qcol(const CommonFilterSqlFlavor& flavor, std::string_view name) {
     return out;
 }
 
-bool isSafeJsonPathKey(std::string_view key) {
-    if (key.empty()) {
-        return false;
-    }
-    for (unsigned char c : key) {
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == ':' ||
-                        c == '/';
-        if (!ok) {
-            return false;
-        }
-    }
-    return true;
-}
-
 std::string appendMetadataPredicate(bool locations, std::string_view documentId,
                                     const std::string& key, const std::string& value,
                                     std::vector<BindParam>& params) {
     if (!locations) {
         addTextParam(params, key);
         addTextParam(params, value);
-        return "EXISTS (SELECT 1 FROM metadata m WHERE m.document_id = " + std::string(documentId) +
-               " AND m.key = ? AND m.value = ?)";
+        return std::string(documentId) +
+               " IN (SELECT m.document_id FROM metadata m WHERE m.key = ? AND m.value = ?)";
     }
     const auto dot = documentId.find_last_of('.');
     const auto location = std::string(documentId.substr(0, dot + 1)) + "location_metadata";
@@ -229,6 +214,20 @@ void appendCommonDocumentFilters(const DocumentQueryOptions& options, bool joinF
     }
 
     if (!options.extensions.empty()) {
+        const std::string extCol = options.extensionsCaseInsensitive
+                                       ? ("LOWER(" + qcol(flavor, "file_extension") + ")")
+                                       : qcol(flavor, "file_extension");
+        auto normalizeExtParam = [&options](const std::string& ext) -> std::string {
+            if (!options.extensionsCaseInsensitive) {
+                return ext;
+            }
+            std::string lower;
+            lower.reserve(ext.size());
+            for (const char c : ext) {
+                lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c);
+            }
+            return lower;
+        };
         if (flavor.multiExtensionsUseInList) {
             std::string extList;
             extList.reserve(options.extensions.size() * 2);
@@ -239,16 +238,16 @@ void appendCommonDocumentFilters(const DocumentQueryOptions& options, bool joinF
                 extList += '?';
             }
             extList += ')';
-            conditions.emplace_back(qcol(flavor, "file_extension") + " IN " + extList);
+            conditions.emplace_back(extCol + " IN " + extList);
             for (const auto& ext : options.extensions) {
-                addTextParam(params, ext);
+                addTextParam(params, normalizeExtParam(ext));
             }
         } else {
             std::vector<std::string> extConditions;
             extConditions.reserve(options.extensions.size());
             for (const auto& ext : options.extensions) {
-                extConditions.emplace_back(qcol(flavor, "file_extension") + " = ?");
-                addTextParam(params, ext);
+                extConditions.emplace_back(extCol + " = ?");
+                addTextParam(params, normalizeExtParam(ext));
             }
             std::string clause = "(";
             for (size_t i = 0; i < extConditions.size(); ++i) {
@@ -270,6 +269,16 @@ void appendCommonDocumentFilters(const DocumentQueryOptions& options, bool joinF
         conditions.emplace_back(qcol(flavor, "mime_type") + " LIKE 'text/%'");
     } else if (options.binaryOnly) {
         conditions.emplace_back(qcol(flavor, "mime_type") + " NOT LIKE 'text/%'");
+    }
+
+    if (options.minFileSize) {
+        conditions.emplace_back(qcol(flavor, "file_size") + " >= ?");
+        addIntParam(params, *options.minFileSize);
+    }
+
+    if (options.maxFileSize) {
+        conditions.emplace_back(qcol(flavor, "file_size") + " <= ?");
+        addIntParam(params, *options.maxFileSize);
     }
 
     if (options.modifiedAfter) {
@@ -364,6 +373,25 @@ void appendDocumentQueryFilters(const DocumentQueryOptions& options, bool joinFt
             condition += appendMetadataPredicate(options.usePathLocations, "documents.id",
                                                  options.metadataAnyFilters[i].first,
                                                  options.metadataAnyFilters[i].second, params);
+        }
+        condition += ')';
+        conditions.push_back(std::move(condition));
+    }
+
+    if (!options.metadataAnyTags.empty()) {
+        std::string condition = "(";
+        for (std::size_t i = 0; i < options.metadataAnyTags.size(); ++i) {
+            if (i > 0) {
+                condition += " OR ";
+            }
+            condition += "EXISTS (SELECT 1 FROM metadata tag_filter_meta WHERE "
+                         "tag_filter_meta.document_id = documents.id AND "
+                         "((tag_filter_meta.key LIKE 'tag:%' AND "
+                         "lower(substr(tag_filter_meta.key, 5)) = lower(?)) OR "
+                         "(tag_filter_meta.key = 'tag' AND "
+                         "lower(tag_filter_meta.value) = lower(?))))";
+            addTextParam(params, options.metadataAnyTags[i]);
+            addTextParam(params, options.metadataAnyTags[i]);
         }
         condition += ')';
         conditions.push_back(std::move(condition));

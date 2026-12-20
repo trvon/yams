@@ -964,26 +964,39 @@ TEST_CASE("Read pool max connections follow centralized capacity model",
         const auto derived = std::max<uint32_t>({4u, TuneAdvisor::workCoordinatorThreads(),
                                                  TuneAdvisor::searchConcurrencyLimit(),
                                                  TuneAdvisor::listInflightLimit()});
-        return std::min<uint32_t>(8u, derived);
+        return std::clamp<uint32_t>(derived, 4u, 8u);
     }();
     const auto balancedExpected = [&]() {
         ProfileGuard guard(TuneAdvisor::Profile::Balanced);
         const auto derived = std::max<uint32_t>({4u, TuneAdvisor::workCoordinatorThreads(),
                                                  TuneAdvisor::searchConcurrencyLimit(),
                                                  TuneAdvisor::listInflightLimit()});
-        return std::min<uint32_t>(8u, derived);
+        const auto upper = std::clamp<uint32_t>(TuneAdvisor::daemonThreadCapacity(16), 4u, 16u);
+        return std::clamp<uint32_t>(derived, 4u, upper);
     }();
     const auto aggressiveExpected = [&]() {
         ProfileGuard guard(TuneAdvisor::Profile::Aggressive);
         const auto derived = std::max<uint32_t>({4u, TuneAdvisor::workCoordinatorThreads(),
                                                  TuneAdvisor::searchConcurrencyLimit(),
                                                  TuneAdvisor::listInflightLimit()});
-        return std::min<uint32_t>(8u, derived);
+        const auto upper = std::clamp<uint32_t>(TuneAdvisor::daemonThreadCapacity(16), 4u, 16u);
+        return std::clamp<uint32_t>(derived, 4u, upper);
     }();
 
     CHECK(efficientCap == efficientExpected);
     CHECK(balancedCap == balancedExpected);
     CHECK(aggressiveCap == aggressiveExpected);
+    CHECK(efficientCap <= 8u);
+    CHECK(balancedCap > 8u);
+    CHECK(balancedCap <= 16u);
+
+    {
+        HardwareGuard smallHw(4);
+        ProfileGuard guard(TuneAdvisor::Profile::Balanced);
+        const auto smallCap = TuneAdvisor::readPoolMaxConnections(32);
+        CHECK(smallCap >= 4u);
+        CHECK(smallCap <= 8u);
+    }
 
     const auto cappedConfiguredMax = [&]() {
         ProfileGuard guard(TuneAdvisor::Profile::Balanced);
@@ -1093,4 +1106,46 @@ TEST_CASE("Request and search pool sizes come from TuneAdvisor",
     TuneAdvisor::setSearchRuntimeThreads(3);
     CHECK(TuneAdvisor::requestExecutorThreads() == 6);
     CHECK(TuneAdvisor::searchRuntimeThreads() == 3);
+}
+
+TEST_CASE("Grep inflight limit scales with WorkCoordinator capacity and list wait tolerates bursts",
+          "[daemon][tune][advisor][catch2]") {
+    struct Restore {
+        unsigned hw{TuneAdvisor::hardwareConcurrency()};
+        ~Restore() { TuneAdvisor::setHardwareConcurrencyForTests(hw); }
+    } restore;
+
+    // Default list admission wait must tolerate bursts over large-corpus scans (>200ms).
+    CHECK(TuneAdvisor::listAdmissionWaitMs() == 2000u);
+
+    for (unsigned hw : {4u, 8u, 16u, 32u}) {
+        TuneAdvisor::setHardwareConcurrencyForTests(hw);
+
+        const uint32_t eff = [&] {
+            ProfileGuard guard(TuneAdvisor::Profile::Efficient);
+            return TuneAdvisor::grepInflightLimit();
+        }();
+        const uint32_t bal = [&] {
+            ProfileGuard guard(TuneAdvisor::Profile::Balanced);
+            const uint32_t workers = TuneAdvisor::workCoordinatorThreads();
+            const uint32_t limit = TuneAdvisor::grepInflightLimit();
+            CHECK(limit >= 2u);
+            CHECK(limit <= workers / 2u);
+            CHECK(limit <= 8u);
+            return limit;
+        }();
+        const uint32_t agg = [&] {
+            ProfileGuard guard(TuneAdvisor::Profile::Aggressive);
+            const uint32_t workers = TuneAdvisor::workCoordinatorThreads();
+            const uint32_t limit = TuneAdvisor::grepInflightLimit();
+            CHECK(limit >= 3u);
+            CHECK(limit <= workers);
+            CHECK(limit <= 12u);
+            return limit;
+        }();
+
+        CHECK(eff >= 1u);
+        CHECK(eff <= bal);
+        CHECK(bal <= agg);
+    }
 }

@@ -1,5 +1,6 @@
 #include <yams/search/search_tuner.h>
 
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -11,6 +12,64 @@
 #include <vector>
 
 namespace yams::search {
+
+nlohmann::json TunedParams::toJson() const {
+    return nlohmann::json{
+        {"zoom_level", SearchEngineConfig::navigationZoomLevelToString(zoomLevel)},
+        {"rrf_k", rrfK},
+        {"text_weight", weights.text.value},
+        {"text_weight_source", tuningLayerToString(weights.text.source)},
+        {"simeon_text_weight", weights.simeonText.value},
+        {"simeon_text_weight_source", tuningLayerToString(weights.simeonText.source)},
+        {"vector_weight", weights.vector.value},
+        {"vector_weight_source", tuningLayerToString(weights.vector.source)},
+        {"entity_vector_weight", weights.entityVector.value},
+        {"entity_vector_weight_source", tuningLayerToString(weights.entityVector.source)},
+        {"path_tree_weight", weights.pathTree.value},
+        {"path_tree_weight_source", tuningLayerToString(weights.pathTree.source)},
+        {"kg_weight", weights.kg.value},
+        {"kg_weight_source", tuningLayerToString(weights.kg.source)},
+        {"tag_weight", weights.tag.value},
+        {"tag_weight_source", tuningLayerToString(weights.tag.source)},
+        {"metadata_weight", weights.metadata.value},
+        {"metadata_weight_source", tuningLayerToString(weights.metadata.source)},
+        {"similarity_threshold", similarityThreshold.value},
+        {"similarity_threshold_source", tuningLayerToString(similarityThreshold.source)},
+        {"enable_graph_rerank", enableGraphRerank},
+        {"graph_rerank_topn", graphRerankTopN},
+        {"graph_rerank_weight", graphRerankWeight},
+        {"graph_rerank_max_boost", graphRerankMaxBoost},
+        {"graph_rerank_min_signal", graphRerankMinSignal},
+        {"graph_community_weight", graphCommunityWeight},
+        {"kg_max_results", kgMaxResults},
+        {"graph_scoring_budget_ms", graphScoringBudgetMs},
+        {"graph_enable_path_enumeration", graphEnablePathEnumeration},
+        {"enable_graph_query_expansion", enableGraphQueryExpansion},
+        {"graph_entity_signal_weight", graphEntitySignalWeight},
+        {"graph_structural_signal_weight", graphStructuralSignalWeight},
+        {"graph_coverage_signal_weight", graphCoverageSignalWeight},
+        {"graph_path_signal_weight", graphPathSignalWeight},
+        {"graph_corroboration_floor", graphCorroborationFloor},
+        {"vector_only_threshold", vectorOnlyThreshold},
+        {"vector_only_penalty", vectorOnlyPenalty},
+        {"vector_only_near_miss_reserve", vectorOnlyNearMissReserve},
+        {"vector_only_near_miss_slack", vectorOnlyNearMissSlack},
+        {"vector_only_near_miss_penalty", vectorOnlyNearMissPenalty},
+        {"lexical_floor_topn", lexicalFloorTopN},
+        {"lexical_floor_boost", lexicalFloorBoost},
+        {"enable_lexical_tie_break", enableLexicalTieBreak},
+        {"lexical_tie_break_epsilon", lexicalTieBreakEpsilon},
+        {"semantic_rescue_slots", semanticRescueSlots.value},
+        {"semantic_rescue_slots_source", tuningLayerToString(semanticRescueSlots.source)},
+        {"semantic_rescue_min_vector_score", semanticRescueMinVectorScore},
+        {"fusion_evidence_rescue_slots", fusionEvidenceRescueSlots},
+        {"fusion_evidence_rescue_min_score", fusionEvidenceRescueMinScore},
+        {"weak_query_min_text_hits", weakQueryMinTextHits},
+        {"weak_query_min_top_text_score", weakQueryMinTopTextScore},
+        {"enable_sub_phrase_rescoring", enableSubPhraseRescoring},
+        {"sub_phrase_scoring_penalty", subPhraseScoringPenalty},
+        {"rerank_top_k", rerankTopK}};
+}
 
 void populateRuntimeTelemetrySignals(RuntimeTelemetry& telemetry,
                                      const nlohmann::json& stageSummary,
@@ -166,7 +225,7 @@ nlohmann::json zoomLevelCountJson(const std::map<std::string, std::uint64_t>& co
 
 const SearchTuner::RuntimeStageSignal* findStage(const SearchTuner::RuntimeTelemetry& telemetry,
                                                  std::string_view name) {
-    auto it = telemetry.stages.find(std::string(name));
+    auto it = telemetry.stages.find(name);
     if (it == telemetry.stages.end()) {
         return nullptr;
     }
@@ -175,7 +234,7 @@ const SearchTuner::RuntimeStageSignal* findStage(const SearchTuner::RuntimeTelem
 
 const SearchTuner::RuntimeFusionSignal* findFusion(const SearchTuner::RuntimeTelemetry& telemetry,
                                                    std::string_view name) {
-    auto it = telemetry.fusionSources.find(std::string(name));
+    auto it = telemetry.fusionSources.find(name);
     if (it == telemetry.fusionSources.end()) {
         return nullptr;
     }

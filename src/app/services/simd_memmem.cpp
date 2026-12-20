@@ -430,6 +430,15 @@ static inline int ctz16(uint16_t mask) {
 #endif
 }
 
+static inline bool neonAnyNonZero(uint8x16_t v) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return vmaxvq_u32(vreinterpretq_u32_u8(v)) != 0;
+#else
+    const uint64x2_t v64 = vreinterpretq_u64_u8(v);
+    return (vgetq_lane_u64(v64, 0) | vgetq_lane_u64(v64, 1)) != 0;
+#endif
+}
+
 static size_t neonMemmem(const char* haystack, size_t haystackLen, const char* needle,
                          size_t needleLen) {
     if (needleLen == 0)
@@ -447,28 +456,64 @@ static size_t neonMemmem(const char* haystack, size_t haystackLen, const char* n
     const uint8x16_t lastByte = vdupq_n_u8(static_cast<uint8_t>(needle[needleLen - 1]));
 
     const size_t scanEnd = haystackLen - needleLen;
+    const size_t lastOff = needleLen - 1;
     size_t pos = 0;
 
-    while (pos + 16 <= scanEnd + 1) {
-        const uint8x16_t blockFirst = vld1q_u8(reinterpret_cast<const uint8_t*>(haystack + pos));
-        const uint8x16_t blockLast =
-            vld1q_u8(reinterpret_cast<const uint8_t*>(haystack + pos + needleLen - 1));
-
-        const uint8x16_t eqFirst = vceqq_u8(blockFirst, firstByte);
-        const uint8x16_t eqLast = vceqq_u8(blockLast, lastByte);
-        const uint8x16_t combined = vandq_u8(eqFirst, eqLast);
-
-        uint16_t mask = neonMovemask(combined);
+    auto verifyVec = [&](uint8x16_t comb, size_t base) -> size_t {
+        if (!neonAnyNonZero(comb)) {
+            return kMemmemNpos;
+        }
+        uint16_t mask = neonMovemask(comb);
         while (mask != 0) {
             int bit = ctz16(mask);
-            const size_t candidate = pos + static_cast<size_t>(bit);
+            const size_t candidate = base + static_cast<size_t>(bit);
             if (candidate + needleLen <= haystackLen &&
-                std::memcmp(haystack + candidate + 1, needle + 1, needleLen - 2) == 0) {
+                (needleLen == 2 ||
+                 std::memcmp(haystack + candidate + 1, needle + 1, needleLen - 2) == 0)) {
                 return candidate;
             }
             mask &= static_cast<uint16_t>(mask - 1);
         }
+        return kMemmemNpos;
+    };
 
+    // Unrolled 64-byte loop: combine 4x16B two-byte comparisons into a single umaxv test so
+    // non-matching cache lines skip neonMovemask completely.
+    while (pos + 64 <= scanEnd + 1) {
+        const auto* p0 = reinterpret_cast<const uint8_t*>(haystack + pos);
+        const auto* q0 = reinterpret_cast<const uint8_t*>(haystack + pos + lastOff);
+        const uint8x16_t c0 =
+            vandq_u8(vceqq_u8(vld1q_u8(p0), firstByte), vceqq_u8(vld1q_u8(q0), lastByte));
+        const uint8x16_t c1 =
+            vandq_u8(vceqq_u8(vld1q_u8(p0 + 16), firstByte), vceqq_u8(vld1q_u8(q0 + 16), lastByte));
+        const uint8x16_t c2 =
+            vandq_u8(vceqq_u8(vld1q_u8(p0 + 32), firstByte), vceqq_u8(vld1q_u8(q0 + 32), lastByte));
+        const uint8x16_t c3 =
+            vandq_u8(vceqq_u8(vld1q_u8(p0 + 48), firstByte), vceqq_u8(vld1q_u8(q0 + 48), lastByte));
+        const uint8x16_t any = vorrq_u8(vorrq_u8(c0, c1), vorrq_u8(c2, c3));
+        if (__builtin_expect(neonAnyNonZero(any), 0)) {
+            if (const size_t r = verifyVec(c0, pos); r != kMemmemNpos)
+                return r;
+            if (const size_t r = verifyVec(c1, pos + 16); r != kMemmemNpos)
+                return r;
+            if (const size_t r = verifyVec(c2, pos + 32); r != kMemmemNpos)
+                return r;
+            if (const size_t r = verifyVec(c3, pos + 48); r != kMemmemNpos)
+                return r;
+        }
+        pos += 64;
+    }
+
+    while (pos + 16 <= scanEnd + 1) {
+        const uint8x16_t blockFirst = vld1q_u8(reinterpret_cast<const uint8_t*>(haystack + pos));
+        const uint8x16_t blockLast =
+            vld1q_u8(reinterpret_cast<const uint8_t*>(haystack + pos + lastOff));
+        const uint8x16_t combined =
+            vandq_u8(vceqq_u8(blockFirst, firstByte), vceqq_u8(blockLast, lastByte));
+        if (__builtin_expect(neonAnyNonZero(combined), 0)) {
+            if (const size_t r = verifyVec(combined, pos); r != kMemmemNpos)
+                return r;
+        }
         pos += 16;
     }
 
@@ -488,6 +533,15 @@ static size_t neonMemmemCI(const char* haystack, size_t haystackLen, const char*
         return kMemmemNpos;
     if (needleLen > haystackLen)
         return kMemmemNpos;
+    if (needleLen == 1) {
+        const char low = needle[0];
+        const char up = (low >= 'a' && low <= 'z') ? static_cast<char>(low - 32) : low;
+        if (low == up) {
+            const void* p = std::memchr(haystack, static_cast<unsigned char>(low), haystackLen);
+            return p ? static_cast<size_t>(static_cast<const char*>(p) - haystack) : kMemmemNpos;
+        }
+        return scalarMemmemCI(haystack, haystackLen, needle, 1);
+    }
 
     const char firstLow = needle[0];
     const char firstUp =
@@ -502,27 +556,25 @@ static size_t neonMemmemCI(const char* haystack, size_t haystackLen, const char*
     const uint8x16_t lastUpV = vdupq_n_u8(static_cast<uint8_t>(lastUp));
 
     const size_t scanEnd = haystackLen - needleLen;
+    const size_t lastOff = needleLen - 1;
     size_t pos = 0;
 
-    while (pos + 16 <= scanEnd + 1) {
-        const uint8x16_t blockFirst = vld1q_u8(reinterpret_cast<const uint8_t*>(haystack + pos));
-        const uint8x16_t blockLast =
-            vld1q_u8(reinterpret_cast<const uint8_t*>(haystack + pos + needleLen - 1));
+    auto cmpBlockCI = [&](const uint8_t* p, const uint8_t* q) -> uint8x16_t {
+        const uint8x16_t bf = vld1q_u8(p);
+        const uint8x16_t bl = vld1q_u8(q);
+        const uint8x16_t eqFirst = vorrq_u8(vceqq_u8(bf, firstLowV), vceqq_u8(bf, firstUpV));
+        const uint8x16_t eqLast = vorrq_u8(vceqq_u8(bl, lastLowV), vceqq_u8(bl, lastUpV));
+        return vandq_u8(eqFirst, eqLast);
+    };
 
-        const uint8x16_t eqFirstLow = vceqq_u8(blockFirst, firstLowV);
-        const uint8x16_t eqFirstUp = vceqq_u8(blockFirst, firstUpV);
-        const uint8x16_t eqFirst = vorrq_u8(eqFirstLow, eqFirstUp);
-
-        const uint8x16_t eqLastLow = vceqq_u8(blockLast, lastLowV);
-        const uint8x16_t eqLastUp = vceqq_u8(blockLast, lastUpV);
-        const uint8x16_t eqLast = vorrq_u8(eqLastLow, eqLastUp);
-
-        const uint8x16_t combined = vandq_u8(eqFirst, eqLast);
-        uint16_t mask = neonMovemask(combined);
-
+    auto verifyVecCI = [&](uint8x16_t comb, size_t base) -> size_t {
+        if (!neonAnyNonZero(comb)) {
+            return kMemmemNpos;
+        }
+        uint16_t mask = neonMovemask(comb);
         while (mask != 0) {
             int bit = ctz16(mask);
-            const size_t candidate = pos + static_cast<size_t>(bit);
+            const size_t candidate = base + static_cast<size_t>(bit);
             if (candidate + needleLen <= haystackLen) {
                 bool ok = true;
                 for (size_t k = 1; k < needleLen - 1; ++k) {
@@ -537,7 +589,38 @@ static size_t neonMemmemCI(const char* haystack, size_t haystackLen, const char*
             }
             mask &= static_cast<uint16_t>(mask - 1);
         }
+        return kMemmemNpos;
+    };
 
+    while (pos + 64 <= scanEnd + 1) {
+        const auto* p0 = reinterpret_cast<const uint8_t*>(haystack + pos);
+        const auto* q0 = reinterpret_cast<const uint8_t*>(haystack + pos + lastOff);
+        const uint8x16_t c0 = cmpBlockCI(p0, q0);
+        const uint8x16_t c1 = cmpBlockCI(p0 + 16, q0 + 16);
+        const uint8x16_t c2 = cmpBlockCI(p0 + 32, q0 + 32);
+        const uint8x16_t c3 = cmpBlockCI(p0 + 48, q0 + 48);
+        const uint8x16_t any = vorrq_u8(vorrq_u8(c0, c1), vorrq_u8(c2, c3));
+        if (__builtin_expect(neonAnyNonZero(any), 0)) {
+            if (const size_t r = verifyVecCI(c0, pos); r != kMemmemNpos)
+                return r;
+            if (const size_t r = verifyVecCI(c1, pos + 16); r != kMemmemNpos)
+                return r;
+            if (const size_t r = verifyVecCI(c2, pos + 32); r != kMemmemNpos)
+                return r;
+            if (const size_t r = verifyVecCI(c3, pos + 48); r != kMemmemNpos)
+                return r;
+        }
+        pos += 64;
+    }
+
+    while (pos + 16 <= scanEnd + 1) {
+        const uint8x16_t combined =
+            cmpBlockCI(reinterpret_cast<const uint8_t*>(haystack + pos),
+                       reinterpret_cast<const uint8_t*>(haystack + pos + lastOff));
+        if (__builtin_expect(neonAnyNonZero(combined), 0)) {
+            if (const size_t r = verifyVecCI(combined, pos); r != kMemmemNpos)
+                return r;
+        }
         pos += 16;
     }
 

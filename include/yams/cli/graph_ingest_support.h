@@ -1,10 +1,12 @@
 #pragma once
 
 #include <nlohmann/json.hpp>
+#include <yams/app/services/graph_link_service.hpp>
 #include <yams/core/types.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -65,5 +67,27 @@ nlohmann::json graphIngestResponseToJson(const daemon::KgIngestResponse& respons
 nlohmann::json graphIngestProgressToJson(const GraphIngestProgress& progress);
 nlohmann::json graphRemoveResponseToJson(const daemon::KgRemoveResponse& response,
                                          std::string_view ns, std::string_view relation);
+
+// Endpoint classification and validation are shared with the daemon GraphLink/GraphUnlink RPCs.
+using app::services::buildGraphLinkPropertiesJson;
+using app::services::classifyGraphLinkEndpoint;
+using app::services::GraphLinkRefKind;
+using app::services::hasKnownGraphNodeKeyPrefix;
+using app::services::isFallbackGraphNodeKeyCandidate;
+using app::services::isWindowsDrivePath;
+using app::services::normalizeGraphLinkRelation;
+using app::services::validateGraphLinkWeight;
+
+struct GraphLinkJsonSummary {
+    std::string srcNodeKey;
+    std::string dstNodeKey;
+    std::string relation;
+    float weight{1.0f};
+    std::string ns;
+    std::string propertiesJson;
+    daemon::KgIngestResponse ingest;
+};
+
+nlohmann::json graphLinkResponseToJson(const GraphLinkJsonSummary& summary);
 
 } // namespace yams::cli

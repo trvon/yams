@@ -2,31 +2,20 @@
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
-#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/strand.hpp>
-#include <boost/asio/use_future.hpp>
 #if !defined(YAMS_WASI)
-#include <yams/api/content_store.h>
-#include <yams/app/services/document_ingestion_service.h>
-#include <yams/app/services/factory.hpp>
-#include <yams/app/services/list_input_resolver.hpp>
-#include <yams/app/services/retrieval_service.h>
 #include <yams/app/services/services.hpp>
+#include <yams/daemon/client/client_config.h>
 #endif
-#if !defined(YAMS_WASI)
+#if defined(YAMS_TESTING) && !defined(YAMS_WASI)
+#include <yams/app/services/document_ingestion_service.h>
+#include <yams/app/services/retrieval_service.h>
 #include <yams/cli/daemon_helpers.h>
 #endif
 #include <yams/core/types.h>
-#if !defined(YAMS_WASI)
-#include <yams/daemon/client/daemon_client.h>
-#endif
 #include <yams/mcp/error_handling.h>
 #include <yams/mcp/mode_router.h>
 #include <yams/mcp/tool_registry.h>
-#if !defined(YAMS_WASI)
-#include <yams/metadata/metadata_repository.h>
-#include <yams/search/search_engine.h>
-#endif
 #include <yams/version.hpp>
 
 #include <nlohmann/json.hpp>
@@ -39,11 +28,35 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <regex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+
+#if !defined(YAMS_WASI)
+namespace yams::api {
+class IContentStore;
+} // namespace yams::api
+
+namespace yams::app::services {
+class DocumentIngestionService;
+class RetrievalService;
+} // namespace yams::app::services
+
+namespace yams::daemon {
+class DaemonClient;
+struct StatusResponse;
+} // namespace yams::daemon
+
+namespace yams::metadata {
+class ConnectionPool;
+class MetadataRepository;
+} // namespace yams::metadata
+
+namespace yams::search {
+class SearchEngine;
+} // namespace yams::search
+#endif
 
 namespace yams::mcp {
 
@@ -273,6 +286,10 @@ private:
     MessageResult handlePromptGet(const nlohmann::json& id, const std::string& name,
                                   const nlohmann::json& args);
     void initializeToolRegistry();
+#if !defined(YAMS_WASI)
+    void registerDocumentToolRegistry();
+    void registerSessionAndGraphToolRegistry();
+#endif
     nlohmann::json createResponse(const nlohmann::json& id, const nlohmann::json& result);
     nlohmann::json createError(const nlohmann::json& id, int code, const std::string& message);
     void sendResponse(const nlohmann::json& message);
@@ -335,6 +352,7 @@ private:
 #ifdef YAMS_TESTING
 public:
     void testSetPromptsDir(const std::filesystem::path& p) { promptsDir_ = p; }
+    void testSendResponse(const nlohmann::json& message) { sendResponse(message); }
 #endif
 
 #if defined(YAMS_TESTING) && !defined(YAMS_WASI)
@@ -352,9 +370,15 @@ public:
         yams::cli::cli_pool_reset_for_test();
     }
     void testSetDaemonClientDataDir(const std::filesystem::path& p) {
+        std::lock_guard<std::mutex> lock(localServicesMutex_);
         daemon_client_config_.dataDir = p;
         daemon_client_shared_.reset();
         daemon_client_ = nullptr;
+        documentService_.reset();
+        appContext_ = app::services::AppContext{};
+        metadataRepo_.reset();
+        store_.reset();
+        localMetaPool_.reset();
     }
     void testSetSuggestContextOverrides(std::vector<SuggestContextOverride> overrides) {
         testSuggestContextOverrides_ = std::move(overrides);
@@ -412,6 +436,19 @@ public:
     testHandleSemanticDedupe(const MCPSemanticDedupeRequest& req) {
         return handleSemanticDedupe(req);
     }
+    boost::asio::awaitable<Result<MCPRestoreCollectionResponse>>
+    testHandleRestoreCollection(const MCPRestoreCollectionRequest& req) {
+        return handleRestoreCollection(req);
+    }
+    boost::asio::awaitable<Result<MCPListCollectionsResponse>>
+    testHandleListCollections(const MCPListCollectionsRequest& req) {
+        return handleListCollections(req);
+    }
+    boost::asio::awaitable<Result<MCPSessionPinResponse>>
+    testHandleSessionPin(const MCPSessionPinRequest& req) {
+        return handleSessionPin(req);
+    }
+    json testReadResource(const std::string& uri) { return readResource(uri); }
 
     void testSetEnsureDaemonClientHook(
         std::function<Result<void>(const yams::daemon::ClientConfig&)> hook) {
@@ -518,71 +555,30 @@ private:
     json describeOp(const std::string& target) const;
     json describeAllOps() const;
 
-    // Helper methods
-
-    // Name resolution helpers (similar to CLI commands)
-    Result<std::string> resolveNameToHash(const std::string& name);
-    Result<std::vector<std::pair<std::string, std::string>>>
-    resolveNameToHashes(const std::string& name);
-    Result<std::vector<std::pair<std::string, std::string>>>
-    resolveNamesToHashes(const std::vector<std::string>& names);
-    Result<std::vector<std::pair<std::string, std::string>>>
-    resolvePatternToHashes(const std::string& pattern);
-
 #if !defined(YAMS_WASI)
-    // Collection and snapshot helpers
-    json performRestore(const std::vector<metadata::DocumentInfo>& documents,
-                        const std::string& outputDir, const std::string& layoutTemplate,
-                        bool overwrite, bool createDirs, bool dryRun, const std::string& scope);
-    std::string
-    expandLayoutTemplate(const std::string& layoutTemplate, const metadata::DocumentInfo& doc,
-                         const std::unordered_map<std::string, metadata::MetadataValue>& metadata);
-#endif
+    struct LocalServicesSnapshot {
+        std::shared_ptr<api::IContentStore> store;
+        std::shared_ptr<metadata::MetadataRepository> metadataRepo;
+        app::services::AppContext appContext;
 
-    // Helper methods for hash search
-    bool isValidHash(const std::string& str);
-    json searchByHash(const std::string& hash, size_t limit);
-
-    // Helper method for formatting search results with context
-    std::string formatSnippetWithContext(const std::string& content, const std::string& query,
-                                         int beforeContext, int afterContext, bool showLineNumbers,
-                                         const std::string& colorMode);
-
-    // Helper structures and methods for grep functionality
-    struct GrepMatch {
-        size_t lineNumber;
-        size_t columnStart;
-        size_t columnEnd;
-        std::string line;
+        [[nodiscard]] bool ready() const noexcept {
+            return store != nullptr && metadataRepo != nullptr;
+        }
     };
 
-    std::vector<GrepMatch> processGrepFile(const std::string& filename, const std::string& content,
-                                           const std::regex& pattern, bool invertMatch,
-                                           int maxCount);
-    std::string formatGrepContext(const std::string& content, size_t lineNumber, int beforeContext,
-                                  int afterContext);
+    // Lazily initialize local store_/metadataRepo_/appContext_ from resolved dataDir on first
+    // local-service call (restore, session pin/unpin, batch update, yams://recent, yams://stats).
+    // Returns a value snapshot copied under localServicesMutex_ so concurrent handlers never
+    // race on member fields.
+    LocalServicesSnapshot ensureLocalServicesInitialized();
+    LocalServicesSnapshot ensureLocalServicesInitializedLocked();
+    std::shared_ptr<app::services::IDocumentService> ensureLocalDocumentService();
 
-#if !defined(YAMS_WASI)
-    // Helper structures and methods for knowledge graph functionality
-    struct RelatedDocument {
-        std::string hash;
-        std::string path;
-        std::string relationship;
-        int distance;
-        json metadata;
-    };
-
-    std::vector<RelatedDocument> findRelatedDocuments(const metadata::DocumentInfo& baseDoc,
-                                                      int depth, int maxResults = 20);
-    json buildKnowledgeGraphResponse(const metadata::DocumentInfo& baseDoc,
-                                     const std::vector<RelatedDocument>& related,
-                                     bool includeContent, const std::string& outputPath = "");
-
-    // Helper methods for file type classification
-    std::string getFileTypeFromMime(const std::string& mimeType);
-    bool isBinaryMimeType(const std::string& mimeType);
-
-    // Core services
+    // Core services — localMetaPool_ MUST be declared before store_, metadataRepo_, appContext_,
+    // and documentService_ so C++ reverse-order destruction tears down MetadataRepository (which
+    // holds a non-owning ConnectionPool&) before the pool itself.
+    std::mutex localServicesMutex_;
+    std::shared_ptr<yams::metadata::ConnectionPool> localMetaPool_;
     std::shared_ptr<api::IContentStore> store_;
     std::shared_ptr<metadata::MetadataRepository> metadataRepo_;
     std::shared_ptr<search::SearchEngine> searchEngine_;
@@ -595,7 +591,6 @@ private:
     std::shared_ptr<app::services::IDownloadService> downloadService_;
     std::shared_ptr<app::services::IIndexingService> indexingService_;
     std::shared_ptr<app::services::IStatsService> statsService_;
-    std::unique_ptr<yams::metadata::ConnectionPool> localMetaPool_;
 #endif
 
     std::atomic<bool> initialized_{false};
@@ -617,35 +612,17 @@ private:
 public:
     // Process a single JSON-RPC message. For requests (with id), returns a JSON-RPC response.
     // For notifications (no id), returns an error for no response expected.
-    MessageResult processMessage(const json& message) {
-        auto result = json_utils::validate_jsonrpc_message(message);
-        if (!result) {
-            return result.error();
-        }
-
-        const auto& request = result.value();
-        if (request.is_object() && request.value("method", std::string{}) == "tools/call") {
-#if defined(YAMS_WASI)
-            auto future =
-                boost::asio::co_spawn(boost::asio::system_executor(), handleRequestAsync(request),
-                                      boost::asio::use_future);
-#else
-            auto future =
-                boost::asio::co_spawn(yams::daemon::GlobalIOContext::global_executor(),
-                                      handleRequestAsync(request), boost::asio::use_future);
-#endif
-            auto status = future.wait_for(std::chrono::seconds(30));
-            if (status != std::future_status::ready) {
-                return json{
-                    {"jsonrpc", "2.0"},
-                    {"error", {{"code", -32603}, {"message", "Tool call timed out after 30s"}}},
-                    {"id", request.value("id", nullptr)}};
-            }
-            return future.get();
-        }
-
-        return handleRequest(request);
-    }
+    MessageResult processMessage(const json& message);
 };
+
+struct OversizedResponseTrimResult {
+    bool trimmed{false};
+    std::string serialized;
+};
+
+// Pure helper: trims an oversized JSON-RPC response object to fit within maxPayloadBytes
+// without turning structured/text tool results into -32603 internal errors.
+OversizedResponseTrimResult trimOversizedResponse(nlohmann::json message,
+                                                  std::size_t maxPayloadBytes);
 
 } // namespace yams::mcp

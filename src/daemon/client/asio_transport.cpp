@@ -36,7 +36,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
-#include <yams/core/format.h>
+#include <yams/common/format.h>
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -341,12 +341,12 @@ boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Requ
     auto response_promise = std::make_shared<AsioConnection::response_promise_t>();
     auto response_future = response_promise->get_future();
 
-    co_await boost::asio::dispatch(conn->strand, use_awaitable);
-    if (conn->handlers.size() >= conn->opts.maxInflight) {
-        conn->in_use.store(false, std::memory_order_release);
-        co_return Error{ErrorCode::ResourceExhausted, "Too many in-flight requests"};
-    }
     {
+        std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+        if (conn->handlers.size() >= conn->opts.maxInflight) {
+            conn->in_use.store(false, std::memory_order_release);
+            co_return Error{ErrorCode::ResourceExhausted, "Too many in-flight requests"};
+        }
         AsioConnection::Handler h{};
         h.unary = std::make_optional<AsioConnection::UnaryHandler>(response_promise);
         conn->handlers.emplace(msg.requestId, std::move(h));
@@ -374,8 +374,10 @@ boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Requ
 
     auto wres = co_await conn->async_write_frame(std::move(frame));
     if (!wres) {
-        co_await boost::asio::dispatch(conn->strand, use_awaitable);
-        conn->handlers.erase(msg.requestId);
+        {
+            std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+            conn->handlers.erase(msg.requestId);
+        }
         // Release connection before returning error
         conn->in_use.store(false, std::memory_order_release);
         if (isExpectedDisconnectMessage(wres.error().message)) {
@@ -403,8 +405,10 @@ boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Requ
         // Check cancellation at each iteration
         cs = co_await this_coro::cancellation_state;
         if (cs.cancelled() != boost::asio::cancellation_type::none) {
-            co_await boost::asio::dispatch(conn->strand, use_awaitable);
-            conn->handlers.erase(msg.requestId);
+            {
+                std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+                conn->handlers.erase(msg.requestId);
+            }
             conn->in_use.store(false, std::memory_order_release);
             co_return Error{ErrorCode::OperationCancelled, "Operation cancelled"};
         }
@@ -432,11 +436,13 @@ boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Requ
     }
 
     // Timeout - clean up handler
-    co_await boost::asio::dispatch(conn->strand, use_awaitable);
-    conn->handlers.erase(msg.requestId);
-    conn->timed_out_requests.insert(msg.requestId);
-    if (conn->timed_out_requests.size() > 256) {
-        conn->timed_out_requests.clear();
+    {
+        std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+        conn->handlers.erase(msg.requestId);
+        conn->timed_out_requests.insert(msg.requestId);
+        if (conn->timed_out_requests.size() > 256) {
+            conn->timed_out_requests.clear();
+        }
     }
     conn->in_use.store(false, std::memory_order_release);
     if (!opts_.poolEnabled) {
@@ -558,12 +564,12 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
             }
         };
 
-        co_await boost::asio::dispatch(conn->strand, use_awaitable);
-        if (conn->handlers.size() >= conn->opts.maxInflight) {
-            conn->in_use.store(false, std::memory_order_release);
-            co_return Error{ErrorCode::ResourceExhausted, "Too many in-flight requests"};
-        }
         {
+            std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+            if (conn->handlers.size() >= conn->opts.maxInflight) {
+                conn->in_use.store(false, std::memory_order_release);
+                co_return Error{ErrorCode::ResourceExhausted, "Too many in-flight requests"};
+            }
             AsioConnection::Handler h;
             h.streaming.emplace(onHeaderWithActivity, onChunkWithActivity, onAttemptError,
                                 onComplete);
@@ -587,8 +593,10 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
 
         auto wres = co_await conn->async_write_frame(std::move(frame));
         if (!wres) {
-            co_await boost::asio::dispatch(conn->strand, use_awaitable);
-            conn->handlers.erase(msg.requestId);
+            {
+                std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+                conn->handlers.erase(msg.requestId);
+            }
             conn->in_use.store(false, std::memory_order_release);
             if (pool) {
                 pool->retire_connection(conn, wres.error().message.c_str());
@@ -619,8 +627,10 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
             // Check cancellation at each iteration
             cs = co_await this_coro::cancellation_state;
             if (cs.cancelled() != boost::asio::cancellation_type::none) {
-                co_await boost::asio::dispatch(conn->strand, use_awaitable);
-                conn->handlers.erase(msg.requestId);
+                {
+                    std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+                    conn->handlers.erase(msg.requestId);
+                }
                 forwardAttemptError();
                 co_return Error{ErrorCode::OperationCancelled, "Operation cancelled"};
             }
@@ -673,11 +683,13 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
         }
 
         if (is_timed_out()) {
-            co_await boost::asio::dispatch(conn->strand, use_awaitable);
-            conn->handlers.erase(msg.requestId);
-            conn->timed_out_requests.insert(msg.requestId);
-            if (conn->timed_out_requests.size() > 256) {
-                conn->timed_out_requests.clear();
+            {
+                std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+                conn->handlers.erase(msg.requestId);
+                conn->timed_out_requests.insert(msg.requestId);
+                if (conn->timed_out_requests.size() > 256) {
+                    conn->timed_out_requests.clear();
+                }
             }
             if (pool) {
                 pool->retire_connection(conn, "Streaming request timeout");

@@ -612,3 +612,199 @@ TEST_CASE("P2P manager resumes operator-enrolled peers after restart",
     client.value()->stop();
     server.value()->stop();
 }
+
+TEST_CASE("P2P manager self-stop and concurrent stop/destruction do not deadlock",
+          "[daemon][p2p][manager][lifecycle][concurrency]") {
+    TempDir dir{"self-stop"};
+    MemorySyncService service{backend(dir.path / "ops"),
+                              MemorySyncConfig{"server-node", 60'000, "manager-corpus", 1}};
+    REQUIRE(service.syncFully().has_value());
+    auto key = yams::memory_sync::generateWriterKeyPair();
+    REQUIRE(key.has_value());
+
+    // 1. Self-stop from inside the reconnect thread must not deadlock or std::terminate.
+    {
+        auto mgrRes = P2pManager::create(
+            options("server-node", dir.path, key.value().privateKeyPem, 20ms, false), service);
+        REQUIRE(mgrRes.has_value());
+        auto mgr = std::move(mgrRes.value());
+        std::atomic<bool> selfStopCalled{false};
+        P2pManager::testing_setReconnectLoopHook([&]() {
+            if (!selfStopCalled.exchange(true, std::memory_order_acq_rel)) {
+                mgr->stop();
+            }
+        });
+        REQUIRE(mgr->start().has_value());
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!selfStopCalled.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(10ms);
+        }
+        P2pManager::testing_setReconnectLoopHook({});
+        REQUIRE(selfStopCalled.load(std::memory_order_acquire));
+        CHECK_FALSE(mgr->started());
+        // External stop + destruction joins the reconnect thread cleanly.
+        mgr->stop();
+        mgr.reset();
+    }
+
+    // 2. Concurrent external stop() calls interleaved with boundPort()/isListening() queries
+    //    must complete cleanly without lock inversion before destruction.
+    {
+        auto mgrRes = P2pManager::create(
+            options("server-node", dir.path, key.value().privateKeyPem, 25ms, false), service);
+        REQUIRE(mgrRes.has_value());
+        auto mgr = std::move(mgrRes.value());
+        REQUIRE(mgr->start().has_value());
+        REQUIRE(mgr->boundPort() != 0);
+
+        std::atomic<bool> go{false};
+        auto stopper1 = std::async(std::launch::async, [&] {
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            mgr->stop();
+        });
+        auto stopper2 = std::async(std::launch::async, [&] {
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            mgr->stop();
+        });
+        auto observer = std::async(std::launch::async, [&] {
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (int i = 0; i < 64; ++i) {
+                (void)mgr->boundPort();
+                (void)mgr->isListening();
+            }
+        });
+        go.store(true, std::memory_order_release);
+        REQUIRE(stopper1.wait_for(10s) == std::future_status::ready);
+        REQUIRE(stopper2.wait_for(10s) == std::future_status::ready);
+        REQUIRE(observer.wait_for(10s) == std::future_status::ready);
+        CHECK_FALSE(mgr->started());
+        CHECK_FALSE(mgr->isListening());
+        mgr.reset();
+    }
+}
+
+TEST_CASE("P2P manager inbound sync preserves persisted endpoint/remembered atomically and "
+          "propagates query cancellationSignal",
+          "[daemon][p2p][manager][network][sqlite][query]") {
+    TempDir aDir{"atomic-a"};
+    TempDir bDir{"atomic-b"};
+    MemorySyncService aService{backend(aDir.path / "ops"),
+                               MemorySyncConfig{"server-node", 60'000, "manager-corpus", 1}};
+    MemorySyncService bService{backend(bDir.path / "ops"),
+                               MemorySyncConfig{"client-node", 60'000, "manager-corpus", 1}};
+    REQUIRE(aService.syncFully().has_value());
+    REQUIRE(bService.syncFully().has_value());
+    auto aKey = yams::memory_sync::generateWriterKeyPair();
+    auto bKey = yams::memory_sync::generateWriterKeyPair();
+    REQUIRE(aKey.has_value());
+    REQUIRE(bKey.has_value());
+    auto aId = yams::daemon::p2p::TlsIdentity::fromPrivateKeyPem("server-node",
+                                                                 aKey.value().privateKeyPem);
+    auto bId = yams::daemon::p2p::TlsIdentity::fromPrivateKeyPem("client-node",
+                                                                 bKey.value().privateKeyPem);
+    REQUIRE(aId.has_value());
+    REQUIRE(bId.has_value());
+
+    auto cancelSignal = std::make_shared<std::atomic<bool>>(false);
+    std::atomic<bool> sawSignal{false};
+    auto aOpts = options("server-node", aDir.path, aKey.value().privateKeyPem, 60s, false);
+    aOpts.cancellationSignal = cancelSignal;
+    aOpts.onRemoteSearch =
+        [&](const nlohmann::json&,
+            const yams::daemon::p2p::P2pQueryContext& ctx) -> yams::Result<nlohmann::json> {
+        sawSignal.store(ctx.cancellationSignal != nullptr, std::memory_order_release);
+        if (ctx.cancelled()) {
+            return yams::Error{yams::ErrorCode::OperationCancelled, "cancelled"};
+        }
+        return nlohmann::json{{"type", "remote_search_result"},
+                              {"ok", true},
+                              {"query", "ping"},
+                              {"total", 0},
+                              {"results", nlohmann::json::array()}};
+    };
+
+    auto nodeA = P2pManager::create(std::move(aOpts), aService);
+    auto nodeB = P2pManager::create(
+        options("client-node", bDir.path, bKey.value().privateKeyPem, 60s, false), bService);
+    REQUIRE(nodeA.has_value());
+    REQUIRE(nodeB.has_value());
+    REQUIRE(nodeA.value()->start().has_value());
+    REQUIRE(nodeB.value()->start().has_value());
+    REQUIRE(nodeA.value()->enrollPeer("client-node", bId.value().spkiPin()).has_value());
+    REQUIRE(nodeB.value()->enrollPeer("server-node", aId.value().spkiPin()).has_value());
+
+    // 1. nodeA connects outbound to nodeB with remember=true, persisting endpoint & remembered.
+    const std::string bEndpoint = "127.0.0.1:" + std::to_string(nodeB.value()->boundPort());
+    REQUIRE(nodeA.value()
+                ->connect(bEndpoint + "?pin=" + bId.value().spkiPin() + "&remember=true")
+                .has_value());
+
+    // 2. Now nodeB connects INBOUND to nodeA; nodeA's atomic inbound update must preserve
+    //    nodeB's endpoint and remembered=true.
+    const std::string aEndpoint = "127.0.0.1:" + std::to_string(nodeA.value()->boundPort());
+    REQUIRE(nodeB.value()
+                ->connect(aEndpoint + "?pin=" + aId.value().spkiPin() + "&remember=false")
+                .has_value());
+
+    auto aPeers = nodeA.value()->peers();
+    REQUIRE(aPeers.has_value());
+    REQUIRE(aPeers.value().size() == 1);
+    CHECK(aPeers.value().front().nodeId == "client-node");
+    CHECK(aPeers.value().front().endpoint == bEndpoint);
+    CHECK(aPeers.value().front().remembered);
+
+    // 3. Query session propagates non-null cancellationSignal into P2pQueryContext.
+    auto conn = yams::daemon::p2p::p2pConnect(yams::daemon::p2p::P2pClientOptions{
+        .host = "127.0.0.1",
+        .port = nodeA.value()->boundPort(),
+        .identity = std::move(bId.value()),
+        .expectedPeerPin = aId.value().spkiPin(),
+        .allowUnpinnedPeer = false,
+        .connectTimeout = 5s,
+        .handshakeTimeout = 5s,
+        .sessionTimeout = 10s,
+    });
+    REQUIRE(conn.has_value());
+    const std::string helloText =
+        nlohmann::json{{"type", "hello"},
+                       {"mode", "query"},
+                       {"protocol", yams::daemon::p2p::kP2pProtocolVersion},
+                       {"schema_version", yams::daemon::p2p::kP2pEnvelopeSchemaVersion},
+                       {"node_id", "client-node"},
+                       {"corpus_id", "manager-corpus"},
+                       {"corpus_epoch", std::uint64_t{1}},
+                       {"max_writer_advance", yams::daemon::p2p::kMaxP2pWriterAdvance},
+                       {"max_writer_window_bytes", yams::daemon::p2p::kMaxP2pWriterWindowBytes}}
+            .dump();
+    REQUIRE(
+        conn.value()
+            .writeFrame(std::span<const std::byte>(
+                            reinterpret_cast<const std::byte*>(helloText.data()), helloText.size()),
+                        5s, yams::daemon::p2p::kP2pMaxControlFrameBytes)
+            .has_value());
+    auto ackFrame = conn.value().readFrame(5s, yams::daemon::p2p::kP2pMaxControlFrameBytes);
+    REQUIRE(ackFrame.has_value());
+    const auto ackJson = nlohmann::json::parse(std::string(
+        reinterpret_cast<const char*>(ackFrame.value().data()), ackFrame.value().size()));
+    REQUIRE(ackJson.value("type", std::string{}) == "hello_ack");
+    const std::string reqText = nlohmann::json{{"type", "remote_search"}, {"query", "ping"}}.dump();
+    REQUIRE(conn.value()
+                .writeFrame(std::span<const std::byte>(
+                                reinterpret_cast<const std::byte*>(reqText.data()), reqText.size()),
+                            5s, yams::daemon::p2p::kP2pMaxControlFrameBytes)
+                .has_value());
+    auto resp = conn.value().readFrame(5s, yams::daemon::p2p::kP2pMaxControlFrameBytes);
+    REQUIRE(resp.has_value());
+    CHECK(sawSignal.load(std::memory_order_acquire));
+    conn.value().close();
+
+    nodeA.value()->stop();
+    nodeB.value()->stop();
+}

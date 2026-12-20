@@ -9,29 +9,23 @@
 #include <unordered_set>
 #include <vector>
 #include <yams/metadata/metadata_repository.h>
-#include <yams/metadata/query_helpers.h>
 #include <yams/metadata/versioning_util.h>
 
 namespace yams::metadata {
 
-Result<std::vector<VersionRetentionCandidate>>
-selectVersionRetentionCandidates(IMetadataRepository& repo, const VersionRetentionPolicy& policy) {
-    if (policy.keepLatest == 0) {
-        return Error{ErrorCode::InvalidArgument, "keepLatest must be at least one"};
-    }
+namespace {
 
-    DocumentQueryOptions options;
-    if (policy.seriesKey) {
-        options.metadataFilters.emplace_back("series_key", *policy.seriesKey);
-    }
-    auto documentsResult = repo.queryDocuments(options);
-    if (!documentsResult) {
-        return documentsResult.error();
+Result<void> appendRetentionCandidatesForDocs(IMetadataRepository& repo,
+                                              const std::vector<DocumentInfo>& documents,
+                                              std::size_t keepLatest,
+                                              std::vector<VersionRetentionCandidate>& candidates) {
+    if (documents.empty()) {
+        return {};
     }
 
     std::vector<int64_t> ids;
-    ids.reserve(documentsResult.value().size());
-    for (const auto& document : documentsResult.value()) {
+    ids.reserve(documents.size());
+    for (const auto& document : documents) {
         ids.push_back(document.id);
     }
     auto metadataResult = repo.getMetadataForDocuments(ids);
@@ -41,7 +35,7 @@ selectVersionRetentionCandidates(IMetadataRepository& repo, const VersionRetenti
 
     std::unordered_map<std::string, std::vector<VersionRetentionCandidate>> series;
     std::unordered_set<int64_t> latestDocumentIds;
-    for (const auto& document : documentsResult.value()) {
+    for (const auto& document : documents) {
         const auto metadataIt = metadataResult.value().find(document.id);
         if (metadataIt == metadataResult.value().end()) {
             continue;
@@ -69,7 +63,6 @@ selectVersionRetentionCandidates(IMetadataRepository& repo, const VersionRetenti
             {document, version, seriesIt->second.asString()});
     }
 
-    std::vector<VersionRetentionCandidate> candidates;
     for (auto& entry : series) {
         auto& versions = entry.second;
         std::sort(versions.begin(), versions.end(),
@@ -84,15 +77,119 @@ selectVersionRetentionCandidates(IMetadataRepository& repo, const VersionRetenti
                       }
                       return left.document.indexedTime > right.document.indexedTime;
                   });
-        if (versions.size() > policy.keepLatest) {
-            for (auto it =
-                     std::next(versions.begin(), static_cast<std::ptrdiff_t>(policy.keepLatest));
+        if (versions.size() > keepLatest) {
+            for (auto it = std::next(versions.begin(), static_cast<std::ptrdiff_t>(keepLatest));
                  it != versions.end(); ++it) {
                 if (!latestDocumentIds.contains(it->document.id)) {
                     candidates.push_back(*it);
                 }
             }
         }
+    }
+    return {};
+}
+
+} // namespace
+
+Result<std::vector<VersionRetentionCandidate>>
+selectVersionRetentionCandidates(IMetadataRepository& repo, const VersionRetentionPolicy& policy) {
+    if (policy.keepLatest == 0) {
+        return Error{ErrorCode::InvalidArgument, "keepLatest must be at least one"};
+    }
+
+    std::vector<VersionRetentionCandidate> candidates;
+    if (policy.seriesKey) {
+        DocumentQueryOptions options;
+        options.metadataFilters.emplace_back("series_key", *policy.seriesKey);
+        auto documentsResult = repo.queryDocuments(options);
+        if (!documentsResult) {
+            return documentsResult.error();
+        }
+        if (auto res = appendRetentionCandidatesForDocs(repo, documentsResult.value(),
+                                                        policy.keepLatest, candidates);
+            !res) {
+            return res.error();
+        }
+        if (policy.maxCandidates > 0 && candidates.size() > policy.maxCandidates) {
+            candidates.resize(policy.maxCandidates);
+        }
+        return candidates;
+    }
+
+    auto overCapSeries = repo.findOverCapVersionSeries(policy.keepLatest, policy.maxCandidates);
+    if (!overCapSeries) {
+        if (overCapSeries.error().code != ErrorCode::NotImplemented) {
+            return overCapSeries.error();
+        }
+        auto documentsResult = repo.queryDocuments(DocumentQueryOptions{});
+        if (!documentsResult) {
+            return documentsResult.error();
+        }
+        if (auto res = appendRetentionCandidatesForDocs(repo, documentsResult.value(),
+                                                        policy.keepLatest, candidates);
+            !res) {
+            return res.error();
+        }
+        if (policy.maxCandidates > 0 && candidates.size() > policy.maxCandidates) {
+            candidates.resize(policy.maxCandidates);
+        }
+        return candidates;
+    }
+
+    if (overCapSeries.value().empty()) {
+        return candidates;
+    }
+
+    std::unordered_set<int64_t> seenDocIds;
+    if (policy.maxCandidates > 0) {
+        // Bounded mode: hydrate one over-cap series at a time and stop as soon as we have
+        // collected enough candidates so large backlogs never scan remaining series.
+        candidates.reserve(policy.maxCandidates);
+        for (const auto& seriesKey : overCapSeries.value()) {
+            DocumentQueryOptions options;
+            options.metadataFilters.emplace_back("series_key", seriesKey);
+            auto seriesDocs = repo.queryDocuments(options);
+            if (!seriesDocs) {
+                return seriesDocs.error();
+            }
+            std::vector<DocumentInfo> uniqueDocs;
+            uniqueDocs.reserve(seriesDocs.value().size());
+            for (auto& doc : seriesDocs.value()) {
+                if (seenDocIds.insert(doc.id).second) {
+                    uniqueDocs.push_back(std::move(doc));
+                }
+            }
+            if (auto res = appendRetentionCandidatesForDocs(repo, uniqueDocs, policy.keepLatest,
+                                                            candidates);
+                !res) {
+                return res.error();
+            }
+            if (candidates.size() >= policy.maxCandidates) {
+                candidates.resize(policy.maxCandidates);
+                break;
+            }
+        }
+        return candidates;
+    }
+
+    std::vector<DocumentInfo> documents;
+    for (const auto& seriesKey : overCapSeries.value()) {
+        DocumentQueryOptions options;
+        options.metadataFilters.emplace_back("series_key", seriesKey);
+        auto seriesDocs = repo.queryDocuments(options);
+        if (!seriesDocs) {
+            return seriesDocs.error();
+        }
+        for (auto& doc : seriesDocs.value()) {
+            if (seenDocIds.insert(doc.id).second) {
+                documents.push_back(std::move(doc));
+            }
+        }
+    }
+
+    if (auto res = appendRetentionCandidatesForDocs(repo, documents, policy.keepLatest, candidates);
+        !res) {
+        return res.error();
     }
     return candidates;
 }
@@ -155,7 +252,7 @@ collectDocumentVersionHistory(IMetadataRepository& repo, const std::string& name
         }
     }
 
-    {
+    if (normalized.find('/') == std::string::npos) {
         DocumentQueryOptions opts;
         opts.fileName = normalized;
         opts.currentPathsOnly = false;
@@ -334,57 +431,140 @@ int64_t applyPathSeriesVersioning(MetadataRepository& repo, const std::string& f
         return 0;
     }
 
-    int64_t maxVersion = 0;
-    auto updateVersionFromDoc = [&](const DocumentInfo& doc) {
-        auto verRes = repo.getMetadata(doc.id, "version");
-        if (verRes && verRes.value().has_value()) {
-            try {
-                const int64_t v = verRes.value().value().asInteger();
-                if (v > maxVersion || !prevLatestHint.has_value()) {
-                    maxVersion = v;
-                    prevLatestHint = doc;
-                }
-            } catch (const std::exception& ex) {
-                spdlog::debug("Versioning: ignoring invalid prior version metadata for doc {}: {}",
-                              doc.id, ex.what());
-            } catch (...) {
-                spdlog::debug("Versioning: ignoring invalid prior version metadata for doc {}",
-                              doc.id);
-            }
-        }
-    };
-
-    if (prevLatestHint.has_value()) {
-        updateVersionFromDoc(*prevLatestHint);
-    }
-
     try {
         const auto seriesKey = filePath;
-        auto prevListRes = queryDocumentsByPattern(repo, seriesKey);
-        if (!prevListRes) {
-            spdlog::warn("Versioning: queryDocumentsByPattern failed for '{}': {}", filePath,
-                         prevListRes.error().message);
-            return 0;
+
+        // Collect all prior candidates via exact path + series_key metadata (avoiding SQL LIKE
+        // wildcard bugs for paths containing '%' or '_').
+        std::vector<DocumentInfo> priorDocs;
+        std::unordered_set<int64_t> seenPriorIds;
+        auto addPriorDoc = [&](const DocumentInfo& doc) {
+            if (doc.id == newDocumentId) {
+                return;
+            }
+            if (seenPriorIds.insert(doc.id).second) {
+                priorDocs.push_back(doc);
+            }
+        };
+
+        if (prevLatestHint.has_value()) {
+            if (prevLatestHint->id == newDocumentId) {
+                prevLatestHint.reset();
+            } else {
+                addPriorDoc(*prevLatestHint);
+            }
         }
 
-        const auto& prevList = prevListRes.value();
-        for (const auto& d : prevList) {
-            if (d.id == newDocumentId)
-                continue;
-            if (prevLatestHint.has_value() && d.id == prevLatestHint->id)
-                continue;
-            spdlog::info("Versioning: existing candidate id={} path={}", d.id, d.filePath);
+        {
+            DocumentQueryOptions exactOpts;
+            exactOpts.exactPath = seriesKey;
+            auto exactRes = repo.queryDocuments(exactOpts);
+            if (!exactRes) {
+                spdlog::warn("Versioning: exactPath query failed for '{}': {}", filePath,
+                             exactRes.error().message);
+                return 0;
+            }
+            for (const auto& doc : exactRes.value()) {
+                addPriorDoc(doc);
+            }
+        }
 
-            auto isLatestRes = repo.getMetadata(d.id, "is_latest");
-            if (isLatestRes && isLatestRes.value().has_value() &&
-                // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-                isLatestRes.value().value().asBoolean()) {
-                prevLatestHint = d;
-                updateVersionFromDoc(d);
-                break;
+        {
+            DocumentQueryOptions seriesOpts;
+            seriesOpts.metadataFilters.emplace_back("series_key", seriesKey);
+            auto seriesRes = repo.queryDocuments(seriesOpts);
+            if (!seriesRes) {
+                spdlog::warn("Versioning: series_key query failed for '{}': {}", filePath,
+                             seriesRes.error().message);
+                return 0;
+            }
+            for (const auto& doc : seriesRes.value()) {
+                addPriorDoc(doc);
+            }
+        }
+
+        std::unordered_map<int64_t, std::unordered_map<std::string, MetadataValue>> metaByDoc;
+        if (!priorDocs.empty()) {
+            std::vector<int64_t> priorIds;
+            priorIds.reserve(priorDocs.size());
+            for (const auto& doc : priorDocs) {
+                priorIds.push_back(doc.id);
+            }
+            auto metaRes = repo.getMetadataForDocuments(priorIds);
+            if (!metaRes) {
+                spdlog::warn("Versioning: getMetadataForDocuments failed for '{}': {}", filePath,
+                             metaRes.error().message);
+                return 0;
+            }
+            metaByDoc = std::move(metaRes).value();
+        }
+
+        int64_t maxVersion = 0;
+        std::optional<DocumentInfo> selectedPrevLatest;
+        int64_t selectedLatestVersion = -1;
+        std::optional<DocumentInfo> highestVersionDoc;
+        int64_t highestVersion = -1;
+        std::unordered_set<int64_t> staleLatestSet;
+        std::vector<int64_t> staleLatestIds;
+
+        auto markStaleLatest = [&](int64_t docId) {
+            if (docId != newDocumentId && staleLatestSet.insert(docId).second) {
+                staleLatestIds.push_back(docId);
+            }
+        };
+
+        for (const auto& doc : priorDocs) {
+            spdlog::trace("Versioning: existing candidate id={} path={}", doc.id, doc.filePath);
+
+            int64_t docVersion = 0;
+            bool docIsLatest = false;
+            if (const auto metaIt = metaByDoc.find(doc.id); metaIt != metaByDoc.end()) {
+                if (const auto verIt = metaIt->second.find("version");
+                    verIt != metaIt->second.end()) {
+                    try {
+                        docVersion = verIt->second.asInteger();
+                    } catch (const std::exception& ex) {
+                        spdlog::debug(
+                            "Versioning: ignoring invalid prior version metadata for doc {}: {}",
+                            doc.id, ex.what());
+                    } catch (...) {
+                        spdlog::debug(
+                            "Versioning: ignoring invalid prior version metadata for doc {}",
+                            doc.id);
+                    }
+                }
+                if (const auto latestIt = metaIt->second.find("is_latest");
+                    latestIt != metaIt->second.end() &&
+                    (latestIt->second.asBoolean() || latestIt->second.asString() == "true")) {
+                    docIsLatest = true;
+                }
             }
 
-            updateVersionFromDoc(d);
+            if (docVersion > maxVersion) {
+                maxVersion = docVersion;
+            }
+            if (!highestVersionDoc.has_value() || docVersion > highestVersion) {
+                highestVersion = docVersion;
+                highestVersionDoc = doc;
+            }
+            if (docIsLatest) {
+                markStaleLatest(doc.id);
+                if (!selectedPrevLatest.has_value() || docVersion > selectedLatestVersion) {
+                    selectedLatestVersion = docVersion;
+                    selectedPrevLatest = doc;
+                }
+            }
+        }
+
+        if (!selectedPrevLatest.has_value()) {
+            if (prevLatestHint.has_value()) {
+                selectedPrevLatest = prevLatestHint;
+            } else if (highestVersionDoc.has_value()) {
+                selectedPrevLatest = highestVersionDoc;
+            }
+        }
+        if (selectedPrevLatest.has_value()) {
+            markStaleLatest(selectedPrevLatest->id);
         }
 
         if (auto headRevRes = repo.getPathHeadRevision(seriesKey);
@@ -393,23 +573,25 @@ int64_t applyPathSeriesVersioning(MetadataRepository& repo, const std::string& f
         }
 
         int64_t newVersion = maxVersion > 0 ? (maxVersion + 1) : 1;
-        std::vector<std::tuple<int64_t, std::string, MetadataValue>> metadataEntries;
-        metadataEntries.reserve(prevLatestHint.has_value() ? 4U : 3U);
-
-        if (prevLatestHint.has_value()) {
-            metadataEntries.emplace_back(prevLatestHint->id, "is_latest", MetadataValue(false));
-
-            if (insertVersionEdge && prevLatestHint->id != newDocumentId) {
-                DocumentRelationship rel;
-                rel.parentId = prevLatestHint->id;
-                rel.childId = newDocumentId;
-                rel.relationshipType = RelationshipType::VersionOf;
-                rel.createdTime =
-                    std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
-                (void)repo.insertRelationship(rel);
-            }
-
+        if (selectedPrevLatest.has_value()) {
             newVersion = (maxVersion > 0 ? maxVersion : 1) + 1;
+        }
+
+        std::vector<std::tuple<int64_t, std::string, MetadataValue>> metadataEntries;
+        metadataEntries.reserve(staleLatestIds.size() + 3U);
+        for (const int64_t staleId : staleLatestIds) {
+            metadataEntries.emplace_back(staleId, "is_latest", MetadataValue(false));
+        }
+
+        if (insertVersionEdge && selectedPrevLatest.has_value() &&
+            selectedPrevLatest->id != newDocumentId) {
+            DocumentRelationship rel;
+            rel.parentId = selectedPrevLatest->id;
+            rel.childId = newDocumentId;
+            rel.relationshipType = RelationshipType::VersionOf;
+            rel.createdTime =
+                std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+            (void)repo.insertRelationship(rel);
         }
 
         metadataEntries.emplace_back(newDocumentId, "version", MetadataValue(newVersion));
@@ -417,25 +599,10 @@ int64_t applyPathSeriesVersioning(MetadataRepository& repo, const std::string& f
         metadataEntries.emplace_back(newDocumentId, "series_key", MetadataValue(seriesKey));
         applyVersioningMetadataWrites(repo, metadataEntries);
 
-        if (auto latestRes = repo.getMetadata(newDocumentId, "is_latest");
-            latestRes && latestRes.value().has_value()) {
-            spdlog::info("Versioning: verification new_id={} latest={}", newDocumentId,
-                         // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-                         latestRes.value()->asBoolean());
-        }
-
-        if (prevLatestHint.has_value()) {
-            if (auto prevRes = repo.getMetadata(prevLatestHint->id, "is_latest");
-                prevRes && prevRes.value().has_value()) {
-                spdlog::info("Versioning: verification prev_id={} latest={}", prevLatestHint->id,
-                             // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-                             prevRes.value()->asBoolean());
-            }
-        }
-
-        spdlog::info("Versioning: path='{}' new_id={} version={} prev_latest={}", seriesKey,
-                     newDocumentId, newVersion,
-                     prevLatestHint.has_value() ? prevLatestHint->id : 0);
+        spdlog::debug("Versioning: path='{}' new_id={} version={} prev_latest={} cleared_stale={}",
+                      seriesKey, newDocumentId, newVersion,
+                      selectedPrevLatest.has_value() ? selectedPrevLatest->id : 0,
+                      staleLatestIds.size());
 
         return newVersion;
     } catch (const std::exception& ex) {

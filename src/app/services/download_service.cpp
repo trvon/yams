@@ -9,6 +9,7 @@
 #include <yams/detection/file_type_detector.h>
 #include <yams/downloader/downloader.hpp>
 #include <yams/extraction/extraction_util.h>
+#include <yams/metadata/metadata_repository.h>
 
 namespace fs = std::filesystem;
 

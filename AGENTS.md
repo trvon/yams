@@ -39,16 +39,54 @@ milliseconds, as JSON:
 
 ## Development Memory
 
-Store development audits, plans, decisions, and handoffs in YAMS with task/source/
-phase metadata, not as new local Markdown documents. Keep repository instructions
-here; keep executable tests and raw benchmark artifacts in their normal locations.
-Before removing a local note after ingestion, hydrate its returned hash and verify
-the content. An add acknowledgement is not a successful read-back. If hydration
-fails, report the blocker and preserve the only recoverable copy until it is safe
-to remove; do not describe the migration as complete.
-Evolve mutable notes/boards in place with `--expect-hash <prev|none>` + `--hash-only`,
-flip state/tags with `yams update --name <n> --latest --tags ... --remove-tags ...`,
-and inspect deltas with `yams diff <name>` / `yams cat <name> --version N`.
+Store development audits, plans, decisions, and handoffs in YAMS (`project=yams`)
+with `project`/`task`/`source`/`phase`/`owner`/`status` metadata, not as new local
+Markdown documents. Keep repository instructions here; keep executable tests and
+raw benchmark artifacts in their normal locations.
+Before removing a local note after ingestion, hydrate its returned hash
+(`yams cat --hash <hash>`) and verify the content. An add acknowledgement is not
+a successful read-back. If hydration fails, report the blocker and preserve the
+only recoverable copy until it is safe to remove; do not describe the migration as
+complete.
+
+## Multi-Agent Coordination Protocol (CAS + TTL)
+
+All swarm and parallel subagent workers MUST coordinate through these four
+race-free YAMS primitives (adapted from `../family-tree/AGENTS.md`):
+
+1. **Atomic Slice Leases (zero duplicate work):** Claim a slice before auditing,
+   editing, or benchmarking (`--if-not-exists --ttl 30m`). On `Conflict`, another
+   agent holds an unexpired lease—immediately pick an unclaimed slice:
+   ```bash
+   printf 'owner=%s slice=%s scope=%s\n' "$OWNER" "$SLICE" "$SCOPE" | yams add - \
+     --name "slice:$SLICE" --if-not-exists --ttl 30m --global --hash-only \
+     --metadata "project=yams,task=$TASK,phase=start,owner=$OWNER,source=note,status=open"
+   ```
+2. **Optimistic CAS Coordination Board (`board/yams-active` or `board/yams-perf`):**
+   Read the current head via `yams list --latest-per-name --format json --show-metadata --metadata "project=yams"`
+   and `yams cat --hash <head>`, merge updates, and write back atomically:
+   ```bash
+   printf '%s\n' "$UPDATED_BOARD" | yams add - \
+     --name "board/yams-active" --expect-hash "${HEAD:-none}" --global --sync --hash-only \
+     --metadata "project=yams,task=$TASK,phase=checkpoint,owner=$OWNER,source=note,status=open"
+   ```
+   On `Conflict`, re-read the new head, merge, and retry. Inspect deltas with
+   `yams diff "board/yams-active"` / `yams cat "board/yams-active" --version N`.
+3. **Verified Durable Findings & Non-Fixes:** Persist audits, baselines, and
+   ruled-out hypotheses with `project=yams,task=...,phase=checkpoint|complete,owner=...,source=benchmark|research|evidence|decision,status=open|corroborated|ruled_out`
+   and verify read-back with `yams cat --hash <returned-hash>`.
+4. **Atomic Status / Corroboration Flip (stop pile-ons):** Enforce a 2-agent
+   corroboration cap (1 discoverer + 1 corroborator) and race-free status flips:
+   ```bash
+   yams update --hash <finding-hash> --expect-meta status=open \
+     --metadata "status=corroborated" --metadata "corroborated_by=$OWNER"
+   ```
+5. **Single-Writer Guardrails:** Parallel editing workers use isolated worktrees
+   (`workspace:"share"` / `git worktree`) and publish findings to YAMS. Never run
+   concurrent `meson compile` invocations against the same build directory
+   (`build/debug`, `build/release`, `build/profiling`), and designate a single
+   benchmark/profiler owner so `xctrace` / `xplan` / `multi_agent_capacity_bench`
+   runs are never contaminated by parallel builds.
 
 ## Mobile Host Consumers
 
@@ -101,6 +139,31 @@ Keep physical-device claims separate and reproducible.
   stable when headers move. Use quoted relative includes only for private,
   non-installed implementation headers or explicit test/bootstrap exceptions.
 - Prefer `YAMS_HAS_*` gates from `include/yams/core/cpp23_features.hpp`.
+
+## Readability, Intent & Debloat
+
+Code is read far more often than it is written. Express ideas and intent clearly
+for human readers, and actively remove bloat rather than layering around it.
+
+- **Express intent in names, types, and control flow:** name types, functions,
+  and variables for what they mean in the domain (avoid generic `process`,
+  `handle`, `helper`, `data` when a concrete name exists). Prefer strong types,
+  `enum class`, and small named structs over mystery booleans or positional
+  tuples. Flatten deep nesting with early returns and small, well-named helpers.
+- **Comments explain *why* and invariants, not *what*:** document non-obvious
+  invariants, ownership/lifetime/thread contracts (e.g., which strand/lock owns
+  state), wire/format constraints, and deliberate trade-offs. Delete stale
+  comments, commented-out code, and narrating comments that restate the next
+  line.
+- **Debloat when touching code (net-negative is a win):** delete verified dead
+  helpers, unreachable branches, duplicate formatters/parsers (reuse canonical
+  utilities like `ui::format_bytes`), speculative knobs, and pass-through
+  wrappers that add indirection without clarifying ownership or invariants.
+  Verify zero callers via `clice query references` / `yams grep` (including
+  plugins, tests, and platform paths) before deleting.
+- **Keep seams real and functions scoped:** split oversized TUs or multi-hundred-
+  line functions along genuine domain/ownership boundaries (auditing with
+  `cpp-seam-audit` first), not into trivial one-line indirections.
 
 ## Engineering Quality Loop (C++)
 
@@ -326,11 +389,10 @@ daemon pinned a weak machine's CPU with p2p and topology work.
   (`setup.sh Profiling`, Linux x86, pinned cores and RAM): idle CPU and RSS
   over time with the feature on. Profile before and after. Code reading is not
   evidence of a fix.
-- Gaps as of 2026-10: `BackgroundTaskManager`, `p2p_transport` (accept thread,
-  one thread per session, 5 s reconnect loop) and `WriteCoordinator` do not
-  consult the governor. Topology rebuilds and semantic maintenance are admitted
-  through `admitDeferrable` but then run to completion with no pressure check
-  inside `TopologyManager::runRebuild`. Fix these before adding background work.
+- Baseline governor wiring is in place for `BackgroundTaskManager` (per-batch
+  checks), `p2p_transport` / `p2p_manager` (`canAdmitWork`), `WriteCoordinator`
+  (`pressureLevelProvider`), and `TopologyManager::runRebuild` (pre-load defer +
+  route-fit cancellation). Any new background loop must follow the same pattern.
 
 ## Bug-Bounty (Repo Use)
 

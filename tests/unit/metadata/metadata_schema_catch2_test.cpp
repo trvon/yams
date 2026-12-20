@@ -579,6 +579,25 @@ TEST_CASE_METHOD(MetadataSchemaFixture, "Search history",
         CHECK((recent[0].query == "query 9"));
         CHECK((recent[1].query == "query 8"));
     }
+
+    SECTION("Batched recordSearchQuery flushes on getRecentSearches and enforces retention cap") {
+        const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+        for (int i = 0; i < 8; ++i) {
+            SearchHistoryEntry entry;
+            entry.query = "batched " + std::to_string(i);
+            entry.queryTime = now + std::chrono::seconds(i);
+            entry.resultsCount = i;
+            entry.executionTimeMs = 1;
+            REQUIRE(repo_->recordSearchQuery(entry, 5).has_value());
+        }
+
+        auto recentResult = repo_->getRecentSearches(10);
+        REQUIRE(recentResult.has_value());
+        const auto& recent = recentResult.value();
+        REQUIRE(recent.size() == 5);
+        CHECK(recent[0].query == "batched 7");
+        CHECK(recent[4].query == "batched 3");
+    }
 }
 
 TEST_CASE_METHOD(MetadataSchemaFixture, "Saved queries",

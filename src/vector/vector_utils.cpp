@@ -4,13 +4,13 @@
 
 namespace yams::vector::vector_utils {
 
-std::vector<float> normalize(const std::vector<float>& vector) {
+std::vector<float> normalize(std::span<const float> vector) {
     float norm = 0.0f;
     for (float v : vector)
         norm += v * v;
     norm = std::sqrt(norm);
     if (norm == 0.0f)
-        return vector;
+        return std::vector<float>(vector.begin(), vector.end());
 
     std::vector<float> normalized;
     normalized.reserve(vector.size());
@@ -19,7 +19,7 @@ std::vector<float> normalize(const std::vector<float>& vector) {
     return normalized;
 }
 
-double computeCosineSimilarity(const std::vector<float>& a, const std::vector<float>& b) {
+double computeCosineSimilarity(std::span<const float> a, std::span<const float> b) {
     if (a.size() != b.size()) {
         return 0.0;
     }

@@ -2,13 +2,7 @@
 #include <yams/chunking/chunker.h>
 #include <yams/crypto/hasher.h>
 
-#if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
-#include <format>
-namespace yamsfmt = std;
-#else
 #include <spdlog/fmt/fmt.h>
-namespace yamsfmt = fmt;
-#endif
 
 #include <algorithm>
 #include <fstream>
@@ -76,7 +70,7 @@ std::vector<Chunk> RabinChunker::chunkDataImpl(std::span<const std::byte> data, 
 std::vector<Chunk> RabinChunker::chunkFile(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
     if (!file) {
-        throw std::runtime_error(yamsfmt::format("Failed to open file: {}", path.string()));
+        throw std::runtime_error(fmt::format("Failed to open file: {}", path.string()));
     }
 
     // Get file size

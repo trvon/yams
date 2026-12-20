@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <span>
 #include <sstream>
+#include <yams/api/content_store.h>
 #include <yams/app/services/services.hpp>
 #include <yams/common/gitignore.h>
 #include <yams/common/pattern_utils.h>
@@ -14,6 +15,9 @@
 #include <yams/crypto/hasher.h>
 #include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/ServiceManager.h>
+#include <yams/daemon/components/WriteCoordinator.h>
+#include <yams/metadata/kg_write_buffer.h>
+#include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/tree_builder.h>
 #include <yams/storage/storage_engine.h>
 
@@ -326,6 +330,25 @@ public:
                          "failed={}",
                          response.filesProcessed, response.filesIndexed, response.filesSkipped,
                          response.filesFailed);
+
+            if (ctx_.metadataRepo && !req.directoryTags.empty()) {
+                std::filesystem::path tagDirPath = dirPath;
+                std::error_code dirCanonEc;
+                if (!tagDirPath.is_absolute() && std::filesystem::exists(tagDirPath, dirCanonEc) &&
+                    !dirCanonEc) {
+                    auto canonical = std::filesystem::weakly_canonical(tagDirPath, dirCanonEc);
+                    if (!dirCanonEc && !canonical.empty()) {
+                        tagDirPath = std::move(canonical);
+                    }
+                }
+                auto tagRes = ctx_.metadataRepo->setPathTreeNodeTags(tagDirPath.generic_string(),
+                                                                     req.directoryTags);
+                if (!tagRes) {
+                    spdlog::warn("[IndexingService] Failed to attach {} directory tags to '{}': {}",
+                                 req.directoryTags.size(), tagDirPath.generic_string(),
+                                 tagRes.error().message);
+                }
+            }
 
             // Use the pre-generated snapshot ID
             response.snapshotId = snapshotId;

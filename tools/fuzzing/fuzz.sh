@@ -16,6 +16,9 @@ Commands:
     fuzz <target>         Run AFL++ fuzzer in Docker (e.g., p2p_protocol, p2p_delta, ipc_protocol)
     local <target> [libFuzzer args...]
                           Run a local libFuzzer build over data/fuzz/corpus/<target>
+    campaign <group> [seconds_per_target]
+                          Run a sequential campaign over target group: p2p, ingestion, all
+                          (default: 60s/target; FUZZ_MODE=local|docker, default: local)
     exec <command>        Run a command inside the fuzzing container
     shell                 Open interactive shell in container
     clean                 Remove Docker image
@@ -30,12 +33,15 @@ does not ship it). Every project object gets -fsanitize=fuzzer-no-link plus ASan
 On macOS with Homebrew LLVM, also export BOOST_ROOT=\$(brew --prefix) before meson setup.
 FUZZ_BUILD_DIR selects another build directory (default: build/fuzz). New corpus units and
 crash-* artifacts land in <build-dir>/fuzz-runs/<target>/. A dictionary is passed automatically
-when tools/fuzzing/dicts/<target>.dict exists (p2p_* targets fall back to dicts/p2p.dict).
+when tools/fuzzing/dicts/<target>.dict exists (p2p_* targets fall back to dicts/p2p.dict;
+ingestion_*, add_document, and text_extractors fall back to dicts/ingestion.dict).
 
 Examples:
   $0 build
   AFL_FUZZ_SECONDS=60 $0 fuzz p2p_protocol
   $0 local p2p_json -max_total_time=60
+  $0 campaign p2p 600
+  FUZZ_MODE=docker $0 campaign ingestion 600
   $0 shell
 EOF
     exit 1
@@ -48,6 +54,8 @@ dict_for_target() {
         echo "dicts/${target}.dict"
     elif [[ "$target" == p2p_* && -f "${SCRIPT_DIR}/dicts/p2p.dict" ]]; then
         echo "dicts/p2p.dict"
+    elif [[ ("$target" == ingestion_* || "$target" == "add_document" || "$target" == "text_extractors") && -f "${SCRIPT_DIR}/dicts/ingestion.dict" ]]; then
+        echo "dicts/ingestion.dict"
     fi
 }
 
@@ -136,6 +144,92 @@ cmd_local() {
         "${run_dir}/corpus" "${seeds}"
 }
 
+cmd_campaign() {
+    local group="${1:-}"
+    local seconds="${2:-60}"
+    local mode="${FUZZ_MODE:-local}"
+
+    if [[ -z "$group" ]]; then
+        echo "Error: campaign group required (p2p, ingestion, all)"
+        exit 1
+    fi
+    if [[ ! "$seconds" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Error: seconds_per_target must be a positive integer (got: ${seconds})"
+        exit 1
+    fi
+    if [[ "$mode" != "local" && "$mode" != "docker" ]]; then
+        echo "Error: FUZZ_MODE must be 'local' or 'docker' (got: ${mode})"
+        exit 1
+    fi
+
+    local p2p_targets=(
+        p2p_invite_trust
+        p2p_connstr
+        p2p_json
+        p2p_protocol
+        p2p_delta
+        p2p_handshake
+        p2p_delta_stream
+        p2p_inbound
+    )
+    local ingestion_targets=(
+        ingestion_pipeline
+        text_extractors
+        add_document
+        utf8
+        compressed_block
+    )
+
+    local targets=()
+    case "$group" in
+        p2p) targets=("${p2p_targets[@]}") ;;
+        ingestion) targets=("${ingestion_targets[@]}") ;;
+        all) targets=("${p2p_targets[@]}" "${ingestion_targets[@]}") ;;
+        *)
+            echo "Error: unknown campaign group '${group}' (expected: p2p, ingestion, all)"
+            exit 1
+            ;;
+    esac
+
+    echo "=== Fuzz Campaign: group=${group} mode=${mode} seconds_per_target=${seconds} targets=${#targets[@]} ==="
+
+    local results=()
+    local passed=0
+    local failed=0
+    local target rc
+    for target in "${targets[@]}"; do
+        echo ""
+        echo "--- [campaign] target=${target} (${seconds}s, mode=${mode}) ---"
+        set +e
+        if [[ "$mode" == "local" ]]; then
+            cmd_local "$target" "-max_total_time=${seconds}"
+            rc=$?
+        else
+            AFL_FUZZ_SECONDS="${seconds}" cmd_fuzz "$target"
+            rc=$?
+        fi
+        set -e
+
+        if [[ $rc -eq 0 ]]; then
+            results+=("PASS  ${target}")
+            passed=$((passed + 1))
+        else
+            results+=("CRASH ${target} (exit=${rc})")
+            failed=$((failed + 1))
+        fi
+    done
+
+    echo ""
+    echo "=== Fuzz Campaign Summary (${group}, mode=${mode}, ${seconds}s/target) ==="
+    local line
+    for line in "${results[@]}"; do
+        echo "  ${line}"
+    done
+    echo "Total: ${#targets[@]} | Passed: ${passed} | Crashed/Failed: ${failed}"
+
+    [[ $failed -eq 0 ]]
+}
+
 cmd_exec() {
     if [[ $# -eq 0 ]]; then
         echo "Error: command required"
@@ -161,6 +255,7 @@ case "$1" in
     build) cmd_build ;;
     fuzz) shift; cmd_fuzz "$@" ;;
     local) shift; cmd_local "$@" ;;
+    campaign) shift; cmd_campaign "$@" ;;
     exec) shift; cmd_exec "$@" ;;
     shell) cmd_shell ;;
     clean) cmd_clean ;;

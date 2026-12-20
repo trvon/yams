@@ -4,45 +4,54 @@
 // These interfaces define stable contracts for search, grep, document, and restore operations,
 // enabling strict feature parity between CLI tools and the MCP server.
 
+#include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
-#include <yams/api/content_store.h>
-#include <yams/core/task.h>
 #include <yams/core/types.h>
 #include <yams/downloader/downloader.hpp>
-#include <yams/metadata/kg_write_buffer.h>
-#include <yams/metadata/metadata_insert_writer.h>
-#include <yams/metadata/metadata_repository.h>
 #include <yams/search/query_concept_extractor.h>
-#include <yams/search/search_engine.h>
-#include <yams/search/search_execution_context.h>
-// Required for yams::extraction::IContentExtractor
-#include <yams/extraction/content_extractor.h>
+#include <yams/search/search_results.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
-#include <boost/asio/any_io_executor.hpp>
 
-// Forward declarations for LLM-optimized utilities
-// Forward declare daemon ServiceManager used in AppContext
+// Forward declarations to avoid pulling heavy transitive headers into every service consumer.
+namespace yams::api {
+class IContentStore;
+}
+
 namespace yams::daemon {
 class ServiceManager;
 class WriteCoordinator;
 } // namespace yams::daemon
 
-// Forward declare KnowledgeGraphStore for AppContext
-namespace yams::metadata {
-class KnowledgeGraphStore;
+namespace yams::extraction {
+class IContentExtractor;
 }
 
-// Forward declare VectorDatabase for AppContext
+namespace yams::metadata {
+class KGWriteBuffer;
+class KnowledgeGraphStore;
+class MetadataInsertWriter;
+class MetadataRepository;
+} // namespace yams::metadata
+
+namespace yams::search {
+class SearchEngine;
+struct SearchExecutionContext;
+} // namespace yams::search
+
 namespace yams::vector {
 class VectorDatabase;
 }
@@ -104,8 +113,9 @@ std::vector<std::string> buildCwdScopePatterns(const std::string& directory);
 
 namespace yams::app::services {
 
-// Forward declare IGraphQueryService
+// Forward declare IGraphQueryService and VerifiedBlobCache
 class IGraphQueryService;
+class VerifiedBlobCache;
 
 // Shared application context for services. Construct once and pass to service implementations.
 
@@ -117,6 +127,10 @@ struct AppContext {
     // Host-owned daemon state without a yams_app_services -> yams_daemon link dependency.
     // When absent, standalone/in-process callers receive the conservative default context.
     std::function<search::SearchExecutionContext()> searchExecutionContextProvider;
+    // Optional host-owned advisory cap on intra-request grep worker parallelism (wired to
+    // ResourceGovernor/TuneAdvisor in daemon mode so grep avoids raw hardware_concurrency()/
+    // getloadavg() syscalls on every RPC).
+    std::function<std::uint32_t()> grepWorkerCapProvider;
     boost::asio::any_io_executor workerExecutor;
     std::shared_ptr<api::IContentStore> store;
     std::shared_ptr<metadata::MetadataRepository> metadataRepo;
@@ -153,6 +167,11 @@ struct AppContext {
     // (list, grep, search) check it between items and return OperationCancelled so request
     // handlers release their worker threads within the shutdown join budget.
     std::shared_ptr<const std::atomic<bool>> cancellationSignal;
+
+    // Optional host-owned sharded LRU cache of already-verified immutable CAS blobs (used by
+    // read-heavy services like GrepServiceImpl without altering ContentStore::retrieveBytes()
+    // on-disk tamper verification semantics).
+    std::shared_ptr<VerifiedBlobCache> verifiedBlobCache;
 };
 
 /// True once the host asked in-flight service work to stop (daemon shutdown).
@@ -504,7 +523,7 @@ struct StoreDocumentRequest {
     // Embedding/indexing control
     bool noEmbeddings{false};              // disable embedding generation
     bool skipInlineContentIndexing{false}; // async caller will dispatch post-ingest content index
-    bool combineMetadataPathTree{false};   // async caller may fold path-tree into metadata txn
+    bool combineMetadataPathTree{true};    // fold path-tree into metadata txn by default
 
     // Optional hash hint computed by the daemon front door before enqueueing async ingest.
     // When the backing file still matches the captured fingerprint, the content store can
@@ -518,9 +537,14 @@ struct StoreDocumentRequest {
     std::vector<std::string> includePatterns; // glob patterns to include
     std::vector<std::string> excludePatterns; // glob patterns to exclude
 
-    // Scratchpad / TTL / CAS options
+    // Scratchpad / TTL / CAS / integrity / lease-cap options
     std::optional<int64_t> ttlSeconds;     // optional expiration duration in seconds
     std::optional<std::string> expectHash; // CAS precondition: "none" or expected head sha256
+    bool immutable{false};                 // mark path head write-once immutable while active
+    std::vector<std::string> lockMetaKeys; // metadata keys locked against modification
+    uint32_t maxActiveLeases{0};           // atomic active-lease cap (0 = disabled)
+    std::string leasePrefix;               // optional path prefix for maxActiveLeases
+    std::map<std::string, std::string> leaseMetadataFilters; // metadata scope for maxActiveLeases
 };
 
 struct StoreDocumentResponse {
@@ -656,6 +680,7 @@ struct ListDocumentsRequest {
     std::vector<std::string> tags; // filter by tags
     bool matchAllTags{false};      // require all tags vs any tag
     std::string sessionId;         // filter by session (documents added during that session)
+    std::string collection;        // filter by collection (always ANDed with other filters)
 
     // Metadata key-value filters (e.g., {{"pbi", "PBI-080"}, {"task", "hook-export"}})
     std::map<std::string, std::string> metadataFilters;
@@ -854,6 +879,14 @@ struct PruneVersionsRequest {
     std::size_t keepLatest{1};
     std::optional<std::string> seriesKey{};
     bool dryRun{true};
+    /// Optional cap on deletions attempted per call (0 = unlimited). Enables callers
+    /// (such as background coroutines) to process in bounded batches and yield between them.
+    std::size_t maxDeletions{0};
+    /// Optional batch granularity for checking `shouldContinue` (0 defaults to 8).
+    std::size_t batchSize{8};
+    /// Optional cooperative yield/cancellation predicate checked before each deletion batch.
+    /// Returning false stops further deletions cleanly and returns the partial response.
+    std::function<bool()> shouldContinue{};
 };
 
 class IDocumentService {
@@ -944,10 +977,45 @@ struct DownloadServiceOptions {
 // Indexing Service
 // ===========================
 
+// Internal metadata key used to tunnel directory-level tags across AddDocumentRequest IPC
+// without changing the protobuf wire schema. Stripped before document metadata persistence.
+inline constexpr std::string_view kDirectoryTagsMetadataKey = "__yams_dir_tags";
+
+inline std::string encodeDirectoryTagsMetadata(const std::vector<std::string>& tags) {
+    std::string out;
+    for (const auto& t : tags) {
+        if (t.empty()) {
+            continue;
+        }
+        if (!out.empty()) {
+            out.push_back('\n');
+        }
+        out += t;
+    }
+    return out;
+}
+
+inline std::vector<std::string> decodeDirectoryTagsMetadata(std::string_view encoded) {
+    std::vector<std::string> out;
+    std::size_t pos = 0;
+    while (pos < encoded.size()) {
+        std::size_t nl = encoded.find('\n', pos);
+        if (nl == std::string_view::npos) {
+            nl = encoded.size();
+        }
+        if (nl > pos) {
+            out.emplace_back(encoded.substr(pos, nl - pos));
+        }
+        pos = nl + 1;
+    }
+    return out;
+}
+
 struct AddDirectoryRequest {
     std::string directoryPath;
     std::string collection;
-    std::vector<std::string> tags; // tags to apply to each stored document
+    std::vector<std::string> tags;          // tags to apply to each stored document
+    std::vector<std::string> directoryTags; // tags attached once to the directory's path_tree_node
     std::vector<std::string> includePatterns;
     std::vector<std::string> excludePatterns;
     /// Exact files to index, relative to directoryPath. When set these are the only

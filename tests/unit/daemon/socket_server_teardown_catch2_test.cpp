@@ -5,6 +5,11 @@
 // SocketServer::stop() only waits a bounded time for them to drain, so the teardown must keep
 // those alive until every handler frame is gone. Destroying the server before the io_context
 // released its pending handler frames was an ASAN heap-use-after-free.
+//
+// Request coroutines detached onto the request executor also own objects bound to the I/O
+// io_context (the connection strand, the socket). The request executor is destroyed during
+// ServiceManager::shutdown(), after the IPC layer stops, so the io_context must still be
+// allocated then: destroying a strand whose io_context was freed locked a freed mutex.
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -13,7 +18,9 @@
 #include <yams/daemon/components/StateComponent.h>
 #include <yams/daemon/components/WorkCoordinator.h>
 
+#include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/strand.hpp>
 
 #include <chrono>
 #include <cstring>
@@ -21,6 +28,7 @@
 #include <future>
 #include <latch>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -215,5 +223,73 @@ TEST_CASE("SocketServer teardown outlives connections still draining on the IO t
     for (const int fd : clientFds) {
         ::close(fd);
     }
+}
+
+TEST_CASE("Stopped IPC layer outlives frames parked on another executor",
+          "[daemon][socket_server][shutdown][catch2]") {
+    struct Sentinel {
+        bool& destroyed;
+        ~Sentinel() { destroyed = true; }
+    };
+
+    IOCoordinator::Config ioConfig;
+    ioConfig.num_threads = 1;
+    auto io = std::make_unique<IOCoordinator>(ioConfig);
+    std::unique_ptr<SocketServer> server;
+    io->start();
+    io->stop();
+    io->join();
+
+    // A handler still queued on the I/O context when it stops, like a connection frame.
+    bool ioFrameDestroyed = false;
+    boost::asio::post(io->getExecutor(),
+                      [sentinel = std::make_shared<Sentinel>(ioFrameDestroyed)] {});
+
+    // A request coroutine parked on the request executor that owns the connection strand.
+    std::optional<boost::asio::io_context> requestContext;
+    requestContext.emplace();
+    bool requestFrameDestroyed = false;
+    boost::asio::post(*requestContext,
+                      [strand = io->makeStrand(),
+                       sentinel = std::make_shared<Sentinel>(requestFrameDestroyed)] {});
+
+    stopSocketServer(server.get(), io.get());
+    CHECK(ioFrameDestroyed);
+    REQUIRE(io != nullptr);
+
+    // ServiceManager::shutdown() destroys the request executor here; the strand it owns must
+    // find its io_context still allocated.
+    requestContext.reset();
+    CHECK(requestFrameDestroyed);
+
+    releaseSocketServer(server, io);
+    CHECK(io == nullptr);
+}
+
+TEST_CASE("Abandoned IPC layer outlives frames the shutdown could not destroy",
+          "[daemon][socket_server][shutdown][catch2]") {
+    IOCoordinator::Config ioConfig;
+    ioConfig.num_threads = 1;
+    auto io = std::make_unique<IOCoordinator>(ioConfig);
+    std::unique_ptr<SocketServer> server;
+    io->start();
+    stopSocketServer(server.get(), io.get());
+
+    // A request frame on an executor that ServiceManager kept alive because its workers did
+    // not quiesce: it is destroyed only after the daemon has given up the IPC layer.
+    std::optional<boost::asio::io_context> retainedContext;
+    retainedContext.emplace();
+    boost::asio::post(*retainedContext, [strand = io->makeStrand()] {});
+
+    IOCoordinator* const ioRaw = io.get();
+    abandonSocketServer(server, io);
+    CHECK(io == nullptr);
+    CHECK(server == nullptr);
+
+    // The strand's io_context must still be allocated (ASan reports a use-after-free if not).
+    retainedContext.reset();
+
+    // The process would exit here; free it so the test does not leak.
+    delete ioRaw;
 }
 #endif

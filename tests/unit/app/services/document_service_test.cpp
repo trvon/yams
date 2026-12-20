@@ -6,6 +6,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <thread>
@@ -14,17 +15,21 @@
 #include <yams/app/services/graph_query_service.hpp>
 #include <yams/app/services/services.hpp>
 #include <yams/app/services/session_service.hpp>
+#include <yams/app/services/verified_blob_cache.hpp>
 #include <yams/compat/unistd.h>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/framed_payload.h>
+#include <yams/config/schema_profiles.h>
 #include <yams/core/cpp23_features.hpp>
 #include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
 #include <yams/metadata/knowledge_graph_store.h>
+#include <yams/metadata/metadata_insert_writer.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/migration.h>
 #include <yams/search/search_engine.h>
+#include <yams/storage/corpus_stats.h>
 #include <yams/vector/vector_database.h>
 
 #include "tests/common/test_helpers_catch2.h"
@@ -977,6 +982,55 @@ TEST_CASE("DocumentService - Listing", "[document][service][listing]") {
         CHECK((result.value().documents.front().hash == fixture.testHash1_));
     }
 
+    SECTION("List keeps collection filter mandatory with any metadata filter") {
+        auto colFileA = fixture.testDir_ / "col_a_alpha.txt";
+        auto colFileB = fixture.testDir_ / "col_b_beta.txt";
+        auto colFileA2 = fixture.testDir_ / "col_a_gamma.txt";
+        std::ofstream(colFileA) << "collection a alpha content";
+        std::ofstream(colFileB) << "collection b beta content";
+        std::ofstream(colFileA2) << "collection a gamma content";
+
+        StoreDocumentRequest reqA;
+        reqA.path = colFileA.string();
+        reqA.collection = "col-alpha";
+        reqA.metadata = {{"kind", "spec"}, {"priority", "p1"}};
+        auto resA = fixture.documentService_->store(reqA);
+        REQUIRE(resA);
+
+        StoreDocumentRequest reqB;
+        reqB.path = colFileB.string();
+        reqB.collection = "col-beta";
+        reqB.metadata = {{"kind", "spec"}, {"priority", "p2"}};
+        auto resB = fixture.documentService_->store(reqB);
+        REQUIRE(resB);
+
+        StoreDocumentRequest reqA2;
+        reqA2.path = colFileA2.string();
+        reqA2.collection = "col-alpha";
+        reqA2.metadata = {{"kind", "other"}, {"priority", "p3"}};
+        auto resA2 = fixture.documentService_->store(reqA2);
+        REQUIRE(resA2);
+
+        // Standard query path: collection MUST stay ANDed even with matchAllMetadata=false.
+        ListDocumentsRequest listReq;
+        listReq.limit = 100;
+        listReq.collection = "col-alpha";
+        listReq.metadataFilters = {{"kind", "spec"}, {"priority", "p2"}};
+        listReq.matchAllMetadata = false;
+
+        auto listRes = fixture.documentService_->list(listReq);
+        REQUIRE(listRes);
+        REQUIRE((listRes.value().documents.size() == 1));
+        CHECK((listRes.value().documents.front().hash == resA.value().hash));
+
+        // Fallback glob pattern path: collection MUST also stay ANDed.
+        listReq.pattern = "*col_*txt";
+        auto fallbackRes = fixture.documentService_->list(listReq);
+        REQUIRE(fallbackRes);
+        REQUIRE((fallbackRes.value().documents.size() == 1));
+        CHECK((fallbackRes.value().documents.front().hash == resA.value().hash));
+    }
+
     SECTION("List applies metadata filters before pagination") {
         ListDocumentsRequest request;
         request.limit = 1;
@@ -1407,6 +1461,78 @@ TEST_CASE("DocumentService graph lookup matches doc node traversal",
         request.name = path1;
         checkLookup(request);
     }
+}
+
+TEST_CASE("DocumentService graph lookup surfaces custom typed document edges",
+          "[document][service][retrieval][graph]") {
+    DocumentFixture fixture;
+
+    auto kgStoreRes = yams::metadata::makeSqliteKnowledgeGraphStore(*fixture.pool_);
+    REQUIRE(kgStoreRes);
+    std::shared_ptr<KnowledgeGraphStore> kgStore = std::move(kgStoreRes.value());
+
+    metadata::DocumentQueryOptions binaryQuery;
+    binaryQuery.fileName = "libsample.so";
+    auto binaryDocs = fixture.metadataRepo_->queryDocuments(binaryQuery);
+    REQUIRE(binaryDocs);
+    REQUIRE(binaryDocs.value().size() == 1);
+    const auto hash3 = binaryDocs.value().front().sha256Hash;
+
+    auto upsert = [&](const std::string& key, const std::string& label, const std::string& type) {
+        KGNode node;
+        node.nodeKey = key;
+        node.label = label;
+        node.type = type;
+        auto id = kgStore->upsertNode(node);
+        REQUIRE(id);
+        return id.value();
+    };
+    auto addEdge = [&](std::int64_t src, std::int64_t dst, const std::string& relation) {
+        KGEdge edge;
+        edge.srcNodeId = src;
+        edge.dstNodeId = dst;
+        edge.relation = relation;
+        REQUIRE(kgStore->addEdge(edge));
+    };
+
+    const auto docNode1 = upsert("doc:" + fixture.testHash1_, "test1.txt", "document");
+    const auto docNode2 = upsert("doc:" + fixture.testHash2_, "test2.md", "document");
+    const auto docNode3 = upsert("doc:" + hash3, "libsample.so", "document");
+    const auto tagNode = upsert("tag:noise", "noise", "tag");
+    const auto blobNode1 = upsert("blob:" + fixture.testHash1_, fixture.testHash1_, "blob");
+
+    addEdge(docNode1, docNode2, "supports");
+    addEdge(docNode2, docNode3, "contradicts");
+    addEdge(docNode1, tagNode, "has_tag");
+    addEdge(docNode1, blobNode1, "has_blob");
+
+    fixture.appContext_.kgStore = kgStore;
+    fixture.appContext_.graphQueryService = makeGraphQueryService(kgStore, fixture.metadataRepo_);
+    REQUIRE(fixture.appContext_.graphQueryService);
+    auto service = makeDocumentService(fixture.appContext_);
+
+    RetrieveDocumentRequest request;
+    request.hash = fixture.testHash1_;
+    request.metadataOnly = true;
+    request.graph = true;
+    request.depth = 2;
+
+    auto result = service->retrieve(request);
+    REQUIRE(result);
+    REQUIRE(result.value().graphEnabled);
+    REQUIRE(result.value().related.size() == 2);
+
+    std::map<std::string, std::pair<std::string, int>> byHash;
+    for (const auto& rel : result.value().related) {
+        byHash[rel.hash] = {rel.relationship.value_or(""), rel.distance};
+    }
+    REQUIRE(byHash.count(fixture.testHash2_) == 1);
+    CHECK(byHash[fixture.testHash2_].first == "supports");
+    CHECK(byHash[fixture.testHash2_].second == 1);
+
+    REQUIRE(byHash.count(hash3) == 1);
+    CHECK(byHash[hash3].first == "contradicts");
+    CHECK(byHash[hash3].second == 2);
 }
 
 TEST_CASE("DocumentService graph lookup caps related documents at graphLimit",
@@ -2511,5 +2637,608 @@ TEST_CASE("DocumentService updateMetadata removes tag rows across non-atomic, at
     }
     SECTION("CAS expect-meta path") {
         runCase("tag_cas.txt", /*atomic=*/false, /*useCas=*/true);
+    }
+}
+
+TEST_CASE("StatsService::getStats reports fileTypes and verbose counts",
+          "[app][stats_service][catch2]") {
+    DocumentFixture fixture;
+
+    auto baselineIndexedRes = fixture.metadataRepo_->getIndexedDocumentCount();
+    REQUIRE(baselineIndexedRes.has_value());
+    const int64_t baselineIndexed = baselineIndexedRes.value();
+
+    auto storeDoc = [&](const std::string& name, const std::string& content, bool markExtracted,
+                        bool indexInFts) -> std::string {
+        StoreDocumentRequest req;
+        req.name = name;
+        req.content = content;
+        auto res = fixture.documentService_->store(req);
+        REQUIRE(res.has_value());
+        auto docInfo = fixture.metadataRepo_->getDocumentByHash(res.value().hash);
+        REQUIRE(docInfo.has_value());
+        REQUIRE(docInfo.value().has_value());
+        auto updated = docInfo.value().value();
+        updated.contentExtracted = markExtracted;
+        updated.extractionStatus =
+            markExtracted ? ExtractionStatus::Success : ExtractionStatus::Pending;
+        REQUIRE(fixture.metadataRepo_->updateDocument(updated).has_value());
+        if (indexInFts) {
+            REQUIRE(
+                fixture.metadataRepo_->indexDocumentContent(updated.id, name, content, "text/plain")
+                    .has_value());
+        } else {
+            REQUIRE(fixture.metadataRepo_->removeFromIndex(updated.id).has_value());
+        }
+        return res.value().hash;
+    };
+
+    // Both alpha.txt and beta.txt have ExtractionStatus::Success, but only alpha.txt is
+    // FTS-indexed.
+    const std::string hash1 = storeDoc("alpha.txt", "alpha text payload", true, true);
+    const std::string hash2 = storeDoc("beta.txt", "beta text payload longer", true, false);
+    (void)storeDoc("gamma.md", "# gamma markdown", false, false);
+
+    // CI runs unit tests with vector init bypassed; clear those overrides for this test's
+    // in-memory VectorDatabase so tables are created and vector_embeddings is exercised.
+    yams::test::ScopedEnvVar clearDisableVectors("YAMS_DISABLE_VECTORS", std::nullopt);
+    yams::test::ScopedEnvVar clearDisableVector("YAMS_DISABLE_VECTOR", std::nullopt);
+    yams::test::ScopedEnvVar clearDisableVectorDb("YAMS_DISABLE_VECTOR_DB", std::nullopt);
+    yams::test::ScopedEnvVar clearSkipVecInit("YAMS_SQLITE_VEC_SKIP_INIT", std::nullopt);
+    yams::test::ScopedEnvVar clearVdbInMemory("YAMS_VDB_IN_MEMORY", std::nullopt);
+
+    vector::VectorDatabaseConfig vcfg;
+    vcfg.database_path = (fixture.testDir_ / "stats_vectors.db").string();
+    vcfg.embedding_dim = 4;
+    vcfg.use_in_memory = true;
+    auto vectorDb = std::make_shared<vector::VectorDatabase>(vcfg);
+    REQUIRE(vectorDb->initialize());
+
+    vector::VectorRecord rec1("chunk_1", hash1, {0.1f, 0.2f, 0.3f, 0.4f}, "alpha");
+    vector::VectorRecord rec2("chunk_2", hash2, {0.4f, 0.3f, 0.2f, 0.1f}, "beta");
+    REQUIRE(vectorDb->insertVector(rec1));
+    REQUIRE(vectorDb->insertVector(rec2));
+
+    auto ctx = fixture.appContext_;
+    ctx.vectorDatabase = vectorDb;
+    auto statsService = makeStatsService(ctx);
+    REQUIRE(statsService != nullptr);
+
+    StatsRequest req;
+    req.fileTypes = true;
+    req.verbose = true;
+
+    auto statsRes = statsService->getStats(req);
+    REQUIRE(statsRes.has_value());
+    const auto& stats = statsRes.value();
+
+    CHECK(stats.uniqueHashes == 6);
+    REQUIRE(stats.fileTypes.size() == 3);
+    CHECK(stats.fileTypes[0].extension == ".txt");
+    CHECK(stats.fileTypes[0].count == 3);
+    CHECK(stats.fileTypes[1].extension == ".md");
+    CHECK(stats.fileTypes[1].count == 2);
+    CHECK(stats.fileTypes[2].extension == ".so");
+    CHECK(stats.fileTypes[2].count == 1);
+
+    auto expectedIndexed = fixture.metadataRepo_->getIndexedDocumentCount();
+    REQUIRE(expectedIndexed.has_value());
+    CHECK(expectedIndexed.value() == baselineIndexed + 1);
+    auto extractedCount =
+        fixture.metadataRepo_->getDocumentCountByExtractionStatus(ExtractionStatus::Success);
+    REQUIRE(extractedCount.has_value());
+    REQUIRE(extractedCount.value() > expectedIndexed.value());
+
+    REQUIRE(stats.additionalStats.contains("search_indexed_documents"));
+    CHECK(stats.additionalStats.at("search_indexed_documents") ==
+          static_cast<std::uint64_t>(expectedIndexed.value()));
+    CHECK(stats.additionalStats.at("search_indexed_documents") !=
+          static_cast<std::uint64_t>(extractedCount.value()));
+    REQUIRE(stats.additionalStats.contains("vector_embeddings"));
+    CHECK(stats.additionalStats.at("vector_embeddings") == 2);
+}
+
+TEST_CASE("DocumentService store and updateMetadata enforce schemas.toml profiles",
+          "[document][schema_profiles]") {
+    DocumentFixture fixture;
+
+    const auto configDir = fixture.testDir_ / "cfg";
+    std::filesystem::create_directories(configDir);
+    const auto configPath = configDir / "config.toml";
+    const auto schemasPath = configDir / "schemas.toml";
+
+    yams::test::ScopedEnvVar configEnv("YAMS_CONFIG", configPath.string());
+    yams::test::ScopedEnvVar compatConfigEnv("YAMS_CONFIG_PATH", std::nullopt);
+    yams::config::clearSchemaProfilesCache();
+
+    {
+        std::ofstream out(schemasPath, std::ios::trunc);
+        REQUIRE(out.good());
+        out << R"toml(
+[profiles.eng_note]
+match_tag = "decision"
+required = ["task", "phase", "owner"]
+optional = ["status"]
+allow_extra = false
+mode = "error"
+
+[profiles.eng_note.enum]
+phase = ["start", "checkpoint", "complete"]
+
+[profiles.advisory_note]
+match_collection = "advisory"
+required = ["owner"]
+mode = "warn"
+)toml";
+    }
+
+    // 1. store() rejects invalid metadata when matching profile has mode = "error".
+    {
+        StoreDocumentRequest invalidReq;
+        invalidReq.content = "Decision missing required fields";
+        invalidReq.name = "bad-decision.md";
+        invalidReq.tags = {"decision"};
+        invalidReq.metadata = {{"task", "t-1"}, {"phase", "bogus"}};
+
+        auto res = fixture.documentService_->store(invalidReq);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::ValidationError);
+        CHECK(res.error().message.find("eng_note") != std::string::npos);
+        CHECK(res.error().message.find("owner") != std::string::npos);
+        CHECK(res.error().message.find("bogus") != std::string::npos);
+    }
+
+    // 2. store() rejects unknown explicit schema profile (fail closed).
+    {
+        StoreDocumentRequest unknownSchemaReq;
+        unknownSchemaReq.content = "Explicit unknown schema";
+        unknownSchemaReq.name = "unknown-schema.md";
+        unknownSchemaReq.metadata = {{"schema", "missing_profile"}};
+
+        auto res = fixture.documentService_->store(unknownSchemaReq);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::ValidationError);
+    }
+
+    // 3. store() accepts valid metadata matching eng_note (allow_extra = false).
+    std::string storedHash;
+    {
+        StoreDocumentRequest validReq;
+        validReq.content = "Valid decision note";
+        validReq.name = "good-decision.md";
+        validReq.tags = {"decision"};
+        validReq.metadata = {{"task", "t-1"}, {"phase", "start"}, {"owner", "alice"}};
+
+        auto res = fixture.documentService_->store(validReq);
+        REQUIRE(res.has_value());
+        storedHash = res.value().hash;
+        REQUIRE_FALSE(storedHash.empty());
+    }
+
+    // 4. updateMetadata() merges existing metadata/tags so partial update succeeds even under
+    //    allow_extra = false (persisted YAMS bookkeeping keys like snapshot_id do not trip it).
+    {
+        UpdateMetadataRequest partialOk;
+        partialOk.hash = storedHash;
+        partialOk.keyValues = {{"status", "in_progress"}};
+
+        auto res = fixture.documentService_->updateMetadata(partialOk);
+        REQUIRE(res.has_value());
+        CHECK(res.value().updatesApplied == 1);
+    }
+
+    // 5. updateMetadata() rejects invalid enum update and leaves persisted metadata untouched.
+    {
+        UpdateMetadataRequest badEnum;
+        badEnum.hash = storedHash;
+        badEnum.pairs = {"phase=invalid_phase"};
+
+        auto res = fixture.documentService_->updateMetadata(badEnum);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::ValidationError);
+
+        auto doc = fixture.metadataRepo_->getDocumentByHash(storedHash);
+        REQUIRE(doc.has_value());
+        REQUIRE(doc.value().has_value());
+        auto meta = fixture.metadataRepo_->getAllMetadata(doc.value()->id);
+        REQUIRE(meta.has_value());
+        CHECK(meta.value().at("phase").asString() == "start");
+    }
+
+    // 6. updateMetadata() rejects unexpected extra key when allow_extra = false.
+    {
+        UpdateMetadataRequest extraKey;
+        extraKey.hash = storedHash;
+        extraKey.keyValues = {{"unexpected_field", "boom"}};
+
+        auto res = fixture.documentService_->updateMetadata(extraKey);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::ValidationError);
+        CHECK(res.error().message.find("unexpected_field") != std::string::npos);
+    }
+
+    // 7. updateMetadata() rejects clearing a required key to empty.
+    {
+        UpdateMetadataRequest clearReq;
+        clearReq.hash = storedHash;
+        clearReq.keyValues = {{"owner", ""}};
+
+        auto res = fixture.documentService_->updateMetadata(clearReq);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::ValidationError);
+    }
+
+    // 8. Adding a triggering tag onto an existing document without required keys is rejected.
+    {
+        StoreDocumentRequest plainReq;
+        plainReq.content = "Plain note without schema trigger";
+        plainReq.name = "plain-note.md";
+        auto plainRes = fixture.documentService_->store(plainReq);
+        REQUIRE(plainRes.has_value());
+
+        UpdateMetadataRequest addTriggerTag;
+        addTriggerTag.hash = plainRes.value().hash;
+        addTriggerTag.addTags = {"decision"};
+
+        auto updRes = fixture.documentService_->updateMetadata(addTriggerTag);
+        REQUIRE_FALSE(updRes.has_value());
+        CHECK(updRes.error().code == ErrorCode::ValidationError);
+
+        // Passing the same tag in both addTags and removeTags when the tag did not previously
+        // exist still adds the tag in updateMetadata, so it must NOT bypass schema validation.
+        UpdateMetadataRequest addAndRemoveNonExistentTag;
+        addAndRemoveNonExistentTag.hash = plainRes.value().hash;
+        addAndRemoveNonExistentTag.addTags = {"decision"};
+        addAndRemoveNonExistentTag.removeTags = {"decision"};
+
+        auto bypassRes = fixture.documentService_->updateMetadata(addAndRemoveNonExistentTag);
+        REQUIRE_FALSE(bypassRes.has_value());
+        CHECK(bypassRes.error().code == ErrorCode::ValidationError);
+    }
+
+    // 9. mode = "warn" allows store even when required keys are missing.
+    {
+        StoreDocumentRequest warnReq;
+        warnReq.content = "Advisory note";
+        warnReq.name = "advisory-note.md";
+        warnReq.collection = "advisory";
+
+        auto res = fixture.documentService_->store(warnReq);
+        REQUIRE(res.has_value());
+    }
+
+    // 10. storeBatch() enforces schemas.toml per item without dropping valid siblings.
+    {
+        StoreDocumentRequest badBatchItem;
+        badBatchItem.content = "Invalid batch decision";
+        badBatchItem.name = "batch-bad.md";
+        badBatchItem.tags = {"decision"};
+        badBatchItem.metadata = {{"task", "t-2"}}; // missing phase and owner
+
+        StoreDocumentRequest goodBatchItem;
+        goodBatchItem.content = "Valid batch decision";
+        goodBatchItem.name = "batch-good.md";
+        goodBatchItem.tags = {"decision"};
+        goodBatchItem.metadata = {{"task", "t-2"}, {"phase", "complete"}, {"owner", "bob"}};
+
+        auto results = fixture.documentService_->storeBatch({badBatchItem, goodBatchItem});
+        REQUIRE(results.size() == 2);
+        REQUIRE_FALSE(results[0].has_value());
+        CHECK(results[0].error().code == ErrorCode::ValidationError);
+        REQUIRE(results[1].has_value());
+        CHECK_FALSE(results[1].value().hash.empty());
+    }
+
+    yams::config::clearSchemaProfilesCache();
+}
+
+TEST_CASE("DocumentService fails closed with IOError when schemas.toml cannot be stat'd",
+          "[document][schema_profiles][io_error]") {
+    DocumentFixture fixture;
+
+    const auto configDir = fixture.testDir_ / "cfg_io_err";
+    std::filesystem::create_directories(configDir);
+    const auto configPath = configDir / "config.toml";
+    const auto schemasPath = configDir / "schemas.toml";
+
+    std::error_code linkEc;
+    std::filesystem::create_symlink("schemas.toml", schemasPath, linkEc);
+    if (linkEc) {
+        SUCCEED("Symlink creation unavailable on this host");
+        return;
+    }
+
+    yams::test::ScopedEnvVar configEnv("YAMS_CONFIG", configPath.string());
+    yams::test::ScopedEnvVar compatConfigEnv("YAMS_CONFIG_PATH", std::nullopt);
+    yams::config::clearSchemaProfilesCache();
+
+    // store() must fail closed with IOError.
+    {
+        StoreDocumentRequest req;
+        req.content = "Should fail closed on stat error";
+        req.name = "io-err-store.md";
+        auto res = fixture.documentService_->store(req);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::IOError);
+    }
+
+    // storeBatch() must fail closed with IOError for every item.
+    {
+        StoreDocumentRequest req;
+        req.content = "Should fail closed in batch";
+        req.name = "io-err-batch.md";
+        auto results = fixture.documentService_->storeBatch({req});
+        REQUIRE(results.size() == 1);
+        REQUIRE_FALSE(results[0].has_value());
+        CHECK(results[0].error().code == ErrorCode::IOError);
+    }
+
+    // updateMetadata() must fail closed with IOError.
+    {
+        UpdateMetadataRequest req;
+        req.hash = fixture.testHash1_;
+        req.keyValues = {{"status", "active"}};
+        auto res = fixture.documentService_->updateMetadata(req);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::IOError);
+    }
+
+    yams::config::clearSchemaProfilesCache();
+}
+
+TEST_CASE("DocumentService updateMetadata serializes concurrent schema validation and writes",
+          "[document][schema_profiles][concurrency]") {
+    DocumentFixture fixture;
+
+    const auto configDir = fixture.testDir_ / "cfg_concurrent";
+    std::filesystem::create_directories(configDir);
+    const auto configPath = configDir / "config.toml";
+    const auto schemasPath = configDir / "schemas.toml";
+
+    yams::test::ScopedEnvVar configEnv("YAMS_CONFIG", configPath.string());
+    yams::test::ScopedEnvVar compatConfigEnv("YAMS_CONFIG_PATH", std::nullopt);
+    yams::config::clearSchemaProfilesCache();
+
+    {
+        std::ofstream out(schemasPath, std::ios::trunc);
+        REQUIRE(out.good());
+        out << R"toml(
+[profiles.eng_note]
+match_tag = "decision"
+required = ["task", "phase", "owner"]
+mode = "error"
+)toml";
+    }
+
+    constexpr int kIterations = 16;
+    for (int iter = 0; iter < kIterations; ++iter) {
+        StoreDocumentRequest initReq;
+        initReq.content = "Concurrent schema validation doc " + std::to_string(iter);
+        initReq.name = "concurrent-doc-" + std::to_string(iter) + ".md";
+        initReq.metadata = {
+            {"task", "t-" + std::to_string(iter)}, {"phase", "start"}, {"owner", "alice"}};
+
+        auto stored = fixture.documentService_->store(initReq);
+        REQUIRE(stored.has_value());
+        const std::string docHash = stored.value().hash;
+
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+
+        Result<UpdateMetadataResponse> clearOwnerRes = Error{ErrorCode::InternalError, "unset"};
+        Result<UpdateMetadataResponse> activateProfileRes =
+            Error{ErrorCode::InternalError, "unset"};
+
+        std::thread tClear([&] {
+            UpdateMetadataRequest req;
+            req.hash = docHash;
+            req.keyValues = {{"owner", ""}};
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            clearOwnerRes = fixture.documentService_->updateMetadata(req);
+        });
+
+        std::thread tActivate([&] {
+            UpdateMetadataRequest req;
+            req.hash = docHash;
+            req.addTags = {"decision"};
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            activateProfileRes = fixture.documentService_->updateMetadata(req);
+        });
+
+        while (ready.load(std::memory_order_acquire) < 2) {
+            std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+
+        tClear.join();
+        tActivate.join();
+
+        // Exactly one of the two conflicting updates may succeed; the other must be rejected
+        // by schema validation after observing the committed state of the first.
+        const bool clearOk = clearOwnerRes.has_value();
+        const bool activateOk = activateProfileRes.has_value();
+        REQUIRE(clearOk != activateOk);
+        if (!clearOk) {
+            CHECK(clearOwnerRes.error().code == ErrorCode::ValidationError);
+        } else {
+            CHECK(activateProfileRes.error().code == ErrorCode::ValidationError);
+        }
+
+        // Verify persisted metadata never violates the schema.
+        auto doc = fixture.metadataRepo_->getDocumentByHash(docHash);
+        REQUIRE(doc.has_value());
+        REQUIRE(doc.value().has_value());
+        auto persisted = fixture.metadataRepo_->getAllMetadata(doc.value()->id);
+        REQUIRE(persisted.has_value());
+
+        yams::config::SchemaValidationInput finalInput;
+        for (const auto& [k, v] : persisted.value()) {
+            const std::string valStr = v.asString();
+            if (k.starts_with("tag:")) {
+                if (!valStr.empty()) {
+                    finalInput.tags.push_back(k.substr(4));
+                }
+                continue;
+            }
+            finalInput.metadata[k] = valStr;
+        }
+        auto finalCheck = yams::config::validateMetadataAgainstSchemas(finalInput);
+        REQUIRE(finalCheck.has_value());
+    }
+
+    yams::config::clearSchemaProfilesCache();
+}
+
+TEST_CASE("DocumentService: KG-backed delete keeps MetadataRepository counters and caches in sync",
+          "[document-service][kg][delete][cache]") {
+    DocumentFixture fixture;
+
+    auto kgStoreRes = yams::metadata::makeSqliteKnowledgeGraphStore(*fixture.pool_);
+    REQUIRE(kgStoreRes.has_value());
+    std::shared_ptr<KnowledgeGraphStore> kgStore = std::move(kgStoreRes).value();
+    fixture.appContext_.kgStore = kgStore;
+    fixture.metadataRepo_->setKnowledgeGraphStore(kgStore);
+    fixture.documentService_ = makeDocumentService(fixture.appContext_);
+
+    // Prime counters (matches daemon startup) and populate CorpusStats / path caches.
+    fixture.metadataRepo_->initializeCounters();
+
+    const auto initialCountRes = fixture.metadataRepo_->getDocumentCount();
+    REQUIRE(initialCountRes.has_value());
+    const auto initialStatsRes = fixture.metadataRepo_->getCorpusStats();
+    REQUIRE(initialStatsRes.has_value());
+    const int64_t baseCount = initialCountRes.value();
+    const int64_t baseBytes = initialStatsRes.value().totalSizeBytes;
+
+    const std::string payloadA = "kg-cache-sync-document-alpha-payload";
+    const std::string payloadB = "kg-cache-sync-document-beta-payload-longer";
+
+    StoreDocumentRequest reqA;
+    reqA.name = "kg_sync/alpha.txt";
+    reqA.content = payloadA;
+    reqA.tags = {"alpha-tag"};
+    auto storedA = fixture.documentService_->store(reqA);
+    REQUIRE(storedA.has_value());
+
+    StoreDocumentRequest reqB;
+    reqB.name = "kg_sync/beta.txt";
+    reqB.content = payloadB;
+    reqB.tags = {"beta-tag"};
+    auto storedB = fixture.documentService_->store(reqB);
+    REQUIRE(storedB.has_value());
+
+    // Populate caches before deletion.
+    REQUIRE(
+        fixture.metadataRepo_->findDocumentByExactPath("kg_sync/alpha.txt").value().has_value());
+    auto statsBefore = fixture.metadataRepo_->getCorpusStats();
+    REQUIRE(statsBefore.has_value());
+    REQUIRE(statsBefore.value().docCount == baseCount + 2);
+    REQUIRE(fixture.metadataRepo_->getCachedDocumentCount() ==
+            static_cast<uint64_t>(baseCount + 2));
+    REQUIRE(statsBefore.value().totalSizeBytes ==
+            baseBytes + static_cast<int64_t>(payloadA.size() + payloadB.size()));
+
+    // Delete alpha.txt through DocumentService with active kgStore.
+    DeleteByNameRequest delReq;
+    delReq.name = "kg_sync/alpha.txt";
+    delReq.exactPathOnly = true;
+    delReq.force = true;
+    auto delRes = fixture.documentService_->deleteByName(delReq);
+    REQUIRE(delRes.has_value());
+    REQUIRE(delRes.value().errors.empty());
+    REQUIRE(delRes.value().deleted.size() == 1);
+    REQUIRE(delRes.value().deleted[0].deleted);
+
+    // Immediately verify DB count, cached counter, CorpusStats, and exact path lookup.
+    auto countAfter = fixture.metadataRepo_->getDocumentCount();
+    REQUIRE(countAfter.has_value());
+    CHECK(countAfter.value() == baseCount + 1);
+    CHECK(fixture.metadataRepo_->getCachedDocumentCount() == static_cast<uint64_t>(baseCount + 1));
+
+    auto statsAfter = fixture.metadataRepo_->getCorpusStats();
+    REQUIRE(statsAfter.has_value());
+    CHECK(statsAfter.value().docCount == baseCount + 1);
+    CHECK(statsAfter.value().totalSizeBytes == baseBytes + static_cast<int64_t>(payloadB.size()));
+    CHECK(statsAfter.value().docsWithTags == statsBefore.value().docsWithTags - 1);
+    CHECK(statsAfter.value().tagCount == statsBefore.value().tagCount - 1);
+
+    auto lookupAfter = fixture.metadataRepo_->findDocumentByExactPath("kg_sync/alpha.txt");
+    REQUIRE(lookupAfter.has_value());
+    CHECK_FALSE(lookupAfter.value().has_value());
+}
+
+TEST_CASE("Inline DocumentService::store uses storeBytes, warms VerifiedBlobCache, and retrieve "
+          "respects deletion",
+          "[app][document_service][store][retrieve][cache][catch2]") {
+    DocumentFixture fixture;
+    auto blobCache = std::make_shared<VerifiedBlobCache>(1024 * 1024, 64 * 1024);
+
+    AppContext ctx;
+    ctx.store = fixture.contentStore_;
+    ctx.metadataRepo = fixture.metadataRepo_;
+    ctx.metadataInsertWriter =
+        std::make_shared<metadata::MetadataInsertWriter>(fixture.metadataRepo_);
+    ctx.verifiedBlobCache = blobCache;
+    auto svc = makeDocumentService(ctx);
+
+    StoreDocumentRequest storeReq;
+    storeReq.name = "inline_fast/hello.txt";
+    storeReq.content = "inline direct storeBytes payload\nsecond line";
+    storeReq.tags = {"fast"};
+    auto stored = svc->store(storeReq);
+    REQUIRE(stored.has_value());
+    REQUIRE_FALSE(stored.value().hash.empty());
+
+    // Inline store must warm VerifiedBlobCache after metadata commit succeeds.
+    CHECK(blobCache->stats().entryCount == 1);
+    CHECK(stored.value().bytesDeduped == 0);
+
+    // Duplicate inline payload at a second path must deduplicate cleanly (bytesDeduped == size).
+    StoreDocumentRequest dupReq;
+    dupReq.name = "inline_fast/hello_dup.txt";
+    dupReq.content = storeReq.content;
+    auto dupStored = svc->store(dupReq);
+    REQUIRE(dupStored.has_value());
+    CHECK(dupStored.value().hash == stored.value().hash);
+    CHECK(dupStored.value().bytesDeduped == storeReq.content.size());
+
+    // Delete the duplicate alias first so the final delete removes the blob and evicts cache.
+    DeleteByNameRequest delDup;
+    delDup.name = "inline_fast/hello_dup.txt";
+    delDup.exactPathOnly = true;
+    delDup.force = true;
+    REQUIRE(svc->deleteByName(delDup).has_value());
+
+    // Uncompressed retrieve() must hit VerifiedBlobCache cleanly with exact bytes.
+    RetrieveDocumentRequest getReq;
+    getReq.hash = stored.value().hash;
+    getReq.includeContent = true;
+    auto got = svc->retrieve(getReq);
+    REQUIRE(got.has_value());
+    REQUIRE(got.value().document.has_value());
+    REQUIRE(got.value().document->content.has_value());
+    CHECK(*got.value().document->content == storeReq.content);
+    CHECK(blobCache->stats().hits >= 1);
+
+    // Deleting the final document must evict VerifiedBlobCache and report NotFound on retrieve().
+    DeleteByNameRequest delReq;
+    delReq.name = "inline_fast/hello.txt";
+    delReq.exactPathOnly = true;
+    delReq.force = true;
+    auto delRes = svc->deleteByName(delReq);
+    REQUIRE(delRes.has_value());
+    CHECK_FALSE(blobCache->getEntry(stored.value().hash).has_value());
+
+    auto gotAfterDelete = svc->retrieve(getReq);
+    if (gotAfterDelete.has_value()) {
+        CHECK_FALSE(gotAfterDelete.value().document.has_value());
+    } else {
+        CHECK(gotAfterDelete.error().code == ErrorCode::NotFound);
     }
 }

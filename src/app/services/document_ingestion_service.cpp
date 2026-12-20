@@ -1,4 +1,5 @@
 #include <yams/app/services/document_ingestion_service.h>
+#include <yams/app/services/services.hpp>
 
 #include <spdlog/spdlog.h>
 #include <algorithm>
@@ -71,6 +72,20 @@ TimeoutBudget saturatingAdd(TimeoutBudget lhs, TimeoutBudget rhs) {
 }
 
 } // namespace
+
+bool detail::isTerminalDaemonAddError(const Error& error) {
+    switch (error.code) {
+        case ErrorCode::Conflict:
+        case ErrorCode::InvalidArgument:
+        case ErrorCode::PermissionDenied:
+            return true;
+        case ErrorCode::ResourceExhausted:
+            // --max-active refusals carry structured details; daemon overload does not.
+            return error.detailsJson.has_value() && !error.detailsJson->empty();
+        default:
+            return false;
+    }
+}
 
 std::chrono::milliseconds detail::calculateAddTimeout(const AddOptions& options) {
     const auto retries = static_cast<TimeoutBudget>(std::max(0, options.retries));
@@ -194,8 +209,19 @@ yams::daemon::AddDocumentRequest DocumentIngestionService::buildRequest(const Ad
     if (opts.expectHash && !opts.expectHash->empty()) {
         dreq.expectHash = *opts.expectHash;
     }
+    dreq.immutable = opts.immutable;
+    dreq.lockMetaKeys = opts.lockMetaKeys;
+    dreq.maxActiveLeases = opts.maxActiveLeases;
+    dreq.leasePrefix = opts.leasePrefix;
+    dreq.leaseMetadataFilters = opts.leaseMetadataFilters;
     for (const auto& [k, v] : opts.metadata) {
         dreq.metadata[k] = v;
+    }
+    if (!opts.directoryTags.empty()) {
+        auto encoded = encodeDirectoryTagsMetadata(opts.directoryTags);
+        if (!encoded.empty()) {
+            dreq.metadata[std::string(kDirectoryTagsMetadataKey)] = std::move(encoded);
+        }
     }
     return dreq;
 }
@@ -292,8 +318,7 @@ addViaDaemonWithClient(std::shared_ptr<yams::daemon::DaemonClient> client, AddOp
                 }
                 co_return res;
             }
-            if (res.error().code == ErrorCode::Conflict ||
-                res.error().code == ErrorCode::InvalidArgument) {
+            if (detail::isTerminalDaemonAddError(res.error())) {
                 co_return res.error();
             }
             lastError = res.error().message;

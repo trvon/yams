@@ -33,12 +33,8 @@
 #include <yams/common/fs_utils.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
-#include <yams/metadata/connection_pool.h>
-#include <yams/metadata/knowledge_graph_store.h>
-#include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/node_key_utils.h>
 #include <yams/metadata/path_utils.h>
-#include <yams/topology/topology_metadata_store.h>
 
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -238,12 +234,38 @@ public:
             cli_->setPendingCommand(this);
         });
 
+        auto* link = cmd->add_subcommand(
+            "link", "Create a typed edge between two documents or knowledge graph nodes");
+        link->add_option("src", linkSrc_, "Source document (name, path, hash) or KG node key")
+            ->required();
+        link->add_option("dst", linkDst_, "Destination document (name, path, hash) or KG node key")
+            ->required();
+        link->add_option("-r,--rel,--relation", linkRelation_,
+                         "Edge relation (e.g., supports, contradicts, supersedes)")
+            ->required();
+        link->add_option("-w,--weight", linkWeight_, "Edge weight (default: 1.0)")
+            ->default_val(1.0f);
+        link->add_option("--ns,--namespace", linkNs_,
+                         "Optional namespace stored in edge properties.ns")
+            ->check([](const std::string& value) {
+                return value.empty() ? std::string("--ns must not be empty") : std::string{};
+            });
+        link->add_option("--note", linkNote_, "Optional note stored in edge properties.note");
+        link->add_option("--prop", linkProps_, "Optional edge property as key=value (repeatable)")
+            ->allow_extra_args(false);
+        link->add_flag("--json", jsonOutput_, "Output as JSON");
+        link->callback([this]() {
+            mode_ = Mode::Link;
+            cli_->setPendingCommand(this);
+        });
+
         cmd->callback([this]() { cli_->setPendingCommand(this); });
     }
 
     Result<void> execute() override { return Result<void>(); }
 
     boost::asio::awaitable<Result<void>> executeAsync() override {
+        CliPerfTraceScope execScope("graph.execute", "ok");
         OutputBudget outputBudget(std::cout, cli_ ? cli_->outputBudgetChars() : 0);
         try {
             using namespace yams::daemon;
@@ -254,6 +276,9 @@ public:
             }
             if (mode_ == Mode::Remove) {
                 co_return co_await executeRemove();
+            }
+            if (mode_ == Mode::Link) {
+                co_return co_await executeLink();
             }
 
             if (!exploreQuery_.empty()) {
@@ -448,6 +473,100 @@ private:
         co_return Result<void>();
     }
 
+    boost::asio::awaitable<Result<void>> executeLink() {
+        auto normalizedRelation = normalizeGraphLinkRelation(linkRelation_);
+        if (!normalizedRelation) {
+            co_return normalizedRelation.error();
+        }
+        auto validatedWeight = validateGraphLinkWeight(linkWeight_);
+        if (!validatedWeight) {
+            co_return validatedWeight.error();
+        }
+        auto propertiesJson = buildGraphLinkPropertiesJson(linkNs_, linkNote_, linkProps_);
+        if (!propertiesJson) {
+            co_return propertiesJson.error();
+        }
+
+        auto leaseRes = acquireGraphClientLease();
+        if (!leaseRes) {
+            co_return leaseRes.error();
+        }
+        auto leaseHandle = std::move(leaseRes.value());
+        printFallbackNoticeIfNeeded(leaseHandle.plan);
+        auto& client = **leaseHandle.lease;
+
+        yams::daemon::GraphLinkRequest request;
+        request.src = linkSrc_;
+        request.dst = linkDst_;
+        request.relation = normalizedRelation.value();
+        request.weight = validatedWeight.value();
+        request.ns = linkNs_;
+        request.note = linkNote_;
+        request.cwd = invocationCwd_.string();
+        for (const auto& pair : linkProps_) {
+            const auto eq = pair.find('=');
+            if (eq != std::string::npos && eq > 0) {
+                request.properties.emplace_back(pair.substr(0, eq), pair.substr(eq + 1));
+            }
+        }
+
+        auto r = co_await client.call<yams::daemon::GraphLinkRequest>(request);
+        if (!r) {
+            co_return Error{r.error().code, "Graph link failed: " + r.error().message};
+        }
+        const auto& resp = r.value();
+        if (!resp.nsConflicts.empty()) {
+            const auto& conflict = resp.nsConflicts.front();
+            co_return Error{ErrorCode::InvalidOperation, "Namespace conflict (" + conflict.reason +
+                                                             ") linking " + resp.srcNodeKey +
+                                                             " -[" + normalizedRelation.value() +
+                                                             "]-> " + resp.dstNodeKey};
+        }
+        if (!resp.unresolvedEdges.empty()) {
+            const auto& unresolved = resp.unresolvedEdges.front();
+            std::string which = (unresolved.srcMissing && unresolved.dstMissing)
+                                    ? "source and destination"
+                                : unresolved.srcMissing ? "source"
+                                                        : "destination";
+            co_return Error{ErrorCode::NotFound, "Unresolved link " + which +
+                                                     " endpoint: " + unresolved.srcNodeKey +
+                                                     " -> " + unresolved.dstNodeKey};
+        }
+        if (!resp.success) {
+            co_return Error{ErrorCode::WriteError, "Graph link failed: link did not commit"};
+        }
+
+        GraphLinkJsonSummary summary;
+        summary.srcNodeKey = resp.srcNodeKey;
+        summary.dstNodeKey = resp.dstNodeKey;
+        summary.relation = resp.relation;
+        summary.weight = resp.weight;
+        summary.ns = resp.ns;
+        summary.propertiesJson = resp.propertiesJson;
+        summary.ingest = yams::daemon::KgIngestResponse{};
+        summary.ingest.success = resp.success;
+        summary.ingest.edgesInserted = resp.inserted ? 1 : 0;
+        summary.ingest.edgesUpdated = resp.updated ? 1 : 0;
+        summary.ingest.edgesSkipped = resp.skipped ? 1 : 0;
+        summary.ingest.nodesInserted = resp.nodesInserted;
+        summary.ingest.nodesUpdated = resp.nodesUpdated;
+        summary.ingest.nodesSkipped = resp.nodesSkipped;
+        summary.ingest.nsConflicts = resp.nsConflicts;
+
+        if (wantsJsonOutput()) {
+            std::cout << graphLinkResponseToJson(summary).dump(2) << "\n";
+        } else {
+            const char* verb = resp.inserted ? "Linked" : resp.updated ? "Updated" : "Unchanged";
+            std::cout << verb << " " << summary.srcNodeKey << " -[" << summary.relation << "]-> "
+                      << summary.dstNodeKey << " (weight=" << summary.weight;
+            if (!summary.ns.empty()) {
+                std::cout << ", ns=" << summary.ns;
+            }
+            std::cout << ")\n";
+        }
+        co_return Result<void>();
+    }
+
     Result<yams::cli::CliDaemonClientLease> acquireGraphClientLease() const {
         yams::daemon::ClientConfig cfg;
         if (cli_ && cli_->hasExplicitDataDir()) {
@@ -459,7 +578,9 @@ private:
             std::chrono::milliseconds(10000));
     }
 
-    bool wantsJsonOutput() const { return jsonOutput_ || outputFormat_ == "json"; }
+    bool wantsJsonOutput() const {
+        return jsonOutput_ || outputFormat_ == "json" || (cli_ != nullptr && cli_->getJsonOutput());
+    }
 
     void printFallbackNoticeIfNeeded(const yams::cli::CliDaemonClientPlan& plan) const {
         if (!plan.usedInProcessFallback) {
@@ -488,16 +609,16 @@ private:
     void printGraphNotFoundHints(const std::string& name) const {
         const auto displayName = projectPathForCli(name, invocationCwd_);
         if (!displayName.empty()) {
-            std::cout << yams::cli::ui::status_info("If this file is new, run: yams add \"" +
+            std::cerr << yams::cli::ui::status_info("If this file is new, run: yams add \"" +
                                                     displayName + "\" --sync")
                       << "\n";
-            std::cout << yams::cli::ui::status_info("Then retry: yams graph --name \"" +
+            std::cerr << yams::cli::ui::status_info("Then retry: yams graph --name \"" +
                                                     displayName + "\" --depth " +
                                                     std::to_string(depth_))
                       << "\n";
         }
         if (auto searchHint = buildGraphSearchHint(name, invocationCwd_); !searchHint.empty()) {
-            std::cout << yams::cli::ui::status_info("Or explore graph labels with: " + searchHint)
+            std::cerr << yams::cli::ui::status_info("Or explore graph labels with: " + searchHint)
                       << "\n";
         }
     }
@@ -679,7 +800,6 @@ private:
 
         auto r = co_await executeGraphListTypesQuery(client);
         if (!r) {
-            std::cerr << "Graph query error: " << r.error().message << "\n";
             co_return r.error();
         }
 
@@ -747,7 +867,6 @@ private:
 
         auto r = co_await executeGraphListRelationsQuery(client);
         if (!r) {
-            std::cerr << "Graph query error: " << r.error().message << "\n";
             co_return r.error();
         }
 
@@ -947,7 +1066,6 @@ private:
                                                 .scopePathPrefix =
                                                     scopeToCwd_ ? cwd.generic_string() : ""});
         if (!r) {
-            std::cerr << "Graph query error: " << r.error().message << "\n";
             co_return r.error();
         }
 
@@ -1049,7 +1167,6 @@ private:
                 client, traversalOptions, nodeKey_,
                 nodeId_ >= 0 ? std::optional<int64_t>{nodeId_} : std::nullopt);
             if (!r) {
-                std::cerr << "Graph query error: " << r.error().message << "\n";
                 co_return r.error();
             }
 
@@ -1065,6 +1182,7 @@ private:
                                                .depth = depth_,
                                                .limit = limitGiven() ? limit_ : 0,
                                                .verbose = verbose_,
+                                               .relationFilter = relationFilter_,
                                                .cwd = invocationCwd_});
         if (!r) {
             if (!name_.empty() &&
@@ -1299,7 +1417,7 @@ private:
     std::string lookupAtFile_;
     std::string traceFrom_;
     std::string traceTo_;
-    enum class Mode { Read, Ingest, Remove };
+    enum class Mode { Read, Ingest, Remove, Link };
     Mode mode_{Mode::Read};
     std::string ingestFile_;
     std::string removeNs_;
@@ -1307,6 +1425,13 @@ private:
     bool removeDryRun_{false};
     bool removeIncludeForeign_{false};
     bool ingestStrict_{false};
+    std::string linkSrc_;
+    std::string linkDst_;
+    std::string linkRelation_;
+    float linkWeight_{1.0f};
+    std::string linkNs_;
+    std::string linkNote_;
+    std::vector<std::string> linkProps_;
 };
 
 std::unique_ptr<ICommand> createGraphCommand() {

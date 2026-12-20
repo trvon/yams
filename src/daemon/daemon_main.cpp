@@ -15,14 +15,15 @@
 
 #include <filesystem>
 #include <fstream>
-#include <optional>
 #include <iostream>
+#include <optional>
 #include <yams/compat/unistd.h>
 #include <yams/config/config_helpers.h>
 #include <yams/config/config_migration.h>
 #include <yams/daemon/components/ConfigResolver.h>
 #include <yams/daemon/ipc/fsm_metrics_registry.h>
 #include <yams/daemon/startup_handshake.h>
+#include <yams/metadata/database.h>
 
 // POSIX headers for daemonization
 #ifndef _WIN32
@@ -162,6 +163,10 @@ extractExplicitPathFromArgv(int argc, char* argv[],
 int main(int argc, char* argv[]) {
     // Install fatal handlers as early as possible
     setup_fatal_handlers();
+
+    // Configure process-wide SQLite defaults (disables SQLITE_CONFIG_MEMSTATUS global mutex)
+    // before any component or ConfigResolver opens a SQLite/libSQL connection.
+    (void)yams::metadata::Database::configureProcessDefaults();
 
     // Set YAMS_IN_DAEMON=1 to signal we're running inside the daemon process. This compatibility
     // marker is published through the shared boundary before worker threads start.

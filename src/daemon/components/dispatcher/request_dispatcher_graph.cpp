@@ -5,16 +5,24 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <filesystem>
 #include <future>
 #include <limits>
 #include <unordered_set>
 #include <yams/app/services/graph_context_service.hpp>
+#include <yams/app/services/graph_link_service.hpp>
 #include <yams/app/services/graph_query_service.hpp>
 #include <yams/app/services/graph_scope_service.hpp>
+#include <yams/app/services/services.hpp>
+#include <yams/common/hash_predicates.h>
 #include <yams/core/assert.hpp>
+#include <yams/daemon/components/admission_control.h>
 #include <yams/daemon/components/dispatch_response.hpp>
+#include <yams/daemon/components/dispatch_utils.hpp>
 #include <yams/daemon/components/RequestDispatcher.h>
+#include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/components/ServiceManager.h>
+#include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/metadata/kg_relation_summary.h>
 #include <yams/metadata/knowledge_graph_store.h>
 #include <yams/profiling.h>
@@ -22,6 +30,23 @@
 namespace yams::daemon {
 
 namespace {
+
+std::optional<Response> tryEnqueueGraphWrite(WriteCoordinator& coord,
+                                             std::unique_ptr<WriteBatch>& wb,
+                                             ServiceManager* serviceManager, StateComponent* state,
+                                             std::string_view opName) {
+    if (coord.tryEnqueue(wb)) {
+        return std::nullopt;
+    }
+    if (coord.isShuttingDown()) {
+        return dispatch::makeErrorResponse(ErrorCode::SystemShutdown,
+                                           std::string(opName) +
+                                               " rejected: WriteCoordinator is shutting down");
+    }
+    return admission::makeBusyError(std::string(opName) +
+                                        " rejected: WriteCoordinator queue at capacity",
+                                    admission::captureSnapshot(serviceManager, state));
+}
 
 std::vector<std::string> canonicalizeRelationFilters(const std::vector<std::string>& input) {
     std::vector<std::string> out;
@@ -218,6 +243,141 @@ GraphCompletionWait<T> awaitGraphCompletion(std::future<Result<T>>& settled,
         return {Error{ErrorCode::InternalError, "graph write was dropped before it was applied"},
                 false};
     }
+}
+
+struct ResolvedGraphEndpoint {
+    std::string nodeKey;
+    std::optional<metadata::KGNode> ensureDocumentNode;
+};
+
+Result<ResolvedGraphEndpoint> makeDocumentGraphEndpoint(const metadata::DocumentInfo& doc,
+                                                        std::string_view ref) {
+    if (doc.sha256Hash.empty()) {
+        return Error{ErrorCode::InvalidData,
+                     "Resolved link '" + std::string(ref) + "' has no content hash"};
+    }
+    ResolvedGraphEndpoint endpoint;
+    endpoint.nodeKey = "doc:" + doc.sha256Hash;
+    metadata::KGNode node;
+    node.nodeKey = endpoint.nodeKey;
+    node.label = !doc.filePath.empty() ? doc.filePath : doc.fileName;
+    node.type = "document";
+    endpoint.ensureDocumentNode = std::move(node);
+    return endpoint;
+}
+
+Result<std::optional<metadata::DocumentInfo>>
+resolveDocumentByHashOrPrefix(metadata::IMetadataRepository& metaRepo, std::string_view ref) {
+    std::string normalized(ref);
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (!yams::common::looksLikePartialHashArgument(normalized)) {
+        return std::optional<metadata::DocumentInfo>{};
+    }
+    if (normalized.size() == 64) {
+        auto exact = metaRepo.getDocumentByHash(normalized);
+        if (!exact) {
+            return exact.error();
+        }
+        return exact;
+    }
+    auto prefix = metaRepo.findDocumentsByHashPrefix(normalized, 100);
+    if (!prefix) {
+        return prefix.error();
+    }
+    if (prefix.value().empty()) {
+        return std::optional<metadata::DocumentInfo>{};
+    }
+    if (prefix.value().size() > 1) {
+        return Error{ErrorCode::InvalidOperation,
+                     "Ambiguous hash prefix: " + std::to_string(prefix.value().size()) +
+                         " matches for '" + normalized + "'"};
+    }
+    return std::optional<metadata::DocumentInfo>{prefix.value().front()};
+}
+
+Result<ResolvedGraphEndpoint> resolveGraphEndpoint(app::services::IDocumentService& documentService,
+                                                   metadata::IMetadataRepository& metaRepo,
+                                                   metadata::KnowledgeGraphStore& kgStore,
+                                                   std::string_view ref,
+                                                   std::string_view endpointLabel,
+                                                   const std::filesystem::path& cwd) {
+    if (ref.empty()) {
+        return Error{ErrorCode::InvalidArgument,
+                     "Link " + std::string(endpointLabel) + " endpoint must not be empty"};
+    }
+
+    const auto kind = app::services::classifyGraphLinkEndpoint(ref);
+    if (kind == app::services::GraphLinkRefKind::KnownNodeKey) {
+        auto existing = kgStore.getNodeByKey(ref);
+        if (!existing) {
+            return existing.error();
+        }
+        if (existing.value()) {
+            return ResolvedGraphEndpoint{std::string(ref), std::nullopt};
+        }
+        if (ref.starts_with("doc:")) {
+            auto docRes = resolveDocumentByHashOrPrefix(metaRepo, ref.substr(4));
+            if (!docRes) {
+                return docRes.error();
+            }
+            if (docRes.value()) {
+                return makeDocumentGraphEndpoint(*docRes.value(), ref);
+            }
+        }
+        return Error{ErrorCode::NotFound, "Link " + std::string(endpointLabel) +
+                                              " endpoint not found in knowledge graph: '" +
+                                              std::string(ref) + "'"};
+    }
+
+    if (kind == app::services::GraphLinkRefKind::HashCandidate) {
+        auto docRes = resolveDocumentByHashOrPrefix(metaRepo, ref);
+        if (!docRes) {
+            return docRes.error();
+        }
+        if (docRes.value()) {
+            return makeDocumentGraphEndpoint(*docRes.value(), ref);
+        }
+    }
+
+    const auto candidates = app::services::buildGraphDocumentNameCandidates(std::string(ref), cwd);
+    Error lastError{ErrorCode::NotFound, "Link " + std::string(endpointLabel) +
+                                             " endpoint not found: '" + std::string(ref) + "'"};
+    for (const auto& candidate : candidates) {
+        auto hashRes = documentService.resolveNameToHash(candidate);
+        if (!hashRes) {
+            lastError = hashRes.error();
+            if (lastError.code != ErrorCode::NotFound) {
+                return lastError;
+            }
+            continue;
+        }
+        auto docRes = metaRepo.getDocumentByHash(hashRes.value());
+        if (!docRes) {
+            return docRes.error();
+        }
+        if (docRes.value()) {
+            return makeDocumentGraphEndpoint(*docRes.value(), ref);
+        }
+    }
+
+    if (app::services::isFallbackGraphNodeKeyCandidate(ref)) {
+        auto existing = kgStore.getNodeByKey(ref);
+        if (!existing) {
+            return existing.error();
+        }
+        if (existing.value()) {
+            return ResolvedGraphEndpoint{std::string(ref), std::nullopt};
+        }
+    }
+
+    if (lastError.code != ErrorCode::NotFound) {
+        return lastError;
+    }
+    return Error{ErrorCode::NotFound,
+                 "Link " + std::string(endpointLabel) + " endpoint not found: '" +
+                     std::string(ref) +
+                     "' (provide a stored document name/path/hash or an existing KG node key)"};
 }
 
 } // namespace
@@ -715,6 +875,21 @@ RequestDispatcher::handleKgIngestRequest(const KgIngestRequest& req) {
         co_return resp;
     }
 
+    if (!ResourceGovernor::instance().canAdmitWork()) {
+        co_return admission::makeBusyError("Graph ingest rejected (system under pressure)",
+                                           admission::captureSnapshot(serviceManager_, state_));
+    }
+
+    const std::size_t maxItems = coord->maxGraphIngestItemsPerOp();
+    const std::size_t totalItems = req.nodes.size() + req.edges.size() + req.aliases.size();
+    if (maxItems > 0 && totalItems > maxItems) {
+        co_return dispatch::makeErrorResponse(
+            ErrorCode::InvalidArgument, "Graph ingest request size (" + std::to_string(totalItems) +
+                                            ") exceeds maximum allowed per request (" +
+                                            std::to_string(maxItems) +
+                                            "); split into smaller batches");
+    }
+
     // One op classifies and writes every row inside the writer's transaction, so the counts
     // below are rows inserted/updated/skipped, not request sizes.
     IngestGraphOp op;
@@ -752,7 +927,9 @@ RequestDispatcher::handleKgIngestRequest(const KgIngestRequest& req) {
     auto wb = std::make_unique<WriteBatch>();
     wb->source = "RPC::ingestGraph";
     wb->ops.emplace_back(std::move(op));
-    coord->enqueue(std::move(wb));
+    if (auto rejected = tryEnqueueGraphWrite(*coord, wb, serviceManager_, state_, "Graph ingest")) {
+        co_return std::move(*rejected);
+    }
     // The writer settles this op only after its transaction committed (or failed): no shared
     // flush state, no reading a result the writer is still producing.
     auto waited = awaitGraphCompletion(settled, coord->graphOpResultTimeout());
@@ -853,7 +1030,10 @@ RequestDispatcher::handleKgRemoveRequest(const KgRemoveRequest& req) {
     auto wb = std::make_unique<WriteBatch>();
     wb->source = "RPC::removeGraphNamespace";
     wb->ops.emplace_back(std::move(op));
-    coord->enqueue(std::move(wb));
+    if (auto rejected =
+            tryEnqueueGraphWrite(*coord, wb, serviceManager_, state_, "Graph removal")) {
+        co_return std::move(*rejected);
+    }
     auto waited = awaitGraphCompletion(settled, coord->graphOpResultTimeout());
     auto& result = waited.result;
     if (!result) {
@@ -873,6 +1053,236 @@ RequestDispatcher::handleKgRemoveRequest(const KgRemoveRequest& req) {
                  "({} foreign)",
                  req.ns, req.relation, req.dryRun, resp.refused, resp.nodesRemoved,
                  resp.edgesRemoved, resp.foreignEdgesRemoved);
+    co_return resp;
+}
+
+boost::asio::awaitable<Response>
+RequestDispatcher::handleGraphLinkRequest(const GraphLinkRequest& req) {
+    auto relation = app::services::normalizeGraphLinkRelation(req.relation);
+    if (!relation) {
+        co_return dispatch::makeErrorResponse(relation.error().code, relation.error().message);
+    }
+    auto weight = app::services::validateGraphLinkWeight(req.weight);
+    if (!weight) {
+        co_return dispatch::makeErrorResponse(weight.error().code, weight.error().message);
+    }
+    auto properties =
+        app::services::buildGraphLinkPropertiesJsonFromPairs(req.ns, req.note, req.properties);
+    if (!properties) {
+        co_return dispatch::makeErrorResponse(properties.error().code, properties.error().message);
+    }
+    auto effectiveNs = app::services::effectiveGraphLinkNamespace(req.ns, properties.value());
+    if (!effectiveNs) {
+        co_return dispatch::makeErrorResponse(effectiveNs.error().code,
+                                              effectiveNs.error().message);
+    }
+
+    auto metaRepo = serviceManager_ ? serviceManager_->getMetadataRepo() : nullptr;
+    if (!metaRepo) {
+        co_return dispatch::makeErrorResponse(ErrorCode::InternalError,
+                                              "Metadata repository unavailable");
+    }
+    auto kgStore = metaRepo->getKnowledgeGraphStore();
+    if (!kgStore) {
+        co_return dispatch::makeErrorResponse(ErrorCode::InternalError,
+                                              "Knowledge graph store unavailable");
+    }
+    auto* coord = serviceManager_ ? serviceManager_->getWriteCoordinator() : nullptr;
+    if (!coord) {
+        co_return dispatch::makeErrorResponse(ErrorCode::NotInitialized,
+                                              "WriteCoordinator unavailable");
+    }
+    if (!ResourceGovernor::instance().canAdmitWork()) {
+        co_return admission::makeBusyError("Graph link rejected (system under pressure)",
+                                           admission::captureSnapshot(serviceManager_, state_));
+    }
+    auto documentService = app::services::makeDocumentService(serviceManager_->getAppContext());
+    if (!documentService) {
+        co_return dispatch::makeErrorResponse(ErrorCode::InternalError,
+                                              "Document service unavailable");
+    }
+
+    const std::filesystem::path cwd(req.cwd);
+    auto resolved = co_await yams::daemon::dispatch::offload_to_worker(
+        serviceManager_, "graph.link.resolve",
+        [documentService, metaRepo, kgStore, srcRef = req.src, dstRef = req.dst,
+         cwd]() -> Result<std::pair<ResolvedGraphEndpoint, ResolvedGraphEndpoint>> {
+            auto src =
+                resolveGraphEndpoint(*documentService, *metaRepo, *kgStore, srcRef, "source", cwd);
+            if (!src) {
+                return src.error();
+            }
+            auto dst = resolveGraphEndpoint(*documentService, *metaRepo, *kgStore, dstRef,
+                                            "destination", cwd);
+            if (!dst) {
+                return dst.error();
+            }
+            return std::pair<ResolvedGraphEndpoint, ResolvedGraphEndpoint>{std::move(src.value()),
+                                                                           std::move(dst.value())};
+        });
+    if (!resolved) {
+        co_return dispatch::makeErrorResponse(resolved.error().code, resolved.error().message);
+    }
+
+    const auto& [src, dst] = resolved.value();
+    IngestGraphOp op;
+    op.skipExistingNodes = true;
+    op.skipExistingEdges = false;
+    op.ns = effectiveNs.value();
+    if (src.ensureDocumentNode) {
+        op.nodes.push_back(*src.ensureDocumentNode);
+    }
+    if (dst.ensureDocumentNode &&
+        (!src.ensureDocumentNode ||
+         dst.ensureDocumentNode->nodeKey != src.ensureDocumentNode->nodeKey)) {
+        op.nodes.push_back(*dst.ensureDocumentNode);
+    }
+    DeferredEdgeOp edge;
+    edge.srcNodeKey = src.nodeKey;
+    edge.dstNodeKey = dst.nodeKey;
+    edge.relation = relation.value();
+    edge.weight = weight.value();
+    if (!properties.value().empty()) {
+        edge.properties = properties.value();
+    }
+    op.edges.push_back(std::move(edge));
+
+    auto completion = std::make_shared<GraphIngestCompletion>();
+    auto settled = completion->promise.get_future();
+    op.completion = completion;
+    auto wb = std::make_unique<WriteBatch>();
+    wb->source = "RPC::graphLink";
+    wb->ops.emplace_back(std::move(op));
+    if (auto rejected = tryEnqueueGraphWrite(*coord, wb, serviceManager_, state_, "Graph link")) {
+        co_return std::move(*rejected);
+    }
+    auto waited = awaitGraphCompletion(settled, coord->graphOpResultTimeout());
+    if (!waited.result) {
+        co_return dispatch::makeErrorResponse(
+            waited.result.error().code, "Graph link failed: " + waited.result.error().message);
+    }
+
+    const auto& outcome = waited.result.value();
+    GraphLinkResponse resp;
+    resp.srcNodeKey = src.nodeKey;
+    resp.dstNodeKey = dst.nodeKey;
+    resp.relation = relation.value();
+    resp.weight = weight.value();
+    resp.ns = effectiveNs.value();
+    resp.propertiesJson = properties.value();
+    resp.nodesInserted = outcome.nodesInserted;
+    resp.nodesUpdated = outcome.nodesUpdated;
+    resp.nodesSkipped = outcome.nodesSkipped;
+    resp.inserted = outcome.edgesInserted > 0;
+    resp.updated = outcome.edgesUpdated > 0;
+    resp.skipped = outcome.edgesSkipped > 0;
+    resp.success = outcome.nsConflicts.empty() && outcome.unresolvedEdges.empty();
+    resp.nsConflicts.reserve(outcome.nsConflicts.size());
+    for (const auto& c : outcome.nsConflicts) {
+        resp.nsConflicts.push_back(KgIngestNsConflict{c.kind, c.nodeKey, c.srcNodeKey, c.dstNodeKey,
+                                                      c.relation, c.existingNs, c.requestedNs,
+                                                      c.reason});
+    }
+    resp.unresolvedEdges.reserve(outcome.unresolvedEdges.size());
+    for (const auto& edgeRef : outcome.unresolvedEdges) {
+        resp.unresolvedEdges.push_back(
+            KgIngestUnresolvedEdge{edgeRef.srcNodeKey, edgeRef.dstNodeKey, edgeRef.relation,
+                                   edgeRef.srcMissing, edgeRef.dstMissing});
+    }
+    spdlog::info("GraphLink {} -[{}]-> {} (ns='{}'): inserted={} updated={} skipped={} "
+                 "success={}",
+                 resp.srcNodeKey, resp.relation, resp.dstNodeKey, resp.ns, resp.inserted,
+                 resp.updated, resp.skipped, resp.success);
+    co_return resp;
+}
+
+boost::asio::awaitable<Response>
+RequestDispatcher::handleGraphUnlinkRequest(const GraphUnlinkRequest& req) {
+    if (req.ns.empty()) {
+        co_return dispatch::makeErrorResponse(ErrorCode::InvalidArgument,
+                                              "Graph unlink requires a namespace (properties.ns)");
+    }
+    auto relation = app::services::normalizeGraphLinkRelation(req.relation);
+    if (!relation) {
+        co_return dispatch::makeErrorResponse(relation.error().code, relation.error().message);
+    }
+
+    auto metaRepo = serviceManager_ ? serviceManager_->getMetadataRepo() : nullptr;
+    if (!metaRepo) {
+        co_return dispatch::makeErrorResponse(ErrorCode::InternalError,
+                                              "Metadata repository unavailable");
+    }
+    auto kgStore = metaRepo->getKnowledgeGraphStore();
+    if (!kgStore) {
+        co_return dispatch::makeErrorResponse(ErrorCode::InternalError,
+                                              "Knowledge graph store unavailable");
+    }
+    auto* coord = serviceManager_ ? serviceManager_->getWriteCoordinator() : nullptr;
+    if (!coord) {
+        co_return dispatch::makeErrorResponse(ErrorCode::NotInitialized,
+                                              "WriteCoordinator unavailable");
+    }
+    auto documentService = app::services::makeDocumentService(serviceManager_->getAppContext());
+    if (!documentService) {
+        co_return dispatch::makeErrorResponse(ErrorCode::InternalError,
+                                              "Document service unavailable");
+    }
+
+    const std::filesystem::path cwd(req.cwd);
+    auto resolved = co_await yams::daemon::dispatch::offload_to_worker(
+        serviceManager_, "graph.unlink.resolve",
+        [documentService, metaRepo, kgStore, srcRef = req.src, dstRef = req.dst,
+         cwd]() -> Result<std::pair<ResolvedGraphEndpoint, ResolvedGraphEndpoint>> {
+            auto src =
+                resolveGraphEndpoint(*documentService, *metaRepo, *kgStore, srcRef, "source", cwd);
+            if (!src) {
+                return src.error();
+            }
+            auto dst = resolveGraphEndpoint(*documentService, *metaRepo, *kgStore, dstRef,
+                                            "destination", cwd);
+            if (!dst) {
+                return dst.error();
+            }
+            return std::pair<ResolvedGraphEndpoint, ResolvedGraphEndpoint>{std::move(src.value()),
+                                                                           std::move(dst.value())};
+        });
+    if (!resolved) {
+        co_return dispatch::makeErrorResponse(resolved.error().code, resolved.error().message);
+    }
+
+    const auto& [src, dst] = resolved.value();
+    DeleteGraphEdgeOp op;
+    op.srcNodeKey = src.nodeKey;
+    op.dstNodeKey = dst.nodeKey;
+    op.relation = relation.value();
+    op.ns = req.ns;
+    op.dryRun = req.dryRun;
+    auto completion = std::make_shared<GraphUnlinkCompletion>();
+    auto settled = completion->promise.get_future();
+    op.completion = completion;
+    auto wb = std::make_unique<WriteBatch>();
+    wb->source = "RPC::graphUnlink";
+    wb->ops.emplace_back(std::move(op));
+    if (auto rejected = tryEnqueueGraphWrite(*coord, wb, serviceManager_, state_, "Graph unlink")) {
+        co_return std::move(*rejected);
+    }
+    auto waited = awaitGraphCompletion(settled, coord->graphOpResultTimeout());
+    if (!waited.result) {
+        co_return dispatch::makeErrorResponse(
+            waited.result.error().code, "Graph unlink failed: " + waited.result.error().message);
+    }
+
+    const auto& outcome = waited.result.value();
+    GraphUnlinkResponse resp;
+    resp.srcNodeKey = src.nodeKey;
+    resp.dstNodeKey = dst.nodeKey;
+    resp.relation = relation.value();
+    resp.ns = req.ns;
+    resp.matched = outcome.matched;
+    resp.removed = outcome.removed;
+    resp.refused = outcome.refused;
+    resp.refuseReason = outcome.refuseReason;
+    resp.dryRun = outcome.dryRun;
     co_return resp;
 }
 

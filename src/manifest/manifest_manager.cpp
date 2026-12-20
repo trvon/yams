@@ -1,16 +1,10 @@
+#include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 #include <yams/common/fs_utils.h>
 #include <yams/config/config_helpers.h>
 #include <yams/core/checked_arithmetic.h>
 #include <yams/crypto/hasher.h>
 #include <yams/manifest/manifest_manager.h>
-#if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
-#include <format>
-namespace yamsfmt = std;
-#else
-#include <spdlog/fmt/fmt.h>
-namespace yamsfmt = fmt;
-#endif
 
 #include <algorithm>
 #include <cstring>
@@ -561,8 +555,8 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
         if (!chunkResult) {
             return Result<void>(
                 Error{ErrorCode::ChunkNotFound,
-                      yamsfmt::format("Failed to retrieve chunk {}: {}", in.ref.hash.substr(0, 8),
-                                      chunkResult.error().message)});
+                      fmt::format("Failed to retrieve chunk {}: {}", in.ref.hash.substr(0, 8),
+                                  chunkResult.error().message)});
         }
 
         const auto& chunkData = chunkResult.value();
@@ -571,8 +565,8 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
         if (chunkData.size() != in.ref.size) {
             return Result<void>(
                 Error{ErrorCode::ValidationError,
-                      yamsfmt::format("Chunk {} size mismatch: expected {}, got {}",
-                                      in.ref.hash.substr(0, 8), in.ref.size, chunkData.size())});
+                      fmt::format("Chunk {} size mismatch: expected {}, got {}",
+                                  in.ref.hash.substr(0, 8), in.ref.size, chunkData.size())});
         }
 
         // Optionally validate chunk hash if configured
@@ -580,10 +574,9 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
             auto hasher = crypto::createSHA256Hasher();
             auto actualHash = hasher->hash(chunkData);
             if (actualHash != in.ref.hash) {
-                return Result<void>(
-                    Error{ErrorCode::ValidationError,
-                          yamsfmt::format("Chunk {} hash mismatch at offset {}",
-                                          in.ref.hash.substr(0, 8), in.ref.offset)});
+                return Result<void>(Error{ErrorCode::ValidationError,
+                                          fmt::format("Chunk {} hash mismatch at offset {}",
+                                                      in.ref.hash.substr(0, 8), in.ref.offset)});
             }
         }
 
@@ -593,7 +586,7 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
         if (!file) {
             return Result<void>(
                 Error{ErrorCode::WriteError,
-                      yamsfmt::format("Failed to write chunk at offset {}", in.ref.offset)});
+                      fmt::format("Failed to write chunk at offset {}", in.ref.offset)});
         }
 
         totalWritten += chunkData.size();
@@ -608,8 +601,8 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
     // Verify total size
     if (totalWritten != manifest.fileSize) {
         return Result<void>(Error{ErrorCode::ValidationError,
-                                  yamsfmt::format("File size mismatch: expected {}, wrote {}",
-                                                  manifest.fileSize, totalWritten)});
+                                  fmt::format("File size mismatch: expected {}, wrote {}",
+                                              manifest.fileSize, totalWritten)});
     }
 
     spdlog::debug("Successfully reconstructed file {} ({} bytes)", manifest.fileHash.substr(0, 8),

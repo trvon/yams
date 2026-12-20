@@ -43,7 +43,7 @@
 // relevance: it isolates the router from embedding quality.
 //
 // Run (BEIR layout: corpus.jsonl, queries.jsonl):
-//   topology_routing_recall_bench --dataset build/benchmarks/data/scifact \
+//   topology_routing_recall_bench --dataset build/benchmarks/data/scifact
 //       [--engine kmeans|connected] [--clusters 0] [--max-docs 0] [--max-train 3000]
 //       [--max-doc-chars 0]
 //       [--out routing_recall.jsonl]
@@ -642,16 +642,6 @@ Matrix centroidScores(const Matrix& queries, const Matrix& centroids) {
     // One empty extra list per cluster: the centroid is the only vector scored.
     const std::vector<std::vector<std::uint32_t>> noExtras(centroids.rows);
     return scoreMaxOver(queries, centroids, centroids, noExtras, 0);
-}
-
-Matrix selectRows(const Matrix& source, std::size_t parity) {
-    Matrix out;
-    out.dim = source.dim;
-    for (std::size_t r = parity; r < source.rows; r += 2) {
-        out.data.insert(out.data.end(), source.row(r), source.row(r) + source.dim);
-        ++out.rows;
-    }
-    return out;
 }
 
 // Every fifth training query is held out for model selection.

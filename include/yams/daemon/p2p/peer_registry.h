@@ -57,6 +57,12 @@ public:
                                  const memory_sync::VersionVector& lastSeenVersion,
                                  std::int64_t lastConnectedMs, std::string_view endpoint = {},
                                  bool remembered = false);
+    /// Atomically update peer sync state for an inbound session without modifying
+    /// persisted `endpoint` or `remembered` fields.
+    Result<void> updateInboundPeerState(std::string_view nodeId, std::string_view corpusId,
+                                        std::uint64_t corpusEpoch,
+                                        const memory_sync::VersionVector& lastSeenVersion,
+                                        std::int64_t lastConnectedMs);
     Result<std::vector<PeerRegistryRecord>> listPeers() const;
     Result<void> removePeer(std::string_view nodeId);
 

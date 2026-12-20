@@ -1,40 +1,23 @@
 #include <yams/common/fs_utils.h>
-#include <yams/core/uuid.h>
 #include <yams/mcp/error_handling.h>
 #include <yams/mcp/mcp_server.h>
+#include <yams/profiling.h>
 
 #if !defined(YAMS_WASI)
 #include "mcp_retrieval_options.h"
 
-#include <yams/app/services/document_ingestion_service.h>
-#include <yams/app/services/retrieval_service.h>
 #include <yams/app/services/services.hpp>
-#include <yams/cli/daemon_helpers.h>
-#include <yams/cli/graph_helpers.h>
-#include <yams/compression/compression_header.h>
-#include <yams/compression/compressor_interface.h>
 #include <yams/config/config_helpers.h>
-#include <yams/config/config_migration.h>
-#include <yams/core/task.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/client/global_io_context.h>
-#include <yams/daemon/components/TuneAdvisor.h>
-#include <yams/daemon/daemon.h>
-#include <yams/daemon/ipc/socket_utils.h>
-#include <yams/downloader/downloader.hpp>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
-#include <yams/metadata/migration.h>
+#include <yams/metadata/metadata_repository.h>
 #endif
 
 #include <boost/asio/co_spawn.hpp>
-#include <boost/asio/detached.hpp>
-#if !defined(YAMS_WASI)
-#include <boost/asio/local/stream_protocol.hpp>
-#endif
-#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/system_executor.hpp>
-#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_future.hpp>
 
 #include <cmath>
 #include <future>
@@ -191,6 +174,19 @@ loadSuggestContextSuppressionState(metadata::MetadataRepository& repo, std::stri
 } // namespace
 
 MessageResult MCPServer::handleRequest(const json& request) {
+    YAMS_ZONE_SCOPED_N("mcp::handle_request");
+#ifdef TRACY_ENABLE
+    const auto reqStart = std::chrono::steady_clock::now();
+    struct PlotGuard {
+        std::chrono::steady_clock::time_point start;
+        ~PlotGuard() {
+            const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                       std::chrono::steady_clock::now() - start)
+                                       .count();
+            YAMS_PLOT("mcp::request_us", static_cast<double>(elapsedUs));
+        }
+    } plotGuard{reqStart};
+#endif
     auto id = request.value("id", json{});
     registerCancelable(id);
     try {
@@ -217,6 +213,9 @@ MessageResult MCPServer::handleRequest(const json& request) {
 }
 
 boost::asio::awaitable<MessageResult> MCPServer::handleRequestAsync(const json& request) {
+#ifdef TRACY_ENABLE
+    const auto reqStart = std::chrono::steady_clock::now();
+#endif
     auto id = request.value("id", json{});
     registerCancelable(id);
     try {
@@ -232,7 +231,20 @@ boost::asio::awaitable<MessageResult> MCPServer::handleRequestAsync(const json& 
             spdlog::debug("MCP async tool call: '{}' with args: {}", toolName, toolArgs.dump());
             sendProgress("tool", 0.0, std::string("calling ") + toolName);
 
+#ifdef TRACY_ENABLE
+            const auto toolStart = std::chrono::steady_clock::now();
+#endif
             json raw = co_await callToolAsync(toolName, toolArgs);
+#ifdef TRACY_ENABLE
+            const auto toolUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - toolStart)
+                                    .count();
+            YAMS_PLOT("mcp::tool_call_us", static_cast<double>(toolUs));
+            YAMS_PLOT("mcp::request_us",
+                      static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                              std::chrono::steady_clock::now() - reqStart)
+                                              .count()));
+#endif
             if (raw.is_object() && raw.contains("error")) {
                 const auto& err = raw["error"];
                 sendProgress("tool", 100.0, std::string("completed ") + toolName);
@@ -780,6 +792,33 @@ json MCPServer::buildServerCapabilities() const {
     }
 
     return caps;
+}
+
+MessageResult MCPServer::processMessage(const json& message) {
+    auto result = json_utils::validate_jsonrpc_message(message);
+    if (!result) {
+        return result.error();
+    }
+
+    const auto& request = result.value();
+    if (request.is_object() && request.value("method", std::string{}) == "tools/call") {
+#if defined(YAMS_WASI)
+        auto future = boost::asio::co_spawn(boost::asio::system_executor(),
+                                            handleRequestAsync(request), boost::asio::use_future);
+#else
+        auto future = boost::asio::co_spawn(yams::daemon::GlobalIOContext::global_executor(),
+                                            handleRequestAsync(request), boost::asio::use_future);
+#endif
+        auto status = future.wait_for(std::chrono::seconds(30));
+        if (status != std::future_status::ready) {
+            return json{{"jsonrpc", "2.0"},
+                        {"error", {{"code", -32603}, {"message", "Tool call timed out after 30s"}}},
+                        {"id", request.value("id", nullptr)}};
+        }
+        return future.get();
+    }
+
+    return handleRequest(request);
 }
 
 } // namespace yams::mcp

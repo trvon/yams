@@ -3,9 +3,9 @@
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <span>
 #include <string>
 #include <yams/core/concepts.h>
-#include <yams/core/span.h>
 #include <yams/core/types.h>
 
 namespace yams::crypto {
@@ -17,7 +17,7 @@ public:
 
     // Stream-based hashing
     virtual void init() = 0;
-    virtual void update(yams::span<const std::byte> data) = 0;
+    virtual void update(std::span<const std::byte> data) = 0;
     virtual std::string finalize() = 0;
 
     // Convenience method for hashing files

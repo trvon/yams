@@ -4,6 +4,7 @@
 
 #include <yams/core/types.h>
 #include <yams/daemon/components/test_hooks.h>
+#include <yams/daemon/p2p/p2p_admission.h>
 
 #include <chrono>
 #include <cstdint>
@@ -86,6 +87,8 @@ public:
 
     /// Peer certificate's SPKI pin (hex), captured during handshake.
     std::string peerSpkiPin() const;
+    /// Peer certificate's Ed25519 SubjectPublicKeyInfo PEM (empty for non-Ed25519 certs).
+    std::string peerPublicKeyPem() const;
     /// Peer certificate CN (the peer's writer node id), captured during handshake.
     std::string peerCertCn() const;
     /// The peer identity this channel authenticated against (server-side: from
@@ -148,6 +151,9 @@ public:
         /// Called on the session thread when a connection is refused before the handler runs
         /// (TLS failure, pin not allowed, capacity). Must not block; exceptions are contained.
         std::function<void(const Error&)> onRejected{};
+        /// Optional admission callback checked before accepting new inbound connections.
+        /// Unset defaults to allow-all.
+        P2pAdmissionCallback canAdmitWork{};
     };
 
     using SessionHandler = std::function<void(P2pConnection channel)>;

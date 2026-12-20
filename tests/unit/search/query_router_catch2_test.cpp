@@ -86,6 +86,40 @@ TEST_CASE("QueryRouter: code queries request code community in prose corpora",
     REQUIRE(match.has_value());
     CHECK(match->label == QueryCommunity::Code);
     CHECK(match->reason == "code_or_path_intent");
+
+    auto symMatch = router.classifyCommunity(
+        "resolveGraphCandidateNodeId", CommunityRouteFamily::Context{QueryIntent::Code, context});
+    REQUIRE(symMatch.has_value());
+    CHECK(symMatch->label == QueryCommunity::Code);
+
+    // 2-term genuine code lookup still requests Code community; 3-term prose-length query does not.
+    auto twoTermCode = router.classifyCommunity(
+        "SearchEngine::search fusion", CommunityRouteFamily::Context{QueryIntent::Code, context});
+    REQUIRE(twoTermCode.has_value());
+    CHECK(twoTermCode->label == QueryCommunity::Code);
+
+    auto threeTermCode = router.classifyCommunity(
+        "parse SearchEngine config", CommunityRouteFamily::Context{QueryIntent::Code, context});
+    CHECK_FALSE(threeTermCode.has_value());
+
+    // Prose-length sentences containing one CamelCase bio token or slash must NOT force a
+    // Code community override, and scientific prose with a CamelCase token falls through to
+    // Scientific community detection on non-scientific corpora.
+    auto bioCamel = router.classifyCommunity(
+        "Cytosolic proteins bind to iron-responsive elements on mRNAs coding for DMT1.",
+        CommunityRouteFamily::Context{QueryIntent::Code, context});
+    CHECK_FALSE(bioCamel.has_value());
+
+    auto bioScientificFallthrough = router.classifyCommunity(
+        "The DdrB protein inhibits clinical disease mutation in cohort study",
+        CommunityRouteFamily::Context{QueryIntent::Code, context});
+    REQUIRE(bioScientificFallthrough.has_value());
+    CHECK(bioScientificFallthrough->label == QueryCommunity::Scientific);
+
+    auto bioSlash = router.classifyCommunity(
+        "Fz/PCP-dependent Pk localizes to the anterior membrane of neuroectoderm cells",
+        CommunityRouteFamily::Context{QueryIntent::Path, context});
+    CHECK_FALSE(bioSlash.has_value());
 }
 
 TEST_CASE("QueryRouter: neutral prose queries do not force a community override",

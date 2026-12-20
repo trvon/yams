@@ -296,42 +296,6 @@ TEST_CASE("Database: WAL mode", "[unit][metadata][database]") {
     CHECK((stmt.getString(0) == "wal"));
 }
 
-TEST_CASE("Database: QueryBuilder", "[unit][metadata][database]") {
-    QueryBuilder qb;
-
-    SECTION("SELECT query") {
-        auto sql = qb.select({"id", "name", "value"})
-                       .from("users")
-                       .where("active = 1")
-                       .andWhere("age > ?")
-                       .orderBy("name", true)
-                       .limit(10)
-                       .build();
-
-        CHECK((sql == "SELECT id, name, value FROM users WHERE active = 1 AND age > ? ORDER BY "
-                      "name ASC LIMIT 10"));
-    }
-
-    SECTION("INSERT query") {
-        qb.reset();
-        auto sql = qb.insertInto("users").values({"name", "email", "age"}).build();
-
-        CHECK((sql == "INSERT INTO users (name, email, age) VALUES (?, ?, ?)"));
-    }
-
-    SECTION("UPDATE query") {
-        qb.reset();
-        auto sql = qb.update("users")
-                       .set("name", "?")
-                       .set("updated_at", "strftime('%s', 'now')")
-                       .where("id = ?")
-                       .build();
-
-        CHECK(
-            (sql == "UPDATE users SET name = ?, updated_at = strftime('%s', 'now') WHERE id = ?"));
-    }
-}
-
 TEST_CASE("Database: ConnectionPool", "[unit][metadata][database]") {
     DatabaseFixture fix;
 
@@ -634,6 +598,38 @@ TEST_CASE("Database: Statement cache", "[unit][metadata][database]") {
 
         // Statement won't be returned to cache since it was released
     }
+
+    SECTION("CachedStatement move construction and assignment return replaced statement to cache") {
+        {
+            auto s1Res = db.prepareCached("SELECT 1");
+            auto s2Res = db.prepareCached("SELECT 2");
+            REQUIRE(s1Res.has_value());
+            REQUIRE(s2Res.has_value());
+
+            CachedStatement moved(std::move(s1Res).value());
+            // Move-assigning s2 over moved returns "SELECT 1" to the cache immediately.
+            moved = std::move(s2Res).value();
+
+            auto statsMid = db.getStatementCacheStats();
+            CHECK(statsMid.currentSize == 1);
+
+            auto stepRes = moved->step();
+            REQUIRE(stepRes.has_value());
+            CHECK(stepRes.value());
+            CHECK(moved->getInt(0) == 2);
+        }
+
+        // Both statements are now back in the cache and reusable as cache hits.
+        auto statsEnd = db.getStatementCacheStats();
+        CHECK(statsEnd.currentSize == 2);
+
+        auto hit1 = db.prepareCached("SELECT 1");
+        auto hit2 = db.prepareCached("SELECT 2");
+        REQUIRE(hit1.has_value());
+        REQUIRE(hit2.has_value());
+        auto statsAfterHits = db.getStatementCacheStats();
+        CHECK(statsAfterHits.hits == 2);
+    }
 }
 
 TEST_CASE("Database: operations after close return errors", "[unit][metadata][database]") {
@@ -784,4 +780,22 @@ TEST_CASE("Database: checkIntegrity reports a damaged table page as corrupted da
     auto result = db.checkIntegrity();
     REQUIRE_FALSE(result.has_value());
     CHECK((result.error().code == ErrorCode::CorruptedData));
+}
+
+TEST_CASE("Database: configureProcessDefaults is idempotent and preserves normal DB operations",
+          "[unit][metadata][database]") {
+    const bool first = Database::configureProcessDefaults();
+    const bool second = Database::configureProcessDefaults();
+    CHECK(first == second);
+
+    Database db;
+    REQUIRE(db.open(":memory:", ConnectionMode::Memory).has_value());
+    REQUIRE(db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)").has_value());
+    REQUIRE(db.execute("INSERT INTO t(v) VALUES ('ok')").has_value());
+    auto stmt = db.prepare("SELECT v FROM t");
+    REQUIRE(stmt.has_value());
+    auto step = stmt.value().step();
+    REQUIRE(step.has_value());
+    REQUIRE(step.value());
+    CHECK(stmt.value().getString(0) == "ok");
 }

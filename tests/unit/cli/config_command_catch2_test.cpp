@@ -8,9 +8,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <nlohmann/json.hpp>
 #include <yams/cli/result_helpers.h>
 #include <yams/cli/yams_cli.h>
 #include <yams/config/config_helpers.h>
+#include <yams/config/config_migration.h>
 
 #include <chrono>
 #include <cstdlib>
@@ -170,8 +172,8 @@ private:
 auto findBuiltYamsCli() -> fs::path {
     std::vector<fs::path> candidates;
 
-    if (const char* buildRoot = std::getenv("MESON_BUILD_ROOT")) {
-        candidates.emplace_back(fs::path(buildRoot) / "tools" / "yams-cli" / "yams-cli");
+    if (const auto buildRoot = yams::config::getenv_optional("MESON_BUILD_ROOT")) {
+        candidates.emplace_back(fs::path(*buildRoot) / "tools" / "yams-cli" / "yams-cli");
     }
 
     const fs::path cwd = fs::current_path();
@@ -210,6 +212,21 @@ auto findBuiltYamsCli() -> fs::path {
     }
     return {};
 }
+
+class CaptureStderr {
+public:
+    CaptureStderr() : oldCerr_(std::cerr.rdbuf(buffer_.rdbuf())) {}
+    ~CaptureStderr() { std::cerr.rdbuf(oldCerr_); }
+
+    std::string str() const { return buffer_.str(); }
+
+    CaptureStderr(const CaptureStderr&) = delete;
+    CaptureStderr& operator=(const CaptureStderr&) = delete;
+
+private:
+    std::ostringstream buffer_;
+    std::streambuf* oldCerr_;
+};
 
 } // namespace
 
@@ -454,4 +471,182 @@ TEST_CASE("ConfigCommand - plugins status reports trust and defaults",
     CHECK(output.find("Trust file: ") != std::string::npos);
     CHECK(output.find("Default plugin roots") != std::string::npos);
     CHECK(output.find("plugin_dir_strict: false") != std::string::npos);
+}
+
+TEST_CASE("ConfigCommand - v3 default config validates and preserves formatting across set",
+          "[cli][config][validate][set][catch2]") {
+    ConfigCommandFixture fixture;
+    const fs::path cfgPath = fixture.testConfigHome / "config.toml";
+
+    yams::config::ConfigMigrator migrator;
+    REQUIRE(migrator.createDefaultLatestConfig(cfgPath).has_value());
+
+    {
+        CaptureStdout out;
+        const int rc = fixture.runCommand({"yams", "config", "validate"});
+        CHECK(rc == 0);
+        CHECK(out.str().find("Configuration is valid") != std::string::npos);
+    }
+
+    REQUIRE(fixture.runCommand({"yams", "config", "set", "compression.zstd_level", "12"}) == 0);
+    REQUIRE(fixture.runCommand({"yams", "config", "set", "storage.s3.r2.ttl_seconds", "1800"}) ==
+            0);
+    REQUIRE(fixture.runCommand({"yams", "config", "set", "search.path_tree.enable", "true"}) == 0);
+
+    CHECK(fixture.runCommand({"yams", "config", "validate"}) == 0);
+
+    {
+        CaptureStdout out;
+        REQUIRE(fixture.runCommand({"yams", "config", "get", "compression.zstd_level"}) == 0);
+        CHECK(out.str().find("12") != std::string::npos);
+    }
+
+    std::ifstream in(cfgPath);
+    const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(raw.find("# YAMS v3.0.0 Configuration") != std::string::npos);
+    CHECK(raw.find("# Generated on:") != std::string::npos);
+    CHECK(raw.find("config_version = 3\n") != std::string::npos);
+    CHECK(raw.find("zstd_level = 12\n") != std::string::npos);
+    CHECK(raw.find("enable = true\n") != std::string::npos);
+    CHECK(raw.find("preload_models = []\n") != std::string::npos);
+    CHECK(raw.find("[storage.s3.r2]\n") != std::string::npos);
+    CHECK(raw.find("ttl_seconds = 1800\n") != std::string::npos);
+}
+
+TEST_CASE("ConfigCommand - validate rejects invalid configs and missing file",
+          "[cli][config][validate][catch2]") {
+    ConfigCommandFixture fixture;
+
+    SECTION("missing config file fails") {
+        std::filesystem::remove(fixture.testConfigHome / "config.toml");
+        CaptureStderr err;
+        CHECK(fixture.runCommand({"yams", "config", "validate"}) != 0);
+        CHECK(err.str().find("Configuration file not found") != std::string::npos);
+    }
+
+    SECTION("minimal valid v3 config without auth section passes") {
+        fixture.overwriteConfig("[version]\nconfig_version = 3\n[core]\ndata_dir = \"/tmp/d\"\n"
+                                "[storage]\nengine = \"local\"\n");
+        CaptureStdout out;
+        CHECK(fixture.runCommand({"yams", "config", "validate"}) == 0);
+        CHECK(out.str().find("Configuration is valid") != std::string::npos);
+    }
+
+    SECTION("missing core.data_dir fails") {
+        fixture.overwriteConfig(
+            "[version]\nconfig_version = 3\n[core]\n[storage]\nengine = \"local\"\n");
+        CaptureStderr err;
+        CHECK(fixture.runCommand({"yams", "config", "validate"}) != 0);
+        CHECK(err.str().find("core.data_dir") != std::string::npos);
+    }
+
+    SECTION("missing storage section fails") {
+        fixture.overwriteConfig("[version]\nconfig_version = 3\n[core]\ndata_dir = \"/tmp/d\"\n");
+        CaptureStderr err;
+        CHECK(fixture.runCommand({"yams", "config", "validate"}) != 0);
+        CHECK(err.str().find("storage") != std::string::npos);
+    }
+
+    SECTION("wrong config version fails") {
+        fixture.overwriteConfig("[version]\nconfig_version = 2\n[core]\ndata_dir = "
+                                "\"/tmp/d\"\n[storage]\nengine = \"local\"\n");
+        CaptureStderr err;
+        CHECK(fixture.runCommand({"yams", "config", "validate"}) != 0);
+        CHECK(err.str().find("config version") != std::string::npos);
+    }
+
+    SECTION("invalid compression algorithm, level with trailing garbage, and bool fail") {
+        {
+            fixture.overwriteConfig(
+                "[version]\nconfig_version = 3\n[core]\ndata_dir = \"/tmp/d\"\n"
+                "[storage]\nengine = \"local\"\n[compression]\nalgorithm = \"brotli\"\n");
+            CaptureStderr err;
+            CHECK(fixture.runCommand({"yams", "config", "validate"}) != 0);
+            CHECK(err.str().find("compression.algorithm") != std::string::npos);
+        }
+        {
+            fixture.overwriteConfig(
+                "[version]\nconfig_version = 3\n[core]\ndata_dir = \"/tmp/d\"\n"
+                "[storage]\nengine = \"local\"\n[compression]\nzstd_level = \"9abc\"\n");
+            CaptureStderr err;
+            CHECK(fixture.runCommand({"yams", "config", "validate"}) != 0);
+            CHECK(err.str().find("zstd_level") != std::string::npos);
+        }
+        {
+            fixture.overwriteConfig(
+                "[version]\nconfig_version = 3\n[core]\ndata_dir = \"/tmp/d\"\n"
+                "[storage]\nengine = \"local\"\n[compression]\nenable = \"yesno\"\n");
+            CaptureStderr err;
+            CHECK(fixture.runCommand({"yams", "config", "validate"}) != 0);
+            CHECK(err.str().find("compression.enable") != std::string::npos);
+        }
+    }
+
+    SECTION("invalid daemon.instrumentation.profile fails") {
+        fixture.overwriteConfig(
+            "[version]\nconfig_version = 3\n[core]\ndata_dir = \"/tmp/d\"\n"
+            "[storage]\nengine = \"local\"\n[daemon.instrumentation]\nprofile = \"bogus\"\n");
+        CaptureStderr err;
+        CHECK(fixture.runCommand({"yams", "config", "validate"}) != 0);
+        CHECK(err.str().find("daemon.instrumentation.profile") != std::string::npos);
+    }
+}
+
+TEST_CASE("ConfigCommand - set rejects invalid keys without mutating file",
+          "[cli][config][set][catch2]") {
+    ConfigCommandFixture fixture;
+    const std::string initial = "[core]\ndata_dir = \"/tmp/d\"\n";
+    fixture.overwriteConfig(initial);
+
+    for (const std::string& badKey :
+         {"", "bad key", "bad=key", "bad[key", "bad]key", "bad#key", "bad\nkey", ".leading",
+          "trailing.", "a..b", "bad\"key", "bad'key", "bad\\key"}) {
+        CHECK(fixture.runCommand({"yams", "config", "set", badKey, "val"}) == 2);
+    }
+    CHECK(fixture.runCommand({"yams", "config", "set", "compression.zstd_level", "9abc"}) == 2);
+
+    std::ifstream in(fixture.testConfigHome / "config.toml");
+    const std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(after == initial);
+}
+
+TEST_CASE("ConfigCommand - export json emits valid escaped JSON", "[cli][config][export][catch2]") {
+    ConfigCommandFixture fixture;
+    fixture.overwriteConfig("[version]\nconfig_version = 3\n[core]\n"
+                            "data_dir = \"C:\\\\Users\\\\alice\\\\yams\"\n"
+                            "quote = \"say \\\"hi\\\"\"\n"
+                            "[daemon.models]\npreload_models = [\"a\", \"b\"]\n");
+
+    CaptureStdout out;
+    REQUIRE(fixture.runCommand({"yams", "config", "export", "--format", "json"}) == 0);
+    const auto parsed = nlohmann::json::parse(out.str());
+    CHECK(parsed.at("version.config_version") == "3");
+    CHECK(parsed.at("core.data_dir") == R"(C:\Users\alice\yams)");
+    CHECK(parsed.at("core.quote") == R"(say "hi")");
+    CHECK(parsed.at("daemon.models.preload_models") == R"(["a", "b"])");
+}
+
+TEST_CASE("ConfigCommand - config get and list honor --json", "[cli][config][json][catch2]") {
+    ConfigCommandFixture fixture;
+
+    {
+        CaptureStdout capture;
+        const int rc =
+            fixture.runCommand({"yams", "--json", "config", "get", "version.config_version"});
+        REQUIRE(rc == 0);
+        auto parsed = nlohmann::json::parse(capture.str(), nullptr, false);
+        REQUIRE_FALSE(parsed.is_discarded());
+        CHECK(parsed.value("key", "") == "version.config_version");
+        CHECK(parsed.value("value", "") == "3");
+    }
+
+    {
+        CaptureStdout capture;
+        const int rc = fixture.runCommand({"yams", "--json", "config", "list"});
+        REQUIRE(rc == 0);
+        auto parsed = nlohmann::json::parse(capture.str(), nullptr, false);
+        REQUIRE_FALSE(parsed.is_discarded());
+        REQUIRE(parsed.is_object());
+        CHECK(parsed.value("version.config_version", "") == "3");
+    }
 }

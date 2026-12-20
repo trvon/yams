@@ -1042,3 +1042,63 @@ TEST_CASE("CompressedStorageEngine atomic stats remain accurate under concurrent
     CHECK(zstd.compressionErrors.load() == 0);
     CHECK(zstd.decompressionErrors.load() == 0);
 }
+
+TEST_CASE_METHOD(CompressedStorageFixture,
+                 "StorageEngine::replaceIfExists does not resurrect deleted blocks",
+                 "[storage][compressed][hardening][catch2]") {
+    const std::string hash(64, '7');
+    auto payload = generateCompressibleData(2048);
+
+    // Absent block must fail with ChunkNotFound and not be created.
+    auto missing = underlying->replaceIfExists(hash, payload);
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error().code == ErrorCode::ChunkNotFound);
+    CHECK_FALSE(underlying->exists(hash).value());
+
+    // Store, then remove (simulating GC), then replaceIfExists must not resurrect it.
+    REQUIRE(underlying->store(hash, payload).has_value());
+    REQUIRE(underlying->remove(hash).has_value());
+    auto afterDelete = underlying->replaceIfExists(hash, payload);
+    REQUIRE_FALSE(afterDelete.has_value());
+    CHECK(afterDelete.error().code == ErrorCode::ChunkNotFound);
+    CHECK_FALSE(underlying->exists(hash).value());
+}
+
+TEST_CASE("CompressedStorageEngine::retrieve honors StorageConfig::verifyReads",
+          "[storage][compressed][verifyReads][hardening][catch2]") {
+    const auto testDir =
+        std::filesystem::temp_directory_path() /
+        ("yams_comp_verify_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(testDir);
+
+    StorageConfig baseCfg;
+    baseCfg.basePath = testDir;
+    baseCfg.verifyReads = true;
+    auto baseEngine = std::make_shared<StorageEngine>(baseCfg);
+
+    CompressedStorageEngine::Config compCfg;
+    compCfg.enableCompression = true;
+    compCfg.asyncCompression = false;
+    compCfg.compressionThreshold = 64;
+    disableLiveResourceGates(compCfg.policyRules);
+    CompressedStorageEngine engine(baseEngine, compCfg);
+
+    auto payload = generateCompressibleData(2048);
+    const std::string goodHash = yams::crypto::SHA256Hasher::hash(payload);
+    REQUIRE(engine.store(goodHash, payload).has_value());
+    auto okRead = engine.retrieve(goodHash);
+    REQUIRE(okRead.has_value());
+    CHECK(okRead.value() == payload);
+
+    // Storing mismatched content under a different valid hex hash must fail verifyReads on read.
+    const std::string wrongHash(64, 'a');
+    REQUIRE(wrongHash != goodHash);
+    REQUIRE(engine.store(wrongHash, payload).has_value());
+    auto badRead = engine.retrieve(wrongHash);
+    REQUIRE_FALSE(badRead.has_value());
+    CHECK(badRead.error().code == ErrorCode::HashMismatch);
+
+    std::error_code ec;
+    std::filesystem::remove_all(testDir, ec);
+}

@@ -77,73 +77,17 @@ void best_effort_preallocate(const fs::path&, std::uint64_t) {}
 // ---------- Helpers (platform-specific sync) ----------
 
 static Expected<void> fsync_file(const fs::path& p) {
-#if defined(_WIN32)
-    HANDLE h = CreateFileW(p.wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        return Error{ErrorCode::IoError, "CreateFile failed for fsync: " + p.string()};
+    if (!yams::common::fsyncFile(p)) {
+        return Error{ErrorCode::IoError, "fsync failed for: " + p.string()};
     }
-    if (!FlushFileBuffers(h)) {
-        CloseHandle(h);
-        return Error{ErrorCode::IoError, "FlushFileBuffers failed for: " + p.string()};
-    }
-    CloseHandle(h);
     return Expected<void>{};
-#else
-    int fd = ::open(p.c_str(), O_RDONLY);
-    if (fd < 0) {
-        return Error{ErrorCode::IoError, "open() failed for fsync: " + p.string()};
-    }
-#if defined(__APPLE__)
-    // On macOS, F_FULLFSYNC is stricter than fsync; do both, tolerating failures.
-    (void)::fsync(fd);
-    (void)fcntl(fd, F_FULLFSYNC);
-#else
-    if (::fsync(fd) != 0) {
-        ::close(fd);
-        return Error{ErrorCode::IoError, "fsync() failed for: " + p.string()};
-    }
-#endif
-    ::close(fd);
-    return Expected<void>{};
-#endif
 }
 
 static Expected<void> fsync_dir(const fs::path& dir) {
-#if defined(_WIN32)
-    HANDLE h =
-        CreateFileW(dir.wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS, // allow opening a directory
-                    nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        return Error{ErrorCode::IoError, "CreateFile (directory) failed for: " + dir.string()};
-    }
-    if (!FlushFileBuffers(h)) {
-        CloseHandle(h);
-        return Error{ErrorCode::IoError,
-                     "FlushFileBuffers (directory) failed for: " + dir.string()};
-    }
-    CloseHandle(h);
-    return Expected<void>{};
-#else
-    int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
-    if (fd < 0) {
-        return Error{ErrorCode::IoError, "open(O_DIRECTORY) failed for: " + dir.string()};
-    }
-#if defined(__APPLE__)
-    (void)::fsync(fd);
-    (void)fcntl(fd, F_FULLFSYNC);
-#else
-    if (::fsync(fd) != 0) {
-        ::close(fd);
+    if (!yams::common::fsyncDirectory(dir)) {
         return Error{ErrorCode::IoError, "fsync(dir) failed for: " + dir.string()};
     }
-#endif
-    ::close(fd);
     return Expected<void>{};
-#endif
 }
 
 static void set_file_readonly_if_possible(const fs::path& p) noexcept {
@@ -465,21 +409,10 @@ Expected<void> copyFileDurablyReplacing(const fs::path& src, const fs::path& dst
     if (auto synced = fsync_file(temp); !synced.ok()) {
         return fail(synced.error());
     }
-#if defined(_WIN32)
-    // Replace explicitly: the standard library's rename is not guaranteed to overwrite here.
-    if (MoveFileExW(temp.wstring().c_str(), dst.wstring().c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+    if (auto replaceRes = yams::common::atomicReplaceFile(temp, dst); !replaceRes) {
         return fail(Error{ErrorCode::IoError, "copy: rename into place failed for " + dst.string() +
-                                                  ": error " + std::to_string(GetLastError())});
+                                                  ": " + replaceRes.error().message});
     }
-#else
-    std::error_code ec;
-    fs::rename(temp, dst, ec);
-    if (ec) {
-        return fail(Error{ErrorCode::IoError, "copy: rename into place failed for " + dst.string() +
-                                                  ": " + ec.message()});
-    }
-#endif
     return fsync_dir(dst.parent_path());
 }
 

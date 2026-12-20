@@ -1444,7 +1444,7 @@ uint32_t TuneAdvisor::listAdmissionWaitMs() {
     uint32_t ov = listAdmissionWaitMsOverride_.load(std::memory_order_relaxed);
     if (ov != 0)
         return ov;
-    return 200;
+    return 2000;
 }
 
 void TuneAdvisor::setListAdmissionWaitMs(uint32_t v) {
@@ -1456,14 +1456,15 @@ uint32_t TuneAdvisor::grepInflightLimit() {
     uint32_t ov = grepInflightLimitOverride_.load(std::memory_order_relaxed);
     if (ov != 0)
         return ov;
+    const uint32_t workers = workCoordinatorThreads();
     switch (tuningProfile()) {
         case Profile::Efficient:
-            return 1;
+            return std::clamp<uint32_t>(workers / 4u, 1u, 4u);
         case Profile::Aggressive:
-            return 3;
+            return std::clamp<uint32_t>((workers * 3u) / 4u, 3u, 12u);
         case Profile::Balanced:
         default:
-            return 1;
+            return std::clamp<uint32_t>(workers / 2u, 2u, 8u);
     }
 }
 
@@ -3066,7 +3067,13 @@ uint32_t TuneAdvisor::defaultReadPoolMaxConnectionsForHw(unsigned hw, uint32_t c
     const auto model = defaultReadPathCapacityModel(hw);
     uint32_t derived = std::max<uint32_t>(
         {4u, model.workerThreads, model.searchConcurrencyLimit, listInflightLimit()});
-    const uint32_t capped = std::clamp<uint32_t>(derived, 4u, 8u);
+    // Keep Efficient capped at 8 for memory-constrained hosts; let Balanced/Aggressive scale up
+    // to daemon thread capacity (capped at 16) so high-concurrency search/list/grep workloads do
+    // not queue behind an 8-connection wall on 12-16+ core hosts.
+    const uint32_t upperBound = (tuningProfile() == Profile::Efficient)
+                                    ? 8u
+                                    : std::clamp<uint32_t>(daemonThreadCapacity(hw), 4u, 16u);
+    const uint32_t capped = std::clamp<uint32_t>(derived, 4u, upperBound);
     return std::min(capped, std::max<uint32_t>(1u, configuredMax));
 }
 

@@ -15,6 +15,9 @@ inline app::services::StoreDocumentRequest mapStoreDocumentRequest(const AddDocu
     serviceReq.tags = req.tags;
     serviceReq.metadata.clear();
     for (const auto& [key, value] : req.metadata) {
+        if (key == app::services::kDirectoryTagsMetadataKey) {
+            continue;
+        }
         serviceReq.metadata[key] = value;
     }
     serviceReq.collection = req.collection;
@@ -31,6 +34,11 @@ inline app::services::StoreDocumentRequest mapStoreDocumentRequest(const AddDocu
     if (!req.expectHash.empty()) {
         serviceReq.expectHash = req.expectHash;
     }
+    serviceReq.immutable = req.immutable;
+    serviceReq.lockMetaKeys = req.lockMetaKeys;
+    serviceReq.maxActiveLeases = req.maxActiveLeases;
+    serviceReq.leasePrefix = req.leasePrefix;
+    serviceReq.leaseMetadataFilters = req.leaseMetadataFilters;
     return serviceReq;
 }
 

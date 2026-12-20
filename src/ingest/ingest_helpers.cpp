@@ -7,7 +7,7 @@
 namespace yams::ingest {
 
 namespace {
-constexpr size_t kMaxTextToPersistInMetadataBytes = 16ULL * 1024 * 1024; // 16 MiB (best-effort)
+constexpr size_t kMaxLanguageDetectSampleBytes = 64ULL * 1024;
 }
 
 Result<void> persist_content_and_index(metadata::IMetadataRepository& meta, int64_t docId,
@@ -15,28 +15,22 @@ Result<void> persist_content_and_index(metadata::IMetadataRepository& meta, int6
                                        const std::string& mime, const std::string& method) {
     YAMS_ZONE_SCOPED_N("ingest::persist_content_and_index");
     try {
-        metadata::DocumentContent contentRow;
-        contentRow.documentId = docId;
-        if (text.size() > kMaxTextToPersistInMetadataBytes) {
-            contentRow.contentText = text.substr(0, kMaxTextToPersistInMetadataBytes);
-        } else {
-            contentRow.contentText = text;
-        }
-        contentRow.contentLength = static_cast<int64_t>(contentRow.contentText.size());
-        contentRow.extractionMethod = method;
+        metadata::BatchContentEntry entry;
+        entry.documentId = docId;
+        entry.title = title;
+        entry.contentText = text;
+        entry.mimeType = mime;
+        entry.extractionMethod = method;
         double langConfidence = 0.0;
-        contentRow.language = yams::extraction::LanguageDetector::detectLanguage(
-            contentRow.contentText, &langConfidence);
+        const std::string langSample = text.size() > kMaxLanguageDetectSampleBytes
+                                           ? text.substr(0, kMaxLanguageDetectSampleBytes)
+                                           : text;
+        entry.language =
+            yams::extraction::LanguageDetector::detectLanguage(langSample, &langConfidence);
 
-        if (const auto up = meta.insertContent(contentRow); !up) {
-            return Result<void>(Error{up.error()});
-        }
-        if (auto r = meta.indexDocumentContentTrusted(docId, title, text, mime); !r) {
-            return Result<void>(Error{r.error()});
-        }
-
-        (void)meta.updateDocumentExtractionStatus(docId, true, metadata::ExtractionStatus::Success);
-        return Result<void>();
+        // Single atomic BEGIN IMMEDIATE transaction covering document_content, documents_fts,
+        // and extraction_status (replaces 3 separate write-pool transactions).
+        return meta.batchInsertContentAndIndex({std::move(entry)});
     } catch (const std::exception& e) {
         return Result<void>(Error{ErrorCode::InternalError, e.what()});
     } catch (...) {

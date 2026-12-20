@@ -106,6 +106,7 @@ TEST_CASE("RetrievalService testing helpers map Grep options", "[retrieval][serv
     in.invertMatch = true;
     in.contextLines = 2;
     in.maxMatches = 7;
+    in.resultLimit = 0;
     in.includePatterns = {"*.cpp"};
     in.recursive = false;
     in.wholeWord = true;
@@ -137,6 +138,7 @@ TEST_CASE("RetrievalService testing helpers map Grep options", "[retrieval][serv
     CHECK(out.invertMatch == in.invertMatch);
     CHECK(out.contextLines == in.contextLines);
     CHECK(out.maxMatches == in.maxMatches);
+    CHECK(out.resultLimit == in.resultLimit);
     CHECK(out.includePatterns == in.includePatterns);
     CHECK(out.recursive == in.recursive);
     CHECK(out.wholeWord == in.wholeWord);
@@ -180,6 +182,8 @@ TEST_CASE("RetrievalService testing helpers map List options", "[retrieval][serv
     in.changeWindow = "7d";
     in.filterTags = "one,two";
     in.namePattern = "%.cpp";
+    in.sessionId = "sess-42";
+    in.collection = "col-alpha";
     in.offset = 4;
     in.recentCount = 9;
     in.snippetLength = 80;
@@ -220,6 +224,8 @@ TEST_CASE("RetrievalService testing helpers map List options", "[retrieval][serv
     CHECK(out.changeWindow == in.changeWindow);
     CHECK(out.filterTags == in.filterTags);
     CHECK(out.namePattern == in.namePattern);
+    CHECK(out.sessionId == in.sessionId);
+    CHECK(out.collection == in.collection);
     CHECK(out.offset == in.offset);
     CHECK(out.recentCount == in.recentCount);
     CHECK(out.snippetLength == in.snippetLength);

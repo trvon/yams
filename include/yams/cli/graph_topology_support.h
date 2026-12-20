@@ -1,9 +1,6 @@
 #pragma once
 
 #include <yams/core/types.h>
-#include <yams/metadata/connection_pool.h>
-#include <yams/metadata/knowledge_graph_store.h>
-#include <yams/metadata/metadata_repository.h>
 #include <yams/topology/topology_engine.h>
 
 #include <filesystem>
@@ -13,6 +10,12 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+namespace yams::metadata {
+class ConnectionPool;
+class IMetadataRepository;
+class KnowledgeGraphStore;
+} // namespace yams::metadata
 
 namespace yams::cli {
 

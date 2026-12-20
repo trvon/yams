@@ -106,8 +106,25 @@ public:
 #endif
 
 private:
+    struct TickMetrics {
+        std::uint64_t activeConns{0};
+        std::uint64_t activeNonHealthRequests{0};
+        std::uint64_t workerThreads{0};
+        std::uint64_t workerQueued{0};
+        std::uint64_t muxQueuedBytes{0};
+        bool daemonIdle{true};
+    };
+
     boost::asio::awaitable<void> tuningLoop();
     bool tick_once(); // Returns true when daemon appears idle (no work pending)
+    TickMetrics updateGovernorAndMetrics(ResourceGovernor& governor,
+                                         const ResourceSnapshot& govSnap);
+    void tunePostIngestConcurrency(ResourceGovernor& governor, const ResourceSnapshot& govSnap,
+                                   const TickMetrics& metrics);
+    std::size_t tunePoolsAndConnections(ResourceGovernor& governor, const TickMetrics& metrics);
+    void publishMetricsAndRunMaintenance(ResourceGovernor& governor,
+                                         const ResourceSnapshot& govSnap,
+                                         const TickMetrics& metrics, std::size_t writerBudget);
     static void rebalanceTargetsByQueue(std::array<uint32_t, 6>& targets,
                                         const std::array<uint32_t, 6>& floors,
                                         const std::array<std::size_t, 6>& queueDepths,

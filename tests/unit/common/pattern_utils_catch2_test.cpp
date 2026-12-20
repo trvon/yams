@@ -9,6 +9,7 @@
 #include <yams/common/pattern_utils.h>
 
 using yams::common::brace_expand;
+using yams::common::glob_match_anchored;
 using yams::common::glob_match_path;
 using yams::common::glob_to_sql_like;
 using yams::common::has_wildcards;
@@ -36,6 +37,42 @@ TEST_CASE("common::wildcard_match basics", "[common][pattern][wildcard][catch2]"
     // Backtracking behavior: star matches varying lengths.
     CHECK(wildcard_match("abbbc", "a*bc"));
     CHECK(wildcard_match("abbbc", "a*b*c"));
+}
+
+TEST_CASE("common::glob_match_anchored preserves literal anchored path glob semantics",
+          "[common][pattern][glob][catch2]") {
+    CHECK(glob_match_anchored("", ""));
+    CHECK_FALSE(glob_match_anchored("a", ""));
+    CHECK(glob_match_anchored("intro.md", "*.md"));
+    CHECK_FALSE(glob_match_anchored("docs/intro.md", "*.md"));
+    CHECK(glob_match_anchored("docs/guide/intro.md", "**/*.md"));
+    CHECK(glob_match_anchored("src/main.cpp", "src/**/main.cpp"));
+    CHECK(glob_match_anchored("src/a/b/main.cpp", "src/**/main.cpp"));
+    CHECK_FALSE(glob_match_anchored("src/a/b/main.cpp", "src/*/main.cpp"));
+    CHECK(glob_match_anchored("/work/repo/inside.txt", "/work/repo/**/*"));
+    CHECK(glob_match_anchored("/work/repo/nested/deeper.txt", "/work/repo/**/*"));
+    CHECK_FALSE(glob_match_anchored("/work/repository/other.txt", "/work/repo/**/*"));
+    CHECK(glob_match_anchored("file1.txt", "file?.txt"));
+    CHECK_FALSE(glob_match_anchored("aXb", "a.b"));
+
+    // Brackets and braces stay literal (no character class or brace expansion).
+    CHECK(glob_match_anchored("a/[x].md", "**/[x].md"));
+    CHECK_FALSE(glob_match_anchored("x.md", "[x].md"));
+    CHECK(glob_match_anchored("a/{b,c}.txt", "**/{b,c}.txt"));
+    CHECK_FALSE(glob_match_anchored("a/b.txt", "**/{b,c}.txt"));
+
+    // Edge cases with mixed ** and **/.
+    CHECK(glob_match_anchored("", "**/"));
+    CHECK(glob_match_anchored("a/b/", "**/"));
+    CHECK_FALSE(glob_match_anchored("a/b", "**/"));
+    CHECK(glob_match_anchored("abx/bc", "a**b**/c"));
+    CHECK(glob_match_anchored("a/b/c", "a**c"));
+    CHECK(glob_match_anchored("a/b/c", "a***c"));
+
+    // Long pattern exceeding stack state capacity exercises heap fallback cleanly.
+    const std::string longSeg(300, 'a');
+    CHECK(glob_match_anchored("x/" + longSeg + ".txt", "**/" + longSeg + ".txt"));
+    CHECK_FALSE(glob_match_anchored("x/" + longSeg + ".md", "**/" + longSeg + ".txt"));
 }
 
 TEST_CASE("common::normalize_path normalizes separators and slashes",

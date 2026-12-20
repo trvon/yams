@@ -9,7 +9,6 @@
 #include <vector>
 
 #include <yams/storage/storage_backend.h>
-#include <yams/storage/storage_backend_extended.h>
 
 using namespace yams::storage;
 

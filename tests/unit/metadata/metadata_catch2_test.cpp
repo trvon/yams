@@ -337,6 +337,28 @@ TEST_CASE("Metadata value count filters use aliased columns and IN clauses",
     CHECK((hasTextParam(params, ".txt")));
 }
 
+TEST_CASE("Document query filters support minFileSize, maxFileSize, and case-insensitive "
+          "extensions",
+          "[metadata][document_query_filters]") {
+    DocumentQueryOptions options;
+    options.minFileSize = 128;
+    options.maxFileSize = 4096;
+    options.extensions = {".LOG", "log"};
+    options.extensionsCaseInsensitive = true;
+
+    std::vector<std::string> conditions;
+    std::vector<repository::BindParam> params;
+    repository::appendDocumentQueryFilters(options, false, false, conditions, params, false);
+
+    CHECK((containsCondition(conditions, "file_size >= ?")));
+    CHECK((containsCondition(conditions, "file_size <= ?")));
+    CHECK((containsCondition(conditions, "LOWER(file_extension) = ?")));
+    CHECK((hasIntParam(params, 128)));
+    CHECK((hasIntParam(params, 4096)));
+    CHECK((hasTextParam(params, ".log")));
+    CHECK((hasTextParam(params, "log")));
+}
+
 // ============================================================================
 // MetadataValueVariantTest - MetadataValue constructors and variant operations
 // ============================================================================

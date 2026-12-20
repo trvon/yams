@@ -1,9 +1,12 @@
 #include <spdlog/spdlog.h>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <yams/api/content_store.h>
 #include <yams/app/services/extract_scope.h>
 #include <yams/app/services/path_projection.hpp>
 #include <yams/app/services/retrieval_path_policy.hpp>
@@ -12,6 +15,7 @@
 #include <yams/app/services/session_service.hpp>
 #include <yams/common/fs_utils.h>
 #include <yams/common/hash_predicates.h>
+#include <yams/common/pattern_utils.h>
 #include <yams/common/string_utils.h>
 #include <yams/detection/file_type_detector.h>
 #include <yams/metadata/kg_relation_summary.h>
@@ -25,6 +29,7 @@
 #include <yams/search/query_qualifiers.hpp>
 #include <yams/search/query_router.h>
 #include <yams/search/query_text_utils.h>
+#include <yams/search/search_engine.h>
 #include <yams/search/search_execution_context.h>
 #include <yams/search/search_facets.h>
 
@@ -51,7 +56,6 @@
 #endif
 
 #include "yams/profiling.h"
-#include "glob_matcher.h"
 
 namespace yams::app::services {
 
@@ -99,10 +103,20 @@ std::size_t annotateResultRelations(std::vector<SearchItem>& results,
     }
 
     const std::size_t count = std::min(results.size(), maxItems);
-    std::size_t enriched = 0;
+    std::vector<metadata::FileRelationQuery> queries;
+    queries.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
-        auto summary =
-            metadata::collectFileRelationSummary(kgStore, results[i].path, results[i].hash);
+        std::optional<std::string_view> hashOpt;
+        if (!results[i].hash.empty()) {
+            hashOpt = std::string_view(results[i].hash);
+        }
+        queries.push_back(metadata::FileRelationQuery{.path = results[i].path, .hash = hashOpt});
+    }
+
+    const auto summaries = metadata::collectFileRelationSummariesBatch(kgStore, queries);
+    std::size_t enriched = 0;
+    for (std::size_t i = 0; i < count && i < summaries.size(); ++i) {
+        const auto& summary = summaries[i];
         if (!summary.has_value()) {
             continue;
         }
@@ -205,10 +219,6 @@ void applyExtensionFacets(SearchResponse& resp) {
     }
 }
 
-// Converts a glob pattern to a regex string.
-// Glob matching compiled once per pattern. Path filters apply the same handful of
-// patterns to every candidate document, so the compiled form is cached per thread and
-// the cache is cleared if it ever grows past a small bound.
 // Path patterns match the whole stored path. A pattern that starts with a single '*' ("*.md",
 // "*inside*") or is relative ("src/*.cpp") matches anywhere in it, so it gets a "**/" prefix;
 // '*' alone never crosses '/', so without it such a pattern could not match an absolute path.
@@ -224,15 +234,7 @@ static std::string normalizeSearchPathGlob(std::string pattern) {
 }
 
 static bool wildcardMatch(const std::string& text, const std::string& pattern) {
-    thread_local std::unordered_map<std::string, GlobMatcher> matchers;
-    auto it = matchers.find(pattern);
-    if (it == matchers.end()) {
-        if (matchers.size() >= 256) {
-            matchers.clear();
-        }
-        it = matchers.emplace(pattern, GlobMatcher(pattern)).first;
-    }
-    return it->second.matches(text);
+    return yams::common::glob_match_anchored(text, pattern);
 }
 
 // Heuristic: treat as path/filename when the query contains a separator
@@ -1208,7 +1210,11 @@ private:
             co_return;
         }
 
-        // Collect all hashes and paths that need hydration
+        // Collect all document IDs, hashes (when id is unavailable), and paths needing hydration.
+        std::vector<int64_t> docIds;
+        docIds.reserve(hydrateCount);
+        std::unordered_map<int64_t, std::vector<size_t>> docIdToIndices;
+        docIdToIndices.reserve(hydrateCount);
         std::vector<std::string> hashes;
         hashes.reserve(hydrateCount);
         std::unordered_map<std::string, std::vector<size_t>> hashToIndices;
@@ -1221,7 +1227,13 @@ private:
             const auto& it = resp.results[i];
             if (it.snippet.empty()) {
                 ++missingCount;
-                if (!it.hash.empty()) {
+                if (it.id > 0) {
+                    auto& bucket = docIdToIndices[it.id];
+                    if (bucket.empty()) {
+                        docIds.push_back(it.id);
+                    }
+                    bucket.push_back(i);
+                } else if (!it.hash.empty()) {
                     if (hashToIndices[it.hash].empty()) {
                         hashes.push_back(it.hash);
                     }
@@ -1234,17 +1246,19 @@ private:
         resp.searchStats["snippet_hydration_missing"] = std::to_string(missingCount);
         resp.searchStats["snippet_hydrated_results"] = "0";
 
-        if (hashes.empty() && pathToIndices.empty()) {
+        if (docIds.empty() && hashes.empty() && pathToIndices.empty()) {
             finishHydrationTiming();
             co_return;
         }
 
         YAMS_ZONE_END(hydrationPrepZone);
 
-        // Batch fetch documents by hash (1 query instead of N)
+        // Batch fetch documents by hash only for items lacking a resolved document ID.
         const auto lookupStart = std::chrono::steady_clock::now();
         std::unordered_map<std::string, metadata::DocumentInfo> docsMap;
-        docsMap.reserve(hashes.size() + pathToIndices.size());
+        if (!hashes.empty() || !pathToIndices.empty()) {
+            docsMap.reserve(hashes.size() + pathToIndices.size());
+        }
         if (!hashes.empty()) {
             auto docsResult = co_await retryMetadataOp(
                 [&]() { return ctx_.metadataRepo->batchGetDocumentsByHash(hashes); }, 4,
@@ -1276,10 +1290,6 @@ private:
         resp.componentTimingMicros["snippet_lookup"] = lookupElapsed;
         YAMS_PLOT("search_service::snippet_lookup_us", static_cast<double>(lookupElapsed));
 
-        // Collect all document IDs for content fetch
-        std::vector<int64_t> docIds;
-        std::unordered_map<int64_t, std::vector<size_t>> docIdToIndices;
-
         const auto snippetBudget =
             std::chrono::milliseconds(std::max<int>(0, req.snippetHydrationTimeoutMs));
         const bool budgetEnabled = snippetBudget.count() > 0;
@@ -1307,14 +1317,16 @@ private:
         YAMS_PLOT("search_service::snippet_budget_ms", static_cast<double>(snippetBudget.count()));
         YAMS_PLOT("search_service::snippet_hydrate_cap", static_cast<double>(hydrateCount));
 
-        YAMS_PLOT("search_service::snippet_docs", static_cast<double>(docsMap.size()));
         for (const auto& [hash, doc] : docsMap) {
-            docIds.push_back(doc.id);
+            auto& dest = docIdToIndices[doc.id];
+            if (dest.empty()) {
+                docIds.push_back(doc.id);
+            }
             if (auto it = hashToIndices.find(hash); it != hashToIndices.end()) {
-                auto& dest = docIdToIndices[doc.id];
                 dest.insert(dest.end(), it->second.begin(), it->second.end());
             }
         }
+        YAMS_PLOT("search_service::snippet_docs", static_cast<double>(docIds.size()));
 
         // Batch fetch content for all documents (1 query instead of N)
         if (!docIds.empty()) {

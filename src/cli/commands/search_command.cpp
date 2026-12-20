@@ -20,11 +20,9 @@
 #include <yams/cli/session_store.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
+#include <yams/common/string_utils.h>
 #include <yams/common/utf8_utils.h>
-#include <yams/config/config_helpers.h>
 #include <yams/metadata/kg_relation_summary.h>
-#include <yams/metadata/metadata_repository.h>
-#include <yams/profiling.h>
 // Daemon client API for daemon-first search
 #include <yams/cli/daemon_helpers.h>
 #include <yams/daemon/client/daemon_client.h>
@@ -119,6 +117,9 @@ private:
     bool includeEphemeral_{false};
     std::string worktree_;
     std::string worktreeRoot_;
+    std::string worktreeError_;
+    bool noGroupVersionsFlag_{false};
+    bool noToolsFlag_{false};
     bool literalText_ = false;
     bool showHash_ = false;
     bool verbose_ = false;
@@ -252,16 +253,10 @@ private:
     };
 
     std::vector<UnifiedItem>
-    makeDaemonUnifiedItems(const yams::daemon::SearchResponse& resp,
-                           const std::vector<std::string>& includeGlobs = {}) const {
+    makeDaemonUnifiedItems(const yams::daemon::SearchResponse& resp) const {
         std::vector<UnifiedItem> items;
         items.reserve(resp.results.size());
         for (const auto& r : resp.results) {
-            std::string path = !r.path.empty() ? r.path
-                                               : (r.metadata.count("path") ? r.metadata.at("path")
-                                                                           : std::string{});
-            if (!includeGlobs.empty() && !matchAnyGlob(path, includeGlobs))
-                continue;
             items.push_back(UnifiedItem::fromDaemon(r));
         }
         return items;
@@ -326,15 +321,7 @@ private:
     }
 
     nlohmann::json makeGroupedSearchJson(const std::string& path,
-                                         std::vector<UnifiedItem>& versions) {
-        std::stable_sort(versions.begin(), versions.end(), [&](const auto& a, const auto& b) {
-            if (versionsSort_ == "path")
-                return a.path < b.path;
-            if (versionsSort_ == "title")
-                return a.title < b.title;
-            return a.score > b.score;
-        });
-
+                                         const std::vector<UnifiedItem>& versions) {
         nlohmann::json group;
         group["path"] = path;
         group["total_versions"] = versions.size();
@@ -382,10 +369,18 @@ private:
             std::cout << " "
                       << ui::colorize("[" + std::to_string(item.score).substr(0, 4) + "]",
                                       scoreColor);
+            if (showHash_ && !item.hash.empty()) {
+                const std::string displayHash =
+                    verbose_ ? item.hash
+                             : item.hash.substr(0, std::min<size_t>(12, item.hash.size()));
+                std::cout << " " << ui::colorize("[" + displayHash + "]", ui::Ansi::CYAN);
+            }
             std::cout << "\n";
 
             if (auto snippet = buildSnippet(item, 200)) {
-                std::cout << ui::colorize("  1:", ui::Ansi::DIM) << " " << *snippet << "\n";
+                const size_t lineNo = item.snippetLine > 0 ? item.snippetLine : 1;
+                std::cout << ui::colorize("  " + std::to_string(lineNo) + ":", ui::Ansi::DIM) << " "
+                          << *snippet << "\n";
             }
             if (!filePresentation.relationSummary.empty()) {
                 std::cout << ui::colorize("  rel: " + filePresentation.relationSummary,
@@ -402,17 +397,10 @@ private:
         }
     }
 
-    void renderGroupedHumanResults(std::vector<GroupedSearchResults>& groups) {
-        for (auto& group : groups) {
-            auto& path = group.path;
-            auto& vec = group.versions;
-            std::stable_sort(vec.begin(), vec.end(), [&](const auto& a, const auto& b) {
-                if (versionsSort_ == "path")
-                    return a.path < b.path;
-                if (versionsSort_ == "title")
-                    return a.title < b.title;
-                return a.score > b.score;
-            });
+    void renderGroupedHumanResults(const std::vector<GroupedSearchResults>& groups) {
+        for (const auto& group : groups) {
+            const auto& path = group.path;
+            const auto& vec = group.versions;
 
             const auto groupPresentation = describeFileForCli(path, {}, invocationCwd_);
             std::cout << ui::colorize(groupPresentation.displayPath, ui::Ansi::MAGENTA);
@@ -430,8 +418,11 @@ private:
                 if (!v.hash.empty() && v.hash.size() >= 8)
                     hash8 = v.hash.substr(0, 8);
 
-                if (vec.size() > 1 || versionsMode_ == "all") {
-                    std::string hashDisplay = hash8.empty() ? "[--------]" : ("[" + hash8 + "]");
+                if (vec.size() > 1 || versionsMode_ == "all" || showHash_) {
+                    std::string hashDisplay =
+                        hash8.empty()
+                            ? "[--------]"
+                            : ("[" + (verbose_ && !v.hash.empty() ? v.hash : hash8) + "]");
                     const char* scoreColor = ui::Ansi::DIM;
                     if (v.score >= 0.8)
                         scoreColor = ui::Ansi::GREEN;
@@ -446,8 +437,11 @@ private:
                 }
 
                 if (auto snippet = buildSnippet(v, 200)) {
-                    std::string linePrefix = vec.size() > 1 ? ui::colorize("     1:", ui::Ansi::DIM)
-                                                            : ui::colorize("  1:", ui::Ansi::DIM);
+                    const size_t lineNo = v.snippetLine > 0 ? v.snippetLine : 1;
+                    std::string linePrefix =
+                        vec.size() > 1
+                            ? ui::colorize("     " + std::to_string(lineNo) + ":", ui::Ansi::DIM)
+                            : ui::colorize("  " + std::to_string(lineNo) + ":", ui::Ansi::DIM);
                     std::cout << linePrefix << " " << *snippet << "\n";
                 }
                 const auto versionPresentation =
@@ -495,21 +489,26 @@ private:
 
         auto emitTagHint = [&]() {
             if (!compact_ && !(cli_ && cli_->getQuiet()) && !filterTags_.empty()) {
-                std::cerr
-                    << "Hint: tag filter returned no results; tags are stored as metadata keys "
-                       "'tag:<name>'. Try searching without --tags."
-                    << std::endl;
+                std::cerr << "Hint: tag filter returned no results; use --tags <name> (document or "
+                             "--dir-tag directory tags) or --tags dir:<prefix>. Try `yams list "
+                             "--metadata-values tag` or search without --tags."
+                          << std::endl;
             }
         };
 
-        auto emitNoResultsGuidance = [&]() {
+        auto emitNoResultsGuidance = [&](std::size_t hiddenEphemeral) {
             if (jsonOutput_ || pathsOnly_ || compact_ || (cli_ && cli_->getQuiet())) {
                 return;
             }
             std::cout << "\nDiagnostics:\n";
+            if (hiddenEphemeral > 0) {
+                std::cout << "  " << hiddenEphemeral
+                          << " scratch/ephemeral result(s) were hidden; retry with "
+                             "--include-ephemeral\n";
+            }
             std::cout << "  Try: yams grep -F \"" << query_ << "\" --cwd .\n";
             std::cout << "  If you expected repo-local hits, retry with: yams search \"" << query_
-                      << "\" --cwd .\n";
+                      << "\" --cwd\n";
             std::cout
                 << "  If this content is new, run: yams add . -r --include \"*.cpp,*.h,*.hpp\"\n";
             if (auto graphSearchHint = buildGraphSearchHint(query_, invocationCwd_);
@@ -518,11 +517,13 @@ private:
             }
         };
 
-        // Deduplicate by path
+        // Deduplicate by path (skip dedup when showing all versions per path)
+        const bool preserveMultipleVersions = groupVersions_ && versionsMode_ == "all";
         std::unordered_set<std::string> seenPaths;
         seenPaths.reserve(items.size());
         std::vector<UnifiedItem> deduplicated;
         deduplicated.reserve(std::min(items.size(), limit_));
+        std::size_t hiddenEphemeral = 0;
 
         for (auto& item : items) {
             if (deduplicated.size() >= limit_)
@@ -533,11 +534,13 @@ private:
                 std::filesystem::path(item.path).filename().string() == query_;
             if (!includeEphemeral_ && cli_ &&
                 excludeRetrievalPath(item.path, cli_->retrievalOutputConfig(), query_,
-                                     explicitNote))
+                                     explicitNote)) {
+                ++hiddenEphemeral;
                 continue;
-            if (!key.empty() && seenPaths.count(key))
+            }
+            if (!preserveMultipleVersions && !key.empty() && seenPaths.count(key))
                 continue;
-            if (!key.empty())
+            if (!preserveMultipleVersions && !key.empty())
                 seenPaths.insert(key);
             deduplicated.push_back(std::move(item));
         }
@@ -563,6 +566,25 @@ private:
 
         // Paths-only output
         if (pathsOnly_) {
+            if (jsonOutput_) {
+                nlohmann::json output;
+                output["query"] = ctx.query;
+                output["method"] = ctx.method;
+                output["total_results"] = deduplicated.size();
+                output["execution_time_ms"] = ctx.elapsedMs;
+                if (!ctx.traceId.empty())
+                    output["trace_id"] = ctx.traceId;
+                nlohmann::json paths = nlohmann::json::array();
+                for (const auto& item : deduplicated) {
+                    paths.push_back(
+                        describeFileForCli(item.getDisplayPath(), {}, invocationCwd_).displayPath);
+                }
+                output["paths"] = std::move(paths);
+                std::cout << output.dump(2) << std::endl;
+                for (std::size_t i = 0; i < deduplicated.size(); ++i)
+                    noteOutputResult(std::cout);
+                return Result<void>();
+            }
             if (deduplicated.empty()) {
                 std::cout << "(no results)" << std::endl;
                 emitTagHint();
@@ -578,7 +600,7 @@ private:
         }
 
         // JSON output (flat)
-        if ((jsonOutput_ && !jsonGrouped_) || (!groupVersions_ && (jsonOutput_ || verbose_))) {
+        if (jsonOutput_ && !jsonGrouped_) {
             nlohmann::json output;
             output["query"] = ctx.query;
             output["method"] = ctx.method;
@@ -604,7 +626,7 @@ private:
         if (deduplicated.empty() && !jsonOutput_) {
             std::cout << ui::colorize("(no results)", ui::Ansi::DIM) << std::endl;
             emitTagHint();
-            emitNoResultsGuidance();
+            emitNoResultsGuidance(hiddenEphemeral);
             return Result<void>();
         }
 
@@ -653,7 +675,11 @@ private:
                 nlohmann::json output;
                 output["query"] = ctx.query;
                 output["method"] = ctx.method;
+                output["total_results"] = deduplicated.size();
                 output["total_groups"] = groups.size();
+                output["execution_time_ms"] = ctx.elapsedMs;
+                if (!ctx.traceId.empty())
+                    output["trace_id"] = ctx.traceId;
                 if (ctx.lexicalHits)
                     output["lexical_hits"] = *ctx.lexicalHits;
                 nlohmann::json groupsArr = nlohmann::json::array();
@@ -693,68 +719,6 @@ private:
         }
         return Result<void>();
     }
-
-    // Helper function to truncate snippet to a maximum length at word boundary
-    std::string truncateSnippet(const std::string& snippet, size_t maxLength) {
-        // Remove HTML tags and clean up the snippet
-        std::string cleaned;
-        bool inTag = false;
-        for (char c : snippet) {
-            if (c == '<') {
-                inTag = true;
-            } else if (c == '>') {
-                inTag = false;
-            } else if (!inTag) {
-                // Replace newlines and multiple spaces with single space
-                if (c == ' ' || c == '\t') {
-                    if (!cleaned.empty() && cleaned.back() != ' ') {
-                        cleaned += ' ';
-                    }
-                } else {
-                    cleaned += c;
-                }
-            }
-        }
-
-        // Remove multiple consecutive spaces
-        std::string result;
-        bool lastWasSpace = false;
-        for (char c : cleaned) {
-            if (c == ' ') {
-                if (!lastWasSpace) {
-                    result += c;
-                    lastWasSpace = true;
-                }
-            } else {
-                result += c;
-                lastWasSpace = false;
-            }
-        }
-
-        // Trim to max length at word boundary
-        if (result.length() <= maxLength) {
-            return result;
-        }
-
-        // Find last space before maxLength
-        size_t lastSpace = result.rfind(' ', maxLength);
-        if (lastSpace != std::string::npos &&
-            static_cast<double>(lastSpace) > static_cast<double>(maxLength) * 0.7) {
-            return result.substr(0, lastSpace) + "...";
-        }
-
-        // Fallback to simple truncation
-        if (maxLength <= 3) {
-            return result.substr(0, maxLength);
-        }
-        return result.substr(0, maxLength - 3) + "...";
-    }
-
-    struct SnippetAssessment {
-        double printableRatio{0.0};
-        double whitespaceRatio{0.0};
-        std::string sanitized;
-    };
 
     std::string formatSnippet(const UnifiedItem& item, size_t maxLength) {
         auto formatted = ui::format_text_snippet(item.snippet, maxLength, 0.65, true);
@@ -820,22 +784,61 @@ private:
         }
     }
 
-    static std::string trim(const std::string& s) {
-        std::string copy = s;
-        yams::config::trim(copy);
-        return copy;
+    static std::vector<std::string> expandSimpleBraces(const std::string& pattern) {
+        const auto openPos = pattern.find('{');
+        if (openPos == std::string::npos) {
+            return {pattern};
+        }
+        const auto closePos = pattern.find('}', openPos + 1);
+        if (closePos == std::string::npos || closePos <= openPos + 1) {
+            return {pattern};
+        }
+        const std::string prefix = pattern.substr(0, openPos);
+        const std::string suffix = pattern.substr(closePos + 1);
+        const std::string body = pattern.substr(openPos + 1, closePos - openPos - 1);
+        std::vector<std::string> expanded;
+        std::stringstream ss(body);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            auto t = yams::common::trimCopy(item);
+            if (!t.empty()) {
+                for (auto& sub : expandSimpleBraces(prefix + t + suffix)) {
+                    expanded.push_back(std::move(sub));
+                }
+            }
+        }
+        return expanded.empty() ? std::vector<std::string>{pattern} : expanded;
     }
 
     static std::vector<std::string> splitCommaPatterns(const std::vector<std::string>& inputs) {
         std::vector<std::string> out;
         for (const auto& entry : inputs) {
-            std::stringstream ss(entry);
-            std::string tok;
-            while (std::getline(ss, tok, ',')) {
-                auto t = trim(tok);
-                if (!t.empty())
-                    out.push_back(t);
+            std::string cur;
+            int braceDepth = 0;
+            auto flush = [&]() {
+                auto t = yams::common::trimCopy(cur);
+                if (!t.empty()) {
+                    for (auto& expanded : expandSimpleBraces(t)) {
+                        out.push_back(std::move(expanded));
+                    }
+                }
+                cur.clear();
+            };
+            for (char c : entry) {
+                if (c == '{') {
+                    ++braceDepth;
+                    cur.push_back(c);
+                } else if (c == '}') {
+                    if (braceDepth > 0)
+                        --braceDepth;
+                    cur.push_back(c);
+                } else if (c == ',' && braceDepth == 0) {
+                    flush();
+                } else {
+                    cur.push_back(c);
+                }
             }
+            flush();
         }
         return out;
     }
@@ -848,7 +851,7 @@ private:
         std::stringstream ss(filterTags_);
         std::string tag;
         while (std::getline(ss, tag, ',')) {
-            auto s = trim(tag);
+            auto s = yams::common::trimCopy(tag);
             if (!s.empty()) {
                 tags.push_back(std::move(s));
             }
@@ -878,6 +881,12 @@ private:
         dreq.showHash = showHash_;
         dreq.verbose = verbose_;
         dreq.showLineNumbers = showLineNumbers_ || compact_;
+        dreq.beforeContext = static_cast<int>(beforeContext_);
+        dreq.afterContext = static_cast<int>(afterContext_);
+        dreq.context = static_cast<int>(context_);
+        if (!hashQuery_.empty()) {
+            dreq.hashQuery = hashQuery_;
+        }
 
         if (!includeGlobsExpanded.empty()) {
             dreq.pathPatterns = includeGlobsExpanded;
@@ -919,17 +928,6 @@ private:
         return dreq;
     }
 
-    static bool matchAnyGlob(const std::string& path, const std::vector<std::string>& globs) {
-        if (globs.empty())
-            return true;
-        // Use existing glob matcher from services utils
-        for (const auto& g : globs) {
-            if (yams::app::services::utils::matchGlob(path, g))
-                return true;
-        }
-        return false;
-    }
-
 public:
     std::string getName() const override { return "search"; }
     std::string getDescription() const override { return "Search documents by query"; }
@@ -962,7 +960,8 @@ public:
             cmd->add_option("-l,--limit", limit_, "Maximum number of results")->default_val(20);
 
         cmd->add_option("-t,--type", searchType_, "Search type (keyword, semantic, hybrid)")
-            ->default_val("hybrid");
+            ->default_val("hybrid")
+            ->check(CLI::IsMember({"keyword", "semantic", "hybrid"}));
 
         cmd->add_flag("-f,--fuzzy", fuzzySearch_, "Enable fuzzy search for approximate matching");
         cmd->add_option("--similarity", minSimilarity_,
@@ -973,8 +972,7 @@ public:
                       "Output only file paths, one per line (useful for scripting)");
 
         // Grouping / versions presentation controls (default grouping enabled)
-        bool noGroupVersions = false; // local flag to flip default-on grouping
-        cmd->add_flag("--no-group-versions", noGroupVersions,
+        cmd->add_flag("--no-group-versions", noGroupVersionsFlag_,
                       "Disable grouping of multiple versions per path");
         cmd->add_option("--versions", versionsMode_,
                         "Which versions to show when grouped: latest|all")
@@ -986,8 +984,7 @@ public:
         cmd->add_option("--versions-sort", versionsSort_, "Per-path version sort: score|path|title")
             ->check(CLI::IsMember({"score", "path", "title"}))
             ->default_val("score");
-        bool noTools = false; // local flag to hide tool hints
-        cmd->add_flag("--no-tools", noTools, "Hide per-version tool hints in grouped output");
+        cmd->add_flag("--no-tools", noToolsFlag_, "Hide per-version tool hints in grouped output");
         cmd->add_flag("--json-grouped", jsonGrouped_,
                       "Emit grouped JSON (preserves flat JSON unless this is set)");
 
@@ -1042,8 +1039,9 @@ public:
                         "Search by file hash (full or partial, minimum 8 characters)");
 
         // Tag filtering options
-        cmd->add_option("--tags", filterTags_,
-                        "Filter results by tags (comma-separated, e.g., work,important)");
+        cmd->add_option("--tags,--tag", filterTags_,
+                        "Filter results by tags (comma-separated, supports document tags, "
+                        "--dir-tag directory tags, and virtual dir:<prefix> tags)");
         cmd->add_flag("--match-all-tags", matchAllTags_,
                       "Require all specified tags (default: match any)");
 
@@ -1058,7 +1056,9 @@ public:
         cmd->add_option("--mime,--mime-type", mimeType_, "Filter by MIME type (e.g., text/plain)");
         cmd->add_option("--file-type", fileType_,
                         "Filter by file type (text, binary, image, document, archive, audio, "
-                        "video, executable)");
+                        "video, executable)")
+            ->check(CLI::IsMember({"image", "document", "archive", "audio", "video", "text",
+                                   "executable", "binary"}));
         cmd->add_flag("--text-only", textOnly_, "Limit results to text documents");
         cmd->add_flag("--binary-only", binaryOnly_, "Limit results to binary documents");
 
@@ -1077,20 +1077,19 @@ public:
         // limitOpt is unused but kept for potential future diagnostics
         (void)limitOpt;
         cmd->callback([this, cmd]() {
+            worktreeError_.clear();
             if (!worktree_.empty()) {
-                worktreeRoot_ = resolveWorktree(invocationCwdForCli(), worktree_).generic_string();
-                noSession_ = true;
+                try {
+                    worktreeRoot_ =
+                        resolveWorktree(invocationCwdForCli(), worktree_).generic_string();
+                    noSession_ = true;
+                } catch (const std::exception& ex) {
+                    worktreeError_ = ex.what();
+                }
             }
             cli_->setPendingCommand(this);
-            // Apply local inversion flags captured above
-            // Note: CLI11 stores flag states; re-fetch via app to avoid capture issues
-            // but here we use simple locals and rely on evaluation order pre-callback.
-            // If these locals are optimized away, we can revisit.
-            // For now, mirror intent: default ON, disable when --no-group-versions present;
-            // default show tools, disable when --no-tools present.
             groupVersions_ = true;
             showTools_ = true;
-            // These environment variables allow forcing defaults at runtime if needed
             if (const char* envNoGroup =
                     std::getenv("YAMS_NO_GROUP_VERSIONS")) { // NOLINT(concurrency-mt-unsafe)
                 std::string v(envNoGroup);
@@ -1107,317 +1106,29 @@ public:
                 if (v == "1" || v == "true" || v == "yes" || v == "on")
                     showTools_ = false;
             }
-            // CLI flags override env defaults when present
-            if (cmd->count("--no-group-versions") > 0)
+            if (noGroupVersionsFlag_ || cmd->count("--no-group-versions") > 0)
                 groupVersions_ = false;
-            if (cmd->count("--no-tools") > 0)
+            if (noToolsFlag_ || cmd->count("--no-tools") > 0)
                 showTools_ = false;
         });
     }
 
     Result<void> execute() override {
-        OutputBudget outputBudget(std::cout, cli_ ? cli_->outputBudgetChars() : 0);
-        YAMS_ZONE_SCOPED_N("SearchCommand::execute");
-
-        try {
-            invocationCwd_ = invocationCwdForCli();
-            jsonOutput_ = jsonOutput_ || format_ == "json" || (cli_ && cli_->getJsonOutput());
-            // Resolve base query from flags/stdin/file
-            if (query_.empty()) {
-                if (!queryFile_.empty() && queryFile_ != "-") {
-                    std::ifstream fin(queryFile_, std::ios::in | std::ios::binary);
-                    if (!fin.good()) {
-                        return Error{ErrorCode::InvalidArgument,
-                                     std::string("Failed to open query file: ") + queryFile_};
-                    }
-                    std::ostringstream ss;
-                    ss << fin.rdbuf();
-                    query_ = trim(ss.str());
-                } else if (readStdin_ || (!queryFile_.empty() && queryFile_ == "-")) {
-                    std::ostringstream ss;
-                    ss << std::cin.rdbuf();
-                    query_ = trim(ss.str());
-                }
-            }
-            // Fold any extra positional tokens into the final query
-            if (!extraArgs_.empty()) {
-                std::ostringstream joiner;
-                for (size_t i = 0; i < extraArgs_.size(); ++i) {
-                    if (i)
-                        joiner << ' ';
-                    joiner << extraArgs_[i];
-                }
-                auto extras = trim(joiner.str());
-                if (!extras.empty()) {
-                    if (query_.empty()) {
-                        query_ = extras;
-                    } else {
-                        query_ += ' ';
-                        query_ += extras;
-                    }
-                }
-            }
-            // Final validation
-            if (query_.empty() && extraArgs_.empty() && queryFile_.empty() && !readStdin_) {
-                std::ostringstream help;
-                help << "Query not provided.\n"
-                     << "Tips:\n"
-                     << "  - Provide a query as free args (default): yams search lzma\n"
-                     << "  - Use -q or --query when the query starts with '-': yams search -q "
-                        "\"--start-group\"\n"
-                     << "  - Or use -- to stop option parsing: yams search -- \"--start-group "
-                        "--whole-archive\"\n"
-                     << "  - Or provide the query via --stdin or --query-file.\n";
-                return Error{ErrorCode::InvalidArgument, help.str()};
-            }
-            // Auto-enable literal-text for code-like queries unless user explicitly set it
-            {
-                const std::string& q = query_;
-                auto contains = [&](const char* s) { return q.find(s) != std::string::npos; };
-                bool punct = false;
-                bool hasWordConnectors = false; // code-ish identifiers like add_directory, foo-bar
-                for (char c : q) {
-                    if (c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' ||
-                        c == '"' || c == '\'' || c == '\\' || c == '`' || c == ';') {
-                        punct = true;
-                        break;
-                    }
-                    if (c == '_' || c == '-' || c == '.' || c == '/') {
-                        hasWordConnectors = true;
-                    }
-                }
-                int dq = static_cast<int>(std::count(q.begin(), q.end(), '\"'));
-                int lp = static_cast<int>(std::count(q.begin(), q.end(), '('));
-                int rp = static_cast<int>(std::count(q.begin(), q.end(), ')'));
-                int lb = static_cast<int>(std::count(q.begin(), q.end(), '['));
-                int rb = static_cast<int>(std::count(q.begin(), q.end(), ']'));
-                int lc = static_cast<int>(std::count(q.begin(), q.end(), '{'));
-                int rc = static_cast<int>(std::count(q.begin(), q.end(), '}'));
-                bool unbalanced = (dq % 2 != 0) || (lp != rp) || (lb != rb) || (lc != rc);
-                bool codeSeq = contains("::") || contains("->") || contains("#include") ||
-                               contains("template<") || contains("std::");
-                // If the query has word-connector characters and no whitespace, treat literally
-                bool singleTokenWithConnectors =
-                    hasWordConnectors && (q.find_first_of(" \t\n\r") == std::string::npos);
-                if (!literalText_ && !fuzzySearch_ &&
-                    (codeSeq || punct || unbalanced || singleTokenWithConnectors)) {
-                    literalText_ = true;
-                }
-            }
-
-            if (!pathFilter_.empty()) {
-                auto normalized = normalizeLookupPath(pathFilter_);
-                if (normalized.changed) {
-                    pathFilter_ = normalized.normalized;
-                }
-            }
-            // Normalize include globs (split commas)
-            auto includeGlobsExpanded = splitCommaPatterns(includeGlobs_);
-            // Default search is global; only explicit --session opt-ins add session selectors.
-            if (shouldUseSessionScope()) {
-                auto sessPatterns =
-                    yams::cli::session_store::active_include_patterns(sessionOverride_);
-                includeGlobsExpanded.insert(includeGlobsExpanded.end(), sessPatterns.begin(),
-                                            sessPatterns.end());
-            }
-            if (includeGlobsExpanded.empty() && !pathFilter_.empty()) {
-                includeGlobsExpanded.push_back(pathFilter_);
-            }
-
-            std::string cwdScope;
-            if (scopeToCwd_ && worktreeRoot_.empty()) {
-                std::error_code ec;
-                cwdScope = std::filesystem::current_path(ec).string();
-                if (!ec) {
-                    spdlog::debug("[CLI] Scoping search to workspace: {}", cwdScope);
-                } else {
-                    cwdScope.clear();
-                }
-            }
-
-            yams::daemon::ClientConfig clientConfig;
-            clientConfig.headerTimeout = std::chrono::milliseconds(headerTimeoutMs_);
-            clientConfig.bodyTimeout = std::chrono::milliseconds(bodyTimeoutMs_);
-            clientConfig.requestTimeout = std::chrono::milliseconds(30000);
-            clientConfig.enableChunkedResponses = enableStreaming_;
-            clientConfig.progressiveOutput = true;
-            clientConfig.maxChunkSize = chunkSize_;
-            clientConfig.singleUseConnections = false;
-            clientConfig.executor = getExecutor();
-            // Ensure daemon uses explicit CLI storage only when user overrode it
-            if (cli_ && cli_->hasExplicitDataDir()) {
-                auto dp = cli_->getDataPath();
-                if (!dp.empty()) {
-                    clientConfig.dataDir = dp;
-                }
-            }
-            // Daemon startup receives dataDir through typed ClientConfig; no process-global
-            // aliases.
-            auto daemonLeaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
-                clientConfig, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback, 1, 12,
-                std::chrono::milliseconds{-1});
-            std::shared_ptr<yams::cli::DaemonClientPool::Lease> daemonLease;
-            if (daemonLeaseRes) {
-                daemonLease = std::move(daemonLeaseRes.value());
-                auto& client = **daemonLease;
-                client.setStreamingEnabled(clientConfig.enableChunkedResponses);
-            }
-
-            auto dreq = makeDaemonSearchRequest(includeGlobsExpanded);
-            if (worktreeRoot_.empty())
-                dreq.scopePathPrefix = std::move(cwdScope);
-
-            std::shared_ptr<ui::SpinnerRunner> spinner =
-                shouldShowSpinner() ? std::make_shared<ui::SpinnerRunner>() : nullptr;
-            if (spinner) {
-                spinner->start("Searching...");
-            }
-            auto stopSpinner = [&]() {
-                if (spinner) {
-                    spinner->stop();
-                }
-            };
-
-            auto render = [&](const yams::daemon::SearchResponse& resp) -> Result<void> {
-                stopSpinner();
-                auto items = makeDaemonUnifiedItems(resp);
-                auto ctx = makeDaemonRenderContext(resp);
-                return renderResults(items, ctx);
-            };
-            if (!daemonLease) {
-                return daemonLeaseRes.error();
-            }
-
-            // Fully async daemon path with a single co_spawn and promise completion
-            spdlog::info("[CLI:Search] About to create async daemon request, streaming={}",
-                         clientConfig.enableChunkedResponses);
-            std::promise<Result<void>> done;
-            auto fut = done.get_future();
-            auto work = [&, dreq, enableStream = clientConfig.enableChunkedResponses,
-                         bodyTimeoutMs = bodyTimeoutMs_, daemonLease, fuzzyFlag = fuzzySearch_,
-                         literalFlag = literalText_]() -> boost::asio::awaitable<void> {
-                try {
-                    auto& client = **daemonLease;
-                    spdlog::info("[CLI:Search] Work coroutine started, enableStream={}",
-                                 enableStream);
-                    auto unaryCallWithFreshLease = [&, dreq, clientConfig]()
-                        -> boost::asio::awaitable<Result<yams::daemon::SearchResponse>> {
-                        auto unaryConfig = clientConfig;
-                        unaryConfig.enableChunkedResponses = false;
-                        unaryConfig.singleUseConnections = true;
-
-                        auto unaryLeaseRes =
-                            yams::cli::acquire_cli_daemon_client_shared_with_fallback(
-                                unaryConfig,
-                                yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
-                        if (!unaryLeaseRes) {
-                            co_return unaryLeaseRes.error();
-                        }
-
-                        auto unaryLease = std::move(unaryLeaseRes.value());
-                        auto& unaryClient = **unaryLease;
-                        unaryClient.setStreamingEnabled(false);
-                        co_return co_await unaryClient.unarySearch(dreq);
-                    };
-                    auto callOnce = [&](const yams::daemon::SearchRequest& rq)
-                        -> boost::asio::awaitable<Result<yams::daemon::SearchResponse>> {
-                        spdlog::info("[CLI:Search] callOnce invoked, enableStream={}",
-                                     enableStream);
-                        if (enableStream) {
-                            spdlog::info("[CLI:Search] Calling streamingSearch");
-                            co_return co_await client.streamingSearch(rq);
-                        }
-                        spdlog::info("[CLI:Search] Calling unarySearch");
-                        co_return co_await client.unarySearch(rq);
-                    };
-                    const auto ipcStart = std::chrono::steady_clock::now();
-                    spdlog::info("[CLI:Search] About to call callOnce");
-                    auto r = co_await callOnce(dreq);
-                    const auto ipcEnd = std::chrono::steady_clock::now();
-                    spdlog::info(
-                        "[TIMING] IPC call completed in {}ms",
-                        std::chrono::duration_cast<std::chrono::milliseconds>(ipcEnd - ipcStart)
-                            .count());
-                    if (!r && enableStream) {
-                        const auto& err = r.error();
-                        if (err.code == ErrorCode::Timeout &&
-                            err.message.find("Read timeout") != std::string::npos) {
-                            spdlog::warn("Streaming search timed out; retrying unary path with "
-                                         "extended header timeout");
-                            client.setHeaderTimeout(std::chrono::milliseconds(bodyTimeoutMs));
-                            auto ur = co_await unaryCallWithFreshLease();
-                            if (ur) {
-                                auto ok = render(ur.value());
-                                done.set_value(ok ? Result<void>() : Result<void>(ok.error()));
-                                co_return;
-                            }
-                        }
-                    }
-                    if (r) {
-                        const auto& resp = r.value();
-                        bool noResults = resp.results.empty() || resp.totalCount == 0;
-                        if (noResults && !fuzzyFlag) {
-                            auto retryReq = dreq;
-                            retryReq.fuzzy = true;
-                            auto fr = co_await callOnce(retryReq);
-                            if (fr) {
-                                auto ok = render(fr.value());
-                                done.set_value(ok ? Result<void>() : Result<void>(ok.error()));
-                                co_return;
-                            }
-                        }
-                        auto ok = render(resp);
-                        done.set_value(ok ? Result<void>() : Result<void>(ok.error()));
-                        co_return;
-                    }
-                    const auto& derr = r.error();
-                    bool parseLike = derr.code == ErrorCode::InvalidArgument ||
-                                     derr.message.find("syntax") != std::string::npos ||
-                                     derr.message.find("FTS5") != std::string::npos ||
-                                     derr.message.find("unbalanced") != std::string::npos ||
-                                     derr.message.find("near") != std::string::npos ||
-                                     derr.message.find("tokenize") != std::string::npos;
-                    if (!literalFlag && parseLike) {
-                        auto retryReq = dreq;
-                        retryReq.literalText = true;
-                        auto rr = co_await callOnce(retryReq);
-                        if (rr) {
-                            auto ok = render(rr.value());
-                            done.set_value(ok ? Result<void>() : Result<void>(ok.error()));
-                            co_return;
-                        }
-                    }
-                    done.set_value(r.error());
-                } catch (const std::exception& e) {
-                    done.set_value(Error{ErrorCode::InternalError,
-                                         std::string("search failed with exception: ") + e.what()});
-                } catch (...) {
-                    done.set_value(
-                        Error{ErrorCode::InternalError, "search failed with unknown exception"});
-                }
-                co_return;
-            };
-            spdlog::info("[CLI:Search] Spawning work coroutine on executor");
-            auto coroFut = boost::asio::co_spawn(getExecutor(), work(), boost::asio::use_future);
-            spdlog::info("[CLI:Search] co_spawn returned, waiting on future...");
-            if (fut.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
-                return Error{ErrorCode::Timeout, "search daemon call timed out"};
-            }
-            auto rv = fut.get();
-            coroFut.get();
-            return rv;
-
-        } catch (const std::exception& e) {
-            return Error{ErrorCode::Unknown, std::string("Unexpected error: ") + e.what()};
-        }
+        return yams::cli::run_result(executeAsync(), std::chrono::seconds(60), getExecutor());
     }
 
     boost::asio::awaitable<Result<void>> executeAsync() override {
-        OutputBudget outputBudget(std::cout, cli_ ? cli_->outputBudgetChars() : 0);
-        jsonOutput_ = jsonOutput_ || format_ == "json" || (cli_ && cli_->getJsonOutput());
+        jsonOutput_ =
+            jsonOutput_ || jsonGrouped_ || format_ == "json" || (cli_ && cli_->getJsonOutput());
+        verbose_ = verbose_ || (cli_ && cli_->getVerbose());
+        OutputBudget outputBudget(std::cout,
+                                  (cli_ && !jsonOutput_) ? cli_->outputBudgetChars() : 0);
+        if (!worktreeError_.empty()) {
+            co_return Error{ErrorCode::InvalidArgument, worktreeError_};
+        }
         const bool cliOneShot = yams::cli::cli_one_shot_enabled();
 
-        // Build normalized arguments (copy of execute() preamble)
+        // Build normalized arguments
         if (query_.empty()) {
             if (!queryFile_.empty() && queryFile_ != "-") {
                 std::ifstream fin(queryFile_, std::ios::in | std::ios::binary);
@@ -1427,11 +1138,11 @@ public:
                 }
                 std::ostringstream ss;
                 ss << fin.rdbuf();
-                query_ = trim(ss.str());
+                query_ = yams::common::trimCopy(ss.str());
             } else if (readStdin_ || (!queryFile_.empty() && queryFile_ == "-")) {
                 std::ostringstream ss;
                 ss << std::cin.rdbuf();
-                query_ = trim(ss.str());
+                query_ = yams::common::trimCopy(ss.str());
             }
         }
         // Fold extra positional tokens already captured in callback
@@ -1442,7 +1153,7 @@ public:
                     joiner << ' ';
                 joiner << extraArgs_[i];
             }
-            auto extras = trim(joiner.str());
+            auto extras = yams::common::trimCopy(joiner.str());
             if (!extras.empty()) {
                 if (query_.empty())
                     query_ = extras;
@@ -1450,7 +1161,10 @@ public:
                     query_ += std::string(" ") + extras;
             }
         }
-        // Auto-enable literal text heuristics (reuse minimal subset)
+        if (query_.empty() && hashQuery_.empty()) {
+            co_return Error{ErrorCode::InvalidArgument, "Query or --hash is required"};
+        }
+        // Auto-enable literal text heuristics for code punctuation / identifiers
         if (!literalText_ && !fuzzySearch_) {
             const std::string& q = query_;
             bool punct = false;
@@ -1473,20 +1187,14 @@ public:
             auto sess = yams::cli::session_store::active_include_patterns(sessionOverride_);
             includeGlobsExpanded.insert(includeGlobsExpanded.end(), sess.begin(), sess.end());
         }
-        if (includeGlobsExpanded.empty() && !pathFilter_.empty())
-            includeGlobsExpanded.push_back(pathFilter_);
 
-        // CWD scoping: add current directory as a path prefix filter
+        // CWD scoping: use scopePathPrefix so --cwd ANDs cleanly with --include / --path.
+        std::string cwdScopePrefix;
         if (scopeToCwd_ && worktreeRoot_.empty()) {
             std::error_code ec;
             auto cwd = std::filesystem::current_path(ec);
             if (!ec) {
-                std::string cwdPrefix = cwd.string();
-                std::replace(cwdPrefix.begin(), cwdPrefix.end(), '\\', '/');
-                if (!cwdPrefix.empty() && cwdPrefix.back() != '/') {
-                    cwdPrefix += '/';
-                }
-                includeGlobsExpanded.push_back(cwdPrefix + "**/*");
+                cwdScopePrefix = cwd.generic_string();
             }
         }
 
@@ -1512,17 +1220,20 @@ public:
         daemonOpts.maxChunkSize = chunkSize_;
         daemonOpts.singleUseConnections = true;
         const auto explicitDataDir =
-            (cli_ && !cli_->getDataPath().empty()) ? cli_->getDataPath() : std::filesystem::path{};
+            (cli_ && cli_->hasExplicitDataDir()) ? cli_->getDataPath() : std::filesystem::path{};
         auto clientConfig =
             yams::cli::build_cli_daemon_client_config(getExecutor(), explicitDataDir, daemonOpts);
 
         // Request + render
         auto dreq = makeDaemonSearchRequest(includeGlobsExpanded);
+        if (dreq.scopePathPrefix.empty() && !cwdScopePrefix.empty()) {
+            dreq.scopePathPrefix = cwdScopePrefix;
+        }
 
         auto render = [&](const yams::daemon::SearchResponse& resp) -> Result<void> {
             const auto renderStart = std::chrono::steady_clock::now();
             stopSpinner();
-            auto items = makeDaemonUnifiedItems(resp, includeGlobsExpanded);
+            auto items = makeDaemonUnifiedItems(resp);
             auto ctx = makeDaemonRenderContext(resp);
             auto rendered = renderResults(items, ctx);
             cli_perf_trace("search.render",
@@ -1578,11 +1289,12 @@ public:
         client.setStreamingEnabled(clientConfig.enableChunkedResponses);
 
         auto unaryCallWithFreshLease =
-            [&, dreq,
-             clientConfig]() -> boost::asio::awaitable<Result<yams::daemon::SearchResponse>> {
+            [&, dreq, clientConfig](std::chrono::milliseconds overrideHeaderTimeout)
+            -> boost::asio::awaitable<Result<yams::daemon::SearchResponse>> {
             auto unaryConfig = clientConfig;
             unaryConfig.enableChunkedResponses = false;
             unaryConfig.singleUseConnections = true;
+            unaryConfig.headerTimeout = overrideHeaderTimeout;
 
             auto unaryLeaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
                 unaryConfig, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
@@ -1593,6 +1305,7 @@ public:
             auto unaryLease = std::move(unaryLeaseRes.value());
             auto& unaryClient = **unaryLease;
             unaryClient.setStreamingEnabled(false);
+            unaryClient.setHeaderTimeout(overrideHeaderTimeout);
             co_return co_await unaryClient.unarySearch(dreq);
         };
 
@@ -1606,11 +1319,18 @@ public:
 
         Result<yams::daemon::SearchResponse> result_stream_or_unary(
             Error{ErrorCode::Unknown, "uninitialized"});
-        if (clientConfig.enableChunkedResponses) {
-            result_stream_or_unary = co_await client.streamingSearch(dreq);
-        } else {
-            // Non-streaming path (cold): unary only
-            result_stream_or_unary = co_await client.unarySearch(dreq);
+        {
+            CliPerfTraceScope daemonCallScope(
+                "search.daemon_call", clientConfig.enableChunkedResponses ? "stream" : "unary");
+            if (clientConfig.enableChunkedResponses) {
+                result_stream_or_unary = co_await client.streamingSearch(dreq);
+            } else {
+                // Non-streaming path (cold): unary only
+                result_stream_or_unary = co_await client.unarySearch(dreq);
+            }
+            if (!result_stream_or_unary) {
+                daemonCallScope.setNote("error");
+            }
         }
 
         auto r = result_stream_or_unary;
@@ -1619,8 +1339,8 @@ public:
             if (err.code == ErrorCode::Timeout &&
                 err.message.find("Read timeout") != std::string::npos) {
                 // Silent retry with unary path and extended header timeout
-                client.setHeaderTimeout(std::chrono::milliseconds(bodyTimeoutMs_));
-                auto ur = co_await unaryCallWithFreshLease();
+                auto ur =
+                    co_await unaryCallWithFreshLease(std::chrono::milliseconds(bodyTimeoutMs_));
                 if (ur)
                     co_return render(ur.value());
                 stopSpinner();
@@ -1629,8 +1349,11 @@ public:
         }
         if (r) {
             const auto& resp = r.value();
-            bool noResults = resp.results.empty() || resp.totalCount == 0;
-            if (noResults && !fuzzySearch_) {
+            const bool noResults = resp.results.empty() || resp.totalCount == 0;
+            const bool hasStrictFilter = !dreq.hashQuery.empty() || !dreq.tags.empty() ||
+                                         !dreq.collection.empty() || !dreq.extension.empty() ||
+                                         !dreq.mimeType.empty() || !dreq.fileType.empty();
+            if (noResults && !fuzzySearch_ && !literalText_ && !hasStrictFilter) {
                 auto retryReq = dreq;
                 retryReq.fuzzy = true;
                 auto fr = co_await callOnce(retryReq);

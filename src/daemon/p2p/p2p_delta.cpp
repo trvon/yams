@@ -5,15 +5,17 @@
 #include <yams/daemon/p2p/p2p_delta.h>
 #include <yams/profiling.h>
 
-#include "p2p_fuzz.h"
 #include "p2p_json.h"
+#include "p2p_session_internal.h"
 
 // pi-lens-ignore: fatal error
 #include <yams/memory_sync/key_policy.h>
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <limits>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -26,6 +28,98 @@ using detail::Json;
 using detail::readJson;
 using detail::readJsonFrame;
 using detail::writeJson;
+
+constexpr std::size_t kMaxDeltaErrorStageBytes = 64;
+constexpr std::size_t kMaxDeltaErrorMessageBytes = 512;
+
+Json deltaErrorJson(std::string_view stage, const Error& error) {
+    std::string safeStage(stage.substr(0, kMaxDeltaErrorStageBytes));
+    std::string safeMessage(error.message.substr(0, kMaxDeltaErrorMessageBytes));
+    return {{"type", "delta_error"},
+            {"stage", std::move(safeStage)},
+            {"error", std::move(safeMessage)}};
+}
+
+struct DeltaErrorPayload {
+    std::string stage;
+    std::string message;
+};
+
+std::optional<std::string_view> jsonStringField(const Json& json, std::string_view key) {
+    if (!json.is_object()) {
+        return std::nullopt;
+    }
+    const auto it = json.find(key);
+    if (it == json.end() || !it->is_string()) {
+        return std::nullopt;
+    }
+    return it->get_ref<const std::string&>();
+}
+
+Result<DeltaErrorPayload> parseDeltaError(const Json& json) {
+    if (jsonStringField(json, "type") != "delta_error") {
+        return Error{ErrorCode::ValidationError, "invalid p2p delta_error frame"};
+    }
+    const auto stage = jsonStringField(json, "stage");
+    const auto message = jsonStringField(json, "error");
+    if (!stage || !message || stage->empty() || stage->size() > kMaxDeltaErrorStageBytes ||
+        message->empty() || message->size() > kMaxDeltaErrorMessageBytes) {
+        return Error{ErrorCode::ValidationError, "p2p delta_error frame violates field bounds"};
+    }
+    return DeltaErrorPayload{.stage = std::string(*stage), .message = std::string(*message)};
+}
+
+Result<Json> readControlJson(FrameSource& frames, std::chrono::milliseconds timeout) {
+    auto json = readJson(frames, timeout);
+    if (!json) {
+        return json.error();
+    }
+    if (!json.value().is_object()) {
+        return Error{ErrorCode::ValidationError, "p2p control frame must be a JSON object"};
+    }
+    const auto type = jsonStringField(json.value(), "type");
+    if (!type) {
+        return Error{ErrorCode::ValidationError, "p2p control frame missing string type"};
+    }
+    if (*type == "delta_error") {
+        auto parsed = parseDeltaError(json.value());
+        if (!parsed) {
+            return parsed.error();
+        }
+        return Error{ErrorCode::Unauthorized,
+                     "peer rejected " + parsed.value().stage + ": " + parsed.value().message};
+    }
+    return json;
+}
+
+Result<detail::JsonFrame> readControlJsonFrame(FrameSource& frames,
+                                               std::chrono::milliseconds timeout) {
+    auto frame = readJsonFrame(frames, timeout);
+    if (!frame) {
+        return frame.error();
+    }
+    if (!frame.value().json.is_object()) {
+        return Error{ErrorCode::ValidationError, "p2p control frame must be a JSON object"};
+    }
+    const auto type = jsonStringField(frame.value().json, "type");
+    if (!type) {
+        return Error{ErrorCode::ValidationError, "p2p control frame missing string type"};
+    }
+    if (*type == "delta_error") {
+        auto parsed = parseDeltaError(frame.value().json);
+        if (!parsed) {
+            return parsed.error();
+        }
+        return Error{ErrorCode::Unauthorized,
+                     "peer rejected " + parsed.value().stage + ": " + parsed.value().message};
+    }
+    return frame;
+}
+
+bool isTransportCloseError(ErrorCode code) noexcept {
+    return code == ErrorCode::NetworkError || code == ErrorCode::NotFound ||
+           code == ErrorCode::Timeout || code == ErrorCode::OperationCancelled;
+}
 
 struct DeltaAcknowledgement {
     memory_sync::VersionVector version;
@@ -184,7 +278,7 @@ struct ReceivedDelta {
 Result<ReceivedDelta> receiveDeltaRecord(FrameSource& frames, const DeltaExchangeOptions& options,
                                          std::size_t remainingBytes) {
     constexpr std::size_t kFramePrefixBytes = 4;
-    auto control = readJsonFrame(frames, options.timeout);
+    auto control = readControlJsonFrame(frames, options.timeout);
     if (!control) {
         return control.error();
     }
@@ -219,7 +313,7 @@ using ReceivedBatch = detail::ReceivedDeltaBatch;
 Result<ReceivedBatch> receiveBatch(FrameSource& frames, const DeltaExchangeOptions& options,
                                    std::size_t remainingDeltas, std::size_t remainingBytes) {
     constexpr std::size_t kFramePrefixBytes = 4;
-    auto control = readJsonFrame(frames, options.timeout);
+    auto control = readControlJsonFrame(frames, options.timeout);
     if (!control) {
         return control.error();
     }
@@ -290,7 +384,7 @@ Result<DeltaAcknowledgement> parseAcknowledgement(const Json& json) {
 
 Result<DeltaAcknowledgement> receiveAcknowledgement(FrameSource& frames,
                                                     std::chrono::milliseconds timeout) {
-    auto json = readJson(frames, timeout);
+    auto json = readControlJson(frames, timeout);
     if (!json) {
         return json.error();
     }
@@ -515,7 +609,7 @@ Result<BootstrapPhaseResult> sendBootstrapPhase(FrameSource& frames, const std::
             return sent.error();
         }
     }
-    auto ack = readJson(frames, options.timeout);
+    auto ack = readControlJson(frames, options.timeout);
     if (!ack) {
         return ack.error();
     }
@@ -541,7 +635,7 @@ Result<BootstrapPhaseResult> receiveBootstrapPhase(FrameSource& frames,
                                                    const DeltaExchangeOptions& options) {
     YAMS_ZONE_SCOPED_N("p2p.delta.bootstrap_recv");
     BootstrapPhaseResult result{.peerVersion = handshake.localVersion};
-    auto mode = readJson(frames, options.timeout);
+    auto mode = readControlJson(frames, options.timeout);
     if (!mode) {
         return mode.error();
     }
@@ -558,7 +652,7 @@ Result<BootstrapPhaseResult> receiveBootstrapPhase(FrameSource& frames,
                      "cold bootstrap requires a durable zero state and explicit operator "
                      "enrollment"};
     }
-    auto begin = readJsonFrame(frames, options.timeout);
+    auto begin = readControlJsonFrame(frames, options.timeout);
     if (!begin) {
         return begin.error();
     }
@@ -638,14 +732,18 @@ Result<BootstrapPhaseResult> receiveBootstrapPhase(FrameSource& frames,
 Result<DeltaExchangeStats> sendAll(FrameSource& frames, const std::string& localNodeId,
                                    memory_sync::MemorySyncService& service,
                                    memory_sync::VersionVector peerVersion,
-                                   std::uint64_t maxWriterCounter,
+                                   const memory_sync::VersionVector& localFrontier,
                                    const DeltaExchangeOptions& options) {
     YAMS_ZONE_SCOPED_N("p2p.delta.send");
     DeltaExchangeStats stats;
     std::size_t sessionBytes = 0;
+    const auto maxWriterCounter = localFrontier.get(localNodeId);
     for (std::size_t batchIndex = 0; batchIndex < options.maxBatches; ++batchIndex) {
-        auto batch = service.exportLocalDeltasAfter(peerVersion, options.maxDeltasPerBatch,
-                                                    maxWriterCounter);
+        auto batch = options.allowThirdPartyForwarding
+                         ? service.exportAllDeltasAfter(peerVersion, options.maxDeltasPerBatch,
+                                                        localFrontier.counters())
+                         : service.exportLocalDeltasAfter(peerVersion, options.maxDeltasPerBatch,
+                                                          maxWriterCounter);
         if (!batch) {
             return batch.error();
         }
@@ -666,9 +764,19 @@ Result<DeltaExchangeStats> sendAll(FrameSource& frames, const std::string& local
             return acknowledgement.error();
         }
         stats.peerQuarantined += acknowledgement.value().quarantined;
-        const auto before = peerVersion.get(localNodeId);
-        const auto after = acknowledgement.value().version.get(localNodeId);
-        if (!batch.value().deltas.empty() && after <= before) {
+        bool madeProgress = false;
+        if (options.allowThirdPartyForwarding) {
+            for (const auto& [writerId, counter] : acknowledgement.value().version.counters()) {
+                if (counter > peerVersion.get(writerId)) {
+                    madeProgress = true;
+                    break;
+                }
+            }
+        } else {
+            madeProgress =
+                acknowledgement.value().version.get(localNodeId) > peerVersion.get(localNodeId);
+        }
+        if (!batch.value().deltas.empty() && !madeProgress) {
             return Error{ErrorCode::ValidationError,
                          "p2p peer made no causal progress applying direct deltas"};
         }
@@ -697,13 +805,15 @@ Result<DeltaExchangeStats> receiveAll(FrameSource& frames, const std::string& lo
         if (!batch) {
             return batch.error();
         }
-        const bool forgedOrigin = std::ranges::any_of(
-            batch.value().batch.deltas, [&](const memory_sync::MemoryDelta& delta) {
-                return delta.record.origin != handshake.peerNodeId;
-            });
-        if (forgedOrigin) {
-            return Error{ErrorCode::Unauthorized,
-                         "p2p delta origin does not match authenticated peer"};
+        if (!options.allowThirdPartyForwarding) {
+            const bool forgedOrigin = std::ranges::any_of(
+                batch.value().batch.deltas, [&](const memory_sync::MemoryDelta& delta) {
+                    return delta.record.origin != handshake.peerNodeId;
+                });
+            if (forgedOrigin) {
+                return Error{ErrorCode::Unauthorized,
+                             "p2p delta origin does not match authenticated peer"};
+            }
         }
         ++stats.batchesReceived;
         stats.deltasReceived += batch.value().batch.deltas.size();
@@ -723,38 +833,129 @@ Result<DeltaExchangeStats> receiveAll(FrameSource& frames, const std::string& lo
             }
             continue;
         }
-        const auto expected = handshake.peerCommitments.find(handshake.peerNodeId);
-        const auto expectedCounter = handshake.peerVersion.get(handshake.peerNodeId);
-        memory_sync::WriterHistoryCommitment frontier;
-        if (expectedCounter != 0) {
-            if (expected == handshake.peerCommitments.end() ||
-                expected->second.counter != expectedCounter) {
+        if (!options.allowThirdPartyForwarding) {
+            const auto expected = handshake.peerCommitments.find(handshake.peerNodeId);
+            const auto expectedCounter = handshake.peerVersion.get(handshake.peerNodeId);
+            memory_sync::WriterHistoryCommitment frontier;
+            if (expectedCounter != 0) {
+                if (expected == handshake.peerCommitments.end() ||
+                    expected->second.counter != expectedCounter) {
+                    return Error{ErrorCode::ValidationError,
+                                 "authenticated peer frontier commitment is unavailable"};
+                }
+                frontier = expected->second;
+            } else if (!staged.empty()) {
                 return Error{ErrorCode::ValidationError,
                              "authenticated peer frontier commitment is unavailable"};
             }
-            frontier = expected->second;
-        } else if (!staged.empty()) {
-            return Error{ErrorCode::ValidationError,
-                         "authenticated peer frontier commitment is unavailable"};
-        }
-        // Validate against durable history, not a snapshot: a concurrent session with this
-        // peer may have advanced its writer since the handshake froze this window.
-        auto verdict = service.validateHistoryExtension(handshake.peerNodeId, staged, frontier);
-        if (!verdict) {
-            return verdict.error(); // Local or racy: abort this session and retry next cycle.
-        }
-        if (verdict.value()) {
-            // quarantineWriter logs the quarantine with the local counters; add the session's.
-            // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-            const auto reason = verdict.value()->reason +
-                                " (p2p session frontier=" + std::to_string(expectedCounter) +
-                                " staged=" + std::to_string(staged.size()) + ")";
-            auto quarantined = service.quarantineWriter(handshake.peerNodeId, localNodeId, reason);
-            if (!quarantined) {
-                return quarantined.error();
+            // Validate against durable history, not a snapshot: a concurrent session with this
+            // peer may have advanced its writer since the handshake froze this window.
+            auto verdict = service.validateHistoryExtension(handshake.peerNodeId, staged, frontier);
+            if (!verdict) {
+                return verdict.error(); // Local or racy: abort this session and retry next cycle.
             }
-            // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-            return Error{verdict.value()->code, verdict.value()->reason};
+            if (verdict.value()) {
+                // quarantineWriter logs the quarantine with the local counters; add the session's.
+                // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+                const auto reason = verdict.value()->reason +
+                                    " (p2p session frontier=" + std::to_string(expectedCounter) +
+                                    " staged=" + std::to_string(staged.size()) + ")";
+                auto quarantined =
+                    service.quarantineWriter(handshake.peerNodeId, localNodeId, reason);
+                if (!quarantined) {
+                    return quarantined.error();
+                }
+                // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+                return Error{verdict.value()->code, verdict.value()->reason};
+            }
+        } else {
+            // Group staged deltas by writer in-place (moving MemoryDeltas instead of deep-copying
+            // payloads) so each writer can be validated via a contiguous span. applyDeltas()
+            // recomputes causalTopologicalOrder() internally.
+            std::stable_sort(
+                staged.begin(), staged.end(),
+                [](const memory_sync::MemoryDelta& a, const memory_sync::MemoryDelta& b) {
+                    return a.record.origin < b.record.origin;
+                });
+
+            std::vector<std::pair<std::string_view, std::span<const memory_sync::MemoryDelta>>>
+                writerSlices;
+            for (std::size_t i = 0; i < staged.size();) {
+                const std::string_view origin = staged[i].record.origin;
+                std::size_t j = i + 1;
+                while (j < staged.size() && staged[j].record.origin == origin) {
+                    ++j;
+                }
+                writerSlices.emplace_back(
+                    origin, std::span<const memory_sync::MemoryDelta>(staged.data() + i, j - i));
+                i = j;
+            }
+
+            const auto validateWriterWindow =
+                [&](const memory_sync::NodeId& writerId,
+                    std::span<const memory_sync::MemoryDelta> writerDeltas,
+                    bool requireCommitment) -> Result<void> {
+                const auto expected = handshake.peerCommitments.find(writerId);
+                const auto expectedCounter = handshake.peerVersion.get(writerId);
+                memory_sync::WriterHistoryCommitment frontier;
+                if (expectedCounter != 0) {
+                    if (expected == handshake.peerCommitments.end() ||
+                        expected->second.counter != expectedCounter) {
+                        if (requireCommitment) {
+                            return Error{ErrorCode::ValidationError,
+                                         "authenticated peer frontier commitment is unavailable"};
+                        }
+                        return {};
+                    }
+                    frontier = expected->second;
+                } else if (!writerDeltas.empty()) {
+                    if (requireCommitment) {
+                        return Error{ErrorCode::ValidationError,
+                                     "authenticated peer frontier commitment is unavailable"};
+                    }
+                    return {};
+                }
+                auto verdict = service.validateHistoryExtension(writerId, writerDeltas, frontier);
+                if (!verdict) {
+                    return verdict.error();
+                }
+                if (verdict.value()) {
+                    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+                    const auto reason = verdict.value()->reason + " (p2p session frontier=" +
+                                        std::to_string(expectedCounter) +
+                                        " staged=" + std::to_string(writerDeltas.size()) + ")";
+                    auto quarantined = service.quarantineWriter(writerId, localNodeId, reason);
+                    if (!quarantined) {
+                        return quarantined.error();
+                    }
+                    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+                    return Error{verdict.value()->code, verdict.value()->reason};
+                }
+                return {};
+            };
+
+            std::span<const memory_sync::MemoryDelta> peerSlice;
+            for (const auto& [origin, slice] : writerSlices) {
+                if (origin == handshake.peerNodeId) {
+                    peerSlice = slice;
+                    break;
+                }
+            }
+            if (auto checked = validateWriterWindow(handshake.peerNodeId, peerSlice,
+                                                    /*requireCommitment=*/true);
+                !checked) {
+                return checked.error();
+            }
+            for (const auto& [origin, slice] : writerSlices) {
+                if (origin == handshake.peerNodeId) {
+                    continue;
+                }
+                if (auto checked = validateWriterWindow(memory_sync::NodeId(origin), slice,
+                                                        /*requireCommitment=*/true);
+                    !checked) {
+                    return checked.error();
+                }
+            }
         }
         if (staged.empty()) {
             memory_sync::DeltaApplyResult emptyAck;
@@ -806,6 +1007,10 @@ Result<DeltaExchangeStats> runDeltaExchange(FrameSource& frames, const std::stri
                                             ExchangeRole role) {
     YAMS_ZONE_SCOPED_N("p2p.delta.exchange");
     const auto fail = [&](Error error) -> Result<DeltaExchangeStats> {
+        if (!isTransportCloseError(error.code)) {
+            detail::sendDeltaError(frames, "delta_exchange", error,
+                                   std::min(options.timeout, std::chrono::milliseconds(1000)));
+        }
         frames.close();
         return error;
     };
@@ -829,7 +1034,6 @@ Result<DeltaExchangeStats> runDeltaExchange(FrameSource& frames, const std::stri
         return fail(
             Error{ErrorCode::InvalidData, "p2p delta exchange rejected forked peer history"});
     }
-    const auto localWriterCounter = handshake.localVersion.get(localNodeId);
     DeltaExchangeStats total;
     if (role == ExchangeRole::Initiator) {
         auto bootstrapSent = sendBootstrapPhase(frames, localNodeId, service, handshake, options);
@@ -838,7 +1042,7 @@ Result<DeltaExchangeStats> runDeltaExchange(FrameSource& frames, const std::stri
         }
         total = combine(total, bootstrapSent.value().stats);
         auto sent = sendAll(frames, localNodeId, service, bootstrapSent.value().peerVersion,
-                            localWriterCounter, options);
+                            handshake.localVersion, options);
         if (!sent) {
             return fail(sent.error());
         }
@@ -871,7 +1075,7 @@ Result<DeltaExchangeStats> runDeltaExchange(FrameSource& frames, const std::stri
     }
     total = combine(total, bootstrapSent.value().stats);
     auto sent = sendAll(frames, localNodeId, service, bootstrapSent.value().peerVersion,
-                        localWriterCounter, options);
+                        handshake.localVersion, options);
     if (!sent) {
         return fail(sent.error());
     }
@@ -914,6 +1118,10 @@ Result<void> detail::validateDeltaControlFrame(std::span<const std::byte> frame,
         if (type == "snapshot_ack") {
             auto acknowledgement = parseSnapshotAcknowledgement(parsed.value());
             return acknowledgement ? Result<void>{} : Result<void>{acknowledgement.error()};
+        }
+        if (type == "delta_error") {
+            auto err = parseDeltaError(parsed.value());
+            return err ? Result<void>{} : Result<void>{err.error()};
         }
         return Error{ErrorCode::ValidationError, "unknown p2p delta control message"};
     } catch (const std::exception& error) {
@@ -960,6 +1168,26 @@ Result<DeltaExchangeStats> detail::acceptDeltaExchange(FrameSource& frames,
                                                        const DeltaExchangeOptions& options) {
     return runDeltaExchange(frames, localNodeId, service, handshake, options,
                             ExchangeRole::Acceptor);
+}
+
+void detail::sendDeltaError(FrameSource& frames, std::string_view stage, const Error& error,
+                            std::chrono::milliseconds timeout) {
+    if (isTransportCloseError(error.code)) {
+        return;
+    }
+    const auto clamped =
+        timeout > std::chrono::milliseconds::zero() ? timeout : std::chrono::milliseconds(1000);
+    if (writeJson(frames, deltaErrorJson(stage, error), clamped)) {
+        // Allow the peer to read the error frame before closing the socket so loopback/LAN
+        // stacks do not tear down the stream with TCP RST while the error frame is in flight.
+        const auto drainTimeout = std::min(clamped, std::chrono::milliseconds(250));
+        for (int i = 0; i < 4; ++i) {
+            auto drained = frames.readFrame(drainTimeout, kP2pMaxControlFrameBytes);
+            if (!drained) {
+                break;
+            }
+        }
+    }
 }
 
 Result<DeltaExchangeStats> initiateDeltaExchange(P2pConnection& connection,

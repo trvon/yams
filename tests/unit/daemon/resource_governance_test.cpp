@@ -326,6 +326,7 @@ TEST_CASE("ResourceGovernor Warning caps honor configurable scale percent",
 
     CHECK(warning90.ingestWorkers == expectedScaled(normal.ingestWorkers, 90u));
     CHECK(warning90.searchConcurrency == expectedScaled(normal.searchConcurrency, 90u));
+    CHECK(warning90.grepConcurrency == expectedScaled(normal.grepConcurrency, 90u));
     CHECK(warning90.extractionConcurrency == expectedScaled(normal.extractionConcurrency, 90u));
     CHECK(warning90.kgConcurrency == expectedScaled(normal.kgConcurrency, 90u));
     CHECK(warning90.enrichConcurrency == expectedScaled(normal.enrichConcurrency, 90u));
@@ -338,6 +339,7 @@ TEST_CASE("ResourceGovernor Warning caps honor configurable scale percent",
     auto warning70 = governor.getScalingCaps();
     CHECK(warning70.ingestWorkers == expectedScaled(normal.ingestWorkers, 70u));
     CHECK(warning70.searchConcurrency == expectedScaled(normal.searchConcurrency, 70u));
+    CHECK(warning70.grepConcurrency == expectedScaled(normal.grepConcurrency, 70u));
 
     governor.testing_setPressureState(ResourcePressureLevel::Warning,
                                       std::chrono::steady_clock::now());
@@ -346,6 +348,16 @@ TEST_CASE("ResourceGovernor Warning caps honor configurable scale percent",
     auto refreshed = governor.getScalingCaps();
     CHECK(refreshed.ingestWorkers == expectedScaled(normal.ingestWorkers, 80u));
     CHECK(refreshed.searchConcurrency == expectedScaled(normal.searchConcurrency, 80u));
+    CHECK(refreshed.grepConcurrency == expectedScaled(normal.grepConcurrency, 80u));
+
+    governor.testing_updateScalingCaps(ResourcePressureLevel::Critical);
+    auto critical = governor.getScalingCaps();
+    CHECK(critical.grepConcurrency == std::min(normal.grepConcurrency, 2u));
+
+    governor.testing_updateScalingCaps(ResourcePressureLevel::Emergency);
+    auto emergency = governor.getScalingCaps();
+    CHECK(emergency.grepConcurrency == 1u);
+    CHECK(governor.maxGrepConcurrency() == 1u);
 
     governor.testing_setPressureState(ResourcePressureLevel::Normal,
                                       std::chrono::steady_clock::now());

@@ -53,9 +53,9 @@ struct CliTestHelper {
     std::optional<yams::test::ScopedEnvVar> disableDaemonEnv;
 
     CliTestHelper() {
-        tempDir = yams::test::make_temp_dir("yams_cli_daemon_catch2_test_");
+        tempDir = yams::test::make_temp_dir("yd_");
         fs::create_directories(tempDir / "data");
-        socketPath = tempDir / "test-daemon.sock";
+        socketPath = tempDir / "d.sock";
         pidFile = tempDir / "configured-daemon.pid";
 
         {
@@ -467,5 +467,153 @@ TEST_CASE("DaemonCommand - parses start --no-wait and --ready-timeout flags",
     CHECK(gotHelp);
     if (gotParseError) {
         FAIL("Unexpected parse error: " << parseErrorMsg);
+    }
+}
+
+TEST_CASE("DaemonCommand - implicit status injection preserves flags and global options",
+          "[cli][daemon][catch2]") {
+    CliTestHelper helper;
+    CaptureStdout capture;
+
+    const int rc = helper.runCommand({"yams", "daemon", "--socket", helper.socketPath.string()});
+    const std::string output = capture.str();
+    CHECK(rc == 0);
+    CHECK(output.find("YAMS daemon is ") != std::string::npos);
+}
+
+#if !defined(_WIN32)
+TEST_CASE("DaemonCommand - doctor exits non-zero when socket path exceeds sun_path limit",
+          "[cli][daemon][catch2]") {
+    CliTestHelper helper;
+    CaptureStdout capture;
+    const std::string overlong = "/tmp/" + std::string(120, 'a') + ".sock";
+
+    const int rc = helper.runCommand({"yams", "daemon", "doctor", "--socket", overlong});
+    const std::string output = capture.str();
+    CHECK(rc == 1);
+    CHECK(output.find("Socket path too long") != std::string::npos);
+}
+#endif
+
+#if !defined(__linux__)
+TEST_CASE("DaemonCommand - install fails fast on non-Linux platforms", "[cli][daemon][catch2]") {
+    CliTestHelper helper;
+    const int rc = helper.runCommand({"yams", "daemon", "install"});
+    CHECK(rc == 1);
+}
+#endif
+
+TEST_CASE("DaemonCommand - status, doctor, and stop support --json and --quiet",
+          "[cli][daemon][cohesiveness][catch2]") {
+    CliTestHelper helper;
+
+    SECTION("daemon status --json emits structured stopped JSON") {
+        CaptureStdout capture;
+        const int rc = helper.runCommand(
+            {"yams", "daemon", "status", "--json", "--socket", helper.socketPath.string()});
+        CHECK(rc == 0);
+        const auto j = nlohmann::json::parse(capture.str());
+        CHECK(j.at("running") == false);
+        CHECK(j.at("status") == "stopped");
+        CHECK(j.at("socket") == helper.socketPath.string());
+    }
+
+    SECTION("daemon status human mode emits start hint unless --quiet") {
+        {
+            CaptureStdout capture;
+            const int rc = helper.runCommand(
+                {"yams", "daemon", "status", "--socket", helper.socketPath.string()});
+            CHECK(rc == 0);
+            CHECK(capture.str().find("yams daemon start") != std::string::npos);
+        }
+        {
+            CaptureStdout capture;
+            const int rc = helper.runCommand(
+                {"yams", "daemon", "status", "-q", "--socket", helper.socketPath.string()});
+            CHECK(rc == 0);
+            CHECK(capture.str().find("yams daemon start") == std::string::npos);
+        }
+    }
+
+    SECTION("daemon doctor --json emits structured diagnostics") {
+        CaptureStdout capture;
+        const int rc = helper.runCommand(
+            {"yams", "daemon", "doctor", "--json", "--socket", helper.socketPath.string()});
+        CHECK(rc == 0);
+        const auto j = nlohmann::json::parse(capture.str());
+        CHECK(j.at("ok") == true);
+        CHECK(j.at("socket") == helper.socketPath.string());
+        CHECK(j.at("pid_file") == helper.pidFile.string());
+        CHECK(j.at("hints").is_array());
+    }
+
+    SECTION("daemon stop --json emits structured not_running JSON") {
+        CaptureStdout capture;
+        const int rc = helper.runCommand(
+            {"yams", "daemon", "stop", "--json", "--socket", helper.socketPath.string()});
+        CHECK(rc == 0);
+        const auto j = nlohmann::json::parse(capture.str());
+        CHECK(j.at("action") == "stop");
+        CHECK(j.at("stopped") == true);
+        CHECK(j.at("status") == "not_running");
+    }
+
+    SECTION("daemon restart accepts launch options and validates --log-level") {
+        CLI::App app{"yams"};
+        auto daemonCmd = yams::cli::createDaemonCommand();
+        daemonCmd->registerCommand(app, /*cli*/ nullptr);
+
+        std::vector<const char*> okArgv = {
+            "yams",        "daemon",     "restart",    "--data-dir",  "/tmp/d", "--config",
+            "/tmp/c.toml", "--log-file", "/tmp/d.log", "--log-level", "debug",  "--daemon-binary",
+            "/bin/true",   "--json",     "-q",         "--help",
+        };
+        CHECK_THROWS_AS(
+            app.parse(static_cast<int>(okArgv.size()), const_cast<char**>(okArgv.data())),
+            CLI::CallForHelp);
+
+        const int badRestartRc =
+            helper.runCommand({"yams", "daemon", "restart", "--log-level", "verbose"});
+        CHECK(badRestartRc == 2);
+
+        const int badStartRc =
+            helper.runCommand({"yams", "daemon", "start", "--log-level", "verbose"});
+        CHECK(badStartRc == 2);
+    }
+
+    SECTION("daemon log tails last N matching lines across multi-chunk (>64 KiB) files") {
+        const fs::path logPath = helper.tempDir / "data" / "daemon.log";
+        {
+            std::ofstream out(logPath, std::ios::binary);
+            // Write >80 KiB of log lines so backward tail crosses a 64 KiB chunk boundary.
+            const std::string pad(120, 'x');
+            for (int i = 0; i < 700; ++i) {
+                const char* level = (i % 100 == 99) ? "error" : "info";
+                out << "[2026-01-01 00:00:00.000] [" << level << "] line_" << i << " " << pad
+                    << "\n";
+            }
+        }
+        {
+            CaptureStdout capture;
+            const int rc = helper.runCommand(
+                {"yams", "daemon", "log", "--socket", helper.socketPath.string(), "-n", "3"});
+            CHECK(rc == 0);
+            const std::string out = capture.str();
+            CHECK(out.find("line_697 ") != std::string::npos);
+            CHECK(out.find("line_698 ") != std::string::npos);
+            CHECK(out.find("line_699 ") != std::string::npos);
+            CHECK(out.find("line_696 ") == std::string::npos);
+        }
+        {
+            CaptureStdout capture;
+            const int rc =
+                helper.runCommand({"yams", "daemon", "log", "--socket", helper.socketPath.string(),
+                                   "-n", "2", "--level", "error"});
+            CHECK(rc == 0);
+            const std::string out = capture.str();
+            CHECK(out.find("line_599 ") != std::string::npos);
+            CHECK(out.find("line_699 ") != std::string::npos);
+            CHECK(out.find("line_499 ") == std::string::npos);
+        }
     }
 }

@@ -51,6 +51,28 @@ TEST_CASE("grep says when the daemon result window cut output", "[cli][grep][out
     CHECK(r.out.find("of 30") != std::string::npos);
 }
 
+TEST_CASE("grep --max-results sets the daemon result window; -m stays per file",
+          "[cli][grep][output]") {
+    EmbeddedCorpus corpus("yams_grep_max_results_");
+    std::string body;
+    for (int i = 0; i < 15; ++i)
+        body += "needle " + std::to_string(i) + "\n";
+    corpus.addText("first.txt", body);
+    corpus.addText("second.txt", body);
+
+    const auto wide = corpus.run({"grep", "needle", "--max-results", "30"});
+    INFO(wide.out << wide.err);
+    REQUIRE(wide.rc == 0);
+    CHECK(wide.out.find("30 matches") != std::string::npos);
+    CHECK(wide.out.find("showing the first") == std::string::npos);
+
+    // A larger per-file cap does not widen the cross-file window.
+    const auto perFile = corpus.run({"grep", "needle", "-m", "30"});
+    INFO(perFile.out << perFile.err);
+    REQUIRE(perFile.rc == 0);
+    CHECK(perFile.out.find("of 30") != std::string::npos);
+}
+
 TEST_CASE("grep -l and -c report what the plain mode found", "[cli][grep][output]") {
     EmbeddedCorpus corpus("yams_grep_modes_");
     // Two matching lines, one of which holds the pattern twice.
@@ -127,4 +149,118 @@ TEST_CASE("paths outside the working directory display in full", "[cli][grep][ou
 
     const auto inside = (cwd / "src" / "local.cpp").generic_string();
     CHECK(yams::cli::describeFileForCli(inside, {}, cwd).displayPath == "src/local.cpp");
+}
+
+TEST_CASE("grep Phase 1 reachability: -L, context order, (?i:...) and -F literal",
+          "[cli][grep][output][reachability]") {
+    EmbeddedCorpus corpus("yams_grep_reach_");
+    corpus.addText("match.txt", "line_before\nTargetWord_Alpha\nline_after\n");
+    corpus.addText("other.txt", "nothing relevant here\n");
+    corpus.addText("lit.txt", "contains literal (?i)TargetToken text\n");
+
+    SECTION("-L / --files-without-match lists non-matching files") {
+        const auto r = corpus.run({"grep", "-L", "TargetWord_Alpha"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        CHECK(r.out.find("other.txt") != std::string::npos);
+        CHECK(r.out.find("match.txt") == std::string::npos);
+    }
+
+    SECTION("-C renders contextBefore before the matching line and contextAfter after") {
+        const auto r = corpus.run({"grep", "-C", "1", "--minimal", "TargetWord_Alpha"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        const auto posBefore = r.out.find("line_before");
+        const auto posMatch = r.out.find("TargetWord_Alpha");
+        const auto posAfter = r.out.find("line_after");
+        REQUIRE(posBefore != std::string::npos);
+        REQUIRE(posMatch != std::string::npos);
+        REQUIRE(posAfter != std::string::npos);
+        CHECK(posBefore < posMatch);
+        CHECK(posMatch < posAfter);
+    }
+
+    SECTION("(?i:...) inline flag normalizes cleanly without corrupting the regex") {
+        const auto r = corpus.run({"grep", "(?i:targetword_alpha)"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        CHECK(r.out.find("TargetWord_Alpha") != std::string::npos);
+    }
+
+    SECTION("-F preserves literal (?i) without mutating pattern") {
+        const auto r = corpus.run({"grep", "-F", "(?i)TargetToken"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        CHECK(r.out.find("(?i)TargetToken") != std::string::npos);
+    }
+
+    SECTION("--path without pattern does not hijack path as search pattern") {
+        const auto r = corpus.run({"grep", "--path", "other.txt"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        CHECK(r.out.find("nothing relevant here") != std::string::npos);
+    }
+
+    SECTION("search --tags <command-name> is not rewritten into --query") {
+        const auto r = corpus.run({"search", "--tags", "list", "--json", "TargetWord_Alpha"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        const auto j = nlohmann::json::parse(r.out);
+        CHECK(j.contains("results"));
+    }
+
+    SECTION("Phase 2 cohesiveness: search --json-grouped implies JSON with full metadata") {
+        const auto r = corpus.run({"search", "TargetWord_Alpha", "--json-grouped"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        const auto j = nlohmann::json::parse(r.out);
+        CHECK(j.contains("groups"));
+        CHECK(j.contains("total_results"));
+        CHECK(j.contains("execution_time_ms"));
+    }
+
+    SECTION("Phase 2 cohesiveness: search --paths-only --json emits valid JSON paths") {
+        const auto r = corpus.run({"search", "TargetWord_Alpha", "--paths-only", "--json"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        const auto j = nlohmann::json::parse(r.out);
+        REQUIRE(j.contains("paths"));
+        CHECK(j.at("paths").is_array());
+        CHECK(j.contains("total_results"));
+    }
+
+    SECTION("Phase 2 cohesiveness: search validates --type and accepts --tag alias") {
+        const auto bad = corpus.run({"search", "TargetWord_Alpha", "--type", "bogus"});
+        CHECK(bad.rc == 2);
+
+        const auto ok = corpus.run({"search", "--tag", "alpha", "--json", "TargetWord_Alpha"});
+        INFO(ok.out << ok.err);
+        REQUIRE(ok.rc == 0);
+        CHECK(nlohmann::json::parse(ok.out).contains("results"));
+    }
+
+    SECTION("Phase 2 cohesiveness: grep --global, --tag, --lang validation, and JSON telemetry") {
+        const auto badLang = corpus.run({"grep", "--lang", "python", "TargetWord_Alpha"});
+        CHECK(badLang.rc == 2);
+
+        const auto r =
+            corpus.run({"grep", "--global", "--paths-only", "--json", "TargetWord_Alpha"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        const auto j = nlohmann::json::parse(r.out);
+        CHECK(j.contains("execution_time_ms"));
+        CHECK(j.contains("files_searched"));
+        REQUIRE(j.contains("paths"));
+        CHECK(j.at("paths").size() == 1);
+    }
+
+    SECTION("Phase 2 cohesiveness: list accepts --ext, --tag, --path, and --paths-only --json") {
+        const auto r = corpus.run({"list", "--ext", ".txt", "--paths-only", "--json"});
+        INFO(r.out << r.err);
+        REQUIRE(r.rc == 0);
+        const auto j = nlohmann::json::parse(r.out);
+        REQUIRE(j.contains("paths"));
+        CHECK(j.at("paths").size() >= 2);
+        CHECK(j.contains("total"));
+    }
 }

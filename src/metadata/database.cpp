@@ -11,6 +11,7 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include <yams/config/config_helpers.h>
 #include <yams/metadata/database.h>
 #include <yams/metadata/db_lock_telemetry.h>
 #include <yams/storage/sqlite_retry.h>
@@ -19,23 +20,10 @@ namespace yams::metadata {
 
 namespace {
 
-bool db_lifetime_trace_enabled() {
-    static std::atomic<int> cached{-1};
-    int cachedValue = cached.load(std::memory_order_relaxed);
-    if (cachedValue >= 0) {
-        return cachedValue == 1;
-    }
-
-    const char* env = std::getenv("YAMS_TRACE_DB_LIFETIME"); // NOLINT(concurrency-mt-unsafe)
-    bool enabled = env && *env && std::string_view(env) != "0";
-    cached.store(enabled ? 1 : 0, std::memory_order_relaxed);
-    return enabled;
-}
-
 void trace_db_lifetime(const char* event, const Database* db, std::string_view path,
                        sqlite3* sqliteDb, size_t cacheSize, int rc = SQLITE_OK,
                        int liveStatements = -1) {
-    if (!db_lifetime_trace_enabled()) {
+    if (!yams::config::db_lifetime_trace_enabled()) {
         return;
     }
     std::fprintf(stderr, "[Database:%s] this=%p sqlite=%p rc=%d stmts=%d path=%.*s cache=%zu\n",
@@ -470,7 +458,15 @@ Database& Database::operator=(Database&& other) noexcept {
     return *this;
 }
 
+bool Database::configureProcessDefaults() noexcept {
+    static const bool applied = []() noexcept {
+        return sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0) == SQLITE_OK;
+    }();
+    return applied;
+}
+
 Result<void> Database::open(const std::string& path, ConnectionMode mode) {
+    (void)configureProcessDefaults();
     int flags = 0;
     switch (mode) {
         case ConnectionMode::ReadOnly:
@@ -603,63 +599,36 @@ Result<Statement> Database::prepare(const std::string& sql) {
     }
 }
 
-Result<CachedStatement> Database::prepareCached(const std::string& sql) {
+Result<CachedStatement> Database::prepareCached(std::string_view sql) {
     if (!db_) {
         return Error{ErrorCode::InvalidState, "Database not open"};
     }
 
     // Lock mutex for thread-safe cache access
-    // (CachedStatement::returnFunc_ may be called from different threads)
+    // (CachedStatement destructor may be called from different threads)
     std::lock_guard<std::mutex> lock(cacheMutex_);
 
-    // Check if statement is in cache
+    // Transparent lookup avoids allocating a std::string key on cache hits.
+    // Statements in statementCache_ were already reset and cleared by returnToCache().
     auto it = statementCache_.find(sql);
     if (it != statementCache_.end()) {
-        // Cache hit - extract statement and return wrapped
         cacheHits_++;
-        Statement stmt = std::move(it->second);
-        statementCache_.erase(it);
-
-        // Reset the statement for reuse
-        auto resetResult = stmt.reset();
-        if (!resetResult) {
-            // Statement is invalid, create a new one
-            try {
-                return CachedStatement(Statement(db_, sql), [this, sql](Statement&& s) {
-                    returnToCache(sql, std::move(s));
-                });
-            } catch (const std::exception& e) {
-                return Error{ErrorCode::DatabaseError, e.what()};
-            }
-        }
-
-        auto clearResult = stmt.clearBindings();
-        if (!clearResult) {
-            // Statement is invalid, create a new one
-            try {
-                return CachedStatement(Statement(db_, sql), [this, sql](Statement&& s) {
-                    returnToCache(sql, std::move(s));
-                });
-            } catch (const std::exception& e) {
-                return Error{ErrorCode::DatabaseError, e.what()};
-            }
-        }
-
-        return CachedStatement(std::move(stmt),
-                               [this, sql](Statement&& s) { returnToCache(sql, std::move(s)); });
+        auto node = statementCache_.extract(it);
+        return CachedStatement(std::move(node.mapped()), this, std::move(node.key()));
     }
 
     // Cache miss - create new statement
     cacheMisses_++;
     try {
-        return CachedStatement(Statement(db_, sql),
-                               [this, sql](Statement&& s) { returnToCache(sql, std::move(s)); });
+        std::string sqlCopy(sql);
+        Statement stmt(db_, sqlCopy);
+        return CachedStatement(std::move(stmt), this, std::move(sqlCopy));
     } catch (const std::exception& e) {
         return Error{ErrorCode::DatabaseError, e.what()};
     }
 }
 
-void Database::returnToCache(const std::string& sql, Statement&& stmt) {
+void Database::returnToCache(std::string sql, Statement&& stmt) {
     // Don't cache if DB is closed
     if (!db_) {
         return;
@@ -688,7 +657,7 @@ void Database::returnToCache(const std::string& sql, Statement&& stmt) {
         }
     }
 
-    statementCache_[sql] = std::move(stmt);
+    statementCache_.insert_or_assign(std::move(sql), std::move(stmt));
 }
 
 void Database::clearStatementCache() {
@@ -950,208 +919,6 @@ Result<void> Database::optimize() {
 
 std::string Database::version() {
     return sqlite3_libversion();
-}
-
-// QueryBuilder implementation
-QueryBuilder& QueryBuilder::select(const std::vector<std::string>& columns) {
-    type_ = QueryType::Select;
-    selectColumns_ = columns;
-    return *this;
-}
-
-QueryBuilder& QueryBuilder::from(const std::string& table) {
-    table_ = table;
-    return *this;
-}
-
-QueryBuilder& QueryBuilder::where(const std::string& condition) {
-    whereClauses_.clear();
-    whereClauses_.push_back(condition);
-    return *this;
-}
-
-QueryBuilder& QueryBuilder::andWhere(const std::string& condition) {
-    whereClauses_.push_back("AND " + condition);
-    return *this;
-}
-
-QueryBuilder& QueryBuilder::join(const std::string& table, const std::string& on) {
-    joinClauses_.push_back("JOIN " + table + " ON " + on);
-    return *this;
-}
-
-QueryBuilder& QueryBuilder::orderBy(const std::string& column, bool ascending) {
-    orderByClause_ = column + (ascending ? " ASC" : " DESC");
-    return *this;
-}
-
-QueryBuilder& QueryBuilder::limit(int limit) {
-    limit_ = limit;
-    return *this;
-}
-
-QueryBuilder& QueryBuilder::offset(int offset) {
-    offset_ = offset;
-    return *this;
-}
-
-QueryBuilder& QueryBuilder::groupBy(const std::string& column) {
-    groupByClause_ = column;
-    return *this;
-}
-
-QueryBuilder& QueryBuilder::having(const std::string& condition) {
-    havingClause_ = condition;
-    return *this;
-}
-
-QueryBuilder& QueryBuilder::insertInto(const std::string& table) {
-    type_ = QueryType::Insert;
-    table_ = table;
-    return *this;
-}
-
-QueryBuilder& QueryBuilder::values(const std::vector<std::string>& columns) {
-    insertColumns_ = columns;
-    return *this;
-}
-
-QueryBuilder& QueryBuilder::update(const std::string& table) {
-    type_ = QueryType::Update;
-    table_ = table;
-    return *this;
-}
-
-QueryBuilder& QueryBuilder::set(const std::string& column, const std::string& placeholder) {
-    setClauses_.push_back({column, placeholder});
-    return *this;
-}
-
-std::string QueryBuilder::build() const {
-    std::stringstream sql;
-
-    switch (type_) {
-        case QueryType::Select: {
-            sql << "SELECT ";
-            if (selectColumns_.empty()) {
-                sql << "*";
-            } else {
-                for (size_t i = 0; i < selectColumns_.size(); ++i) {
-                    if (i > 0)
-                        sql << ", ";
-                    sql << selectColumns_[i];
-                }
-            }
-            sql << " FROM " << table_;
-
-            for (const auto& join : joinClauses_) {
-                sql << " " << join;
-            }
-
-            if (!whereClauses_.empty()) {
-                sql << " WHERE ";
-                for (size_t i = 0; i < whereClauses_.size(); ++i) {
-                    if (i > 0)
-                        sql << " ";
-                    sql << whereClauses_[i];
-                }
-            }
-
-            if (!groupByClause_.empty()) {
-                sql << " GROUP BY " << groupByClause_;
-            }
-
-            if (!havingClause_.empty()) {
-                sql << " HAVING " << havingClause_;
-            }
-
-            if (!orderByClause_.empty()) {
-                sql << " ORDER BY " << orderByClause_;
-            }
-
-            if (limit_ > 0) {
-                sql << " LIMIT " << limit_;
-            }
-
-            if (offset_ > 0) {
-                sql << " OFFSET " << offset_;
-            }
-            break;
-        }
-
-        case QueryType::Insert: {
-            sql << "INSERT INTO " << table_;
-            if (!insertColumns_.empty()) {
-                sql << " (";
-                for (size_t i = 0; i < insertColumns_.size(); ++i) {
-                    if (i > 0)
-                        sql << ", ";
-                    sql << insertColumns_[i];
-                }
-                sql << ") VALUES (";
-                for (size_t i = 0; i < insertColumns_.size(); ++i) {
-                    if (i > 0)
-                        sql << ", ";
-                    sql << "?";
-                }
-                sql << ")";
-            }
-            break;
-        }
-
-        case QueryType::Update: {
-            sql << "UPDATE " << table_ << " SET ";
-            for (size_t i = 0; i < setClauses_.size(); ++i) {
-                if (i > 0)
-                    sql << ", ";
-                sql << setClauses_[i].first << " = " << setClauses_[i].second;
-            }
-
-            if (!whereClauses_.empty()) {
-                sql << " WHERE ";
-                for (size_t i = 0; i < whereClauses_.size(); ++i) {
-                    if (i > 0)
-                        sql << " ";
-                    sql << whereClauses_[i];
-                }
-            }
-            break;
-        }
-
-        case QueryType::Delete: {
-            sql << "DELETE FROM " << table_;
-
-            if (!whereClauses_.empty()) {
-                sql << " WHERE ";
-                for (size_t i = 0; i < whereClauses_.size(); ++i) {
-                    if (i > 0)
-                        sql << " ";
-                    sql << whereClauses_[i];
-                }
-            }
-            break;
-        }
-
-        default:
-            break;
-    }
-
-    return sql.str();
-}
-
-void QueryBuilder::reset() {
-    type_ = QueryType::None;
-    table_.clear();
-    selectColumns_.clear();
-    insertColumns_.clear();
-    setClauses_.clear();
-    whereClauses_.clear();
-    joinClauses_.clear();
-    groupByClause_.clear();
-    havingClause_.clear();
-    orderByClause_.clear();
-    limit_ = -1;
-    offset_ = -1;
 }
 
 } // namespace yams::metadata

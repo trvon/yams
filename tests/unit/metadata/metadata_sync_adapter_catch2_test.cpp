@@ -3,6 +3,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "../../common/test_helpers_catch2.h"
+
 #include <chrono>
 #include <filesystem>
 #include <memory>
@@ -75,24 +77,7 @@ std::unique_ptr<yams::storage::FilesystemBackend> makeBackend(const std::filesys
     return backend;
 }
 
-struct TempDirGuard {
-    TempDirGuard() {
-        path = std::filesystem::temp_directory_path() /
-               ("yams-metadata-sync-" +
-                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        std::filesystem::create_directories(path);
-    }
-    TempDirGuard(const TempDirGuard&) = delete;
-    TempDirGuard& operator=(const TempDirGuard&) = delete;
-    TempDirGuard(TempDirGuard&&) = delete;
-    TempDirGuard& operator=(TempDirGuard&&) = delete;
-
-    ~TempDirGuard() {
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-    }
-    std::filesystem::path path;
-};
+using TempDirGuard = yams::test::TempDirGuard;
 
 DocumentInfo makeDocument(const std::string& path, const std::string& hash) {
     DocumentInfo info;
@@ -145,7 +130,7 @@ TEST_CASE("metadata adapter applies every exclusive winner beyond its resident w
                                          std::string(63, 'a') + std::to_string(i)));
     }
     {
-        MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"writer"}};
+        MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"writer"}};
         MetadataSyncAdapter publisher{*repo.repository_, writer};
         for (const auto& document : documents) {
             REQUIRE(publisher.publish(document, {}).has_value());
@@ -166,7 +151,7 @@ TEST_CASE("metadata adapter applies every exclusive winner beyond its resident w
     }
     MemorySyncConfig config{"reader", 60'000, "local-test-corpus", 1, limits};
     config.exclusiveBackend = true;
-    MemorySyncService reader{makeBackend(temp.path / "sync"), config};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), config};
     REQUIRE(reader.syncFully().has_value());
     REQUIRE(reader.mergedRecordCount() == documents.size());
     std::set<std::string> observed;
@@ -207,7 +192,7 @@ TEST_CASE("metadata adapter validates later pages before mutating earlier docume
     TempDirGuard temp;
     RepoFixture repo("meta_sync_page_preflight_");
     {
-        MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"writer"}};
+        MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"writer"}};
         MetadataSyncAdapter publisher{*repo.repository_, writer};
         REQUIRE(publisher.publish(makeDocument("/corpus/first.md", std::string(kDocHash)), {})
                     .has_value());
@@ -225,7 +210,7 @@ TEST_CASE("metadata adapter validates later pages before mutating earlier docume
     limits.maxIndexObjectsPerSync = 1;
     MemorySyncConfig config{"reader", 60'000, "local-test-corpus", 1, limits};
     config.exclusiveBackend = true;
-    MemorySyncService reader{makeBackend(temp.path / "sync"), config};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), config};
     REQUIRE(reader.syncFully().has_value());
     std::size_t observed = 0;
     MetadataSyncAdapter adapter{
@@ -243,7 +228,7 @@ TEST_CASE("metadata sync payload is independent of local derivation readiness",
           "[metadata][memory-sync][freshness]") {
     TempDirGuard temp;
     RepoFixture repo("meta_sync_local_readiness_");
-    MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
     MetadataSyncAdapter adapter{*repo.repository_, writer};
     auto info = makeDocument("/corpus/source.md", std::string(kDocHash));
     REQUIRE(adapter.publish(info, {}).has_value());
@@ -269,8 +254,8 @@ TEST_CASE("legacy sender completion does not certify receiver indexes",
           "[metadata][memory-sync][freshness]") {
     TempDirGuard temp;
     RepoFixture repo("meta_sync_legacy_readiness_");
-    MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService reader{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     MetadataSyncAdapter adapter{*repo.repository_, reader};
     MetadataDocumentRecord record;
     record.documentId = kDocHash;
@@ -320,8 +305,8 @@ TEST_CASE("metadata sync adapter rejects payload identity mismatches before muta
           "[metadata][memory-sync][identity]") {
     TempDirGuard temp;
     RepoFixture repo("meta_sync_identity_");
-    MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService reader{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     MetadataSyncAdapter adapter{*repo.repository_, reader};
     const std::string logicalKey = "document/" + std::string(kDocHash);
 
@@ -360,8 +345,8 @@ TEST_CASE("metadata sync adapter rejects non-SHA document identities before muta
           "[metadata][memory-sync][identity]") {
     TempDirGuard temp;
     RepoFixture repo("meta_sync_digest_identity_");
-    MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService reader{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     MetadataSyncAdapter adapter{*repo.repository_, reader};
     constexpr std::string_view kInvalidHash = "not-a-sha256-digest";
     const std::string logicalKey = "document/" + std::string(kInvalidHash);
@@ -402,8 +387,8 @@ TEST_CASE("metadata sync adapter converges a committed document from A to B",
     TempDirGuard temp;
     RepoFixture repoA("meta_sync_a_");
     RepoFixture repoB("meta_sync_b_");
-    MemorySyncService syncA{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService syncB{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService syncA{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService syncB{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     MetadataSyncAdapter adapterA{*repoA.repository_, syncA};
     std::vector<std::pair<std::string, std::string>> postIngest;
     MetadataSyncAdapter adapterB{*repoB.repository_, syncB, {}, [&](const DocumentInfo& applied) {
@@ -519,7 +504,7 @@ TEST_CASE("metadata sync adapter converges a committed document from A to B",
     CHECK_FALSE(afterDelete.value().has_value());
 
     // A fresh adapter instance (restart/resume) observes the retained tombstone.
-    MemorySyncService restartedSync{makeBackend(temp.path / "sync"),
+    MemorySyncService restartedSync{makeBackend(temp.path() / "sync"),
                                     MemorySyncConfig{"restarted", 50}};
     MetadataSyncAdapter restarted{*repoB.repository_, restartedSync};
     REQUIRE(restarted.apply().has_value());
@@ -532,7 +517,7 @@ TEST_CASE("local committed tombstone preserves and republishes a later local re-
           "[metadata][memory-sync][tombstone][ordering]") {
     TempDirGuard temp;
     RepoFixture repo("meta_sync_local_readd_");
-    MemorySyncService sync{makeBackend(temp.path / "sync"), MemorySyncConfig{"local", 50}};
+    MemorySyncService sync{makeBackend(temp.path() / "sync"), MemorySyncConfig{"local", 50}};
     MetadataSyncAdapter adapter{*repo.repository_, sync};
     const auto info = makeDocument("/corpus/readded.md", std::string(kDocHash));
     const std::vector<std::pair<std::string, MetadataValue>> tags = {
@@ -564,8 +549,8 @@ TEST_CASE("metadata sync replacement rolls back document and tags together",
     TempDirGuard temp;
     RepoFixture repoA("meta_sync_atomic_a_");
     RepoFixture repoB("meta_sync_atomic_b_");
-    MemorySyncService syncA{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService syncB{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService syncA{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService syncB{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     MetadataSyncAdapter adapterA{*repoA.repository_, syncA};
     MetadataSyncAdapter adapterB{*repoB.repository_, syncB};
 
@@ -629,7 +614,7 @@ TEST_CASE("metadata sync adapter rejects publishing without a content-hash ident
           "[metadata][memory-sync]") {
     TempDirGuard temp;
     RepoFixture repo("meta_sync_identity_");
-    MemorySyncService sync{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService sync{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
     MetadataSyncAdapter adapter{*repo.repository_, sync};
 
     const auto info = makeDocument("/corpus/unnamed.md", "");
@@ -643,8 +628,8 @@ TEST_CASE("metadata sync adapter defers a document whose content has not replica
     TempDirGuard temp;
     RepoFixture repoA("meta_sync_defer_a_");
     RepoFixture repoB("meta_sync_defer_b_");
-    MemorySyncService syncA{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService syncB{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService syncA{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService syncB{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     MetadataSyncAdapter publisher{*repoA.repository_, syncA};
 
     const auto ready = makeDocument("/corpus/ready.md", std::string(kDocHash));

@@ -34,6 +34,7 @@ struct AddOptions {
     std::vector<std::string> includePatterns;
     std::vector<std::string> excludePatterns;
     std::vector<std::string> tags;
+    std::vector<std::string> directoryTags; // attached once to path_tree_node for directories
     std::map<std::string, std::string> metadata;
 
     // Post-add verification
@@ -53,14 +54,25 @@ struct AddOptions {
     bool waitForProcessing{false}; // Wait for text extraction to complete before returning
     int waitTimeoutSeconds{30};    // Max seconds to wait for extraction (0 = no timeout)
 
-    // Scratchpad / TTL / CAS options
+    // Scratchpad / TTL / CAS / integrity / lease-cap options
     std::optional<int64_t> ttlSeconds;
     std::optional<std::string> expectHash;
+    bool immutable{false};
+    std::vector<std::string> lockMetaKeys;
+    uint32_t maxActiveLeases{0};
+    std::string leasePrefix;
+    std::map<std::string, std::string> leaseMetadataFilters;
 };
 
 namespace detail {
 
 std::chrono::milliseconds calculateAddTimeout(const AddOptions& options);
+
+// True when a daemon add failed for a reason retrying cannot fix: bad input,
+// a CAS conflict, a write guard, or a --max-active refusal (ResourceExhausted
+// with structured details). Daemon overload is also ResourceExhausted but
+// carries no details and is retried with backoff.
+bool isTerminalDaemonAddError(const Error& error);
 
 } // namespace detail
 

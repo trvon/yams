@@ -17,13 +17,7 @@ class any_io_executor;
 } // namespace boost
 #endif
 
-#if __has_include(<yams/core/types.h>)
 #include <yams/core/types.h>
-#elif __has_include("yams/core/types.h")
-#include "yams/core/types.h"
-#else
-#include "../core/types.h"
-#endif
 #include <yams/daemon/components/test_hooks.h>
 
 namespace yams::daemon {

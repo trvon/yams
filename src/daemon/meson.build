@@ -1,6 +1,9 @@
 fs = import('fs')
 yams_daemon_client_dep = dependency('yams_daemon_client')
-protobuf_dep = dependency('protobuf')
+protobuf_dep = dependency('protobuf-lite', required: false, include_type: 'system')
+if not protobuf_dep.found()
+  protobuf_dep = dependency('protobuf', include_type: 'system')
+endif
 
 #Build yams_onnx_resource shared library first(contains OnnxConcurrencyRegistry)
 subdir('resource')
@@ -25,16 +28,54 @@ nlohmann_json_dep = dependency('nlohmann_json')
 
 cli11_dep = cli11_resolved_dep
 
-yams_daemon_lib = static_library('yams_daemon',
+yams_p2p_lib = static_library('yams_p2p',
   [
-    'daemon.cpp',
-    'daemon_lifecycle.cpp',
-    'embedded_service_host.cpp',
     'p2p/p2p_transport.cpp',
     'p2p/p2p_protocol.cpp',
     'p2p/p2p_delta.cpp',
     'p2p/peer_registry.cpp',
     'p2p/p2p_manager.cpp',
+    'p2p/embedded_sync_client.cpp',
+  ],
+  dependencies: [
+    dependency('yams_core'),
+    dependency('yams_memory_sync'),
+    dependency('yams_metadata'),
+    boost_dep,
+    dependency('spdlog'),
+    dependency('threads'),
+    dependency('OpenSSL'),
+    nlohmann_json_dep,
+  ] + yams_tracy_deps,
+  cpp_args: yams_tracy_args + daemon_testing_cpp_args + (cpp.get_id() == 'msvc' ? ['/wd4100'] : ['-Wno-unused-parameter']),
+  include_directories: [
+    include_directories('../../include'),
+    include_directories('p2p'),
+  ],
+  install: false,
+)
+
+yams_p2p_dep = declare_dependency(
+  link_with: yams_p2p_lib,
+  include_directories: [include_directories('../../include')],
+  dependencies: [
+    dependency('yams_core'),
+    dependency('yams_memory_sync'),
+    dependency('yams_metadata'),
+    boost_dep,
+    dependency('threads'),
+    dependency('OpenSSL'),
+    nlohmann_json_dep,
+  ],
+)
+
+meson.override_dependency('yams_p2p', yams_p2p_dep)
+
+yams_daemon_lib = static_library('yams_daemon',
+  [
+    'daemon.cpp',
+    'daemon_lifecycle.cpp',
+    'embedded_service_host.cpp',
     'components/BackgroundTaskManager.cpp',
     'components/CheckpointManager.cpp',
     'components/DaemonMetrics.cpp',
@@ -43,12 +84,16 @@ yams_daemon_lib = static_library('yams_daemon',
     'components/db_salvage.cpp',
     'components/MetadataWriteFacade.cpp',
     'components/storage_preflight.cpp',
+    'components/reranker_selection.cpp',
+    'components/dispatch_utils.cpp',
     'components/RequestDispatcher.cpp',
     'components/grep_result_window.cpp',
     'components/dispatcher/request_dispatcher_plugins.cpp',
     'components/dispatcher/request_dispatcher_models.cpp',
     'components/dispatcher/request_dispatcher_embeddings.cpp',
     'components/dispatcher/request_dispatcher_documents.cpp',
+    'components/dispatcher/request_dispatcher_downloads.cpp',
+    'components/dispatcher/request_dispatcher_list_grep.cpp',
     'components/dispatcher/request_dispatcher_status.cpp',
     'components/dispatcher/request_dispatcher_search.cpp',
     'components/dispatcher/request_dispatcher_misc.cpp',
@@ -78,21 +123,16 @@ yams_daemon_lib = static_library('yams_daemon',
     'components/metadata_graph_bridge.cpp',
     'components/PostIngestQueue.cpp',
     'components/post_ingest_nl_graph_builder.cpp',
-    'components/embed_preparer.cpp',
+    'components/embed_job_chunk_planner.cpp',
     'components/IOCoordinator.cpp',
     'components/EmbeddingService.cpp',
     'components/TuningManager.cpp',
-    'components/GradientLimiter.cpp',
     'components/HostPressure.cpp',
     'components/ResourceGovernor.cpp',
     'components/LegacyVectorCleanup.cpp',
     'components/RepairService.cpp',
-    'components/RepairServiceScheduling.cpp',
-    'components/RepairServiceHost.cpp',
     'components/sqlite_vacuum.cpp',
     'components/VectorIndexCoordinator.cpp',
-    'components/repair/repair_health_probe.cpp',
-    'components/repair/repair_plan_builder.cpp',
     'components/EntityGraphService.cpp',
     'components/gliner_query_extractor.cpp',
     'components/SocketServer.cpp',
@@ -104,7 +144,9 @@ yams_daemon_lib = static_library('yams_daemon',
     'resource/plugin_content_extractor_adapter.cpp',
     'resource/external_entity_provider_adapter.cpp',
 #IPC objects are now part of the library
+    'ipc/fair_writer.cpp',
     'ipc/request_handler.cpp',
+    'ipc/request_handler_streaming.cpp',
     'ipc/streaming_processor.cpp',
     'ipc/retrieval_session.cpp',
     'components/DaemonLifecycleFsm.cpp',
@@ -126,6 +168,7 @@ yams_daemon_lib = static_library('yams_daemon',
     dependency('yams_detection'),
     dependency('yams_api'),
     dependency('yams_memory_sync'),
+    yams_p2p_dep,
     dependency('yams_downloader'),
     dependency('yams_repair'),
     dependency('yams_app_services'),
@@ -163,7 +206,7 @@ yams_daemon_dep = declare_dependency(
   link_with: yams_daemon_lib,
   include_directories: [include_directories('../../include'), generated_inc],
   dependencies: [yams_daemon_client_dep, version_generated_dep, dependency('yams_memory_sync'),
-                 dependency('yams_tune_advisor')] +
+                 yams_p2p_dep, dependency('yams_tune_advisor')] +
                 daemon_platform_deps,
 )
 
@@ -174,6 +217,7 @@ meson.override_dependency('yams_daemon', yams_daemon_dep)
 yams_daemon_client_embedded_lib = static_library('yams_daemon_client_embedded',
   [
     'client/in_process_transport.cpp',
+    'client/cli_daemon_plan.cpp',
   ],
   dependencies: [
     yams_daemon_client_dep,

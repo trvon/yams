@@ -34,6 +34,7 @@ yams_cli_sources = [
   'commands/delete_command.cpp',
   'commands/list_command.cpp',
   'commands/status_command.cpp',
+  'commands/status_command_render.cpp',
   'commands/update_command.cpp',
   'commands/session_command.cpp',
   'commands/completion_command.cpp',
@@ -69,6 +70,7 @@ yams_cli_sources = [
   'commands/diff_command.cpp',
   'commands/tune_command.cpp',
   'commands/p2p_command.cpp',
+  'p2p_pair_ux.cpp',
 ]
 
 if get_option('build-mcp-server')
@@ -88,12 +90,14 @@ endif
 
 cli_deps = [
   dependency('yams_api'),
+  dependency('yams_app_services'),
   dependency('yams_diff'),
   dependency('yams_vector'),
   dependency('yams_search'),
   dependency('yams_metadata'),
   dependency('yams_detection'),
   dependency('yams_config'),
+  dependency('yams_memory_sync'),
   dependency('yams_daemon_client'),
   dependency('yams_daemon_client_embedded'),
   dependency('yams_tune_advisor'),

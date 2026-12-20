@@ -7,15 +7,21 @@
 #include <yams/daemon/ipc/ipc_protocol.h>
 #include <yams/daemon/ipc/proto/ipc_envelope.pb.h>
 #include <yams/daemon/metric_keys.h>
+#include <yams/profiling.h>
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+#include <algorithm>
+#include <array>
+#include <cctype>
 #include <chrono>
 #include <concepts>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <variant>
 #include <vector>
@@ -728,6 +734,18 @@ template <> struct ProtoBinding<ListRequest> {
         to_kv_pairs(r.metadataFilters, o->mutable_metadata_filters());
         o->set_match_all_metadata(r.matchAllMetadata);
         o->set_latest_per_name(r.latestPerName);
+        if (!r.collection.empty()) {
+            o->set_collection(yams::common::sanitizeUtf8(r.collection));
+        }
+        if (!r.ifNoneMatch.empty()) {
+            o->set_if_none_match(yams::common::sanitizeUtf8(r.ifNoneMatch));
+        }
+        if (r.waitTimeoutMs > 0) {
+            o->set_wait_timeout_ms(r.waitTimeoutMs);
+        }
+        if (r.afterSeq > 0) {
+            o->set_after_seq(r.afterSeq);
+        }
         if (!r.sessionId.empty()) {
             o->set_session_id(yams::common::sanitizeUtf8(r.sessionId));
         }
@@ -777,6 +795,10 @@ template <> struct ProtoBinding<ListRequest> {
         r.metadataFilters = from_kv_pairs(i.metadata_filters());
         r.matchAllMetadata = i.match_all_metadata();
         r.latestPerName = i.latest_per_name();
+        r.collection = i.collection();
+        r.ifNoneMatch = i.if_none_match();
+        r.waitTimeoutMs = i.wait_timeout_ms();
+        r.afterSeq = i.after_seq();
         r.sessionId = i.session_id();
         r.instanceId = i.instance_id();
         return r;
@@ -947,6 +969,17 @@ template <> struct ProtoBinding<AddDocumentRequest> {
         if (!r.expectHash.empty()) {
             o->set_expect_hash(yams::common::sanitizeUtf8(r.expectHash));
         }
+        if (r.immutable) {
+            o->set_immutable(true);
+        }
+        set_string_list(r.lockMetaKeys, o->mutable_lock_meta_keys());
+        if (r.maxActiveLeases > 0) {
+            o->set_max_active_leases(r.maxActiveLeases);
+        }
+        if (!r.leasePrefix.empty()) {
+            o->set_lease_prefix(yams::common::sanitizeUtf8(r.leasePrefix));
+        }
+        to_kv_pairs(r.leaseMetadataFilters, o->mutable_lease_metadata_filters());
         if (!r.sessionId.empty()) {
             o->set_session_id(yams::common::sanitizeUtf8(r.sessionId));
         }
@@ -976,6 +1009,11 @@ template <> struct ProtoBinding<AddDocumentRequest> {
         r.waitTimeoutSeconds = i.wait_timeout_seconds();
         r.ttlSeconds = i.ttl_seconds();
         r.expectHash = i.expect_hash();
+        r.immutable = i.immutable();
+        r.lockMetaKeys = get_string_list(i.lock_meta_keys());
+        r.maxActiveLeases = i.max_active_leases();
+        r.leasePrefix = i.lease_prefix();
+        r.leaseMetadataFilters = from_kv_pairs(i.lease_metadata_filters());
         r.sessionId = i.session_id();
         r.instanceId = i.instance_id();
         return r;
@@ -1013,6 +1051,9 @@ template <> struct ProtoBinding<GrepRequest> {
         o->set_after_context(r.afterContext);
         o->set_show_diff(r.showDiff);
         o->set_scope_path_prefix(yams::common::sanitizeUtf8(r.scopePathPrefix));
+        if (r.resultLimit) {
+            o->set_result_limit(static_cast<uint64_t>(*r.resultLimit));
+        }
         if (r.useSession && !r.sessionName.empty()) {
             o->set_session_id(yams::common::sanitizeUtf8(r.sessionName));
         }
@@ -1050,6 +1091,9 @@ template <> struct ProtoBinding<GrepRequest> {
         r.afterContext = i.after_context();
         r.showDiff = i.show_diff();
         r.scopePathPrefix = i.scope_path_prefix();
+        if (i.has_result_limit()) {
+            r.resultLimit = static_cast<size_t>(i.result_limit());
+        }
         if (!i.session_id().empty()) {
             r.useSession = true;
             r.sessionName = i.session_id();
@@ -1461,6 +1505,18 @@ template <> struct ProtoBinding<ListResponse> {
             le->set_extraction_status(e.extractionStatus);
         }
         o->set_total_count(static_cast<uint64_t>(r.totalCount));
+        if (r.changeSeq > 0) {
+            o->set_change_seq(r.changeSeq);
+        }
+        if (!r.etag.empty()) {
+            o->set_etag(yams::common::sanitizeUtf8(r.etag));
+        }
+        if (r.unchanged) {
+            o->set_unchanged(true);
+        }
+        if (r.timedOut) {
+            o->set_timed_out(true);
+        }
     }
     static ListResponse get(const Envelope& env) {
         const auto& i = env.list_response();
@@ -1468,6 +1524,10 @@ template <> struct ProtoBinding<ListResponse> {
         r.totalCount = i.total_count();
         r.queryInfo = i.query_info();
         r.listStats = from_kv_pairs(i.list_stats());
+        r.changeSeq = i.change_seq();
+        r.etag = i.etag();
+        r.unchanged = i.unchanged();
+        r.timedOut = i.timed_out();
         reserve_from_proto_size(r.items, i.items_size());
         for (const auto& le : i.items()) {
             ListEntry e{};
@@ -1498,10 +1558,94 @@ template <> struct ProtoBinding<ListResponse> {
     }
 };
 
+namespace {
+
+bool parse_bool_flag(std::string_view raw) noexcept {
+    if (raw == "1") {
+        return true;
+    }
+    if (raw.size() == 4) {
+        return (std::tolower(static_cast<unsigned char>(raw[0])) == 't' &&
+                std::tolower(static_cast<unsigned char>(raw[1])) == 'r' &&
+                std::tolower(static_cast<unsigned char>(raw[2])) == 'u' &&
+                std::tolower(static_cast<unsigned char>(raw[3])) == 'e');
+    }
+    if (raw.size() == 3) {
+        return (std::tolower(static_cast<unsigned char>(raw[0])) == 'y' &&
+                std::tolower(static_cast<unsigned char>(raw[1])) == 'e' &&
+                std::tolower(static_cast<unsigned char>(raw[2])) == 's');
+    }
+    return false;
+}
+
+template <typename MemberT> struct StatusKvField {
+    std::string_view key;
+    MemberT StatusResponse::* member;
+};
+
+constexpr std::array<StatusKvField<std::string>, 19> kStatusStringFields = {{
+    {"last_error", &StatusResponse::lastError},
+    {"data_dir", &StatusResponse::dataDir},
+    {"log_file", &StatusResponse::logFile},
+    {"metadata_db_path", &StatusResponse::metadataDbPath},
+    {"vector_db_path", &StatusResponse::vectorDbPath},
+    {"content_store_root", &StatusResponse::contentStoreRoot},
+    {"content_store_error", &StatusResponse::contentStoreError},
+    {"embedding_backend", &StatusResponse::embeddingBackend},
+    {"embedding_model", &StatusResponse::embeddingModel},
+    {"embedding_model_path", &StatusResponse::embeddingModelPath},
+    {"search_tuning_state", &StatusResponse::searchTuningState},
+    {"search_tuning_reason", &StatusResponse::searchTuningReason},
+    {"search_automatic_rebuilds_source", &StatusResponse::searchAutomaticRebuildsSource},
+    {"proxy_socket_path", &StatusResponse::proxySocketPath},
+    {status_keys::kDatabasePhase, &StatusResponse::databasePhase},
+    {status_keys::kMaintenancePhase, &StatusResponse::maintenancePhase},
+    {status_keys::kDatabaseRecoveredAt, &StatusResponse::databaseRecoveredAt},
+    {status_keys::kDatabaseRecoveredFrom, &StatusResponse::databaseRecoveredFrom},
+    {status_keys::kStorageWarning, &StatusResponse::storageWarning},
+}};
+
+constexpr std::array<StatusKvField<bool>, 4> kStatusAlwaysBoolFields = {{
+    {"embedding_available", &StatusResponse::embeddingAvailable},
+    {"vector_db_init_attempted", &StatusResponse::vectorDbInitAttempted},
+    {"vector_db_ready", &StatusResponse::vectorDbReady},
+    {"search_automatic_rebuilds_enabled", &StatusResponse::searchAutomaticRebuildsEnabled},
+}};
+
+constexpr std::array<StatusKvField<uint32_t>, 2> kStatusPosUint32Fields = {{
+    {"embedding_dim", &StatusResponse::embeddingDim},
+    {"vector_db_dim", &StatusResponse::vectorDbDim},
+}};
+
+constexpr std::array<StatusKvField<int32_t>, 2> kStatusNonZeroInt32Fields = {{
+    {"embedding_threads_intra", &StatusResponse::embeddingThreadsIntra},
+    {"embedding_threads_inter", &StatusResponse::embeddingThreadsInter},
+}};
+
+constexpr std::array<StatusKvField<uint64_t>, 2> kStatusPosUint64Fields = {{
+    {status_keys::kDatabasePhaseElapsedMs, &StatusResponse::databasePhaseElapsedMs},
+    {status_keys::kMaintenancePhaseElapsedMs, &StatusResponse::maintenancePhaseElapsedMs},
+}};
+
+constexpr std::array<StatusKvField<double>, 4> kStatusHostPressureDoubleFields = {{
+    {status_keys::kHostCpuPressurePct, &StatusResponse::hostCpuPressurePct},
+    {status_keys::kHostIoPressurePct, &StatusResponse::hostIoPressurePct},
+    {status_keys::kHostMemoryPressurePct, &StatusResponse::hostMemoryPressurePct},
+    {status_keys::kHostLoadPerCpu, &StatusResponse::hostLoadPerCpu},
+}};
+
+} // namespace
+
 template <> struct ProtoBinding<StatusResponse> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kStatusResponse;
     static void set(Envelope& env, const StatusResponse& r) {
         auto* o = env.mutable_status_response();
+        auto putCount = [o](std::string_view key, std::string value) {
+            auto* kv = o->add_request_counts();
+            kv->set_key(std::string(key));
+            kv->set_value(std::move(value));
+        };
+
         // Preserve textual summary for legacy clients
         o->set_state(r.overallStatus.empty() ? (r.running ? "ready" : "stopped") : r.overallStatus);
         // Populate extended runtime fields (proto v2+)
@@ -1515,217 +1659,65 @@ template <> struct ProtoBinding<StatusResponse> {
         o->set_version(r.version);
         // v3 additions: readiness/progress/overall/request_counts
         o->set_overall_status(r.overallStatus);
-        // lifecycle_state preferred by clients; mirror overallStatus if not provided
-        // (no dedicated proto field available yet)
-        // Encode last_error via request_counts with a reserved key for now
-        // request_counts
-        for (const auto& [k, v] : r.requestCounts) {
-            auto* kv = o->add_request_counts();
-            kv->set_key(k);
-            kv->set_value(std::to_string(static_cast<uint64_t>(v)));
-        }
-        if (!r.lastError.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("last_error");
-            kv->set_value(r.lastError);
-        }
-        if (!r.dataDir.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("data_dir");
-            kv->set_value(r.dataDir);
-        }
-        if (!r.logFile.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("log_file");
-            kv->set_value(r.logFile);
-        }
-        if (!r.metadataDbPath.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("metadata_db_path");
-            kv->set_value(r.metadataDbPath);
-        }
-        if (!r.vectorDbPath.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("vector_db_path");
-            kv->set_value(r.vectorDbPath);
-        }
-        // Encode content store diagnostics in request_counts under reserved keys
-        if (!r.contentStoreRoot.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("content_store_root");
-            kv->set_value(r.contentStoreRoot);
-        }
-        if (!r.contentStoreError.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("content_store_error");
-            kv->set_value(r.contentStoreError);
-        }
-        // Embedding runtime diagnostics (best-effort)
-        {
-            auto* kv = o->add_request_counts();
-            kv->set_key("embedding_available");
-            kv->set_value(r.embeddingAvailable ? "1" : "0");
-        }
-        if (!r.embeddingBackend.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("embedding_backend");
-            kv->set_value(r.embeddingBackend);
-        }
-        if (!r.embeddingModel.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("embedding_model");
-            kv->set_value(r.embeddingModel);
-        }
-        if (!r.embeddingModelPath.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("embedding_model_path");
-            kv->set_value(r.embeddingModelPath);
-        }
-        if (r.embeddingDim > 0) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("embedding_dim");
-            kv->set_value(std::to_string(r.embeddingDim));
-        }
-        if (r.embeddingThreadsIntra != 0) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("embedding_threads_intra");
-            kv->set_value(std::to_string(r.embeddingThreadsIntra));
-        }
-        if (r.embeddingThreadsInter != 0) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("embedding_threads_inter");
-            kv->set_value(std::to_string(r.embeddingThreadsInter));
-        }
-        // Vector DB diagnostics (best-effort)
-        {
-            auto* kv = o->add_request_counts();
-            kv->set_key("vector_db_init_attempted");
-            kv->set_value(r.vectorDbInitAttempted ? "1" : "0");
-        }
-        {
-            auto* kv = o->add_request_counts();
-            kv->set_key("vector_db_ready");
-            kv->set_value(r.vectorDbReady ? "1" : "0");
-        }
-        if (r.vectorDbDim > 0) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("vector_db_dim");
-            kv->set_value(std::to_string(r.vectorDbDim));
-        }
-        if (!r.searchTuningState.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("search_tuning_state");
-            kv->set_value(r.searchTuningState);
-        }
-        if (!r.searchTuningReason.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("search_tuning_reason");
-            kv->set_value(r.searchTuningReason);
-        }
-        for (const auto& [key, value] : r.searchTuningParams) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("search_tuning_param:" + key);
-            kv->set_value(std::to_string(value));
-        }
-        {
-            auto* kv = o->add_request_counts();
-            kv->set_key("search_automatic_rebuilds_enabled");
-            kv->set_value(r.searchAutomaticRebuildsEnabled ? "1" : "0");
-        }
-        if (!r.searchAutomaticRebuildsSource.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("search_automatic_rebuilds_source");
-            kv->set_value(r.searchAutomaticRebuildsSource);
-        }
-        for (const auto& [key, value] : r.runtimeTuning) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("runtime_tuning:" + key);
-            kv->set_value(value);
-        }
 
-        // Proxy socket observability (serialized via request_counts until proto gains fields)
-        if (!r.proxySocketPath.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key("proxy_socket_path");
-            kv->set_value(r.proxySocketPath);
+        for (const auto& [k, v] : r.requestCounts) {
+            putCount(k, std::to_string(static_cast<uint64_t>(v)));
         }
-        {
-            auto* kv = o->add_request_counts();
-            kv->set_key("proxy_active_connections");
-            kv->set_value(std::to_string(static_cast<uint64_t>(r.proxyActiveConnections)));
-        }
-        // Database init phase + recovery + storage warning (serialized via
-        // request_counts piggybacking — same convention used for other strings).
-        if (!r.databasePhase.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key(std::string(status_keys::kDatabasePhase));
-            kv->set_value(r.databasePhase);
-        }
-        if (r.databasePhaseElapsedMs > 0) {
-            auto* kv = o->add_request_counts();
-            kv->set_key(std::string(status_keys::kDatabasePhaseElapsedMs));
-            kv->set_value(std::to_string(r.databasePhaseElapsedMs));
-        }
-        if (!r.maintenancePhase.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key(std::string(status_keys::kMaintenancePhase));
-            kv->set_value(r.maintenancePhase);
-        }
-        if (r.maintenancePhaseElapsedMs > 0) {
-            auto* kv = o->add_request_counts();
-            kv->set_key(std::string(status_keys::kMaintenancePhaseElapsedMs));
-            kv->set_value(std::to_string(r.maintenancePhaseElapsedMs));
-        }
-        if (!r.databaseRecoveredAt.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key(std::string(status_keys::kDatabaseRecoveredAt));
-            kv->set_value(r.databaseRecoveredAt);
-        }
-        if (!r.databaseRecoveredFrom.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key(std::string(status_keys::kDatabaseRecoveredFrom));
-            kv->set_value(r.databaseRecoveredFrom);
-        }
-        if (!r.storageWarning.empty()) {
-            auto* kv = o->add_request_counts();
-            kv->set_key(std::string(status_keys::kStorageWarning));
-            kv->set_value(r.storageWarning);
-        }
-        if (r.supportsPathUnlink) {
-            auto* kv = o->add_request_counts();
-            kv->set_key(std::string(status_keys::kSupportsPathUnlink));
-            kv->set_value("1");
-        }
-        if (!r.hostPressureSource.empty()) {
-            const auto put = [&](std::string_view key, std::string value) {
-                auto* kv = o->add_request_counts();
-                kv->set_key(std::string(key));
-                kv->set_value(std::move(value));
-            };
-            put(status_keys::kHostPressureSource, r.hostPressureSource);
-            put(status_keys::kHostPressureElevated, r.hostPressureElevated ? "1" : "0");
-            put(status_keys::kHostCpuPressurePct, std::to_string(r.hostCpuPressurePct));
-            put(status_keys::kHostIoPressurePct, std::to_string(r.hostIoPressurePct));
-            put(status_keys::kHostMemoryPressurePct, std::to_string(r.hostMemoryPressurePct));
-            put(status_keys::kHostLoadPerCpu, std::to_string(r.hostLoadPerCpu));
-            if (!r.deferredBackgroundWork.empty()) {
-                put(status_keys::kDeferredBackgroundWork, r.deferredBackgroundWork);
+        for (const auto& f : kStatusStringFields) {
+            if (!(r.*(f.member)).empty()) {
+                putCount(f.key, r.*(f.member));
             }
         }
-        // readiness: bool->string
+        for (const auto& f : kStatusAlwaysBoolFields) {
+            putCount(f.key, (r.*(f.member)) ? "1" : "0");
+        }
+        for (const auto& f : kStatusPosUint32Fields) {
+            if (r.*(f.member) > 0) {
+                putCount(f.key, std::to_string(r.*(f.member)));
+            }
+        }
+        for (const auto& f : kStatusNonZeroInt32Fields) {
+            if (r.*(f.member) != 0) {
+                putCount(f.key, std::to_string(r.*(f.member)));
+            }
+        }
+        for (const auto& f : kStatusPosUint64Fields) {
+            if (r.*(f.member) > 0) {
+                putCount(f.key, std::to_string(r.*(f.member)));
+            }
+        }
+        putCount("proxy_active_connections",
+                 std::to_string(static_cast<uint64_t>(r.proxyActiveConnections)));
+        for (const auto& [key, value] : r.searchTuningParams) {
+            putCount("search_tuning_param:" + key, std::to_string(value));
+        }
+        for (const auto& [key, value] : r.runtimeTuning) {
+            putCount("runtime_tuning:" + key, value);
+        }
+        if (r.supportsPathUnlink) {
+            putCount(status_keys::kSupportsPathUnlink, "1");
+        }
+        if (!r.hostPressureSource.empty()) {
+            putCount(status_keys::kHostPressureSource, r.hostPressureSource);
+            putCount(status_keys::kHostPressureElevated, r.hostPressureElevated ? "1" : "0");
+            for (const auto& f : kStatusHostPressureDoubleFields) {
+                putCount(f.key, std::to_string(r.*(f.member)));
+            }
+            if (!r.deferredBackgroundWork.empty()) {
+                putCount(status_keys::kDeferredBackgroundWork, r.deferredBackgroundWork);
+            }
+        }
+
         for (const auto& [k, v] : r.readinessStates) {
             auto* kv = o->add_readiness();
             kv->set_key(k);
             kv->set_value(v ? "true" : "false");
         }
-        // progress
         for (const auto& [k, v] : r.initProgress) {
             auto* kv = o->add_progress();
             kv->set_key(k);
             kv->set_value(std::to_string(static_cast<uint32_t>(v)));
         }
-
-        // providers (typed)
         for (const auto& p : r.providers) {
             auto* po = o->add_providers();
             po->set_name(p.name);
@@ -1741,21 +1733,18 @@ template <> struct ProtoBinding<StatusResponse> {
                 po->add_capabilities(cap);
             }
         }
-        // skipped plugins
         for (const auto& s : r.skippedPlugins) {
             auto* sp = o->add_skipped();
             sp->set_path(s.path);
             sp->set_reason(s.reason);
         }
-        // PBI-040, task 040-1: PostIngestQueue depth
         o->set_post_ingest_queue_depth(r.postIngestQueueDepth);
     }
+
     static StatusResponse get(const Envelope& env) {
         StatusResponse r{};
         const auto& i = env.status_response();
-        // Preserve textual summary for back-compat
         r.overallStatus = i.state();
-        // Hydrate extended fields when present
         r.running = i.running();
         r.ready = i.ready();
         r.uptimeSeconds = i.uptime_seconds();
@@ -1764,242 +1753,122 @@ template <> struct ProtoBinding<StatusResponse> {
         r.memoryUsageMb = i.memory_mb();
         r.cpuUsagePercent = i.cpu_pct();
         r.version = i.version();
-        // v3 additions
         if (!i.overall_status().empty()) {
             r.overallStatus = i.overall_status();
         }
-        r.lifecycleState = r.overallStatus; // prefer explicit field for clients
-        // request_counts
-        for (const auto& kv : i.request_counts()) {
-            if (kv.key() == "last_error") {
-                r.lastError = kv.value();
-                continue;
+        r.lifecycleState = r.overallStatus;
+
+        auto applyReservedKv = [&](std::string_view key, const std::string& val) -> bool {
+            for (const auto& f : kStatusStringFields) {
+                if (key == f.key) {
+                    r.*(f.member) = val;
+                    return true;
+                }
             }
-            if (kv.key() == "data_dir") {
-                r.dataDir = kv.value();
-                continue;
+            for (const auto& f : kStatusAlwaysBoolFields) {
+                if (key == f.key) {
+                    r.*(f.member) = parse_bool_flag(val);
+                    return true;
+                }
             }
-            if (kv.key() == "log_file") {
-                r.logFile = kv.value();
-                continue;
+            for (const auto& f : kStatusPosUint32Fields) {
+                if (key == f.key) {
+                    try {
+                        r.*(f.member) = static_cast<uint32_t>(std::stoul(val));
+                    } catch (...) { // NOLINT(bugprone-empty-catch)
+                    }
+                    return true;
+                }
             }
-            if (kv.key() == "metadata_db_path") {
-                r.metadataDbPath = kv.value();
-                continue;
+            for (const auto& f : kStatusNonZeroInt32Fields) {
+                if (key == f.key) {
+                    try {
+                        r.*(f.member) = static_cast<int32_t>(std::stol(val));
+                    } catch (...) { // NOLINT(bugprone-empty-catch)
+                    }
+                    return true;
+                }
             }
-            if (kv.key() == "vector_db_path") {
-                r.vectorDbPath = kv.value();
-                continue;
+            for (const auto& f : kStatusPosUint64Fields) {
+                if (key == f.key) {
+                    try {
+                        r.*(f.member) = std::stoull(val);
+                    } catch (...) {
+                        r.*(f.member) = 0;
+                    }
+                    return true;
+                }
             }
-            if (kv.key() == "proxy_socket_path") {
-                r.proxySocketPath = kv.value();
-                continue;
+            for (const auto& f : kStatusHostPressureDoubleFields) {
+                if (key == f.key) {
+                    try {
+                        r.*(f.member) = std::stod(val);
+                    } catch (...) {
+                        r.*(f.member) = -1.0;
+                    }
+                    return true;
+                }
             }
-            if (kv.key() == "proxy_active_connections") {
+            if (key == "proxy_active_connections") {
                 try {
-                    r.proxyActiveConnections = static_cast<size_t>(std::stoull(kv.value()));
+                    r.proxyActiveConnections = static_cast<size_t>(std::stoull(val));
                 } catch (...) {
                     r.proxyActiveConnections = 0;
                 }
-                continue;
+                return true;
             }
-            if (kv.key() == status_keys::kDatabasePhase) {
-                r.databasePhase = kv.value();
-                continue;
+            if (key == status_keys::kHostPressureSource) {
+                r.hostPressureSource = val;
+                return true;
             }
-            if (kv.key() == status_keys::kDatabasePhaseElapsedMs) {
+            if (key == status_keys::kHostPressureElevated) {
+                r.hostPressureElevated = (val == "1");
+                return true;
+            }
+            if (key == status_keys::kSupportsPathUnlink) {
+                r.supportsPathUnlink = (val == "1");
+                return true;
+            }
+            if (key == status_keys::kDeferredBackgroundWork) {
+                r.deferredBackgroundWork = val;
+                return true;
+            }
+            constexpr std::string_view kRuntimeTuningPrefix = "runtime_tuning:";
+            if (key.starts_with(kRuntimeTuningPrefix)) {
+                r.runtimeTuning[std::string(key.substr(kRuntimeTuningPrefix.size()))] = val;
+                return true;
+            }
+            constexpr std::string_view kSearchTuningPrefix = "search_tuning_param:";
+            if (key.starts_with(kSearchTuningPrefix)) {
                 try {
-                    r.databasePhaseElapsedMs = std::stoull(kv.value());
-                } catch (...) {
-                    r.databasePhaseElapsedMs = 0;
-                }
-                continue;
-            }
-            if (kv.key() == status_keys::kMaintenancePhase) {
-                r.maintenancePhase = kv.value();
-                continue;
-            }
-            if (kv.key() == status_keys::kMaintenancePhaseElapsedMs) {
-                try {
-                    r.maintenancePhaseElapsedMs = std::stoull(kv.value());
-                } catch (...) {
-                    r.maintenancePhaseElapsedMs = 0;
-                }
-                continue;
-            }
-            if (kv.key() == status_keys::kDatabaseRecoveredAt) {
-                r.databaseRecoveredAt = kv.value();
-                continue;
-            }
-            if (kv.key() == status_keys::kDatabaseRecoveredFrom) {
-                r.databaseRecoveredFrom = kv.value();
-                continue;
-            }
-            if (kv.key() == status_keys::kStorageWarning) {
-                r.storageWarning = kv.value();
-                continue;
-            }
-            if (kv.key() == status_keys::kHostPressureSource) {
-                r.hostPressureSource = kv.value();
-                continue;
-            }
-            if (kv.key() == status_keys::kHostPressureElevated) {
-                r.hostPressureElevated = kv.value() == "1";
-                continue;
-            }
-            if (kv.key() == status_keys::kSupportsPathUnlink) {
-                r.supportsPathUnlink = kv.value() == "1";
-                continue;
-            }
-            if (kv.key() == status_keys::kDeferredBackgroundWork) {
-                r.deferredBackgroundWork = kv.value();
-                continue;
-            }
-            const auto hostNumber = [&r](const std::string& key) -> double* {
-                if (key == status_keys::kHostCpuPressurePct)
-                    return &r.hostCpuPressurePct;
-                if (key == status_keys::kHostIoPressurePct)
-                    return &r.hostIoPressurePct;
-                if (key == status_keys::kHostMemoryPressurePct)
-                    return &r.hostMemoryPressurePct;
-                if (key == status_keys::kHostLoadPerCpu)
-                    return &r.hostLoadPerCpu;
-                return nullptr;
-            };
-            if (double* field = hostNumber(kv.key())) {
-                try {
-                    *field = std::stod(kv.value());
-                } catch (...) {
-                    *field = -1.0;
-                }
-                continue;
-            }
-            if (kv.key() == "content_store_root") {
-                r.contentStoreRoot = kv.value();
-                continue;
-            }
-            if (kv.key() == "content_store_error") {
-                r.contentStoreError = kv.value();
-                continue;
-            }
-            if (kv.key() == "embedding_available") {
-                std::string v = kv.value();
-                for (auto& c : v)
-                    c = static_cast<char>(std::tolower(c));
-                r.embeddingAvailable = (v == "1" || v == "true" || v == "yes");
-                continue;
-            }
-            if (kv.key() == "embedding_backend") {
-                r.embeddingBackend = kv.value();
-                continue;
-            }
-            if (kv.key() == "embedding_model") {
-                r.embeddingModel = kv.value();
-                continue;
-            }
-            if (kv.key() == "embedding_model_path") {
-                r.embeddingModelPath = kv.value();
-                continue;
-            }
-            if (kv.key() == "embedding_dim") {
-                try {
-                    r.embeddingDim = static_cast<uint32_t>(std::stoul(kv.value()));
+                    r.searchTuningParams[std::string(key.substr(kSearchTuningPrefix.size()))] =
+                        std::stod(val);
                 } catch (...) { // NOLINT(bugprone-empty-catch)
                 }
-                continue;
+                return true;
             }
-            if (kv.key() == "embedding_threads_intra") {
-                try {
-                    r.embeddingThreadsIntra = static_cast<int32_t>(std::stol(kv.value()));
-                } catch (...) { // NOLINT(bugprone-empty-catch)
-                }
-                continue;
-            }
-            if (kv.key() == "embedding_threads_inter") {
-                try {
-                    r.embeddingThreadsInter = static_cast<int32_t>(std::stol(kv.value()));
-                } catch (...) { // NOLINT(bugprone-empty-catch)
-                }
-                continue;
-            }
-            if (kv.key() == "vector_db_init_attempted") {
-                std::string v = kv.value();
-                for (auto& c : v)
-                    c = static_cast<char>(std::tolower(c));
-                r.vectorDbInitAttempted = (v == "1" || v == "true" || v == "yes");
-                continue;
-            }
-            if (kv.key() == "vector_db_ready") {
-                std::string v = kv.value();
-                for (auto& c : v)
-                    c = static_cast<char>(std::tolower(c));
-                r.vectorDbReady = (v == "1" || v == "true" || v == "yes");
-                continue;
-            }
-            if (kv.key() == "vector_db_dim") {
-                try {
-                    r.vectorDbDim = static_cast<uint32_t>(std::stoul(kv.value()));
-                } catch (...) { // NOLINT(bugprone-empty-catch)
-                }
-                continue;
-            }
-            if (kv.key() == "search_automatic_rebuilds_enabled") {
-                r.searchAutomaticRebuildsEnabled =
-                    kv.value() == "1" || kv.value() == "true" || kv.value() == "yes";
-                continue;
-            }
-            if (kv.key() == "search_automatic_rebuilds_source") {
-                r.searchAutomaticRebuildsSource = kv.value();
-                continue;
-            }
-            if (kv.key().rfind("runtime_tuning:", 0) == 0) {
-                r.runtimeTuning[kv.key().substr(std::strlen("runtime_tuning:"))] = kv.value();
-                continue;
-            }
-            if (kv.key() == "search_tuning_state") {
-                r.searchTuningState = kv.value();
-                continue;
-            }
-            if (kv.key() == "search_tuning_reason") {
-                r.searchTuningReason = kv.value();
-                continue;
-            }
-            if (kv.key().rfind("search_tuning_param:", 0) == 0) {
-                try {
-                    r.searchTuningParams[kv.key().substr(std::strlen("search_tuning_param:"))] =
-                        std::stod(kv.value());
-                } catch (...) { // NOLINT(bugprone-empty-catch)
-                }
+            return false;
+        };
+
+        for (const auto& kv : i.request_counts()) {
+            if (applyReservedKv(kv.key(), kv.value())) {
                 continue;
             }
             try {
-                uint64_t n = static_cast<uint64_t>(std::stoull(kv.value()));
-                r.requestCounts[kv.key()] = n;
+                r.requestCounts[kv.key()] = static_cast<uint64_t>(std::stoull(kv.value()));
             } catch (...) { // NOLINT(bugprone-empty-catch)
-                // ignore parse errors for numeric map
             }
         }
-        // readiness
         for (const auto& kv : i.readiness()) {
-            std::string v = kv.value();
-            for (auto& c : v)
-                c = static_cast<char>(std::tolower(c));
-            bool b = (v == "1" || v == "true" || v == "yes");
-            r.readinessStates[kv.key()] = b;
+            r.readinessStates[kv.key()] = parse_bool_flag(kv.value());
         }
-        // progress
         for (const auto& kv : i.progress()) {
             try {
-                uint64_t n = static_cast<uint64_t>(std::stoull(kv.value()));
-                if (n > 100)
-                    n = 100;
+                const uint64_t n = std::min<uint64_t>(100, std::stoull(kv.value()));
                 r.initProgress[kv.key()] = static_cast<uint8_t>(n);
             } catch (...) { // NOLINT(bugprone-empty-catch)
-                // ignore parse errors
             }
         }
-
-        // providers (typed)
         for (const auto& po : i.providers()) {
             StatusResponse::ProviderInfo p;
             p.name = po.name();
@@ -2008,23 +1877,14 @@ template <> struct ProtoBinding<StatusResponse> {
             p.error = po.error();
             p.modelsLoaded = po.models_loaded();
             p.isProvider = po.is_provider();
-            for (const auto& iface : po.interfaces()) {
-                p.interfaces.push_back(iface);
-            }
-            for (const auto& cap : po.capabilities()) {
-                p.capabilities.push_back(cap);
-            }
+            p.interfaces.assign(po.interfaces().begin(), po.interfaces().end());
+            p.capabilities.assign(po.capabilities().begin(), po.capabilities().end());
             r.providers.push_back(std::move(p));
         }
         for (const auto& sp : i.skipped()) {
-            StatusResponse::PluginSkipInfo s;
-            s.path = sp.path();
-            s.reason = sp.reason();
-            r.skippedPlugins.push_back(std::move(s));
+            r.skippedPlugins.push_back(StatusResponse::PluginSkipInfo{sp.path(), sp.reason()});
         }
-        // PBI-040, task 040-1: PostIngestQueue depth
         r.postIngestQueueDepth = i.post_ingest_queue_depth();
-        // If older daemon (proto v1) set only state, derive minimal booleans
         if (r.version.empty() && r.uptimeSeconds == 0 && r.memoryUsageMb == 0 &&
             r.cpuUsagePercent == 0) {
             r.running = (r.overallStatus != "stopped");
@@ -2957,6 +2817,165 @@ template <> struct ProtoBinding<KgRemoveResponse> {
     }
 };
 
+template <> struct ProtoBinding<GraphLinkRequest> {
+    static constexpr Envelope::PayloadCase case_v = Envelope::kGraphLinkRequest;
+    static void set(Envelope& env, const GraphLinkRequest& r) {
+        auto* o = env.mutable_graph_link_request();
+        o->set_src(yams::common::sanitizeUtf8(r.src));
+        o->set_dst(yams::common::sanitizeUtf8(r.dst));
+        o->set_relation(yams::common::sanitizeUtf8(r.relation));
+        o->set_weight(r.weight);
+        o->set_ns(yams::common::sanitizeUtf8(r.ns));
+        o->set_note(yams::common::sanitizeUtf8(r.note));
+        o->mutable_properties()->Reserve(static_cast<int>(r.properties.size()));
+        for (const auto& [key, value] : r.properties) {
+            auto* kv = o->add_properties();
+            kv->set_key(yams::common::sanitizeUtf8(key));
+            kv->set_value(yams::common::sanitizeUtf8(value));
+        }
+        o->set_cwd(yams::common::sanitizeUtf8(r.cwd));
+    }
+    static GraphLinkRequest get(const Envelope& env) {
+        const auto& i = env.graph_link_request();
+        GraphLinkRequest r{};
+        r.src = i.src();
+        r.dst = i.dst();
+        r.relation = i.relation();
+        r.weight = i.has_weight() ? i.weight() : 1.0f;
+        r.ns = i.ns();
+        r.note = i.note();
+        reserve_from_proto_size(r.properties, i.properties_size());
+        for (const auto& kv : i.properties()) {
+            r.properties.emplace_back(kv.key(), kv.value());
+        }
+        r.cwd = i.cwd();
+        return r;
+    }
+};
+
+template <> struct ProtoBinding<GraphLinkResponse> {
+    static constexpr Envelope::PayloadCase case_v = Envelope::kGraphLinkResponse;
+    static void set(Envelope& env, const GraphLinkResponse& r) {
+        auto* o = env.mutable_graph_link_response();
+        o->set_src_node_key(yams::common::sanitizeUtf8(r.srcNodeKey));
+        o->set_dst_node_key(yams::common::sanitizeUtf8(r.dstNodeKey));
+        o->set_relation(yams::common::sanitizeUtf8(r.relation));
+        o->set_weight(r.weight);
+        o->set_ns(yams::common::sanitizeUtf8(r.ns));
+        o->set_success(r.success);
+        o->set_inserted(r.inserted);
+        o->set_updated(r.updated);
+        o->set_skipped(r.skipped);
+        o->set_nodes_inserted(r.nodesInserted);
+        o->set_nodes_updated(r.nodesUpdated);
+        o->set_nodes_skipped(r.nodesSkipped);
+        for (const auto& c : r.nsConflicts) {
+            auto* wire = o->add_ns_conflicts();
+            wire->set_kind(yams::common::sanitizeUtf8(c.kind));
+            wire->set_node_key(yams::common::sanitizeUtf8(c.nodeKey));
+            wire->set_src_node_key(yams::common::sanitizeUtf8(c.srcNodeKey));
+            wire->set_dst_node_key(yams::common::sanitizeUtf8(c.dstNodeKey));
+            wire->set_relation(yams::common::sanitizeUtf8(c.relation));
+            wire->set_existing_ns(yams::common::sanitizeUtf8(c.existingNs));
+            wire->set_requested_ns(yams::common::sanitizeUtf8(c.requestedNs));
+            wire->set_reason(yams::common::sanitizeUtf8(c.reason));
+        }
+        for (const auto& edge : r.unresolvedEdges) {
+            auto* wire = o->add_unresolved_edges();
+            wire->set_src_node_key(yams::common::sanitizeUtf8(edge.srcNodeKey));
+            wire->set_dst_node_key(yams::common::sanitizeUtf8(edge.dstNodeKey));
+            wire->set_relation(yams::common::sanitizeUtf8(edge.relation));
+            wire->set_src_missing(edge.srcMissing);
+            wire->set_dst_missing(edge.dstMissing);
+        }
+        o->set_properties_json(yams::common::sanitizeUtf8(r.propertiesJson));
+    }
+    static GraphLinkResponse get(const Envelope& env) {
+        const auto& i = env.graph_link_response();
+        GraphLinkResponse r{};
+        r.srcNodeKey = i.src_node_key();
+        r.dstNodeKey = i.dst_node_key();
+        r.relation = i.relation();
+        r.weight = i.weight();
+        r.ns = i.ns();
+        r.success = i.success();
+        r.inserted = i.inserted();
+        r.updated = i.updated();
+        r.skipped = i.skipped();
+        r.nodesInserted = i.nodes_inserted();
+        r.nodesUpdated = i.nodes_updated();
+        r.nodesSkipped = i.nodes_skipped();
+        reserve_from_proto_size(r.nsConflicts, i.ns_conflicts_size());
+        for (const auto& c : i.ns_conflicts()) {
+            r.nsConflicts.push_back(
+                KgIngestNsConflict{c.kind(), c.node_key(), c.src_node_key(), c.dst_node_key(),
+                                   c.relation(), c.existing_ns(), c.requested_ns(), c.reason()});
+        }
+        reserve_from_proto_size(r.unresolvedEdges, i.unresolved_edges_size());
+        for (const auto& edge : i.unresolved_edges()) {
+            r.unresolvedEdges.push_back(
+                KgIngestUnresolvedEdge{edge.src_node_key(), edge.dst_node_key(), edge.relation(),
+                                       edge.src_missing(), edge.dst_missing()});
+        }
+        r.propertiesJson = i.properties_json();
+        return r;
+    }
+};
+
+template <> struct ProtoBinding<GraphUnlinkRequest> {
+    static constexpr Envelope::PayloadCase case_v = Envelope::kGraphUnlinkRequest;
+    static void set(Envelope& env, const GraphUnlinkRequest& r) {
+        auto* o = env.mutable_graph_unlink_request();
+        o->set_src(yams::common::sanitizeUtf8(r.src));
+        o->set_dst(yams::common::sanitizeUtf8(r.dst));
+        o->set_relation(yams::common::sanitizeUtf8(r.relation));
+        o->set_ns(yams::common::sanitizeUtf8(r.ns));
+        o->set_dry_run(r.dryRun);
+        o->set_cwd(yams::common::sanitizeUtf8(r.cwd));
+    }
+    static GraphUnlinkRequest get(const Envelope& env) {
+        const auto& i = env.graph_unlink_request();
+        GraphUnlinkRequest r{};
+        r.src = i.src();
+        r.dst = i.dst();
+        r.relation = i.relation();
+        r.ns = i.ns();
+        r.dryRun = i.dry_run();
+        r.cwd = i.cwd();
+        return r;
+    }
+};
+
+template <> struct ProtoBinding<GraphUnlinkResponse> {
+    static constexpr Envelope::PayloadCase case_v = Envelope::kGraphUnlinkResponse;
+    static void set(Envelope& env, const GraphUnlinkResponse& r) {
+        auto* o = env.mutable_graph_unlink_response();
+        o->set_src_node_key(yams::common::sanitizeUtf8(r.srcNodeKey));
+        o->set_dst_node_key(yams::common::sanitizeUtf8(r.dstNodeKey));
+        o->set_relation(yams::common::sanitizeUtf8(r.relation));
+        o->set_ns(yams::common::sanitizeUtf8(r.ns));
+        o->set_matched(r.matched);
+        o->set_removed(r.removed);
+        o->set_refused(r.refused);
+        o->set_refuse_reason(yams::common::sanitizeUtf8(r.refuseReason));
+        o->set_dry_run(r.dryRun);
+    }
+    static GraphUnlinkResponse get(const Envelope& env) {
+        const auto& i = env.graph_unlink_response();
+        GraphUnlinkResponse r{};
+        r.srcNodeKey = i.src_node_key();
+        r.dstNodeKey = i.dst_node_key();
+        r.relation = i.relation();
+        r.ns = i.ns();
+        r.matched = i.matched();
+        r.removed = i.removed();
+        r.refused = i.refused();
+        r.refuseReason = i.refuse_reason();
+        r.dryRun = i.dry_run();
+        return r;
+    }
+};
+
 template <> struct ProtoBinding<GraphValidateRequest> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kGraphValidateRequest;
     static void set(Envelope& env, const GraphValidateRequest& /*r*/) {
@@ -3050,33 +3069,39 @@ template <> struct ProtoBinding<GraphQueryRequest> {
     }
 };
 
+static void setGraphNodeMsg(pb::GraphNode* n, const GraphNode& node) {
+    n->set_node_id(node.nodeId);
+    n->set_node_key(node.nodeKey);
+    n->set_label(node.label);
+    n->set_type(node.type);
+    n->set_document_hash(node.documentHash);
+    n->set_document_path(node.documentPath);
+    n->set_snapshot_id(node.snapshotId);
+    n->set_distance(node.distance);
+    n->set_properties(node.properties);
+}
+
+static GraphNode getGraphNodeMsg(const pb::GraphNode& node) {
+    GraphNode n{};
+    n.nodeId = node.node_id();
+    n.nodeKey = node.node_key();
+    n.label = node.label();
+    n.type = node.type();
+    n.documentHash = node.document_hash();
+    n.documentPath = node.document_path();
+    n.snapshotId = node.snapshot_id();
+    n.distance = node.distance();
+    n.properties = node.properties();
+    return n;
+}
+
 template <> struct ProtoBinding<GraphQueryResponse> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kGraphQueryResponse;
     static void set(Envelope& env, const GraphQueryResponse& r) {
         auto* o = env.mutable_graph_query_response();
-        // Set origin node
-        auto* origin = o->mutable_origin_node();
-        origin->set_node_id(r.originNode.nodeId);
-        origin->set_node_key(r.originNode.nodeKey);
-        origin->set_label(r.originNode.label);
-        origin->set_type(r.originNode.type);
-        origin->set_document_hash(r.originNode.documentHash);
-        origin->set_document_path(r.originNode.documentPath);
-        origin->set_snapshot_id(r.originNode.snapshotId);
-        origin->set_distance(r.originNode.distance);
-        origin->set_properties(r.originNode.properties);
-        // Set connected nodes
+        setGraphNodeMsg(o->mutable_origin_node(), r.originNode);
         for (const auto& node : r.connectedNodes) {
-            auto* n = o->add_connected_nodes();
-            n->set_node_id(node.nodeId);
-            n->set_node_key(node.nodeKey);
-            n->set_label(node.label);
-            n->set_type(node.type);
-            n->set_document_hash(node.documentHash);
-            n->set_document_path(node.documentPath);
-            n->set_snapshot_id(node.snapshotId);
-            n->set_distance(node.distance);
-            n->set_properties(node.properties);
+            setGraphNodeMsg(o->add_connected_nodes(), node);
         }
         for (const auto& edge : r.edges) {
             auto* e = o->add_edges();
@@ -3094,13 +3119,11 @@ template <> struct ProtoBinding<GraphQueryResponse> {
         o->set_query_time_ms(r.queryTimeMs);
         o->set_kg_available(r.kgAvailable);
         o->set_warning(r.warning);
-        // yams-66h: Node type counts
         for (const auto& [type, count] : r.nodeTypeCounts) {
             auto* tc = o->add_node_type_counts();
             tc->set_type(type);
             tc->set_count(count);
         }
-        // yams-kt5t: Relation type counts
         for (const auto& [relation, count] : r.relationTypeCounts) {
             auto* rc = o->add_relation_type_counts();
             rc->set_relation(relation);
@@ -3110,31 +3133,10 @@ template <> struct ProtoBinding<GraphQueryResponse> {
     static GraphQueryResponse get(const Envelope& env) {
         const auto& i = env.graph_query_response();
         GraphQueryResponse r{};
-        // Get origin node
-        const auto& origin = i.origin_node();
-        r.originNode.nodeId = origin.node_id();
-        r.originNode.nodeKey = origin.node_key();
-        r.originNode.label = origin.label();
-        r.originNode.type = origin.type();
-        r.originNode.documentHash = origin.document_hash();
-        r.originNode.documentPath = origin.document_path();
-        r.originNode.snapshotId = origin.snapshot_id();
-        r.originNode.distance = origin.distance();
-        r.originNode.properties = origin.properties();
-        // Get connected nodes
+        r.originNode = getGraphNodeMsg(i.origin_node());
         reserve_from_proto_size(r.connectedNodes, i.connected_nodes_size());
         for (const auto& node : i.connected_nodes()) {
-            GraphNode n{};
-            n.nodeId = node.node_id();
-            n.nodeKey = node.node_key();
-            n.label = node.label();
-            n.type = node.type();
-            n.documentHash = node.document_hash();
-            n.documentPath = node.document_path();
-            n.snapshotId = node.snapshot_id();
-            n.distance = node.distance();
-            n.properties = node.properties();
-            r.connectedNodes.push_back(std::move(n));
+            r.connectedNodes.push_back(getGraphNodeMsg(node));
         }
         reserve_from_proto_size(r.edges, i.edges_size());
         for (const auto& edge : i.edges()) {
@@ -3154,12 +3156,10 @@ template <> struct ProtoBinding<GraphQueryResponse> {
         r.queryTimeMs = i.query_time_ms();
         r.kgAvailable = i.kg_available();
         r.warning = i.warning();
-        // yams-66h: Node type counts
         reserve_from_proto_size(r.nodeTypeCounts, i.node_type_counts_size());
         for (const auto& tc : i.node_type_counts()) {
             r.nodeTypeCounts.emplace_back(tc.type(), tc.count());
         }
-        // yams-kt5t: Relation type counts
         reserve_from_proto_size(r.relationTypeCounts, i.relation_type_counts_size());
         for (const auto& rc : i.relation_type_counts()) {
             r.relationTypeCounts.emplace_back(rc.relation(), rc.count());
@@ -3198,142 +3198,6 @@ template <> struct ProtoBinding<GraphExploreRequest> {
         r.includeCode = i.include_code();
         r.includeTests = i.include_tests();
         r.scopePathPrefix = i.scope_path_prefix();
-        return r;
-    }
-};
-
-template <> struct ProtoBinding<GraphExploreResponse> {
-    static constexpr Envelope::PayloadCase case_v = Envelope::kGraphExploreResponse;
-
-    static void setSymbol(pb::GraphExploreSymbol* o, const GraphExploreSymbol& r) {
-        o->set_node_key(r.nodeKey);
-        o->set_label(r.label);
-        o->set_qualified_name(r.qualifiedName);
-        o->set_kind(r.kind);
-        o->set_file_path(r.filePath);
-        o->set_has_start_line(r.startLine.has_value());
-        if (r.startLine)
-            o->set_start_line(*r.startLine);
-        o->set_has_end_line(r.endLine.has_value());
-        if (r.endLine)
-            o->set_end_line(*r.endLine);
-        o->set_score(r.score);
-        o->set_exact_match(r.exactMatch);
-        o->set_generated_or_cache(r.generatedOrCache);
-        o->set_test_file(r.testFile);
-    }
-
-    static GraphExploreSymbol getSymbol(const pb::GraphExploreSymbol& i) {
-        GraphExploreSymbol r{};
-        r.nodeKey = i.node_key();
-        r.label = i.label();
-        r.qualifiedName = i.qualified_name();
-        r.kind = i.kind();
-        r.filePath = i.file_path();
-        if (i.has_start_line())
-            r.startLine = i.start_line();
-        if (i.has_end_line())
-            r.endLine = i.end_line();
-        r.score = i.score();
-        r.exactMatch = i.exact_match();
-        r.generatedOrCache = i.generated_or_cache();
-        r.testFile = i.test_file();
-        return r;
-    }
-
-    static void set(Envelope& env, const GraphExploreResponse& r) {
-        auto* o = env.mutable_graph_explore_response();
-        o->set_query(r.query);
-        for (const auto& symbol : r.entrySymbols) {
-            setSymbol(o->add_entry_symbols(), symbol);
-        }
-        for (const auto& file : r.files) {
-            auto* f = o->add_files();
-            f->set_file_path(file.filePath);
-            f->set_language(file.language);
-            f->set_mode(file.mode);
-            f->set_has_start_line(file.startLine.has_value());
-            if (file.startLine)
-                f->set_start_line(*file.startLine);
-            f->set_has_end_line(file.endLine.has_value());
-            if (file.endLine)
-                f->set_end_line(*file.endLine);
-            f->set_heading(file.heading);
-            f->set_content(file.content);
-            for (const auto& symbol : file.symbols) {
-                setSymbol(f->add_symbols(), symbol);
-            }
-            f->set_truncated(file.truncated);
-        }
-        for (const auto& relation : r.relationships) {
-            auto* rel = o->add_relationships();
-            rel->set_relation(relation.relation);
-            rel->set_source_node_key(relation.sourceNodeKey);
-            rel->set_source_label(relation.sourceLabel);
-            rel->set_target_node_key(relation.targetNodeKey);
-            rel->set_target_label(relation.targetLabel);
-            rel->set_weight(relation.weight);
-            rel->set_confidence(relation.confidence);
-            rel->set_provenance(relation.provenance);
-        }
-        set_string_list(r.warnings, o->mutable_warnings());
-        o->set_total_symbols_considered(r.totalSymbolsConsidered);
-        o->set_total_files_considered(r.totalFilesConsidered);
-        o->set_emitted_chars(r.emittedChars);
-        o->set_kg_available(r.kgAvailable);
-        o->set_truncated(r.truncated);
-        o->set_snippet_render_us(r.snippetRenderMicros);
-        o->set_snippets_rendered(r.snippetsRendered);
-    }
-
-    static GraphExploreResponse get(const Envelope& env) {
-        const auto& i = env.graph_explore_response();
-        GraphExploreResponse r{};
-        r.query = i.query();
-        reserve_from_proto_size(r.entrySymbols, i.entry_symbols_size());
-        for (const auto& symbol : i.entry_symbols()) {
-            r.entrySymbols.push_back(getSymbol(symbol));
-        }
-        reserve_from_proto_size(r.files, i.files_size());
-        for (const auto& file : i.files()) {
-            GraphExploreSnippet f{};
-            f.filePath = file.file_path();
-            f.language = file.language();
-            f.mode = file.mode();
-            if (file.has_start_line())
-                f.startLine = file.start_line();
-            if (file.has_end_line())
-                f.endLine = file.end_line();
-            f.heading = file.heading();
-            f.content = file.content();
-            reserve_from_proto_size(f.symbols, file.symbols_size());
-            for (const auto& symbol : file.symbols()) {
-                f.symbols.push_back(getSymbol(symbol));
-            }
-            f.truncated = file.truncated();
-            r.files.push_back(std::move(f));
-        }
-        reserve_from_proto_size(r.relationships, i.relationships_size());
-        for (const auto& relation : i.relationships()) {
-            GraphExploreRelation rel{};
-            rel.relation = relation.relation();
-            rel.sourceNodeKey = relation.source_node_key();
-            rel.sourceLabel = relation.source_label();
-            rel.targetNodeKey = relation.target_node_key();
-            rel.targetLabel = relation.target_label();
-            rel.weight = relation.weight();
-            rel.confidence = relation.confidence();
-            rel.provenance = relation.provenance();
-            r.relationships.push_back(std::move(rel));
-        }
-        r.warnings = get_string_list(i.warnings());
-        r.totalSymbolsConsidered = i.total_symbols_considered();
-        r.totalFilesConsidered = i.total_files_considered();
-        r.emittedChars = i.emitted_chars();
-        r.kgAvailable = i.kg_available();
-        r.truncated = i.truncated();
-        r.snippetRenderMicros = i.snippet_render_us();
-        r.snippetsRendered = i.snippets_rendered();
         return r;
     }
 };
@@ -3435,6 +3299,59 @@ static GraphExploreRelation getGraphRelationMsg(const pb::GraphExploreRelation& 
     r.provenance = i.provenance();
     return r;
 }
+
+template <> struct ProtoBinding<GraphExploreResponse> {
+    static constexpr Envelope::PayloadCase case_v = Envelope::kGraphExploreResponse;
+
+    static void set(Envelope& env, const GraphExploreResponse& r) {
+        auto* o = env.mutable_graph_explore_response();
+        o->set_query(r.query);
+        for (const auto& symbol : r.entrySymbols) {
+            setGraphSymbolMsg(o->add_entry_symbols(), symbol);
+        }
+        for (const auto& file : r.files) {
+            setGraphSnippetMsg(o->add_files(), file);
+        }
+        for (const auto& relation : r.relationships) {
+            setGraphRelationMsg(o->add_relationships(), relation);
+        }
+        set_string_list(r.warnings, o->mutable_warnings());
+        o->set_total_symbols_considered(r.totalSymbolsConsidered);
+        o->set_total_files_considered(r.totalFilesConsidered);
+        o->set_emitted_chars(r.emittedChars);
+        o->set_kg_available(r.kgAvailable);
+        o->set_truncated(r.truncated);
+        o->set_snippet_render_us(r.snippetRenderMicros);
+        o->set_snippets_rendered(r.snippetsRendered);
+    }
+
+    static GraphExploreResponse get(const Envelope& env) {
+        const auto& i = env.graph_explore_response();
+        GraphExploreResponse r{};
+        r.query = i.query();
+        reserve_from_proto_size(r.entrySymbols, i.entry_symbols_size());
+        for (const auto& symbol : i.entry_symbols()) {
+            r.entrySymbols.push_back(getGraphSymbolMsg(symbol));
+        }
+        reserve_from_proto_size(r.files, i.files_size());
+        for (const auto& file : i.files()) {
+            r.files.push_back(getGraphSnippetMsg(file));
+        }
+        reserve_from_proto_size(r.relationships, i.relationships_size());
+        for (const auto& relation : i.relationships()) {
+            r.relationships.push_back(getGraphRelationMsg(relation));
+        }
+        r.warnings = get_string_list(i.warnings());
+        r.totalSymbolsConsidered = i.total_symbols_considered();
+        r.totalFilesConsidered = i.total_files_considered();
+        r.emittedChars = i.emitted_chars();
+        r.kgAvailable = i.kg_available();
+        r.truncated = i.truncated();
+        r.snippetRenderMicros = i.snippet_render_us();
+        r.snippetsRendered = i.snippets_rendered();
+        return r;
+    }
+};
 
 template <> struct ProtoBinding<GraphSymbolLookupRequest> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kGraphSymbolLookupRequest;
@@ -3981,6 +3898,7 @@ Result<Envelope> build_envelope(const Message& msg) {
 
 Result<void> ProtoSerializer::encode_payload_into(const Message& msg,
                                                   std::vector<uint8_t>& buffer) {
+    YAMS_ZONE_SCOPED_N("ipc::proto::encode");
     auto env_result = build_envelope(msg);
     if (!env_result)
         return env_result.error();
@@ -4002,31 +3920,35 @@ Result<void> ProtoSerializer::encode_payload_into(const Message& msg,
 }
 
 Result<std::vector<uint8_t>> ProtoSerializer::encode_payload(const Message& msg) {
-    auto env_result = build_envelope(msg);
-    if (!env_result)
-        return env_result.error();
-
-    Envelope env = std::move(env_result.value());
-    const auto size = env.ByteSizeLong();
-    if (size > MAX_MESSAGE_SIZE) {
-        return Error{ErrorCode::InvalidData, "Serialized payload exceeds MAX_MESSAGE_SIZE"};
+    std::vector<uint8_t> out;
+    auto r = encode_payload_into(msg, out);
+    if (!r) {
+        return r.error();
     }
-
-    // Serialize to string: protobuf manages its own buffer allocation and writes
-    // directly without zero-filling, avoiding the resize+overwrite penalty.
-    std::string serialized;
-    serialized.reserve(static_cast<std::size_t>(size));
-    if (!env.SerializeToString(&serialized)) {
-        return Error{ErrorCode::SerializationError, "Failed to serialize protobuf Envelope"};
-    }
-
-    // Move bytes into vector via iterator construction (single allocation, no zero-fill)
-    return std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(serialized.data()),
-                                reinterpret_cast<const uint8_t*>(serialized.data()) +
-                                    serialized.size());
+    return out;
 }
 
+namespace {
+
+template <typename Variant, typename... Ts>
+bool decode_variant_alternatives(Envelope::PayloadCase payloadCase, const Envelope& env,
+                                 std::variant<Request, Response>& out, std::variant<Ts...>*) {
+    auto try_alt = [&]<typename T>() -> bool {
+        if constexpr (HasProtoBinding<T>) {
+            if (payloadCase == ProtoBinding<T>::case_v) {
+                out = Variant{std::in_place_type<T>, ProtoBinding<T>::get(env)};
+                return true;
+            }
+        }
+        return false;
+    };
+    return (try_alt.template operator()<Ts>() || ...);
+}
+
+} // namespace
+
 Result<Message> ProtoSerializer::decode_payload(std::span<const uint8_t> bytes) {
+    YAMS_ZONE_SCOPED_N("ipc::proto::decode");
     if (bytes.size() > MAX_MESSAGE_SIZE) {
         return Error{ErrorCode::InvalidData, "Payload exceeds MAX_MESSAGE_SIZE"};
     }
@@ -4050,493 +3972,13 @@ Result<Message> ProtoSerializer::decode_payload(std::span<const uint8_t> bytes) 
         m.clientVersion = env.client_version();
     m.expectsStreamingResponse = env.expects_streaming_response();
 
-    switch (env.payload_case()) {
-        case Envelope::kPingRequest: {
-            PingRequest pr = ProtoBinding<PingRequest>::get(env);
-            m.payload = Request{std::move(pr)};
-            break;
-        }
-        case Envelope::kPongResponse: {
-            PongResponse pr = ProtoBinding<PongResponse>::get(env);
-            m.payload = Response{std::in_place_type<PongResponse>, std::move(pr)};
-            break;
-        }
-        case Envelope::kError: {
-            ErrorResponse er = ProtoBinding<ErrorResponse>::get(env);
-            m.payload = Response{std::in_place_type<ErrorResponse>, std::move(er)};
-            break;
-        }
-        // Additional requests
-        case Envelope::kSearchRequest: {
-            auto v = ProtoBinding<SearchRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kGetRequest: {
-            auto v = ProtoBinding<GetRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kGetInitRequest: {
-            auto v = ProtoBinding<GetInitRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kGetChunkRequest: {
-            auto v = ProtoBinding<GetChunkRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kGetEndRequest: {
-            auto v = ProtoBinding<GetEndRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kDeleteRequest: {
-            auto v = ProtoBinding<DeleteRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kUnlinkPathRequest: {
-            auto request = ProtoBinding<UnlinkPathRequest>::get(env);
-            m.payload = Request{std::move(request)};
-            break;
-        }
-        case Envelope::kListRequest: {
-            auto v = ProtoBinding<ListRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kShutdownRequest: {
-            auto v = ProtoBinding<ShutdownRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kStatusRequest: {
-            auto v = ProtoBinding<StatusRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kGenerateEmbeddingRequest: {
-            auto v = ProtoBinding<GenerateEmbeddingRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kBatchEmbeddingRequest: {
-            auto v = ProtoBinding<BatchEmbeddingRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kLoadModelRequest: {
-            auto v = ProtoBinding<LoadModelRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kUnloadModelRequest: {
-            auto v = ProtoBinding<UnloadModelRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kModelStatusRequest: {
-            auto v = ProtoBinding<ModelStatusRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kAddDocumentRequest: {
-            auto v = ProtoBinding<AddDocumentRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kGrepRequest: {
-            auto v = ProtoBinding<GrepRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kUpdateDocumentRequest: {
-            auto v = ProtoBinding<UpdateDocumentRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kDownloadRequest: {
-            auto v = ProtoBinding<DownloadRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kDownloadStatusRequest: {
-            auto v = ProtoBinding<DownloadStatusRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kCancelDownloadJobRequest: {
-            auto v = ProtoBinding<CancelDownloadJobRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kListDownloadJobsRequest: {
-            auto v = ProtoBinding<ListDownloadJobsRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kGetStatsRequest: {
-            auto v = ProtoBinding<GetStatsRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kPrepareSessionRequest: {
-            auto v = ProtoBinding<PrepareSessionRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kEmbedDocumentsRequest: {
-            auto v = ProtoBinding<EmbedDocumentsRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kCatRequest: {
-            auto v = ProtoBinding<CatRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kUseSessionRequest: {
-            auto v = ProtoBinding<UseSessionRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kPluginScanRequest: {
-            auto v = ProtoBinding<PluginScanRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kPluginLoadRequest: {
-            auto v = ProtoBinding<PluginLoadRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kPluginUnloadRequest: {
-            auto v = ProtoBinding<PluginUnloadRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kPluginTrustListRequest: {
-            auto v = ProtoBinding<PluginTrustListRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kPluginTrustAddRequest: {
-            auto v = ProtoBinding<PluginTrustAddRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kPluginTrustRemoveRequest: {
-            auto v = ProtoBinding<PluginTrustRemoveRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kFileHistoryRequest: {
-            auto v = ProtoBinding<FileHistoryRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kPruneRequest: {
-            auto v = ProtoBinding<PruneRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kGraphRepairRequest: {
-            auto v = ProtoBinding<GraphRepairRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kKgIngestRequest: {
-            auto v = ProtoBinding<KgIngestRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kKgRemoveRequest: {
-            auto v = ProtoBinding<KgRemoveRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kGraphValidateRequest: {
-            auto v = ProtoBinding<GraphValidateRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kGraphQueryRequest: {
-            auto v = ProtoBinding<GraphQueryRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kGraphExploreRequest: {
-            auto v = ProtoBinding<GraphExploreRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kGraphSymbolLookupRequest: {
-            auto v = ProtoBinding<GraphSymbolLookupRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kGraphTraceRequest: {
-            auto v = ProtoBinding<GraphTraceRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kMetadataValueCountsRequest: {
-            auto v = ProtoBinding<MetadataValueCountsRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kMemorySyncRequest: {
-            auto v = ProtoBinding<MemorySyncRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kListSnapshotsRequest: {
-            auto v = ProtoBinding<ListSnapshotsRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kRestoreCollectionRequest: {
-            auto v = ProtoBinding<RestoreCollectionRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kRestoreSnapshotRequest: {
-            auto v = ProtoBinding<RestoreSnapshotRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-        case Envelope::kRepairRequest: {
-            auto v = ProtoBinding<RepairRequest>::get(env);
-            m.payload = Request{std::move(v)};
-            break;
-        }
-
-        // Additional responses
-        case Envelope::kSuccessResponse: {
-            auto v = ProtoBinding<SuccessResponse>::get(env);
-            m.payload = Response{std::in_place_type<SuccessResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kSearchResponse: {
-            auto v = ProtoBinding<SearchResponse>::get(env);
-            m.payload = Response{std::in_place_type<SearchResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kAddResponse: {
-            auto v = ProtoBinding<AddResponse>::get(env);
-            m.payload = Response{std::in_place_type<AddResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kGetInitResponse: {
-            auto v = ProtoBinding<GetInitResponse>::get(env);
-            m.payload = Response{std::in_place_type<GetInitResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kGetChunkResponse: {
-            auto v = ProtoBinding<GetChunkResponse>::get(env);
-            m.payload = Response{std::in_place_type<GetChunkResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kGetResponse: {
-            auto v = ProtoBinding<GetResponse>::get(env);
-            m.payload = Response{std::in_place_type<GetResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kListResponse: {
-            auto v = ProtoBinding<ListResponse>::get(env);
-            m.payload = Response{std::in_place_type<ListResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kStatusResponse: {
-            auto v = ProtoBinding<StatusResponse>::get(env);
-            m.payload = Response{std::in_place_type<StatusResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kEmbeddingResponse: {
-            auto v = ProtoBinding<EmbeddingResponse>::get(env);
-            m.payload = Response{std::in_place_type<EmbeddingResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kBatchEmbeddingResponse: {
-            auto v = ProtoBinding<BatchEmbeddingResponse>::get(env);
-            m.payload = Response{std::in_place_type<BatchEmbeddingResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kModelLoadResponse: {
-            auto v = ProtoBinding<ModelLoadResponse>::get(env);
-            m.payload = Response{std::in_place_type<ModelLoadResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kModelStatusResponse: {
-            auto v = ProtoBinding<ModelStatusResponse>::get(env);
-            m.payload = Response{std::in_place_type<ModelStatusResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kAddDocumentResponse: {
-            auto v = ProtoBinding<AddDocumentResponse>::get(env);
-            m.payload = Response{std::in_place_type<AddDocumentResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kGrepResponse: {
-            auto v = ProtoBinding<GrepResponse>::get(env);
-            m.payload = Response{std::in_place_type<GrepResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kUpdateDocumentResponse: {
-            auto v = ProtoBinding<UpdateDocumentResponse>::get(env);
-            m.payload = Response{std::in_place_type<UpdateDocumentResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kGetStatsResponse: {
-            auto v = ProtoBinding<GetStatsResponse>::get(env);
-            m.payload = Response{std::in_place_type<GetStatsResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kDownloadResponse: {
-            auto v = ProtoBinding<DownloadResponse>::get(env);
-            m.payload = Response{std::in_place_type<DownloadResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kListDownloadJobsResponse: {
-            auto v = ProtoBinding<ListDownloadJobsResponse>::get(env);
-            m.payload = Response{std::in_place_type<ListDownloadJobsResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kDeleteResponse: {
-            auto v = ProtoBinding<DeleteResponse>::get(env);
-            m.payload = Response{std::in_place_type<DeleteResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kPrepareSessionResponse: {
-            auto v = ProtoBinding<PrepareSessionResponse>::get(env);
-            m.payload = Response{std::in_place_type<PrepareSessionResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kEmbedDocumentsResponse: {
-            auto v = ProtoBinding<EmbedDocumentsResponse>::get(env);
-            m.payload = Response{std::in_place_type<EmbedDocumentsResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kPluginScanResponse: {
-            auto v = ProtoBinding<PluginScanResponse>::get(env);
-            m.payload = Response{std::in_place_type<PluginScanResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kPluginLoadResponse: {
-            auto v = ProtoBinding<PluginLoadResponse>::get(env);
-            m.payload = Response{std::in_place_type<PluginLoadResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kPluginTrustListResponse: {
-            auto v = ProtoBinding<PluginTrustListResponse>::get(env);
-            m.payload = Response{std::in_place_type<PluginTrustListResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kCatResponse: {
-            auto v = ProtoBinding<CatResponse>::get(env);
-            m.payload = Response{std::in_place_type<CatResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kFileHistoryResponse: {
-            auto v = ProtoBinding<FileHistoryResponse>::get(env);
-            m.payload = Response{std::in_place_type<FileHistoryResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kPruneResponse: {
-            auto v = ProtoBinding<PruneResponse>::get(env);
-            m.payload = Response{std::in_place_type<PruneResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kGraphRepairResponse: {
-            auto v = ProtoBinding<GraphRepairResponse>::get(env);
-            m.payload = Response{std::in_place_type<GraphRepairResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kKgIngestResponse: {
-            auto v = ProtoBinding<KgIngestResponse>::get(env);
-            m.payload = Response{std::in_place_type<KgIngestResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kKgRemoveResponse: {
-            auto v = ProtoBinding<KgRemoveResponse>::get(env);
-            m.payload = Response{std::in_place_type<KgRemoveResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kGraphValidateResponse: {
-            auto v = ProtoBinding<GraphValidateResponse>::get(env);
-            m.payload = Response{std::in_place_type<GraphValidateResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kGraphQueryResponse: {
-            auto v = ProtoBinding<GraphQueryResponse>::get(env);
-            m.payload = Response{std::in_place_type<GraphQueryResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kGraphExploreResponse: {
-            auto v = ProtoBinding<GraphExploreResponse>::get(env);
-            m.payload = Response{std::in_place_type<GraphExploreResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kGraphSymbolLookupResponse: {
-            auto v = ProtoBinding<GraphSymbolLookupResponse>::get(env);
-            m.payload = Response{std::in_place_type<GraphSymbolLookupResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kGraphTraceResponse: {
-            auto v = ProtoBinding<GraphTraceResponse>::get(env);
-            m.payload = Response{std::in_place_type<GraphTraceResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kMetadataValueCountsResponse: {
-            auto v = ProtoBinding<MetadataValueCountsResponse>::get(env);
-            m.payload = Response{std::in_place_type<MetadataValueCountsResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kMemorySyncResponse: {
-            auto v = ProtoBinding<MemorySyncResponse>::get(env);
-            m.payload = Response{std::in_place_type<MemorySyncResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kListSnapshotsResponse: {
-            auto v = ProtoBinding<ListSnapshotsResponse>::get(env);
-            m.payload = Response{std::in_place_type<ListSnapshotsResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kRestoreCollectionResponse: {
-            auto v = ProtoBinding<RestoreCollectionResponse>::get(env);
-            m.payload = Response{std::in_place_type<RestoreCollectionResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kRestoreSnapshotResponse: {
-            auto v = ProtoBinding<RestoreSnapshotResponse>::get(env);
-            m.payload = Response{std::in_place_type<RestoreSnapshotResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kEmbedEvent: {
-            auto v = ProtoBinding<EmbeddingEvent>::get(env);
-            m.payload = Response{std::in_place_type<EmbeddingEvent>, std::move(v)};
-            break;
-        }
-        case Envelope::kModelLoadEvent: {
-            auto v = ProtoBinding<ModelLoadEvent>::get(env);
-            m.payload = Response{std::in_place_type<ModelLoadEvent>, std::move(v)};
-            break;
-        }
-        case Envelope::kRepairResponse: {
-            auto v = ProtoBinding<RepairResponse>::get(env);
-            m.payload = Response{std::in_place_type<RepairResponse>, std::move(v)};
-            break;
-        }
-        case Envelope::kRepairEvent: {
-            auto v = ProtoBinding<RepairEvent>::get(env);
-            m.payload = Response{std::in_place_type<RepairEvent>, std::move(v)};
-            break;
-        }
-        case Envelope::PAYLOAD_NOT_SET:
-        default:
-            return Error{ErrorCode::InvalidData, "Unsupported or empty Envelope payload"};
+    const auto payloadCase = env.payload_case();
+    if (payloadCase == Envelope::PAYLOAD_NOT_SET ||
+        (!decode_variant_alternatives<Request>(payloadCase, env, m.payload,
+                                               static_cast<Request*>(nullptr)) &&
+         !decode_variant_alternatives<Response>(payloadCase, env, m.payload,
+                                                static_cast<Response*>(nullptr)))) {
+        return Error{ErrorCode::InvalidData, "Unsupported or empty Envelope payload"};
     }
 
     return m;

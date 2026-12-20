@@ -3,6 +3,8 @@
 
 #include <spdlog/spdlog.h>
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +16,63 @@
 namespace fs = std::filesystem;
 
 namespace yams::metadata {
+
+namespace {
+
+constexpr char kHexDigits[16] = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                 '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
+
+constexpr uint8_t kInvalidNibble = 0xFF;
+
+constexpr std::array<uint8_t, 256> makeHexDecodeTable() noexcept {
+    std::array<uint8_t, 256> table{};
+    table.fill(kInvalidNibble);
+    for (uint8_t c = '0'; c <= '9'; ++c) {
+        table[c] = static_cast<uint8_t>(c - '0');
+    }
+    for (uint8_t c = 'a'; c <= 'f'; ++c) {
+        table[c] = static_cast<uint8_t>(c - 'a' + 10);
+    }
+    for (uint8_t c = 'A'; c <= 'F'; ++c) {
+        table[c] = static_cast<uint8_t>(c - 'A' + 10);
+    }
+    return table;
+}
+
+constexpr auto kHexDecodeTable = makeHexDecodeTable();
+
+std::string bytesToHex(std::span<const uint8_t> bytes) {
+    std::string out(bytes.size() * 2, '\0');
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        const uint8_t b = bytes[i];
+        out[2 * i] = kHexDigits[b >> 4];
+        out[2 * i + 1] = kHexDigits[b & 0x0F];
+    }
+    return out;
+}
+
+bool decodeHexHash(std::string_view hex, std::array<uint8_t, SHA256_DIGEST_LENGTH>& out) noexcept {
+    if (hex.size() != SHA256_DIGEST_LENGTH * 2) {
+        return false;
+    }
+    for (std::size_t i = 0; i < SHA256_DIGEST_LENGTH; ++i) {
+        const uint8_t hi = kHexDecodeTable[static_cast<unsigned char>(hex[2 * i])];
+        const uint8_t lo = kHexDecodeTable[static_cast<unsigned char>(hex[2 * i + 1])];
+        if (hi == kInvalidNibble || lo == kInvalidNibble) {
+            return false;
+        }
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+std::string sha256Hex(std::span<const uint8_t> data) {
+    std::array<uint8_t, SHA256_DIGEST_LENGTH> digest{};
+    SHA256(data.data(), data.size(), digest.data());
+    return bytesToHex(digest);
+}
+
+} // namespace
 
 // -----------------------------------------------------------------------------
 // TreeEntry
@@ -44,21 +103,9 @@ std::string TreeNode::computeHash() const {
         return *cachedHash_;
     }
 
-    // Serialize tree to canonical format
+    // Serialize tree to canonical format and hash directly
     auto serialized = serialize();
-
-    // Compute SHA-256
-    unsigned char hash[SHA256_DIGEST_LENGTH]{};
-    SHA256(serialized.data(), serialized.size(), hash);
-
-    // Convert to hex string
-    std::string hexHash;
-    hexHash.reserve(std::size_t{SHA256_DIGEST_LENGTH} * 2);
-    for (unsigned char byte : hash) {
-        char buf[3]{};
-        snprintf(buf, sizeof(buf), "%02x", byte);
-        hexHash.append(buf);
-    }
+    std::string hexHash = sha256Hex(serialized);
 
     cachedHash_ = hexHash;
     return hexHash;
@@ -68,34 +115,41 @@ std::vector<uint8_t> TreeNode::serialize() const {
     ensureSorted();
     std::vector<uint8_t> result;
 
+    std::size_t estimatedSize = 0;
+    for (const auto& entry : entries_) {
+        estimatedSize += 10 + entry.name.size() + 1 + SHA256_DIGEST_LENGTH;
+    }
+    result.reserve(estimatedSize);
+
     for (const auto& entry : entries_) {
         // Format: "<mode> <name>\0<hash_bytes>"
         // Example: "100644 file.txt\0<32-byte-hash>"
 
+        // Validate and decode hash BEFORE emitting header bytes so malformed entries cannot
+        // corrupt the serialized stream.
+        std::array<uint8_t, SHA256_DIGEST_LENGTH> hashBytes{};
+        if (!decodeHexHash(entry.hash, hashBytes)) {
+            spdlog::warn("TreeNode::serialize: invalid hex hash for entry {} (len={})", entry.name,
+                         entry.hash.size());
+            continue;
+        }
+
         // Append mode (as ASCII string)
-        std::string modeStr = std::to_string(entry.mode);
-        result.insert(result.end(), modeStr.begin(), modeStr.end());
+        std::array<char, 16> modeBuf{};
+        auto [modeEnd, modeEc] =
+            std::to_chars(modeBuf.data(), modeBuf.data() + modeBuf.size(), entry.mode);
+        if (modeEc == std::errc{}) {
+            result.insert(result.end(), reinterpret_cast<const uint8_t*>(modeBuf.data()),
+                          reinterpret_cast<const uint8_t*>(modeEnd));
+        }
         result.push_back(' ');
 
         // Append name
         result.insert(result.end(), entry.name.begin(), entry.name.end());
         result.push_back('\0');
 
-        // Append hash (convert from hex to binary, 32 bytes)
-        if (entry.hash.size() != 64) {
-            spdlog::warn("TreeNode::serialize: invalid hash length for entry {}: {}", entry.name,
-                         entry.hash.size());
-            continue;
-        }
-
-        for (size_t i = 0; i < entry.hash.size(); i += 2) {
-            unsigned int byte;
-            if (sscanf(entry.hash.c_str() + i, "%02x", &byte) != 1) {
-                spdlog::warn("TreeNode::serialize: invalid hex in hash for entry {}", entry.name);
-                break;
-            }
-            result.push_back(static_cast<uint8_t>(byte));
-        }
+        // Append binary SHA-256 hash (32 bytes)
+        result.insert(result.end(), hashBytes.begin(), hashBytes.end());
     }
 
     return result;
@@ -109,46 +163,59 @@ Result<TreeNode> TreeNode::deserialize(std::span<const uint8_t> data) {
         TreeEntry entry;
 
         // Parse mode (ASCII digits until space)
-        std::string modeStr;
+        const size_t modeStart = pos;
         while (pos < data.size() && data[pos] != ' ') {
-            modeStr.push_back(static_cast<char>(data[pos++]));
+            ++pos;
         }
         if (pos >= data.size()) {
             return Error(ErrorCode::InvalidArgument,
                          "Truncated tree data: missing space after mode");
         }
+        const size_t modeLen = pos - modeStart;
+        if (modeLen == 0) {
+            return Error(ErrorCode::InvalidArgument, "Invalid tree data: empty mode");
+        }
+        uint32_t parsedMode = 0;
+        const auto* modeBegin = reinterpret_cast<const char*>(data.data() + modeStart);
+        const auto* modeEnd = modeBegin + modeLen;
+        auto [ptr, ec] = std::from_chars(modeBegin, modeEnd, parsedMode);
+        if (ec != std::errc{} || ptr != modeEnd) {
+            return Error(ErrorCode::InvalidArgument, "Invalid tree data: malformed mode");
+        }
         pos++; // Skip space
 
-        entry.mode = std::stoul(modeStr);
+        entry.mode = parsedMode;
         entry.isDirectory = (entry.mode == 040000);
 
         // Parse name (until null byte)
+        const size_t nameStart = pos;
         while (pos < data.size() && data[pos] != '\0') {
-            entry.name.push_back(static_cast<char>(data[pos++]));
+            ++pos;
         }
         if (pos >= data.size()) {
             return Error(ErrorCode::InvalidArgument,
                          "Truncated tree data: missing null after name");
         }
+        entry.name.assign(reinterpret_cast<const char*>(data.data() + nameStart), pos - nameStart);
         pos++; // Skip null byte
 
-        // Parse hash (32 bytes binary, convert to hex)
-        if (pos + 32 > data.size()) {
+        // Parse hash (32 bytes binary, convert to lowercase hex via LUT)
+        if (pos + SHA256_DIGEST_LENGTH > data.size()) {
             return Error(ErrorCode::InvalidArgument, "Truncated tree data: incomplete hash");
         }
 
-        entry.hash.reserve(64);
-        for (uint8_t byte : std::span<const uint8_t>{data.data() + pos, 32}) {
-            char buf[3];
-            snprintf(buf, sizeof(buf), "%02x", byte);
-            entry.hash.append(buf);
-        }
-        pos += 32;
+        entry.hash = bytesToHex(data.subspan(pos, SHA256_DIGEST_LENGTH));
+        pos += SHA256_DIGEST_LENGTH;
 
         node.addEntry(std::move(entry));
     }
 
     return node;
+}
+
+Result<TreeNode> TreeNode::deserialize(std::span<const std::byte> data) {
+    return deserialize(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(data.data()), data.size()));
 }
 
 // -----------------------------------------------------------------------------
@@ -199,13 +266,8 @@ Result<TreeNode> TreeBuilder::getTree(std::string_view treeHash) {
         return Error(dataResult.error());
     }
 
-    // Convert std::byte to uint8_t for deserialize
-    const auto& byteData = dataResult.value();
-    std::vector<uint8_t> uint8Data(byteData.size());
-    std::memcpy(uint8Data.data(), byteData.data(), byteData.size());
-
-    // Deserialize
-    return TreeNode::deserialize(uint8Data);
+    // Zero-copy deserialize directly over the retrieved std::byte buffer
+    return TreeNode::deserialize(std::span<const std::byte>(dataResult.value()));
 }
 
 Result<bool> TreeBuilder::hasTree(std::string_view treeHash) {
@@ -245,29 +307,59 @@ Result<std::string> TreeBuilder::buildTreeRecursive(const std::string& dirPath,
                 entry.size = 0;
 
             } else if (dirEntry.is_regular_file()) {
-                // Compute file hash
+                // Read file content with pre-sized buffered I/O without seeking (so special or
+                // unseekable files never hit seekg failbit and hash as empty).
                 std::ifstream file(pathStr, std::ios::binary);
                 if (!file) {
                     return Error(ErrorCode::IOError,
                                  fmt::format("Failed to open file: {}", pathStr));
                 }
 
-                // Read file content
-                std::vector<uint8_t> content((std::istreambuf_iterator<char>(file)),
-                                             std::istreambuf_iterator<char>());
+                auto readRemaining = [&](std::vector<uint8_t>& out) -> Result<void> {
+                    std::array<char, 65536> buf{};
+                    while (file.read(buf.data(), static_cast<std::streamsize>(buf.size())) ||
+                           file.gcount() > 0) {
+                        const auto n = static_cast<std::size_t>(file.gcount());
+                        const auto prev = out.size();
+                        out.resize(prev + n);
+                        std::memcpy(out.data() + prev, buf.data(), n);
+                        if (file.eof()) {
+                            break;
+                        }
+                    }
+                    if (file.bad() || (file.fail() && !file.eof())) {
+                        return Error(ErrorCode::IOError,
+                                     fmt::format("Failed to read file: {}", pathStr));
+                    }
+                    return {};
+                };
 
-                // Compute SHA-256
-                unsigned char hash[SHA256_DIGEST_LENGTH]{};
-                SHA256(content.data(), content.size(), hash);
-
-                // Convert to hex
-                std::string hexHash;
-                hexHash.reserve(std::size_t{SHA256_DIGEST_LENGTH} * 2);
-                for (int i = 0; i < SHA256_DIGEST_LENGTH; ++i) {
-                    char buf[3]{};
-                    snprintf(buf, sizeof(buf), "%02x", hash[i]);
-                    hexHash.append(buf);
+                std::vector<uint8_t> content;
+                std::error_code sizeEc;
+                const auto fileSize = dirEntry.file_size(sizeEc);
+                if (!sizeEc && fileSize > 0) {
+                    content.resize(static_cast<std::size_t>(fileSize));
+                    file.read(reinterpret_cast<char*>(content.data()),
+                              static_cast<std::streamsize>(content.size()));
+                    const auto bytesRead = static_cast<std::size_t>(file.gcount());
+                    if (file.bad() || (file.fail() && !file.eof())) {
+                        return Error(ErrorCode::IOError,
+                                     fmt::format("Failed to read file: {}", pathStr));
+                    }
+                    content.resize(bytesRead);
+                    if (!file.eof() && bytesRead == static_cast<std::size_t>(fileSize)) {
+                        if (auto drainRes = readRemaining(content); !drainRes) {
+                            return drainRes.error();
+                        }
+                    }
+                } else {
+                    if (auto drainRes = readRemaining(content); !drainRes) {
+                        return drainRes.error();
+                    }
                 }
+
+                // Compute SHA-256 hex digest via fast LUT
+                std::string hexHash = sha256Hex(content);
 
                 // Store file content in CAS (convert to std::byte)
                 std::span<const std::byte> byteSpan(
@@ -302,8 +394,9 @@ Result<std::string> TreeBuilder::buildTreeRecursive(const std::string& dirPath,
 }
 
 Result<std::string> TreeBuilder::storeTree(const TreeNode& node) {
-    // Compute tree hash
-    std::string treeHash = node.computeHash();
+    // Serialize once and hash the serialized bytes directly (matches TreeNode::computeHash()).
+    auto serialized = node.serialize();
+    std::string treeHash = sha256Hex(serialized);
 
     // Check if already exists (deduplication)
     auto existsResult = storageEngine_->exists(treeHash);
@@ -311,9 +404,6 @@ Result<std::string> TreeBuilder::storeTree(const TreeNode& node) {
         spdlog::debug("TreeBuilder: tree {} already exists (deduplicated)", treeHash);
         return treeHash;
     }
-
-    // Serialize tree node
-    auto serialized = node.serialize();
 
     // Convert to std::byte span
     std::span<const std::byte> byteSpan(reinterpret_cast<const std::byte*>(serialized.data()),

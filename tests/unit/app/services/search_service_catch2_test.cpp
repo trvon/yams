@@ -4,12 +4,12 @@
 // Migrated from GTest: search_service_test.cpp
 // Full SearchService integration tests with DB lifecycle and async coroutines.
 
-#include "src/app/services/glob_matcher.h"
 #include <catch2/catch_test_macros.hpp>
 
 #include <limits>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <yams/app/services/extract_scope.h>
+#include <yams/common/pattern_utils.h>
 
 #ifdef _WIN32
 #include <process.h>
@@ -1054,29 +1054,28 @@ TEST_CASE("SearchService: extension facet telemetry is populated for local keywo
     CHECK(response.searchStats.at("budget_short_query") == "true");
 }
 
-TEST_CASE("GlobMatcher keeps the search service glob semantics", "[unit][services][glob]") {
-    using yams::app::services::GlobMatcher;
+TEST_CASE("glob_match_anchored keeps the search service glob semantics", "[unit][services][glob]") {
+    using yams::common::glob_match_anchored;
     // '*' stays inside a segment, '**' crosses, '?' is one character, dots are literal.
-    CHECK(GlobMatcher("**/*.md").matches("docs/guide/intro.md"));
-    CHECK_FALSE(GlobMatcher("*.md").matches("docs/intro.md"));
-    CHECK(GlobMatcher("*.md").matches("intro.md"));
-    CHECK(GlobMatcher("src/**/main.cpp").matches("src/a/b/main.cpp"));
-    CHECK_FALSE(GlobMatcher("src/*/main.cpp").matches("src/a/b/main.cpp"));
+    CHECK(glob_match_anchored("docs/guide/intro.md", "**/*.md"));
+    CHECK_FALSE(glob_match_anchored("docs/intro.md", "*.md"));
+    CHECK(glob_match_anchored("intro.md", "*.md"));
+    CHECK(glob_match_anchored("src/a/b/main.cpp", "src/**/main.cpp"));
+    CHECK_FALSE(glob_match_anchored("src/a/b/main.cpp", "src/*/main.cpp"));
     // "**/" also matches zero directories: a workspace scope becomes "<root>/**/*", and files
     // directly in the root dropped out of scoped search.
-    CHECK(GlobMatcher("src/**/main.cpp").matches("src/main.cpp"));
-    CHECK(GlobMatcher("/work/repo/**/*").matches("/work/repo/inside.txt"));
-    CHECK(GlobMatcher("/work/repo/**/*").matches("/work/repo/nested/deeper.txt"));
-    CHECK_FALSE(GlobMatcher("/work/repo/**/*").matches("/work/repository/other.txt"));
-    CHECK(GlobMatcher("file?.txt").matches("file1.txt"));
-    CHECK_FALSE(GlobMatcher("a.b").matches("aXb"));
+    CHECK(glob_match_anchored("src/main.cpp", "src/**/main.cpp"));
+    CHECK(glob_match_anchored("/work/repo/inside.txt", "/work/repo/**/*"));
+    CHECK(glob_match_anchored("/work/repo/nested/deeper.txt", "/work/repo/**/*"));
+    CHECK_FALSE(glob_match_anchored("/work/repository/other.txt", "/work/repo/**/*"));
+    CHECK(glob_match_anchored("file1.txt", "file?.txt"));
+    CHECK_FALSE(glob_match_anchored("aXb", "a.b"));
     // Regex metacharacters in a glob are literal, so brackets never open a class.
-    CHECK(GlobMatcher("**/[x].md").matches("a/[x].md"));
-    CHECK_FALSE(GlobMatcher("[x].md").matches("x.md"));
-    // The compiled form is reused: matching many texts against one pattern stays correct.
-    const GlobMatcher shared("**/*.cpp");
+    CHECK(glob_match_anchored("a/[x].md", "**/[x].md"));
+    CHECK_FALSE(glob_match_anchored("x.md", "[x].md"));
+    // Repeated matching against one pattern stays consistent.
     for (int i = 0; i < 100; ++i) {
-        CHECK(shared.matches("src/" + std::to_string(i) + "/file.cpp"));
+        CHECK(glob_match_anchored("src/" + std::to_string(i) + "/file.cpp", "**/*.cpp"));
     }
 }
 

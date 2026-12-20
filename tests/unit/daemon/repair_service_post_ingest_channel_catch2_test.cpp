@@ -28,6 +28,7 @@
 #endif
 #endif
 
+#include <yams/api/content_store.h>
 #include <yams/daemon/components/DaemonLifecycleFsm.h>
 #include <yams/daemon/components/DaemonMetrics.h>
 #include <yams/daemon/components/InternalEventBus.h>
@@ -42,6 +43,7 @@
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
 #include <yams/topology/topology_metadata_store.h>
+#include <yams/vector/vector_database.h>
 
 #include <boost/asio/use_future.hpp>
 

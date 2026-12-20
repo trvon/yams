@@ -6,10 +6,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <sqlite3.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -238,4 +240,122 @@ TEST_CASE("Snapshot summaries include legacy per-snapshot keys until they are mo
     auto info = f.repo->getSnapshotInfo("L9");
     REQUIRE(info.has_value());
     CHECK((info.value().fileCount == 1));
+}
+
+TEST_CASE("getDocumentSnapshotsBatch matches getDocumentSnapshots across modern and legacy rows",
+          "[metadata][snapshots]") {
+    SnapshotFixture f;
+
+    // Doc A: modern document_snapshots rows only.
+    const auto docA =
+        f.store(f.document("/repo/batch_a.txt", std::string(64, '1')), "S1", 1'000'000);
+    REQUIRE(f.store(f.document("/repo/batch_a.txt", std::string(64, '1')), "S2", 2'000'000) ==
+            docA);
+
+    // Doc B: legacy snapshot_id:* / snapshot_time:* metadata rows only.
+    auto docBRes = f.repo->insertDocument(f.document("/repo/batch_b.txt", std::string(64, '2')));
+    REQUIRE(docBRes.has_value());
+    const auto docB = docBRes.value();
+    REQUIRE(
+        f.repo->setMetadata(docB, "snapshot_id:L1", MetadataValue(std::string("L1"))).has_value());
+    REQUIRE(f.repo->setMetadata(docB, "snapshot_time:L1", MetadataValue(std::string("111")))
+                .has_value());
+    REQUIRE(
+        f.repo->setMetadata(docB, "snapshot_id:L2", MetadataValue(std::string("L2"))).has_value());
+    REQUIRE(f.repo->setMetadata(docB, "snapshot_time:L2", MetadataValue(std::string("222")))
+                .has_value());
+
+    // Doc C: mixed modern document_snapshots (S1=500) + overlapping legacy S1=999 + legacy L3=333.
+    const auto docC = f.store(f.document("/repo/batch_c.txt", std::string(64, '3')), "S1", 500);
+    REQUIRE(
+        f.repo->setMetadata(docC, "snapshot_id:S1", MetadataValue(std::string("S1"))).has_value());
+    REQUIRE(f.repo->setMetadata(docC, "snapshot_time:S1", MetadataValue(std::string("999")))
+                .has_value());
+    REQUIRE(
+        f.repo->setMetadata(docC, "snapshot_id:L3", MetadataValue(std::string("L3"))).has_value());
+    REQUIRE(f.repo->setMetadata(docC, "snapshot_time:L3", MetadataValue(std::string("333")))
+                .has_value());
+
+    // Doc D: no snapshots at all.
+    auto docDRes = f.repo->insertDocument(f.document("/repo/batch_d.txt", std::string(64, '4')));
+    REQUIRE(docDRes.has_value());
+    const auto docD = docDRes.value();
+
+    const int64_t missingDoc = 999999;
+    const std::vector<int64_t> ids{docA, docB, docC, docD, missingDoc, docA};
+    auto batchRes = f.repo->getDocumentSnapshotsBatch(ids);
+    REQUIRE(batchRes.has_value());
+    const auto& batch = batchRes.value();
+
+    for (const int64_t id : {docA, docB, docC, docD, missingDoc}) {
+        auto singleRes = f.repo->getDocumentSnapshots(id);
+        REQUIRE(singleRes.has_value());
+        REQUIRE(batch.contains(id));
+        const auto& got = batch.at(id);
+        const auto& expected = singleRes.value();
+        REQUIRE(got.size() == expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            CHECK(got[i].snapshotId == expected[i].snapshotId);
+            CHECK(got[i].snapshotTimeMicros == expected[i].snapshotTimeMicros);
+        }
+    }
+
+    // Modern document_snapshots time must win over stale legacy time on overlapping snapshot S1.
+    REQUIRE(batch.at(docC).size() == 2);
+    CHECK(batch.at(docC)[0].snapshotId == "L3");
+    CHECK(batch.at(docC)[0].snapshotTimeMicros == 333);
+    CHECK(batch.at(docC)[1].snapshotId == "S1");
+    CHECK(batch.at(docC)[1].snapshotTimeMicros == 500);
+}
+
+TEST_CASE("batchGetSnapshotInfo chunks more than 999 snapshot IDs without SQLITE_RANGE",
+          "[metadata][snapshots]") {
+    SnapshotFixture f;
+    const auto docA =
+        f.store(f.document("/repo/chunk_a.txt", std::string(64, '7')), "SNAP_0000", 1'000'000);
+    const auto docB =
+        f.store(f.document("/repo/chunk_b.txt", std::string(64, '8')), "SNAP_0750", 2'000'000);
+    const auto docC =
+        f.store(f.document("/repo/chunk_c.txt", std::string(64, '9')), "SNAP_1199", 3'000'000);
+    (void)docA;
+    (void)docB;
+    (void)docC;
+
+    // Enforce the classic 999-parameter SQLite ceiling on every pooled connection so an
+    // unchunked 1,200-ID VALUES list would fail with SQLITE_RANGE.
+    int previousLimit = 0;
+    REQUIRE(f.pool
+                ->withConnection([&](Database& db) -> Result<void> {
+                    previousLimit =
+                        sqlite3_limit(db.rawHandle(), SQLITE_LIMIT_VARIABLE_NUMBER, 999);
+                    return {};
+                })
+                .has_value());
+    struct RestoreLimitGuard {
+        ConnectionPool* pool;
+        int limit;
+        ~RestoreLimitGuard() {
+            if (pool != nullptr && limit > 0) {
+                (void)pool->withConnection([&](Database& db) -> Result<void> {
+                    sqlite3_limit(db.rawHandle(), SQLITE_LIMIT_VARIABLE_NUMBER, limit);
+                    return {};
+                });
+            }
+        }
+    } restoreGuard{f.pool.get(), previousLimit};
+
+    std::vector<std::string> ids;
+    ids.reserve(1200);
+    for (int i = 0; i < 1200; ++i) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "SNAP_%04d", i);
+        ids.emplace_back(buf);
+    }
+
+    auto batch = f.repo->batchGetSnapshotInfo(ids);
+    REQUIRE(batch.has_value());
+    REQUIRE(batch.value().size() == 3);
+    CHECK(batch.value().at("SNAP_0000").fileCount == 1);
+    CHECK(batch.value().at("SNAP_0750").fileCount == 1);
+    CHECK(batch.value().at("SNAP_1199").fileCount == 1);
 }

@@ -16,6 +16,7 @@
 #include <sys/un.h>
 #endif // For getuid(), geteuid(), getpid()
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_future.hpp>
 #include <yams/compat/thread_stop_compat.h>
@@ -569,6 +570,7 @@ Result<void> YamsDaemon::start() {
             metrics_.reset();
         }
         serviceManager_->shutdown();
+        releaseIpcLayer();
         lifecycleManager_->shutdown();
         return Error{ErrorCode::IOError,
                      "Failed to start socket server: " + result.error().message};
@@ -599,6 +601,7 @@ Result<void> YamsDaemon::start() {
             metrics_.reset();
         }
         serviceManager_->shutdown();
+        releaseIpcLayer();
         lifecycleManager_->shutdown();
         return Error{ErrorCode::InternalError,
                      std::string("Failed to start IOCoordinator: ") + e.what()};
@@ -656,7 +659,26 @@ Result<void> YamsDaemon::start() {
         running_ = false;
         lifecycleManager_->shutdown();
         // Stop the IPC layer if we fail to initialize services; its I/O threads are running.
+        // Requests accepted meanwhile may be parked on the request executor, so tear that down
+        // before freeing the I/O context their sockets and strands are bound to.
         shutdownIpcLayer();
+        if (tuningManager_) {
+            try {
+                tuningManager_->stop();
+            } catch (const std::exception& e) {
+                logIgnoredDaemonException("TuningManager stop after ServiceManager failure", e);
+            } catch (...) {
+                logIgnoredDaemonException("TuningManager stop after ServiceManager failure");
+            }
+            tuningManager_.reset();
+        }
+        {
+            // DaemonMetrics holds strand state on WorkCoordinator's io_context.
+            std::lock_guard<std::mutex> lk(metricsMutex_);
+            metrics_.reset();
+        }
+        serviceManager_->shutdown();
+        releaseIpcLayer();
         return result;
     }
     spdlog::info("[Startup] Phase: ServiceManager Init OK (async)");
@@ -1137,9 +1159,23 @@ void YamsDaemon::shutdownIpcLayer() noexcept {
         }
     }
     spdlog::debug("Stopping socket server and IOCoordinator...");
-    teardownSocketServer(socketServer_, ioCoordinator_);
+    stopSocketServer(socketServer_.get(), ioCoordinator_.get());
     state_.readiness.ipcServerReady = false;
     spdlog::debug("Socket server and IOCoordinator stopped");
+}
+
+void YamsDaemon::releaseIpcLayer() noexcept {
+    if (serviceManager_ && serviceManager_->requestExecutorRetained()) {
+        spdlog::warn("Keeping the socket server and IOCoordinator alive until process exit: the "
+                     "request executor was kept alive with work still running");
+        abandonSocketServer(socketServer_, ioCoordinator_);
+        return;
+    }
+    releaseSocketServer(socketServer_, ioCoordinator_);
+}
+
+std::size_t YamsDaemon::activeListWaiterCount() const {
+    return requestDispatcher_ ? requestDispatcher_->activeListWaiterCount() : 0;
 }
 
 Result<void> YamsDaemon::stop() {
@@ -1213,8 +1249,28 @@ Result<void> YamsDaemon::stop() {
                 spdlog::debug("Metrics polling stopped");
             }
 
+            // Wake and drain parked reactive list waiters before tearing down IPC sockets.
+            bool listWaitsDrained = true;
+            if (requestDispatcher_) {
+                listWaitsDrained = requestDispatcher_->cancelPendingWaits(std::chrono::seconds(2));
+                if (!listWaitsDrained) {
+                    spdlog::warn("Proceeding to IPC teardown with {} reactive list waiter(s) "
+                                 "still unwinding",
+                                 requestDispatcher_->activeListWaiterCount());
+                }
+            }
+
             // Stop the IPC layer before ServiceManager tears down the WorkCoordinator.
             shutdownIpcLayer();
+
+            // Re-verify list wait drain after IPC teardown (IOCoordinator threads are joined and
+            // handler coroutine frames destroyed) before ServiceManager tears down WorkCoordinator.
+            if (!listWaitsDrained && requestDispatcher_) {
+                if (!requestDispatcher_->cancelPendingWaits(std::chrono::seconds(5))) {
+                    spdlog::error("Reactive list waiters still active after IPC teardown ({})",
+                                  requestDispatcher_->activeListWaiterCount());
+                }
+            }
 
             // Release metrics before ServiceManager teardown.
             // DaemonMetrics owns asio strand/executor state bound to WorkCoordinator's io_context.
@@ -1232,6 +1288,10 @@ Result<void> YamsDaemon::stop() {
                 serviceManager_->shutdown();
                 spdlog::debug("Service manager shutdown complete");
             }
+
+            // ServiceManager has now destroyed the request executor and WorkCoordinator, and
+            // with them the request coroutines that owned I/O sockets and strands.
+            releaseIpcLayer();
 
             // Note: Main loop runs on caller's thread via runLoop(), no daemon thread to join
 

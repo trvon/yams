@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <yams/daemon/ipc/message_framing.h>
+#include <yams/daemon/ipc/mux_metrics_registry.h>
 #include <yams/daemon/ipc/request_handler.h>
 
 #include <boost/asio.hpp>
@@ -17,6 +18,10 @@
 #include <memory>
 #include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <poll.h>
+#endif
 
 using namespace yams::daemon;
 using namespace std::chrono_literals;
@@ -406,4 +411,253 @@ TEST_CASE("RequestHandlerIoEdge: fragmented requests preserve persistent session
     }
     work.reset();
     io_thread.join();
+}
+
+namespace {
+
+class LargeStreamingProcessor final : public RequestProcessor {
+public:
+    explicit LargeStreamingProcessor(std::size_t chunks, std::size_t chunk_bytes)
+        : chunks_(chunks), payload_(chunk_bytes, 'X') {}
+
+    boost::asio::awaitable<Response> process(const Request&) override {
+        co_return Response{std::in_place_type<SuccessResponse>, SuccessResponse{payload_}};
+    }
+
+    boost::asio::awaitable<std::optional<Response>> process_streaming(const Request&) override {
+        emitted_.store(0, std::memory_order_relaxed);
+        co_return std::nullopt;
+    }
+
+    bool supports_streaming(const Request&) const override { return true; }
+
+    boost::asio::awaitable<ResponseChunk> next_chunk() override {
+        const auto idx = emitted_.fetch_add(1, std::memory_order_relaxed) + 1;
+        co_return ResponseChunk{
+            .data = Response{std::in_place_type<SuccessResponse>, SuccessResponse{payload_}},
+            .is_last_chunk = (idx >= chunks_),
+        };
+    }
+
+private:
+    std::size_t chunks_;
+    std::string payload_;
+    std::atomic<std::size_t> emitted_{0};
+};
+
+} // namespace
+
+TEST_CASE("RequestHandlerIoEdge: handle_connection exits promptly after write timeout on stalled "
+          "peer",
+          "[daemon][ipc][io-edge][write-timeout][stalled-peer]") {
+#ifdef _WIN32
+    SKIP("Unix domain socket tests skipped on Windows");
+#endif
+
+#ifndef _WIN32
+    ScopedSigpipeIgnore sigpipeGuard;
+#endif
+
+    const auto queued_bytes_baseline = MuxMetricsRegistry::instance().snapshot().queuedBytes;
+
+    boost::asio::io_context io;
+    boost::asio::local::stream_protocol::socket client_sock(io);
+    boost::asio::local::stream_protocol::socket server_sock(io);
+    boost::asio::local::connect_pair(client_sock, server_sock);
+
+    // Shrink kernel socket buffers so the streaming response deterministically stalls
+    // when the peer never reads from client_sock.
+    {
+        boost::system::error_code opt_ec;
+        server_sock.set_option(boost::asio::socket_base::send_buffer_size(16384), opt_ec);
+        opt_ec.clear();
+        client_sock.set_option(boost::asio::socket_base::receive_buffer_size(16384), opt_ec);
+    }
+
+    RequestHandler::Config cfg;
+    cfg.enable_multiplexing = true;
+    cfg.enable_streaming = true;
+    cfg.write_timeout = std::chrono::seconds(1);
+    cfg.read_timeout = std::chrono::seconds(30); // Long read timeout: must NOT wait for this.
+    cfg.stream_chunk_timeout = std::chrono::milliseconds(5000);
+
+    auto processor = std::make_shared<LargeStreamingProcessor>(/*chunks=*/6,
+                                                               /*chunk_bytes=*/512ULL * 1024);
+    auto handler = std::make_shared<RequestHandler>(processor, cfg);
+
+    yams::compat::stop_source stop_source;
+    auto server_sock_ptr =
+        std::make_shared<boost::asio::local::stream_protocol::socket>(std::move(server_sock));
+    std::promise<void> handler_finished;
+    auto handler_future = handler_finished.get_future();
+
+    auto work = boost::asio::make_work_guard(io);
+    boost::asio::co_spawn(
+        io,
+        [handler, server_sock_ptr, token = stop_source.get_token(),
+         finished = std::move(handler_finished)]() mutable -> boost::asio::awaitable<void> {
+            co_await handler->handle_connection(server_sock_ptr, token, 1);
+            finished.set_value();
+        },
+        boost::asio::detached);
+
+    std::thread io_thread([&io]() { io.run(); });
+    struct IoThreadGuard {
+        yams::compat::stop_source& stop;
+        boost::asio::local::stream_protocol::socket& client;
+        boost::asio::executor_work_guard<boost::asio::io_context::executor_type>& guard;
+        std::thread& thread;
+        ~IoThreadGuard() {
+            [[maybe_unused]] const bool requested = stop.request_stop();
+            boost::system::error_code close_ec;
+            client.close(close_ec);
+            guard.reset();
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } io_guard{stop_source, client_sock, work, io_thread};
+
+    // Send a streaming SearchRequest and deliberately keep client_sock open without reading.
+    MessageFramer framer;
+    Message req_msg;
+    req_msg.version = PROTOCOL_VERSION;
+    req_msg.requestId = 505;
+    req_msg.expectsStreamingResponse = true;
+    req_msg.payload =
+        Request{std::in_place_type<SearchRequest>, SearchRequest{.query = "stalled-peer"}};
+    std::vector<uint8_t> frame;
+    REQUIRE(framer.frame_message_into(req_msg, frame));
+    boost::asio::write(client_sock, boost::asio::buffer(frame));
+
+    // FairWriter::drain hits the 1s write_timeout, latches connection_closing_, and cancels
+    // handle_connection's pending read — handler must exit promptly while client_sock is open.
+    const auto wait_status = handler_future.wait_for(5s);
+    REQUIRE(wait_status == std::future_status::ready);
+    REQUIRE(client_sock.is_open());
+
+    // The handler shuts the connection down rather than closing it: requests on other
+    // executors may still hold the socket, and the last owner (here, this test) closes the
+    // fd. A shut-down socket refuses writes even though the peer is still open.
+    {
+        boost::system::error_code write_ec;
+        const std::array<std::uint8_t, 1> probe{0};
+        (void)server_sock_ptr->write_some(boost::asio::buffer(probe), write_ec);
+        CHECK(write_ec);
+    }
+
+    [[maybe_unused]] const bool stop_requested = stop_source.request_stop();
+    {
+        boost::system::error_code close_ec;
+        client_sock.close(close_ec);
+    }
+    work.reset();
+    io_thread.join();
+
+    REQUIRE(MuxMetricsRegistry::instance().snapshot().queuedBytes == queued_bytes_baseline);
+}
+
+TEST_CASE("RequestHandlerIoEdge: request after an idle read timeout is still served",
+          "[daemon][ipc][io-edge][idle-timeout][reuse]") {
+#ifdef _WIN32
+    SKIP("Unix domain socket tests skipped on Windows");
+#else
+    ScopedSigpipeIgnore sigpipeGuard;
+
+    boost::asio::io_context io;
+    boost::asio::local::stream_protocol::socket client_sock(io);
+    boost::asio::local::stream_protocol::socket server_sock(io);
+    boost::asio::local::connect_pair(client_sock, server_sock);
+
+    RequestHandler::Config cfg;
+    cfg.enable_multiplexing = true;
+    cfg.enable_streaming = false;
+    cfg.read_timeout = std::chrono::seconds(1);
+
+    auto processor = std::make_shared<CountingStatusProcessor>();
+    auto handler = std::make_shared<RequestHandler>(processor, cfg);
+
+    yams::compat::stop_source stop_source;
+    auto server_sock_ptr =
+        std::make_shared<boost::asio::local::stream_protocol::socket>(std::move(server_sock));
+    std::promise<void> handler_finished;
+    auto handler_future = handler_finished.get_future();
+
+    auto work = boost::asio::make_work_guard(io);
+    boost::asio::co_spawn(
+        io,
+        [handler, server_sock_ptr, token = stop_source.get_token(),
+         finished = std::move(handler_finished)]() mutable -> boost::asio::awaitable<void> {
+            co_await handler->handle_connection(server_sock_ptr, token, 1);
+            finished.set_value();
+        },
+        boost::asio::detached);
+
+    std::thread io_thread([&io]() { io.run(); });
+    struct IoThreadGuard {
+        yams::compat::stop_source& stop;
+        boost::asio::local::stream_protocol::socket& client;
+        boost::asio::executor_work_guard<boost::asio::io_context::executor_type>& guard;
+        std::thread& thread;
+        ~IoThreadGuard() {
+            [[maybe_unused]] const bool requested = stop.request_stop();
+            boost::system::error_code close_ec;
+            client.close(close_ec);
+            guard.reset();
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } io_guard{stop_source, client_sock, work, io_thread};
+
+    // Let the persistent connection hit at least one idle read timeout. The timed-out
+    // read must be cancelled, not left pending to consume (and discard) the next frame.
+    std::this_thread::sleep_for(1500ms);
+
+    MessageFramer framer;
+    Message request_msg;
+    request_msg.version = PROTOCOL_VERSION;
+    request_msg.requestId = 606;
+    request_msg.payload = Request{std::in_place_type<StatusRequest>, StatusRequest{}};
+    std::vector<uint8_t> frame;
+    REQUIRE(framer.frame_message_into(request_msg, frame));
+    boost::asio::write(client_sock, boost::asio::buffer(frame));
+
+    pollfd pfd{};
+    pfd.fd = client_sock.native_handle();
+    pfd.events = POLLIN;
+    const int ready = ::poll(&pfd, 1, 2000);
+
+    bool response_received = false;
+    uint64_t response_request_id = 0;
+    bool status_ready = false;
+    if (ready > 0 && (pfd.revents & POLLIN) != 0) {
+        auto response = read_message(client_sock, framer);
+        response_received = true;
+        response_request_id = response.requestId;
+        if (auto* response_payload = std::get_if<Response>(&response.payload)) {
+            if (auto* status = std::get_if<StatusResponse>(response_payload)) {
+                status_ready = status->ready;
+            }
+        }
+    }
+
+    // Close from the IO thread so a stuck connection cannot hang the test on failure.
+    [[maybe_unused]] const bool stop_requested = stop_source.request_stop();
+    boost::asio::post(io, [server_sock_ptr]() {
+        boost::system::error_code close_ec;
+        server_sock_ptr->close(close_ec);
+    });
+    {
+        boost::system::error_code close_ec;
+        client_sock.close(close_ec);
+    }
+    work.reset();
+    io_thread.join();
+
+    REQUIRE(response_received);
+    REQUIRE(response_request_id == 606);
+    REQUIRE(status_ready);
+    REQUIRE(processor->calls() == 1);
+#endif
 }

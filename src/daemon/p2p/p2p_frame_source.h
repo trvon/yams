@@ -70,12 +70,14 @@ struct ChannelIdentity {
     std::string localNodeId;
     std::string peerCertCn;
     std::string peerSpkiPin;
+    std::string peerPublicKeyPem;
 };
 
 inline ChannelIdentity channelIdentity(const P2pConnection& connection) {
     return ChannelIdentity{.localNodeId = connection.localNodeId(),
                            .peerCertCn = connection.peerCertCn(),
-                           .peerSpkiPin = connection.peerSpkiPin()};
+                           .peerSpkiPin = connection.peerSpkiPin(),
+                           .peerPublicKeyPem = connection.peerPublicKeyPem()};
 }
 
 /// In-memory FrameSource over a byte buffer of length-prefixed frames. Reads consume the buffer;

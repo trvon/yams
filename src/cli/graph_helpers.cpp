@@ -5,42 +5,15 @@
 #include <filesystem>
 #include <optional>
 #include <string_view>
+#include <yams/app/services/graph_link_service.hpp>
 
 #include <yams/daemon/ipc/ipc_protocol_responses.h>
-#include <yams/metadata/path_utils.h>
 
 namespace yams::cli {
 
 std::vector<std::string> buildGraphDocumentNameCandidates(const std::string& name,
                                                           const std::filesystem::path& cwd) {
-    std::vector<std::string> candidates;
-    if (name.empty()) {
-        return candidates;
-    }
-
-    try {
-        const std::filesystem::path input(name);
-        const auto resolved = input.is_relative() ? cwd / input : input;
-        std::error_code ec;
-        const bool pathLike = !input.is_relative() || input.has_parent_path() ||
-                              std::filesystem::exists(resolved, ec);
-        if (pathLike) {
-            // Same normalization ingestion applies to stored paths (lexical + symlinks resolved).
-            auto stored = yams::metadata::computePathDerivedValues(
-                              resolved.lexically_normal().generic_string())
-                              .normalizedPath;
-            if (!stored.empty()) {
-                candidates.push_back(std::move(stored));
-            }
-        }
-    } catch (const std::exception& e) {
-        spdlog::trace("graph: path normalization failed for '{}': {}", name, e.what());
-    }
-
-    if (std::ranges::find(candidates, name) == candidates.end()) {
-        candidates.push_back(name);
-    }
-    return candidates;
+    return app::services::buildGraphDocumentNameCandidates(name, cwd);
 }
 
 std::string extractTopRelation(const std::string& relationSummary) {

@@ -202,6 +202,80 @@ TEST_CASE("Service Utils - Query snippets retain prefix fallback", "[utils][serv
     CHECK((result.text == utils::createSnippet(content, 10, true)));
 }
 
+TEST_CASE("Service Utils - Query snippets preserve ranking and case-insensitive edge cases",
+          "[utils][service][snippet]") {
+    SECTION("Case-insensitive single-term match picks earliest occurrence and skips leading "
+            "ellipsis at offset 0") {
+        const std::string atStart = "SearchEngine initializes hybrid retrieval pipelines.";
+        const auto startRes = utils::createQuerySnippet(atStart, "searchengine", 120, true);
+        CHECK(startRes.queryMatched);
+        CHECK(startRes.matchedTerms == 1);
+        CHECK(startRes.sourceOffset == 0);
+        CHECK(startRes.text.rfind("... ", 0) != 0);
+        CHECK(startRes.text.find("SearchEngine") != std::string::npos);
+
+        const std::string repeated = std::string(300, 'a') + "\nFIRST_TARGET alpha\n" +
+                                     std::string(500, 'b') + "\nFIRST_TARGET beta\n";
+        const auto firstRes = utils::createQuerySnippet(repeated, "first_target", 120, true);
+        CHECK(firstRes.queryMatched);
+        CHECK(firstRes.matchedTerms == 1);
+        CHECK(firstRes.text.find("FIRST_TARGET alpha") != std::string::npos);
+        CHECK(firstRes.text.find("FIRST_TARGET beta") == std::string::npos);
+    }
+
+    SECTION("Multi-term match prefers denser later window over earlier partial match") {
+        const std::string content =
+            std::string(400, 'x') + "\nmetadata only here\n" + std::string(2000, 'y') +
+            "\nMetadata Repository Connection Pool ready\n" + std::string(1000, 'z');
+        const auto res =
+            utils::createQuerySnippet(content, "metadata repository connection pool", 160, true);
+        CHECK(res.queryMatched);
+        CHECK(res.matchedTerms == 4);
+        CHECK(res.text.find("Metadata Repository Connection Pool") != std::string::npos);
+    }
+
+    SECTION("Equal coverage breaks ties by total matched characters then earliest position") {
+        const std::string content = std::string(300, 'a') + "\nshortTag only\n" +
+                                    std::string(2000, 'b') + "\nveryLongIdentifierToken here\n" +
+                                    std::string(2000, 'c') + "\nveryLongIdentifierToken second\n";
+        const auto res =
+            utils::createQuerySnippet(content, "shortTag veryLongIdentifierToken", 120, true);
+        CHECK(res.queryMatched);
+        CHECK(res.matchedTerms == 1);
+        CHECK(res.text.find("veryLongIdentifierToken here") != std::string::npos);
+        CHECK(res.text.find("second") == std::string::npos);
+    }
+
+    SECTION("Terms outside coverage window are not combined and digit/underscore terms match") {
+        const std::string content =
+            std::string(200, 'a') + "\n_2026_alpha\n" + std::string(2000, 'b') + "\n99_beta\n";
+        const auto res = utils::createQuerySnippet(content, "_2026_alpha 99_beta", 120, true);
+        CHECK(res.queryMatched);
+        CHECK(res.matchedTerms == 1);
+        CHECK(res.text.find("_2026_alpha") != std::string::npos);
+    }
+
+    SECTION("Terms starting just before windowEnd are counted inside the window") {
+        // With maxLength=120, coverageWindow=360, anchor at 200 gives window [110, 470).
+        // Placing "repository" at offset 466 (starts < 470, ends at 476 > 470) must still count.
+        std::string content(600, 'a');
+        content.replace(200, 8, "metadata");
+        content.replace(466, 10, "repository");
+        const auto res = utils::createQuerySnippet(content, "metadata repository", 120, true);
+        CHECK(res.queryMatched);
+        CHECK(res.matchedTerms == 2);
+        CHECK(res.text.find("metadata") != std::string::npos);
+    }
+
+    SECTION("Matches past 128 KiB scan cap fall back to document prefix") {
+        const std::string content =
+            "HeaderPrefix " + std::string(140 * 1024, 'x') + " LateNeedleToken";
+        const auto res = utils::createQuerySnippet(content, "LateNeedleToken", 80, true);
+        CHECK_FALSE(res.queryMatched);
+        CHECK(res.text.find("HeaderPrefix") != std::string::npos);
+    }
+}
+
 TEST_CASE("Path projection gives paths-only responses one shared contract",
           "[utils][service][paths-only]") {
     SearchResponse resp;

@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace yams::daemon {
 class DaemonClient;
@@ -46,6 +47,8 @@ struct DocumentGraphLookupOptions {
     // Max related documents; 0 keeps the daemon's default caps.
     std::size_t limit{0};
     bool verbose{false};
+    // Optional relation filter (-r/--relation); when non-empty, traverses doc:<hash> via KG.
+    std::string relationFilter;
     // Base for a relative name; relative names are sent as the absolute stored path first.
     std::filesystem::path cwd;
 };

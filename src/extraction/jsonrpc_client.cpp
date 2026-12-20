@@ -9,8 +9,7 @@
 
 namespace yams::extraction {
 
-JsonRpcClient::JsonRpcClient(PluginProcess& process)
-    : process_(process), next_id_(1), read_pos_(0) {}
+JsonRpcClient::JsonRpcClient(PluginProcess& process) : process_(process), next_id_(1) {}
 
 std::optional<json> JsonRpcClient::call(std::string_view method, json params,
                                         std::chrono::milliseconds timeout) {
@@ -50,38 +49,71 @@ std::optional<json> JsonRpcClient::call(std::string_view method, json params,
             continue;
         }
 
-        // Validate JSON-RPC version
-        if (!response->contains("jsonrpc") || (*response)["jsonrpc"] != "2.0") {
-            spdlog::error("JsonRpcClient: Invalid JSON-RPC version in response");
+        try {
+            if (!response->is_object()) {
+                spdlog::error("JsonRpcClient: Response is not a JSON object");
+                return std::nullopt;
+            }
+
+            // Validate JSON-RPC version
+            const auto verIt = response->find("jsonrpc");
+            if (verIt == response->end() || !verIt->is_string() ||
+                verIt->get_ref<const std::string&>() != "2.0") {
+                spdlog::error("JsonRpcClient: Invalid JSON-RPC version in response");
+                return std::nullopt;
+            }
+
+            // Check if this is our response
+            const auto idIt = response->find("id");
+            if (idIt == response->end() || !idIt->is_number_integer()) {
+                spdlog::error("JsonRpcClient: Response missing integer 'id' field");
+                return std::nullopt;
+            }
+            const int responseId = idIt->get<int>();
+            if (responseId == id) {
+                spdlog::debug("JsonRpcClient: Got response for id={} method='{}'", id, method);
+
+                // Check for error response
+                if (const auto errIt = response->find("error"); errIt != response->end()) {
+                    if (errIt->is_object()) {
+                        int errCode = -1;
+                        if (const auto codeIt = errIt->find("code");
+                            codeIt != errIt->end() && codeIt->is_number_integer()) {
+                            errCode = codeIt->get<int>();
+                        }
+                        std::string errMsg = "unknown";
+                        if (const auto msgIt = errIt->find("message");
+                            msgIt != errIt->end() && msgIt->is_string()) {
+                            errMsg = msgIt->get_ref<const std::string&>();
+                        }
+                        spdlog::error("JsonRpcClient: RPC error for '{}': code={}, message={}",
+                                      method, errCode, errMsg);
+                    } else {
+                        spdlog::error("JsonRpcClient: Malformed RPC error payload for '{}'",
+                                      method);
+                    }
+                    return std::nullopt;
+                }
+
+                // Extract result
+                const auto resIt = response->find("result");
+                if (resIt == response->end()) {
+                    spdlog::error("JsonRpcClient: Response missing 'result' field");
+                    return std::nullopt;
+                }
+
+                return *resIt;
+            }
+
+            // This response is for a different request ID - log and continue waiting
+            // This can happen if a previous request timed out but the response arrived late
+            spdlog::debug("JsonRpcClient: Discarding response for old id={} (expected {})",
+                          responseId, id);
+        } catch (const json::exception& e) {
+            spdlog::error("JsonRpcClient: Malformed JSON-RPC response for '{}': {}", method,
+                          e.what());
             return std::nullopt;
         }
-
-        // Check if this is our response
-        int responseId = response->value("id", -1);
-        if (responseId == id) {
-            spdlog::debug("JsonRpcClient: Got response for id={} method='{}'", id, method);
-
-            // Check for error response
-            if (response->contains("error")) {
-                auto& error = (*response)["error"];
-                spdlog::error("JsonRpcClient: RPC error for '{}': code={}, message={}", method,
-                              error.value("code", -1), error.value("message", "unknown"));
-                return std::nullopt;
-            }
-
-            // Extract result
-            if (!response->contains("result")) {
-                spdlog::error("JsonRpcClient: Response missing 'result' field");
-                return std::nullopt;
-            }
-
-            return (*response)["result"];
-        }
-
-        // This response is for a different request ID - log and continue waiting
-        // This can happen if a previous request timed out but the response arrived late
-        spdlog::debug("JsonRpcClient: Discarding response for old id={} (expected {})", responseId,
-                      id);
     }
 
     // Timeout
@@ -107,31 +139,13 @@ void JsonRpcClient::notify(std::string_view method, json params) {
 }
 
 std::optional<json> JsonRpcClient::read_next_response() {
-    auto data = process_.read_stdout();
-
-    if (data.empty()) {
-        return std::nullopt;
-    }
-
-    // Look for a complete JSON line (terminated by newline)
-    std::string_view buffer{reinterpret_cast<const char*>(data.data()), data.size()};
-    size_t newline_pos = buffer.find('\n');
-
-    if (newline_pos == std::string::npos) {
-        // No complete line yet
-        return std::nullopt;
-    }
-
-    // Extract the line and consume it from the buffer
-    std::string line{buffer.substr(0, newline_pos)};
-    process_.consume_stdout(newline_pos + 1); // +1 to include the newline
-
-    if (line.empty()) {
+    auto line = process_.read_stdout_line();
+    if (!line || line->empty()) {
         return std::nullopt;
     }
 
     try {
-        return json::parse(line);
+        return json::parse(*line);
     } catch (const json::exception& e) {
         spdlog::error("JsonRpcClient: JSON parse error: {}", e.what());
         return std::nullopt;

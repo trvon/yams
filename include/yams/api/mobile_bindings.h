@@ -266,10 +266,20 @@ yams_mobile_search_execute(yams_mobile_context_t* ctx, const yams_mobile_search_
 
 YAMS_MOBILE_API void yams_mobile_search_result_destroy(yams_mobile_search_result_t* result);
 
+/* Stores a document on disk. When out_hash is non-null, it receives a
+ * thread-local UTF-8 view of the resulting SHA-256 hash valid until the next
+ * yams_mobile_store_document or yams_mobile_download call on the same thread.
+ * Copy the bytes before making another call; do NOT pass out_hash to
+ * yams_mobile_string_view_destroy. */
 YAMS_MOBILE_API yams_mobile_status yams_mobile_store_document(
     yams_mobile_context_t* ctx, const yams_mobile_document_store_request* request,
     yams_mobile_string_view* out_hash);
 
+/* Downloads a URL and stores it. When out_hash is non-null, it receives a
+ * thread-local UTF-8 view of the resulting SHA-256 hash valid until the next
+ * yams_mobile_store_document or yams_mobile_download call on the same thread.
+ * Copy the bytes before making another call; do NOT pass out_hash to
+ * yams_mobile_string_view_destroy. */
 YAMS_MOBILE_API yams_mobile_status yams_mobile_download(yams_mobile_context_t* ctx,
                                                         const yams_mobile_download_request* request,
                                                         yams_mobile_string_view* out_hash);
@@ -324,6 +334,9 @@ yams_mobile_metadata_result_json(const yams_mobile_metadata_result_t* result);
 YAMS_MOBILE_API yams_mobile_string_view
 yams_mobile_vector_status_result_json(const yams_mobile_vector_status_result_t* result);
 
+/* Returned views are owned by `result` and remain valid until the
+ * corresponding `*_result_destroy` call (simultaneous json + stats_json views
+ * are safe in both embedded and daemon modes). */
 YAMS_MOBILE_API yams_mobile_string_view
 yams_mobile_grep_result_stats_json(const yams_mobile_grep_result_t* result);
 
@@ -395,6 +408,29 @@ typedef struct yams_mobile_diff_request {
     const char* hash_b; // second document hash (or nullptr for latest)
 } yams_mobile_diff_request;
 
+/* Version history of one logical document (path series). Give either the
+ * exact stored path or a document hash; the hash resolves its path. */
+typedef struct yams_mobile_versions_request {
+    yams_mobile_request_header header;
+    const char* path;          // exact stored path (preferred), or nullptr
+    const char* document_hash; // any version's hash, or nullptr
+    uint32_t limit;            // 0 = default (200)
+} yams_mobile_versions_request;
+
+/* Word geometry for one page of a PDF on disk. */
+typedef struct yams_mobile_pdf_layout_request {
+    yams_mobile_request_header header;
+    const char* path; // PDF file on disk
+    int32_t page;     // 0-based page
+} yams_mobile_pdf_layout_request;
+
+/* Full-text indexing of a stored PDF's text. */
+typedef struct yams_mobile_pdf_index_request {
+    yams_mobile_request_header header;
+    const char* document_hash; // stored PDF
+    uint32_t force;            // 1 = re-extract even when text is already indexed
+} yams_mobile_pdf_index_request;
+
 typedef struct yams_mobile_cat_request {
     yams_mobile_request_header header;
     const char* hash; // document hash to retrieve raw content
@@ -438,10 +474,46 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_diff(yams_mobile_context_t* ctx,
                                                     yams_mobile_string_view* out_diff);
 YAMS_MOBILE_API void yams_mobile_string_view_destroy(yams_mobile_string_view* sv);
 
+/* Lists every stored version of a document, oldest first, as a JSON array of
+ * {id, path, name, hash, size, mime, version, indexedTime, isLatest}. Embedded
+ * mode only (UNAVAILABLE through a daemon). Free with
+ * yams_mobile_metadata_result_destroy; read with yams_mobile_metadata_result_json. */
+YAMS_MOBILE_API yams_mobile_status
+yams_mobile_list_versions(yams_mobile_context_t* ctx, const yams_mobile_versions_request* request,
+                          yams_mobile_metadata_result_t** out_result);
+
+/* Page geometry and words of one PDF page, as JSON:
+ *   {"pageCount":N,"page":P,"mediaBox":[x0,y0,x1,y1],"cropBox":[...],
+ *    "rotation":0|90|180|270,"words":[[x0,y0,x1,y1,emSize,"text"],...]}
+ * Boxes are in PDF user space (y up); the visible page is the crop box turned
+ * clockwise by rotation. ctx may be NULL: the call reads only the file and is
+ * safe from any thread. UNAVAILABLE when the library was built without PDF
+ * support. Free with yams_mobile_metadata_result_destroy. */
+YAMS_MOBILE_API yams_mobile_status
+yams_mobile_pdf_layout(yams_mobile_context_t* ctx, const yams_mobile_pdf_layout_request* request,
+                       yams_mobile_metadata_result_t** out_result);
+
+/* Extracts a stored PDF's text and adds it to the full-text index (and the
+ * content used for embeddings). Embedded mode only. out_text_bytes, when not
+ * null, receives the indexed text length: 0 for a PDF with no text layer.
+ * Storing a PDF with yams_mobile_store_document already does this; call it to
+ * index PDFs stored before the library had PDF support. */
+YAMS_MOBILE_API yams_mobile_status
+yams_mobile_pdf_index_text(yams_mobile_context_t* ctx, const yams_mobile_pdf_index_request* request,
+                           uint64_t* out_text_bytes);
+
 YAMS_MOBILE_API yams_mobile_status yams_mobile_cat(yams_mobile_context_t* ctx,
                                                    const yams_mobile_cat_request* request,
                                                    yams_mobile_string_view* out_content);
 YAMS_MOBILE_API void yams_mobile_cat_result_destroy(yams_mobile_string_view* content);
+
+/* Streams a stored document's raw bytes directly to `dest_path` without
+ * buffering the full document in memory. Writes to a sibling temporary file
+ * and atomically renames to `dest_path` on success, cleaning up the temporary
+ * file on failure. Embedded mode only (UNAVAILABLE through a daemon). */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_export_document_to_file(yams_mobile_context_t* ctx,
+                                                                       const char* hash,
+                                                                       const char* dest_path);
 
 YAMS_MOBILE_API yams_mobile_status yams_mobile_restore(yams_mobile_context_t* ctx,
                                                        const yams_mobile_restore_request* request,
@@ -460,6 +532,70 @@ yams_mobile_get_embedding_info(yams_mobile_context_t* ctx, yams_mobile_embedding
 YAMS_MOBILE_API yams_mobile_status yams_mobile_doctor(yams_mobile_context_t* ctx,
                                                       yams_mobile_string_view* out_report);
 YAMS_MOBILE_API void yams_mobile_doctor_result_destroy(yams_mobile_string_view* report);
+
+/* --- Sync (pairing invites, peer trust, status, trigger) --- */
+
+/* Current sync state for this context, as JSON:
+ *   {"protocolVersion":1,"corpusId":"...","localNodeId":"...","localRole":"writer|reader",
+ *    "onDeviceOnly":false,"peers":[...],"pendingDeltas":0,"lastSyncUnixSec":0}
+ * Free out_json with yams_mobile_string_view_destroy. */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_status(yams_mobile_context_t* ctx,
+                                                           yams_mobile_string_view* out_json);
+
+/* Generate a single-use pairing invite and yams:// URI.
+ * request_json: {"host":"...","port":8443,"corpusId":"...","epoch":1,
+ *                "role":"writer|reader","ttlSec":600}
+ * out_json: {"uri":"yams://...","token":"...","nonceHex":"...",
+ *            "expiresAtUnixSec":...,"role":"...","corpusId":"...","epoch":...}
+ * Free out_json with yams_mobile_string_view_destroy. */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_generate_invite(
+    yams_mobile_context_t* ctx, const char* request_json, yams_mobile_string_view* out_json);
+
+/* Preview or accept a pairing invite URI, computing the 6-digit SAS code.
+ * request_json: {"uri":"yams://...","confirmedSas":"..."} or
+ *               {"uri":"yams://...","confirm":false}
+ * out_json: {"enrolled":true|false,"peerNodeId":"...","role":"...",
+ *            "sasCode":"123456","corpusId":"...","epoch":...}
+ * Free out_json with yams_mobile_string_view_destroy. */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_accept_invite(
+    yams_mobile_context_t* ctx, const char* request_json, yams_mobile_string_view* out_json);
+
+/* Revoke an enrolled peer after a monotonic counter threshold.
+ * request_json: {"nodeId":"...","revokedAfterCounter":N}
+ * out_json: {"revoked":true,"nodeId":"...","revokedAfterCounter":N}
+ * Free out_json with yams_mobile_string_view_destroy. */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_revoke_peer(yams_mobile_context_t* ctx,
+                                                                const char* request_json,
+                                                                yams_mobile_string_view* out_json);
+
+/* Trigger a sync cycle (auto or lan). Returns UNAVAILABLE when
+ * onDeviceOnly is active.
+ * request_json: {"mode":"auto|lan","dryRun":true|false}
+ * out_json: {"triggered":true,"mode":"...","peerCount":N,"syncedAtUnixSec":...}
+ * Free out_json with yams_mobile_string_view_destroy. */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_trigger(yams_mobile_context_t* ctx,
+                                                            const char* request_json,
+                                                            yams_mobile_string_view* out_json);
+
+/* Execute a read-only remote search over an authenticated P2P query session.
+ * request_json: {"query":"...","limit":20,"tags":[...],"searchType":"hybrid",
+ *                "peerNodeId":"...","timeoutMs":15000}
+ * out_json: {"type":"remote_search_result","ok":true,"query":"...","total":N,
+ *            "results":[...],"peerNodeId":"..."}
+ * Free out_json with yams_mobile_string_view_destroy. */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_remote_search(
+    yams_mobile_context_t* ctx, const char* request_json, yams_mobile_string_view* out_json);
+
+/* Fetch a document by SHA-256 hash over an authenticated P2P query session,
+ * verifying SHA-256 and optionally persisting it offline.
+ * request_json: {"hash":"<64-hex>","maxBytes":16777216,"saveOffline":false,
+ *                "tempPath":"...","peerNodeId":"...","timeoutMs":15000}
+ * out_json: {"hash":"...","title":"...","path":"...","mime_type":"...","size":N,
+ *            "tags":[...],"savedOffline":true|false,"text":"..."|"base64":"..."|"tempPath":"..."}
+ * Free out_json with yams_mobile_string_view_destroy. */
+YAMS_MOBILE_API yams_mobile_status yams_mobile_sync_remote_fetch(yams_mobile_context_t* ctx,
+                                                                 const char* request_json,
+                                                                 yams_mobile_string_view* out_json);
 
 #ifdef __cplusplus
 } // extern "C"

@@ -3,6 +3,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "../../common/test_helpers_catch2.h"
+
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -65,19 +67,7 @@ std::unique_ptr<yams::storage::FilesystemBackend> makeBackend(const std::filesys
     return backend;
 }
 
-struct TempDirGuard {
-    TempDirGuard() {
-        path = std::filesystem::temp_directory_path() /
-               ("yams-vector-sync-" +
-                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        std::filesystem::create_directories(path);
-    }
-    ~TempDirGuard() {
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-    }
-    std::filesystem::path path;
-};
+using TempDirGuard = yams::test::TempDirGuard;
 
 } // namespace
 
@@ -102,7 +92,7 @@ TEST_CASE("vector sync classifies only eligible models across the complete pinne
     auto sourceBad = makeVectorDb(badDimensions);
     auto sourceGood = makeVectorDb(4);
     auto target = makeVectorDb(4);
-    MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"writer"}};
+    MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"writer"}};
     VectorSyncAdapter badPublisher{*sourceBad, writer};
     VectorSyncAdapter publisher{*sourceGood, writer};
     const auto makeRecord = [](std::string chunk, std::string model, std::size_t dim,
@@ -136,7 +126,7 @@ TEST_CASE("vector sync classifies only eligible models across the complete pinne
     MemorySyncConfig config{"reader"};
     config.exclusiveBackend = true;
     config.limits.maxIndexObjectsPerSync = 1;
-    MemorySyncService reader{makeBackend(temp.path / "sync"), config};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), config};
     REQUIRE(reader.syncFully().has_value());
     REQUIRE(reader.mergedRecordCount() == 6);
     const auto badKey =
@@ -190,8 +180,8 @@ TEST_CASE("vector sync adapter converges an embedding from A to B",
     TempDirGuard temp;
     auto dbA = makeVectorDb(4);
     auto dbB = makeVectorDb(4);
-    MemorySyncService syncA{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService syncB{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService syncA{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService syncB{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     VectorSyncAdapter adapterA{*dbA, syncA};
     VectorSyncAdapter adapterB{*dbB, syncB};
 
@@ -253,7 +243,7 @@ TEST_CASE("vector adapter applies every exclusive winner beyond resident budgets
     std::vector<VectorRecord> records;
     std::size_t payloadBytes = 0;
     {
-        MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"writer"}};
+        MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"writer"}};
         VectorSyncAdapter publisher{*source, writer};
         for (int i = 0; i < 6; ++i) {
             VectorRecord record;
@@ -282,7 +272,7 @@ TEST_CASE("vector adapter applies every exclusive winner beyond resident budgets
     }
     MemorySyncConfig config{"reader", 60'000, "local-test-corpus", 1, limits};
     config.exclusiveBackend = true;
-    MemorySyncService reader{makeBackend(temp.path / "sync"), config};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), config};
     REQUIRE(reader.syncFully().has_value());
     REQUIRE(reader.mergedRecordCount() == records.size());
     VectorSyncAdapter consumer{*target, reader};
@@ -318,8 +308,8 @@ TEST_CASE("vector model conflicts are classified before mutation across page bou
     auto sourceB = makeVectorDb(4);
     auto target = makeVectorDb(4);
     {
-        MemorySyncService syncA{makeBackend(temp.path / "sync"), MemorySyncConfig{"A"}};
-        MemorySyncService syncB{makeBackend(temp.path / "sync"), MemorySyncConfig{"B"}};
+        MemorySyncService syncA{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A"}};
+        MemorySyncService syncB{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B"}};
         VectorSyncAdapter publisherA{*sourceA, syncA};
         VectorSyncAdapter publisherB{*sourceB, syncB};
         const auto publish = [](VectorDatabase& database, VectorSyncAdapter& publisher,
@@ -345,7 +335,7 @@ TEST_CASE("vector model conflicts are classified before mutation across page bou
     // must still see both models before choosing whether to mutate this chunk.
     MemorySyncConfig config{"reader", 60'000, "local-test-corpus", 1, limits};
     config.exclusiveBackend = true;
-    MemorySyncService reader{makeBackend(temp.path / "sync"), config};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), config};
     REQUIRE(reader.syncFully().has_value());
     REQUIRE(reader.mergedRecordCount() == 6);
     VectorSyncAdapter consumer{*target, reader};
@@ -372,8 +362,8 @@ TEST_CASE("vector sync adapter skips and reports payload identity mismatches",
     }
     TempDirGuard temp;
     auto target = makeVectorDb(4);
-    MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService reader{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     VectorSyncAdapter consumer{*target, reader};
 
     SECTION("value") {
@@ -442,8 +432,8 @@ TEST_CASE("vector sync adapter defers a record whose content has not replicated 
     }
     TempDirGuard temp;
     auto target = makeVectorDb(4);
-    MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService reader{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
 
     const std::string readyHash(64, 'a');
     const std::string waitingHash(64, 'b');
@@ -495,8 +485,8 @@ TEST_CASE("vector sync adapter reports a content probe error as a record failure
     }
     TempDirGuard temp;
     auto target = makeVectorDb(4);
-    MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService reader{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
 
     EmbeddingRecord record;
     record.model = "model";
@@ -530,8 +520,8 @@ TEST_CASE("vector sync adapter preserves rebuild dirty state after partial mutat
     }
     TempDirGuard temp;
     auto target = makeVectorDb(4);
-    MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService reader{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     bool rebuildDirty = false;
     bool failRebuild = true;
     std::size_t rebuildCalls = 0;
@@ -588,8 +578,8 @@ TEST_CASE("vector sync adapter skips every winner of a chunk claimed by two mode
     TempDirGuard temp;
     auto source = makeVectorDb(4);
     auto target = makeVectorDb(4);
-    MemorySyncService syncA{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService syncB{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService syncA{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService syncB{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     VectorSyncAdapter publisher{*source, syncA};
     VectorSyncAdapter consumer{*target, syncB};
 
@@ -622,8 +612,8 @@ TEST_CASE("vector sync adapter applies the valid winner of a batch with a malfor
     TempDirGuard temp;
     auto source = makeVectorDb(4);
     auto target = makeVectorDb(4);
-    MemorySyncService syncA{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService syncB{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService syncA{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService syncB{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     VectorSyncAdapter publisher{*source, syncA};
     VectorSyncAdapter consumer{*target, syncB};
     VectorRecord valid;
@@ -657,8 +647,8 @@ TEST_CASE("vector sync adapter propagates index rebuild failure and retries winn
     TempDirGuard temp;
     auto source = makeVectorDb(4);
     auto target = makeVectorDb(4);
-    MemorySyncService syncA{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService syncB{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService syncA{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService syncB{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     VectorSyncAdapter publisher{*source, syncA};
     bool failRebuild = true;
     VectorSyncAdapter consumer{*target, syncB};
@@ -692,7 +682,7 @@ TEST_CASE("vector sync adapter rejects publishing without identity",
 
     TempDirGuard temp;
     auto db = makeVectorDb(4);
-    MemorySyncService sync{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService sync{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
     VectorSyncAdapter adapter{*db, sync};
 
     VectorRecord record;
@@ -712,8 +702,8 @@ TEST_CASE("vector sync adapter applies good records past a bad one",
     }
     TempDirGuard temp;
     auto target = makeVectorDb(4);
-    MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService reader{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
     const std::string documentHash(64, 'd');
     const std::set<std::string> localContent{documentHash};
     const auto contentExists = [&](std::string_view hash) -> yams::Result<bool> {
@@ -799,8 +789,8 @@ TEST_CASE("vector sync adapter replaces a chunk's model when its old model is to
     }
     TempDirGuard temp;
     auto target = makeVectorDb(4);
-    MemorySyncService writer{makeBackend(temp.path / "sync"), MemorySyncConfig{"A", 50}};
-    MemorySyncService reader{makeBackend(temp.path / "sync"), MemorySyncConfig{"B", 50}};
+    MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
+    MemorySyncService reader{makeBackend(temp.path() / "sync"), MemorySyncConfig{"B", 50}};
 
     VectorRecord local;
     local.chunk_id = "chunk";

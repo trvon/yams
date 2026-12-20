@@ -33,7 +33,6 @@
 #   YAMS_DISABLE_RE2         - Disable RE2 dependency and use std::regex fallback (true/false)
 #   YAMS_COMPILER            - Force compiler (clang or gcc)
 #   YAMS_CPPSTD              - C++ standard (17, 20, 23)
-#   YAMS_ENABLE_MODULES      - Enable C++20 modules (true/false, auto-detected if not set)
 #   YAMS_LIBCXX_HARDENING    - libc++ hardening mode (none, fast, extensive, debug)
 #   YAMS_INSTALL_PREFIX      - Installation prefix (default: /usr/local or Homebrew)
 #   YAMS_ONNX_GPU            - GPU provider for ONNX (auto|cuda|coreml|migraphx|none, default: auto)
@@ -248,29 +247,6 @@ esac
 # Value for Meson project option
 MESON_CPPSTD="c++${CPPSTD}"
 
-if [[ -z "${YAMS_ENABLE_MODULES:-}" ]]; then
-	ENABLE_MODULES=false
-	if echo 'export module test; export int foo() { return 42; }' |
-		"${CXX:-c++}" -std=c++20 -fmodules -fsyntax-only -x c++ - >/dev/null 2>&1; then
-		ENABLE_MODULES=true
-		echo "Auto-detected C++20 module support (Clang -fmodules)"
-	elif echo 'export module test; export int foo() { return 42; }' |
-		"${CXX:-c++}" -std=c++20 -fmodules-ts -fsyntax-only -x c++ - >/dev/null 2>&1; then
-		ENABLE_MODULES=true
-		echo "Auto-detected C++20 module support (GCC -fmodules-ts)"
-	else
-		echo "C++20 modules not fully supported by compiler, disabled"
-	fi
-else
-	if [[ "${YAMS_ENABLE_MODULES}" == "true" ]]; then
-		ENABLE_MODULES=true
-		echo "C++20 modules enabled via YAMS_ENABLE_MODULES=true"
-	else
-		ENABLE_MODULES=false
-		echo "C++20 modules disabled via YAMS_ENABLE_MODULES=false"
-	fi
-fi
-
 # libc++ hardening mode (only applies when using libc++)
 # Options: none, fast, extensive, debug
 # Override with YAMS_LIBCXX_HARDENING=fast|extensive|debug|none
@@ -348,12 +324,17 @@ COMPILER_OVERRIDE=${YAMS_COMPILER:-}
 if [[ "${USE_PROFILE}" == "true" ]]; then
 	echo "Skipping compiler auto-detection (using profile: ${CONAN_HOST_PROFILE})"
 	# Still set CC/CXX for Meson if not already set
-	if [[ -z "${CC:-}" ]] && command -v clang >/dev/null 2>&1; then
-		export CC="clang"
-		export CXX="clang++"
-	elif [[ -z "${CC:-}" ]] && command -v gcc >/dev/null 2>&1; then
-		export CC="gcc"
-		export CXX="g++"
+	if [[ -z "${CC:-}" ]]; then
+		if [[ "${CONAN_HOST_PROFILE}" == *apple-clang* ]] && [[ -x /usr/bin/clang ]] && [[ -x /usr/bin/clang++ ]]; then
+			export CC="/usr/bin/clang"
+			export CXX="/usr/bin/clang++"
+		elif command -v clang >/dev/null 2>&1; then
+			export CC="clang"
+			export CXX="clang++"
+		elif command -v gcc >/dev/null 2>&1; then
+			export CC="gcc"
+			export CXX="g++"
+		fi
 	fi
 	# Add profile to Conan args
 	# build_type is already set for the host context at the top of CONAN_ARGS.
@@ -911,6 +892,25 @@ if [[ -n "${MESON_TOOLCHAIN_ARG}" ]]; then
 	MESON_ARGS+=("${MESON_TOOLCHAIN_ARG}" "${MESON_TOOLCHAIN_FILE}")
 fi
 
+# Conan's conan_meson_native.ini explicitly sets [binaries] c/cpp, which overrides
+# CC/CXX environment variables in Meson. Layer a tiny native file after Conan's so
+# ccache actually wraps native C/C++ compilations unless YAMS_SKIP_CCACHE=1.
+if [[ "${YAMS_SKIP_CCACHE:-}" != "1" && "${MESON_TOOLCHAIN_ARG}" == "--native-file" && -f "${MESON_TOOLCHAIN_FILE}" ]] && command -v ccache >/dev/null 2>&1; then
+	CCACHE_NATIVE_FILE="${BUILD_DIR}/ccache_native.ini"
+	CCACHE_BIN="$(command -v ccache)"
+	CONAN_C_BIN="$(awk -F= '/^[[:space:]]*c[[:space:]]*=/ { val=$2; gsub(/^[[:space:]]*[\x27"]|[\x27"][[:space:]]*$/, "", val); print val; exit }' "${MESON_TOOLCHAIN_FILE}")"
+	CONAN_CPP_BIN="$(awk -F= '/^[[:space:]]*cpp[[:space:]]*=/ { val=$2; gsub(/^[[:space:]]*[\x27"]|[\x27"][[:space:]]*$/, "", val); print val; exit }' "${MESON_TOOLCHAIN_FILE}")"
+	if [[ -n "${CONAN_C_BIN}" && -n "${CONAN_CPP_BIN}" && "${CONAN_C_BIN}" != *ccache* && "${CONAN_CPP_BIN}" != *ccache* && "${CONAN_C_BIN}" != "["* && "${CONAN_CPP_BIN}" != "["* ]]; then
+		cat >"${CCACHE_NATIVE_FILE}" <<EOF
+[binaries]
+c = ['${CCACHE_BIN}', '${CONAN_C_BIN}']
+cpp = ['${CCACHE_BIN}', '${CONAN_CPP_BIN}']
+EOF
+		MESON_EXTRA_NATIVE_FILES+=("${CCACHE_NATIVE_FILE}")
+		echo "--- Layered ccache native file: ${CCACHE_NATIVE_FILE} ---"
+	fi
+fi
+
 if [[ ${#MESON_EXTRA_NATIVE_FILES[@]} -gt 0 ]]; then
 	for extra_native_file in "${MESON_EXTRA_NATIVE_FILES[@]}"; do
 		MESON_ARGS+=("--native-file" "${extra_native_file}")
@@ -955,7 +955,7 @@ if [[ -f "${INTRO_OPTS_JSON}" ]]; then
 	PREV_CPPSTD=$(awk '/"name"\s*:\s*"cpp_std"/{flag=1} flag && /"value"/{gsub(/.*"value"\s*:\s*"|".*/,"",$0); print; exit}' "${INTRO_OPTS_JSON}" || true)
 fi
 
-MESON_OPTIONS=("-Dbuild-cli=true" "-Dcpp_std=${MESON_CPPSTD}" "-Denable-modules=${ENABLE_MODULES}")
+MESON_OPTIONS=("-Dbuild-cli=true" "-Dcpp_std=${MESON_CPPSTD}")
 if [[ -n "${YAMS_PROTOC_PATH}" ]]; then
 	MESON_OPTIONS+=("-Dprotoc-path=${YAMS_PROTOC_PATH}")
 fi
@@ -968,6 +968,7 @@ fi
 # Handle optional feature flags for Meson (must match Conan options)
 if [[ "${ENABLE_ONNX}" == "true" ]]; then
 	MESON_OPTIONS+=("-Denable-onnx=enabled")
+	MESON_OPTIONS+=("-Dplugin-onnx=true")
 else
 	MESON_OPTIONS+=("-Denable-onnx=disabled")
 	MESON_OPTIONS+=("-Dplugin-onnx=false")

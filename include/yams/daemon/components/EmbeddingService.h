@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yams/core/cpp23_features.hpp>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -16,6 +18,7 @@
 #include <boost/asio/strand.hpp>
 #include <yams/daemon/components/embedding_service_config.h>
 #include <yams/daemon/components/IComponent.h>
+#include <yams/daemon/components/InferBatchTracker.h>
 #include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/ServiceManagerFsm.h>
 #include <yams/metadata/document_metadata.h>
@@ -108,7 +111,7 @@ public:
         return semanticUpdateErrors_.load(std::memory_order_relaxed);
     }
     void setPhaseTimingSink(std::shared_ptr<EmbeddingPhaseTimingSink> sink) {
-        std::atomic_store_explicit(&phaseTimingSink_, std::move(sink), std::memory_order_release);
+        phaseTimingSink_.store(std::move(sink), std::memory_order_release);
     }
 
     /// Called with the hashes of the documents a job committed vectors for (new or re-embedded),
@@ -210,11 +213,7 @@ private:
     std::string lastDispatchedModel_;
 
     // Infer watchdog/instrumentation
-    std::atomic<uint64_t> inferSubBatchStarted_{0};
-    std::atomic<uint64_t> inferSubBatchCompleted_{0};
-    std::atomic<uint64_t> inferSubBatchLastDurationMs_{0};
-    std::atomic<uint64_t> inferSubBatchMaxDurationMs_{0};
-    std::atomic<uint64_t> inferSubBatchWarnCount_{0};
+    InferBatchTracker inferTracker_;
     std::atomic<uint64_t> semanticEdgesCreated_{0};
     std::atomic<uint64_t> semanticDocsProcessed_{0};
     std::atomic<uint64_t> semanticUpdateErrors_{0};
@@ -225,10 +224,7 @@ private:
     std::size_t semanticBackfillIdleTicks_{0};
     static constexpr std::size_t kSemanticBackfillIdleTickThreshold{4};
     static constexpr std::size_t kSemanticBackfillBatchLimit{64};
-    std::atomic<uint64_t> inferTokenCounter_{0};
-    std::shared_ptr<EmbeddingPhaseTimingSink> phaseTimingSink_;
-    mutable std::mutex inferTrackerMutex_;
-    std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> activeInferSubBatches_;
+    yams::features::AtomicSharedPtr<EmbeddingPhaseTimingSink> phaseTimingSink_;
     struct SemanticCorpusEntry {
         std::string hash;
         std::string filePath;
@@ -246,7 +242,7 @@ private:
     mutable std::mutex semanticGraphPendingMutex_;
     std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>>
         semanticGraphPendingByModel_;
-    std::shared_ptr<SpscQueue<InternalEventBus::EmbedJob>> embedChannel_;
+    yams::features::AtomicSharedPtr<SpscQueue<InternalEventBus::EmbedJob>> embedChannel_;
     std::vector<InternalEventBus::EmbedJob> pendingJobs_;
 };
 

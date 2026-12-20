@@ -101,16 +101,21 @@ int main(int argc, char* argv[]) {
                                   std::to_string(thread_count));
 
         // Create and run CLI with executor
-        const auto cliStart = std::chrono::steady_clock::now();
-        yams::cli::YamsCLI cli(io_context.get_executor());
-        yams::cli::cli_perf_trace("main.cli_ctor",
-                                  std::chrono::duration_cast<std::chrono::microseconds>(
-                                      std::chrono::steady_clock::now() - cliStart));
-        const auto runStart = std::chrono::steady_clock::now();
-        int result = cli.run(argc, argv);
-        yams::cli::cli_perf_trace("main.cli_run",
-                                  std::chrono::duration_cast<std::chrono::microseconds>(
-                                      std::chrono::steady_clock::now() - runStart));
+        int result = 0;
+        {
+            const auto cliStart = std::chrono::steady_clock::now();
+            auto cli = std::make_unique<yams::cli::YamsCLI>(io_context.get_executor());
+            yams::cli::cli_perf_trace("main.cli_ctor",
+                                      std::chrono::duration_cast<std::chrono::microseconds>(
+                                          std::chrono::steady_clock::now() - cliStart));
+            const auto runStart = std::chrono::steady_clock::now();
+            result = cli->run(argc, argv);
+            yams::cli::cli_perf_trace("main.cli_run",
+                                      std::chrono::duration_cast<std::chrono::microseconds>(
+                                          std::chrono::steady_clock::now() - runStart));
+            yams::cli::CliPerfTraceScope dtorScope("main.cli_dtor");
+            cli.reset();
+        }
 
         // Cleanup
         const auto cleanupStart = std::chrono::steady_clock::now();

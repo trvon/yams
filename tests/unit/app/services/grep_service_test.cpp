@@ -3,6 +3,7 @@
 #include <yams/api/content_store_builder.h>
 #include <yams/app/services/retrieval_path_policy.hpp>
 #include <yams/app/services/services.hpp>
+#include <yams/app/services/verified_blob_cache.hpp>
 #include <yams/compat/unistd.h>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
@@ -1247,6 +1248,194 @@ TEST_CASE("GrepService trigram-first candidate discovery avoids loading grepTrig
     CHECK(countingRepo->coverageCalls_ == 0);
     CHECK(countingRepo->uncoveredCalls_ == 1);
     CHECK(countingRepo->queryCandidatesCalls_ == 0);
+}
+
+TEST_CASE(
+    "GrepService skips batchGetContent when CAS succeeds and preserves fallback + CR edge cases",
+    "[grep][perf][fallback]") {
+    SKIP_GREP_ON_WINDOWS();
+
+    class CountingContentRepository final : public MetadataRepository {
+    public:
+        explicit CountingContentRepository(ConnectionPool& pool) : MetadataRepository(pool) {}
+
+        Result<std::unordered_map<int64_t, DocumentContent>>
+        batchGetContent(const std::vector<int64_t>& documentIds) override {
+            batchGetContentCalls_.fetch_add(1, std::memory_order_relaxed);
+            return MetadataRepository::batchGetContent(documentIds);
+        }
+
+        std::atomic<std::size_t> batchGetContentCalls_{0};
+    };
+
+    GrepFixture fixture;
+    auto countingRepo = std::make_shared<CountingContentRepository>(*fixture.pool_);
+
+    const std::string hitBody = "int alpha = 1;\nSearchEngine mainEngine;\nint beta = 2;\n";
+    const std::string missBody = "int gamma = 3;\nint delta = 4;\n";
+    const std::string crSplitBody = "prefix Search\rEngine suffix\n";
+    const std::string crlfBody = "line one\r\nSearchEngine crlfHit;\r\nline three\r\n";
+
+    fixture.addDocument("hit.cpp", hitBody);
+    fixture.addHotContent("hit.cpp", hitBody);
+    fixture.addDocument("miss.cpp", missBody);
+    fixture.addHotContent("miss.cpp", missBody);
+    fixture.addDocument("cr_split.cpp", crSplitBody);
+    fixture.addHotContent("cr_split.cpp", crSplitBody);
+    fixture.addDocument("crlf.cpp", crlfBody);
+    fixture.addHotContent("crlf.cpp", crlfBody);
+    for (const char* name : {"hit.cpp", "miss.cpp", "cr_split.cpp", "crlf.cpp"}) {
+        auto doc = countingRepo->findDocumentByExactPath((fixture.tmpDir_ / name).string());
+        REQUIRE(doc.has_value());
+        REQUIRE(doc.value().has_value());
+        auto updated = *doc.value();
+        updated.contentExtracted = true;
+        REQUIRE(countingRepo->updateDocument(updated).has_value());
+    }
+
+    AppContext ctx;
+    ctx.store = fixture.store_;
+    ctx.metadataRepo = countingRepo;
+    auto service = makeGrepService(ctx);
+
+    SECTION("CAS-backed scan avoids SQLite batchGetContent completely") {
+        GrepRequest req;
+        req.pattern = "SearchEngine";
+        req.regexOnly = true;
+        req.literalText = true;
+        auto res = service->grep(req);
+        REQUIRE(res.has_value());
+        CHECK(countingRepo->batchGetContentCalls_.load() == 0);
+
+        std::set<std::string> matched;
+        for (const auto& f : res.value().filesWith) {
+            matched.insert(std::filesystem::path(f).filename().string());
+        }
+        CHECK(matched == std::set<std::string>{"hit.cpp", "cr_split.cpp", "crlf.cpp"});
+
+        std::set<std::string> unmatched;
+        for (const auto& f : res.value().filesWithout) {
+            unmatched.insert(std::filesystem::path(f).filename().string());
+        }
+        CHECK(unmatched == std::set<std::string>{"miss.cpp"});
+    }
+
+    SECTION("Invert match preserves non-matching lines even with BMH literal") {
+        GrepRequest req;
+        req.pattern = "SearchEngine";
+        req.regexOnly = true;
+        req.literalText = true;
+        req.invert = true;
+        auto res = service->grep(req);
+        REQUIRE(res.has_value());
+        CHECK(countingRepo->batchGetContentCalls_.load() == 0);
+        // hit.cpp, miss.cpp, and crlf.cpp have non-matching lines; cr_split.cpp has only one line
+        // which matches SearchEngine after CR stripping.
+        CHECK(res.value().filesWith.size() == 3);
+    }
+
+    SECTION("Missing CAS blob falls back lazily to batchGetContent") {
+        AppContext fallbackCtx;
+        fallbackCtx.store = std::make_shared<RetrieveBytesFailStore>(fixture.store_);
+        fallbackCtx.metadataRepo = countingRepo;
+        auto fallbackService = makeGrepService(fallbackCtx);
+
+        GrepRequest req;
+        req.pattern = "SearchEngine";
+        req.regexOnly = true;
+        req.literalText = true;
+        auto res = fallbackService->grep(req);
+        REQUIRE(res.has_value());
+        CHECK(countingRepo->batchGetContentCalls_.load() >= 1);
+
+        std::set<std::string> matched;
+        for (const auto& f : res.value().filesWith) {
+            matched.insert(std::filesystem::path(f).filename().string());
+        }
+        CHECK(matched.contains("hit.cpp"));
+        CHECK(matched.contains("crlf.cpp"));
+    }
+}
+
+TEST_CASE("GrepService match-jumping fast path preserves exact line numbers, multi-hits, and regex",
+          "[grep][perf][match-jump]") {
+    SKIP_GREP_ON_WINDOWS();
+
+    GrepFixture fixture;
+    // Line 1: match at byte 0
+    // Line 2: non-match
+    // Line 3: two occurrences on one line
+    // Line 4: consecutive match line
+    // Line 5: regex literal false-positive (has Needle but not Needle\d+)
+    // Line 6: non-match
+    // Line 7 (no trailing newline): match at EOF
+    const std::string body = "Needle1 first line\n"
+                             "plain filler line\n"
+                             "double Needle2 and Needle3 here\n"
+                             "Needle4 consecutive\n"
+                             "NeedleWithoutDigit only\n"
+                             "another filler line\n"
+                             "tail Needle9";
+    fixture.addDocument("jump.cpp", body);
+
+    auto cache = std::make_shared<VerifiedBlobCache>();
+    AppContext ctx;
+    ctx.store = fixture.store_;
+    ctx.metadataRepo = fixture.repo_;
+    ctx.verifiedBlobCache = cache;
+    auto service = makeGrepService(ctx);
+
+    SECTION("Literal match-jumping reports exact 1-based line numbers and multi-hit count") {
+        // Run twice: first populates VerifiedBlobCache, second exercises cached hasCarriageReturn.
+        for (int pass = 0; pass < 2; ++pass) {
+            GrepRequest req;
+            req.pattern = "Needle";
+            req.literalText = true;
+            req.regexOnly = true;
+            auto res = service->grep(req);
+            REQUIRE(res.has_value());
+            REQUIRE(res.value().results.size() == 1);
+            const auto& file = res.value().results.front();
+            CHECK(file.matchCount == 6); // 1 + 2 + 1 + 1 + 1
+            REQUIRE(file.matches.size() == 5);
+            CHECK(file.matches[0].lineNumber == 1);
+            CHECK(file.matches[1].lineNumber == 3);
+            CHECK(file.matches[2].lineNumber == 4);
+            CHECK(file.matches[3].lineNumber == 5);
+            CHECK(file.matches[4].lineNumber == 7);
+            CHECK(file.matches[4].line == "tail Needle9");
+        }
+        CHECK(cache->stats().hits >= 1);
+    }
+
+    SECTION(
+        "Regex with required literal skips non-matching candidate lines without drifting lines") {
+        GrepRequest req;
+        req.pattern = "Needle[0-9]+";
+        req.regexOnly = true;
+        auto res = service->grep(req);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value().results.size() == 1);
+        const auto& file = res.value().results.front();
+        CHECK(file.matchCount == 5); // Line 5 ("NeedleWithoutDigit") excluded
+        REQUIRE(file.matches.size() == 4);
+        CHECK(file.matches[0].lineNumber == 1);
+        CHECK(file.matches[1].lineNumber == 3);
+        CHECK(file.matches[2].lineNumber == 4);
+        CHECK(file.matches[3].lineNumber == 7);
+    }
+
+    SECTION("maxCount stops cleanly under match-jumping") {
+        GrepRequest req;
+        req.pattern = "Needle";
+        req.literalText = true;
+        req.regexOnly = true;
+        req.maxCount = 3;
+        auto res = service->grep(req);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value().results.size() == 1);
+        CHECK(res.value().results.front().matches.size() == 2); // Line 1 (1) + Line 3 (2) = 3
+    }
 }
 
 #endif // _WIN32

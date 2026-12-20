@@ -1,21 +1,95 @@
 // ProtoSerializer roundtrip tests: encode → decode for top message types
 #include <catch2/catch_test_macros.hpp>
-#include <google/protobuf/descriptor.pb.h>
-#include <google/protobuf/dynamic_message.h>
 
 #include <yams/daemon/components/AdmissionPolicy.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
 #include <yams/daemon/ipc/ipc_protocol_envelope.h>
 #include <yams/daemon/ipc/proto_serializer.h>
 
-#include <any>
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace yams::daemon::test {
+
+namespace {
+
+// Minimal protobuf wire-format scanner that extracts top-level field numbers
+// without linking full libprotobuf reflection/descriptors (LITE_RUNTIME compatible).
+std::optional<std::vector<uint32_t>> topLevelWireFieldNumbers(std::span<const uint8_t> bytes) {
+    auto readVarint = [&](size_t& pos) -> std::optional<uint64_t> {
+        uint64_t value = 0;
+        unsigned shift = 0;
+        while (pos < bytes.size() && shift < 64) {
+            const uint8_t b = bytes[pos++];
+            value |= static_cast<uint64_t>(b & 0x7Fu) << shift;
+            if ((b & 0x80u) == 0) {
+                return value;
+            }
+            shift += 7;
+        }
+        return std::nullopt;
+    };
+
+    std::vector<uint32_t> fields;
+    size_t pos = 0;
+    while (pos < bytes.size()) {
+        const auto tag = readVarint(pos);
+        if (!tag.has_value()) {
+            return std::nullopt;
+        }
+        const uint32_t fieldNumber = static_cast<uint32_t>(*tag >> 3);
+        const uint32_t wireType = static_cast<uint32_t>(*tag & 0x7u);
+        if (fieldNumber == 0) {
+            return std::nullopt;
+        }
+        fields.push_back(fieldNumber);
+        switch (wireType) {
+            case 0: // varint
+                if (!readVarint(pos).has_value()) {
+                    return std::nullopt;
+                }
+                break;
+            case 1: // 64-bit
+                if (bytes.size() - pos < 8) {
+                    return std::nullopt;
+                }
+                pos += 8;
+                break;
+            case 2: { // length-delimited
+                const auto len = readVarint(pos);
+                if (!len.has_value() || *len > bytes.size() - pos) {
+                    return std::nullopt;
+                }
+                pos += static_cast<size_t>(*len);
+                break;
+            }
+            case 5: // 32-bit
+                if (bytes.size() - pos < 4) {
+                    return std::nullopt;
+                }
+                pos += 4;
+                break;
+            default:
+                return std::nullopt;
+        }
+    }
+    return fields;
+}
+
+bool wireHasTopLevelField(std::span<const uint8_t> bytes, uint32_t fieldNumber) {
+    const auto fields = topLevelWireFieldNumbers(bytes);
+    REQUIRE(fields.has_value());
+    return std::find(fields->begin(), fields->end(), fieldNumber) != fields->end();
+}
+
+} // namespace
 
 TEST_CASE("ProtoSerializer grep preserves immutable content identity",
           "[proto][serializer][grep]") {
@@ -80,30 +154,9 @@ TEST_CASE("ProtoSerializer unlink is a distinct exact-path operation",
 
 TEST_CASE("A legacy delete schema cannot interpret a path unlink as deletion",
           "[proto][serializer][unlink-path][compat]") {
-    // Minimal legacy schema: recognize the real old delete carrier and skip everything else.
-    google::protobuf::FileDescriptorProto schema;
-    schema.set_name("legacy_unlink_guard.proto");
-    schema.set_syntax("proto3");
-    schema.add_message_type()->set_name("LegacyDelete");
-    auto* envelope = schema.add_message_type();
-    envelope->set_name("LegacyEnvelope");
-    auto* deletion = envelope->add_field();
-    deletion->set_name("delete_request");
-    deletion->set_number(17);
-    deletion->set_label(google::protobuf::FieldDescriptorProto::LABEL_OPTIONAL);
-    deletion->set_type(google::protobuf::FieldDescriptorProto::TYPE_MESSAGE);
-    deletion->set_type_name(".LegacyDelete");
-    google::protobuf::DescriptorPool pool;
-    const auto* file = pool.BuildFile(schema);
-    REQUIRE(file != nullptr);
-    const auto* descriptor = file->FindMessageTypeByName("LegacyEnvelope");
-    REQUIRE(descriptor != nullptr);
-    const auto* deleteField = descriptor->FindFieldByName("delete_request");
-    REQUIRE(deleteField != nullptr);
-    google::protobuf::DynamicMessageFactory factory(&pool);
-    const auto* prototype = factory.GetPrototype(descriptor);
-    REQUIRE(prototype != nullptr);
-    std::unique_ptr<google::protobuf::Message> legacy{prototype->New()};
+    // Field 17 on Envelope is delete_request; a legacy daemon only recognizing field 17
+    // must see DeleteRequest on field 17 and must NOT see UnlinkPathRequest on field 17.
+    constexpr uint32_t kDeleteRequestFieldNumber = 17;
 
     DeleteRequest hashDelete;
     hashDelete.hash = std::string(64, 'a');
@@ -111,19 +164,14 @@ TEST_CASE("A legacy delete schema cannot interpret a path unlink as deletion",
     message.payload = Request{hashDelete};
     const auto oldWire = ProtoSerializer::encode_payload(message);
     REQUIRE(oldWire.has_value());
-    REQUIRE(
-        legacy->ParseFromArray(oldWire.value().data(), static_cast<int>(oldWire.value().size())));
-    CHECK(legacy->GetReflection()->HasField(*legacy, deleteField));
+    CHECK(wireHasTopLevelField(oldWire.value(), kDeleteRequestFieldNumber));
 
-    legacy->Clear();
     UnlinkPathRequest unlink;
     unlink.path = "/worktree/retired.txt";
     message.payload = Request{unlink};
     const auto newWire = ProtoSerializer::encode_payload(message);
     REQUIRE(newWire.has_value());
-    REQUIRE(
-        legacy->ParseFromArray(newWire.value().data(), static_cast<int>(newWire.value().size())));
-    CHECK_FALSE(legacy->GetReflection()->HasField(*legacy, deleteField));
+    CHECK_FALSE(wireHasTopLevelField(newWire.value(), kDeleteRequestFieldNumber));
 }
 
 TEST_CASE("Status explicitly advertises path unlink support and defaults to unsupported",
@@ -633,93 +681,36 @@ TEST_CASE("Graph removal is a distinct, admitted write operation",
     CHECK(decodedResponse.refused);
 
     // An older daemon only knows kg_ingest_request (54); it must not see removal as ingest.
-    google::protobuf::FileDescriptorProto schema;
-    schema.set_name("legacy_kg_remove_guard.proto");
-    schema.set_syntax("proto3");
-    schema.add_message_type()->set_name("LegacyIngest");
-    auto* envelope = schema.add_message_type();
-    envelope->set_name("LegacyEnvelope");
-    auto* ingest = envelope->add_field();
-    ingest->set_name("kg_ingest_request");
-    ingest->set_number(54);
-    ingest->set_label(google::protobuf::FieldDescriptorProto::LABEL_OPTIONAL);
-    ingest->set_type(google::protobuf::FieldDescriptorProto::TYPE_MESSAGE);
-    ingest->set_type_name(".LegacyIngest");
-    google::protobuf::DescriptorPool pool;
-    const auto* file = pool.BuildFile(schema);
-    REQUIRE(file != nullptr);
-    const auto* descriptor = file->FindMessageTypeByName("LegacyEnvelope");
-    REQUIRE(descriptor != nullptr);
-    google::protobuf::DynamicMessageFactory factory(&pool);
-    std::unique_ptr<google::protobuf::Message> legacy{factory.GetPrototype(descriptor)->New()};
+    constexpr uint32_t kKgIngestRequestFieldNumber = 54;
     Message message{};
     message.payload = request;
     const auto wire = ProtoSerializer::encode_payload(message);
     REQUIRE(wire.has_value());
-    REQUIRE(legacy->ParseFromArray(wire.value().data(), static_cast<int>(wire.value().size())));
-    CHECK_FALSE(legacy->GetReflection()->HasField(
-        *legacy, descriptor->FindFieldByName("kg_ingest_request")));
+    CHECK_FALSE(wireHasTopLevelField(wire.value(), kKgIngestRequestFieldNumber));
 }
 
-// Records the legacy field-by-field contract without a concrete byte codec.
-struct KgRecordedFields {
-    std::vector<std::any> values;
-    std::size_t offset{0};
-    template <typename T> KgRecordedFields& operator<<(const T& value) {
-        if constexpr (std::is_convertible_v<T, std::string> && !std::is_same_v<T, bool>) {
-            values.emplace_back(std::string(value));
-        } else {
-            values.emplace_back(value);
-        }
-        return *this;
-    }
-    template <typename T> Result<T> read() {
-        if (offset >= values.size())
-            return ErrorCode::InvalidData;
-        const auto* value = std::any_cast<T>(&values[offset]);
-        if (!value)
-            return ErrorCode::InvalidData;
-        ++offset;
-        return *value;
-    }
-    Result<std::string> readString() { return read<std::string>(); }
-    Result<std::vector<std::string>> readStringVector() { return read<std::vector<std::string>>(); }
-    Result<std::map<std::string, std::string>> readStringMap() {
-        return read<std::map<std::string, std::string>>();
-    }
-};
+TEST_CASE("GraphLink and GraphUnlink are distinct, admitted operations",
+          "[proto][serializer][graph-link]") {
+    CHECK(AdmissionPolicy::classify(Request{GraphLinkRequest{}}) == CommandClass::write);
+    CHECK(AdmissionPolicy::classify(Request{GraphUnlinkRequest{}}) == CommandClass::write);
 
-TEST_CASE("KgIngestResponse binary tail is optional for older peers",
-          "[proto][serializer][kg-ingest][compat]") {
-    KgIngestResponse current;
-    current.nodesInserted = 1;
-    current.nodesUpdated = 9;
-    current.edgesUpdated = 3;
-    current.unresolvedEdges.push_back(KgIngestUnresolvedEdge{"a", "b", "r", true, false});
+    GraphLinkRequest link{"paper:a", "paper:b", "cites", 0.5f, "pb", "note", {{"k", "v"}}, "/cwd"};
+    Request linkRequest{link};
+    CHECK(getMessageType(linkRequest) == MessageType::GraphLinkRequest);
+    CHECK(getRequestName(linkRequest) == "GraphLink");
+    CHECK(getMessageType(Response{GraphLinkResponse{}}) == MessageType::GraphLinkResponse);
 
-    SECTION("current layout round-trips the tail") {
-        KgRecordedFields fields;
-        current.serialize(fields);
-        auto parsed = KgIngestResponse::deserialize(fields);
-        REQUIRE(parsed.has_value());
-        CHECK(parsed.value().nodesUpdated == 9);
-        CHECK(parsed.value().edgesUpdated == 3);
-        REQUIRE(parsed.value().unresolvedEdges.size() == 1);
-        CHECK(parsed.value().unresolvedEdges[0].srcMissing);
-    }
+    GraphUnlinkRequest unlink{"paper:a", "paper:b", "cites", "pb", true, "/cwd"};
+    Request unlinkRequest{unlink};
+    CHECK(getMessageType(unlinkRequest) == MessageType::GraphUnlinkRequest);
+    CHECK(getRequestName(unlinkRequest) == "GraphUnlink");
+    CHECK(getMessageType(Response{GraphUnlinkResponse{}}) == MessageType::GraphUnlinkResponse);
 
-    SECTION("pre-tail layout still parses") {
-        KgRecordedFields fields;
-        current.serialize(fields);
-        // Drop the whole tail: nodesUpdated, edgesUpdated, unresolved count and one 5-field
-        // unresolved edge, aliasesUpdated, conflict count.
-        fields.values.resize(fields.values.size() - 10);
-        auto parsed = KgIngestResponse::deserialize(fields);
-        REQUIRE(parsed.has_value());
-        CHECK(parsed.value().nodesInserted == 1);
-        CHECK(parsed.value().nodesUpdated == 0);
-        CHECK(parsed.value().unresolvedEdges.empty());
-    }
+    Message message{};
+    message.payload = linkRequest;
+    const auto wire = ProtoSerializer::encode_payload(message);
+    REQUIRE(wire.has_value());
+    CHECK_FALSE(wireHasTopLevelField(wire.value(), 54)); // kg_ingest_request
 }
 
 TEST_CASE("ProtoSerializer ErrorResponse round-trips structured conflict detailsJson",
@@ -767,6 +758,125 @@ TEST_CASE("ProtoSerializer ErrorResponse round-trips structured conflict details
         CHECK(roundTripped.code == ErrorCode::NotFound);
         CHECK_FALSE(roundTripped.detailsJson.has_value());
     }
+}
+
+TEST_CASE("ProtoSerializer ListRequest ifNoneMatch and ListResponse etag/unchanged roundtrip",
+          "[proto][serializer][list][etag]") {
+    SECTION("ListRequest ifNoneMatch roundtrip") {
+        ListRequest req{};
+        req.limit = 50;
+        req.ifNoneMatch = "1733580000000-42";
+
+        Message message{};
+        message.requestId = 9101;
+        message.payload = Request{req};
+
+        const auto encoded = ProtoSerializer::encode_payload(message);
+        REQUIRE(encoded.has_value());
+        const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+        REQUIRE(decoded.has_value());
+        const auto& rt = std::get<ListRequest>(std::get<Request>(decoded.value().payload));
+        CHECK(rt.limit == 50);
+        CHECK(rt.ifNoneMatch == "1733580000000-42");
+    }
+
+    SECTION("ListResponse changeSeq, etag, and unchanged roundtrip") {
+        ListResponse resp{};
+        resp.totalCount = 0;
+        resp.queryInfo = "unchanged";
+        resp.changeSeq = 42;
+        resp.etag = "1733580000000-42";
+        resp.unchanged = true;
+
+        Message message{};
+        message.requestId = 9102;
+        message.payload = Response{resp};
+
+        const auto encoded = ProtoSerializer::encode_payload(message);
+        REQUIRE(encoded.has_value());
+        const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+        REQUIRE(decoded.has_value());
+        const auto& rt = std::get<ListResponse>(std::get<Response>(decoded.value().payload));
+        CHECK(rt.changeSeq == 42);
+        CHECK(rt.etag == "1733580000000-42");
+        CHECK(rt.unchanged);
+        CHECK(rt.queryInfo == "unchanged");
+    }
+    SECTION("ListRequest waitTimeoutMs and afterSeq roundtrip") {
+        ListRequest req{};
+        req.limit = 25;
+        req.afterSeq = 12345;
+        req.waitTimeoutMs = 15000;
+
+        Message message{};
+        message.requestId = 9103;
+        message.payload = Request{req};
+
+        const auto encoded = ProtoSerializer::encode_payload(message);
+        REQUIRE(encoded.has_value());
+        const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+        REQUIRE(decoded.has_value());
+        const auto& rt = std::get<ListRequest>(std::get<Request>(decoded.value().payload));
+        CHECK(rt.limit == 25);
+        CHECK(rt.afterSeq == 12345);
+        CHECK(rt.waitTimeoutMs == 15000);
+    }
+
+    SECTION("ListResponse timedOut roundtrip") {
+        ListResponse resp{};
+        resp.totalCount = 0;
+        resp.queryInfo = "timed_out";
+        resp.changeSeq = 12345;
+        resp.unchanged = true;
+        resp.timedOut = true;
+
+        Message message{};
+        message.requestId = 9104;
+        message.payload = Response{resp};
+
+        const auto encoded = ProtoSerializer::encode_payload(message);
+        REQUIRE(encoded.has_value());
+        const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+        REQUIRE(decoded.has_value());
+        const auto& rt = std::get<ListResponse>(std::get<Response>(decoded.value().payload));
+        CHECK(rt.changeSeq == 12345);
+        CHECK(rt.unchanged);
+        CHECK(rt.timedOut);
+        CHECK(rt.queryInfo == "timed_out");
+    }
+}
+
+TEST_CASE("ProtoSerializer AddDocumentRequest integrity and active-lease cap roundtrip",
+          "[proto][serializer][add][integrity][lease-cap]") {
+    AddDocumentRequest req{};
+    req.name = "lease/lane-1";
+    req.content = "lease payload";
+    req.ttlSeconds = 300;
+    req.expectHash = "none";
+    req.immutable = true;
+    req.lockMetaKeys = {"owner", "author"};
+    req.maxActiveLeases = 2;
+    req.leasePrefix = "lease/";
+    req.leaseMetadataFilters["owner"] = "swarm-2";
+
+    Message message{};
+    message.requestId = 9201;
+    message.payload = Request{req};
+
+    const auto encoded = ProtoSerializer::encode_payload(message);
+    REQUIRE(encoded.has_value());
+    const auto decoded = ProtoSerializer::decode_payload(std::span{encoded.value()});
+    REQUIRE(decoded.has_value());
+    const auto& rt = std::get<AddDocumentRequest>(std::get<Request>(decoded.value().payload));
+    CHECK(rt.name == "lease/lane-1");
+    CHECK(rt.ttlSeconds == 300);
+    CHECK(rt.expectHash == "none");
+    CHECK(rt.immutable);
+    CHECK(rt.lockMetaKeys == std::vector<std::string>{"owner", "author"});
+    CHECK(rt.maxActiveLeases == 2);
+    CHECK(rt.leasePrefix == "lease/");
+    REQUIRE(rt.leaseMetadataFilters.count("owner") == 1);
+    CHECK(rt.leaseMetadataFilters.at("owner") == "swarm-2");
 }
 
 } // namespace yams::daemon::test

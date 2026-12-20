@@ -188,7 +188,21 @@ struct SqliteStatsObserver {
                   << " sourceid=" << sqlite3_sourceid() << '\n';
         active_ = this;
         // An unsupported provider is a failed observer control, never behavioral cache RED.
+        // Intentionally uses SQLite's auto-extension hook in-test to observe real connections
+        // without altering production connection setup.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
         const int rc = sqlite3_auto_extension(reinterpret_cast<void (*)()>(&initialize));
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
         if (rc != SQLITE_OK) {
             active_ = nullptr;
         }
@@ -196,7 +210,19 @@ struct SqliteStatsObserver {
     }
 
     ~SqliteStatsObserver() {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
         sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(&initialize));
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
         active_ = nullptr;
     }
 
@@ -205,7 +231,17 @@ struct SqliteStatsObserver {
 
     static int initialize(sqlite3* db, char**, const sqlite3_api_routines*) {
         auto* observer = active_;
-        if (observer == nullptr || !observer->observeNextConnection_.exchange(false)) {
+        if (observer == nullptr || !observer->observeNextConnection_.load()) {
+            return SQLITE_OK;
+        }
+        int expectedSkips = observer->skipNextConnections_.load();
+        while (expectedSkips > 0) {
+            if (observer->skipNextConnections_.compare_exchange_weak(expectedSkips,
+                                                                     expectedSkips - 1)) {
+                return SQLITE_OK;
+            }
+        }
+        if (!observer->observeNextConnection_.exchange(false)) {
             return SQLITE_OK;
         }
         const int rc = sqlite3_set_authorizer(db, &authorize, observer);
@@ -265,6 +301,7 @@ struct SqliteStatsObserver {
     // Constructor/rearm opens on this thread. Unrelated-thread opens cannot select the
     // context, and this thread's destructor cannot race an in-flight initializer.
     static inline thread_local SqliteStatsObserver* active_ = nullptr;
+    std::atomic<int> skipNextConnections_{0};
     std::atomic<bool> observeNextConnection_{true};
     std::atomic<size_t> attachments_{0};
     std::atomic<bool> denyBlockReads_{false};
@@ -1006,6 +1043,8 @@ TEST_CASE("ReferenceCounter restored statistics discard the previous connection 
     REQUIRE(changed.has_value());
     CHECK(changed.value().totalBlocks == 2u);
 
+    // Skip the temporary staged-backup validation connection opened before swapping live DB.
+    observer.skipNextConnections_.store(1);
     observer.observeNextConnection_.store(true);
     REQUIRE(fixture.refCounter->restore(backupPath).has_value());
     REQUIRE(observer.attachments_.load() == 2u);
@@ -1030,11 +1069,22 @@ TEST_CASE_METHOD(ReferenceCounterFixture,
                  "[storage][refcount][stats][cache][restore-failure]") {
     REQUIRE(refCounter->increment(generateHash(672), 512, 1024).has_value());
     REQUIRE(refCounter->getStats().has_value());
-    const auto missingBackup = std::filesystem::path(testDbPath.string() + ".does-not-exist");
-    REQUIRE_FALSE(refCounter->restore(missingBackup).has_value());
+
+    // A corrupt backup image is rejected during staged validation before the live database
+    // handle is closed; restore() fails with InvalidData and the live database stays intact.
+    const auto corruptBackup = std::filesystem::path(testDbPath.string() + ".corrupt-backup");
+    {
+        std::ofstream out(corruptBackup, std::ios::binary | std::ios::trunc);
+        out << "not-a-valid-sqlite-database";
+    }
+    const auto restoreRes = refCounter->restore(corruptBackup);
+    REQUIRE_FALSE(restoreRes.has_value());
+    CHECK(restoreRes.error().code == yams::ErrorCode::InvalidData);
     const auto stats = refCounter->getStats();
-    REQUIRE_FALSE(stats.has_value());
-    CHECK(stats.error().code == yams::ErrorCode::DatabaseError);
+    REQUIRE(stats.has_value());
+    CHECK(stats.value().totalBlocks == 1u);
+    std::error_code rmEc;
+    std::filesystem::remove(corruptBackup, rmEc);
 }
 
 TEST_CASE_METHOD(ReferenceCounterFixture, "ReferenceCounter statistics track local mutations",
@@ -1526,7 +1576,7 @@ TEST_CASE("ReferenceCounter restore rejects corrupt database image",
 
         auto restoreResult = counter.restore(corruptPath);
         CHECK_FALSE(restoreResult.has_value());
-        CHECK(restoreResult.error().code == yams::ErrorCode::DatabaseError);
+        CHECK(restoreResult.error().code == yams::ErrorCode::InvalidData);
     }
 
     cleanup();
@@ -3011,4 +3061,25 @@ TEST_CASE("ReferenceCounter opens refs.db with PRAGMA synchronous = FULL",
     auto syncMode = fixture.refCounter->testing_querySynchronousMode();
     REQUIRE(syncMode.has_value());
     CHECK(syncMode.value() == 2); // 2 == FULL
+}
+
+TEST_CASE("ReferenceCounter::restore missing source preserves live database",
+          "[storage][reference][restore][hardening][catch2]") {
+    ReferenceCounterFixture fixture;
+    const auto hash = fixture.generateHash(9901);
+    REQUIRE(fixture.refCounter->increment(hash, 512, 1024).has_value());
+    CHECK(fixture.refCounter->getRefCount(hash).value() == 1u);
+
+    const auto missingPath =
+        std::filesystem::temp_directory_path() / "yams_nonexistent_restore_backup_9901.db";
+    auto restoreRes = fixture.refCounter->restore(missingPath);
+    REQUIRE_FALSE(restoreRes.has_value());
+
+    // Live DB must remain open and intact (no null-deref or data loss).
+    auto refCount = fixture.refCounter->getRefCount(hash);
+    REQUIRE(refCount.has_value());
+    CHECK(refCount.value() == 1u);
+    auto integrity = fixture.refCounter->verifyIntegrity();
+    REQUIRE(integrity.has_value());
+    CHECK(integrity.value());
 }

@@ -3,10 +3,15 @@
 #include <yams/memory_sync/memory_sync.h>
 #include <yams/profiling.h>
 
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 #include <yams/memory_sync/sync_failure_reporter.h>
 
+#include <mutex>
+#include <queue>
+#include <tuple>
 #include <typeinfo>
+#include <unordered_map>
 
 #include "sweep_store.h"
 
@@ -24,6 +29,189 @@ namespace {
 /// One attempt per window once a sweep proves it cannot satisfy its own bounds.
 constexpr std::chrono::seconds kSweepBackoffBase{5};
 constexpr std::chrono::seconds kSweepBackoffCap{600};
+
+/// Order a multi-writer delta batch causally via Kahn's topological sort over
+/// version-vector dependencies, tie-breaking deterministically by
+/// `(origin, vv[origin], originalIndex)`. Any cycle members (impossible in valid
+/// causal histories) are appended at the end so `classifyDirectDelta` rejects them.
+std::vector<const MemoryDelta*> causalTopologicalOrder(std::span<const MemoryDelta> deltas) {
+    const std::size_t n = deltas.size();
+    std::vector<const MemoryDelta*> ordered;
+    ordered.reserve(n);
+    if (n == 0) {
+        return ordered;
+    }
+
+    // Group indices by origin -> counter -> list of delta indices.
+    std::map<NodeId, std::map<std::uint64_t, std::vector<std::size_t>>> byWriter;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& rec = deltas[i].record;
+        byWriter[rec.origin][rec.vv.get(rec.origin)].push_back(i);
+    }
+
+    std::vector<std::vector<std::size_t>> adj(n);
+    std::vector<std::size_t> inDegree(n, 0);
+
+    // 1. Same-writer sequential edges: (w, c_k) -> (w, c_{k+1}).
+    for (const auto& [writer, counters] : byWriter) {
+        (void)writer;
+        auto prevIt = counters.begin();
+        if (prevIt == counters.end()) {
+            continue;
+        }
+        for (auto it = std::next(prevIt); it != counters.end(); ++it) {
+            for (const std::size_t u : prevIt->second) {
+                for (const std::size_t v : it->second) {
+                    adj[u].push_back(v);
+                    ++inDegree[v];
+                }
+            }
+            prevIt = it;
+        }
+    }
+
+    // 2. Cross-writer causal edges: if delta j observes depOrigin at depCounter > 0,
+    // link the largest present counter <= depCounter for depOrigin to j.
+    // Same-writer chain edges transitively enforce all smaller counters.
+    for (std::size_t j = 0; j < n; ++j) {
+        const auto& rec = deltas[j].record;
+        for (const auto& [depOrigin, depCounter] : rec.vv.counters()) {
+            if (depOrigin == rec.origin || depCounter == 0) {
+                continue;
+            }
+            const auto writerIt = byWriter.find(depOrigin);
+            if (writerIt == byWriter.end() || writerIt->second.empty()) {
+                continue;
+            }
+            auto upper = writerIt->second.upper_bound(depCounter);
+            if (upper == writerIt->second.begin()) {
+                continue;
+            }
+            --upper;
+            for (const std::size_t u : upper->second) {
+                if (u != j) {
+                    adj[u].push_back(j);
+                    ++inDegree[j];
+                }
+            }
+        }
+    }
+
+    const auto keyOf = [&](std::size_t idx) {
+        const auto& rec = deltas[idx].record;
+        return std::tuple<std::string_view, std::uint64_t, std::size_t>{
+            rec.origin, rec.vv.get(rec.origin), idx};
+    };
+    const auto greaterIdx = [&](std::size_t lhs, std::size_t rhs) {
+        return keyOf(lhs) > keyOf(rhs);
+    };
+
+    std::priority_queue<std::size_t, std::vector<std::size_t>, decltype(greaterIdx)> ready(
+        greaterIdx);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (inDegree[i] == 0) {
+            ready.push(i);
+        }
+    }
+
+    std::vector<bool> emitted(n, false);
+    while (!ready.empty()) {
+        const std::size_t u = ready.top();
+        ready.pop();
+        emitted[u] = true;
+        ordered.push_back(&deltas[u]);
+        for (const std::size_t v : adj[u]) {
+            if (--inDegree[v] == 0) {
+                ready.push(v);
+            }
+        }
+    }
+
+    // Append any unemitted (cyclic) entries deterministically so downstream validation rejects
+    // them.
+    if (ordered.size() < n) {
+        std::vector<std::size_t> remaining;
+        remaining.reserve(n - ordered.size());
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!emitted[i]) {
+                remaining.push_back(i);
+            }
+        }
+        std::ranges::sort(
+            remaining, [&](std::size_t lhs, std::size_t rhs) { return keyOf(lhs) < keyOf(rhs); });
+        for (const std::size_t idx : remaining) {
+            ordered.push_back(&deltas[idx]);
+        }
+    }
+    return ordered;
+}
+
+/// Bounded content-addressed memo of already-verified index envelopes.
+/// Because an index key's trailing digest is SHA-256(serialized_envelope), the
+/// deserialized MemoryIndexRecord and serialized size are immutable functions of
+/// that digest. Loops only consult this cache when their own `verifiedEnvelopes_`
+/// set already vouches for the digest under the loop's trust/corpus/epoch policy,
+/// eliminating O(N) redundant backend_->retrieve(key) calls across sync cycles.
+struct CachedEnvelope {
+    MemoryIndexRecord record;
+    std::size_t envelopeBytes{0};
+    std::size_t accountedBytes{0};
+};
+
+constexpr std::size_t kMaxCachedEnvelopes = 65536;
+constexpr std::size_t kMaxCachedEnvelopeBytes = 16ULL * 1024ULL * 1024ULL;
+
+struct EnvelopeCacheState {
+    std::unordered_map<std::string, CachedEnvelope> entries;
+    std::size_t totalBytes{0};
+};
+
+std::mutex& envelopeCacheMutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+EnvelopeCacheState& envelopeCache() {
+    static EnvelopeCacheState state;
+    return state;
+}
+
+std::optional<CachedEnvelope> lookupCachedEnvelope(const std::string& recordHash) {
+    std::lock_guard lock(envelopeCacheMutex());
+    auto& state = envelopeCache();
+    auto it = state.entries.find(recordHash);
+    if (it == state.entries.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+void storeCachedEnvelope(const std::string& recordHash, const MemoryIndexRecord& record,
+                         std::size_t envelopeBytes) {
+    const std::size_t entryBytes = envelopeBytes + recordHash.size() + sizeof(CachedEnvelope);
+    if (entryBytes > kMaxCachedEnvelopeBytes) {
+        return;
+    }
+    try {
+        std::lock_guard lock(envelopeCacheMutex());
+        auto& state = envelopeCache();
+        if (state.entries.contains(recordHash)) {
+            return;
+        }
+        if (state.entries.size() >= kMaxCachedEnvelopes ||
+            state.totalBytes + entryBytes > kMaxCachedEnvelopeBytes) {
+            state.entries.clear();
+            state.totalBytes = 0;
+        }
+        auto [_, inserted] =
+            state.entries.emplace(recordHash, CachedEnvelope{record, envelopeBytes, entryBytes});
+        if (inserted) {
+            state.totalBytes += entryBytes;
+        }
+    } catch (...) {
+        // Cache is purely an optimization; ignore allocation failures.
+    }
+}
 } // namespace
 
 bool MemorySyncLoop::WriteCountingBackend::filesystemSnapshotEligible() const {
@@ -507,9 +695,43 @@ Result<storage::ObjectListPage> MemorySyncLoop::WriteCountingBackend::listPage(
     return page;
 }
 
+namespace {
+
+bool verifyRecordWithRuntimeTrust(const RuntimeTrustStore& trust,
+                                  const std::shared_ptr<const WriterAuthenticator>& writerAuth,
+                                  const std::string& corpusId, std::uint64_t corpusEpoch,
+                                  const MemoryIndexRecord& record) noexcept {
+    if (writerAuth && writerAuth->verify(record)) {
+        return true;
+    }
+    if (record.schemaVersion != kAuthenticatedMemoryIndexSchemaVersion ||
+        record.signingKeyId.empty() || record.signature.empty()) {
+        return false;
+    }
+    const auto peer = trust.getPeer(record.origin);
+    if (!peer) {
+        return false;
+    }
+    WriterAuthConfig cfg;
+    cfg.required = false;
+    cfg.trustedKeys.push_back(TrustedWriterKey{
+        .writerId = peer->nodeId,
+        .keyId = record.signingKeyId,
+        .publicKeyPem = peer->publicKeyPem,
+        .revoked = false,
+    });
+    auto verifier = WriterAuthenticator::create(std::move(cfg), corpusId, corpusEpoch);
+    return verifier.has_value() && verifier.value()->verify(record);
+}
+
+} // namespace
+
 Result<void> MemorySyncLoop::publish(std::string_view logicalKey,
                                      std::span<const std::byte> content) {
     YAMS_ZONE_SCOPED_N("memory_sync.publish");
+    if (!RuntimeTrustStore::canLocalPublish(localRole_)) {
+        return Error{ErrorCode::Unauthorized, "reader role cannot publish local memory records"};
+    }
     if (auto valid = validateLogicalKey(logicalKey); !valid) {
         return valid.error();
     }
@@ -593,6 +815,9 @@ Result<void> MemorySyncLoop::publish(std::string_view logicalKey,
 }
 
 Result<void> MemorySyncLoop::erase(std::string_view logicalKey, std::string tombstonePayload) {
+    if (!RuntimeTrustStore::canLocalPublish(localRole_)) {
+        return Error{ErrorCode::Unauthorized, "reader role cannot mutate local memory records"};
+    }
     if (auto staged = stageErase(logicalKey, tombstonePayload, true); !staged) {
         return staged.error();
     }
@@ -602,6 +827,9 @@ Result<void> MemorySyncLoop::erase(std::string_view logicalKey, std::string tomb
 Result<bool> MemorySyncLoop::eraseIfCurrent(std::string_view logicalKey,
                                             const MemoryIndexRecord& expected,
                                             std::string tombstonePayload) {
+    if (!RuntimeTrustStore::canLocalPublish(localRole_)) {
+        return Error{ErrorCode::Unauthorized, "reader role cannot mutate local memory records"};
+    }
     if (auto valid = validateLogicalKey(logicalKey); !valid) {
         return valid.error();
     }
@@ -675,6 +903,9 @@ Result<bool> MemorySyncLoop::eraseIfCurrent(std::string_view logicalKey,
 
 Result<void> MemorySyncLoop::stageErase(std::string_view logicalKey, std::string tombstonePayload,
                                         bool ready, EraseReadinessProbe readinessProbe) {
+    if (!RuntimeTrustStore::canLocalPublish(localRole_)) {
+        return Error{ErrorCode::Unauthorized, "reader role cannot mutate local memory records"};
+    }
     if (auto valid = validateLogicalKey(logicalKey); !valid) {
         return valid.error();
     }
@@ -737,6 +968,9 @@ Result<void> MemorySyncLoop::stageErase(std::string_view logicalKey, std::string
 }
 
 Result<void> MemorySyncLoop::prepareEraseIntent(EraseIntentState& intent) {
+    if (!RuntimeTrustStore::canLocalPublish(localRole_)) {
+        return Error{ErrorCode::Unauthorized, "reader role cannot mutate local memory records"};
+    }
     if (writerAuth_ && !intent.authorization) {
         auto authorization =
             prepareEraseRecord(intent.logicalKey, eraseAuthorizationPayload(intent.tombstonePayload,
@@ -762,6 +996,9 @@ Result<void> MemorySyncLoop::prepareEraseIntent(EraseIntentState& intent) {
 }
 
 Result<void> MemorySyncLoop::stageErases(std::span<const EraseStageRequest> requests) {
+    if (!RuntimeTrustStore::canLocalPublish(localRole_)) {
+        return Error{ErrorCode::Unauthorized, "reader role cannot mutate local memory records"};
+    }
     if (requests.empty()) {
         return {};
     }
@@ -854,6 +1091,9 @@ Result<std::vector<PendingEraseIntent>> MemorySyncLoop::pendingErases() {
 Result<void> MemorySyncLoop::publishStagedErase(std::string_view logicalKey,
                                                 EraseReadyValidator validator) {
     YAMS_ZONE_SCOPED_N("memory_sync.publish_erase");
+    if (!RuntimeTrustStore::canLocalPublish(localRole_)) {
+        return Error{ErrorCode::Unauthorized, "reader role cannot mutate local memory records"};
+    }
     auto loaded = loadEraseIntent(logicalKey);
     if (!loaded) {
         return loaded.error();
@@ -994,7 +1234,11 @@ bool MemorySyncLoop::verifiedEnvelope(const std::string& envelopeHash,
         return true;
     }
     ++fixedLayoutVerifyAttempts_; // counts real verifications, not lookups
-    if (!writerAuth_ || !writerAuth_->verify(record)) {
+    const bool verified =
+        (writerAuth_ && writerAuth_->verify(record)) ||
+        (runtimeTrust_ && verifyRecordWithRuntimeTrust(*runtimeTrust_, writerAuth_, corpusId_,
+                                                       corpusEpoch_, record));
+    if (!verified) {
         return false;
     }
     try {
@@ -1099,7 +1343,8 @@ MemorySyncLoop::createAdapterIndex(const std::filesystem::path& directory, std::
 #endif
             root = std::filesystem::temp_directory_path() / name;
         }
-        auto store = SweepStore::create(root, maxBytes, {}, 1, maxRowBytes, cooperate);
+        auto store = SweepStore::create(root, maxBytes, {}, 1, maxRowBytes, cooperate,
+                                        /*openTransaction=*/false);
         if (!store) {
             return store.error();
         }
@@ -1116,13 +1361,22 @@ void MemorySyncLoop::testingSetScratchAllocationObserver(std::function<void()> o
 #endif
 
 Result<std::shared_ptr<MemorySyncLoop::SweepStore>> MemorySyncLoop::makeSweepStore() {
-    auto verifier = [auth = writerAuth_, corpus = corpusId_,
+    auto verifier = [auth = writerAuth_, trustHolder = runtimeTrustHolder_, corpus = corpusId_,
                      epoch = corpusEpoch_](const MemoryIndexRecord& record) {
         if (!record.hasValidIdentity(corpus, epoch, record.logicalKey)) {
             return false;
         }
+        std::shared_ptr<RuntimeTrustStore> trust;
+        if (trustHolder) {
+            std::lock_guard<std::mutex> lock(trustHolder->mutex);
+            trust = trustHolder->store;
+        }
         const bool signedRecord = record.schemaVersion == kAuthenticatedMemoryIndexSchemaVersion;
-        return !(signedRecord || (auth && auth->required())) || (auth && auth->verify(record));
+        if (!(signedRecord || (auth && auth->required()) || trust != nullptr)) {
+            return true;
+        }
+        return (auth && auth->verify(record)) ||
+               (trust && verifyRecordWithRuntimeTrust(*trust, auth, corpus, epoch, record));
     };
     const auto rowBytes = std::max<std::size_t>(
         4096,
@@ -1238,79 +1492,156 @@ Result<std::map<std::string, MemoryIndexRecord>> MemorySyncLoop::syncImpl() {
             quarantine(key, "invalid index key shape");
             continue;
         }
-        if (auto ready = beforeRemoteWork(); !ready) {
-            return ready.error();
-        }
-        auto fetched = backend_->retrieve(key);
-        if (!fetched) {
-            quarantine(key, fetched.error().message);
-            continue;
-        }
-        if (fetched.value().size() > limits_.maxEnvelopeBytes) {
-            quarantine(key, "index envelope exceeds configured size limit");
-            continue;
-        }
-        const auto envelopeHash = hashContent(fetched.value());
-        if (envelopeHash != expectedRecordHash) {
-            quarantine(key, "index envelope digest mismatch");
-            continue;
-        }
-        auto record = deserialize(fetched.value());
-        if (!record) {
-            quarantine(key, record.error().message);
-            continue;
-        }
-        const bool authenticationRequired = writerAuth_ && writerAuth_->required();
-        if (authenticationRequired &&
-            record.value().schemaVersion != kAuthenticatedMemoryIndexSchemaVersion) {
-            legacyUnauthenticatedHistory_ = true;
-        }
         std::string candidateRecordHash = expectedRecordHash;
-        std::size_t envelopeBytes = fetched.value().size();
-        if (record.value().schemaVersion < kMemoryIndexSchemaVersion) {
-            if (!allowLegacyUnbound_ || (writerAuth_ && writerAuth_->required())) {
-                quarantine(key, "legacy envelope lacks authenticated corpus binding");
+        std::size_t envelopeBytes = 0;
+        Result<MemoryIndexRecord> record = Error{ErrorCode::NotFound, "unloaded"};
+
+        // Skip backend_->retrieve(key) only on an exclusive backend where no external
+        // writer can overwrite or corrupt key between sweeps, and this loop already
+        // completed a sweep that verified expectedRecordHash.
+        bool cacheHit = false;
+        if (control_.exclusiveBackend && completeScan_.has_value() &&
+            verifiedEnvelopes_.contains(expectedRecordHash)) {
+            if (auto cached = lookupCachedEnvelope(expectedRecordHash);
+                cached && cached->envelopeBytes <= limits_.maxEnvelopeBytes &&
+                cached->record.schemaVersion >= kMemoryIndexSchemaVersion) {
+                record = std::move(cached->record);
+                envelopeBytes = cached->envelopeBytes;
+                cacheHit = true;
+            }
+        }
+
+        if (!cacheHit) {
+            if (auto ready = beforeRemoteWork(); !ready) {
+                return ready.error();
+            }
+            auto fetched = backend_->retrieve(key);
+            if (!fetched) {
+                quarantine(key, fetched.error().message);
                 continue;
             }
-            if (record.value().origin.empty() ||
-                record.value().vv.get(record.value().origin) == 0) {
-                quarantine(key, "legacy envelope has invalid causal origin");
+            if (fetched.value().size() > limits_.maxEnvelopeBytes) {
+                quarantine(key, "index envelope exceeds configured size limit");
                 continue;
             }
-            record.value().schemaVersion = kMemoryIndexSchemaVersion;
-            record.value().corpusId = corpusId_;
-            record.value().corpusEpoch = corpusEpoch_;
-            record.value().logicalKey = logicalKey;
-            record.value().recordKind = std::string(kMemoryValueRecordKind);
-            record.value().operationId = makeOperationId(
-                record.value().origin, record.value().vv.get(record.value().origin));
-            const auto upgradedBytes = serialize(record.value());
-            envelopeBytes = std::max(envelopeBytes, upgradedBytes.size());
-            candidateRecordHash = hashContent(upgradedBytes);
-            const auto upgradedKey = indexKey(logicalKey, candidateRecordHash);
-            const auto upgradedExists = backend_->exists(upgradedKey);
-            if (!upgradedExists) {
-                quarantine(key, upgradedExists.error().message);
+            const auto envelopeHash = hashContent(fetched.value());
+            if (envelopeHash != expectedRecordHash) {
+                quarantine(key, "index envelope digest mismatch");
                 continue;
             }
-            if (!upgradedExists.value()) {
-                if (auto upgraded = backend_->store(upgradedKey, upgradedBytes); !upgraded) {
-                    quarantine(key, upgraded.error().message);
+            record = deserialize(fetched.value());
+            if (!record) {
+                quarantine(key, record.error().message);
+                continue;
+            }
+            const bool authenticationRequired = writerAuth_ && writerAuth_->required();
+            if (authenticationRequired &&
+                record.value().schemaVersion != kAuthenticatedMemoryIndexSchemaVersion) {
+                legacyUnauthenticatedHistory_ = true;
+            }
+            envelopeBytes = fetched.value().size();
+            if (record.value().schemaVersion < kMemoryIndexSchemaVersion) {
+                if (!allowLegacyUnbound_ || (writerAuth_ && writerAuth_->required())) {
+                    quarantine(key, "legacy envelope lacks authenticated corpus binding");
+                    continue;
+                }
+                if (record.value().origin.empty() ||
+                    record.value().vv.get(record.value().origin) == 0) {
+                    quarantine(key, "legacy envelope has invalid causal origin");
+                    continue;
+                }
+                record.value().schemaVersion = kMemoryIndexSchemaVersion;
+                record.value().corpusId = corpusId_;
+                record.value().corpusEpoch = corpusEpoch_;
+                record.value().logicalKey = logicalKey;
+                record.value().recordKind = std::string(kMemoryValueRecordKind);
+                record.value().operationId = makeOperationId(
+                    record.value().origin, record.value().vv.get(record.value().origin));
+                const auto upgradedBytes = serialize(record.value());
+                envelopeBytes = std::max(envelopeBytes, upgradedBytes.size());
+                candidateRecordHash = hashContent(upgradedBytes);
+                const auto upgradedKey = indexKey(logicalKey, candidateRecordHash);
+                const auto upgradedExists = backend_->exists(upgradedKey);
+                if (!upgradedExists) {
+                    quarantine(key, upgradedExists.error().message);
+                    continue;
+                }
+                if (!upgradedExists.value()) {
+                    if (auto upgraded = backend_->store(upgradedKey, upgradedBytes); !upgraded) {
+                        quarantine(key, upgraded.error().message);
+                        continue;
+                    }
+                }
+            }
+            if (!record.value().hasValidCausalIdentity(corpusId_, corpusEpoch_)) {
+                quarantine(key,
+                           "record identity does not match configured corpus or causal origin");
+                continue;
+            }
+            if (runtimeTrust_) {
+                const auto trustDecision = runtimeTrust_->authorizeRecord(
+                    record.value().origin, record.value().vv.get(record.value().origin));
+                if (trustDecision == TrustDecision::ReaderWriteRejected) {
+                    continue;
+                }
+                if (trustDecision == TrustDecision::Revoked) {
+                    quarantine(key, "writer is revoked after counter");
+                    continue;
+                }
+                if (trustDecision == TrustDecision::Unauthorized &&
+                    !(writerAuth_ && writerAuth_->verify(record.value()))) {
+                    quarantine(key, "writer is not authorized");
                     continue;
                 }
             }
-        }
-        const bool authenticatedSchema =
-            record.value().schemaVersion == kAuthenticatedMemoryIndexSchemaVersion;
-        if ((authenticatedSchema || authenticationRequired) &&
-            !verifiedEnvelope(envelopeHash, record.value())) {
-            recordAuthFailure();
-            quarantine(key, "writer authentication failed");
-            continue;
-        }
-        if (!record.value().hasValidCausalIdentity(corpusId_, corpusEpoch_)) {
-            quarantine(key, "record identity does not match configured corpus or causal origin");
-            continue;
+            const bool authenticatedSchema =
+                record.value().schemaVersion == kAuthenticatedMemoryIndexSchemaVersion;
+            if ((authenticatedSchema || authenticationRequired || runtimeTrust_ != nullptr) &&
+                !verifiedEnvelope(envelopeHash, record.value())) {
+                recordAuthFailure();
+                quarantine(key, "writer authentication failed");
+                continue;
+            }
+            // Memoize verified non-legacy envelopes so subsequent sync cycles skip retrieve().
+            if (candidateRecordHash == expectedRecordHash &&
+                record.value().schemaVersion >= kMemoryIndexSchemaVersion) {
+                if (!authenticatedSchema && !authenticationRequired && runtimeTrust_ == nullptr &&
+                    limits_.maxVerifiedEnvelopes > 0) {
+                    try {
+                        if (verifiedEnvelopes_.size() >= limits_.maxVerifiedEnvelopes) {
+                            verifiedEnvelopes_.clear();
+                        }
+                        verifiedEnvelopes_.insert(expectedRecordHash);
+                    } catch (...) {
+                        verifiedEnvelopes_.clear();
+                    }
+                }
+                if (verifiedEnvelopes_.contains(expectedRecordHash)) {
+                    storeCachedEnvelope(expectedRecordHash, record.value(), envelopeBytes);
+                }
+            }
+        } else {
+            if (!record.value().hasValidCausalIdentity(corpusId_, corpusEpoch_)) {
+                quarantine(key,
+                           "record identity does not match configured corpus or causal origin");
+                continue;
+            }
+            if (runtimeTrust_) {
+                const auto trustDecision = runtimeTrust_->authorizeRecord(
+                    record.value().origin, record.value().vv.get(record.value().origin));
+                if (trustDecision == TrustDecision::ReaderWriteRejected) {
+                    continue;
+                }
+                if (trustDecision == TrustDecision::Revoked) {
+                    quarantine(key, "writer is revoked after counter");
+                    continue;
+                }
+                if (trustDecision == TrustDecision::Unauthorized &&
+                    !(writerAuth_ && writerAuth_->verify(record.value()))) {
+                    quarantine(key, "writer is not authorized");
+                    continue;
+                }
+            }
         }
 
         // Charge every causally valid observation BEFORE retaining identities, including
@@ -1829,6 +2160,155 @@ Result<MemoryDeltaBatch> MemorySyncLoop::exportLocalDeltasAfter(const VersionVec
                             .hasMore = peerCounter + count < durableCounter};
 }
 
+Result<MemoryDeltaBatch>
+MemorySyncLoop::exportAllDeltasAfter(const VersionVector& peerVersion, std::size_t maxDeltas,
+                                     const std::map<NodeId, std::uint64_t>& maxWriterCounters) {
+    YAMS_ZONE_SCOPED_N("memory_sync.export_all_deltas");
+    if (auto loaded = ensureDurableQuarantineLoaded(); !loaded) {
+        return loaded.error();
+    }
+    if (maxDeltas == 0) {
+        return Error{ErrorCode::InvalidArgument, "direct delta batch size must be positive"};
+    }
+
+    struct PendingWriter {
+        NodeId writerId;
+        std::uint64_t nextCounter{0};
+        std::uint64_t targetCounter{0};
+        std::string nextLogicalKey{};
+        std::optional<MemoryIndexRecord> nextRecord{};
+    };
+
+    std::vector<PendingWriter> writers;
+    for (const auto& [writerId, durableRaw] : version_.counters()) {
+        if (writerQuarantined(writerId)) {
+            continue;
+        }
+        std::uint64_t durableCounter = durableRaw;
+        if (!maxWriterCounters.empty()) {
+            const auto capIt = maxWriterCounters.find(writerId);
+            if (capIt == maxWriterCounters.end()) {
+                continue;
+            }
+            durableCounter = std::min(durableCounter, capIt->second);
+        }
+        const auto peerCounter = peerVersion.get(writerId);
+        if (peerCounter >= durableCounter) {
+            continue;
+        }
+        if (auto indexed = ensureHistoryEntries(writerId, durableCounter); !indexed) {
+            return indexed.error();
+        }
+        writers.push_back(PendingWriter{
+            .writerId = writerId,
+            .nextCounter = peerCounter + 1,
+            .targetCounter = durableCounter,
+        });
+    }
+
+    if (writers.empty()) {
+        return MemoryDeltaBatch{};
+    }
+
+    const auto loadNextHeader = [&](PendingWriter& writer) -> Result<void> {
+        if (writer.nextCounter > writer.targetCounter) {
+            writer.nextRecord.reset();
+            writer.nextLogicalKey.clear();
+            return {};
+        }
+        auto entry = loadHistoryEntry(writer.writerId, writer.nextCounter);
+        if (!entry && entry.error().code == ErrorCode::NotFound) {
+            if (auto rebuilt = ensureHistoryEntries(writer.writerId, writer.targetCounter, true);
+                !rebuilt) {
+                return rebuilt.error();
+            }
+            entry = loadHistoryEntry(writer.writerId, writer.nextCounter);
+        }
+        if (!entry) {
+            return entry.error();
+        }
+        auto record = loadWriterRecord(indexKey(entry.value().logicalKey, entry.value().recordHash),
+                                       writer.writerId, peerVersion);
+        if (!record) {
+            return record.error();
+        }
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked below
+        if (!record.value() || record.value()->vv.get(writer.writerId) != writer.nextCounter) {
+            return Error{ErrorCode::InvalidState,
+                         "writer counter index does not resolve a contiguous delta"};
+        }
+        writer.nextLogicalKey = entry.value().logicalKey;
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+        writer.nextRecord = std::move(*record.value());
+        return {};
+    };
+
+    for (auto& writer : writers) {
+        if (auto loaded = loadNextHeader(writer); !loaded) {
+            return loaded.error();
+        }
+    }
+
+    VersionVector frontier = peerVersion;
+    std::vector<MemoryDelta> deltas;
+    deltas.reserve(maxDeltas);
+
+    while (deltas.size() < maxDeltas) {
+        std::optional<std::size_t> chosen;
+        for (std::size_t i = 0; i < writers.size(); ++i) {
+            const auto& writer = writers[i];
+            if (!writer.nextRecord) {
+                continue;
+            }
+            const bool causallyReady =
+                std::ranges::all_of(writer.nextRecord->vv.counters(), [&](const auto& entry) {
+                    return entry.first == writer.writerId ||
+                           entry.second <= frontier.get(entry.first);
+                });
+            if (!causallyReady) {
+                continue;
+            }
+            if (!chosen ||
+                std::tuple{writer.writerId, writer.nextCounter} <
+                    std::tuple{writers[*chosen].writerId, writers[*chosen].nextCounter}) {
+                chosen = i;
+            }
+        }
+        if (!chosen) {
+            break;
+        }
+        auto& selected = writers[*chosen];
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): selected has nextRecord
+        auto record = std::move(*selected.nextRecord);
+        std::vector<std::byte> payload;
+        if (!record.isTombstone()) {
+            auto blob = backend_->retrieve(blobKey(record.entryHash));
+            if (!blob) {
+                return blob.error();
+            }
+            if (blob.value().size() > limits_.maxValueBytes ||
+                hashContent(blob.value()) != record.entryHash) {
+                return Error{ErrorCode::HashMismatch,
+                             "local direct-delta payload failed integrity validation"};
+            }
+            payload = std::move(blob.value());
+        }
+        frontier.observe(selected.writerId, selected.nextCounter);
+        deltas.push_back(MemoryDelta{.logicalKey = std::move(selected.nextLogicalKey),
+                                     .record = std::move(record),
+                                     .payload = std::move(payload)});
+        ++selected.nextCounter;
+        if (auto loaded = loadNextHeader(selected); !loaded) {
+            return loaded.error();
+        }
+    }
+
+    const bool remaining = std::ranges::any_of(
+        writers, [](const PendingWriter& writer) { return writer.nextRecord.has_value(); });
+    const bool hasMore = !deltas.empty() && remaining;
+    return MemoryDeltaBatch{.deltas = std::move(deltas), .hasMore = hasMore};
+}
+
 Result<ColdBootstrapSnapshot> MemorySyncLoop::exportColdBootstrap(const ReplicationState& frozen,
                                                                   std::size_t maxRecords,
                                                                   std::size_t maxPayloadBytes) {
@@ -2045,17 +2525,32 @@ Result<DeltaApplyResult> MemorySyncLoop::applyDeltas(std::span<const MemoryDelta
     DeltaApplyResult result;
     result.received = deltas.size();
     quarantined_.clear();
-    std::vector<const MemoryDelta*> ordered;
-    ordered.reserve(deltas.size());
-    for (const auto& delta : deltas) {
-        ordered.push_back(&delta);
-    }
-    std::ranges::sort(ordered, [](const MemoryDelta* lhs, const MemoryDelta* rhs) {
-        return std::tuple{lhs->record.origin, lhs->record.vv.get(lhs->record.origin)} <
-               std::tuple{rhs->record.origin, rhs->record.vv.get(rhs->record.origin)};
-    });
+    const auto ordered = causalTopologicalOrder(deltas);
 
     for (const auto* delta : ordered) {
+        if (runtimeTrust_) {
+            const auto decision = runtimeTrust_->authorizeRecord(
+                delta->record.origin, delta->record.vv.get(delta->record.origin));
+            if (decision == TrustDecision::ReaderWriteRejected) {
+                ++result.readerWritesRejected;
+                continue;
+            }
+            if (decision == TrustDecision::Revoked) {
+                result.quarantined[delta->record.operationId] = "writer is revoked after counter";
+                continue;
+            }
+            if (decision == TrustDecision::Unauthorized &&
+                !(writerAuth_ && writerAuth_->verify(delta->record))) {
+                result.quarantined[delta->record.operationId] = "writer is not authorized";
+                continue;
+            }
+            if (!verifyRecordWithRuntimeTrust(*runtimeTrust_, writerAuth_, corpusId_, corpusEpoch_,
+                                              delta->record)) {
+                recordAuthFailure();
+                quarantineDirectDelta(*delta, "writer authentication failed", result);
+                continue;
+            }
+        }
         if (writerQuarantined(delta->record.origin)) {
             result.quarantined[delta->record.operationId] = "writer is durably quarantined";
             continue;
@@ -3041,6 +3536,12 @@ Result<void> MemorySyncLoop::recoverColdBootstrap() {
 
 Result<std::optional<MemoryDelta>>
 MemorySyncLoop::loadLocalDelta(const std::string& key, const VersionVector& peerVersion) {
+    return loadWriterDelta(key, nodeId_, peerVersion);
+}
+
+Result<std::optional<MemoryIndexRecord>>
+MemorySyncLoop::loadWriterRecord(const std::string& key, std::string_view expectedOrigin,
+                                 const VersionVector& peerVersion) {
     const std::string logicalKey = logicalKeyFromIndexKey(key);
     const std::string expectedRecordHash = recordHashFromIndexKey(key);
     if (logicalKey.empty() || !isSha256Digest(expectedRecordHash)) {
@@ -3059,9 +3560,10 @@ MemorySyncLoop::loadLocalDelta(const std::string& key, const VersionVector& peer
     if (!record) {
         return record.error();
     }
-    if (record.value().origin != nodeId_ ||
-        record.value().vv.get(nodeId_) <= peerVersion.get(nodeId_)) {
-        return std::optional<MemoryDelta>{};
+    const NodeId originId(expectedOrigin);
+    if (record.value().origin != originId ||
+        record.value().vv.get(originId) <= peerVersion.get(originId)) {
+        return std::optional<MemoryIndexRecord>{};
     }
     if (!record.value().hasValidIdentity(corpusId_, corpusEpoch_, logicalKey)) {
         return Error{ErrorCode::InvalidData,
@@ -3069,26 +3571,49 @@ MemorySyncLoop::loadLocalDelta(const std::string& key, const VersionVector& peer
     }
     const bool authenticated =
         record.value().schemaVersion == kAuthenticatedMemoryIndexSchemaVersion;
-    if ((authenticated || (writerAuth_ && writerAuth_->required())) &&
-        (!writerAuth_ || !writerAuth_->verify(record.value()))) {
-        return Error{ErrorCode::Unauthorized,
-                     "local direct-delta envelope failed writer authentication"};
+    if (authenticated || (writerAuth_ && writerAuth_->required()) || runtimeTrust_) {
+        const bool verified =
+            (writerAuth_ && writerAuth_->verify(record.value())) ||
+            (runtimeTrust_ && verifyRecordWithRuntimeTrust(*runtimeTrust_, writerAuth_, corpusId_,
+                                                           corpusEpoch_, record.value()));
+        if (!verified) {
+            return Error{ErrorCode::Unauthorized,
+                         "local direct-delta envelope failed writer authentication"};
+        }
     }
+    return std::optional<MemoryIndexRecord>{std::move(record.value())};
+}
+
+Result<std::optional<MemoryDelta>>
+MemorySyncLoop::loadWriterDelta(const std::string& key, std::string_view expectedOrigin,
+                                const VersionVector& peerVersion) {
+    auto record = loadWriterRecord(key, expectedOrigin, peerVersion);
+    if (!record) {
+        return record.error();
+    }
+    if (!record.value()) {
+        return std::optional<MemoryDelta>{};
+    }
+    const std::string logicalKey = logicalKeyFromIndexKey(key);
     std::vector<std::byte> payload;
-    if (!record.value().isTombstone()) {
-        auto blob = backend_->retrieve(blobKey(record.value().entryHash));
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+    if (!record.value()->isTombstone()) {
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+        auto blob = backend_->retrieve(blobKey(record.value()->entryHash));
         if (!blob) {
             return blob.error();
         }
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
         if (blob.value().size() > limits_.maxValueBytes ||
-            hashContent(blob.value()) != record.value().entryHash) {
+            hashContent(blob.value()) != record.value()->entryHash) {
             return Error{ErrorCode::HashMismatch,
                          "local direct-delta payload failed integrity validation"};
         }
         payload = std::move(blob.value());
     }
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
     return std::optional<MemoryDelta>{MemoryDelta{.logicalKey = logicalKey,
-                                                  .record = std::move(record.value()),
+                                                  .record = std::move(*record.value()),
                                                   .payload = std::move(payload)}};
 }
 
@@ -3105,10 +3630,15 @@ MemorySyncLoop::validateDirectDelta(const MemoryDelta& delta) {
         return Error{ErrorCode::NotSupported, "direct delta schema is unsupported"};
     }
     const bool authenticated = record.schemaVersion == kAuthenticatedMemoryIndexSchemaVersion;
-    if ((authenticated || (writerAuth_ && writerAuth_->required())) &&
-        (!writerAuth_ || !writerAuth_->verify(record))) {
-        recordAuthFailure();
-        return Error{ErrorCode::Unauthorized, "direct delta writer authentication failed"};
+    if (authenticated || (writerAuth_ && writerAuth_->required()) || runtimeTrust_) {
+        const bool verified =
+            (writerAuth_ && writerAuth_->verify(record)) ||
+            (runtimeTrust_ && verifyRecordWithRuntimeTrust(*runtimeTrust_, writerAuth_, corpusId_,
+                                                           corpusEpoch_, record));
+        if (!verified) {
+            recordAuthFailure();
+            return Error{ErrorCode::Unauthorized, "direct delta writer authentication failed"};
+        }
     }
     const bool invalidPayload = record.isTombstone()
                                     ? !delta.payload.empty()
@@ -4120,8 +4650,16 @@ Result<void> MemorySyncLoop::ensureHistoryEntries(std::string_view writerId,
                             record.value().hasValidIdentity(corpusId_, corpusEpoch_, logicalKey)) {
                             const bool authenticated = record.value().schemaVersion ==
                                                        kAuthenticatedMemoryIndexSchemaVersion;
-                            if ((!authenticated && !(writerAuth_ && writerAuth_->required())) ||
-                                (writerAuth_ && writerAuth_->verify(record.value()))) {
+                            const bool requiresAuth = authenticated ||
+                                                      (writerAuth_ && writerAuth_->required()) ||
+                                                      runtimeTrust_ != nullptr;
+                            const bool verified =
+                                !requiresAuth ||
+                                (writerAuth_ && writerAuth_->verify(record.value())) ||
+                                (runtimeTrust_ && verifyRecordWithRuntimeTrust(
+                                                      *runtimeTrust_, writerAuth_, corpusId_,
+                                                      corpusEpoch_, record.value()));
+                            if (verified) {
                                 const auto counter = record.value().vv.get(std::string(writerId));
                                 if (counter != 0 && counter <= state.targetCounter) {
                                     if (auto stored = storeHistoryMigrationCandidate(

@@ -494,25 +494,55 @@ Result<void> SimeonLexicalBackend::buildAsync(std::shared_ptr<metadata::Metadata
         }
 
         // Concept mining reads the text BM25 indexed, kept from this pass. Its PMI divides
-        // bigram counts by the index's unigram counts, so both must come from the same text;
-        // and holding the reduced text is bounded by max_corpus_bytes, where re-reading every
-        // raw document was not (a few very large documents can be most of a corpus).
+        // bigram counts by the index's unigram counts, so both must come from the same text.
+        // Retained text is budgeted against both max_concept_corpus_bytes and the live indexCap
+        // so large corpora skip concept mining instead of doubling peak RSS during build.
         bool mineConcepts = cfg_.concept_mining_enabled && ids.size() >= 100;
         std::vector<std::string> conceptTexts;
-        // Keeping the text is optional: if it cannot be allocated, the build goes on and
-        // publishes the BM25 index without concepts. Nothing may throw out of this thread.
+        std::size_t conceptTextBytes = 0;
+        // Keeping the text is optional: if it cannot be allocated or would exceed the memory
+        // budget, the build goes on and publishes the BM25 index without concepts. Nothing may
+        // throw out of this thread.
+        const auto dropConcepts = [&](std::string_view reason, std::size_t currentIndexBytes,
+                                      std::size_t docsProcessed) {
+            spdlog::warn("[simeon-lexical] concept mining skipped: {} "
+                         "(docs={} index_bytes={} concept_text_bytes={} index_cap={} "
+                         "concept_cap={})",
+                         reason, docsProcessed, currentIndexBytes, conceptTextBytes, indexCap,
+                         cfg_.max_concept_corpus_bytes);
+            mineConcepts = false;
+            conceptTextBytes = 0;
+            const bool hadRetained = conceptTexts.capacity() > 0;
+            std::vector<std::string>().swap(conceptTexts);
+            if (hadRetained) {
+                releaseTransientPages("concept-budget-skip");
+            }
+        };
         const auto abandonConcepts = [&](const std::exception& e) {
             spdlog::warn("[simeon-lexical] concept mining skipped: could not retain indexed "
                          "text ({})",
                          e.what());
             mineConcepts = false;
+            conceptTextBytes = 0;
             std::vector<std::string>().swap(conceptTexts);
         };
         if (mineConcepts) {
-            try {
-                conceptTexts.reserve(ids.size());
-            } catch (const std::exception& e) {
-                abandonConcepts(e);
+            const bool reserveOverflow =
+                ids.size() > std::numeric_limits<std::size_t>::max() / sizeof(std::string);
+            const std::size_t reserveBytes = reserveOverflow
+                                                 ? std::numeric_limits<std::size_t>::max()
+                                                 : ids.size() * sizeof(std::string);
+            if (reserveOverflow ||
+                (cfg_.max_concept_corpus_bytes > 0 &&
+                 reserveBytes > cfg_.max_concept_corpus_bytes) ||
+                reserveBytes > indexCap) {
+                dropConcepts("retained text + index exceeds memory budget", 0, 0);
+            } else {
+                try {
+                    conceptTexts.reserve(ids.size());
+                } catch (const std::exception& e) {
+                    abandonConcepts(e);
+                }
             }
         }
 
@@ -594,12 +624,24 @@ Result<void> SimeonLexicalBackend::buildAsync(std::shared_ptr<metadata::Metadata
                 }
             }
             if (mineConcepts) {
-                // Last use of buildText: one entry per indexed document, in dense-id order.
-                try {
-                    conceptTexts.emplace_back(buildText.chunked ? std::move(buildText.owned)
-                                                                : std::string(buildText.view));
-                } catch (const std::exception& e) {
-                    abandonConcepts(e);
+                const std::size_t entryBytes = buildDocBytes + sizeof(std::string);
+                const bool exceedsConceptCap =
+                    cfg_.max_concept_corpus_bytes > 0 &&
+                    exceedsBudget(conceptTextBytes, entryBytes, cfg_.max_concept_corpus_bytes);
+                const bool exceedsCombinedCap =
+                    indexBytes >= indexCap ||
+                    exceedsBudget(conceptTextBytes, entryBytes, indexCap - indexBytes);
+                if (exceedsConceptCap || exceedsCombinedCap) {
+                    dropConcepts("retained text + index exceeds memory budget", indexBytes, dense);
+                } else {
+                    // Last use of buildText: one entry per indexed document, in dense-id order.
+                    try {
+                        conceptTexts.emplace_back(buildText.chunked ? std::move(buildText.owned)
+                                                                    : std::string(buildText.view));
+                        conceptTextBytes += entryBytes;
+                    } catch (const std::exception& e) {
+                        abandonConcepts(e);
+                    }
                 }
             }
             mapping.emplace_back(docId, dense++);
@@ -624,6 +666,13 @@ Result<void> SimeonLexicalBackend::buildAsync(std::shared_ptr<metadata::Metadata
 
         // Concept mining: discover word-bigram concepts via PMI and blend them into BM25
         // scores at query time. Document i here is dense id i in the index.
+        if (mineConcepts) {
+            indexCap = pollIndexCap(indexCap);
+            if (finalIndexBytes > indexCap || conceptTextBytes > indexCap - finalIndexBytes) {
+                dropConcepts("retained text + finalized index exceeds memory budget",
+                             finalIndexBytes, dense);
+            }
+        }
         std::unique_ptr<simeon::ConceptIndex> conceptIdx;
         if (mineConcepts && !stopRequested()) {
             try {

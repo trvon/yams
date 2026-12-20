@@ -245,16 +245,20 @@ TEST_CASE("MCP DTO - StoreDocumentRequest round-trips CAS expect_hash and if_not
     CHECK_FALSE(aliasReq.expectHash.has_value());
 }
 
-TEST_CASE("MCP DTO - ListDocumentsRequest round-trips changes, change_window, since, and "
-          "metadata_filters",
+TEST_CASE("MCP DTO - ListDocumentsRequest round-trips changes, change_window, since, "
+          "collection, include_metadata, and metadata_filters",
           "[mcp][dto][list][catch2]") {
     const json input = {{"pattern", "*.md"},
+                        {"collection", "notes"},
+                        {"include_metadata", true},
                         {"changes", true},
                         {"change_window", "7d"},
                         {"since", "2026-01-01T00:00:00Z"},
                         {"metadata_filters", {{"owner", "mcp"}, {"priority", 1}}}};
     auto req = yams::mcp::MCPListDocumentsRequest::fromJson(input);
     CHECK(req.pattern == "*.md");
+    CHECK(req.collection == "notes");
+    CHECK(req.includeMetadata);
     CHECK(req.changes);
     CHECK(req.changeWindow == "7d");
     CHECK(req.since == "2026-01-01T00:00:00Z");
@@ -263,12 +267,16 @@ TEST_CASE("MCP DTO - ListDocumentsRequest round-trips changes, change_window, si
     CHECK(req.metadataFilters.at("priority") == "1");
 
     const json out = req.toJson();
+    CHECK(out.at("collection") == "notes");
+    CHECK(out.at("include_metadata") == true);
     CHECK(out.at("changes") == true);
     CHECK(out.at("change_window") == "7d");
     CHECK(out.at("since") == "2026-01-01T00:00:00Z");
     CHECK(out.at("metadata_filters").at("owner") == "mcp");
 
     auto back = yams::mcp::MCPListDocumentsRequest::fromJson(out);
+    CHECK(back.collection == "notes");
+    CHECK(back.includeMetadata);
     CHECK(back.changes);
     CHECK(back.changeWindow == "7d");
     CHECK(back.since == "2026-01-01T00:00:00Z");

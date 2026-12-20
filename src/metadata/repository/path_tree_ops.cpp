@@ -999,4 +999,277 @@ MetadataRepository::findDocumentsByPathTreePrefix(std::string_view pathPrefix,
     return queryDocuments(opts);
 }
 
+namespace {
+
+std::string normalizeDirectoryFullPath(std::string_view raw) {
+    if (raw.empty()) {
+        return {};
+    }
+    std::string normalized;
+    normalized.reserve(raw.size());
+    for (char ch : raw) {
+        normalized.push_back(ch == '\\' ? '/' : ch);
+    }
+    while (normalized.size() > 1 && normalized.back() == '/') {
+        normalized.pop_back();
+    }
+    return normalized;
+}
+
+} // namespace
+
+Result<void> MetadataRepository::setPathTreeNodeTags(std::string_view fullPath,
+                                                     const std::vector<std::string>& tags) {
+    if (fullPath.empty() || tags.empty()) {
+        return Result<void>{};
+    }
+
+    std::vector<std::string> cleanTags;
+    cleanTags.reserve(tags.size());
+    std::unordered_set<std::string> seen;
+    for (const auto& rawTag : tags) {
+        std::size_t start = 0;
+        while (start < rawTag.size() &&
+               std::isspace(static_cast<unsigned char>(rawTag[start])) != 0) {
+            ++start;
+        }
+        std::size_t end = rawTag.size();
+        while (end > start && std::isspace(static_cast<unsigned char>(rawTag[end - 1])) != 0) {
+            --end;
+        }
+        if (end > start) {
+            std::string trimmed = rawTag.substr(start, end - start);
+            if (seen.insert(trimmed).second) {
+                cleanTags.push_back(std::move(trimmed));
+            }
+        }
+    }
+    if (cleanTags.empty()) {
+        return Result<void>{};
+    }
+
+    const std::string normalizedPath = normalizeDirectoryFullPath(fullPath);
+    const auto segments = splitPathSegments(normalizedPath);
+    if (segments.empty()) {
+        return Result<void>{};
+    }
+    const bool isAbsolute = !normalizedPath.empty() && normalizedPath.front() == '/';
+
+    auto res = executeQuery<void>([&](Database& db) -> Result<void> {
+        auto beginRes = beginTransactionWithRetry(db);
+        if (!beginRes) {
+            return beginRes.error();
+        }
+        repository::ScopedRollbackGuard txGuard(db);
+
+        int64_t parentId = kPathTreeNullParent;
+        int64_t leafNodeId = 0;
+        std::string curPath = isAbsolute ? std::string("/") : std::string{};
+        for (const auto& seg : segments) {
+            if (!curPath.empty() && curPath.back() != '/') {
+                curPath.push_back('/');
+            }
+            curPath += seg;
+
+            auto insStmtRes = db.prepareCached(
+                "INSERT OR IGNORE INTO path_tree_nodes (parent_id, path_segment, full_path) "
+                "VALUES (?, ?, ?)");
+            if (!insStmtRes) {
+                return insStmtRes.error();
+            }
+            auto& insStmt = *insStmtRes.value();
+            if (auto b = bindParentId(insStmt, 1, parentId); !b) {
+                return b.error();
+            }
+            if (auto b = insStmt.bind(2, seg); !b) {
+                return b.error();
+            }
+            if (auto b = insStmt.bind(3, curPath); !b) {
+                return b.error();
+            }
+            if (auto ex = insStmt.execute(); !ex) {
+                return ex.error();
+            }
+
+            auto selStmtRes =
+                db.prepareCached("SELECT node_id FROM path_tree_nodes WHERE full_path = ?");
+            if (!selStmtRes) {
+                return selStmtRes.error();
+            }
+            auto& selStmt = *selStmtRes.value();
+            if (auto b = selStmt.bind(1, curPath); !b) {
+                return b.error();
+            }
+            auto stepRes = selStmt.step();
+            if (!stepRes || !stepRes.value()) {
+                return stepRes ? Error{ErrorCode::Unknown, "Failed to resolve path_tree_nodes row"}
+                               : stepRes.error();
+            }
+            parentId = selStmt.getInt64(0);
+            leafNodeId = parentId;
+        }
+
+        auto tagStmtRes = db.prepareCached(
+            "INSERT OR IGNORE INTO path_tree_node_tags (node_id, tag) VALUES (?, ?)");
+        if (!tagStmtRes) {
+            return tagStmtRes.error();
+        }
+        auto& tagStmt = *tagStmtRes.value();
+        for (const auto& tag : cleanTags) {
+            tagStmt.reset();
+            if (auto b = tagStmt.bind(1, leafNodeId); !b) {
+                return b.error();
+            }
+            if (auto b = tagStmt.bind(2, tag); !b) {
+                return b.error();
+            }
+            if (auto ex = tagStmt.execute(); !ex) {
+                return ex.error();
+            }
+        }
+
+        if (auto commitRes = db.execute("COMMIT"); !commitRes) {
+            return commitRes.error();
+        }
+        txGuard.dismiss();
+        return Result<void>{};
+    });
+
+    if (res) {
+        bumpChangeSequence(1);
+        invalidateQueryCache();
+    }
+    return res;
+}
+
+Result<std::vector<DirectoryTagEntry>>
+MetadataRepository::listPathTreeDirectoriesWithTags(std::size_t maxDirs) {
+    return executeReadQuery<std::vector<DirectoryTagEntry>>(
+        [&](Database& db) -> Result<std::vector<DirectoryTagEntry>> {
+            std::unordered_map<int64_t, std::size_t> idToIndex;
+            std::vector<DirectoryTagEntry> entries;
+
+            std::string sql =
+                "SELECT n.node_id, n.full_path, n.doc_count "
+                "FROM path_tree_nodes n "
+                "WHERE n.node_id IN ("
+                "    SELECT DISTINCT parent_id FROM path_tree_nodes WHERE parent_id IS NOT NULL "
+                "    UNION "
+                "    SELECT node_id FROM path_tree_node_tags"
+                ") "
+                "ORDER BY n.doc_count DESC, n.full_path ASC";
+            if (maxDirs > 0) {
+                sql += " LIMIT ?";
+            }
+
+            auto nodeStmtRes = db.prepare(sql);
+            if (!nodeStmtRes) {
+                return nodeStmtRes.error();
+            }
+            auto nodeStmt = std::move(nodeStmtRes).value();
+            if (maxDirs > 0) {
+                if (auto b = nodeStmt.bind(1, static_cast<int64_t>(maxDirs)); !b) {
+                    return b.error();
+                }
+            }
+            while (true) {
+                auto step = nodeStmt.step();
+                if (!step) {
+                    return step.error();
+                }
+                if (!step.value()) {
+                    break;
+                }
+                const int64_t nodeId = nodeStmt.getInt64(0);
+                DirectoryTagEntry e;
+                e.fullPath = nodeStmt.getString(1);
+                e.docCount = nodeStmt.getInt64(2);
+                idToIndex.emplace(nodeId, entries.size());
+                entries.push_back(std::move(e));
+            }
+
+            if (entries.empty()) {
+                return entries;
+            }
+
+            auto tagStmtRes =
+                db.prepare("SELECT node_id, tag FROM path_tree_node_tags ORDER BY node_id, tag");
+            if (!tagStmtRes) {
+                return entries; // Older DB without v54 table degrades gracefully
+            }
+            auto tagStmt = std::move(tagStmtRes).value();
+            while (true) {
+                auto step = tagStmt.step();
+                if (!step) {
+                    return step.error();
+                }
+                if (!step.value()) {
+                    break;
+                }
+                const int64_t nodeId = tagStmt.getInt64(0);
+                if (auto it = idToIndex.find(nodeId); it != idToIndex.end()) {
+                    entries[it->second].tags.push_back(tagStmt.getString(1));
+                }
+            }
+            return entries;
+        });
+}
+
+Result<std::vector<DocumentInfo>>
+MetadataRepository::findDocumentsByDirectoryTag(std::string_view tag, int limit) {
+    if (tag.empty()) {
+        return std::vector<DocumentInfo>{};
+    }
+
+    auto dirPathsRes = executeReadQuery<std::vector<std::string>>(
+        [&](Database& db) -> Result<std::vector<std::string>> {
+            auto stmtRes = db.prepare("SELECT n.full_path FROM path_tree_nodes n "
+                                      "JOIN path_tree_node_tags t ON t.node_id = n.node_id "
+                                      "WHERE t.tag = ? ORDER BY n.full_path ASC");
+            if (!stmtRes) {
+                return std::vector<std::string>{};
+            }
+            auto stmt = std::move(stmtRes).value();
+            if (auto b = stmt.bind(1, tag); !b) {
+                return b.error();
+            }
+            std::vector<std::string> paths;
+            while (true) {
+                auto step = stmt.step();
+                if (!step) {
+                    return step.error();
+                }
+                if (!step.value()) {
+                    break;
+                }
+                paths.push_back(stmt.getString(0));
+            }
+            return paths;
+        });
+    if (!dirPathsRes) {
+        return dirPathsRes.error();
+    }
+    if (dirPathsRes.value().empty()) {
+        return std::vector<DocumentInfo>{};
+    }
+
+    std::vector<DocumentInfo> out;
+    std::unordered_set<int64_t> seenDocIds;
+    for (const auto& dirPath : dirPathsRes.value()) {
+        auto docsRes = findDocumentsByPathTreePrefix(dirPath, true, limit);
+        if (!docsRes) {
+            return docsRes.error();
+        }
+        for (auto& doc : docsRes.value()) {
+            if (seenDocIds.insert(doc.id).second) {
+                out.push_back(std::move(doc));
+                if (limit > 0 && static_cast<int>(out.size()) >= limit) {
+                    return out;
+                }
+            }
+        }
+    }
+    return out;
+}
+
 } // namespace yams::metadata

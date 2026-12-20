@@ -17,6 +17,28 @@
 #include <yams/daemon/resource/model_provider.h>
 #include <yams/profiling.h>
 
+#ifdef TRACY_ENABLE
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+
+namespace {
+const char* internTracyPlotName(const std::string& name) {
+    static std::mutex mutex;
+    static std::unordered_map<std::string, std::unique_ptr<std::string>> table;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = table.find(name);
+    if (it != table.end()) {
+        return it->second->c_str();
+    }
+    auto stored = std::make_unique<std::string>(name);
+    const char* ptr = stored->c_str();
+    table.emplace(name, std::move(stored));
+    return ptr;
+}
+} // namespace
+#endif
+
 // Platform-specific RSS and CPU reading
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -694,6 +716,8 @@ void ResourceGovernor::updateScalingCapsLocked(ResourcePressureLevel level) {
     struct ScalingPolicy {
         std::uint32_t ingest;
         std::uint32_t search;
+        std::uint32_t list;
+        std::uint32_t grep;
         std::uint32_t extraction;
         std::uint32_t kg;
         std::uint32_t enrich;
@@ -705,6 +729,8 @@ void ResourceGovernor::updateScalingCapsLocked(ResourcePressureLevel level) {
         return ScalingPolicy{
             TuneAdvisor::maxIngestWorkers(),
             TuneAdvisor::searchConcurrencyLimit(),
+            TuneAdvisor::listInflightLimit(),
+            TuneAdvisor::grepInflightLimit(),
             postIngest.extraction,
             postIngest.kg,
             std::max({postIngest.symbol, postIngest.entity, postIngest.title}),
@@ -716,6 +742,8 @@ void ResourceGovernor::updateScalingCapsLocked(ResourcePressureLevel level) {
     // PBI-081 Phase 3: unified enrich budget covers symbol+entity+title sub-stages.
     const auto defaultIngest = policy.ingest;
     const auto defaultSearch = policy.search;
+    const auto defaultList = policy.list;
+    const auto defaultGrep = policy.grep;
     const auto defaultExtract = policy.extraction;
     const auto defaultKg = policy.kg;
     const auto defaultEnrich = policy.enrich;
@@ -727,6 +755,8 @@ void ResourceGovernor::updateScalingCapsLocked(ResourcePressureLevel level) {
             scalingCaps_ = ScalingCaps{
                 .ingestWorkers = defaultIngest,
                 .searchConcurrency = defaultSearch,
+                .listConcurrency = defaultList,
+                .grepConcurrency = defaultGrep,
                 .extractionConcurrency = defaultExtract,
                 .kgConcurrency = defaultKg,
                 .enrichConcurrency = defaultEnrich,
@@ -744,6 +774,8 @@ void ResourceGovernor::updateScalingCapsLocked(ResourcePressureLevel level) {
             scalingCaps_ = ScalingCaps{
                 .ingestWorkers = slowDown(defaultIngest, warningScale),
                 .searchConcurrency = slowDown(defaultSearch, warningScale),
+                .listConcurrency = slowDown(defaultList, warningScale),
+                .grepConcurrency = slowDown(defaultGrep, warningScale),
                 .extractionConcurrency = slowDown(defaultExtract, warningScale),
                 .kgConcurrency = slowDown(defaultKg, warningScale),
                 .enrichConcurrency = slowDown(defaultEnrich, warningScale),
@@ -761,6 +793,8 @@ void ResourceGovernor::updateScalingCapsLocked(ResourcePressureLevel level) {
             scalingCaps_ = ScalingCaps{
                 .ingestWorkers = std::min(defaultIngest, 2u),
                 .searchConcurrency = std::min(defaultSearch, 2u),
+                .listConcurrency = std::min(defaultList, 2u),
+                .grepConcurrency = std::min(defaultGrep, 2u),
                 .extractionConcurrency = std::min(defaultExtract, 2u),
                 .kgConcurrency = std::min(defaultKg, 2u),
                 .enrichConcurrency = std::min(defaultEnrich, 2u),
@@ -775,6 +809,8 @@ void ResourceGovernor::updateScalingCapsLocked(ResourcePressureLevel level) {
             scalingCaps_ = ScalingCaps{
                 .ingestWorkers = 1,
                 .searchConcurrency = 1,
+                .listConcurrency = 1,
+                .grepConcurrency = 1,
                 .extractionConcurrency = 0,
                 .kgConcurrency = 0,
                 .enrichConcurrency = 0,
@@ -1311,6 +1347,25 @@ std::uint32_t ResourceGovernor::maxSearchConcurrency() const {
     return scalingCaps_.searchConcurrency;
 }
 
+std::uint32_t ResourceGovernor::maxListConcurrency() const {
+    if (!TuneAdvisor::enableResourceGovernor()) {
+        return TuneAdvisor::listInflightLimit();
+    }
+    std::shared_lock lock(mutex_);
+    if (scalingCaps_.listConcurrency == 0) {
+        return TuneAdvisor::listInflightLimit();
+    }
+    return scalingCaps_.listConcurrency;
+}
+
+std::uint32_t ResourceGovernor::maxGrepConcurrency() const {
+    if (!TuneAdvisor::enableResourceGovernor()) {
+        return TuneAdvisor::grepInflightLimit();
+    }
+    std::shared_lock lock(mutex_);
+    return scalingCaps_.grepConcurrency;
+}
+
 std::uint32_t ResourceGovernor::maxEnrichConcurrency() const {
     if (!TuneAdvisor::enableResourceGovernor()) {
         // Fallback: max of the three sub-stage defaults
@@ -1424,8 +1479,10 @@ std::uint32_t ResourceGovernor::applyPoolDelta(const PoolDelta& delta) {
 
     if (cooldown && (now - entry.last_resize_ns) < cooldown) {
         entry.stats.throttled_on_cooldown++;
-        YAMS_PLOT(("pool_" + delta.component + "_throttled").c_str(),
+#ifdef TRACY_ENABLE
+        YAMS_PLOT(internTracyPlotName("pool_" + delta.component + "_throttled"),
                   static_cast<int64_t>(entry.stats.throttled_on_cooldown));
+#endif
         return entry.size;
     }
 
@@ -1435,17 +1492,22 @@ std::uint32_t ResourceGovernor::applyPoolDelta(const PoolDelta& delta) {
 
     if (target == static_cast<int>(entry.size)) {
         entry.stats.rejected_on_cap++;
-        YAMS_PLOT(("pool_" + delta.component + "_rejected").c_str(),
+#ifdef TRACY_ENABLE
+        YAMS_PLOT(internTracyPlotName("pool_" + delta.component + "_rejected"),
                   static_cast<int64_t>(entry.stats.rejected_on_cap));
+#endif
         return entry.size;
     }
 
     entry.size = static_cast<std::uint32_t>(target);
     entry.last_resize_ns = now;
     entry.stats.resize_events++;
-    YAMS_PLOT(("pool_" + delta.component + "_size").c_str(), static_cast<int64_t>(entry.size));
-    YAMS_PLOT(("pool_" + delta.component + "_resizes").c_str(),
+#ifdef TRACY_ENABLE
+    YAMS_PLOT(internTracyPlotName("pool_" + delta.component + "_size"),
+              static_cast<int64_t>(entry.size));
+    YAMS_PLOT(internTracyPlotName("pool_" + delta.component + "_resizes"),
               static_cast<int64_t>(entry.stats.resize_events));
+#endif
     return entry.size;
 }
 
@@ -1472,7 +1534,10 @@ std::size_t ResourceGovernor::shrinkAllPools() {
             entry.last_resize_ns = now;
             entry.stats.resize_events++;
             shrunkCount++;
-            YAMS_PLOT(("pool_" + name + "_size").c_str(), static_cast<int64_t>(entry.size));
+#ifdef TRACY_ENABLE
+            YAMS_PLOT(internTracyPlotName("pool_" + name + "_size"),
+                      static_cast<int64_t>(entry.size));
+#endif
         }
     }
 

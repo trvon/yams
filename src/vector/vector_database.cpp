@@ -15,6 +15,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
@@ -48,7 +49,7 @@ public:
         backend_config.sqlite_cache_size_kb = config_.sqlite_cache_size_kb;
         backend_config.sqlite_wal_autocheckpoint_pages = config_.sqlite_wal_autocheckpoint_pages;
         backend_config.sqlite_journal_size_limit_bytes = config_.sqlite_journal_size_limit_bytes;
-        backend_ = std::make_unique<SqliteVecBackend>(backend_config);
+        backend_ = std::make_shared<SqliteVecBackend>(backend_config);
     }
 
     bool initialize() {
@@ -226,10 +227,10 @@ public:
 
     void close() {
         std::unique_lock<std::shared_mutex> lock(mutex_);
+        initialized_.store(false, std::memory_order_release);
         if (backend_) {
             backend_->close();
         }
-        initialized_.store(false, std::memory_order_release);
         clearError();
     }
 
@@ -492,27 +493,6 @@ public:
         }
     }
 
-    std::vector<VectorRecord> searchSimilar(const std::vector<float>& query_embedding,
-                                            const VectorSearchParams& params) const {
-        auto result = searchSimilarChecked(query_embedding, params);
-        if (!result) {
-            setError("Vector search failed: " + result.error().message);
-            return {};
-        }
-        clearError();
-        return result.value();
-    }
-
-    std::vector<std::vector<VectorRecord>>
-    searchSimilarBatch(const std::vector<std::vector<float>>& query_embeddings,
-                       const VectorSearchParams& params, size_t num_threads) const {
-        auto result = searchSimilarBatchChecked(query_embeddings, params, num_threads);
-        if (!result) {
-            return {};
-        }
-        return std::move(result.value());
-    }
-
     Result<std::vector<VectorRecord>>
     searchSimilarChecked(const std::vector<float>& query_embedding,
                          const VectorSearchParams& params) const {
@@ -698,14 +678,20 @@ public:
             return Error{ErrorCode::InvalidArgument, "forEachDocumentLevelVector visitor is empty"};
         }
 
-        std::shared_lock<std::shared_mutex> lock(mutex_);
-        return backend_->forEachDocumentLevelVector(
-            [&](VectorRecord&& rec) { return visitor(std::move(rec)); });
-    }
+        // Snapshot a shared_ptr to the backend under the facade shared_lock and release the
+        // facade lock before iterating so re-entrant reader, writer (e.g. markAsStale), or
+        // close() calls from inside visitor cannot deadlock, while keeping the backend alive
+        // even if VectorDatabase is closed or destroyed mid-iteration.
+        std::shared_ptr<IVectorBackend> backend;
+        {
+            std::shared_lock<std::shared_mutex> lock(mutex_);
+            if (!initialized_ || !backend_) {
+                return Error{ErrorCode::NotInitialized, "Database not initialized"};
+            }
+            backend = backend_;
+        }
 
-    bool hasEmbedding(const std::string& document_hash) const {
-        auto result = hasEmbeddingChecked(document_hash);
-        return result && result.value();
+        return backend->forEachDocumentLevelVector(visitor);
     }
 
     Result<bool> hasEmbeddingChecked(const std::string& document_hash) const {
@@ -714,14 +700,6 @@ public:
             return Error{ErrorCode::NotInitialized, "Database not initialized"};
         }
         return backend_->hasEmbedding(document_hash);
-    }
-
-    std::unordered_set<std::string> getEmbeddedDocumentHashes() const {
-        auto result = getEmbeddedDocumentHashesChecked();
-        if (result) {
-            return std::move(result.value());
-        }
-        return {};
     }
 
     Result<std::unordered_set<std::string>> getEmbeddedDocumentHashesChecked() const {
@@ -1025,8 +1003,6 @@ public:
         }
     }
 
-    bool optimizeIndex() { return optimizeIndexChecked().has_value(); }
-
     Result<void> optimizeIndexChecked() {
         std::unique_lock<std::shared_mutex> lock(mutex_);
 
@@ -1049,8 +1025,6 @@ public:
             return Error{ErrorCode::Unknown, "Index optimization failed: " + std::string(e.what())};
         }
     }
-
-    bool persistIndex() { return persistIndexChecked().has_value(); }
 
     Result<void> persistIndexChecked() {
         std::unique_lock<std::shared_mutex> lock(mutex_);
@@ -1075,8 +1049,6 @@ public:
         }
     }
 
-    bool beginBulkLoad() { return beginBulkLoadChecked().has_value(); }
-
     Result<void> beginBulkLoadChecked() {
         std::unique_lock<std::shared_mutex> lock(mutex_);
 
@@ -1098,8 +1070,6 @@ public:
         clearError();
         return Result<void>{};
     }
-
-    bool finalizeBulkLoad() { return finalizeBulkLoadChecked().has_value(); }
 
     Result<void> finalizeBulkLoadChecked() {
         std::unique_lock<std::shared_mutex> lock(mutex_);
@@ -1201,33 +1171,8 @@ private:
 
     void clearError() const { has_error_.store(false, std::memory_order_release); }
 
-    double computeCosineSimilarity(const std::vector<float>& a, const std::vector<float>& b) const {
-        if (a.size() != b.size()) {
-            return 0.0;
-        }
-
-        double dot_product = 0.0;
-        double norm_a = 0.0;
-        double norm_b = 0.0;
-
-        for (size_t i = 0; i < a.size(); ++i) {
-            dot_product += static_cast<double>(a[i]) * static_cast<double>(b[i]);
-            norm_a += static_cast<double>(a[i]) * static_cast<double>(a[i]);
-            norm_b += static_cast<double>(b[i]) * static_cast<double>(b[i]);
-        }
-
-        norm_a = std::sqrt(norm_a);
-        norm_b = std::sqrt(norm_b);
-
-        if (norm_a == 0.0 || norm_b == 0.0) {
-            return 0.0;
-        }
-
-        return dot_product / (norm_a * norm_b);
-    }
-
     VectorDatabaseConfig config_;
-    std::unique_ptr<IVectorBackend> backend_;
+    std::shared_ptr<IVectorBackend> backend_;
     std::atomic<bool> initialized_;
     mutable std::atomic<bool> has_error_;
     mutable std::string last_error_;

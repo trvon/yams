@@ -10,6 +10,7 @@
 #include <yams/cli/yams_cli.h>
 #include <yams/common/fs_utils.h>
 #include <yams/config/config_helpers.h>
+#include <yams/metadata/metadata_repository.h>
 
 #include <algorithm>
 #include <filesystem>

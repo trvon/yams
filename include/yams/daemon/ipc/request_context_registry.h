@@ -26,12 +26,16 @@ public:
         map_.erase(request_id);
     }
     bool cancel(uint64_t request_id) {
-        std::lock_guard<std::mutex> lk(m_);
-        auto it = map_.find(request_id);
-        if (it == map_.end())
-            return false;
-        if (auto sp = it->second.lock()) {
-            sp->canceled.store(true, std::memory_order_relaxed);
+        std::shared_ptr<RequestContext> sp;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            auto it = map_.find(request_id);
+            if (it == map_.end())
+                return false;
+            sp = it->second.lock();
+        }
+        if (sp) {
+            sp->cancel();
             return true;
         }
         return false;

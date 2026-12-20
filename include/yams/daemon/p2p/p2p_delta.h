@@ -19,6 +19,12 @@ struct DeltaExchangeOptions {
     std::size_t maxSnapshotRecords{1024};
     std::size_t maxSnapshotWireBytes{std::size_t{64} * 1024 * 1024};
     std::chrono::milliseconds timeout{std::chrono::seconds(10)};
+    /// Opt-in multi-writer relay mode. When false (default), direct delta exchange
+    /// exports only the local writer and rejects third-party origins whose
+    /// `record.origin != handshake.peerNodeId`. When true, hubs may relay verified
+    /// third-party signed deltas whose original writer signatures pass
+    /// `WriterAuthenticator` and trust-manifest checks.
+    bool allowThirdPartyForwarding{false};
 };
 
 struct DeltaExchangeStats {

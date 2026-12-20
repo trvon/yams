@@ -9,7 +9,9 @@ build_type=Release
 
 [conf]
 tools.cmake.cmaketoolchain:generator=Ninja
-# apple-clang already implies libc++; no compiler_executables override needed.
+# Pin Apple Clang executables so Homebrew LLVM on PATH cannot mix Clang 23 Itanium
+# mangling with Apple Clang prebuilt dependencies (e.g. abseil::Cord in protobuf 7.36.2).
+tools.build:compiler_executables={"c": "/usr/bin/clang", "cpp": "/usr/bin/clang++"}
 # NOTE: If a transitive recipe injects -stdlib=libstdc++, the workflows now sanitize
 # CXXFLAGS/LDFLAGS on macOS to enforce -stdlib=libc++ prior to invoking Conan.
 

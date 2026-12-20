@@ -12,11 +12,14 @@ namespace yams::daemon {
 
 class IDaemonLifecycle;
 class ServiceManager;
+class AdaptiveConcurrencyLimiter;
+class AdmissionWaitQueue;
 struct StateComponent;
 
 } // namespace yams::daemon
 
 namespace yams::metadata {
+class IMetadataRepository;
 class MetadataRepository;
 class KnowledgeGraphStore;
 } // namespace yams::metadata
@@ -35,64 +38,42 @@ public:
     class AdmissionGuard {
     public:
         AdmissionGuard() = default;
-        explicit AdmissionGuard(std::atomic<uint64_t>* counter) : counter_(counter) {}
-        ~AdmissionGuard() { release(); }
+        explicit AdmissionGuard(std::atomic<uint64_t>* counter,
+                                std::shared_ptr<AdmissionWaitQueue> waitQueue = nullptr);
+        ~AdmissionGuard();
         AdmissionGuard(const AdmissionGuard&) = delete;
         AdmissionGuard& operator=(const AdmissionGuard&) = delete;
-        AdmissionGuard(AdmissionGuard&& other) noexcept { move_from(std::move(other)); }
-        AdmissionGuard& operator=(AdmissionGuard&& other) noexcept {
-            if (this != &other) {
-                release();
-                move_from(std::move(other));
-            }
-            return *this;
-        }
+        AdmissionGuard(AdmissionGuard&& other) noexcept;
+        AdmissionGuard& operator=(AdmissionGuard&& other) noexcept;
         explicit operator bool() const { return counter_ != nullptr; }
 
     private:
-        void release() {
-            if (counter_ != nullptr) {
-                counter_->fetch_sub(1, std::memory_order_acq_rel);
-                counter_ = nullptr;
-            }
-        }
-        void move_from(AdmissionGuard&& other) noexcept {
-            counter_ = other.counter_;
-            other.counter_ = nullptr;
-        }
+        void release();
+        void move_from(AdmissionGuard&& other) noexcept;
 
         std::atomic<uint64_t>* counter_{nullptr};
+        std::shared_ptr<AdmissionWaitQueue> waitQueue_;
     };
 
     class SearchAdmissionGuard {
     public:
         SearchAdmissionGuard() = default;
-        SearchAdmissionGuard(ServiceManager* serviceManager, bool started)
-            : serviceManager_(serviceManager), started_(started) {}
+        SearchAdmissionGuard(ServiceManager* serviceManager, bool started,
+                             std::shared_ptr<AdmissionWaitQueue> waitQueue = nullptr);
         ~SearchAdmissionGuard();
         SearchAdmissionGuard(const SearchAdmissionGuard&) = delete;
         SearchAdmissionGuard& operator=(const SearchAdmissionGuard&) = delete;
-        SearchAdmissionGuard(SearchAdmissionGuard&& other) noexcept { move_from(std::move(other)); }
-        SearchAdmissionGuard& operator=(SearchAdmissionGuard&& other) noexcept {
-            if (this != &other) {
-                release();
-                move_from(std::move(other));
-            }
-            return *this;
-        }
+        SearchAdmissionGuard(SearchAdmissionGuard&& other) noexcept;
+        SearchAdmissionGuard& operator=(SearchAdmissionGuard&& other) noexcept;
         explicit operator bool() const { return started_; }
 
     private:
         void release();
-        void move_from(SearchAdmissionGuard&& other) noexcept {
-            serviceManager_ = other.serviceManager_;
-            started_ = other.started_;
-            other.serviceManager_ = nullptr;
-            other.started_ = false;
-        }
+        void move_from(SearchAdmissionGuard&& other) noexcept;
 
         ServiceManager* serviceManager_{nullptr};
         bool started_{false};
+        std::shared_ptr<AdmissionWaitQueue> waitQueue_;
     };
 
     RequestDispatcher(IDaemonLifecycle* lifecycle, ServiceManager* serviceManager,
@@ -100,12 +81,19 @@ public:
     // Overload with metrics component for centralized status rendering
     RequestDispatcher(IDaemonLifecycle* lifecycle, ServiceManager* serviceManager,
                       StateComponent* state, class DaemonMetrics* metrics);
-    ~RequestDispatcher() = default;
+    ~RequestDispatcher();
+
+    // Wake and cancel any parked reactive list waiters (e.g. during daemon shutdown).
+    // Returns true if all active wait calls drained within timeout, false if any remain active.
+    bool cancelPendingWaits(std::chrono::milliseconds timeout = std::chrono::seconds(2));
+    // Current count of active parked reactive list waiters (for diagnostics & tests).
+    std::size_t activeListWaiterCount() const;
 
     boost::asio::awaitable<Response> dispatch(const Request& req);
     // Expose worker executor so SocketServer can pass it into RequestHandler config
     boost::asio::any_io_executor getWorkerExecutor() const;
     boost::asio::any_io_executor getCliExecutor() const;
+    boost::asio::any_io_executor getSearchExecutor() const;
     std::function<void(bool)> getWorkerJobSignal() const;
     // Optional accessor, used internally or by tests
     ServiceManager* getServiceManager() const;
@@ -247,6 +235,8 @@ private:
     // KG ingest handler (PBI-093 Phase 2)
     boost::asio::awaitable<Response> handleKgIngestRequest(const KgIngestRequest& req);
     boost::asio::awaitable<Response> handleKgRemoveRequest(const KgRemoveRequest& req);
+    boost::asio::awaitable<Response> handleGraphLinkRequest(const GraphLinkRequest& req);
+    boost::asio::awaitable<Response> handleGraphUnlinkRequest(const GraphUnlinkRequest& req);
 
     // Generic metadata value counts handler (MCP client mode)
     boost::asio::awaitable<Response>
@@ -259,14 +249,40 @@ private:
     boost::asio::awaitable<AdmissionGuard>
     acquireBoundedAdmission(std::atomic<uint64_t>& activeCounter,
                             std::atomic<uint64_t>& rejectedCounter, uint32_t limit,
-                            uint32_t maxWaitMs, std::atomic<uint64_t>* testOverride = nullptr);
+                            uint32_t maxWaitMs, std::atomic<uint64_t>* testOverride = nullptr,
+                            std::shared_ptr<AdmissionWaitQueue> waitQueue = nullptr);
     boost::asio::awaitable<SearchAdmissionGuard> acquireSearchAdmission(uint32_t concurrencyCap);
     void recordRejected(std::atomic<uint64_t>& counter);
+    uint32_t effectiveSearchConcurrencyLimit() const;
+    uint32_t effectiveListConcurrencyLimit() const;
+    uint32_t effectiveGrepConcurrencyLimit() const;
+    void recordSearchLatencySample(uint64_t rttUs, uint32_t inFlight, bool contention = false);
+    void recordListLatencySample(uint64_t rttUs, uint32_t inFlight, bool contention = false);
+    void recordGrepLatencySample(uint64_t rttUs, uint32_t inFlight, bool contention = false);
+
+    struct ListWaitHub;
+    enum class ListWaitOutcome { Changed, TimedOut, ShuttingDown, Busy, Canceled };
 
     IDaemonLifecycle* lifecycle_;
     ServiceManager* serviceManager_;
     StateComponent* state_;
     class DaemonMetrics* metrics_{nullptr};
+    uint64_t etagEpoch_{0};
+    std::shared_ptr<ListWaitHub> listWaitHub_;
+    std::shared_ptr<AdmissionWaitQueue> searchWaitQueue_;
+    std::shared_ptr<AdmissionWaitQueue> listWaitQueue_;
+    std::shared_ptr<AdmissionWaitQueue> grepWaitQueue_;
+    std::shared_ptr<AdaptiveConcurrencyLimiter> searchLimiter_;
+    std::shared_ptr<AdaptiveConcurrencyLimiter> listLimiter_;
+    std::shared_ptr<AdaptiveConcurrencyLimiter> grepLimiter_;
+
+    boost::asio::awaitable<ListWaitOutcome>
+    waitForListChange(const std::shared_ptr<metadata::IMetadataRepository>& metaRepo,
+                      uint64_t baselineSeq, uint32_t waitTimeoutMs,
+                      const std::shared_ptr<RequestContext>& requestContext);
+    std::string formatListEtag(uint64_t seq, const ListRequest& req) const;
+    static bool listRequestHasRelativeTimeFilter(const ListRequest& req);
+    static uint64_t hashListRequestFilters(const ListRequest& req);
 };
 
 } // namespace yams::daemon

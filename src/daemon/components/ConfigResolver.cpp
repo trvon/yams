@@ -11,7 +11,6 @@
 #include <yams/daemon/daemon.h>
 #include <yams/memory_sync/memory_sync_config.h>
 #include <yams/vector/dim_resolver.h>
-#include <yams/vector/sqlite_vec_backend.h>
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -144,24 +143,77 @@ std::optional<yams::vector::ChunkingStrategy> parseChunkingStrategy(const std::s
 } // namespace
 
 std::optional<size_t> ConfigResolver::readDbEmbeddingDim(const std::filesystem::path& dbPath) {
-    try {
-        namespace fs = std::filesystem;
-        if (dbPath.empty() || !fs::exists(dbPath))
-            return std::nullopt;
-        yams::vector::SqliteVecBackend backend;
-        auto r = backend.initialize(dbPath.string());
-        if (!r)
-            return std::nullopt;
-        auto dimOpt = backend.getStoredEmbeddingDimension();
-        backend.close();
-        if (dimOpt && *dimOpt > 0)
-            return dimOpt;
-    } catch (const std::exception& e) {
-        spdlog::debug("Failed to read embedding dimension from {}: {}", dbPath.string(), e.what());
-    } catch (...) {
-        spdlog::debug("Failed to read embedding dimension from {}: unknown error", dbPath.string());
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (dbPath.empty() || !fs::exists(dbPath, ec))
+        return std::nullopt;
+
+    // Open strictly read-only without instantiating SqliteVecBackend: probing a single
+    // dimension must not switch journal mode, create WAL/SHM sidecars, run schema migrations,
+    // or scan all embedding BLOBs on startup.
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(dbPath.string().c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+        sqlite3_close(db);
+        return std::nullopt;
     }
-    return std::nullopt;
+    struct DbCloseGuard {
+        sqlite3* handle;
+        ~DbCloseGuard() { sqlite3_close(handle); }
+    } closeGuard{db};
+
+    {
+        sqlite3_stmt* stmt = nullptr;
+        static constexpr const char* kCheckTable =
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='vectors'";
+        if (sqlite3_prepare_v2(db, kCheckTable, -1, &stmt, nullptr) != SQLITE_OK) {
+            return std::nullopt;
+        }
+        const bool tableExists = (sqlite3_step(stmt) == SQLITE_ROW);
+        sqlite3_finalize(stmt);
+        if (!tableExists) {
+            return std::nullopt;
+        }
+    }
+
+    // V2.1+ fast path: read embedding_dim via idx_vectors_embedding_dim without reading BLOBs.
+    {
+        sqlite3_stmt* stmt = nullptr;
+        static constexpr const char* kProbeDimCol =
+            "SELECT embedding_dim FROM vectors "
+            "WHERE embedding_dim IS NOT NULL AND embedding_dim > 0 LIMIT 1";
+        if (sqlite3_prepare_v2(db, kProbeDimCol, -1, &stmt, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(stmt) == SQLITE_ROW) {
+                const int64_t dim = sqlite3_column_int64(stmt, 0);
+                sqlite3_finalize(stmt);
+                if (dim > 0) {
+                    return static_cast<size_t>(dim);
+                }
+            } else {
+                sqlite3_finalize(stmt);
+            }
+        }
+    }
+
+    // Fallback for legacy V2.0 schemas (no embedding_dim column) or NULL/0 embedding_dim rows.
+    {
+        sqlite3_stmt* stmt = nullptr;
+        static constexpr const char* kProbeBlobLen =
+            "SELECT LENGTH(embedding) / 4 FROM vectors "
+            "WHERE embedding IS NOT NULL AND LENGTH(embedding) >= 4 "
+            "AND (LENGTH(embedding) % 4) = 0 LIMIT 1";
+        if (sqlite3_prepare_v2(db, kProbeBlobLen, -1, &stmt, nullptr) != SQLITE_OK) {
+            return std::nullopt;
+        }
+        std::optional<size_t> dim;
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            const int64_t blobFloats = sqlite3_column_int64(stmt, 0);
+            if (blobFloats > 0) {
+                dim = static_cast<size_t>(blobFloats);
+            }
+        }
+        sqlite3_finalize(stmt);
+        return dim;
+    }
 }
 
 std::optional<std::string>
@@ -1067,6 +1119,48 @@ ConfigResolver::TopologyRoutingPolicy ConfigResolver::resolveTopologyRoutingPoli
             }
             if (auto it = kv.find("search.lexical_rerank_weight"); it != kv.end()) {
                 policy.lexicalRerankWeight = parseFloat(it->second);
+            }
+            if (auto it = kv.find("search.v2.prose_lexical_weight"); it != kv.end()) {
+                policy.v2ProseLexicalWeight = parseFloat(it->second);
+            }
+            if (auto it = kv.find("search.v2.code_lexical_weight"); it != kv.end()) {
+                policy.v2CodeLexicalWeight = parseFloat(it->second);
+            }
+            if (auto it = kv.find("search.v2.simeon_lexical_blend"); it != kv.end()) {
+                policy.v2SimeonLexicalBlend = parseFloat(it->second);
+            }
+            if (auto it = kv.find("search.v2.candidate_limit"); it != kv.end()) {
+                policy.v2CandidateLimit = parseSize(it->second);
+            }
+            if (auto it = kv.find("search.v2.enable_simeon_lexical"); it != kv.end()) {
+                policy.v2EnableSimeonLexical = parseBoolValue(it->second);
+            }
+            if (auto it = kv.find("search.v2.enable_vector"); it != kv.end()) {
+                policy.v2EnableVector = parseBoolValue(it->second);
+            }
+            if (auto it = kv.find("search.v2.auto_tune_from_corpus"); it != kv.end()) {
+                policy.v2AutoTuneFromCorpus = parseBoolValue(it->second);
+            }
+            if (auto it = kv.find("search.v2.enable_qpp_alpha"); it != kv.end()) {
+                policy.v2EnableQppAlpha = parseBoolValue(it->second);
+            }
+            if (auto it = kv.find("search.v2.rerank_top_k"); it != kv.end()) {
+                policy.v2RerankTopK = parseSize(it->second);
+            }
+            if (auto it = kv.find("search.v2.rerank_blend"); it != kv.end()) {
+                policy.v2RerankBlend = parseFloat(it->second);
+            }
+            if (auto it = kv.find("search.directory_prior.enable"); it != kv.end()) {
+                policy.enableDirectoryPrior = parseBoolValue(it->second);
+            }
+            if (auto it = kv.find("search.directory_prior.weight"); it != kv.end()) {
+                policy.directoryPriorWeight = parseFloat(it->second);
+            }
+            if (auto it = kv.find("search.directory_prior.min_dirs"); it != kv.end()) {
+                policy.directoryPriorMinDirs = parseSize(it->second);
+            }
+            if (auto it = kv.find("search.selective_filter_pushdown"); it != kv.end()) {
+                policy.enableSelectiveFilterPushdown = parseBoolValue(it->second);
             }
         }
     } catch (const std::exception& e) {
@@ -2199,6 +2293,141 @@ bool ConfigResolver::applyMemorySync(const ConfigSections& sections, DaemonConfi
     if (const auto it = section->second.find("writer_auth_manifest"); it != section->second.end()) {
         // pi-lens-ignore: clang:no_member -- daemon policy field is defined in daemon.h.
         policy.writerAuthManifestPath = it->second;
+    }
+    auto parseTagList = [](std::string_view raw) -> std::optional<std::vector<std::string>> {
+        auto trimWs = [](std::string_view sv) -> std::string_view {
+            while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+                sv.remove_prefix(1);
+            }
+            while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+                sv.remove_suffix(1);
+            }
+            return sv;
+        };
+        std::string_view view = trimWs(raw);
+        if (view.empty()) {
+            return std::vector<std::string>{};
+        }
+        if (view.front() == '[') {
+            if (view.size() < 2 || view.back() != ']') {
+                return std::nullopt;
+            }
+            view = trimWs(view.substr(1, view.size() - 2));
+            if (view.empty()) {
+                return std::vector<std::string>{};
+            }
+        }
+        auto parseItem = [&](std::string_view item, std::string& out) -> bool {
+            item = trimWs(item);
+            if (item.empty()) {
+                return true;
+            }
+            const char first = item.front();
+            if (first == '"' || first == '\'') {
+                if (item.size() < 2 || item.back() != first) {
+                    return false;
+                }
+                out.clear();
+                for (std::size_t i = 1; i + 1 < item.size(); ++i) {
+                    const char c = item[i];
+                    if (first == '"' && c == '\\') {
+                        if (i + 1 >= item.size() - 1) {
+                            return false;
+                        }
+                        const char next = item[++i];
+                        switch (next) {
+                            case 'n':
+                                out.push_back('\n');
+                                break;
+                            case 't':
+                                out.push_back('\t');
+                                break;
+                            case 'r':
+                                out.push_back('\r');
+                                break;
+                            default:
+                                out.push_back(next);
+                                break;
+                        }
+                    } else if (c == first) {
+                        return false;
+                    } else {
+                        out.push_back(c);
+                    }
+                }
+                auto trimmed = std::string(trimWs(out));
+                out = std::move(trimmed);
+                return true;
+            }
+            if (item.find_first_of("\"'") != std::string_view::npos) {
+                return false;
+            }
+            out.assign(item);
+            return true;
+        };
+        std::vector<std::string> out;
+        std::size_t start = 0;
+        bool inQuote = false;
+        char quote = '\0';
+        bool escape = false;
+        for (std::size_t i = 0; i <= view.size(); ++i) {
+            const char c = i < view.size() ? view[i] : ',';
+            if (escape) {
+                escape = false;
+                continue;
+            }
+            if (inQuote) {
+                if (quote == '"' && c == '\\') {
+                    escape = true;
+                } else if (c == quote) {
+                    inQuote = false;
+                }
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                inQuote = true;
+                quote = c;
+                continue;
+            }
+            if (c == ',') {
+                const auto token = trimWs(view.substr(start, i - start));
+                start = i + 1;
+                if (token.empty()) {
+                    continue;
+                }
+                std::string value;
+                if (!parseItem(token, value)) {
+                    return std::nullopt;
+                }
+                if (!value.empty() && std::ranges::find(out, value) == out.end()) {
+                    out.push_back(std::move(value));
+                }
+            }
+        }
+        if (inQuote) {
+            return std::nullopt;
+        }
+        return out;
+    };
+    if (const auto it = section->second.find("publish_tags"); it != section->second.end()) {
+        auto parsed = parseTagList(it->second);
+        if (!parsed) {
+            spdlog::warn("Config: invalid memory_sync; publish_tags must be a valid tag list");
+            config.memorySync.enabled = false;
+            return false;
+        }
+        policy.publishTags = std::move(*parsed);
+        policy.publishTagsConfigured = true;
+    }
+    if (const auto it = section->second.find("query_tags"); it != section->second.end()) {
+        auto parsed = parseTagList(it->second);
+        if (!parsed) {
+            spdlog::warn("Config: invalid memory_sync; query_tags must be a valid tag list");
+            config.memorySync.enabled = false;
+            return false;
+        }
+        policy.queryTags = std::move(*parsed);
+        policy.queryTagsConfigured = true;
     }
     if (const auto it = section->second.find("temporary_session_ttl_ms");
         it != section->second.end()) {

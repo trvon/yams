@@ -1,43 +1,21 @@
 #include <boost/asio/awaitable.hpp>
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/detached.hpp>
-#include <yams/app/services/services.hpp>
 #include <yams/cli/command.h>
 #include <yams/cli/daemon_helpers.h>
-#include <yams/cli/doctor_checks.h>
-#include <yams/cli/plugin_util.h>
+#include <yams/cli/p2p_pair_ux.h>
 #include <yams/cli/recommendation_util.h>
 #include <yams/cli/result_helpers.h>
 #include <yams/cli/tune_runner.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/vector_db_util.h>
 #include <yams/cli/yams_cli.h>
-#include <yams/common/fs_utils.h>
 #include <yams/config/config_helpers.h>
-#include <yams/core/magic_numbers.hpp>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/client/process_discovery.h>
 #include <yams/daemon/components/ConfigResolver.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
-#include <yams/daemon/resource/abi_plugin_loader.h>
-#include <yams/daemon/resource/model_provider.h>
-#include <yams/extraction/extraction_util.h>
-#include <yams/metadata/knowledge_graph_store.h>
-#include <yams/metadata/metadata_repository.h>
-#include <yams/metadata/query_helpers.h>
-#include <yams/repair/embedding_repair_util.h>
-#include <yams/search/benchmark_history_store.h>
-#include <yams/search/internal_benchmark.h>
-#include <yams/search/relevance_label_store.h>
-#include <yams/search/search_engine.h>
-#include <yams/search/search_tuner.h>
-#include <yams/storage/storage_runtime_resolver.h>
 #include <yams/vector/embedding_generator.h>
 #include <yams/vector/simeon_embedding_backend.h>
-#include <yams/vector/sqlite_vec_backend.h>
-#include <yams/vector/vector_database.h>
 #include <yams/vector/vector_schema_repair.h>
-#include <yams/vector/vector_utils.h>
 
 #include <yams/cli/doctor/benchmark.h>
 #include <yams/cli/doctor/checks/daemon_check.h>
@@ -51,85 +29,31 @@
 #include <yams/cli/doctor/checks/storage_blob_check.h>
 #include <yams/cli/doctor/checks/vec0_check.h>
 #include <yams/cli/doctor/doctor_context.h>
-#include <yams/cli/doctor/plugin_trust.h>
 #include <yams/cli/doctor/prune.h>
 #include <yams/cli/doctor/rendering/display.h>
 #include <yams/cli/doctor/rendering/render.h>
 #include <yams/cli/doctor/repairs/db_repair.h>
 #include <yams/cli/doctor/repairs/dedupe.h>
-#include <yams/cli/doctor/repairs/dedupe_helpers.h>
 #include <yams/cli/doctor/repairs/vector_fix.h>
 
-#include "yams/cli/prompt_util.h"
-#include <sqlite3.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+#include <yams/cli/prompt_util.h>
 
-extern "C" int sqlite3_vec_init(sqlite3* db, char** pzErrMsg, const sqlite3_api_routines* pApi);
 #include <charconv>
-#include <cstdlib>
-#include <fstream>
-#include <limits>
-#ifdef _WIN32
-#include <windows.h>
-#define RTLD_LAZY 0
-#define RTLD_LOCAL 0
-
-static void* dlopen(const char* filename, int flags) {
-    return LoadLibraryA(filename);
-}
-
-static void* dlopen(const wchar_t* filename, int flags) {
-    return LoadLibraryW(filename);
-}
-
-static void* dlsym(void* handle, const char* symbol) {
-    return (void*)GetProcAddress((HMODULE)handle, symbol);
-}
-
-static int dlclose(void* handle) {
-    return FreeLibrary((HMODULE)handle) ? 0 : -1;
-}
-
-static const char* dlerror() {
-    static char buf[128];
-    FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, GetLastError(),
-                   MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), buf, sizeof(buf), NULL);
-    return buf;
-}
-
-#else
-#include <dlfcn.h>
-#include <unistd.h>
-#endif
 #include <filesystem>
-#include <future>
-#include <iomanip>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <optional>
-#include <regex>
-#include <set>
 #include <sstream>
-#include <stdexcept>
 #include <string>
-#include <string_view>
-#include <thread>
-#ifndef _WIN32
-#include <unistd.h>
-#endif
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 #include <CLI/CLI.hpp>
-#include <yams/plugins/model_provider_v1.h>
 
 namespace yams::cli {
 
 namespace {
-
-using SemanticDedupeMatch = doctor::SemanticDedupeMatch;
-using SemanticDedupeGroupPlan = doctor::SemanticDedupeGroupPlan;
-using SemanticDedupeAnalysis = doctor::SemanticDedupeAnalysis;
 
 // `cosineSimilarity`, `normalizeTextForTokens`, `tokenSet`, and
 // `jaccardOverlap` were copy-pasted into
@@ -169,11 +93,21 @@ public:
             }
             co_return Result<void>();
         }
+        // Handle --sync flag (memory sync health diagnostics)
+        if (syncCheck_) {
+            try {
+                runSyncDoctor();
+            } catch (const std::exception& e) {
+                std::cout << "Doctor --sync error: " << e.what() << "\n";
+                co_return Error{ErrorCode::Unknown, e.what()};
+            }
+            co_return Result<void>();
+        }
         // Only run default doctor if no subcommand was invoked
         // Subcommands set their own flags and handle execution themselves
         if (!subcommandInvoked_ && !fixEmbeddings_ && !fixFts5_ && !fixGraph_ && !validateGraph_ &&
             !fixAll_ && !fixAllTop_ && !dedupeApply_ && !pruneInvoked_ && !benchmarkInvoked_ &&
-            pluginArg_.empty() && !fixConfigDims_ && !recreateVectors_) {
+            pluginArg_.empty() && !fixConfigDims_ && !recreateVectors_ && !syncCheck_) {
             // No subcommand flags set, run default doctor summary
             try {
                 runAll();
@@ -371,62 +305,11 @@ private:
         }
     }
 
-    Result<void> initVecModule(yams::vector::SqliteVecBackend& be, int timeout_ms) {
-        auto vecOpt = runWithSpinner(
-            "Initializing sqlite-vec", [&]() { return be.ensureVecLoaded(); }, timeout_ms);
-        if (!vecOpt)
-            return Error{ErrorCode::Timeout, "vec init timeout"};
-        return *vecOpt;
-    }
-
     static void writeVectorSentinel(const std::filesystem::path& dataDir, size_t dim) {
         vecutil::writeVectorSentinel(dataDir, dim);
     }
-    // ============ Config Helpers (delegating to extracted utilities) ============
-    static std::filesystem::path resolveConfigPath() { return yams::config::get_config_path(); }
-
-    // ConfigDims is now yams::config::DimensionConfig
-    using ConfigDims = yams::config::DimensionConfig;
-
-    static ConfigDims readConfigDims(const std::filesystem::path& cfg) {
-        return yams::config::read_dimension_config(cfg);
-    }
-
-    static bool writeOrReplaceConfigDims(const std::filesystem::path& cfg, size_t dim) {
-        return yams::config::write_dimension_config(cfg, dim);
-    }
 
     using R2KeychainStatus = doctor::R2ConfigStatus;
-
-    // Run a blocking function with a console spinner and timeout.
-    // Returns optional result; nullopt indicates timeout.
-    std::optional<Result<void>> runWithSpinner(const std::string& label,
-                                               const std::function<Result<void>()>& fn,
-                                               int timeout_ms) {
-        using namespace std::chrono;
-        if (!yams::cli::ui::stdout_is_tty()) {
-            auto r = fn();
-            return r;
-        }
-        auto fut = std::async(std::launch::async, fn);
-        auto start = steady_clock::now();
-        const char frames[] = {'|', '/', '-', '\\'};
-        size_t idx = 0;
-        while (true) {
-            if (fut.wait_for(0ms) == std::future_status::ready) {
-                auto r = fut.get();
-                std::cout << "\r" << label << " ... done    \n";
-                return r;
-            }
-            auto now = steady_clock::now();
-            if (duration_cast<milliseconds>(now - start).count() >= timeout_ms) {
-                std::cout << "\r" << label << " ... timeout after " << timeout_ms << " ms    \n";
-                return std::nullopt;
-            }
-            std::cout << "\r" << label << " " << frames[idx++ % 4] << std::flush;
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-    }
 
     void runRepair() {
         if (fixAll_) {
@@ -540,15 +423,6 @@ private:
         (void)cachedStats;
     }
 
-    static bool isTrustedPath(const std::filesystem::path& p,
-                              const std::set<std::filesystem::path>& roots) {
-        return doctor::PluginTrust::isTrustedPath(p, roots);
-    }
-
-    static std::optional<std::filesystem::path> resolveByName(const std::string& name) {
-        return doctor::PluginTrust::resolveByName(name);
-    }
-
     // Perform local dlopen + symbol/iface probes
     void checkPlugin(const std::string& arg) {
         doctor::PluginCheck::Config cfg;
@@ -595,6 +469,11 @@ private:
         // For JSON mode, collect all data and output at end
         if (useJson) {
             auto jsonResult = buildDoctorJsonResult(cachedState, recs);
+            const auto syncCfg = readMemorySyncConfigSummary(yams::config::get_config_path());
+            if (syncCfg.sectionPresent) {
+                const auto syncReport = evaluateSyncDoctorHealth(collectSyncDoctorInput());
+                jsonResult["sync"] = formatSyncDoctorReportJson(syncReport);
+            }
             std::cout << jsonResult.dump(2) << "\n";
             return;
         }
@@ -602,16 +481,17 @@ private:
         checkDaemon(cachedStatus);
         if (!daemon_up) {
             // Only local checks when daemon is unavailable
-            checkInstalledModels(cli_);
+            checkInstalledModels(cli_, cachedStatus);
             checkVec0Module(); // Check vec0 module even when daemon is down
             checkEmbeddingDimMismatch(cachedStatus);
             checkDbIntegrity();
             checkOrphanSummary(cachedStatus);
             checkStorageBlob(cachedStatus);
             checkRefCount();
+            renderDoctorSyncIfConfigured();
             return;
         }
-        checkInstalledModels(cli_);
+        checkInstalledModels(cli_, cachedStatus);
         checkVec0Module(); // Check vec0 module availability and schema
         checkEmbeddingDimMismatch(cachedStatus);
         checkDbIntegrity();
@@ -619,6 +499,7 @@ private:
         checkEmbeddingHealth(cachedStatus);
         checkStorageBlob(cachedStatus);
         checkRefCount();
+        renderDoctorSyncIfConfigured();
         renderDoctorR2Credentials(recs);
         renderDoctorEmbeddingRuntime(cachedStatus);
 
@@ -634,10 +515,12 @@ private:
         renderDoctorLiveRepairProgress();
     }
 
-    static void checkInstalledModels(YamsCLI* cli) {
+    static void
+    checkInstalledModels(YamsCLI* cli,
+                         const std::optional<yams::daemon::StatusResponse>& cachedStatus) {
         doctor::DoctorContext ctx(cli);
         doctor::ModelCheck check;
-        auto result = check.execute(ctx);
+        auto result = check.execute(ctx, cachedStatus ? &cachedStatus.value() : nullptr);
         doctor::ModelCheck::render(std::cout, result);
     }
 
@@ -712,6 +595,7 @@ private:
     bool stopDaemon_{false};
     bool vectorsFix_{false}; // --vectors flag: detect and fix dimension mismatch
     bool deep_{false};       // --deep flag: verify CAS blob CRCs and SHA-256 hashes
+    bool syncCheck_{false};  // --sync flag: diagnose memory sync health
     bool subcommandInvoked_{false};
     bool immediateSubcommandHandled_{false};
     // Dedupe state
@@ -728,6 +612,9 @@ private:
     Result<void> validateGraph();
     void runDedupe();
     void runVectorsFix(); // Implementation of yams doctor --vectors
+    SyncDoctorInput collectSyncDoctorInput() const;
+    void runSyncDoctor();
+    void renderDoctorSyncIfConfigured() const;
     // yams doctor --recreate-vectors [--dim N]: drop vector tables and recreate them at the target
     // dimension (from --dim, or from the static-embedding table when encoder_profile = "static").
     Result<void> runRecreateVectors();
@@ -763,8 +650,6 @@ private:
     void runTune();
     // Tuning helpers
     Result<void> applyTuningBaseline(bool apply);
-    std::filesystem::path getConfigPath() const;
-    Result<void> writeConfigValue(const std::string& key, const std::string& value);
 };
 
 Result<void> DoctorCommand::runRecreateVectors() {
@@ -917,6 +802,9 @@ void DoctorCommand::registerCommand(CLI::App& app, YamsCLI* cli) {
                      "Detect and fix embedding dimension mismatch (updates config to match DB)");
     doctor->add_flag("--deep", deep_,
                      "Verify on-disk CAS blob checksums and SHA-256 hashes (slower)");
+    doctor->add_flag(
+        "--sync", syncCheck_,
+        "Diagnose P2P memory sync configuration, daemon reachability, and peer health");
 
     doctor->callback([this]() {
         if (!immediateSubcommandHandled_) {
@@ -1118,15 +1006,6 @@ void DoctorCommand::registerCommand(CLI::App& app, YamsCLI* cli) {
     });
 }
 
-// --- TOML helpers (delegating to shared utilities) ---
-std::filesystem::path DoctorCommand::getConfigPath() const {
-    return yams::config::get_config_path();
-}
-
-Result<void> DoctorCommand::writeConfigValue(const std::string& key, const std::string& value) {
-    return writeConfigValueResult(getConfigPath(), key, value);
-}
-
 Result<void> DoctorCommand::applyTuningBaseline(bool apply) {
     doctor::DoctorContext::applyTuningBaseline(std::cout, apply);
     return Result<void>();
@@ -1206,255 +1085,72 @@ void DoctorCommand::printBenchmarkHistory() {
 }
 
 void DoctorCommand::runVectorsFix() {
-    namespace fs = std::filesystem;
     bool useJson = jsonOutput_ || (cli_ && cli_->getJsonOutput());
 
     if (!useJson) {
         printHeader("Vectors Database Check & Fix");
     }
 
-    if (!cli_) {
-        if (useJson) {
-            std::cout << R"({"error": "CLI context unavailable"})"
-                      << "\n";
-        } else {
-            std::cout << ui::status_error("CLI context unavailable") << "\n";
-        }
-        return;
-    }
+    doctor::DoctorContext ctx(cli_);
+    doctor::VectorFixRepair repair(cli_);
+    const auto result = repair.execute(ctx);
+    doctor::VectorFixRepair::render(std::cout, result, useJson);
+}
 
-    fs::path vecDbPath = cli_->getDataPath() / "vectors.db";
-    fs::path configPath = resolveConfigPath();
+SyncDoctorInput DoctorCommand::collectSyncDoctorInput() const {
+    SyncDoctorInput input;
+    input.config = readMemorySyncConfigSummary(yams::config::get_config_path());
 
-    // Step 1: Read DB dimension
-    std::optional<size_t> dbDim;
-    if (fs::exists(vecDbPath)) {
-        sqlite3* db = nullptr;
-        if (sqlite3_open(vecDbPath.string().c_str(), &db) == SQLITE_OK && db) {
-            // Try vectors table first (new schema with embedding_dim column)
-            const char* sql1 = "SELECT DISTINCT embedding_dim FROM vectors LIMIT 1";
-            sqlite3_stmt* stmt = nullptr;
-            if (sqlite3_prepare_v2(db, sql1, -1, &stmt, nullptr) == SQLITE_OK) {
-                if (sqlite3_step(stmt) == SQLITE_ROW) {
-                    dbDim = static_cast<size_t>(sqlite3_column_int(stmt, 0));
-                }
-                sqlite3_finalize(stmt);
-            }
-            // Fallback: try doc_embeddings (legacy vec0 schema)
-            if (!dbDim) {
-                const char* sql2 =
-                    "SELECT sql FROM sqlite_master WHERE name='doc_embeddings' LIMIT 1";
-                if (sqlite3_prepare_v2(db, sql2, -1, &stmt, nullptr) == SQLITE_OK) {
-                    if (sqlite3_step(stmt) == SQLITE_ROW) {
-                        const unsigned char* txt = sqlite3_column_text(stmt, 0);
-                        if (txt) {
-                            std::string ddl(reinterpret_cast<const char*>(txt));
-                            auto pos = ddl.find("float[");
-                            if (pos != std::string::npos) {
-                                auto end = ddl.find(']', pos);
-                                if (end != std::string::npos && end > pos + 6) {
-                                    std::string num = ddl.substr(pos + 6, end - (pos + 6));
-                                    try {
-                                        dbDim = static_cast<size_t>(std::stoul(num));
-                                    } catch (const std::exception& error) {
-                                        spdlog::debug("Unable to parse stored vector dimension: {}",
-                                                      error.what());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    sqlite3_finalize(stmt);
-                }
-            }
-            sqlite3_close(db);
-        }
-    }
+    const auto configuredSocket = YamsCLI::resolveConfiguredDaemonSocketPath();
+    const auto liveSocket = daemon::client::discoverLiveDaemonSocket(
+        configuredSocket, YamsCLI::resolveConfiguredDaemonPidFilePath(), true);
+    const auto socketPath = liveSocket && !liveSocket->empty() ? *liveSocket : configuredSocket;
+    input.socketPath = socketPath.string();
+    input.daemonReachable =
+        !socketPath.empty() && daemon::DaemonClient::isDaemonRunning(socketPath);
 
-    if (!dbDim) {
-        if (useJson) {
-            std::cout
-                << R"({"status": "no_vectors", "message": "No vectors.db found or no vectors stored yet"})"
-                << "\n";
-        } else {
-            std::cout << ui::status_warning("No vectors.db found or no vectors stored yet.")
-                      << "\n";
-            std::cout << "Nothing to fix. Index some documents first with 'yams add'.\n";
-        }
-        return;
-    }
-
-    if (!useJson) {
-        std::cout << "DB stored dimension: " << *dbDim << "\n";
-    }
-
-    // Step 2: Find current model dimension
-    std::optional<size_t> modelDim;
-    std::string modelName;
-    fs::path modelsPath = cli_->getDataPath() / "models";
-
-    modelName = cli_->getResolvedEmbeddingConfig().preferredModel;
-
-    // If still no preference, find first installed model
-    if (modelName.empty()) {
-        std::error_code ec;
-        if (fs::exists(modelsPath, ec) && fs::is_directory(modelsPath, ec)) {
-            for (const auto& entry : fs::directory_iterator(modelsPath, ec)) {
-                if (!entry.is_directory())
-                    continue;
-                if (fs::exists(entry.path() / "model.onnx", ec)) {
-                    modelName = entry.path().filename().string();
-                    break;
-                }
-            }
-        }
-    }
-
-    // Determine model dimension: metadata first, then name heuristics (A2)
-    auto getModelDim = [&](const std::string& name) -> std::optional<size_t> {
-        auto dataPath = cli_ ? cli_->getDataPath() : yams::config::get_data_dir();
-        if (auto metaDim = vecutil::getModelDimensionFromMetadata(dataPath, name))
-            return metaDim;
-        return vecutil::getModelDimensionHeuristic(name);
-    };
-
-    if (!modelName.empty()) {
-        modelDim = getModelDim(modelName);
-        if (!useJson) {
-            std::cout << "Current model: " << modelName;
-            if (modelDim) {
-                std::cout << " (" << *modelDim << "-dim)";
-            }
-            std::cout << "\n";
-        }
-    }
-
-    // Step 3: Check for mismatch
-    if (modelDim && *modelDim == *dbDim) {
-        if (useJson) {
-            std::cout << "{\"status\": \"ok\", \"db_dim\": " << *dbDim << ", \"model\": \""
-                      << modelName << "\", \"model_dim\": " << *modelDim
-                      << ", \"mismatch\": false}\n";
-        } else {
-            std::cout << "\n"
-                      << ui::status_ok("No dimension mismatch. DB and model are aligned.") << "\n";
-        }
-        return;
-    }
-
-    if (!useJson) {
-        if (modelDim) {
-            std::cout << "\n" << ui::status_warning("Dimension mismatch detected:") << "\n";
-            std::cout << "  DB has: " << *dbDim << "-dim vectors\n";
-            std::cout << "  Model:  " << *modelDim << "-dim (" << modelName << ")\n\n";
-        } else {
-            std::cout << "\n"
-                      << ui::status_warning(
-                             "Could not determine model dimension. Checking installed models...")
-                      << "\n\n";
-        }
-    }
-
-    // Step 4: Find a model that matches DB dimension
-    std::string matchingModel;
-    std::error_code ec;
-    if (fs::exists(modelsPath, ec) && fs::is_directory(modelsPath, ec)) {
-        for (const auto& entry : fs::directory_iterator(modelsPath, ec)) {
-            if (!entry.is_directory())
-                continue;
-            if (!fs::exists(entry.path() / "model.onnx", ec))
-                continue;
-            std::string name = entry.path().filename().string();
-            auto dim = getModelDim(name);
-            if (dim && *dim == *dbDim) {
-                matchingModel = name;
-                break;
-            }
-        }
-    }
-
-    if (matchingModel.empty()) {
-        if (useJson) {
-            std::cout << "{\"status\": \"error\", \"db_dim\": " << *dbDim << ", \"model\": \""
-                      << modelName << "\"";
-            if (modelDim) {
-                std::cout << ", \"model_dim\": " << *modelDim;
-            }
-            std::cout << ", \"mismatch\": true, \"fixed\": false, \"error\": \"No installed model "
-                         "matches "
-                      << *dbDim << "-dim\"}\n";
-        } else {
-            std::cout << ui::status_error("No installed model matches " + std::to_string(*dbDim) +
-                                          "-dim")
-                      << "\n\n";
-            std::cout << "Options:\n";
-            if (*dbDim == 384) {
-                std::cout << "  1. Download optional matching ONNX model: yams model --download "
-                             "all-MiniLM-L6-v2\n";
-                std::cout << "  2. Recreate vectors with the default Simeon dimension (1024): "
-                             "yams doctor --recreate-vectors --dim 1024\n";
-            } else if (*dbDim == 768) {
-                std::cout << "  1. Download optional matching ONNX model: yams model --download "
-                             "nomic-embed-text-v1.5\n";
-                std::cout << "  2. Recreate vectors with the default Simeon dimension (1024): "
-                             "yams doctor --recreate-vectors --dim 1024\n";
+    if (input.daemonReachable && input.config.enabled) {
+        daemon::ClientConfig cfg;
+        cfg.socketPath = socketPath;
+        cfg.autoStart = false;
+        cfg.requestTimeout = std::chrono::seconds(5);
+        auto leaseRes = acquire_cli_daemon_client_shared_with_policy(
+            cfg, CliDaemonAccessPolicy::RequireSocket, 1, 1, cfg.requestTimeout);
+        if (leaseRes) {
+            auto lease = std::move(leaseRes.value().lease);
+            auto resp = run_result((*lease)->call<daemon::MemorySyncRequest>(
+                                       {daemon::MemorySyncOperation::Status, {}, {}}),
+                                   cfg.requestTimeout);
+            if (resp) {
+                input.syncStatus = std::move(resp.value());
             } else {
-                std::cout << "  1. Download an optional model that produces " << *dbDim
-                          << "-dim embeddings\n";
-                std::cout << "  2. Recreate vectors with the default Simeon dimension (1024): "
-                             "yams doctor --recreate-vectors --dim 1024\n";
+                input.rpcError = resp.error().message;
             }
-            std::cout << "  3. Recreate vectors with current model: yams doctor --recreate-vectors";
-            if (modelDim) {
-                std::cout << " --dim " << *modelDim;
-            }
-            std::cout << "\n";
-        }
-        return;
-    }
-
-    // Step 5: Fix config to use matching model
-    if (!useJson) {
-        std::cout << ui::status_ok("Found matching model: " + matchingModel) << "\n\n";
-        std::cout << "Updating config to use " << matchingModel << "...\n";
-    }
-
-    // Update config file using proper dimension+model config APIs (A3)
-    try {
-        // Write all three dimension keys consistently
-        writeOrReplaceConfigDims(configPath, *dbDim);
-
-        // Write model preference
-        auto writeModel = writeConfigValue("embeddings.preferred_model", matchingModel);
-        if (!writeModel) {
-            throw std::runtime_error(writeModel.error().message);
-        }
-    } catch (const std::exception& e) {
-        if (useJson) {
-            std::cout << "{\"status\": \"error\", \"error\": \"Failed to update config: "
-                      << e.what() << "\"}\n";
         } else {
-            std::cout << ui::status_error("Failed to update config: " + std::string(e.what()))
-                      << "\n";
+            input.rpcError = leaseRes.error().message;
         }
+    }
+    return input;
+}
+
+void DoctorCommand::runSyncDoctor() {
+    const bool useJson = jsonOutput_ || (cli_ && cli_->getJsonOutput());
+    const auto report = evaluateSyncDoctorHealth(collectSyncDoctorInput());
+    if (useJson) {
+        std::cout << formatSyncDoctorReportJson(report).dump(2) << "\n";
         return;
     }
+    std::cout << "\n" << yams::cli::ui::section_header("Memory Sync Health") << "\n\n";
+    std::cout << formatSyncDoctorReportText(report);
+}
 
-    if (useJson) {
-        std::cout << "{\"status\": \"fixed\", \"db_dim\": " << *dbDim << ", \"previous_model\": \""
-                  << modelName << "\"";
-        if (modelDim) {
-            std::cout << ", \"previous_model_dim\": " << *modelDim;
-        }
-        std::cout << ", \"new_model\": \"" << matchingModel << "\", \"new_model_dim\": " << *dbDim
-                  << ", \"config_path\": \"" << configPath.string() << "\"}\n";
-    } else {
-        std::cout << "\n" << ui::status_ok("Config updated: " + configPath.string()) << "\n";
-        std::cout << "  embeddings.preferred_model = \"" << matchingModel << "\"\n";
-        std::cout << "  embeddings.embedding_dim = " << *dbDim << "\n";
-        std::cout << "  vector_database.embedding_dim = " << *dbDim << "\n";
-        std::cout << "  vector_index.dimension = " << *dbDim << "\n\n";
-        std::cout << "Restart daemon to apply: yams daemon restart\n";
+void DoctorCommand::renderDoctorSyncIfConfigured() const {
+    const auto cfg = readMemorySyncConfigSummary(yams::config::get_config_path());
+    if (!cfg.sectionPresent) {
+        return;
     }
+    const auto report = evaluateSyncDoctorHealth(collectSyncDoctorInput());
+    std::cout << "\n" << yams::cli::ui::section_header("Memory Sync") << "\n\n";
+    std::cout << formatSyncDoctorReportText(report);
 }
 } // namespace yams::cli

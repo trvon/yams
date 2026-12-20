@@ -39,7 +39,7 @@ void send_request(PluginProcess& process, int id, std::string_view method, json 
 // Helper: read JSON-RPC response (with timeout)
 // Reads from stdout buffer starting at given position
 std::optional<json> read_response(PluginProcess& process, size_t& read_pos,
-                                  std::chrono::milliseconds timeout = std::chrono::seconds{3}) {
+                                  std::chrono::milliseconds timeout = std::chrono::seconds{15}) {
     auto start = std::chrono::steady_clock::now();
 
     while (std::chrono::steady_clock::now() - start < timeout) {

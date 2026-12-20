@@ -177,4 +177,66 @@ std::optional<std::filesystem::path> PluginTrust::resolveByName(const std::strin
     return std::nullopt;
 }
 
+std::optional<std::string> PluginTrust::findOnnxPlugin(const daemon::StatusResponse* daemonStatus) {
+    namespace fs = std::filesystem;
+
+    auto toLower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    };
+
+    if (daemonStatus) {
+        for (const auto& provider : daemonStatus->providers) {
+            const std::string lowerName = toLower(provider.name);
+            if ((lowerName.find("onnx") != std::string::npos ||
+                 lowerName.find("abimodelprovider") != std::string::npos) &&
+                provider.ready && !provider.degraded) {
+                return "daemon:" + provider.name;
+            }
+        }
+    }
+
+    const bool strictMode = resolveStrictPluginDirMode();
+    std::vector<fs::path> roots;
+    const auto trusted = readTrusted();
+    roots.assign(trusted.begin(), trusted.end());
+    if (!strictMode) {
+        const auto defaults = getDefaultPluginRoots(false);
+        roots.insert(roots.end(), defaults.begin(), defaults.end());
+    }
+    roots = dedupeRoots(roots);
+
+    std::error_code ec;
+    for (const auto& root : roots) {
+        if (!fs::exists(root, ec) || ec) {
+            continue;
+        }
+        if (fs::is_regular_file(root, ec)) {
+            if (plugin::hasPluginExtension(root) &&
+                toLower(root.filename().string()).find("yams_onnx_plugin") != std::string::npos) {
+                return root.string();
+            }
+            continue;
+        }
+        if (!fs::is_directory(root, ec)) {
+            continue;
+        }
+        for (const auto& entry : fs::directory_iterator(root, ec)) {
+            if (!entry.is_regular_file(ec)) {
+                continue;
+            }
+            const auto& path = entry.path();
+            if (!plugin::hasPluginExtension(path)) {
+                continue;
+            }
+            if (toLower(path.filename().string()).find("yams_onnx_plugin") != std::string::npos) {
+                return path.string();
+            }
+        }
+    }
+
+    return std::nullopt;
+}
+
 } // namespace yams::cli::doctor

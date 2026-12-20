@@ -41,22 +41,10 @@ std::string_view pool_role(const ConnectionPoolConfig& config) {
     return "mixed";
 }
 
-bool db_lifetime_trace_enabled() {
-    static std::atomic<int> cached{-1};
-    int cachedValue = cached.load(std::memory_order_relaxed);
-    if (cachedValue >= 0) {
-        return cachedValue == 1;
-    }
-
-    const bool enabled = yams::config::read_env_bool("YAMS_TRACE_DB_LIFETIME").valueOr(false);
-    cached.store(enabled ? 1 : 0, std::memory_order_relaxed);
-    return enabled;
-}
-
 void trace_pool_lifetime(const char* event, const ConnectionPool* pool, std::string_view dbPath,
                          size_t availableCount, size_t leasedCount, size_t totalConnections,
                          size_t activeConnections) {
-    if (!db_lifetime_trace_enabled()) {
+    if (!yams::config::db_lifetime_trace_enabled()) {
         return;
     }
     std::fprintf(stderr,
@@ -139,32 +127,36 @@ std::string effectiveCallerTag(std::string_view explicitTag,
 } // namespace
 
 // PooledConnection implementation
-PooledConnection::PooledConnection(std::unique_ptr<Database> db,
-                                   std::function<void(PooledConnection*)> returnFunc,
+PooledConnection::PooledConnection(std::unique_ptr<Database> db, ConnectionPool* pool,
                                    std::uint64_t generation)
-    : db_(std::move(db)), returnFunc_(returnFunc), lastAccessed_(std::chrono::steady_clock::now()),
+    : db_(std::move(db)), pool_(pool), lastAccessed_(std::chrono::steady_clock::now()),
       generation_(generation) {}
 
 PooledConnection::~PooledConnection() {
-    if (db_ && returnFunc_ && !returned_.exchange(true, std::memory_order_acq_rel)) {
-        returnFunc_(this);
+    if (db_ && pool_ && !returned_.exchange(true, std::memory_order_acq_rel)) {
+        pool_->returnConnection(this);
     }
 }
 
 PooledConnection::PooledConnection(PooledConnection&& other) noexcept
-    : db_(std::move(other.db_)), returnFunc_(std::move(other.returnFunc_)),
-      lastAccessed_(other.lastAccessed_),
+    : db_(std::move(other.db_)), pool_(std::exchange(other.pool_, nullptr)),
+      lastAccessed_(other.lastAccessed_), createdAt_(other.createdAt_),
+      acquiredAt_(other.acquiredAt_), holderTag_(std::move(other.holderTag_)),
       returned_(other.returned_.exchange(true, std::memory_order_acq_rel)),
       generation_(other.generation_) {}
 
 PooledConnection& PooledConnection::operator=(PooledConnection&& other) noexcept {
     if (this != &other) {
-        if (db_ && returnFunc_ && !returned_.exchange(true, std::memory_order_acq_rel)) {
-            returnFunc_(this);
+        if (db_ && pool_ && !returned_.exchange(true, std::memory_order_acq_rel)) {
+            pool_->returnConnection(this);
         }
         db_ = std::move(other.db_);
-        returnFunc_ = std::move(other.returnFunc_);
+        pool_ = std::exchange(other.pool_, nullptr);
         lastAccessed_ = other.lastAccessed_;
+        createdAt_ = other.createdAt_;
+        acquiredAt_ = other.acquiredAt_;
+        holderTag_ = std::move(other.holderTag_);
+        generation_ = other.generation_;
         returned_.store(other.returned_.exchange(true, std::memory_order_acq_rel),
                         std::memory_order_release);
     }
@@ -202,9 +194,8 @@ Result<void> ConnectionPool::initialize() {
             return connResult.error();
         }
 
-        auto pooledConn = std::make_unique<PooledConnection>(
-            std::move(connResult).value(),
-            [this](PooledConnection* conn) { returnConnection(conn); }, currentGeneration_.load());
+        auto pooledConn = std::make_unique<PooledConnection>(std::move(connResult).value(), this,
+                                                             currentGeneration_.load());
         pooledConn->returned_ = true;
 
         available_.push(std::move(pooledConn));
@@ -386,9 +377,8 @@ ConnectionPool::acquire(std::chrono::milliseconds timeout, ConnectionPriority pr
                     continue;
                 }
 
-                auto pooledConn = std::make_unique<PooledConnection>(
-                    std::move(connResult).value(),
-                    [this](PooledConnection* conn) { returnConnection(conn); }, creationGeneration);
+                auto pooledConn = std::make_unique<PooledConnection>(std::move(connResult).value(),
+                                                                     this, creationGeneration);
 
                 pooledConn->markAcquired(effectiveTag);
                 totalConnections_++;
@@ -508,10 +498,19 @@ ConnectionPool::acquire(std::chrono::milliseconds timeout, ConnectionPriority pr
                 continue;
             }
 
-            // Release lock before validation (SQL queries should not block pool)
-            lock.unlock();
-            bool valid = isConnectionValid(**conn);
-            lock.lock();
+            // Only run SQLite SELECT 1 validation when a connection has been idle longer than
+            // healthCheckInterval; recently used open handles skip the extra round-trip.
+            const auto now = std::chrono::steady_clock::now();
+            const bool needsValidation =
+                !conn->db_ || !conn->db_->isOpen() ||
+                (config_.healthCheckInterval.count() > 0 &&
+                 (now - conn->lastAccessed()) >= config_.healthCheckInterval);
+            bool valid = conn->db_ && conn->db_->isOpen();
+            if (needsValidation) {
+                lock.unlock();
+                valid = isConnectionValid(**conn);
+                lock.lock();
+            }
 
             if (valid) {
                 break;
@@ -637,9 +636,8 @@ Result<void> ConnectionPool::healthCheck() {
             continue;
         }
 
-        auto pooledConn = std::make_unique<PooledConnection>(
-            std::move(connResult).value(),
-            [this](PooledConnection* conn) { returnConnection(conn); }, creationGeneration);
+        auto pooledConn = std::make_unique<PooledConnection>(std::move(connResult).value(), this,
+                                                             creationGeneration);
         pooledConn->returned_ = true;
         available_.push(std::move(pooledConn));
         totalConnections_++;
@@ -932,24 +930,18 @@ void ConnectionPool::returnConnection(PooledConnection* conn) {
         }
     }
 
-    // Perform validation outside the lock (SQL queries should not block pool)
-    // First, rollback any pending transaction
-    try {
-        conn->operator*().rollback(); // Ignore error
-    } catch (...) {
-        // If rollback fails, connection is likely stale
-        std::lock_guard<std::mutex> lock(mutex_);
-        leased_.erase(conn);
-        if (!shutdown_) {
-            activeConnections_--;
-            totalConnections_--;
+    // Roll back only if an uncommitted transaction is still active on this handle.
+    bool valid = (conn->db_ && conn->db_->isOpen());
+    if (valid && conn->db_->rawHandle() != nullptr &&
+        sqlite3_get_autocommit(conn->db_->rawHandle()) == 0) {
+        try {
+            conn->operator*().rollback();
+            valid = (sqlite3_get_autocommit(conn->db_->rawHandle()) != 0);
+        } catch (...) {
+            valid = false;
+            spdlog::warn("Failed to rollback transaction, discarding connection");
         }
-        spdlog::warn("Failed to rollback transaction, discarding connection");
-        return;
     }
-
-    // Validate outside lock
-    bool valid = isConnectionValid(**conn);
 
     std::lock_guard<std::mutex> lock(mutex_);
     leased_.erase(conn);
@@ -973,8 +965,7 @@ void ConnectionPool::returnConnection(PooledConnection* conn) {
     auto db = std::move(conn->db_);
 
     // Create new PooledConnection with the database (preserve generation)
-    auto newConn = std::make_unique<PooledConnection>(
-        std::move(db), [this](PooledConnection* c) { returnConnection(c); }, conn->generation_);
+    auto newConn = std::make_unique<PooledConnection>(std::move(db), this, conn->generation_);
 
     newConn->touch();
     newConn->returned_ = true;

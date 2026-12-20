@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -208,6 +209,21 @@ public:
             throw std::runtime_error("Result contains error");
         }
         return std::get<T>(std::move(data_));
+    }
+
+    template <typename U = T>
+    [[nodiscard]] T value_or(U&& defaultValue) const&
+    requires std::is_copy_constructible_v<T> && std::is_convertible_v<U&&, T>
+    {
+        return has_value() ? std::get<T>(data_) : static_cast<T>(std::forward<U>(defaultValue));
+    }
+
+    template <typename U = T>
+    [[nodiscard]] T value_or(U&& defaultValue) &&
+    requires std::is_move_constructible_v<T> && std::is_convertible_v<U&&, T>
+    {
+        return has_value() ? std::get<T>(std::move(data_))
+                           : static_cast<T>(std::forward<U>(defaultValue));
     }
 
     const Error& error() const {

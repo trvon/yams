@@ -48,7 +48,7 @@ struct ModelInfo {
     std::string url;
     std::string description;
     size_t size_mb;
-    std::string type; // "embedding", "reranker", or "generation"
+    std::string type; // "embedding" or "generation"
 };
 
 static const std::vector<ModelInfo>& availableModels() {
@@ -74,13 +74,6 @@ static const std::vector<ModelInfo>& availableModels() {
          "model.onnx",
          "Google EmbeddingGemma 768-dim, SentencePiece tokenizer (2048 max tokens)", 1200,
          "embedding"},
-        // Reranker models (cross-encoder for two-stage retrieval)
-        {"bge-reranker-base",
-         "https://huggingface.co/BAAI/bge-reranker-base/resolve/main/onnx/model.onnx",
-         "Cross-encoder reranker for hybrid search refinement (512 max tokens)", 278, "reranker"},
-        {"bge-reranker-large",
-         "https://huggingface.co/BAAI/bge-reranker-large/resolve/main/onnx/model.onnx",
-         "High-quality cross-encoder reranker (512 max tokens)", 560, "reranker"}
         // Note: Nomic ONNX embedding model is currently not recommended due to provider limitations
         // (no batch embeddings/preload). You can still download via --hf or --url manually.
     };
@@ -278,7 +271,7 @@ public:
     std::string getName() const override { return "model"; }
 
     std::string getDescription() const override {
-        return "Manage optional embedding, reranker, and plugin models";
+        return "Manage optional embedding and plugin models";
     }
 
     void registerCommand(CLI::App& app, YamsCLI* cli) override {
@@ -1227,28 +1220,6 @@ private:
             std::cout << "To switch to this optional model-backed path:\n";
             std::cout << "  yams config embeddings backend onnxruntime\n";
             std::cout << "  yams config embeddings model " << model.name << "\n";
-        } else if (model.type == "reranker") {
-            std::cout << "\nReranker Model Details:\n";
-            std::cout << "  - Max input length: 512 tokens\n";
-            std::cout << "  - Architecture: Cross-encoder (BERT-based)\n";
-            std::cout << "  - Use case: Two-stage retrieval for hybrid search\n\n";
-            std::cout << "How it works:\n";
-            std::cout << "  1. First stage: Fast retrieval using keyword + vector search\n";
-            std::cout << "  2. Second stage: Reranker scores query-document pairs with\n";
-            std::cout << "     cross-attention, improving ranking quality\n\n";
-            if (model.name.find("large") != std::string::npos) {
-                std::cout << "Note: The 'large' model provides higher accuracy but\n";
-                std::cout << "      is slower than 'base'. Use for quality-critical tasks.\n\n";
-            } else {
-                std::cout << "Note: This is the recommended model for most use cases.\n";
-                std::cout << "      Good balance of speed and accuracy.\n\n";
-            }
-            std::cout << "To enable reranking:\n";
-            std::cout << "  1. Download the model: yams model download " << model.name << "\n";
-            std::cout << "  2. Configure YAMS:\n";
-            std::cout << "     yams config search reranker backend onnx\n";
-            std::cout << "     yams config search reranker set " << model.name << "\n";
-            std::cout << "     (If ONNX is unavailable, reranking falls back to Simeon.)\n";
         }
 
         return Result<void>{};
@@ -1342,10 +1313,6 @@ Available Models:
   - all-MiniLM-L6-v2: Fast 384-dim embeddings (90MB)
   - all-mpnet-base-v2: High-quality 768-dim embeddings (420MB)
   - nomic-embed-text-v1.5: Nomic embedding model (URL override supported)
-
-  Reranker models (cross-encoder for hybrid search):
-  - bge-reranker-base: Cross-encoder reranker (278MB)
-  - bge-reranker-large: High-quality reranker (560MB)
 
 Default download location: <data-dir>/models/<model-name>/
   (typically ~/.local/share/yams/models/ or $XDG_DATA_HOME/yams/models/)

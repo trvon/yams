@@ -1210,13 +1210,11 @@ TEST_CASE("FilesystemBackend - Concurrency", "[storage][backend][filesystem][con
         std::vector<std::thread> readers;
         for (int r = 0; r < 4; ++r) {
             readers.emplace_back([&]() {
-                while (running || writeSuccess < 50) {
+                while (running.load(std::memory_order_acquire)) {
                     auto result = backend->retrieve("concurrent_rw");
                     if (result) {
                         ++readSuccess;
                     }
-                    if (writeSuccess >= 50)
-                        break;
                 }
             });
         }
@@ -1630,6 +1628,20 @@ TEST_CASE("URLBackend - HEAD exists with 2xx returns true", "[storage][backend][
     CHECK(server.requestCount() == 2);
 }
 
+TEST_CASE("URLBackend - list on unsupported scheme", "[storage][backend][url][list]") {
+    SECTION("non-HTTP(S) scheme returns NotImplemented") {
+        URLBackend backend;
+        BackendConfig config;
+        config.type = "ftp";
+        config.url = "ftp://example.com/objects";
+        REQUIRE(backend.initialize(config).has_value());
+
+        auto res = backend.list("prefix/");
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == ErrorCode::NotImplemented);
+    }
+}
+
 // =============================================================================
 // StorageBackendFactory - URL Parsing
 // =============================================================================
@@ -1641,6 +1653,131 @@ TEST_CASE("URLBackend - HEAD exists with 2xx returns true", "[storage][backend][
 // =============================================================================
 // BackendConfig - Default Values
 // =============================================================================
+
+TEST_CASE("FilesystemBackend - concurrent overwrite on same key preserves valid payload",
+          "[storage][backend][filesystem][concurrency]") {
+    TestDirectory testDir;
+    auto backend = createFilesystemBackend(testDir.subdir("concurrent-overwrite"));
+    REQUIRE(backend != nullptr);
+
+    constexpr int kThreads = 4;
+    constexpr int kIters = 25;
+    std::vector<std::vector<std::byte>> payloads;
+    payloads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        payloads.emplace_back(4096, static_cast<std::byte>(0x10 + t));
+    }
+
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            for (int i = 0; i < kIters; ++i) {
+                if (!backend->store("shared/overwrite/key", payloads[static_cast<size_t>(t)])) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+
+    CHECK(failures.load() == 0);
+    auto finalData = backend->retrieve("shared/overwrite/key");
+    REQUIRE(finalData.has_value());
+    const bool matchesOneCompletePayload =
+        std::any_of(payloads.begin(), payloads.end(),
+                    [&](const auto& expected) { return finalData.value() == expected; });
+    CHECK(matchesOneCompletePayload);
+}
+
+TEST_CASE("URLBackend - auth concurrency, remove cache eviction, and key validation",
+          "[storage][backend][url][hardening]") {
+    SECTION("remove evicts cached entry so subsequent retrieve observes 404") {
+        LocalHttpServer server({
+            LocalHttpServer::Response{.status = 200}, // PUT
+            LocalHttpServer::Response{.status = 204}, // DELETE
+            LocalHttpServer::Response{.status = 404}, // GET after remove
+        });
+
+        URLBackend backend;
+        BackendConfig config;
+        config.type = "http";
+        config.url = server.baseUrl();
+        config.maxRetries = 0;
+        config.requestTimeout = 2;
+        REQUIRE(backend.initialize(config).has_value());
+
+        const auto payload = fsBytes("cached-value");
+        REQUIRE(backend.store("evict-me", payload).has_value());
+        auto hit = backend.retrieve("evict-me");
+        REQUIRE(hit.has_value());
+        CHECK(hit.value() == payload);
+        CHECK(server.requestCount() == 1); // served from cache
+
+        REQUIRE(backend.remove("evict-me").has_value());
+        auto afterRemove = backend.retrieve("evict-me");
+        REQUIRE_FALSE(afterRemove.has_value());
+        CHECK(afterRemove.error().code == ErrorCode::ChunkNotFound);
+        CHECK(server.requestCount() == 3);
+    }
+
+    SECTION("concurrent requests with Authorization header do not race or double-free") {
+        constexpr int kThreads = 4;
+        constexpr int kPerThread = 4;
+        std::vector<LocalHttpServer::Response> responses(kThreads * kPerThread,
+                                                         LocalHttpServer::Response{.status = 200});
+        LocalHttpServer server(std::move(responses));
+
+        URLBackend backend;
+        BackendConfig config;
+        config.type = "http";
+        config.url = server.baseUrl();
+        config.maxRetries = 0;
+        config.requestTimeout = 2;
+        config.credentials["authorization"] = "Bearer unit-test-token";
+        REQUIRE(backend.initialize(config).has_value());
+
+        std::atomic<int> okCount{0};
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&, t] {
+                for (int i = 0; i < kPerThread; ++i) {
+                    auto res = backend.exists("k/" + std::to_string(t) + "/" + std::to_string(i));
+                    if (res.has_value() && res.value()) {
+                        okCount.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto& w : workers) {
+            w.join();
+        }
+        CHECK(okCount.load() == kThreads * kPerThread);
+    }
+
+    SECTION("buildURL rejects traversal, query, fragment, and control characters") {
+        URLBackend backend;
+        BackendConfig config;
+        config.type = "http";
+        config.url = "http://127.0.0.1:9/objects";
+        config.maxRetries = 0;
+        config.requestTimeout = 1;
+        REQUIRE(backend.initialize(config).has_value());
+
+        for (std::string_view badKey :
+             {std::string_view(""), std::string_view("../secret"), std::string_view("a/../b"),
+              std::string_view("k?x=1"), std::string_view("k#frag"), std::string_view("a\\b"),
+              std::string_view("a\nb", 3)}) {
+            auto r = backend.exists(badKey);
+            REQUIRE_FALSE(r.has_value());
+            CHECK(r.error().code == ErrorCode::InvalidArgument);
+        }
+    }
+}
 
 TEST_CASE("BackendConfig - Default Values", "[storage][backend][config]") {
     BackendConfig config;

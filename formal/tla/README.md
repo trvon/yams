@@ -9,6 +9,11 @@ old bug and the current fix side by side.
 |-------|--------|
 | `DaemonReadiness.tla` | daemon startup readiness gate and request dispatch, client reply mapping |
 | `ClientIoReset.tla` | client connection pool, IO threads, `GlobalIOContext::reset()` lock |
+| `MailboxBridgeSync.tla` | `MailboxBridge` 3-guard echo suppression, `head` fast-path + fallback convergence |
+| `TrustRevocationRing.tla` | `RuntimeTrustStore` monotonic revocation, single-use invites, `MultiCorpusRouter` ring authz |
+| `StorageGcReplace.tla` | `StorageEngine::replaceIfExists` vs GC removal, `ReferenceCounter` `dbGeneration_` & WAL sidecar swap |
+| `GovernorShutdownDrain.tla` | `ResourceGovernor` pressure-yielding background batches and bounded `stop()` drain |
+| `MobileSyncPairing.tla` | mobile/CLI signed-invite TTL expiry, SAS confirmation, and monotonic peer revocation |
 
 ## Running
 

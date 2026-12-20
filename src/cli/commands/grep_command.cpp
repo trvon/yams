@@ -85,6 +85,7 @@ private:
     std::filesystem::path invocationCwd_ = invocationCwdForCli();
     std::string pattern_;
     std::vector<std::string> paths_;
+    std::vector<std::string> explicitPathOptions_;
     std::string includePatterns_;
     std::vector<std::string> globPatterns_;
     size_t afterContext_ = 0;
@@ -109,6 +110,7 @@ private:
     bool matchAllTags_ = false;
     std::string colorMode_ = "auto";
     size_t maxCount_ = 20;
+    bool maxCountExplicit_ = false;
     // Output format control - LLM mode is default
     bool minimalMode_ = false;
     // Session scoping
@@ -153,7 +155,6 @@ private:
         std::vector<std::string> contextAfter;
         std::string prefixText;
         const char* prefixColor{nullptr};
-        bool leadingGapSeparator{false};
     };
 
     struct RichFileMatches {
@@ -200,8 +201,8 @@ public:
 
         cmd->add_option("paths", paths_,
                         "Files or directories to search (default: all indexed files)");
-        // Alias: --path (singular) maps to paths
-        cmd->add_option("--path", paths_, "Alias for --paths (can be repeated)");
+        // Alias: --path (singular) maps to explicitPathOptions_ so it is never popped as pattern
+        cmd->add_option("--path", explicitPathOptions_, "Alias for --paths (can be repeated)");
 
         // Pattern filtering
         cmd->add_option("--include", includePatterns_,
@@ -238,7 +239,7 @@ public:
             ->default_val(10);
 
         // Tag filtering options
-        cmd->add_option("--tags", filterTags_,
+        cmd->add_option("--tags,--tag", filterTags_,
                         "Filter results by tags (comma-separated, e.g., work,important)");
         cmd->add_flag("--match-all-tags", matchAllTags_,
                       "Require all specified tags (default: match any)");
@@ -277,7 +278,7 @@ public:
 
         // Session scoping controls
         cmd->add_option("--session", sessionOverride_, "Use this session for scoping");
-        cmd->add_flag("--no-session", noSession_, "Bypass session scoping");
+        cmd->add_flag("--global,--no-session", noSession_, "Bypass session scoping");
         cmd->add_flag("--json", jsonOutput_, "Output results as JSON");
         cmd->add_option("--format", format_, "Output format: text, json")
             ->default_val("text")
@@ -290,7 +291,8 @@ public:
         cmd->add_option("--ext,--extension", extension_,
                         "Filter by file extension (e.g., .cpp or cpp)");
         cmd->add_option("--lang", language_,
-                        "Language preset for extensions (currently: cpp => .cpp,.cc,.cxx,.h,.hpp)");
+                        "Language preset for extensions (currently: cpp => .cpp,.cc,.cxx,.h,.hpp)")
+            ->check(CLI::IsMember({"cpp", "c++", "cxx"}, CLI::ignore_case));
         cmd->add_option("--worktree", worktree_, "Scope to a registered Git worktree name or path");
         cmd->add_flag("--live", liveFallback_,
                       "Grep the live filesystem directly, without a daemon/index query (uses rg "
@@ -309,9 +311,15 @@ public:
             if (format_ == "json") {
                 jsonOutput_ = true;
             }
+            maxCountExplicit_ =
+                cmd->count("-m") > 0 || cmd->count("--max-count") > 0 || cmd->count("--limit") > 0;
             if (pattern_.empty() && !paths_.empty()) {
                 pattern_ = paths_.front();
                 paths_.erase(paths_.begin());
+            }
+            if (!explicitPathOptions_.empty()) {
+                paths_.insert(paths_.end(), explicitPathOptions_.begin(),
+                              explicitPathOptions_.end());
             }
 
             if (pattern_.empty()) {
@@ -351,9 +359,9 @@ public:
             }
 
             // Normalize popular PCRE inline flags like (?i) to CLI flags and ECMAScript-compatible
-            // regex Detect and strip all occurrences of (?i) while enabling -i when present
-            bool modified = false;
-            {
+            // regex. Skip when -F/--literal-text is active so literal patterns are never mutated.
+            if (!literalText_) {
+                bool modified = false;
                 std::string normalized = pattern_;
                 const std::string needle = "(?i)";
                 size_t pos = 0;
@@ -361,47 +369,44 @@ public:
                     normalized.erase(pos, needle.size());
                     modified = true;
                 }
-                // Also handle the common anchored form (?i:...)
-                // Replace leading "(?i:" with "(" and trailing matching ')' already present
-                // remains.
+                // Handle leading (?i:...): replace "(?i:" with "(" so the group stays valid.
                 if (normalized.rfind("(?i:", 0) == 0) {
-                    normalized.erase(2, 2); // remove 'i:' after '(?'
+                    normalized.erase(1, 3);
                     modified = true;
                 }
                 if (modified) {
                     if (!ignoreCase_)
                         ignoreCase_ = true;
                     pattern_ = normalized;
-                    // Best-effort UX: print a proposed normalized command preview
-                    std::ostringstream pcmd;
-                    pcmd << "Proposed Command\n  └ yams grep \"" << pattern_ << "\"";
-                    if (!includePatterns_.empty()) {
-                        pcmd << " --include=\"" << includePatterns_ << "\"";
-                    }
-                    if (showFilename_)
-                        pcmd << " -H";
-                    if (showLineNumbers_)
-                        pcmd << " -n";
-                    if (regexOnly_)
-                        pcmd << " --regex-only";
-                    if (ignoreCase_)
-                        pcmd << " -i";
-                    if (pathsOnly_)
-                        pcmd << " --paths-only";
-                    if (!compact_ && !(cli_ && cli_->getQuiet()))
+                    const bool quietOrJson = jsonOutput_ || format_ == "json" ||
+                                             (cli_ && (cli_->getJsonOutput() || cli_->getQuiet()));
+                    if (!compact_ && !quietOrJson) {
+                        std::ostringstream pcmd;
+                        pcmd << "Proposed Command\n  └ yams grep \"" << pattern_ << "\"";
+                        if (!includePatterns_.empty()) {
+                            pcmd << " --include=\"" << includePatterns_ << "\"";
+                        }
+                        if (showFilename_)
+                            pcmd << " -H";
+                        if (showLineNumbers_)
+                            pcmd << " -n";
+                        if (regexOnly_)
+                            pcmd << " --regex-only";
+                        if (ignoreCase_)
+                            pcmd << " -i";
+                        if (pathsOnly_)
+                            pcmd << " --paths-only";
                         std::cerr << pcmd.str() << std::endl;
+                    }
                 }
             }
-            if (!noSession_) {
+            if (!noSession_ && sessionOverride_.has_value()) {
                 auto sessionPatterns =
                     yams::cli::session_store::active_include_patterns(sessionOverride_);
                 if (shouldApplySessionPatterns(sessionPatterns)) {
                     sessionPatterns_ = std::move(sessionPatterns);
                 } else {
                     sessionPatterns_.clear();
-                    if (!sessionPatterns.empty()) {
-                        spdlog::debug("[CLI] Skipping session include patterns outside CWD");
-                    }
                 }
             } else {
                 sessionPatterns_.clear();
@@ -412,7 +417,20 @@ public:
     }
 
     Result<void> execute() override {
-        OutputBudget outputBudget(std::cout, cli_ ? cli_->outputBudgetChars() : 0);
+        jsonOutput_ = jsonOutput_ || format_ == "json" || (cli_ && cli_->getJsonOutput());
+        OutputBudget outputBudget(std::cout,
+                                  (cli_ && !jsonOutput_) ? cli_->outputBudgetChars() : 0);
+        struct ColorModeGuard {
+            ui::ColorMode prev;
+            ~ColorModeGuard() { ui::set_color_mode(prev); }
+        } colorGuard{ui::color_mode()};
+        if (colorMode_ == "always") {
+            ui::set_color_mode(ui::ColorMode::ForceOn);
+        } else if (colorMode_ == "never") {
+            ui::set_color_mode(ui::ColorMode::ForceOff);
+        } else {
+            ui::set_color_mode(ui::ColorMode::Auto);
+        }
         try {
             invocationCwd_ = invocationCwdForCli();
             if (!worktree_.empty()) {
@@ -498,7 +516,12 @@ public:
                 dreq.filterTags = parseCommaSeparated(filterTags_);
                 dreq.matchAllTags = matchAllTags_;
                 dreq.colorMode = colorMode_;
-                dreq.maxMatches = maxCount_;
+                // Avoid saturating -c/--count at the default 20-per-file cap unless -m was
+                // explicit.
+                dreq.maxMatches = (countOnly_ && !maxCountExplicit_) ? 0 : maxCount_;
+                if (maxResults_) {
+                    dreq.resultLimit = maxResults_;
+                }
 
                 // Session scoping: enable hot path optimization only when session is active
                 bool hasActiveSession = !noSession_ && !sessionPatterns_.empty();
@@ -518,7 +541,7 @@ public:
                         });
                     }
                     capGrepResults(resp.matches, maxResults_.value_or(pathsOnly_ ? 50 : 0),
-                                   pathsOnly_ || filesOnly_);
+                                   pathsOnly_ || filesOnly_ || filesWithoutMatch_);
                     if (resp.matches.empty() && !jsonMode &&
                         (compact_ || pathsOnly_ || (cli_ && cli_->getQuiet()))) {
                         std::cout << "(no results)\n";
@@ -553,16 +576,20 @@ public:
                                                   ui::Ansi::DIM)
                                   << std::endl;
                     }
+                    const bool skipRelations = compact_ || pathsOnly_ || minimalMode_ ||
+                                               liveFallback_ || staleIndex_ ||
+                                               (cli_ && cli_->getQuiet());
                     std::set<std::string> relationFiles;
-                    for (const auto& match : resp.matches) {
-                        if (!match.file.empty()) {
-                            relationFiles.insert(match.file);
+                    if (!skipRelations) {
+                        for (const auto& match : resp.matches) {
+                            if (!match.file.empty()) {
+                                relationFiles.insert(match.file);
+                            }
                         }
                     }
-                    const auto relationSummaries =
-                        (compact_ || pathsOnly_ || (cli_ && cli_->getQuiet()))
-                            ? RelationSummaryMap{}
-                            : buildRelationSummaryMap(relationFiles);
+                    const auto relationSummaries = skipRelations
+                                                       ? RelationSummaryMap{}
+                                                       : buildRelationSummaryMap(relationFiles);
 
                     // The scan stops at a time budget on large stores. Say so on stderr in
                     // every output mode, JSON included: a partial answer must not read as a
@@ -587,7 +614,39 @@ public:
                         if (budgetExhausted) {
                             j["incomplete"] = true;
                         }
-                        j["total_matches"] = resp.matches.size();
+                        const uint64_t reportedTotal =
+                            resp.totalMatches > 0 ? resp.totalMatches
+                                                  : static_cast<uint64_t>(resp.matches.size());
+                        j["total_matches"] = reportedTotal;
+                        j["files_searched"] = resp.filesSearched;
+                        j["execution_time_ms"] = resp.executionTimeMs;
+                        if (reportedTotal > resp.matches.size()) {
+                            j["returned_matches"] = resp.matches.size();
+                            j["truncated"] = true;
+                        }
+                        if (pathsOnly_ || filesOnly_) {
+                            nlohmann::json pathsArr = nlohmann::json::array();
+                            std::set<std::string> seenPathSet;
+                            for (const auto& match : resp.matches) {
+                                if (!match.file.empty() && seenPathSet.insert(match.file).second) {
+                                    pathsArr.push_back(match.file);
+                                }
+                            }
+                            j["paths"] = std::move(pathsArr);
+                        }
+                        if (filesWithoutMatch_) {
+                            nlohmann::json withoutArr = nlohmann::json::array();
+                            if (!resp.filesWithout.empty()) {
+                                for (const auto& fp : resp.filesWithout) {
+                                    withoutArr.push_back(fp);
+                                }
+                            } else {
+                                for (const auto& match : resp.matches) {
+                                    withoutArr.push_back(match.file);
+                                }
+                            }
+                            j["files_without"] = std::move(withoutArr);
+                        }
                         j["matches"] = nlohmann::json::array();
                         for (const auto& match : resp.matches) {
                             nlohmann::json m;
@@ -639,7 +698,7 @@ public:
                         spdlog::debug(ran.str());
                     }
                     // Handle different output modes
-                    if (pathsOnly_ || filesOnly_) {
+                    if (pathsOnly_ || filesOnly_ || filesWithoutMatch_) {
                         const auto aggregates = collectDaemonFileAggregates(resp.matches);
                         renderPathResults(aggregates.files, aggregates.semanticOnlyScores,
                                           relationSummaries, resp.filesSearched);
@@ -669,10 +728,22 @@ public:
                 };
 
                 // Explicit live reads never pay the daemon or freshness-scan cost. Automatic
-                // fallback is limited to repo-scoped reads so global memory queries keep their
-                // scope.
+                // fallback is limited to repo-scoped reads (CWD/override or existing local paths)
+                // so indexed document-name queries like `--path other.txt` stay on the index.
+                bool hasLocalPathTarget = false;
+                for (const auto& p : paths_) {
+                    std::error_code ec;
+                    std::filesystem::path candidate(p);
+                    if (!candidate.is_absolute()) {
+                        candidate = invocationCwd_ / candidate;
+                    }
+                    if (std::filesystem::exists(candidate, ec) && !ec) {
+                        hasLocalPathTarget = true;
+                        break;
+                    }
+                }
                 if (!liveFallback_ && !noLive_ && filterTags_.empty() &&
-                    (scopeToCwd_ || !cwdOverride_.empty() || !paths_.empty())) {
+                    (scopeToCwd_ || !cwdOverride_.empty() || hasLocalPathTarget)) {
                     try {
                         const auto files = readRepoFiles(liveFallbackRoot());
                         auto freshness = cli_->repoFreshness(files);
@@ -697,7 +768,7 @@ public:
                     options.filesWithoutMatch = filesWithoutMatch_;
                     options.beforeContext = context_ > 0 ? context_ : beforeContext_;
                     options.afterContext = context_ > 0 ? context_ : afterContext_;
-                    options.perFileLimit = maxCount_;
+                    options.perFileLimit = (countOnly_ && !maxCountExplicit_) ? 0 : maxCount_;
                     options.resultLimit = maxResults_.value_or(pathsOnly_ ? 50 : 0);
                     options.globs = dreq.includePatterns;
                     options.acceptPath = [&](std::string_view path) {
@@ -705,10 +776,15 @@ public:
                                (includeEphemeral_ || !cli_ || !filterTags_.empty() ||
                                 !excludeRetrievalPath(path, cli_->retrievalOutputConfig()));
                     };
+                    const auto liveStart = std::chrono::steady_clock::now();
                     auto live = liveGrep(options);
                     if (live.available) {
                         yams::daemon::GrepResponse response;
                         response.queryInfo = "live-working-tree-fallback";
+                        response.executionTimeMs =
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - liveStart)
+                                .count();
                         for (auto& hit : live.hits) {
                             yams::daemon::GrepMatch match;
                             match.file = std::move(hit.path);
@@ -763,7 +839,14 @@ public:
                     }
                 };
 
-                auto gres = rsvc.grep(dreq, prepared.options);
+                Result<yams::daemon::GrepResponse> gres(Error{ErrorCode::Unknown, "uninitialized"});
+                {
+                    CliPerfTraceScope daemonCallScope("grep.daemon_call", "ok");
+                    gres = rsvc.grep(dreq, prepared.options);
+                    if (!gres) {
+                        daemonCallScope.setNote("error");
+                    }
+                }
                 stopSpinner();
                 if (!gres) {
                     if (yams::cli::is_transport_failure(gres.error())) {
@@ -779,9 +862,14 @@ public:
                     }
                     return gres.error();
                 }
-                auto rr = render(gres.value());
-                if (!rr)
-                    return rr.error();
+                {
+                    CliPerfTraceScope renderScope("grep.render", "ok");
+                    auto rr = render(gres.value());
+                    if (!rr) {
+                        renderScope.setNote("error");
+                        return rr.error();
+                    }
+                }
                 return Result<void>();
             }
 
@@ -793,25 +881,6 @@ public:
     }
 
 private:
-    // Helper to get relative time description
-    std::string getRelativeTime(const std::chrono::system_clock::time_point& tp) const {
-        auto now = std::chrono::system_clock::now();
-        auto diff = std::chrono::duration_cast<std::chrono::hours>(now - tp);
-
-        if (diff.count() < 1) {
-            auto mins = std::chrono::duration_cast<std::chrono::minutes>(now - tp);
-            return std::to_string(mins.count()) + "m ago";
-        } else if (diff.count() < 24) {
-            return std::to_string(diff.count()) + "h ago";
-        } else if (diff.count() < 168) { // 7 days
-            return std::to_string(diff.count() / 24) + "d ago";
-        } else if (diff.count() < 720) { // 30 days
-            return std::to_string(diff.count() / 168) + "w ago";
-        } else {
-            return std::to_string(diff.count() / 720) + "mo ago";
-        }
-    }
-
     bool patternLooksIntentionallyRegex() const {
         return pattern_.find('|') != std::string::npos ||
                pattern_.find(".*") != std::string::npos ||
@@ -1079,7 +1148,7 @@ private:
 
         for (const auto& [file, count] : fileCounts) {
             const auto presentation = describeFile(relationSummaries, file);
-            if (showFilename_ || fileCounts.size() > 1) {
+            if (!noFilename_ && (showFilename_ || fileCounts.size() > 1)) {
                 std::cout << ui::colorize(presentation.displayPath, ui::Ansi::MAGENTA) << ":";
             }
             std::cout << ui::colorize(std::to_string(count), ui::Ansi::GREEN) << std::endl;
@@ -1143,11 +1212,14 @@ private:
                          std::to_string(group.semanticMatches) + " semantic";
         }
         countInfo += ")";
-        printMatchFileHeader(group.file, countInfo);
+        if (!noFilename_) {
+            printMatchFileHeader(group.file, countInfo);
+        }
 
         for (const auto& match : group.matches) {
-            if (match.leadingGapSeparator) {
-                std::cout << ui::colorize("  ...", ui::Ansi::DIM) << std::endl;
+            for (const auto& ctx : match.contextBefore) {
+                std::cout << ui::colorize("     - ", ui::Ansi::DIM)
+                          << ui::colorize(ctx, ui::Ansi::DIM) << std::endl;
             }
 
             std::cout << "  ";
@@ -1161,12 +1233,8 @@ private:
             }
             std::cout << match.lineText << std::endl;
 
-            for (const auto& ctx : match.contextBefore) {
-                std::cout << ui::colorize("       ", ui::Ansi::DIM)
-                          << ui::colorize(ctx, ui::Ansi::DIM) << std::endl;
-            }
             for (const auto& ctx : match.contextAfter) {
-                std::cout << ui::colorize("       ", ui::Ansi::DIM)
+                std::cout << ui::colorize("     - ", ui::Ansi::DIM)
                           << ui::colorize(ctx, ui::Ansi::DIM) << std::endl;
             }
         }
@@ -1176,13 +1244,13 @@ private:
     std::vector<RichFileMatches>
     buildDaemonRichFileMatches(const std::vector<daemon::GrepMatch>& matches,
                                const RelationSummaryMap& relationSummaries) const {
-        size_t semanticCount = 0;
+        bool hasSemanticMatches = false;
         std::map<std::string, std::vector<const daemon::GrepMatch*>> fileGroups;
 
         for (const auto& match : matches) {
             fileGroups[match.file].push_back(&match);
             if (match.matchType == "semantic") {
-                semanticCount++;
+                hasSemanticMatches = true;
             }
         }
 
@@ -1213,7 +1281,7 @@ private:
                     if (match->matchType == "hybrid") {
                         rendered.prefixText = "[H]";
                         rendered.prefixColor = ui::Ansi::YELLOW;
-                    } else if (semanticCount > 0) {
+                    } else if (hasSemanticMatches) {
                         rendered.prefixText = "[R]";
                         rendered.prefixColor = ui::Ansi::GREEN;
                     }
@@ -1231,8 +1299,12 @@ private:
     void renderDaemonMinimalMatches(const std::vector<daemon::GrepMatch>& matches,
                                     const RelationSummaryMap& relationSummaries) const {
         for (const auto& match : matches) {
+            for (const auto& ctx : match.contextBefore) {
+                std::cout << ui::colorize("  ", ui::Ansi::DIM)
+                          << formatSnippet(sanitizeForDisplay(ctx)) << std::endl;
+            }
             const auto file = describeFile(relationSummaries, match.file);
-            if (showFilename_ || matches.size() > 1) {
+            if (!noFilename_ && (showFilename_ || matches.size() > 1)) {
                 std::cout << ui::colorize(file.displayPath, ui::Ansi::MAGENTA) << ":";
             }
             if (showLineNumbers_) {
@@ -1240,10 +1312,6 @@ private:
             }
             std::cout << formatSnippet(sanitizeForDisplay(match.line)) << std::endl;
 
-            for (const auto& ctx : match.contextBefore) {
-                std::cout << ui::colorize("  ", ui::Ansi::DIM)
-                          << formatSnippet(sanitizeForDisplay(ctx)) << std::endl;
-            }
             for (const auto& ctx : match.contextAfter) {
                 std::cout << ui::colorize("  ", ui::Ansi::DIM)
                           << formatSnippet(sanitizeForDisplay(ctx)) << std::endl;
@@ -1354,6 +1422,29 @@ private:
     }
 
     bool pathMatchesLiveFilters(const std::filesystem::path& path) const {
+        if (!paths_.empty()) {
+            const auto normCandidate = path.lexically_normal().generic_string();
+            bool matchedExplicit = false;
+            for (const auto& rawTarget : paths_) {
+                std::filesystem::path targetPath(rawTarget);
+                if (!targetPath.is_absolute()) {
+                    targetPath = (invocationCwd_ / targetPath).lexically_normal();
+                } else {
+                    targetPath = targetPath.lexically_normal();
+                }
+                const auto targetStr = targetPath.generic_string();
+                if (normCandidate == targetStr ||
+                    (normCandidate.size() > targetStr.size() &&
+                     normCandidate.compare(0, targetStr.size(), targetStr) == 0 &&
+                     (targetStr.back() == '/' || normCandidate[targetStr.size()] == '/'))) {
+                    matchedExplicit = true;
+                    break;
+                }
+            }
+            if (!matchedExplicit) {
+                return false;
+            }
+        }
         if (!extension_.empty()) {
             std::string ext = extension_;
             if (ext.front() != '.') {
@@ -1467,7 +1558,7 @@ private:
 
     std::optional<yams::daemon::GrepResponse>
     buildLiveFallbackResponse(const yams::daemon::GrepResponse& indexedResp) const {
-        if (!indexedResp.matches.empty() || filesWithoutMatch_ || jsonOutput_) {
+        if (!indexedResp.matches.empty() || filesWithoutMatch_) {
             return std::nullopt;
         }
         if (!liveFallback_ && !staleIndex_) {

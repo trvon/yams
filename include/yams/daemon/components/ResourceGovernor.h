@@ -142,6 +142,8 @@ struct ResourceSnapshot {
 struct ScalingCaps {
     std::uint32_t ingestWorkers{0}; // 0 = use TuneAdvisor default
     std::uint32_t searchConcurrency{0};
+    std::uint32_t listConcurrency{0};
+    std::uint32_t grepConcurrency{0};
     std::uint32_t extractionConcurrency{0};
     std::uint32_t kgConcurrency{0};
     std::uint32_t enrichConcurrency{0}; // PBI-081 Phase 3: unified cap for symbol+entity+title
@@ -298,6 +300,12 @@ public:
 
     /// Get maximum allowed search concurrency under current pressure
     [[nodiscard]] std::uint32_t maxSearchConcurrency() const;
+
+    /// Get maximum allowed list concurrency under current pressure
+    [[nodiscard]] std::uint32_t maxListConcurrency() const;
+
+    /// Get maximum allowed grep concurrency under current pressure
+    [[nodiscard]] std::uint32_t maxGrepConcurrency() const;
 
     /// Get maximum allowed enrichment concurrency under current pressure.
     /// PBI-081 Phase 3: single governor cap for the collapsed symbol+entity+title stages.

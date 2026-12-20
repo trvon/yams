@@ -7,35 +7,19 @@
 #if !defined(YAMS_WASI)
 #include "mcp_retrieval_options.h"
 
+#include <yams/api/content_store.h>
 #include <yams/app/services/document_ingestion_service.h>
 #include <yams/app/services/retrieval_service.h>
 #include <yams/app/services/services.hpp>
-#include <yams/cli/daemon_helpers.h>
-#include <yams/cli/graph_helpers.h>
-#include <yams/compression/compression_header.h>
-#include <yams/compression/compressor_interface.h>
+#include <yams/app/services/session_service.hpp>
 #include <yams/config/config_helpers.h>
-#include <yams/core/task.h>
 #include <yams/daemon/client/daemon_client.h>
-#include <yams/daemon/client/global_io_context.h>
-#include <yams/daemon/components/TuneAdvisor.h>
-#include <yams/daemon/daemon.h>
-#include <yams/daemon/ipc/socket_utils.h>
-#include <yams/diff/unified_diff.h>
-#include <yams/downloader/downloader.hpp>
-#include <yams/metadata/connection_pool.h>
-#include <yams/metadata/database.h>
-#include <yams/metadata/migration.h>
+#include <yams/metadata/metadata_repository.h>
 #endif
 
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/detached.hpp>
-#if !defined(YAMS_WASI)
-#include <boost/asio/local/stream_protocol.hpp>
-#endif
 #include <boost/asio/steady_timer.hpp>
-#include <boost/asio/system_executor.hpp>
 #include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 
 #include <spdlog/spdlog.h>
 
@@ -74,6 +58,15 @@ makeUpdateMetadataResponse(const yams::daemon::UpdateDocumentResponse& ur) {
         out.updatedHashes.push_back(ur.hash);
     }
     out.message = out.success ? "Update successful" : "No changes applied";
+    return out;
+}
+
+MCPUpdateMetadataResponse makeDryRunUpdateMetadataResponse(std::size_t matched) {
+    MCPUpdateMetadataResponse out;
+    out.success = true;
+    out.matched = matched;
+    out.updated = 0;
+    out.message = "Dry-run: would update " + std::to_string(matched) + " document(s)";
     return out;
 }
 
@@ -147,7 +140,7 @@ MCPServer::handleStoreDocument(const MCPStoreDocumentRequest& req) {
 
     // Resolve path: prefer explicit path; else treat name as path if it points to a file
     std::string candidatePath = req.path;
-    std::string resolvedName;
+    bool nameResolvedAsPath = false;
     if (candidatePath.empty() && !req.name.empty()) {
         std::string tmp = req.name;
         if (!tmp.empty()) {
@@ -179,11 +172,7 @@ MCPServer::handleStoreDocument(const MCPStoreDocumentRequest& req) {
             }
             if (fs::exists(p, ec) && fs::is_regular_file(p, ec)) {
                 candidatePath = p.string();
-                try {
-                    resolvedName = p.filename().string();
-                } catch (...) {
-                    spdlog::debug("Unable to derive a filename from '{}'", p.string());
-                }
+                nameResolvedAsPath = true;
             }
         }
     }
@@ -248,7 +237,9 @@ MCPServer::handleStoreDocument(const MCPStoreDocumentRequest& req) {
         aopts.path = std::move(_p);
     }
     aopts.content = req.content;
-    aopts.name = resolvedName.empty() ? req.name : resolvedName;
+    // When req.name was resolved to an existing filesystem path, leave aopts.name empty so
+    // buildDocumentInfo preserves the full canonical filePath and derives fileName from it.
+    aopts.name = nameResolvedAsPath ? std::string{} : req.name;
     aopts.mimeType = req.mimeType;
     aopts.disableAutoMime = req.disableAutoMime;
     aopts.noEmbeddings = req.noEmbeddings || !modelReadyFlag;
@@ -480,6 +471,20 @@ MCPServer::handleUpdateMetadata(const MCPUpdateMetadataRequest& req) {
     // Fast path: explicit single-hash update goes through daemon (if available)
     if (!req.hash.empty() && req.name.empty() && req.path.empty() && req.pattern.empty() &&
         req.names.empty()) {
+        auto updateClientRes = requireDaemonClient();
+        if (!updateClientRes)
+            co_return updateClientRes.error();
+        if (req.dryRun) {
+            daemon::GetRequest probe;
+            probe.hash = req.hash;
+            probe.byName = false;
+            probe.metadataOnly = true;
+            probe.includeContent = false;
+            auto gres = co_await updateClientRes.value()->get(probe);
+            if (!gres)
+                co_return gres.error();
+            co_return makeDryRunUpdateMetadataResponse(1);
+        }
         daemon::UpdateDocumentRequest daemon_req;
         daemon_req.hash = req.hash;
         daemon_req.name = req.name;
@@ -491,9 +496,6 @@ MCPServer::handleUpdateMetadata(const MCPUpdateMetadataRequest& req) {
             else
                 daemon_req.metadata[key] = value.dump();
         }
-        auto updateClientRes = requireDaemonClient();
-        if (!updateClientRes)
-            co_return updateClientRes.error();
         auto dres = co_await updateClientRes.value()->updateDocument(daemon_req);
         if (!dres)
             co_return dres.error();
@@ -525,13 +527,7 @@ MCPServer::handleUpdateMetadata(const MCPUpdateMetadataRequest& req) {
             co_return clientRes.error();
         auto& rsvc = *retrieval_svc_;
         auto ropts = detail::makeMcpRetrievalOptions(daemon_client_config_);
-        auto docService = documentService_;
-        if (!docService) {
-            docService = app::services::makeDocumentService(appContext_);
-            if (docService) {
-                documentService_ = docService;
-            }
-        }
+        auto docService = ensureLocalDocumentService();
         auto resolver = [docService](const std::string& nm) -> Result<std::string> {
             if (docService)
                 return docService->resolveNameToHash(nm);
@@ -553,6 +549,9 @@ MCPServer::handleUpdateMetadata(const MCPUpdateMetadataRequest& req) {
         // must not update the closest-looking document.
         if (!grr) {
             co_return grr.error();
+        }
+        if (req.dryRun) {
+            co_return makeDryRunUpdateMetadataResponse(1);
         }
 
         const auto& gr = grr.value();
@@ -580,7 +579,7 @@ MCPServer::handleUpdateMetadata(const MCPUpdateMetadataRequest& req) {
     }
 
     // General path: resolve selectors via document service and apply updates (batch-safe)
-    auto docService = app::services::makeDocumentService(appContext_);
+    auto docService = ensureLocalDocumentService();
     if (!docService) {
         co_return Error{ErrorCode::NotInitialized, "Document service not available"};
     }
@@ -644,10 +643,7 @@ MCPServer::handleUpdateMetadata(const MCPUpdateMetadataRequest& req) {
     }
 
     if (req.dryRun) {
-        out.success = true;
-        out.updated = 0;
-        out.message = "Dry-run: would update " + std::to_string(out.matched) + " document(s)";
-        co_return out;
+        co_return makeDryRunUpdateMetadataResponse(out.matched);
     }
 
     std::size_t updated = 0;
@@ -707,20 +703,169 @@ MCPServer::handleDeleteByName(const MCPDeleteByNameRequest& req) {
     co_return out;
 }
 
+namespace {
+
+// Iterative glob matcher supporting '*' (0+ chars) and '?' (1 char). Treats regex metacharacters
+// ('.', '[', '(', '+', '\\', etc.) literally to avoid std::regex_error and over-matching.
+bool wildcardMatch(std::string_view text, std::string_view pattern) noexcept {
+    std::size_t ti = 0;
+    std::size_t pi = 0;
+    std::size_t starIdx = std::string_view::npos;
+    std::size_t matchIdx = 0;
+    while (ti < text.size()) {
+        if (pi < pattern.size() && (pattern[pi] == '?' || pattern[pi] == text[ti])) {
+            ++ti;
+            ++pi;
+        } else if (pi < pattern.size() && pattern[pi] == '*') {
+            starIdx = pi++;
+            matchIdx = ti;
+        } else if (starIdx != std::string_view::npos) {
+            pi = starIdx + 1;
+            ti = ++matchIdx;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pattern.size() && pattern[pi] == '*') {
+        ++pi;
+    }
+    return pi == pattern.size();
+}
+
+std::filesystem::path stripTrailingEmptyAndDots(std::filesystem::path p) {
+    p = p.lexically_normal();
+    while (p.has_relative_path() && (p.filename().empty() || p.filename() == ".")) {
+        auto parent = p.parent_path();
+        if (parent.empty() || parent == p) {
+            break;
+        }
+        p = std::move(parent);
+    }
+    return p;
+}
+
+// Resolve a restore target path strictly inside outputDir. Rejects empty outputDir, parent
+// traversal ('..'), absolute paths, paths resolving to outputDir itself ('.', './', ''), and
+// pre-existing symlinks (including dangling symlinks) whose target escapes outputDir.
+yams::Result<std::filesystem::path> resolveSafeRestorePath(const std::filesystem::path& outputDir,
+                                                           const std::string& rawRelative) {
+    if (outputDir.empty()) {
+        return yams::Error{yams::ErrorCode::InvalidArgument, "Output directory is required"};
+    }
+    std::filesystem::path rel(rawRelative);
+    if (rel.is_absolute()) {
+        return yams::Error{yams::ErrorCode::InvalidArgument,
+                           "Restore path must be relative to output directory: " + rawRelative};
+    }
+    for (const auto& part : rel) {
+        if (part == "..") {
+            return yams::Error{yams::ErrorCode::InvalidArgument,
+                               "Restore path escapes output directory: " + rawRelative};
+        }
+    }
+
+    std::error_code ec;
+    auto baseNorm = std::filesystem::weakly_canonical(outputDir, ec);
+    if (ec || baseNorm.empty()) {
+        baseNorm = outputDir;
+    }
+    baseNorm = stripTrailingEmptyAndDots(std::move(baseNorm));
+    if (baseNorm.empty()) {
+        return yams::Error{yams::ErrorCode::InvalidArgument, "Output directory is required"};
+    }
+
+    // Walk components and resolve symlinks (including dangling symlinks that weakly_canonical
+    // leaves unresolved when their target does not exist yet).
+    std::vector<std::filesystem::path> remaining;
+    for (const auto& part : rel) {
+        if (!part.empty() && part != ".") {
+            remaining.push_back(part);
+        }
+    }
+    std::filesystem::path resolved = baseNorm;
+    constexpr std::size_t kMaxSymlinkHops = 16;
+    std::size_t symlinkHops = 0;
+    for (std::size_t i = 0; i < remaining.size(); ++i) {
+        resolved /= remaining[i];
+        std::error_code symEc;
+        const auto st = std::filesystem::symlink_status(resolved, symEc);
+        if (!symEc && st.type() == std::filesystem::file_type::symlink) {
+            if (++symlinkHops > kMaxSymlinkHops) {
+                return yams::Error{yams::ErrorCode::InvalidArgument,
+                                   "Restore path symlink depth exceeded: " + rawRelative};
+            }
+            const auto target = std::filesystem::read_symlink(resolved, symEc);
+            if (symEc) {
+                return yams::Error{yams::ErrorCode::InvalidArgument,
+                                   "Failed to resolve symlink in restore path: " + rawRelative};
+            }
+            resolved = target.is_absolute() ? target : (resolved.parent_path() / target);
+            std::error_code hopEc;
+            auto canonHop = std::filesystem::weakly_canonical(resolved, hopEc);
+            if (!hopEc && !canonHop.empty()) {
+                resolved = std::move(canonHop);
+            }
+            // Re-check resolved target in case it is itself a dangling symlink.
+            const auto targetStatus = std::filesystem::symlink_status(resolved, symEc);
+            if (!symEc && targetStatus.type() == std::filesystem::file_type::symlink) {
+                // Re-process this final component on the next iteration via a loop.
+                std::filesystem::path leaf = resolved.filename();
+                resolved = resolved.parent_path();
+                remaining[i] = std::move(leaf);
+                --i;
+            }
+        }
+    }
+
+    std::error_code candEc;
+    auto candidate = std::filesystem::weakly_canonical(resolved, candEc);
+    if (candEc || candidate.empty()) {
+        candidate = resolved;
+    }
+    candidate = stripTrailingEmptyAndDots(std::move(candidate));
+
+    auto baseIt = baseNorm.begin();
+    auto candIt = candidate.begin();
+    for (; baseIt != baseNorm.end(); ++baseIt, ++candIt) {
+        if (candIt == candidate.end() || *baseIt != *candIt) {
+            return yams::Error{yams::ErrorCode::InvalidArgument,
+                               "Restore path escapes output directory: " + rawRelative};
+        }
+    }
+    if (candIt == candidate.end()) {
+        return yams::Error{yams::ErrorCode::InvalidArgument,
+                           "Restore path resolves to output directory itself: " + rawRelative};
+    }
+    return candidate;
+}
+
+std::string stripLeadingPathSeparators(std::string_view p) {
+    while (!p.empty() && (p.front() == '/' || p.front() == '\\')) {
+        p.remove_prefix(1);
+    }
+    return std::string(p);
+}
+
+} // namespace
+
 // Implementation of collection restore
 boost::asio::awaitable<yams::Result<yams::mcp::MCPRestoreCollectionResponse>>
 yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollectionRequest& req) {
     try {
-        if (!metadataRepo_) {
+        if (req.collection.empty()) {
+            co_return Error{ErrorCode::InvalidArgument, "Collection name is required"};
+        }
+        if (req.outputDirectory.empty()) {
+            co_return Error{ErrorCode::InvalidArgument, "Output directory is required"};
+        }
+
+        auto local = ensureLocalServicesInitialized();
+        if (!local.metadataRepo) {
             co_return Error{ErrorCode::NotInitialized, "Metadata repository not initialized"};
         }
 
-        if (!store_) {
+        if (!local.store) {
             co_return Error{ErrorCode::NotInitialized, "Content store not initialized"};
-        }
-
-        if (req.collection.empty()) {
-            co_return Error{ErrorCode::InvalidArgument, "Collection name is required"};
         }
 
         spdlog::debug("MCP handleRestoreCollection: restoring collection '{}'", req.collection);
@@ -729,7 +874,7 @@ yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollect
         metadata::DocumentQueryOptions queryOpts;
         queryOpts.metadataFilters.emplace_back("collection", req.collection);
         queryOpts.orderByIndexedDesc = true;
-        auto docsResult = metadataRepo_->queryDocuments(queryOpts);
+        auto docsResult = local.metadataRepo->queryDocuments(queryOpts);
         if (!docsResult) {
             co_return Error{ErrorCode::InternalError,
                             "Failed to find collection documents: " + docsResult.error().message};
@@ -748,14 +893,19 @@ yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollect
         MCPRestoreCollectionResponse response;
         response.dryRun = req.dryRun;
 
-        // Create output directory if needed
+        // Create or validate output directory
         std::filesystem::path outputDir(req.outputDirectory);
-        if (!req.dryRun && req.createDirs) {
-            std::error_code ec;
-            yams::common::ensureDirectories(outputDir);
-            if (ec) {
-                co_return Error{ErrorCode::IOError,
-                                "Failed to create output directory: " + ec.message()};
+        if (!req.dryRun) {
+            if (req.createDirs) {
+                std::error_code ec;
+                std::filesystem::create_directories(outputDir, ec);
+                if (ec) {
+                    co_return Error{ErrorCode::IOError,
+                                    "Failed to create output directory: " + ec.message()};
+                }
+            } else if (!std::filesystem::exists(outputDir)) {
+                co_return Error{ErrorCode::NotFound,
+                                "Output directory does not exist: " + outputDir.string()};
             }
         }
 
@@ -768,16 +918,7 @@ yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollect
             if (!req.includePatterns.empty()) {
                 shouldInclude = false;
                 for (const auto& pattern : req.includePatterns) {
-                    // Simple wildcard matching (convert * to .*)
-                    std::string regexPattern = pattern;
-                    size_t pos = 0;
-                    while ((pos = regexPattern.find("*", pos)) != std::string::npos) {
-                        regexPattern.replace(pos, 1, ".*");
-                        pos += 2;
-                    }
-
-                    std::regex rx(regexPattern);
-                    if (std::regex_match(doc.fileName, rx)) {
+                    if (wildcardMatch(doc.fileName, pattern)) {
                         shouldInclude = true;
                         break;
                     }
@@ -787,15 +928,7 @@ yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollect
             // Check exclude patterns
             if (shouldInclude && !req.excludePatterns.empty()) {
                 for (const auto& pattern : req.excludePatterns) {
-                    std::string regexPattern = pattern;
-                    size_t pos = 0;
-                    while ((pos = regexPattern.find("*", pos)) != std::string::npos) {
-                        regexPattern.replace(pos, 1, ".*");
-                        pos += 2;
-                    }
-
-                    std::regex rx(regexPattern);
-                    if (std::regex_match(doc.fileName, rx)) {
+                    if (wildcardMatch(doc.fileName, pattern)) {
                         shouldInclude = false;
                         break;
                     }
@@ -806,34 +939,35 @@ yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollect
                 continue;
             }
 
-            // Expand layout template
+            // Expand layout template (strip leading '/' from {path} so absolute document paths
+            // map beneath outputDir instead of discarding outputDir).
             std::string outputPath = req.layoutTemplate;
 
-            // Replace {path} with original file path
             size_t pos = outputPath.find("{path}");
             if (pos != std::string::npos) {
-                outputPath.replace(pos, 6, doc.filePath);
+                outputPath.replace(pos, 6, stripLeadingPathSeparators(doc.filePath));
             }
 
-            // Replace {name} with file name
             pos = outputPath.find("{name}");
             if (pos != std::string::npos) {
                 outputPath.replace(pos, 6, doc.fileName);
             }
 
-            // Replace {hash} with content hash
             pos = outputPath.find("{hash}");
             if (pos != std::string::npos) {
                 outputPath.replace(pos, 6, doc.sha256Hash);
             }
 
-            // Replace {collection} with collection name
             pos = outputPath.find("{collection}");
             if (pos != std::string::npos) {
                 outputPath.replace(pos, 12, req.collection);
             }
 
-            std::filesystem::path fullOutputPath = outputDir / outputPath;
+            auto safePathRes = resolveSafeRestorePath(outputDir, outputPath);
+            if (!safePathRes) {
+                co_return safePathRes.error();
+            }
+            const std::filesystem::path fullOutputPath = std::move(safePathRes.value());
 
             // Check if file exists and handle overwrite
             if (!req.dryRun && !req.overwrite && std::filesystem::exists(fullOutputPath)) {
@@ -849,7 +983,7 @@ yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollect
                              doc.fileName, fullOutputPath.string());
             } else {
                 // Retrieve content
-                auto contentResult = store_->retrieveBytes(doc.sha256Hash);
+                auto contentResult = local.store->retrieveBytes(doc.sha256Hash);
                 if (!contentResult) {
                     spdlog::error("MCP handleRestoreCollection: failed to retrieve content "
                                   "for '{}': {}",
@@ -857,14 +991,22 @@ yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollect
                     continue;
                 }
 
-                // Create parent directories
-                std::error_code ec;
-                yams::common::ensureDirectories(fullOutputPath.parent_path());
-                if (ec) {
-                    spdlog::error("MCP handleRestoreCollection: failed to create directory "
-                                  "for '{}': {}",
-                                  fullOutputPath.string(), ec.message());
-                    continue;
+                // Create or validate parent directories
+                const auto parentDir = fullOutputPath.parent_path();
+                if (!parentDir.empty() && !std::filesystem::exists(parentDir)) {
+                    if (!req.createDirs) {
+                        co_return Error{ErrorCode::NotFound,
+                                        "Parent directory does not exist (create_dirs=false): " +
+                                            parentDir.string()};
+                    }
+                    std::error_code ec;
+                    std::filesystem::create_directories(parentDir, ec);
+                    if (ec) {
+                        spdlog::error("MCP handleRestoreCollection: failed to create directory "
+                                      "for '{}': {}",
+                                      fullOutputPath.string(), ec.message());
+                        continue;
+                    }
                 }
 
                 // Write file
@@ -879,6 +1021,12 @@ yams::mcp::MCPServer::handleRestoreCollection(const yams::mcp::MCPRestoreCollect
                 outFile.write(reinterpret_cast<const char*>(data.data()),
                               static_cast<std::streamsize>(data.size()));
                 outFile.close();
+                if (!outFile) {
+                    spdlog::error("MCP handleRestoreCollection: failed to write output file '{}'",
+                                  fullOutputPath.string());
+                    co_return Error{ErrorCode::IOError,
+                                    "Failed to write output file: " + fullOutputPath.string()};
+                }
 
                 response.restoredPaths.push_back(fullOutputPath.string());
                 response.filesRestored++;
@@ -1003,25 +1151,8 @@ boost::asio::awaitable<Result<MCPListCollectionsResponse>>
 MCPServer::handleListCollections(const MCPListCollectionsRequest& req) {
     (void)req; // Currently no parameters
 
-    // Try local metadata repo first (embedded mode)
-    if (metadataRepo_) {
-        metadata::DocumentQueryOptions opts;
-        auto result = metadataRepo_->getMetadataValueCounts({"collection"}, opts);
-        if (!result) {
-            co_return result.error();
-        }
-
-        MCPListCollectionsResponse response;
-        auto it = result.value().find("collection");
-        if (it != result.value().end()) {
-            for (const auto& vc : it->second) {
-                response.collections.push_back(vc.value);
-            }
-        }
-        co_return response;
-    }
-
-    // Client mode: route through daemon client
+    // Always route through the daemon client (matching handleListSnapshots/handleListDocuments)
+    // so lazy local-service initialization for restore/resources cannot silently flip routing mode.
     auto clientRes = requireDaemonClient();
     if (!clientRes)
         co_return clientRes.error();

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/compressor_interface.h>
@@ -76,4 +77,37 @@ TEST_CASE("CompressionHeader - invalid headers are rejected", "[compression][hea
         }
         // Parse failed is also acceptable for invalid version
     }
+}
+
+TEST_CASE("CompressedBlock::validate rejects overflowing compressedSize",
+          "[compression][header][catch2]") {
+    CompressionHeader header;
+    header.magic = CompressionHeader::MAGIC;
+    header.version = CompressionHeader::VERSION;
+    header.algorithm = static_cast<uint8_t>(CompressionAlgorithm::None);
+    header.level = 0;
+    // Choose compressedSize such that CompressionHeader::SIZE + compressedSize wraps to
+    // CompressionHeader::SIZE + 4 (matching our 4-byte payload if addition overflows).
+    header.compressedSize = std::numeric_limits<uint64_t>::max() - CompressionHeader::SIZE + 5;
+    header.uncompressedSize = header.compressedSize;
+
+    std::vector<std::byte> payload(4, std::byte{0xAB});
+    CompressedBlock block(header, payload);
+    CHECK_FALSE(block.validate());
+}
+
+TEST_CASE("ExtendedCompressionHeader::serialize syncs metadataSize to customMetadata",
+          "[compression][header][catch2]") {
+    ExtendedCompressionHeader ext;
+    ext.metadataSize = 0; // Intentionally stale
+    ext.chunkCount = 2;
+    ext.totalChunks = 4;
+    ext.chunkIndex = 1;
+    ext.customMetadata = {std::byte{0x01}, std::byte{0x02}, std::byte{0x03}};
+
+    auto bytes = ext.serialize();
+    auto parsed = ExtendedCompressionHeader::parse(bytes);
+    REQUIRE(parsed.has_value());
+    CHECK(parsed.value().metadataSize == 3);
+    CHECK(parsed.value().customMetadata == ext.customMetadata);
 }

@@ -596,81 +596,105 @@ public:
     }
 
     Result<std::vector<KGNode>> getNodesByKeys(const std::vector<std::string>& nodeKeys) override {
-        if (nodeKeys.empty()) {
-            return std::vector<KGNode>{};
-        }
-        return readPool()->withConnection([&](Database& db) -> Result<std::vector<KGNode>> {
-            std::string sql = std::string("SELECT ") + kKgNodeSelectProjection +
-                              " FROM kg_nodes WHERE node_key IN (" +
-                              buildSqlPlaceholders(nodeKeys.size()) + ")";
-
-            auto stmtResult = db.prepare(sql);
-            if (!stmtResult) {
-                return stmtResult.error();
-            }
-            auto stmt = std::move(stmtResult).value();
-
-            for (std::size_t i = 0; i < nodeKeys.size(); ++i) {
-                auto bindResult = stmt.bind(static_cast<int>(i + 1), nodeKeys[i]);
-                if (!bindResult) {
-                    return bindResult.error();
-                }
-            }
-
-            std::vector<KGNode> out;
-            out.reserve(nodeKeys.size());
-            while (true) {
-                auto stepResult = stmt.step();
-                if (!stepResult) {
-                    return stepResult.error();
-                }
-                if (!stepResult.value()) {
-                    break;
-                }
-                out.push_back(hydrateKgNodeRow(stmt));
-            }
-            return out;
-        });
+        return getNodesByColumnBatch("node_key", nodeKeys);
     }
 
     Result<std::vector<KGNode>> getNodesByIds(const std::vector<std::int64_t>& nodeIds) override {
-        if (nodeIds.empty()) {
+        return getNodesByColumnBatch("id", nodeIds);
+    }
+
+private:
+    template <typename T>
+    Result<std::vector<KGNode>> getNodesByColumnBatch(std::string_view column,
+                                                      const std::vector<T>& values) {
+        if (values.empty()) {
             return std::vector<KGNode>{};
         }
+        // Deduplicate before chunking so a value repeated across chunk boundaries is never
+        // hydrated twice, preserving single-query SQL IN (...) semantics.
+        auto uniqueValues = values;
+        std::sort(uniqueValues.begin(), uniqueValues.end());
+        uniqueValues.erase(std::unique(uniqueValues.begin(), uniqueValues.end()),
+                           uniqueValues.end());
+
         return readPool()->withConnection([&](Database& db) -> Result<std::vector<KGNode>> {
-            std::string sql = std::string("SELECT ") + kKgNodeSelectProjection +
-                              " FROM kg_nodes WHERE id IN (" +
-                              buildSqlPlaceholders(nodeIds.size()) + ")";
-
-            auto stmtResult = db.prepare(sql);
-            if (!stmtResult) {
-                return stmtResult.error();
+            const int variableLimit =
+                sqlite3_limit(db.rawHandle(), SQLITE_LIMIT_VARIABLE_NUMBER, -1);
+            if (variableLimit < 1) {
+                return Error{ErrorCode::InvalidArgument,
+                             "SQLite variable limit cannot fit a node batch query"};
             }
-            auto stmt = std::move(stmtResult).value();
+            constexpr std::size_t kMaxSqlVars = 500;
+            const auto batchSize =
+                std::min<std::size_t>(kMaxSqlVars, static_cast<std::size_t>(variableLimit));
 
-            for (std::size_t i = 0; i < nodeIds.size(); ++i) {
-                auto bindResult = stmt.bind(static_cast<int>(i + 1), nodeIds[i]);
-                if (!bindResult) {
-                    return bindResult.error();
+            // Hold one read snapshot across multiple chunks; a single SELECT already executes
+            // against a consistent SQLite snapshot without SAVEPOINT/RELEASE overhead.
+            const bool useSavepoint = uniqueValues.size() > batchSize;
+            struct Savepoint {
+                Database& db;
+                bool active{false};
+                ~Savepoint() {
+                    if (active) {
+                        (void)db.execute("ROLLBACK TO yams_node_batch_read");
+                        (void)db.execute("RELEASE yams_node_batch_read");
+                    }
                 }
+            } savepoint{db, false};
+            if (useSavepoint) {
+                auto started = db.execute("SAVEPOINT yams_node_batch_read");
+                if (!started) {
+                    return started.error();
+                }
+                savepoint.active = true;
             }
 
             std::vector<KGNode> out;
-            out.reserve(nodeIds.size());
-            while (true) {
-                auto stepResult = stmt.step();
-                if (!stepResult) {
-                    return stepResult.error();
+            out.reserve(uniqueValues.size());
+            for (std::size_t offset = 0; offset < uniqueValues.size();) {
+                const auto count = std::min(batchSize, uniqueValues.size() - offset);
+                std::string sql = std::string("SELECT ") + kKgNodeSelectProjection +
+                                  " FROM kg_nodes WHERE " + std::string(column) + " IN (" +
+                                  buildSqlPlaceholders(count) + ")";
+
+                auto stmtResult = db.prepare(sql);
+                if (!stmtResult) {
+                    return stmtResult.error();
                 }
-                if (!stepResult.value()) {
-                    break;
+                auto stmt = std::move(stmtResult).value();
+
+                for (std::size_t i = 0; i < count; ++i) {
+                    auto bindResult = stmt.bind(static_cast<int>(i + 1), uniqueValues[offset + i]);
+                    if (!bindResult) {
+                        return bindResult.error();
+                    }
                 }
-                out.push_back(hydrateKgNodeRow(stmt));
+
+                while (true) {
+                    auto stepResult = stmt.step();
+                    if (!stepResult) {
+                        return stepResult.error();
+                    }
+                    if (!stepResult.value()) {
+                        break;
+                    }
+                    out.push_back(hydrateKgNodeRow(stmt));
+                }
+                offset += count;
+            }
+
+            if (savepoint.active) {
+                auto released = db.execute("RELEASE yams_node_batch_read");
+                if (!released) {
+                    return released.error();
+                }
+                savepoint.active = false;
             }
             return out;
         });
     }
 
+public:
     Result<std::vector<KGNode>> findNodesByType(std::string_view type, std::size_t limit,
                                                 std::size_t offset) override {
         return readPool()->withConnection([&](Database& db) -> Result<std::vector<KGNode>> {
@@ -1623,6 +1647,152 @@ public:
                 if (!stmt.isNull(6))
                     e.properties = stmt.getString(6);
                 out.push_back(std::move(e));
+            }
+            return out;
+        });
+    }
+
+    Result<std::unordered_map<std::int64_t, std::vector<KGEdge>>>
+    getEdgesBidirectionalBatch(const std::vector<std::int64_t>& nodeIds,
+                               std::optional<std::string_view> relation,
+                               std::size_t limitPerNode) override {
+        using ResultMap = std::unordered_map<std::int64_t, std::vector<KGEdge>>;
+        if (nodeIds.empty() || limitPerNode == 0) {
+            return ResultMap{};
+        }
+        if (limitPerNode > static_cast<std::size_t>(std::numeric_limits<int64_t>::max())) {
+            return Error{ErrorCode::InvalidArgument,
+                         "Per-node edge limit exceeds SQLite integer range"};
+        }
+        auto uniqueIds = nodeIds;
+        std::sort(uniqueIds.begin(), uniqueIds.end());
+        uniqueIds.erase(std::unique(uniqueIds.begin(), uniqueIds.end()), uniqueIds.end());
+
+        return readPool()->withConnection([&](Database& db) -> Result<ResultMap> {
+            // Each nodeId appears twice (src_node_id IN (...) and dst_node_id IN (...)),
+            // plus 1 limit parameter and optional 2 relation parameters.
+            const int fixedParameters = relation ? 3 : 1;
+            const int variableLimit =
+                sqlite3_limit(db.rawHandle(), SQLITE_LIMIT_VARIABLE_NUMBER, -1);
+            if (variableLimit < fixedParameters + 2) {
+                return Error{ErrorCode::InvalidArgument,
+                             "SQLite variable limit cannot fit a bidirectional edge batch query"};
+            }
+            const auto maxNodesForVars =
+                static_cast<std::size_t>(variableLimit - fixedParameters) / 2;
+            const auto batchSize = std::min<std::size_t>(250, maxNodesForVars);
+
+            const bool useSavepoint = uniqueIds.size() > batchSize;
+            struct Savepoint {
+                Database& db;
+                bool active{false};
+                ~Savepoint() {
+                    if (active) {
+                        (void)db.execute("ROLLBACK TO yams_edge_bidir_batch_read");
+                        (void)db.execute("RELEASE yams_edge_bidir_batch_read");
+                    }
+                }
+            } savepoint{db, false};
+            if (useSavepoint) {
+                auto started = db.execute("SAVEPOINT yams_edge_bidir_batch_read");
+                if (!started) {
+                    return started.error();
+                }
+                savepoint.active = true;
+            }
+
+            ResultMap out;
+            out.reserve(uniqueIds.size());
+            for (std::size_t offset = 0; offset < uniqueIds.size();) {
+                const auto count = std::min(batchSize, uniqueIds.size() - offset);
+                const auto placeholders = buildSqlPlaceholders(count);
+                std::string sql =
+                    "WITH combined AS ("
+                    "SELECT src_node_id AS anchor_id, id, src_node_id, dst_node_id, relation, "
+                    "weight, created_time, properties FROM kg_edges WHERE src_node_id IN (" +
+                    placeholders + ")";
+                if (relation) {
+                    sql += " AND relation = ?";
+                }
+                sql += " UNION ALL "
+                       "SELECT dst_node_id AS anchor_id, id, src_node_id, dst_node_id, relation, "
+                       "weight, created_time, properties FROM kg_edges WHERE dst_node_id IN (" +
+                       placeholders + ")";
+                if (relation) {
+                    sql += " AND relation = ?";
+                }
+                sql += "), ranked AS ("
+                       "SELECT anchor_id, id, src_node_id, dst_node_id, relation, weight, "
+                       "created_time, properties, "
+                       "ROW_NUMBER() OVER (PARTITION BY anchor_id "
+                       "ORDER BY weight DESC, created_time DESC, id DESC) AS rn "
+                       "FROM combined) "
+                       "SELECT anchor_id, id, src_node_id, dst_node_id, relation, weight, "
+                       "created_time, properties FROM ranked WHERE rn <= ? ORDER BY anchor_id, rn";
+
+                auto stmtR = db.prepare(sql);
+                if (!stmtR) {
+                    return stmtR.error();
+                }
+                auto stmt = std::move(stmtR).value();
+
+                int idx = 1;
+                for (std::size_t i = 0; i < count; ++i) {
+                    if (auto bound = stmt.bind(idx++, uniqueIds[offset + i]); !bound) {
+                        return bound.error();
+                    }
+                }
+                if (relation) {
+                    if (auto bound = stmt.bind(idx++, *relation); !bound) {
+                        return bound.error();
+                    }
+                }
+                for (std::size_t i = 0; i < count; ++i) {
+                    if (auto bound = stmt.bind(idx++, uniqueIds[offset + i]); !bound) {
+                        return bound.error();
+                    }
+                }
+                if (relation) {
+                    if (auto bound = stmt.bind(idx++, *relation); !bound) {
+                        return bound.error();
+                    }
+                }
+                if (auto bound = stmt.bind(idx, static_cast<int64_t>(limitPerNode)); !bound) {
+                    return bound.error();
+                }
+
+                while (true) {
+                    auto step = stmt.step();
+                    if (!step) {
+                        return step.error();
+                    }
+                    if (!step.value()) {
+                        break;
+                    }
+                    const auto anchorId = stmt.getInt64(0);
+                    KGEdge edge;
+                    edge.id = stmt.getInt64(1);
+                    edge.srcNodeId = stmt.getInt64(2);
+                    edge.dstNodeId = stmt.getInt64(3);
+                    edge.relation = stmt.getString(4);
+                    edge.weight = static_cast<float>(stmt.getDouble(5));
+                    if (!stmt.isNull(6)) {
+                        edge.createdTime = stmt.getInt64(6);
+                    }
+                    if (!stmt.isNull(7)) {
+                        edge.properties = stmt.getString(7);
+                    }
+                    out[anchorId].push_back(std::move(edge));
+                }
+                offset += count;
+            }
+
+            if (savepoint.active) {
+                auto released = db.execute("RELEASE yams_edge_bidir_batch_read");
+                if (!released) {
+                    return released.error();
+                }
+                savepoint.active = false;
             }
             return out;
         });
@@ -3110,8 +3280,8 @@ class SqliteWriteBatch final : public KnowledgeGraphStore::WriteBatch {
 public:
     SqliteWriteBatch(SqliteKnowledgeGraphStore* owner, std::unique_ptr<PooledConnection> conn,
                      bool transactionAlreadyStarted = false)
-        : owner_(owner), conn_(std::move(conn)), committed_(false),
-          transactionStarted_(transactionAlreadyStarted) {
+        : owner_(owner), conn_(std::move(conn)), transactionStarted_(transactionAlreadyStarted),
+          committed_(false) {
         if (!transactionStarted_) {
             // Begin transaction immediately
             auto result = (*conn_)->beginTransaction();
@@ -3616,7 +3786,7 @@ public:
         }
 
         Database& db = **conn_;
-        auto edgeStmtResult = db.prepare(R"(
+        auto edgeStmtResult = db.prepareCached(R"(
             DELETE FROM kg_edges
             WHERE CASE WHEN json_valid(properties)
                        THEN json_extract(properties, '$.source_file') END = ?
@@ -3625,15 +3795,15 @@ public:
         if (!edgeStmtResult) {
             return edgeStmtResult.error();
         }
-        auto edgeStmt = std::exchange(edgeStmtResult.value(), Statement{});
+        auto edgeStmt = std::move(edgeStmtResult).value();
 
-        auto docNodeStmtResult = db.prepare("DELETE FROM kg_nodes WHERE node_key = ?");
+        auto docNodeStmtResult = db.prepareCached("DELETE FROM kg_nodes WHERE node_key = ?");
         if (!docNodeStmtResult) {
             return docNodeStmtResult.error();
         }
-        auto docNodeStmt = std::exchange(docNodeStmtResult.value(), Statement{});
+        auto docNodeStmt = std::move(docNodeStmtResult).value();
 
-        auto hashNodeStmtResult = db.prepare(R"(
+        auto hashNodeStmtResult = db.prepareCached(R"(
             DELETE FROM kg_nodes
             WHERE CASE WHEN json_valid(properties)
                        THEN json_extract(properties, '$.document_hash') END = ?
@@ -3642,9 +3812,9 @@ public:
         if (!hashNodeStmtResult) {
             return hashNodeStmtResult.error();
         }
-        auto hashNodeStmt = std::exchange(hashNodeStmtResult.value(), Statement{});
+        auto hashNodeStmt = std::move(hashNodeStmtResult).value();
 
-        auto pathNodeStmtResult = db.prepare(R"(
+        auto pathNodeStmtResult = db.prepareCached(R"(
             DELETE FROM kg_nodes
             WHERE (CASE WHEN json_valid(properties)
                        THEN json_extract(properties, '$.file_path') END = ?
@@ -3655,13 +3825,13 @@ public:
         if (!pathNodeStmtResult) {
             return pathNodeStmtResult.error();
         }
-        auto pathNodeStmt = std::exchange(pathNodeStmtResult.value(), Statement{});
+        auto pathNodeStmt = std::move(pathNodeStmtResult).value();
 
-        auto documentStmtResult = db.prepare("DELETE FROM documents WHERE id = ?");
+        auto documentStmtResult = db.prepareCached("DELETE FROM documents WHERE id = ?");
         if (!documentStmtResult) {
             return documentStmtResult.error();
         }
-        auto documentStmt = std::exchange(documentStmtResult.value(), Statement{});
+        auto documentStmt = std::move(documentStmtResult).value();
 
         const auto executeDelete = [&](Statement& stmt,
                                        const auto& bindValues) -> Result<std::int64_t> {
@@ -3692,7 +3862,7 @@ public:
         for (const auto& target : targets) {
             if (!target.sourceFile.empty()) {
                 auto deletedEdges = executeDelete(
-                    edgeStmt, [&](Statement& stmt) { return stmt.bind(1, target.sourceFile); });
+                    *edgeStmt, [&](Statement& stmt) { return stmt.bind(1, target.sourceFile); });
                 if (!deletedEdges) {
                     return deletedEdges.error();
                 }
@@ -3704,7 +3874,7 @@ public:
             if (!target.documentHash.empty()) {
                 const std::string docNodeKey = "doc:" + target.documentHash;
                 auto deletedDocNode = executeDelete(
-                    docNodeStmt, [&](Statement& stmt) { return stmt.bind(1, docNodeKey); });
+                    *docNodeStmt, [&](Statement& stmt) { return stmt.bind(1, docNodeKey); });
                 if (!deletedDocNode) {
                     return deletedDocNode.error();
                 }
@@ -3712,7 +3882,7 @@ public:
                     return added.error();
                 }
 
-                auto deletedHashNodes = executeDelete(hashNodeStmt, [&](Statement& stmt) {
+                auto deletedHashNodes = executeDelete(*hashNodeStmt, [&](Statement& stmt) {
                     return stmt.bind(1, target.documentHash);
                 });
                 if (!deletedHashNodes) {
@@ -3725,7 +3895,7 @@ public:
             }
 
             if (!target.sourceFile.empty()) {
-                auto deletedPathNodes = executeDelete(pathNodeStmt, [&](Statement& stmt) {
+                auto deletedPathNodes = executeDelete(*pathNodeStmt, [&](Statement& stmt) {
                     auto firstBind = stmt.bind(1, target.sourceFile);
                     if (!firstBind) {
                         return firstBind;
@@ -3742,8 +3912,9 @@ public:
             }
 
             if (target.documentId != 0) {
-                auto deletedDocument = executeDelete(
-                    documentStmt, [&](Statement& stmt) { return stmt.bind(1, target.documentId); });
+                auto deletedDocument = executeDelete(*documentStmt, [&](Statement& stmt) {
+                    return stmt.bind(1, target.documentId);
+                });
                 if (!deletedDocument) {
                     return deletedDocument.error();
                 }

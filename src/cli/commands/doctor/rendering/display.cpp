@@ -6,6 +6,7 @@
 #include <yams/cli/yams_cli.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
+#include <yams/metadata/database.h>
 
 #include <sstream>
 #include <thread>

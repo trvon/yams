@@ -23,20 +23,9 @@ struct GlinerModel {
     size_t size_mb;
 };
 
-struct RerankerModel {
-    std::string name;
-    std::string repo;
-    std::string model_file;
-    std::string description;
-    size_t size_mb;
-    int max_tokens;
-};
-
 const std::vector<EmbeddingModel>& embeddingModels();
 const std::vector<GlinerModel>& glinerModels();
 const std::vector<std::string>& glinerTokenizerFiles();
-const std::vector<RerankerModel>& rerankerModels();
-const std::vector<std::string>& rerankerTokenizerFiles();
 std::string_view yamsSkillContent();
 
 } // namespace yams::cli::init_assets

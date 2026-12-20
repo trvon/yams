@@ -1,5 +1,6 @@
 #include <yams/search/tuner_mab.h>
 
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>

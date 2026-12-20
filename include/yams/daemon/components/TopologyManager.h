@@ -7,8 +7,10 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 #include <yams/core/types.h>
@@ -76,6 +78,10 @@ public:
         std::uint64_t routeFitQueries{0};
         std::uint64_t routeFitMillis{0};
         std::string routeFitSkipReason;
+        /// Non-empty when deferred under ResourceGovernor pressure, identifying the stage
+        /// where execution yielded (e.g. "pre_load", "plan_scope", "extract", "build",
+        /// "centroids", "route_fit", "store").
+        std::string deferredStage;
     };
 
     struct TelemetrySnapshot {
@@ -250,10 +256,37 @@ public:
                                           const std::vector<std::string>& documentHashes,
                                           const std::string& topologyAlgorithm);
 
+#if defined(YAMS_TESTING)
+    /// Invoked immediately after each named rebuild phase completes (outside any lock) so
+    /// unit tests can deterministically escalate ResourceGovernor pressure between phases.
+    void testing_setAfterRebuildPhaseHook(std::function<void(std::string_view)> hook) {
+        std::lock_guard<std::mutex> lock(testingHookMutex_);
+        afterRebuildPhaseForTesting_ = std::move(hook);
+    }
+#endif
+
 private:
+    struct RebuildContext;
+    struct RebuildScopePlan;
+    struct RebuildExtractionResult;
+    struct RebuildBuildResult;
+
     Result<RebuildStats> runRebuild(const std::string& reason, bool dryRun,
                                     const std::vector<std::string>& documentHashes,
                                     const std::string& topologyAlgorithm);
+
+    Result<std::optional<RebuildStats>> planRebuildScope(RebuildContext& ctx,
+                                                         RebuildScopePlan& planOut);
+    Result<std::optional<RebuildStats>>
+    extractRebuildInputs(RebuildContext& ctx, const RebuildScopePlan& scopePlan,
+                         RebuildExtractionResult& extractionOut);
+    Result<std::optional<RebuildStats>>
+    buildRebuildArtifacts(RebuildContext& ctx, const RebuildScopePlan& scopePlan,
+                          const RebuildExtractionResult& extraction, RebuildBuildResult& buildOut);
+    Result<RebuildStats> commitAndFitArtifacts(RebuildContext& ctx,
+                                               const RebuildExtractionResult& extraction,
+                                               RebuildBuildResult& build);
+    void notifyRebuildPhaseForTesting(std::string_view phase) const;
 
     static std::uint64_t nowUnixSeconds();
     static std::uint64_t nowUnixMillis();
@@ -299,6 +332,10 @@ private:
     std::chrono::milliseconds tunerLastDuration_{0};
     std::size_t tunerLastPullDocCount_{0};
     std::string tunerCurrentArmId_;
+    // Always present so YAMS_TESTING does not alter TopologyManager's object layout.
+    // Empty in production; only the setter above is test-gated.
+    mutable std::mutex testingHookMutex_;
+    std::function<void(std::string_view)> afterRebuildPhaseForTesting_;
 };
 
 } // namespace yams::daemon

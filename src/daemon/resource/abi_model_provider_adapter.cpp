@@ -6,8 +6,8 @@
 #include <span>
 #include <sstream>
 #include <yams/daemon/resource/abi_model_provider_adapter.h>
-#include <yams/daemon/resource/OnnxConcurrencyRegistry.h>
 #include <yams/daemon/resource/onnx_registry_spdlog_sink.h>
+#include <yams/daemon/resource/OnnxConcurrencyRegistry.h>
 #include <yams/vector/embedding_generator.h>
 
 namespace yams::daemon {
@@ -355,8 +355,7 @@ size_t AbiModelProviderAdapter::getEmbeddingDim(const std::string& modelName) co
 
 std::shared_ptr<vector::EmbeddingGenerator>
 AbiModelProviderAdapter::getEmbeddingGenerator(const std::string& modelName) {
-    // Use our custom ModelProviderBackend that wraps IModelProvider directly.
-    // This bypasses the broken ml::createEmbeddingProvider() factory that returns MockProvider.
+    // Wrap IModelProvider directly via ModelProviderBackend instead of daemon IPC.
 
     std::string model = modelName;
     if (model.empty()) {

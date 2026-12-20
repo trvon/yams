@@ -5,6 +5,7 @@
 #include <yams/metadata/database.h>
 #include <yams/storage/storage_engine.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <barrier>
@@ -300,7 +301,7 @@ TEST_CASE_METHOD(ConcurrentStorageTest, "MixedReadWriteWorkload",
 
         // Writer threads
         for (size_t i = 0; i < workload.numWriters; ++i) {
-            threads.emplace_back([&, threadId = i]() {
+            threads.emplace_back([&]() {
                 startBarrier.arrive_and_wait();
 
                 for (size_t j = 0; j < operationsPerThread; ++j) {

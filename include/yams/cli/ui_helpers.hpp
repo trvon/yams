@@ -1099,4 +1099,13 @@ struct BatchOperationStats {
     }
 };
 
+// Basic TTY detection on stdin
+inline bool stdin_is_tty() {
+#if defined(_WIN32) || defined(__unix__) || defined(__APPLE__)
+    return YAMS_UI_ISATTY(YAMS_UI_FILENO(stdin));
+#else
+    return false;
+#endif
+}
+
 } // namespace yams::cli::ui

@@ -2,6 +2,7 @@
 
 #include <spdlog/spdlog.h>
 #include <yams/core/assert.hpp>
+#include <yams/core/cpp23_features.hpp>
 
 namespace yams::daemon {
 
@@ -22,22 +23,24 @@ void DaemonLifecycleFsm::enterLocked(LifecycleState next) {
     snap_.state = next;
     snap_.lastTransition = std::chrono::steady_clock::now();
     if (prev != next || !snap_.lastError.empty()) {
-        spdlog::info("Lifecycle transition: {} -> {}{}", static_cast<int>(prev),
-                     static_cast<int>(next),
+        spdlog::info("Lifecycle transition: {} -> {}{}", yams::features::to_underlying(prev),
+                     yams::features::to_underlying(next),
                      snap_.lastError.empty() ? "" : (std::string{" error="} + snap_.lastError));
     }
 }
 
 void DaemonLifecycleFsm::applyLocked(const BootstrappedEvent&) {
     if (snap_.state == LifecycleState::Unknown || snap_.state == LifecycleState::Starting) {
-        spdlog::info("BootstrappedEvent received, current state={}", static_cast<int>(snap_.state));
+        spdlog::info("BootstrappedEvent received, current state={}",
+                     yams::features::to_underlying(snap_.state));
         enterLocked(LifecycleState::Initializing);
     }
 }
 
 void DaemonLifecycleFsm::applyLocked(const HealthyEvent&) {
     if (snap_.state == LifecycleState::Initializing || snap_.state == LifecycleState::Degraded) {
-        spdlog::info("HealthyEvent received, current state={}", static_cast<int>(snap_.state));
+        spdlog::info("HealthyEvent received, current state={}",
+                     yams::features::to_underlying(snap_.state));
         enterLocked(LifecycleState::Ready);
     }
 }

@@ -1,12 +1,14 @@
 // Copyright (c) 2025 YAMS Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <yams/common/utf8_utils.h>
 #include <yams/core/assert.hpp>
 #include <yams/core/atomic_utils.h>
 #include <yams/metadata/metadata_repository.h>
+#include <yams/metadata/path_utils.h>
 #include <yams/profiling.h>
 
 #include <algorithm>
@@ -533,8 +535,9 @@ public:
             core::saturating_sub(repository.cachedEmbeddedCount_, delta.invalidatedEmbeddings);
         }
         if (delta.metadataWrites > 0) {
-            repository.metadataChangeCounter_.fetch_add(delta.metadataWrites,
-                                                        std::memory_order_release);
+            repository.bumpChangeSequence(delta.metadataWrites);
+        } else if (delta.newlyExtracted > 0 || delta.newlyIndexed > 0) {
+            repository.bumpChangeSequence(1);
         }
         addElapsedUs(phaseTimings.counterUpdateUs, counterStart, collectTiming);
 
@@ -544,6 +547,46 @@ public:
         addElapsedUs(phaseTimings.noteFtsIndexedUs, ftsCacheStart, collectTiming);
     }
 };
+
+Result<MetadataRepository::InlineContentBatchDelta>
+MetadataRepository::applyInlineContentEntriesInTransaction(
+    Database& db, const std::vector<BatchContentEntry>& entries) {
+    InlineContentBatchDelta out;
+    if (entries.empty()) {
+        return out;
+    }
+    ContentBatchOps::PhaseTimings phaseTimings;
+    auto preparedEntries = ContentBatchOps::prepareEntries(entries, phaseTimings, false);
+    if (preparedEntries.empty()) {
+        return out;
+    }
+    YAMS_TRY_UNWRAP(hasFts5, db.hasFTS5());
+    YAMS_TRY_UNWRAP(existingStates, ContentBatchOps::precheckExistingState(
+                                        db, preparedEntries, hasFts5, phaseTimings, false));
+    YAMS_TRY_UNWRAP(pendingWrites,
+                    ContentBatchOps::upsertContentAndFts(db, preparedEntries, existingStates,
+                                                         hasFts5, phaseTimings, false));
+    YAMS_TRY(ContentBatchOps::updateSharedStatus(db, pendingWrites.statusUpdateIds,
+                                                 pendingWrites.hasDuplicateStatusIds, phaseTimings,
+                                                 false));
+    out.newlyExtracted = pendingWrites.delta.newlyExtracted;
+    out.newlyIndexed = pendingWrites.delta.newlyIndexed;
+    out.invalidatedEmbeddings = pendingWrites.delta.invalidatedEmbeddings;
+    out.metadataWrites = pendingWrites.delta.metadataWrites;
+    out.indexedDocIds = std::move(pendingWrites.delta.indexedDocIds);
+    return out;
+}
+
+void MetadataRepository::applyInlineContentPostCommit(const InlineContentBatchDelta& delta) {
+    ContentBatchOps::Delta opsDelta;
+    opsDelta.newlyExtracted = delta.newlyExtracted;
+    opsDelta.newlyIndexed = delta.newlyIndexed;
+    opsDelta.invalidatedEmbeddings = delta.invalidatedEmbeddings;
+    opsDelta.metadataWrites = delta.metadataWrites;
+    opsDelta.indexedDocIds = delta.indexedDocIds;
+    ContentBatchOps::PhaseTimings phaseTimings;
+    ContentBatchOps::applyPostCommit(*this, opsDelta, phaseTimings, false);
+}
 
 // Document operations
 Result<void>
@@ -905,6 +948,267 @@ MetadataRepository::batchGetContentPreview(const std::vector<int64_t>& documentI
 
             return result;
         });
+}
+
+Result<MetadataRepository::ListHydrationBatch> MetadataRepository::hydrateListDocumentsBatch(
+    const std::vector<std::pair<std::string, int64_t>>& items,
+    const ListHydrationOptions& options) {
+    ListHydrationBatch out;
+    if (items.empty() || (!options.includeMetadata && !options.includeSnippets)) {
+        return out;
+    }
+    if (options.includeMetadata) {
+        out.pathMetadata.resize(items.size());
+    }
+
+    return executeReadQuery<ListHydrationBatch>([&](Database& db) -> Result<ListHydrationBatch> {
+        // Step 1: Hydrate per-path metadata from document_path_heads via prepareCached,
+        // collecting only missing (legacy/historical) document IDs for metadata-table fallback.
+        if (options.includeMetadata) {
+            std::vector<int64_t> missingDocIds;
+            if (hasDocumentPaths_) {
+                static constexpr const char* kPathMetaSql =
+                    "SELECT metadata_json FROM document_path_heads "
+                    "WHERE file_path = ? AND document_id = ? AND deleted = 0";
+                auto pathStmtRes = db.prepareCached(kPathMetaSql);
+                if (!pathStmtRes) {
+                    out.pathMetadataFailed = true;
+                } else {
+                    auto& statement = *pathStmtRes.value();
+                    for (std::size_t i = 0; i < items.size(); ++i) {
+                        const auto& [path, documentId] = items[i];
+                        if (!statement.reset() || !statement.clearBindings() ||
+                            !statement.bindAll(path, documentId)) {
+                            out.pathMetadataFailed = true;
+                            break;
+                        }
+                        auto rowRes = statement.step();
+                        if (!rowRes) {
+                            out.pathMetadataFailed = true;
+                            break;
+                        }
+                        bool row = rowRes.value();
+                        if (!row) {
+                            const auto normalized = normalizeStoredPath(path);
+                            if (normalized != path) {
+                                if (!statement.reset() || !statement.clearBindings() ||
+                                    !statement.bindAll(normalized, documentId)) {
+                                    out.pathMetadataFailed = true;
+                                    break;
+                                }
+                                auto retryRes = statement.step();
+                                if (!retryRes) {
+                                    out.pathMetadataFailed = true;
+                                    break;
+                                }
+                                row = retryRes.value();
+                            }
+                        }
+                        if (!row) {
+                            missingDocIds.push_back(documentId);
+                            continue;
+                        }
+                        const std::string rawJson = statement.getString(0);
+                        // Fast path: when caller only wants tags (showTags && !showMetadata) and
+                        // metadata_json contains no tag key, skip nlohmann::json::parse completely.
+                        if (options.tagsOnly && rawJson.find("\"tag") == std::string::npos) {
+                            out.pathMetadata[i] = std::unordered_map<std::string, MetadataValue>{};
+                            continue;
+                        }
+                        const auto values = nlohmann::json::parse(rawJson, nullptr, false);
+                        if (!values.is_object()) {
+                            out.pathMetadataFailed = true;
+                            break;
+                        }
+                        std::unordered_map<std::string, MetadataValue> parsed;
+                        bool valid = true;
+                        if (options.tagsOnly) {
+                            for (const auto& [key, value] : values.items()) {
+                                if (!value.is_string()) {
+                                    valid = false;
+                                    break;
+                                }
+                                if (key == "tag" || key.rfind("tag:", 0) == 0) {
+                                    parsed.emplace(key, MetadataValue(value.get<std::string>()));
+                                }
+                            }
+                        } else {
+                            parsed.reserve(values.size());
+                            for (const auto& [key, value] : values.items()) {
+                                if (!value.is_string()) {
+                                    valid = false;
+                                    break;
+                                }
+                                parsed.emplace(key, MetadataValue(value.get<std::string>()));
+                            }
+                        }
+                        if (!valid) {
+                            out.pathMetadataFailed = true;
+                            break;
+                        }
+                        out.pathMetadata[i] = std::move(parsed);
+                    }
+                }
+            } else {
+                missingDocIds.reserve(items.size());
+                for (const auto& [path, documentId] : items) {
+                    (void)path;
+                    missingDocIds.push_back(documentId);
+                }
+            }
+
+            // Step 2: Query metadata table ONLY for rows without an active path-head row.
+            if (!out.pathMetadataFailed && !missingDocIds.empty()) {
+                std::sort(missingDocIds.begin(), missingDocIds.end());
+                missingDocIds.erase(std::unique(missingDocIds.begin(), missingDocIds.end()),
+                                    missingDocIds.end());
+                static constexpr const char* kFallbackMetaSql =
+                    "SELECT key, value, value_type FROM metadata "
+                    "INDEXED BY idx_metadata_doc_key "
+                    "WHERE document_id = ? "
+                    "AND key NOT GLOB 'snapshot_id:*' "
+                    "AND key NOT GLOB 'snapshot_time:*'";
+                static constexpr const char* kFallbackMetaUnhintedSql =
+                    "SELECT key, value, value_type FROM metadata "
+                    "WHERE document_id = ? "
+                    "AND key NOT GLOB 'snapshot_id:*' "
+                    "AND key NOT GLOB 'snapshot_time:*'";
+                auto metaStmtRes = db.prepareCached(kFallbackMetaSql);
+                if (!metaStmtRes) {
+                    metaStmtRes = db.prepareCached(kFallbackMetaUnhintedSql);
+                }
+                if (!metaStmtRes) {
+                    out.pathMetadataFailed = true;
+                } else {
+                    auto& metaStmt = *metaStmtRes.value();
+                    for (int64_t docId : missingDocIds) {
+                        if (!metaStmt.reset() || !metaStmt.clearBindings() ||
+                            !metaStmt.bind(1, docId)) {
+                            out.pathMetadataFailed = true;
+                            break;
+                        }
+                        auto& docMap = out.fallbackMetadata[docId];
+                        while (true) {
+                            auto stepRes = metaStmt.step();
+                            if (!stepRes) {
+                                out.pathMetadataFailed = true;
+                                break;
+                            }
+                            if (!stepRes.value()) {
+                                break;
+                            }
+                            std::string key = metaStmt.getString(0);
+                            std::string val = metaStmt.getString(1);
+                            std::string typeStr = metaStmt.getString(2);
+                            MetadataValue mv(val);
+                            if (typeStr == "integer") {
+                                try {
+                                    mv = MetadataValue(static_cast<int64_t>(std::stoll(val)));
+                                } catch (...) {
+                                }
+                            } else if (typeStr == "real") {
+                                try {
+                                    mv = MetadataValue(std::stod(val));
+                                } catch (...) {
+                                }
+                            } else if (typeStr == "boolean") {
+                                mv = MetadataValue(val == "true" || val == "1");
+                            }
+                            docMap.emplace(std::move(key), std::move(mv));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 3: Hydrate content previews via prepareCached on the same read connection.
+        if (options.includeSnippets) {
+            const int effectiveMaxChars = std::max(1, options.previewMaxChars);
+            const bool useInlineFastPath = static_cast<std::size_t>(effectiveMaxChars) <=
+                                           (repository::kContentInlinePreviewBytes / 4);
+            std::vector<int64_t> uniqueIds;
+            uniqueIds.reserve(items.size());
+            for (const auto& [path, documentId] : items) {
+                (void)path;
+                uniqueIds.push_back(documentId);
+            }
+            std::sort(uniqueIds.begin(), uniqueIds.end());
+            uniqueIds.erase(std::unique(uniqueIds.begin(), uniqueIds.end()), uniqueIds.end());
+
+            if (useInlineFastPath) {
+                static constexpr const char* kInlinePreviewSql =
+                    "SELECT substr(content_text, 1, ?) FROM document_content "
+                    "WHERE document_id = ?";
+                auto stmtRes = db.prepareCached(kInlinePreviewSql);
+                if (!stmtRes) {
+                    out.snippetFetchFailed = true;
+                } else {
+                    auto& stmt = *stmtRes.value();
+                    out.contentPreviews.reserve(uniqueIds.size());
+                    for (int64_t docId : uniqueIds) {
+                        if (!stmt.reset() || !stmt.clearBindings() ||
+                            !stmt.bind(1, effectiveMaxChars) || !stmt.bind(2, docId)) {
+                            out.snippetFetchFailed = true;
+                            break;
+                        }
+                        auto stepRes = stmt.step();
+                        if (!stepRes) {
+                            out.snippetFetchFailed = true;
+                            break;
+                        }
+                        if (stepRes.value()) {
+                            out.contentPreviews.emplace(docId, stmt.getString(0));
+                        }
+                    }
+                }
+            } else {
+                static constexpr const char* kFullPreviewSql =
+                    "SELECT substr(content_text, 1, ?), "
+                    "CASE WHEN content_encoding != 0 AND length(content_text) < ? "
+                    "     THEN content_blob ELSE NULL END, "
+                    "content_encoding "
+                    "FROM document_content WHERE document_id = ?";
+                auto stmtRes = db.prepareCached(kFullPreviewSql);
+                if (!stmtRes) {
+                    out.snippetFetchFailed = true;
+                } else {
+                    auto& stmt = *stmtRes.value();
+                    out.contentPreviews.reserve(uniqueIds.size());
+                    for (int64_t docId : uniqueIds) {
+                        if (!stmt.reset() || !stmt.clearBindings() ||
+                            !stmt.bind(1, effectiveMaxChars) || !stmt.bind(2, effectiveMaxChars) ||
+                            !stmt.bind(3, docId)) {
+                            out.snippetFetchFailed = true;
+                            break;
+                        }
+                        auto stepRes = stmt.step();
+                        if (!stepRes) {
+                            out.snippetFetchFailed = true;
+                            break;
+                        }
+                        if (!stepRes.value()) {
+                            continue;
+                        }
+                        std::string preview = stmt.getString(0);
+                        const int encoding = stmt.getInt(2);
+                        if (encoding != repository::kContentEncodingPlain && !stmt.isNull(1)) {
+                            const auto blob = stmt.getBlob(1);
+                            auto decoded =
+                                repository::decodeContentFromStorage(preview, blob, encoding);
+                            if (!decoded) {
+                                out.snippetFetchFailed = true;
+                                break;
+                            }
+                            preview = std::string(repository::truncateUtf8Chars(
+                                decoded.value(), static_cast<std::size_t>(effectiveMaxChars)));
+                        }
+                        out.contentPreviews.emplace(docId, std::move(preview));
+                    }
+                }
+            }
+        }
+        return out;
+    });
 }
 
 Result<std::unordered_map<std::string, double>>

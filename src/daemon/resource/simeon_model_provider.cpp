@@ -356,6 +356,10 @@ void setSimeonScoringMode(IModelProvider& provider, SimeonScoringMode mode) noex
     }
 }
 
+bool isSimeonModelProvider(const IModelProvider& provider) noexcept {
+    return dynamic_cast<const SimeonModelProvider*>(&provider) != nullptr;
+}
+
 void forceLinkSimeonProvider() noexcept {}
 
 namespace {

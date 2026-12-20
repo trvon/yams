@@ -1,9 +1,12 @@
+#include "embed_job_chunk_planner.h"
+#include "embed_result_flusher.h"
 #include "embedding_derivation_policy.h"
 #include "embedding_input_selection.h"
 #include "embedding_job_split.h"
 #include "embedding_memory_accounting.h"
 #include "semantic_graph_candidate_policy.h"
 #include "startup_work_policy.h"
+#include <yams/daemon/components/embed_preparer.h>
 #include <yams/daemon/components/EmbeddingService.h>
 #include <yams/daemon/components/WriteCoordinator.h>
 
@@ -48,7 +51,6 @@
 #include <yams/ingest/ingest_helpers.h>
 #include <yams/metadata/knowledge_graph_store.h>
 #include <yams/metadata/metadata_repository.h>
-#include <yams/vector/document_chunker.h>
 #include <yams/vector/vector_database.h>
 
 namespace yams {
@@ -70,6 +72,24 @@ namespace {
 // relative to the document-count cap's worst case; provider workspace is separate and not
 // covered.
 constexpr std::size_t kDefaultPreparedPayloadBytes = static_cast<std::size_t>(64) * 1024 * 1024;
+
+bool readEnvBool(const char* name) {
+    if (const auto value = yams::config::getenv_optional(name)) {
+        return *value == "1" || *value == "true" || *value == "yes";
+    }
+    return false;
+}
+
+uint64_t readEnvUint64(const char* name, uint64_t defaultValue) {
+    if (const auto value = yams::config::getenv_optional(name)) {
+        try {
+            return static_cast<uint64_t>(std::stoull(*value));
+        } catch (const std::exception& e) {
+            spdlog::debug("Ignoring invalid {}: {}", name, e.what());
+        }
+    }
+    return defaultValue;
+}
 } // namespace
 
 EffectiveEmbeddingServiceConfig
@@ -98,7 +118,7 @@ Result<void> EmbeddingService::initialize() {
     const std::size_t capacity = TuneAdvisor::embedJobChannelCapacity();
     auto channel = InternalEventBus::instance().get_or_create_channel<InternalEventBus::EmbedJob>(
         "embed_jobs", capacity);
-    std::atomic_store_explicit(&embedChannel_, channel, std::memory_order_release);
+    embedChannel_.store(channel, std::memory_order_release);
 
     if (!channel) {
         return Error{ErrorCode::InvalidOperation,
@@ -112,10 +132,7 @@ Result<void> EmbeddingService::initialize() {
 void EmbeddingService::start() {
     YAMS_ZONE_SCOPED_N("Embedding::start");
     pollerRunning_.store(false, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lock(inferTrackerMutex_);
-        activeInferSubBatches_.clear();
-    }
+    inferTracker_.clearActive();
     {
         std::lock_guard lock(stageActivityMutex_);
         stop_.store(false, std::memory_order_release);
@@ -143,7 +160,7 @@ void EmbeddingService::start() {
 
 void EmbeddingService::recordPhaseTiming(std::string_view phase,
                                          std::chrono::steady_clock::time_point start) {
-    auto sink = std::atomic_load_explicit(&phaseTimingSink_, std::memory_order_acquire);
+    auto sink = phaseTimingSink_.load(std::memory_order_acquire);
     if (!sink) {
         return;
     }
@@ -216,8 +233,7 @@ void EmbeddingService::shutdown() {
                     }
                     pendingJobs_.clear();
 
-                    auto channel =
-                        std::atomic_load_explicit(&embedChannel_, std::memory_order_acquire);
+                    auto channel = embedChannel_.load(std::memory_order_acquire);
                     InternalEventBus::EmbedJob queued;
                     while (channel && channel->try_pop(queued)) {
                         droppedDocs += queued.hashes.size();
@@ -270,7 +286,7 @@ void EmbeddingService::shutdown() {
         });
     }
 
-    const auto channel = std::atomic_load_explicit(&embedChannel_, std::memory_order_acquire);
+    const auto channel = embedChannel_.load(std::memory_order_acquire);
     const auto channelQueued = channel ? channel->size_approx() : 0;
     const auto pendingApprox = pendingApprox_.load(std::memory_order_relaxed);
     const auto inFlight = inFlight_.load(std::memory_order_relaxed);
@@ -343,7 +359,7 @@ bool EmbeddingService::semanticBackfillEligible(bool daemonIdle) const {
 
 std::size_t EmbeddingService::queuedJobs() const {
     YAMS_ZONE_SCOPED_N("Embedding::queuedJobs");
-    const auto chPtr = std::atomic_load_explicit(&embedChannel_, std::memory_order_acquire);
+    const auto chPtr = embedChannel_.load(std::memory_order_acquire);
     const std::size_t ch = chPtr ? chPtr->size_approx() : 0;
     const std::size_t pending = this->pendingApprox_.load(std::memory_order_relaxed);
     return ch + pending;
@@ -356,50 +372,37 @@ std::size_t EmbeddingService::inFlightJobs() const {
 
 std::size_t EmbeddingService::activeInferSubBatches() const {
     YAMS_ZONE_SCOPED_N("Embedding::activeInferSubBatches");
-    std::lock_guard<std::mutex> lock(inferTrackerMutex_);
-    return activeInferSubBatches_.size();
+    return inferTracker_.activeCount();
 }
 
 uint64_t EmbeddingService::inferSubBatchStartedCount() const {
     YAMS_ZONE_SCOPED_N("Embedding::inferSubBatchStartedCount");
-    return inferSubBatchStarted_.load(std::memory_order_relaxed);
+    return inferTracker_.startedCount();
 }
 
 uint64_t EmbeddingService::inferSubBatchCompletedCount() const {
     YAMS_ZONE_SCOPED_N("Embedding::inferSubBatchCompletedCount");
-    return inferSubBatchCompleted_.load(std::memory_order_relaxed);
+    return inferTracker_.completedCount();
 }
 
 uint64_t EmbeddingService::inferSubBatchLastDurationMs() const {
     YAMS_ZONE_SCOPED_N("Embedding::inferSubBatchLastDurationMs");
-    return inferSubBatchLastDurationMs_.load(std::memory_order_relaxed);
+    return inferTracker_.lastDurationMs();
 }
 
 uint64_t EmbeddingService::inferSubBatchMaxDurationMs() const {
     YAMS_ZONE_SCOPED_N("Embedding::inferSubBatchMaxDurationMs");
-    return inferSubBatchMaxDurationMs_.load(std::memory_order_relaxed);
+    return inferTracker_.maxDurationMs();
 }
 
 uint64_t EmbeddingService::inferSubBatchWarnCount() const {
     YAMS_ZONE_SCOPED_N("Embedding::inferSubBatchWarnCount");
-    return inferSubBatchWarnCount_.load(std::memory_order_relaxed);
+    return inferTracker_.warnCount();
 }
 
 uint64_t EmbeddingService::inferOldestActiveMs() const {
     YAMS_ZONE_SCOPED_N("Embedding::inferOldestActiveMs");
-    std::lock_guard<std::mutex> lock(inferTrackerMutex_);
-    if (activeInferSubBatches_.empty()) {
-        return 0;
-    }
-    const auto now = std::chrono::steady_clock::now();
-    auto oldest = now;
-    for (const auto& [_, started] : activeInferSubBatches_) {
-        if (started < oldest) {
-            oldest = started;
-        }
-    }
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - oldest).count());
+    return inferTracker_.oldestActiveMs();
 }
 
 void EmbeddingService::updateSemanticNeighborGraph(
@@ -453,9 +456,69 @@ void EmbeddingService::updateSemanticNeighborGraphUnlocked(
         std::vector<float> embedding;
         float invNorm{0.0f};
     };
+    struct NeighborScore {
+        std::string hash;
+        float similarity{0.0f};
+    };
+    auto isBetterNeighbor = [](const NeighborScore& left, const NeighborScore& right) {
+        return left.similarity != right.similarity ? left.similarity > right.similarity
+                                                   : left.hash < right.hash;
+    };
+    auto pushTopKNeighbor = [&](std::vector<NeighborScore>& top, std::string_view neighborHash,
+                                float similarity) {
+        if (top.size() < semanticTopK) {
+            top.push_back(NeighborScore{std::string(neighborHash), similarity});
+            return;
+        }
+        auto worst = std::min_element(top.begin(), top.end(), [&](const auto& a, const auto& b) {
+            return isBetterNeighbor(b, a);
+        });
+        if (worst != top.end() && (similarity != worst->similarity ? similarity > worst->similarity
+                                                                   : neighborHash < worst->hash)) {
+            worst->hash.assign(neighborHash.data(), neighborHash.size());
+            worst->similarity = similarity;
+        }
+    };
 
-    std::unordered_map<std::string, std::string> requestedSourcePaths;
+    auto scoreExactCorpus = [&](const std::vector<CorpusVector>& sourceBatch,
+                                const std::vector<CorpusVector>& corpus,
+                                std::vector<std::vector<NeighborScore>>& batchTopBySource,
+                                std::size_t& batchCandidateDocs, std::size_t& batchSimilarityPairs,
+                                std::size_t& batchCandidateNeighbors) {
+        for (const auto& candidateDoc : corpus) {
+            if (candidateDoc.hash.empty() || candidateDoc.embedding.empty()) {
+                continue;
+            }
+            ++batchCandidateDocs;
+            for (std::size_t i = 0; i < sourceBatch.size(); ++i) {
+                const auto& source = sourceBatch[i];
+                if (candidateDoc.hash == source.hash) {
+                    continue;
+                }
+                ++batchSimilarityPairs;
+                const float similarity = cosineSimilarity(
+                    source.embedding, source.invNorm, candidateDoc.embedding, candidateDoc.invNorm);
+                if (explicitSemanticThreshold.has_value()) {
+                    if (similarity < *explicitSemanticThreshold) {
+                        continue;
+                    }
+                } else if (similarity <= 0.0f) {
+                    continue;
+                }
+                ++batchCandidateNeighbors;
+                pushTopKNeighbor(batchTopBySource[i], candidateDoc.hash, similarity);
+            }
+        }
+    };
+
+    std::vector<CorpusVector> sources;
+    std::vector<std::vector<NeighborScore>> topBySource;
+    std::size_t candidateDocs = 0;
+    std::size_t similarityPairCount = 0;
+    std::size_t candidateNeighborCount = 0;
+
     if (!sourceAllCorpus) {
+        std::unordered_map<std::string, std::string> requestedSourcePaths;
         requestedSourcePaths.reserve(sourceDocuments.size());
         for (const auto& [hash, filePath] : sourceDocuments) {
             if (!hash.empty()) {
@@ -465,32 +528,7 @@ void EmbeddingService::updateSemanticNeighborGraphUnlocked(
         if (requestedSourcePaths.empty()) {
             return;
         }
-    }
 
-    if (!sourceAllCorpus) {
-        struct SourceDoc {
-            std::string hash;
-            std::string filePath;
-            std::vector<float> embedding;
-            float invNorm{0.0f};
-        };
-        struct StreamNeighborScore {
-            std::string hash;
-            float similarity{0.0f};
-        };
-        auto isBetterStreamNeighbor = [](const StreamNeighborScore& left,
-                                         const StreamNeighborScore& right) {
-            if (left.similarity != right.similarity) {
-                return left.similarity > right.similarity;
-            }
-            return left.hash < right.hash;
-        };
-        auto isWorseStreamNeighbor = [&](const StreamNeighborScore& left,
-                                         const StreamNeighborScore& right) {
-            return isBetterStreamNeighbor(right, left);
-        };
-
-        std::vector<SourceDoc> sources;
         sources.reserve(requestedSourcePaths.size());
         const auto tSourceLoad = std::chrono::steady_clock::now();
         for (const auto& [hash, requestedPath] : requestedSourcePaths) {
@@ -520,8 +558,8 @@ void EmbeddingService::updateSemanticNeighborGraphUnlocked(
             if (inv <= 0.0f) {
                 continue;
             }
-            sources.push_back(
-                SourceDoc{recordIt->document_hash, std::move(filePath), std::move(embedding), inv});
+            sources.push_back(CorpusVector{recordIt->document_hash, std::move(filePath),
+                                           std::move(embedding), inv});
         }
         recordPhaseTiming("semantic_source_load", tSourceLoad);
         if (sources.empty()) {
@@ -541,43 +579,37 @@ void EmbeddingService::updateSemanticNeighborGraphUnlocked(
             }
             cachedCorpus.reserve(semanticCorpusCache_.size());
             for (const auto& [_, entry] : semanticCorpusCache_) {
-                if (entry.hash.empty() || entry.embedding.empty() || entry.invNorm <= 0.0f) {
-                    continue;
+                if (!entry.hash.empty() && !entry.embedding.empty() && entry.invNorm > 0.0f) {
+                    cachedCorpus.push_back(
+                        CorpusVector{entry.hash, entry.filePath, entry.embedding, entry.invNorm});
                 }
-                cachedCorpus.push_back(
-                    CorpusVector{entry.hash, entry.filePath, entry.embedding, entry.invNorm});
             }
             recordPhaseTiming("semantic_corpus_snapshot", tCorpusSnapshot);
         }
 
-        std::vector<std::vector<StreamNeighborScore>> topBySource(sources.size());
+        topBySource.resize(sources.size());
         for (auto& top : topBySource) {
             top.reserve(semanticTopK);
         }
 
-        std::size_t candidateDocs = 0;
-        std::size_t similarityPairCount = 0;
-        std::size_t candidateNeighborCount = 0;
-
         const bool useHnswOverride = []() {
             if (const auto env = yams::config::getenv_optional("YAMS_GRAPH_SEMANTIC_USE_HNSW");
                 env && !env->empty()) {
-                if ((*env)[0] == '0' || (*env)[0] == 'f' || (*env)[0] == 'F' || (*env)[0] == 'n' ||
-                    (*env)[0] == 'N') {
+                const char c = (*env)[0];
+                if (c == '0' || c == 'f' || c == 'F' || c == 'n' || c == 'N') {
                     return false;
                 }
             }
             return true;
         }();
-        const auto candidateCorpusSize = std::max<std::size_t>(cachedCorpus.size(), sources.size());
         constexpr std::size_t kExactPairBudget = 250'000;
-        const bool exactMicroBatch = sources.size() * candidateCorpusSize <= kExactPairBudget;
-        const bool useHnsw = useHnswOverride && !exactMicroBatch;
+        const auto candidateCorpusSize = std::max<std::size_t>(cachedCorpus.size(), sources.size());
+        const bool useHnsw =
+            useHnswOverride && (sources.size() * candidateCorpusSize > kExactPairBudget);
 
         const auto tPairScoring = std::chrono::steady_clock::now();
         if (useHnsw) {
             const std::size_t hnswK = std::max<std::size_t>(8, semanticTopK * 4);
-            const float searchThreshold = explicitSemanticThreshold.value_or(0.0f);
             std::vector<std::vector<float>> queries;
             queries.reserve(sources.size());
             for (const auto& source : sources) {
@@ -585,7 +617,7 @@ void EmbeddingService::updateSemanticNeighborGraphUnlocked(
             }
             yams::vector::VectorSearchParams params;
             params.k = hnswK;
-            params.similarity_threshold = searchThreshold;
+            params.similarity_threshold = explicitSemanticThreshold.value_or(0.0f);
             params.include_embeddings = false;
             auto hitBatches = vdb->searchSimilarBatch(queries, params);
             if (hitBatches.size() != sources.size()) {
@@ -600,7 +632,6 @@ void EmbeddingService::updateSemanticNeighborGraphUnlocked(
                 const auto& hits = hitBatches[i];
                 similarityPairCount += hits.size();
 
-                // Dedupe by document_hash; preserve the best per-doc score.
                 std::unordered_map<std::string, float> bestPerDoc;
                 bestPerDoc.reserve(hits.size());
                 for (const auto& hit : hits) {
@@ -614,59 +645,230 @@ void EmbeddingService::updateSemanticNeighborGraphUnlocked(
                     }
                 }
                 candidateNeighborCount += bestPerDoc.size();
-
                 auto& topNeighbors = topBySource[i];
                 topNeighbors.reserve(bestPerDoc.size());
-                for (auto& [hash, sim] : bestPerDoc) {
-                    topNeighbors.push_back(StreamNeighborScore{hash, sim});
+                for (const auto& [hash, sim] : bestPerDoc) {
+                    topNeighbors.push_back(NeighborScore{hash, sim});
                 }
-                std::sort(topNeighbors.begin(), topNeighbors.end(), isBetterStreamNeighbor);
+                std::sort(topNeighbors.begin(), topNeighbors.end(), isBetterNeighbor);
                 if (topNeighbors.size() > semanticTopK) {
                     topNeighbors.resize(semanticTopK);
                 }
             }
             candidateDocs = candidateNeighborCount;
         } else {
-            for (const auto& candidateDoc : cachedCorpus) {
-                if (candidateDoc.hash.empty() || candidateDoc.embedding.empty()) {
-                    continue;
-                }
-                ++candidateDocs;
-                for (std::size_t i = 0; i < sources.size(); ++i) {
-                    const auto& source = sources[i];
-                    if (candidateDoc.hash == source.hash) {
-                        continue;
-                    }
-                    ++similarityPairCount;
-                    const float similarity =
-                        cosineSimilarity(source.embedding, source.invNorm, candidateDoc.embedding,
-                                         candidateDoc.invNorm);
-                    if (explicitSemanticThreshold.has_value()) {
-                        if (similarity < *explicitSemanticThreshold) {
-                            continue;
-                        }
-                    } else if (similarity <= 0.0f) {
-                        continue;
-                    }
-                    ++candidateNeighborCount;
+            scoreExactCorpus(sources, cachedCorpus, topBySource, candidateDocs, similarityPairCount,
+                             candidateNeighborCount);
+        }
+        recordPhaseTiming("semantic_pair_scoring", tPairScoring);
+    } else {
+        sources.reserve(256u);
+        std::unordered_set<std::string> corpusHashes;
+        corpusHashes.reserve(256u);
 
-                    StreamNeighborScore candidate{candidateDoc.hash, similarity};
-                    auto& topNeighbors = topBySource[i];
-                    if (topNeighbors.size() < semanticTopK) {
-                        topNeighbors.push_back(std::move(candidate));
-                        continue;
-                    }
-                    auto worst = std::min_element(
-                        topNeighbors.begin(), topNeighbors.end(),
-                        [&](const auto& a, const auto& b) { return isWorseStreamNeighbor(a, b); });
-                    if (worst != topNeighbors.end() && isBetterStreamNeighbor(candidate, *worst)) {
-                        *worst = std::move(candidate);
-                    }
+        const auto tCorpusStream = std::chrono::steady_clock::now();
+        auto streamResult =
+            vdb->forEachDocumentLevelVector([&](yams::vector::VectorRecord&& record) {
+                if (record.document_hash.empty() || record.embedding.empty() ||
+                    !corpusHashes.insert(record.document_hash).second) {
+                    return true;
+                }
+                std::string filePath;
+                if (auto it = record.metadata.find("path"); it != record.metadata.end()) {
+                    filePath = it->second;
+                }
+                const float inv = inverseNorm(record.embedding);
+                if (inv > 0.0f) {
+                    sources.push_back(CorpusVector{std::move(record.document_hash),
+                                                   std::move(filePath), std::move(record.embedding),
+                                                   inv});
+                }
+                return true;
+            });
+        recordPhaseTiming("semantic_source_load", tCorpusStream);
+        if (!streamResult) {
+            spdlog::warn("EmbeddingService: failed to stream document-level vectors for semantic "
+                         "graph: {}",
+                         streamResult.error().message);
+        }
+        if (sources.size() < 2) {
+            return;
+        }
+    }
+
+    std::unordered_map<std::string, std::optional<std::int64_t>> nodeIdCache;
+    auto batchResolveNodeKeys = [&](const std::vector<std::string>& keys, bool bypassCache) {
+        std::vector<std::string> missingNodeKeys;
+        missingNodeKeys.reserve(keys.size());
+        const auto tNodeLookup = std::chrono::steady_clock::now();
+        if (bypassCache) {
+            missingNodeKeys = keys;
+        } else {
+            std::lock_guard<std::mutex> lock(semanticNodeIdCacheMutex_);
+            for (const auto& key : keys) {
+                if (auto cached = semanticNodeIdCache_.find(key);
+                    cached != semanticNodeIdCache_.end()) {
+                    nodeIdCache.emplace(key, cached->second);
+                } else {
+                    missingNodeKeys.push_back(key);
                 }
             }
         }
-        recordPhaseTiming("semantic_pair_scoring", tPairScoring);
+        if (!missingNodeKeys.empty()) {
+            auto nodesResult = kgStore->getNodesByKeys(missingNodeKeys);
+            if (nodesResult) {
+                std::unordered_set<std::string> foundKeys;
+                foundKeys.reserve(nodesResult.value().size());
+                std::lock_guard<std::mutex> lock(semanticNodeIdCacheMutex_);
+                for (const auto& node : nodesResult.value()) {
+                    nodeIdCache[node.nodeKey] = node.id;
+                    semanticNodeIdCache_[node.nodeKey] = node.id;
+                    foundKeys.insert(node.nodeKey);
+                }
+                for (const auto& key : missingNodeKeys) {
+                    if (!foundKeys.contains(key)) {
+                        nodeIdCache[key] = std::nullopt;
+                        if (bypassCache) {
+                            semanticNodeIdCache_.erase(key);
+                        }
+                    }
+                }
+            } else {
+                spdlog::warn("EmbeddingService: batch node lookup for semantic graph failed: {}",
+                             nodesResult.error().message);
+            }
+        }
+        recordPhaseTiming("semantic_node_lookup", tNodeLookup);
+    };
 
+    auto resolveDocNodeId = [&](const std::string& hash) -> std::optional<std::int64_t> {
+        const std::string key = "doc:" + hash;
+        if (auto cached = nodeIdCache.find(key); cached != nodeIdCache.end()) {
+            return cached->second;
+        }
+        auto node = kgStore->getNodeByKey(key);
+        if (node && node.value().has_value()) {
+            nodeIdCache.emplace(key, node.value()->id);
+            std::lock_guard<std::mutex> lock(semanticNodeIdCacheMutex_);
+            semanticNodeIdCache_[key] = node.value()->id;
+            return node.value()->id;
+        }
+        nodeIdCache.emplace(key, std::nullopt);
+        return std::nullopt;
+    };
+
+    std::size_t missingSrcNodeCount = 0;
+    std::size_t missingDstNodeCount = 0;
+    float minEffectiveThreshold = 1.0f;
+    float maxEffectiveThreshold = 0.0f;
+    // Edges point from a document to each of its k nearest neighbours and are not
+    // mirrored: a reverse edge exists only when the pair is mutual, which is what
+    // topology's reciprocalOnly filtering and graph reciprocity measure.
+    std::vector<metadata::KGEdge> semanticEdges;
+    const auto nowSecs = std::chrono::duration_cast<std::chrono::seconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+
+    auto appendEdgesForSource = [&](const CorpusVector& source, std::int64_t srcNodeId,
+                                    std::vector<NeighborScore>& topNeighbors) {
+        if (topNeighbors.empty()) {
+            return;
+        }
+        std::sort(topNeighbors.begin(), topNeighbors.end(), isBetterNeighbor);
+        const float effectiveThreshold =
+            explicitSemanticThreshold.value_or(topNeighbors.back().similarity);
+        minEffectiveThreshold = std::min(minEffectiveThreshold, effectiveThreshold);
+        maxEffectiveThreshold = std::max(maxEffectiveThreshold, effectiveThreshold);
+
+        std::size_t kept = 0;
+        for (const auto& neighbor : topNeighbors) {
+            if (kept >= semanticTopK || neighbor.similarity < effectiveThreshold) {
+                break;
+            }
+            auto dstNodeId = resolveDocNodeId(neighbor.hash);
+            if (!dstNodeId.has_value()) {
+                ++missingDstNodeCount;
+                continue;
+            }
+            if (linkedSources && kept == 0) {
+                linkedSources->push_back(source.hash);
+            }
+            metadata::KGEdge edge;
+            edge.srcNodeId = srcNodeId;
+            edge.dstNodeId = *dstNodeId;
+            edge.relation = "semantic_neighbor";
+            edge.weight = std::clamp(neighbor.similarity, effectiveThreshold, 1.0f);
+            edge.createdTime = nowSecs;
+            nlohmann::json props;
+            props["source"] = "embedding_service";
+            props["source_file"] = source.filePath;
+            props["document_hash"] = source.hash;
+            props["neighbor_hash"] = neighbor.hash;
+            props["model"] = modelName;
+            props["similarity"] = neighbor.similarity;
+            props["rank"] = kept + 1;
+            props["layer"] = "semantic";
+            edge.properties = props.dump();
+            semanticEdges.push_back(std::move(edge));
+            ++kept;
+        }
+    };
+
+    if (sourceAllCorpus) {
+        // Resolve all corpus KG nodes fresh (bypassing semanticNodeIdCache_) before scoring so
+        // missing sources are skipped without doing N*(N-1) wasted cosine computations, while
+        // keeping all corpus vectors available as candidate destinations.
+        std::vector<std::string> allNodeKeys;
+        allNodeKeys.reserve(sources.size());
+        std::unordered_set<std::string> seenKeys;
+        seenKeys.reserve(sources.size());
+        for (const auto& source : sources) {
+            if (!source.hash.empty()) {
+                std::string key = "doc:" + source.hash;
+                if (seenKeys.insert(key).second) {
+                    allNodeKeys.push_back(std::move(key));
+                }
+            }
+        }
+        nodeIdCache.reserve(allNodeKeys.size());
+        batchResolveNodeKeys(allNodeKeys, /*bypassCache=*/true);
+
+        constexpr std::size_t kCorpusSourceBatchSize = 256;
+        std::vector<CorpusVector> sourceBatch;
+        std::vector<std::int64_t> batchSrcIds;
+        std::vector<std::vector<NeighborScore>> batchTopBySource;
+        sourceBatch.reserve(kCorpusSourceBatchSize);
+        batchSrcIds.reserve(kCorpusSourceBatchSize);
+
+        const auto tPairAndBuild = std::chrono::steady_clock::now();
+        for (std::size_t offset = 0; offset < sources.size(); offset += kCorpusSourceBatchSize) {
+            const std::size_t end = std::min(sources.size(), offset + kCorpusSourceBatchSize);
+            sourceBatch.clear();
+            batchSrcIds.clear();
+            for (std::size_t i = offset; i < end; ++i) {
+                semanticDocsProcessed_.fetch_add(1, std::memory_order_relaxed);
+                auto srcNodeId = resolveDocNodeId(sources[i].hash);
+                if (!srcNodeId.has_value()) {
+                    ++missingSrcNodeCount;
+                    continue;
+                }
+                sourceBatch.push_back(sources[i]);
+                batchSrcIds.push_back(*srcNodeId);
+            }
+            if (sourceBatch.empty()) {
+                continue;
+            }
+            batchTopBySource.assign(sourceBatch.size(), {});
+            std::size_t batchCandidateDocs = 0;
+            scoreExactCorpus(sourceBatch, sources, batchTopBySource, batchCandidateDocs,
+                             similarityPairCount, candidateNeighborCount);
+            candidateDocs = std::max(candidateDocs, batchCandidateDocs);
+            for (std::size_t i = 0; i < sourceBatch.size(); ++i) {
+                appendEdgesForSource(sourceBatch[i], batchSrcIds[i], batchTopBySource[i]);
+            }
+        }
+        recordPhaseTiming("semantic_pair_scoring", tPairAndBuild);
+    } else {
         std::size_t retainedNeighbors = 0;
         for (const auto& neighbors : topBySource) {
             retainedNeighbors += neighbors.size();
@@ -682,12 +884,11 @@ void EmbeddingService::updateSemanticNeighborGraphUnlocked(
         std::unordered_set<std::string> seenNodeKeys;
         seenNodeKeys.reserve(candidateCounts.nodeCapacity());
         auto rememberNodeKey = [&](const std::string& hash) {
-            if (hash.empty()) {
-                return;
-            }
-            std::string key = "doc:" + hash;
-            if (seenNodeKeys.insert(key).second) {
-                nodeKeys.push_back(std::move(key));
+            if (!hash.empty()) {
+                std::string key = "doc:" + hash;
+                if (seenNodeKeys.insert(key).second) {
+                    nodeKeys.push_back(std::move(key));
+                }
             }
         };
         for (const auto& source : sources) {
@@ -698,79 +899,10 @@ void EmbeddingService::updateSemanticNeighborGraphUnlocked(
                 rememberNodeKey(neighbor.hash);
             }
         }
-
-        std::unordered_map<std::string, std::optional<std::int64_t>> nodeIdCache;
         nodeIdCache.reserve(nodeKeys.size());
-        std::vector<std::string> missingNodeKeys;
-        missingNodeKeys.reserve(nodeKeys.size());
-        const auto tNodeLookup = std::chrono::steady_clock::now();
-        {
-            std::lock_guard<std::mutex> lock(semanticNodeIdCacheMutex_);
-            for (const auto& key : nodeKeys) {
-                auto cached = semanticNodeIdCache_.find(key);
-                if (cached != semanticNodeIdCache_.end()) {
-                    nodeIdCache.emplace(key, cached->second);
-                } else {
-                    missingNodeKeys.push_back(key);
-                }
-            }
-        }
-        if (!missingNodeKeys.empty()) {
-            auto nodesResult = kgStore->getNodesByKeys(missingNodeKeys);
-            if (nodesResult) {
-                std::unordered_set<std::string> foundKeys;
-                foundKeys.reserve(nodesResult.value().size());
-                {
-                    std::lock_guard<std::mutex> lock(semanticNodeIdCacheMutex_);
-                    for (const auto& node : nodesResult.value()) {
-                        nodeIdCache.emplace(node.nodeKey, node.id);
-                        semanticNodeIdCache_[node.nodeKey] = node.id;
-                        foundKeys.insert(node.nodeKey);
-                    }
-                    for (const auto& key : missingNodeKeys) {
-                        if (!foundKeys.contains(key)) {
-                            nodeIdCache.emplace(key, std::nullopt);
-                        }
-                    }
-                }
-            } else {
-                spdlog::warn("EmbeddingService: batch node lookup for semantic graph failed: {}",
-                             nodesResult.error().message);
-            }
-        }
-        recordPhaseTiming("semantic_node_lookup", tNodeLookup);
-        auto resolveDocNodeId = [&](const std::string& hash) -> std::optional<std::int64_t> {
-            const std::string key = "doc:" + hash;
-            auto cached = nodeIdCache.find(key);
-            if (cached != nodeIdCache.end()) {
-                return cached->second;
-            }
-            auto node = kgStore->getNodeByKey(key);
-            if (node && node.value().has_value()) {
-                nodeIdCache.emplace(key, node.value()->id);
-                {
-                    std::lock_guard<std::mutex> lock(semanticNodeIdCacheMutex_);
-                    semanticNodeIdCache_[key] = node.value()->id;
-                }
-                return node.value()->id;
-            }
-            nodeIdCache.emplace(key, std::nullopt);
-            return std::nullopt;
-        };
+        batchResolveNodeKeys(nodeKeys, /*bypassCache=*/false);
 
-        std::size_t missingSrcNodeCount = 0;
-        std::size_t missingDstNodeCount = 0;
-        float minEffectiveThreshold = 1.0f;
-        float maxEffectiveThreshold = 0.0f;
-        // Edges point from a document to each of its k nearest neighbours and are not
-        // mirrored: a reverse edge exists only when the pair is mutual, which is what
-        // topology's reciprocalOnly filtering and graph reciprocity measure.
-        std::vector<metadata::KGEdge> semanticEdges;
         semanticEdges.reserve(sources.size() * semanticTopK);
-        const auto nowSecs = std::chrono::duration_cast<std::chrono::seconds>(
-                                 std::chrono::system_clock::now().time_since_epoch())
-                                 .count();
-
         const auto tEdgeBuild = std::chrono::steady_clock::now();
         for (std::size_t sourceIdx = 0; sourceIdx < sources.size(); ++sourceIdx) {
             const auto& source = sources[sourceIdx];
@@ -780,339 +912,49 @@ void EmbeddingService::updateSemanticNeighborGraphUnlocked(
                 ++missingSrcNodeCount;
                 continue;
             }
-            auto& topNeighbors = topBySource[sourceIdx];
-            if (topNeighbors.empty()) {
-                continue;
-            }
-            std::sort(topNeighbors.begin(), topNeighbors.end(), isBetterStreamNeighbor);
-            const float effectiveThreshold =
-                explicitSemanticThreshold.value_or(topNeighbors.back().similarity);
-            minEffectiveThreshold = std::min(minEffectiveThreshold, effectiveThreshold);
-            maxEffectiveThreshold = std::max(maxEffectiveThreshold, effectiveThreshold);
-
-            size_t kept = 0;
-            for (const auto& neighbor : topNeighbors) {
-                if (kept >= semanticTopK || neighbor.similarity < effectiveThreshold) {
-                    break;
-                }
-                auto dstNodeId = resolveDocNodeId(neighbor.hash);
-                if (!dstNodeId.has_value()) {
-                    ++missingDstNodeCount;
-                    continue;
-                }
-
-                if (linkedSources && kept == 0) {
-                    linkedSources->push_back(source.hash);
-                }
-                metadata::KGEdge edge;
-                edge.srcNodeId = *srcNodeId;
-                edge.dstNodeId = *dstNodeId;
-                edge.relation = "semantic_neighbor";
-                edge.weight = std::clamp(neighbor.similarity, effectiveThreshold, 1.0f);
-                edge.createdTime = nowSecs;
-                nlohmann::json props;
-                props["source"] = "embedding_service";
-                props["source_file"] = source.filePath;
-                props["document_hash"] = source.hash;
-                props["neighbor_hash"] = neighbor.hash;
-                props["model"] = modelName;
-                props["similarity"] = neighbor.similarity;
-                props["rank"] = kept + 1;
-                props["layer"] = "semantic";
-                edge.properties = props.dump();
-                semanticEdges.push_back(std::move(edge));
-
-                ++kept;
-            }
+            appendEdgesForSource(source, *srcNodeId, topBySource[sourceIdx]);
         }
         recordPhaseTiming("semantic_edge_build", tEdgeBuild);
-
-        if (semanticEdges.empty()) {
-            spdlog::debug(
-                "EmbeddingService: streaming semantic neighbor graph produced no edges "
-                "(processed_docs={} candidate_docs={} similarity_pairs={} candidate_neighbors={} "
-                "missing_src_nodes={} missing_dst_nodes={} threshold_mode={} threshold_min={} "
-                "threshold_max={} topk={})",
-                sources.size(), candidateDocs, similarityPairCount, candidateNeighborCount,
-                missingSrcNodeCount, missingDstNodeCount,
-                explicitSemanticThreshold.has_value() ? "explicit" : "adaptive",
-                minEffectiveThreshold, maxEffectiveThreshold, semanticTopK);
-            return;
-        }
-
-        const auto tEdgeUpsert = std::chrono::steady_clock::now();
-        if (auto* coord = getWriteCoordinator_ ? getWriteCoordinator_() : nullptr) {
-            auto batch = std::make_unique<WriteBatch>();
-            batch->source = "EmbeddingService::semanticNeighborStream";
-            const auto enqueuedCount = semanticEdges.size();
-            batch->ops.emplace_back(AddEdgesOp{std::move(semanticEdges), /*unique=*/true});
-            coord->enqueue(std::move(batch));
-            recordPhaseTiming("semantic_edge_upsert", tEdgeUpsert);
-            semanticEdgesCreated_.fetch_add(enqueuedCount, std::memory_order_relaxed);
-            spdlog::debug(
-                "EmbeddingService: streaming semantic neighbor graph added {} edges "
-                "(processed_docs={} candidate_docs={} similarity_pairs={} candidate_neighbors={} "
-                "missing_src_nodes={} missing_dst_nodes={} threshold_mode={} threshold_min={} "
-                "threshold_max={} topk={})",
-                enqueuedCount, sources.size(), candidateDocs, similarityPairCount,
-                candidateNeighborCount, missingSrcNodeCount, missingDstNodeCount,
-                explicitSemanticThreshold.has_value() ? "explicit" : "adaptive",
-                minEffectiveThreshold, maxEffectiveThreshold, semanticTopK);
-            return;
-        }
-        recordPhaseTiming("semantic_edge_upsert", tEdgeUpsert);
-        semanticUpdateErrors_.fetch_add(1, std::memory_order_relaxed);
-        spdlog::warn("EmbeddingService: WriteCoordinator unavailable; dropping {} streaming "
-                     "semantic_neighbor edges",
-                     semanticEdges.size());
     }
 
-    std::vector<CorpusVector> corpus;
-    corpus.reserve(sourceAllCorpus ? 256u
-                                   : std::max<std::size_t>(sourceDocuments.size() * 4u, 16u));
-    std::unordered_set<std::string> corpusHashes;
-    corpusHashes.reserve(sourceAllCorpus ? 256u
-                                         : std::max<std::size_t>(sourceDocuments.size() * 8u, 32u));
-
-    const auto tCorpusStream = std::chrono::steady_clock::now();
-    auto streamResult = vdb->forEachDocumentLevelVector([&](yams::vector::VectorRecord&& record) {
-        if (record.document_hash.empty() || record.embedding.empty()) {
-            return true;
-        }
-        if (!corpusHashes.insert(record.document_hash).second) {
-            return true;
-        }
-        std::string filePath;
-        if (auto it = record.metadata.find("path"); it != record.metadata.end()) {
-            filePath = it->second;
-        }
-        const float inv = inverseNorm(record.embedding);
-        if (inv <= 0.0f) {
-            return true;
-        }
-        corpus.push_back(CorpusVector{std::move(record.document_hash), std::move(filePath),
-                                      std::move(record.embedding), inv});
-        return true;
-    });
-    recordPhaseTiming("semantic_source_load", tCorpusStream);
-    if (!streamResult) {
-        spdlog::warn(
-            "EmbeddingService: failed to stream document-level vectors for semantic graph: {}",
-            streamResult.error().message);
-    }
-
-    if (corpus.size() < 2) {
-        return;
-    }
-
-    struct SourceDocRef {
-        const std::string* hash;
-        const std::string* filePath;
-        const std::vector<float>* embedding;
-        float invNorm{0.0f};
-    };
-    std::vector<SourceDocRef> sources;
-    sources.reserve(sourceAllCorpus ? corpus.size() : requestedSourcePaths.size());
-    for (const auto& item : corpus) {
-        if (sourceAllCorpus) {
-            if (item.invNorm > 0.0f) {
-                sources.push_back(
-                    SourceDocRef{&item.hash, &item.filePath, &item.embedding, item.invNorm});
-            }
-            continue;
-        }
-        auto requested = requestedSourcePaths.find(item.hash);
-        if (requested == requestedSourcePaths.end()) {
-            continue;
-        }
-        const std::string* filePath =
-            requested->second.empty() ? &item.filePath : &requested->second;
-        if (item.invNorm > 0.0f) {
-            sources.push_back(SourceDocRef{&item.hash, filePath, &item.embedding, item.invNorm});
-        }
-    }
-    if (sources.empty()) {
-        spdlog::debug(
-            "EmbeddingService: semantic graph skipped; no source document embeddings found "
-            "in streamed corpus (requested={} corpus={})",
-            sourceAllCorpus ? corpus.size() : sourceDocuments.size(), corpus.size());
-        return;
-    }
-
-    std::unordered_map<std::string, std::optional<std::int64_t>> nodeIdCache;
-    nodeIdCache.reserve(corpus.size() + sources.size());
-    auto resolveDocNodeId = [&](const std::string& hash) -> std::optional<std::int64_t> {
-        const std::string key = "doc:" + hash;
-        auto cached = nodeIdCache.find(key);
-        if (cached != nodeIdCache.end()) {
-            return cached->second;
-        }
-        auto node = kgStore->getNodeByKey(key);
-        if (node && node.value().has_value()) {
-            nodeIdCache.emplace(key, node.value()->id);
-            return node.value()->id;
-        }
-        nodeIdCache.emplace(std::move(key), std::nullopt);
-        return std::nullopt;
-    };
-
-    struct NeighborScore {
-        const CorpusVector* doc{nullptr};
-        float similarity{0.0f};
-    };
-    auto isBetterNeighbor = [](const NeighborScore& left, const NeighborScore& right) {
-        if (left.similarity != right.similarity) {
-            return left.similarity > right.similarity;
-        }
-        return left.doc && right.doc ? left.doc->hash < right.doc->hash : left.doc != nullptr;
-    };
-    auto isWorseNeighbor = [&](const NeighborScore& left, const NeighborScore& right) {
-        return isBetterNeighbor(right, left);
-    };
-
-    std::size_t missingSrcNodeCount = 0;
-    std::size_t missingDstNodeCount = 0;
-    std::size_t similarityPairCount = 0;
-    std::size_t candidateNeighborCount = 0;
-    float minEffectiveThreshold = 1.0f;
-    float maxEffectiveThreshold = 0.0f;
-
-    std::vector<metadata::KGEdge> semanticEdges;
-    semanticEdges.reserve(sources.size() * semanticTopK);
-    const auto nowSecs = std::chrono::duration_cast<std::chrono::seconds>(
-                             std::chrono::system_clock::now().time_since_epoch())
-                             .count();
-
-    const auto tPairAndEdge = std::chrono::steady_clock::now();
-    for (const auto& source : sources) {
-        semanticDocsProcessed_.fetch_add(1, std::memory_order_relaxed);
-
-        auto srcNodeId = resolveDocNodeId(*source.hash);
-        if (!srcNodeId.has_value()) {
-            ++missingSrcNodeCount;
-            continue;
-        }
-
-        std::vector<NeighborScore> topNeighbors;
-        topNeighbors.reserve(semanticTopK);
-        for (const auto& neighbor : corpus) {
-            if (neighbor.hash.empty() || neighbor.hash == *source.hash) {
-                continue;
-            }
-            ++similarityPairCount;
-            const float similarity = cosineSimilarity(*source.embedding, source.invNorm,
-                                                      neighbor.embedding, neighbor.invNorm);
-            if (explicitSemanticThreshold.has_value()) {
-                if (similarity < *explicitSemanticThreshold) {
-                    continue;
-                }
-            } else if (similarity <= 0.0f) {
-                continue;
-            }
-            ++candidateNeighborCount;
-
-            NeighborScore candidate{&neighbor, similarity};
-            if (topNeighbors.size() < semanticTopK) {
-                topNeighbors.push_back(candidate);
-                continue;
-            }
-            auto worst = std::min_element(
-                topNeighbors.begin(), topNeighbors.end(),
-                [&](const auto& a, const auto& b) { return isWorseNeighbor(a, b); });
-            if (worst != topNeighbors.end() && isBetterNeighbor(candidate, *worst)) {
-                *worst = candidate;
-            }
-        }
-
-        if (topNeighbors.empty()) {
-            continue;
-        }
-
-        std::sort(topNeighbors.begin(), topNeighbors.end(), isBetterNeighbor);
-        const float effectiveThreshold =
-            explicitSemanticThreshold.value_or(topNeighbors.back().similarity);
-        minEffectiveThreshold = std::min(minEffectiveThreshold, effectiveThreshold);
-        maxEffectiveThreshold = std::max(maxEffectiveThreshold, effectiveThreshold);
-
-        size_t kept = 0;
-        for (const auto& [neighbor, similarity] : topNeighbors) {
-            if (kept >= semanticTopK || neighbor == nullptr) {
-                break;
-            }
-            if (similarity < effectiveThreshold) {
-                break;
-            }
-
-            auto dstNodeId = resolveDocNodeId(neighbor->hash);
-            if (!dstNodeId.has_value()) {
-                ++missingDstNodeCount;
-                continue;
-            }
-
-            if (linkedSources && kept == 0) {
-                linkedSources->push_back(*source.hash);
-            }
-            metadata::KGEdge edge;
-            edge.srcNodeId = *srcNodeId;
-            edge.dstNodeId = *dstNodeId;
-            edge.relation = "semantic_neighbor";
-            edge.weight = std::clamp(similarity, effectiveThreshold, 1.0f);
-            edge.createdTime = nowSecs;
-
-            nlohmann::json props;
-            props["source"] = "embedding_service";
-            props["source_file"] = *source.filePath;
-            props["document_hash"] = *source.hash;
-            props["neighbor_hash"] = neighbor->hash;
-            props["model"] = modelName;
-            props["similarity"] = similarity;
-            props["rank"] = kept + 1;
-            props["layer"] = "semantic";
-            edge.properties = props.dump();
-            semanticEdges.push_back(std::move(edge));
-
-            ++kept;
-        }
-    }
-    recordPhaseTiming("semantic_pair_scoring", tPairAndEdge);
-    recordPhaseTiming("semantic_edge_build", tPairAndEdge);
-
+    const char* batchSource = sourceAllCorpus ? "EmbeddingService::semanticNeighborCorpus"
+                                              : "EmbeddingService::semanticNeighborStream";
+    const char* label = sourceAllCorpus ? "" : "streaming ";
+    const char* thresholdMode = explicitSemanticThreshold.has_value() ? "explicit" : "adaptive";
     if (semanticEdges.empty()) {
-        spdlog::debug(
-            "EmbeddingService: semantic neighbor graph produced no edges (processed_docs={} "
-            "candidate_docs={} similarity_pairs={} candidate_neighbors={} missing_src_nodes={} "
-            "missing_dst_nodes={} threshold_mode={} threshold_min={} threshold_max={} topk={})",
-            sources.size(), corpus.size(), similarityPairCount, candidateNeighborCount,
-            missingSrcNodeCount, missingDstNodeCount,
-            explicitSemanticThreshold.has_value() ? "explicit" : "adaptive", minEffectiveThreshold,
-            maxEffectiveThreshold, semanticTopK);
+        spdlog::debug("EmbeddingService: {}semantic neighbor graph produced no edges "
+                      "(processed_docs={} candidate_docs={} similarity_pairs={} "
+                      "candidate_neighbors={} missing_src_nodes={} missing_dst_nodes={} "
+                      "threshold_mode={} threshold_min={} threshold_max={} topk={})",
+                      label, sources.size(), candidateDocs, similarityPairCount,
+                      candidateNeighborCount, missingSrcNodeCount, missingDstNodeCount,
+                      thresholdMode, minEffectiveThreshold, maxEffectiveThreshold, semanticTopK);
         return;
     }
 
     const auto tEdgeUpsert = std::chrono::steady_clock::now();
     if (auto* coord = getWriteCoordinator_ ? getWriteCoordinator_() : nullptr) {
         auto batch = std::make_unique<WriteBatch>();
-        batch->source = "EmbeddingService::semanticNeighborCorpus";
+        batch->source = batchSource;
         const auto enqueuedCount = semanticEdges.size();
         batch->ops.emplace_back(AddEdgesOp{std::move(semanticEdges), /*unique=*/true});
         coord->enqueue(std::move(batch));
         recordPhaseTiming("semantic_edge_upsert", tEdgeUpsert);
         semanticEdgesCreated_.fetch_add(enqueuedCount, std::memory_order_relaxed);
-        spdlog::debug(
-            "EmbeddingService: semantic neighbor graph added {} edges (processed_docs={} "
-            "candidate_docs={} similarity_pairs={} candidate_neighbors={} missing_src_nodes={} "
-            "missing_dst_nodes={} threshold_mode={} threshold_min={} threshold_max={} topk={})",
-            enqueuedCount, sources.size(), corpus.size(), similarityPairCount,
-            candidateNeighborCount, missingSrcNodeCount, missingDstNodeCount,
-            explicitSemanticThreshold.has_value() ? "explicit" : "adaptive", minEffectiveThreshold,
-            maxEffectiveThreshold, semanticTopK);
+        spdlog::debug("EmbeddingService: {}semantic neighbor graph added {} edges "
+                      "(processed_docs={} candidate_docs={} similarity_pairs={} "
+                      "candidate_neighbors={} missing_src_nodes={} missing_dst_nodes={} "
+                      "threshold_mode={} threshold_min={} threshold_max={} topk={})",
+                      label, enqueuedCount, sources.size(), candidateDocs, similarityPairCount,
+                      candidateNeighborCount, missingSrcNodeCount, missingDstNodeCount,
+                      thresholdMode, minEffectiveThreshold, maxEffectiveThreshold, semanticTopK);
         return;
     }
     recordPhaseTiming("semantic_edge_upsert", tEdgeUpsert);
     semanticUpdateErrors_.fetch_add(1, std::memory_order_relaxed);
-    spdlog::warn("EmbeddingService: WriteCoordinator unavailable; dropping {} corpus "
-                 "semantic_neighbor edges",
-                 semanticEdges.size());
+    spdlog::warn("EmbeddingService: WriteCoordinator unavailable; dropping {} "
+                 "{}semantic_neighbor edges",
+                 semanticEdges.size(), label);
 }
 
 Result<std::size_t>
@@ -1252,18 +1094,8 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
 
     spdlog::info("[EmbeddingService] Parallel poller started");
 
-    const bool poolDebug = []() {
-        if (const auto value = yams::config::getenv_optional("YAMS_EMBED_DEBUG_POOL")) {
-            return *value == "1" || *value == "true" || *value == "yes";
-        }
-        return false;
-    }();
-    const bool allowRamp = []() {
-        if (const auto value = yams::config::getenv_optional("YAMS_EMBED_ALLOW_RAMP")) {
-            return *value == "1" || *value == "true" || *value == "yes";
-        }
-        return false;
-    }();
+    const bool poolDebug = readEnvBool("YAMS_EMBED_DEBUG_POOL");
+    const bool allowRamp = readEnvBool("YAMS_EMBED_ALLOW_RAMP");
 
     const auto& gpuInfo = resource::detectGpu();
     const bool coremlUnifiedHardware =
@@ -1300,7 +1132,7 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
         bool didWork = false;
         InternalEventBus::EmbedJob job;
 
-        auto channel = std::atomic_load_explicit(&embedChannel_, std::memory_order_acquire);
+        auto channel = embedChannel_.load(std::memory_order_acquire);
         const std::size_t channelBacklog = channel ? channel->size_approx() : 0;
         bool hasWorkToInspect = !this->pendingJobs_.empty() || channelBacklog > 0;
         if (!hasWorkToInspect) {
@@ -1350,10 +1182,9 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
             }
             const bool applyCoremlUnifiedCap = coremlUnifiedHardware && !usesSimeonPreferredModel();
             if (applyCoremlUnifiedCap) {
-                const auto lastInferMs =
-                    inferSubBatchLastDurationMs_.load(std::memory_order_relaxed);
-                const auto oldestInferMs = inferOldestActiveMs();
-                const auto warnCount = inferSubBatchWarnCount_.load(std::memory_order_relaxed);
+                const auto lastInferMs = inferTracker_.lastDurationMs();
+                const auto oldestInferMs = inferTracker_.oldestActiveMs();
+                const auto warnCount = inferTracker_.warnCount();
 
                 // Downshift aggressively on signs of pressure/stalls.
                 if (warnCount > lastWarnCountObserved || oldestInferMs > 20000 ||
@@ -1508,10 +1339,14 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
                                     std::string jobModel;
                                     std::chrono::steady_clock::time_point started;
                                     ~ScopeGuard() {
-                                        auto previous =
-                                            self->inFlight_.fetch_sub(1, std::memory_order_acq_rel);
-                                        std::size_t remaining = (previous > 0) ? (previous - 1) : 0;
-                                        self->lifecycleCv_.notify_all();
+                                        std::size_t remaining = 0;
+                                        {
+                                            std::lock_guard<std::mutex> lock(self->lifecycleMutex_);
+                                            auto previous = self->inFlight_.fetch_sub(
+                                                1, std::memory_order_acq_rel);
+                                            remaining = (previous > 0) ? (previous - 1) : 0;
+                                            self->lifecycleCv_.notify_all();
+                                        }
                                         TuningManager::notifyWakeup();
                                         if (poolDebug) {
                                             const auto durMs =
@@ -1530,8 +1365,7 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
                                     co_await processEmbedJob(std::move(job));
                                 } catch (const std::exception& e) {
                                     spdlog::error(
-                                        "[EmbeddingService] Uncaught exception in embed job: "
-                                        "{}",
+                                        "[EmbeddingService] Uncaught exception in embed job: {}",
                                         e.what());
                                 } catch (...) {
                                     spdlog::error(
@@ -1540,15 +1374,21 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
                             },
                             boost::asio::detached);
                     } catch (const std::exception& e) {
-                        inFlight_.fetch_sub(1, std::memory_order_acq_rel);
                         failed_.fetch_add(dispatch.batchSize, std::memory_order_relaxed);
-                        lifecycleCv_.notify_all();
+                        {
+                            std::lock_guard<std::mutex> lock(lifecycleMutex_);
+                            inFlight_.fetch_sub(1, std::memory_order_acq_rel);
+                            lifecycleCv_.notify_all();
+                        }
                         spdlog::error("[EmbeddingService] Failed to post embed job to executor: {}",
                                       e.what());
                     } catch (...) {
-                        inFlight_.fetch_sub(1, std::memory_order_acq_rel);
                         failed_.fetch_add(dispatch.batchSize, std::memory_order_relaxed);
-                        lifecycleCv_.notify_all();
+                        {
+                            std::lock_guard<std::mutex> lock(lifecycleMutex_);
+                            inFlight_.fetch_sub(1, std::memory_order_acq_rel);
+                            lifecycleCv_.notify_all();
+                        }
                         spdlog::error("[EmbeddingService] Failed to post embed job to executor");
                     }
                 };
@@ -1714,29 +1554,9 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
 
 boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus::EmbedJob job) {
     YAMS_ZONE_SYNC_N(processEmbedJobZone, "Embedding::processEmbedJob");
-    static const bool timingEnabled = []() {
-        if (const auto value = yams::config::getenv_optional("YAMS_EMBED_DEBUG_TIMINGS")) {
-            return *value == "1" || *value == "true" || *value == "yes";
-        }
-        return false;
-    }();
-    static const bool poolDebug = []() {
-        if (const auto value = yams::config::getenv_optional("YAMS_EMBED_DEBUG_POOL")) {
-            return *value == "1" || *value == "true" || *value == "yes";
-        }
-        return false;
-    }();
-    static const uint64_t warnMs = []() {
-        uint64_t parsed = 5000;
-        if (const auto value = yams::config::getenv_optional("YAMS_EMBED_TIMING_WARN_MS")) {
-            try {
-                parsed = static_cast<uint64_t>(std::stoull(*value));
-            } catch (const std::exception& e) {
-                spdlog::debug("Ignoring invalid YAMS_EMBED_TIMING_WARN_MS: {}", e.what());
-            }
-        }
-        return parsed;
-    }();
+    static const bool timingEnabled = readEnvBool("YAMS_EMBED_DEBUG_TIMINGS");
+    static const bool poolDebug = readEnvBool("YAMS_EMBED_DEBUG_POOL");
+    static const uint64_t warnMs = readEnvUint64("YAMS_EMBED_TIMING_WARN_MS", 5000);
 
     const auto jobTag = [&]() -> std::string {
         if (!job.hashes.empty()) {
@@ -1789,12 +1609,21 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         };
     bool insideDocumentBoundary = false;
     bool documentBoundaryFailed = false;
+    std::string documentBoundaryFailureDetail;
     auto finishMonitor = [&](std::string phase, std::string detail) {
+        if (phase == "failed") {
+            documentBoundaryFailed = true;
+            if (documentBoundaryFailureDetail.empty() && !detail.empty()) {
+                documentBoundaryFailureDetail = detail;
+            }
+        }
         if (insideDocumentBoundary) {
-            documentBoundaryFailed |= phase == "failed";
             return;
         }
         withMonitor([&](InternalEventBus::EmbedJobMonitor& mon) {
+            if (mon.done) {
+                return;
+            }
             mon.phase = std::move(phase);
             mon.detail = std::move(detail);
             mon.processedDocs = mon.succeededDocs + mon.failedDocs + mon.skippedDocs;
@@ -2039,13 +1868,6 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
     // Phase 1: Gather all document content and metadata
     // ============================================================
     const auto tGather = std::chrono::steady_clock::now();
-    struct DocData {
-        std::string hash;
-        std::string text;
-        std::string fileName;
-        std::string filePath;
-        std::string mimeType;
-    };
     const auto chunkPolicy = ConfigResolver::resolveEmbeddingChunkingPolicy();
     const auto selectionCfg = ConfigResolver::resolveEmbeddingSelectionPolicy();
     const auto preparationRecipe = embed::embeddingPreparationRecipe(chunkPolicy, selectionCfg);
@@ -2168,7 +1990,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
     // remain job-scoped; this is not a recursive singleton job.
     auto processDocuments = [&](std::size_t first,
                                 std::size_t last) -> boost::asio::awaitable<void> {
-        std::vector<DocData> docsToEmbed;
+        std::vector<embed::EmbedJobDocument> docsToEmbed;
         docsToEmbed.reserve(job.hashes.size());
         std::vector<std::pair<std::string, std::string>> semanticSourceDocuments;
         semanticSourceDocuments.reserve(job.hashes.size());
@@ -2176,8 +1998,6 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         // Phase 2: optional prepared payload from post-ingest.
         std::vector<InternalEventBus::EmbedPreparedDoc*> preparedDocPtr;
         preparedDocPtr.reserve(job.hashes.size());
-        std::vector<bool> docHasPreparedChunks;
-        docHasPreparedChunks.reserve(job.hashes.size());
 
         std::vector<std::string> skippedGatherHashes;
         skippedGatherHashes.reserve(job.hashes.size());
@@ -2220,7 +2040,6 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                 docsToEmbed.push_back({hash, usePrepared ? std::string{} : text, docInfo.fileName,
                                        docInfo.filePath, docInfo.mimeType});
                 preparedDocPtr.push_back(usePrepared ? prepared : nullptr);
-                docHasPreparedChunks.push_back(usePrepared);
             } catch (const std::exception& e) {
                 spdlog::error("EmbeddingService: exception gathering {}: {}", hash, e.what());
                 failedGather++;
@@ -2266,35 +2085,32 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
             co_return;
         }
 
-        if (isJobCanceled()) {
-            std::vector<std::string> pendingHashes;
-            pendingHashes.reserve(docsToEmbed.size());
+        auto abortDocs = [&](bool cancelled, const char* stageName, const char* pendingSource,
+                             const char* failedSource) {
+            std::vector<std::string> hashesToUpdate;
+            hashesToUpdate.reserve(docsToEmbed.size());
             for (const auto& doc : docsToEmbed) {
-                pendingHashes.push_back(doc.hash);
+                hashesToUpdate.push_back(doc.hash);
             }
-            enqueueAttemptRepairStatusUpdate(std::move(pendingHashes),
-                                             metadata::RepairStatus::Pending,
-                                             "EmbeddingService::chunkPending");
-            finishMonitor("cancelled", "embedding job canceled before chunking");
-            co_return;
-        }
-
-        if (stop_.load(std::memory_order_acquire)) {
-            spdlog::info(
-                "EmbeddingService: aborting job={} before chunking (docs={}) due to shutdown",
-                jobTag, docsToEmbed.size());
+            spdlog::info("EmbeddingService: aborting job={} {} (docs={}) due to {}", jobTag,
+                         stageName, docsToEmbed.size(), cancelled ? "cancel" : "shutdown");
+            if (cancelled) {
+                enqueueAttemptRepairStatusUpdate(std::move(hashesToUpdate),
+                                                 metadata::RepairStatus::Pending, pendingSource);
+                finishMonitor("cancelled", std::string("embedding job canceled ") + stageName);
+                return;
+            }
             countedFailureDocs += docsToEmbed.size();
             failed_.fetch_add(docsToEmbed.size(), std::memory_order_relaxed);
             InternalEventBus::instance().incEmbedDropped(docsToEmbed.size());
-            std::vector<std::string> failedHashes;
-            failedHashes.reserve(docsToEmbed.size());
-            for (const auto& doc : docsToEmbed) {
-                failedHashes.push_back(doc.hash);
-            }
-            enqueueAttemptRepairStatusUpdate(std::move(failedHashes),
-                                             metadata::RepairStatus::Failed,
-                                             "EmbeddingService::chunkFailed");
-            finishMonitor("failed", "embedding service shutting down before chunking");
+            enqueueAttemptRepairStatusUpdate(std::move(hashesToUpdate),
+                                             metadata::RepairStatus::Failed, failedSource);
+            finishMonitor("failed", std::string("embedding service shutting down ") + stageName);
+        };
+
+        if (isJobCanceled() || stop_.load(std::memory_order_acquire)) {
+            abortDocs(isJobCanceled(), "before chunking", "EmbeddingService::chunkPending",
+                      "EmbeddingService::chunkFailed");
             co_return;
         }
 
@@ -2310,425 +2126,74 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         // ============================================================
         updateMonitor("chunking", "chunking gathered documents");
         const auto tChunk = std::chrono::steady_clock::now();
-        struct ChunkInfo {
-            size_t docIdx;       // Index into docsToEmbed
-            std::string chunkId; // Unique chunk ID
-            std::string content; // Chunk text
-            size_t startOffset;
-            size_t endOffset;
-            bool prepared;
-        };
-        std::vector<ChunkInfo> allChunks;
-        std::vector<std::string> docPreviews;
-        docPreviews.resize(docsToEmbed.size());
 
-        auto strategy = chunkPolicy.strategy;
-        const auto& ccfg = chunkPolicy.config;
-        const bool chunkCfgOverridden = chunkPolicy.overridden;
-
-        if (timingEnabled && chunkCfgOverridden) {
+        if (timingEnabled && chunkPolicy.overridden) {
+            const auto& ccfg = chunkPolicy.config;
             spdlog::info("[EmbeddingService] job={} chunk_cfg strategy={} target={} min={} max={} "
                          "overlap_size={} "
                          "overlap_pct={:.3f} preserve_sentences={} use_tokens={}",
-                         jobTag, static_cast<int>(strategy), ccfg.target_chunk_size,
+                         jobTag, static_cast<int>(chunkPolicy.strategy), ccfg.target_chunk_size,
                          ccfg.min_chunk_size, ccfg.max_chunk_size, ccfg.overlap_size,
                          ccfg.overlap_percentage, ccfg.preserve_sentences,
                          ccfg.use_token_count ? 1 : 0);
         }
-        uint64_t totalDocChars = 0;
-        uint64_t totalChunkChars = 0;
 
-        // Pre-fill previews + chunks from prepared payload when available.
-        for (size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
-            const auto* pd = preparedDocPtr[docIdx];
-            if (!pd) {
-                continue;
-            }
-            if (!pd->chunks.empty()) {
-                const auto& first = pd->chunks.front().content;
-                docPreviews[docIdx] = first.size() <= 1000 ? first : first.substr(0, 1000);
-            } else {
-                docPreviews[docIdx].clear();
-            }
+        auto plan = embed::planEmbedJobChunks(docsToEmbed, preparedDocPtr, chunkPolicy,
+                                              selectionCfg, [&]() -> embed::ChunkPlanAbortReason {
+                                                  if (isJobCanceled()) {
+                                                      return embed::ChunkPlanAbortReason::Cancelled;
+                                                  }
+                                                  if (stop_.load(std::memory_order_acquire)) {
+                                                      return embed::ChunkPlanAbortReason::Shutdown;
+                                                  }
+                                                  return embed::ChunkPlanAbortReason::None;
+                                              });
 
-            for (auto& c : pd->chunks) {
-                totalChunkChars += static_cast<uint64_t>(c.content.size());
-                allChunks.push_back({docIdx, std::move(c.chunkId), std::move(c.content),
-                                     c.startOffset, c.endOffset, true});
-            }
-        }
-
-        // Chunk any remaining docs the legacy way.
-        const bool needChunker = std::any_of(docHasPreparedChunks.begin(),
-                                             docHasPreparedChunks.end(), [](bool v) { return !v; });
-        auto markChunkingAborted = [&](bool cancelled) {
-            std::vector<std::string> hashesToUpdate;
-            hashesToUpdate.reserve(docsToEmbed.size());
-            for (const auto& doc : docsToEmbed) {
-                hashesToUpdate.push_back(doc.hash);
-            }
-
-            if (cancelled) {
-                spdlog::info(
-                    "EmbeddingService: aborting job={} during chunking (docs={}) due to cancel",
-                    jobTag, docsToEmbed.size());
-                enqueueAttemptRepairStatusUpdate(std::move(hashesToUpdate),
-                                                 metadata::RepairStatus::Pending,
-                                                 "EmbeddingService::chunkAbortPending");
-                finishMonitor("cancelled", "embedding job canceled during chunking");
-                return;
-            }
-
-            spdlog::info(
-                "EmbeddingService: aborting job={} during chunking (docs={}) due to shutdown",
-                jobTag, docsToEmbed.size());
-            countedFailureDocs += docsToEmbed.size();
-            failed_.fetch_add(docsToEmbed.size(), std::memory_order_relaxed);
-            InternalEventBus::instance().incEmbedDropped(docsToEmbed.size());
-            enqueueAttemptRepairStatusUpdate(std::move(hashesToUpdate),
-                                             metadata::RepairStatus::Failed,
-                                             "EmbeddingService::chunkAbortFailed");
-            finishMonitor("failed", "embedding service shutting down during chunking");
-        };
-
-        struct ChunkBuildResult {
-            uint64_t docChars{0};
-            uint64_t chunkChars{0};
-            std::string preview;
-            std::vector<ChunkInfo> chunks;
-            std::exception_ptr error;
-        };
-
-        std::vector<ChunkBuildResult> chunkResults(docsToEmbed.size());
-        bool abortedDuringChunking = false;
-
-        auto buildChunksForDoc = [&](std::size_t docIdx) {
-            if (preparedDocPtr[docIdx]) {
-                return;
-            }
-            if (isJobCanceled()) {
-                abortedDuringChunking = true;
-                return;
-            }
-            if (stop_.load(std::memory_order_acquire)) {
-                abortedDuringChunking = true;
-                return;
-            }
-
-            auto& result = chunkResults[docIdx];
-            const auto& doc = docsToEmbed[docIdx];
-            result.docChars = static_cast<uint64_t>(doc.text.size());
-            result.preview = doc.text.size() <= 1000 ? doc.text : doc.text.substr(0, 1000);
-
-            if (!needChunker) {
-                return;
-            }
-
-            auto localChunker = yams::vector::createChunker(strategy, ccfg, nullptr);
-            if (!localChunker) {
-                return;
-            }
-
-            auto chunks = localChunker->chunkDocument(doc.text, doc.hash);
-            if (chunks.empty()) {
-                result.chunks.push_back({docIdx, yams::vector::utils::generateChunkId(doc.hash, 0),
-                                         doc.text, 0, doc.text.size(), false});
-                result.chunkChars += static_cast<uint64_t>(doc.text.size());
-                return;
-            }
-
-            result.chunks.reserve(chunks.size());
-            for (std::size_t i = 0; i < chunks.size(); ++i) {
-                auto& c = chunks[i];
-                std::string chunkId;
-                if (c.chunk_id.empty()) {
-                    chunkId = yams::vector::utils::generateChunkId(doc.hash, i);
-                } else {
-                    chunkId = std::move(c.chunk_id);
-                }
-                result.chunkChars += static_cast<uint64_t>(c.content.size());
-                result.chunks.push_back({docIdx, std::move(chunkId), std::move(c.content),
-                                         c.start_offset, c.end_offset, false});
-            }
-        };
-
-        for (std::size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
-            try {
-                buildChunksForDoc(docIdx);
-            } catch (...) {
-                chunkResults[docIdx].error = std::current_exception();
-            }
-        }
-
-        for (std::size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
-            if (chunkResults[docIdx].error) {
-                std::rethrow_exception(chunkResults[docIdx].error);
-            }
-        }
-        if (abortedDuringChunking) {
-            markChunkingAborted(isJobCanceled());
+        if (plan.aborted) {
+            abortDocs(plan.cancelled || isJobCanceled(), "during chunking",
+                      "EmbeddingService::chunkAbortPending", "EmbeddingService::chunkAbortFailed");
             co_return;
         }
 
-        for (std::size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
-            if (preparedDocPtr[docIdx]) {
-                continue;
+        if (!documentAtATime) {
+            preparedDocPtr.clear();
+            for (auto& candidate : candidates) {
+                candidate.prepared = nullptr;
             }
-            auto& result = chunkResults[docIdx];
-            totalDocChars += result.docChars;
-            docPreviews[docIdx] = std::move(result.preview);
-            totalChunkChars += result.chunkChars;
-            allChunks.insert(allChunks.end(), std::make_move_iterator(result.chunks.begin()),
-                             std::make_move_iterator(result.chunks.end()));
-            std::string{}.swap(docsToEmbed[docIdx].text);
+            std::vector<InternalEventBus::EmbedPreparedDoc>{}.swap(job.preparedDocs);
         }
 
+        auto& allChunks = plan.allChunks;
         spdlog::debug("EmbeddingService: chunked {} documents into {} chunks", docsToEmbed.size(),
-                      allChunks.size());
-        // Host-side retained bytes for this job. Prepared payload already moved into allChunks;
-        // provider workspace is not observable here and is deliberately not estimated as if it
-        // were.
+                      plan.preSelectionChunkCount);
+        // Host-side retained bytes for this job. Prepared payload has been moved into
+        // allChunks and released; provider workspace is not observable here and is deliberately
+        // not estimated as if it were.
         spdlog::debug("EmbeddingService: job={} retained host_bytes={} prepared_bytes={}", jobTag,
                       embed::chunkPayloadBytes(allChunks),
                       embed::preparedPayloadBytes(job.preparedDocs));
         updateMonitorCounts([&](InternalEventBus::EmbedJobMonitor& mon) {
             if (documentAtATime) {
-                mon.totalChunks += allChunks.size();
+                mon.totalChunks += plan.preSelectionChunkCount;
             } else {
-                mon.totalChunks = allChunks.size();
+                mon.totalChunks = plan.preSelectionChunkCount;
             }
             mon.processedDocs = approxProcessedDocs(mon);
             mon.detail = "chunked docs=" + std::to_string(docsToEmbed.size()) +
-                         " chunks=" + std::to_string(allChunks.size());
+                         " chunks=" + std::to_string(plan.preSelectionChunkCount);
         });
 
         if (selectionCfg.mode != ConfigResolver::EmbeddingSelectionPolicy::Mode::Full &&
-            !allChunks.empty()) {
-            auto looksLikeHeading = [](const std::string& text) {
-                if (text.empty()) {
-                    return false;
-                }
-                std::size_t lineEnd = text.find('\n');
-                if (lineEnd == std::string::npos) {
-                    lineEnd = text.size();
-                }
-                std::string firstLine = text.substr(0, lineEnd);
-                firstLine.erase(firstLine.begin(),
-                                std::find_if(firstLine.begin(), firstLine.end(),
-                                             [](unsigned char ch) { return !std::isspace(ch); }));
-                firstLine.erase(std::find_if(firstLine.rbegin(), firstLine.rend(),
-                                             [](unsigned char ch) { return !std::isspace(ch); })
-                                    .base(),
-                                firstLine.end());
-                if (firstLine.empty()) {
-                    return false;
-                }
-                if (firstLine.rfind("#", 0) == 0 || firstLine.rfind("##", 0) == 0) {
-                    return true;
-                }
-                if (firstLine.size() <= 120 && firstLine.back() == ':') {
-                    return true;
-                }
-                int alpha = 0;
-                int upper = 0;
-                for (unsigned char ch : firstLine) {
-                    if (std::isalpha(ch)) {
-                        ++alpha;
-                        if (std::isupper(ch)) {
-                            ++upper;
-                        }
-                    }
-                }
-                return alpha >= 6 && upper >= (alpha * 8) / 10;
-            };
-
-            std::vector<std::vector<std::size_t>> perDocChunkIdx(docsToEmbed.size());
-            for (std::size_t idx = 0; idx < allChunks.size(); ++idx) {
-                auto docIdx = allChunks[idx].docIdx;
-                if (docIdx >= perDocChunkIdx.size()) {
-                    continue;
-                }
-                if (docHasPreparedChunks[docIdx]) {
-                    continue;
-                }
-                perDocChunkIdx[docIdx].push_back(idx);
-            }
-
-            std::vector<ChunkInfo> selectedChunks;
-            selectedChunks.reserve(allChunks.size());
-            std::size_t droppedChunks = 0;
-            std::size_t totalSelectedChars = 0;
-
-            // Keep prepared chunks untouched.
-            for (const auto& c : allChunks) {
-                if (c.prepared) {
-                    totalSelectedChars += c.content.size();
-                    selectedChunks.push_back(c);
-                }
-            }
-
-            struct SelectionResult {
-                std::vector<ChunkInfo> chunks;
-                std::size_t droppedChunks{0};
-                std::size_t selectedChars{0};
-                std::exception_ptr error;
-            };
-
-            std::vector<SelectionResult> selectionResults(perDocChunkIdx.size());
-            auto selectChunksForDoc = [&](std::size_t docIdx) {
-                const auto& chunkIndexes = perDocChunkIdx[docIdx];
-                if (chunkIndexes.empty()) {
-                    return;
-                }
-
-                auto& out = selectionResults[docIdx];
-                std::size_t effectiveMaxChunks = selectionCfg.maxChunksPerDoc;
-                std::size_t effectiveMaxChars = selectionCfg.maxCharsPerDoc;
-                if (selectionCfg.mode == ConfigResolver::EmbeddingSelectionPolicy::Mode::Adaptive) {
-                    const std::size_t localChunkCount = chunkIndexes.size();
-                    if (effectiveMaxChunks > 0) {
-                        effectiveMaxChunks = std::min<std::size_t>(
-                            std::max<std::size_t>(effectiveMaxChunks, 4u),
-                            std::max<std::size_t>(effectiveMaxChunks,
-                                                  4u + (localChunkCount / 12u)));
-                    }
-                    if (effectiveMaxChars > 0) {
-                        effectiveMaxChars = std::max<std::size_t>(effectiveMaxChars,
-                                                                  16000u + localChunkCount * 256u);
-                    }
-                }
-
-                if (selectionCfg.strategy ==
-                    ConfigResolver::EmbeddingSelectionPolicy::Strategy::IntroHeadings) {
-                    std::size_t selectedCount = 0;
-                    std::size_t selectedChars = 0;
-                    bool pickedAny = false;
-
-                    for (std::size_t rank = 0; rank < chunkIndexes.size(); ++rank) {
-                        if (effectiveMaxChunks > 0 && selectedCount >= effectiveMaxChunks) {
-                            break;
-                        }
-                        const auto idx = chunkIndexes[rank];
-                        const auto& chunk = allChunks[idx];
-                        if (rank != 0 && !looksLikeHeading(chunk.content)) {
-                            continue;
-                        }
-                        const auto chunkSize = chunk.content.size();
-                        if (effectiveMaxChars > 0 && selectedChars > 0 &&
-                            (selectedChars + chunkSize) > effectiveMaxChars) {
-                            continue;
-                        }
-                        out.chunks.push_back(std::move(allChunks[idx]));
-                        pickedAny = true;
-                        selectedCount += 1;
-                        selectedChars += chunkSize;
-                    }
-
-                    if (!pickedAny) {
-                        const auto fallbackIdx = chunkIndexes.front();
-                        selectedChars += allChunks[fallbackIdx].content.size();
-                        out.chunks.push_back(std::move(allChunks[fallbackIdx]));
-                        selectedCount = 1;
-                    }
-                    out.selectedChars = selectedChars;
-                    out.droppedChunks = chunkIndexes.size() - selectedCount;
-                    return;
-                }
-
-                struct ScoredChunk {
-                    double score;
-                    std::size_t idx;
-                };
-                std::vector<ScoredChunk> scored;
-                scored.reserve(chunkIndexes.size());
-
-                for (std::size_t rank = 0; rank < chunkIndexes.size(); ++rank) {
-                    const auto idx = chunkIndexes[rank];
-                    const auto& chunk = allChunks[idx];
-                    const auto chunkSize = chunk.content.size();
-                    double score = 1.0 / (1.0 + static_cast<double>(rank));
-                    if (rank == 0) {
-                        score += selectionCfg.introBoost;
-                    }
-                    if (looksLikeHeading(chunk.content)) {
-                        score += selectionCfg.headingBoost;
-                    }
-                    if (chunkSize >= 200 && chunkSize <= 1600) {
-                        score += 0.25;
-                    } else if (chunkSize < 80) {
-                        score -= 0.15;
-                    }
-                    scored.push_back(ScoredChunk{score, idx});
-                }
-
-                std::stable_sort(
-                    scored.begin(), scored.end(),
-                    [](const ScoredChunk& a, const ScoredChunk& b) { return a.score > b.score; });
-
-                std::size_t selectedCount = 0;
-                std::size_t selectedChars = 0;
-                for (const auto& item : scored) {
-                    if (effectiveMaxChunks > 0 && selectedCount >= effectiveMaxChunks) {
-                        break;
-                    }
-                    const auto chunkSize = allChunks[item.idx].content.size();
-                    if (effectiveMaxChars > 0 && selectedChars > 0 &&
-                        (selectedChars + chunkSize) > effectiveMaxChars) {
-                        continue;
-                    }
-                    out.chunks.push_back(std::move(allChunks[item.idx]));
-                    selectedCount += 1;
-                    selectedChars += chunkSize;
-                }
-
-                if (selectedCount == 0) {
-                    const auto fallbackIdx = chunkIndexes.front();
-                    selectedChars += allChunks[fallbackIdx].content.size();
-                    out.chunks.push_back(std::move(allChunks[fallbackIdx]));
-                    selectedCount = 1;
-                }
-
-                out.selectedChars = selectedChars;
-                out.droppedChunks = chunkIndexes.size() - selectedCount;
-            };
-
-            for (std::size_t docIdx = 0; docIdx < perDocChunkIdx.size(); ++docIdx) {
-                try {
-                    selectChunksForDoc(docIdx);
-                } catch (...) {
-                    selectionResults[docIdx].error = std::current_exception();
-                }
-            }
-
-            for (const auto& result : selectionResults) {
-                if (result.error) {
-                    std::rethrow_exception(result.error);
-                }
-            }
-
-            for (auto& result : selectionResults) {
-                droppedChunks += result.droppedChunks;
-                totalSelectedChars += result.selectedChars;
-                selectedChunks.insert(selectedChunks.end(),
-                                      std::make_move_iterator(result.chunks.begin()),
-                                      std::make_move_iterator(result.chunks.end()));
-            }
-
-            if (!selectedChunks.empty()) {
-                allChunks = std::move(selectedChunks);
-                totalChunkChars = totalSelectedChars;
-                if (timingEnabled || poolDebug) {
-                    spdlog::info("[EmbeddingService] chunk_selection mode={} selected_chunks={} "
-                                 "dropped_chunks={} "
-                                 "max_chunks_per_doc={} max_chars_per_doc={} selected_chars={}",
-                                 selectionCfg.mode ==
-                                         ConfigResolver::EmbeddingSelectionPolicy::Mode::Budgeted
-                                     ? "budgeted"
-                                     : "adaptive",
-                                 allChunks.size(), droppedChunks, selectionCfg.maxChunksPerDoc,
-                                 selectionCfg.maxCharsPerDoc, totalChunkChars);
-                }
-            }
+            !allChunks.empty() && (timingEnabled || poolDebug)) {
+            spdlog::info("[EmbeddingService] chunk_selection mode={} selected_chunks={} "
+                         "dropped_chunks={} "
+                         "max_chunks_per_doc={} max_chars_per_doc={} selected_chars={}",
+                         selectionCfg.mode ==
+                                 ConfigResolver::EmbeddingSelectionPolicy::Mode::Budgeted
+                             ? "budgeted"
+                             : "adaptive",
+                         allChunks.size(), plan.droppedChunks, selectionCfg.maxChunksPerDoc,
+                         selectionCfg.maxCharsPerDoc, plan.totalChunkChars);
         }
 
         logPhase("chunk", tChunk,
@@ -2738,141 +2203,122 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                              docsToEmbed.empty() ? 0.0
                                                  : (static_cast<double>(allChunks.size()) /
                                                     static_cast<double>(docsToEmbed.size())),
-                             totalDocChars,
+                             plan.totalDocChars,
                              docsToEmbed.empty() ? 0.0
-                                                 : (static_cast<double>(totalDocChars) /
+                                                 : (static_cast<double>(plan.totalDocChars) /
                                                     static_cast<double>(docsToEmbed.size())),
-                             totalChunkChars,
+                             plan.totalChunkChars,
                              allChunks.empty() ? 0.0
-                                               : (static_cast<double>(totalChunkChars) /
+                                               : (static_cast<double>(plan.totalChunkChars) /
                                                   static_cast<double>(allChunks.size()))));
 
-        auto markAllFailed = [&]() {
-            countedFailureDocs += docsToEmbed.size();
-            failed_.fetch_add(docsToEmbed.size());
-            if (documentAtATime) {
-                updateMonitorCounts([&](InternalEventBus::EmbedJobMonitor& mon) {
-                    mon.failedDocs += docsToEmbed.size();
-                    mon.processedDocs = mon.succeededDocs + mon.failedDocs + mon.skippedDocs;
-                });
-            }
-            std::vector<std::string> failedHashes;
-            failedHashes.reserve(docsToEmbed.size());
-            for (const auto& doc : docsToEmbed) {
-                failedHashes.push_back(doc.hash);
-            }
-            enqueueAttemptRepairStatusUpdate(std::move(failedHashes),
-                                             metadata::RepairStatus::Failed,
-                                             "EmbeddingService::chunkFailed");
-            finishMonitor("failed", "embedding job failed");
-        };
-
-        struct DocEmbeddingAccumulator {
-            std::vector<float> sumEmbedding;
-            std::vector<std::string> sourceChunkIds;
-        };
-        std::vector<DocEmbeddingAccumulator> docAccumulators(docsToEmbed.size());
-        std::vector<bool> docFailed(docsToEmbed.size(), false);
-
         // ============================================================
-        // Phase 3: Batch embedding call with sub-batching to avoid timeouts
+        // Phase 3: Batch embedding call with adaptive sub-batching
         // ============================================================
-        // Model inference can be slow for large batches. Sub-batch to keep response times
-        // reasonable.
-        std::size_t kMaxBatchSize = TuneAdvisor::resolvedEmbedDocCap();
-        if (kMaxBatchSize == 0 || kMaxBatchSize > 64) {
-            kMaxBatchSize = 64;
-        }
-        if (timingEnabled || poolDebug) {
-            spdlog::info("[EmbeddingService] job={} infer_cfg max_sub_batch={} job_hashes={} "
-                         "docs_to_embed={} chunks={}",
-                         jobTag, kMaxBatchSize, job.hashes.size(), docsToEmbed.size(),
-                         allChunks.size());
-        }
-        updateMonitor("inferring", "generating embeddings");
+        struct AdaptiveBatchPolicy {
+            std::size_t maxBatch{64};
+            std::size_t cap{16};
+            std::size_t maxCap{32};
+            std::size_t growthTarget{4};
+            std::size_t consecutiveSuccesses{0};
+            uint64_t warnMs{15000};
 
-        uint64_t inferWarnMs = 15000;
-        if (const auto value = yams::config::getenv_optional("YAMS_EMBED_SUBBATCH_WARN_MS")) {
-            try {
-                inferWarnMs = static_cast<uint64_t>(std::stoull(*value));
-            } catch (const std::exception& e) {
-                spdlog::debug("Ignoring invalid YAMS_EMBED_SUBBATCH_WARN_MS: {}", e.what());
+            static AdaptiveBatchPolicy resolve(bool modelPreparedByCoordinator,
+                                               const yams::daemon::resource::GpuInfo& gpuInfo) {
+                AdaptiveBatchPolicy p;
+                p.maxBatch = TuneAdvisor::resolvedEmbedDocCap();
+                if (p.maxBatch == 0 || p.maxBatch > 64) {
+                    p.maxBatch = 64;
+                }
+                p.warnMs = readEnvUint64("YAMS_EMBED_SUBBATCH_WARN_MS", 15000);
+                const bool coremlUnified =
+                    gpuInfo.detected && gpuInfo.provider == "coreml" && gpuInfo.unifiedMemory;
+                const std::size_t defaultStart =
+                    (coremlUnified && !modelPreparedByCoordinator) ? 8u : 16u;
+                p.cap = std::min(p.maxBatch, defaultStart);
+                const auto safeCapEnv =
+                    yams::config::getenv_optional("YAMS_EMBED_GPU_SAFE_BATCH_CAP");
+                if (safeCapEnv) {
+                    try {
+                        const auto parsed = static_cast<std::size_t>(std::stoull(*safeCapEnv));
+                        p.cap = (parsed == 0) ? p.maxBatch : std::min(p.maxBatch, parsed);
+                    } catch (const std::exception& e) {
+                        spdlog::debug("Ignoring invalid YAMS_EMBED_GPU_SAFE_BATCH_CAP: {}",
+                                      e.what());
+                    }
+                }
+                p.maxCap = safeCapEnv
+                               ? p.maxBatch
+                               : std::min<std::size_t>(p.maxBatch, coremlUnified ? 16u : 32u);
+                if (const auto parsed = readEnvUint64("YAMS_EMBED_ADAPTIVE_MAX_CAP", 0);
+                    parsed > 0) {
+                    p.maxCap = std::min(p.maxBatch, static_cast<std::size_t>(parsed));
+                }
+                p.cap = std::clamp<std::size_t>(p.cap, 1u, p.maxCap);
+                p.growthTarget = std::clamp<std::size_t>(
+                    static_cast<std::size_t>(
+                        readEnvUint64("YAMS_EMBED_ADAPTIVE_GROW_SUCCESS", coremlUnified ? 6u : 4u)),
+                    1u, 16u);
+                return p;
             }
-        }
 
-        auto toLower = [](std::string value) {
-            std::transform(value.begin(), value.end(), value.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            return value;
-        };
-        auto isLikelyOomError = [&](const std::string& message) {
-            const std::string msg = toLower(message);
-            return msg.find("out of memory") != std::string::npos ||
-                   msg.find("resource exhausted") != std::string::npos ||
-                   msg.find("cuda") != std::string::npos ||
-                   msg.find("cudnn") != std::string::npos || msg.find("hip") != std::string::npos ||
-                   msg.find("migraphx") != std::string::npos;
+            static bool isLikelyOomError(std::string_view message) {
+                std::string msg(message);
+                std::transform(msg.begin(), msg.end(), msg.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                return msg.find("out of memory") != std::string::npos ||
+                       msg.find("resource exhausted") != std::string::npos ||
+                       msg.find("cuda") != std::string::npos ||
+                       msg.find("cudnn") != std::string::npos ||
+                       msg.find("hip") != std::string::npos ||
+                       msg.find("migraphx") != std::string::npos;
+            }
+
+            std::size_t halveCap(std::size_t take) {
+                const std::size_t prev = cap;
+                cap = std::max<std::size_t>(1u, std::min(cap / 2, take / 2));
+                consecutiveSuccesses = 0;
+                return prev;
+            }
+
+            void adjustAfterSuccess(std::size_t take, uint64_t inferDurMs) {
+                const uint64_t backoffMs = std::max<uint64_t>(30000, warnMs * 2);
+                if (take > 1 && cap > 1 && inferDurMs >= backoffMs) {
+                    const std::size_t prev = halveCap(take);
+                    if (cap != prev) {
+                        spdlog::info(
+                            "EmbeddingService: reducing adaptive sub-batch cap {} -> {} after "
+                            "slow infer ({}ms >= {}ms)",
+                            prev, cap, inferDurMs, backoffMs);
+                    }
+                }
+                if (cap < maxCap && ++consecutiveSuccesses >= growthTarget) {
+                    const std::size_t prev = cap;
+                    cap = std::min(maxCap, cap * 2);
+                    consecutiveSuccesses = 0;
+                    if (cap != prev) {
+                        spdlog::info("EmbeddingService: increasing adaptive sub-batch cap {} -> {}",
+                                     prev, cap);
+                    }
+                }
+            }
         };
 
         const auto& gpuInfo = yams::daemon::resource::detectGpu();
-        const bool coremlUnified =
-            gpuInfo.detected && gpuInfo.provider == "coreml" && gpuInfo.unifiedMemory;
-        const std::size_t defaultAdaptiveStartCap =
-            (coremlUnified && !modelPreparedByCoordinator) ? 8u : 16u;
-        std::size_t adaptiveBatchCap =
-            std::min<std::size_t>(kMaxBatchSize, defaultAdaptiveStartCap);
-        const auto safeCapEnv = yams::config::getenv_optional("YAMS_EMBED_GPU_SAFE_BATCH_CAP");
-        if (safeCapEnv) {
-            try {
-                const std::size_t parsed = static_cast<std::size_t>(std::stoull(*safeCapEnv));
-                if (parsed == 0) {
-                    adaptiveBatchCap = kMaxBatchSize;
-                } else {
-                    adaptiveBatchCap = std::min<std::size_t>(kMaxBatchSize, parsed);
-                }
-            } catch (const std::exception& e) {
-                spdlog::debug("Ignoring invalid YAMS_EMBED_GPU_SAFE_BATCH_CAP: {}", e.what());
-            }
-        }
-        std::size_t adaptiveMaxCap = kMaxBatchSize;
-        if (!safeCapEnv) {
-            // Conservative default ceiling for GPU-heavy paths to avoid long-tail stalls and
-            // provider acquire timeouts under contention. CoreML/unified memory is stricter
-            // because aggressive growth can exhaust shared system memory.
-            adaptiveMaxCap = std::min<std::size_t>(kMaxBatchSize, coremlUnified ? 16u : 32u);
-        }
-        if (const auto value = yams::config::getenv_optional("YAMS_EMBED_ADAPTIVE_MAX_CAP")) {
-            try {
-                const std::size_t parsed = static_cast<std::size_t>(std::stoull(*value));
-                if (parsed > 0) {
-                    adaptiveMaxCap = std::min<std::size_t>(kMaxBatchSize, parsed);
-                }
-            } catch (const std::exception& e) {
-                spdlog::debug("Ignoring invalid YAMS_EMBED_ADAPTIVE_MAX_CAP: {}", e.what());
-            }
-        }
-        adaptiveBatchCap = std::max<std::size_t>(1u, adaptiveBatchCap);
-        adaptiveBatchCap = std::min<std::size_t>(adaptiveBatchCap, adaptiveMaxCap);
-        std::size_t successfulAdaptiveBatches = 0;
-        std::size_t adaptiveGrowthSuccessTarget = coremlUnified ? 6u : 4u;
-        if (const auto value = yams::config::getenv_optional("YAMS_EMBED_ADAPTIVE_GROW_SUCCESS")) {
-            try {
-                const std::size_t parsed = static_cast<std::size_t>(std::stoull(*value));
-                adaptiveGrowthSuccessTarget = std::clamp<std::size_t>(parsed, 1u, 16u);
-            } catch (const std::exception& e) {
-                spdlog::debug("Ignoring invalid YAMS_EMBED_ADAPTIVE_GROW_SUCCESS: {}", e.what());
-            }
-        }
+        auto batchPolicy = AdaptiveBatchPolicy::resolve(modelPreparedByCoordinator, gpuInfo);
+        const std::size_t kMaxBatchSize = batchPolicy.maxBatch;
         if (timingEnabled || poolDebug) {
-            spdlog::info("[EmbeddingService] job={} adaptive_sub_batch_start={} default_start={} "
-                         "max_sub_batch={} adaptive_max_cap={} grow_after_successes={} "
-                         "gpu_provider='{}' memory_model='{}' hnsw_checkpoint_threshold={}",
-                         jobTag, adaptiveBatchCap, defaultAdaptiveStartCap, kMaxBatchSize,
-                         adaptiveMaxCap, adaptiveGrowthSuccessTarget,
-                         gpuInfo.provider.empty() ? "unknown" : gpuInfo.provider,
+            spdlog::info("[EmbeddingService] job={} infer_cfg max_sub_batch={} start_cap={} "
+                         "adaptive_max_cap={} grow_after_successes={} job_hashes={} "
+                         "docs_to_embed={} chunks={} gpu_provider='{}' memory_model='{}' "
+                         "hnsw_checkpoint_threshold={}",
+                         jobTag, kMaxBatchSize, batchPolicy.cap, batchPolicy.maxCap,
+                         batchPolicy.growthTarget, job.hashes.size(), docsToEmbed.size(),
+                         allChunks.size(), gpuInfo.provider.empty() ? "unknown" : gpuInfo.provider,
                          gpuInfo.unifiedMemory ? "unified" : "dedicated",
                          hnswCheckpointThresholdForLog());
         }
+        updateMonitor("inferring", "generating embeddings");
 
         // ============================================================
         // Phase 4: Build VectorRecords and insert incrementally to cap peak memory
@@ -2881,52 +2327,60 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         const auto tInsert = std::chrono::steady_clock::now();
         const std::size_t insertChunkSize =
             std::clamp<std::size_t>(std::max<std::size_t>(64u, kMaxBatchSize * 2u), 64u, 512u);
-        std::vector<yams::vector::VectorRecord> insertBuffer;
-        insertBuffer.reserve(insertChunkSize);
-        std::unordered_map<std::string, std::pair<std::size_t, std::size_t>> persistedRecordCounts;
 
-        std::size_t insertedChunkRecords = 0;
-        std::size_t insertedDocRecords = 0;
-        auto flushInsertBuffer = [&]() -> bool {
-            if (insertBuffer.empty()) {
-                return true;
-            }
-            if (!vdb->insertVectorsBatch(insertBuffer)) {
-                logPhase("vdb_insert", tInsert,
-                         fmt::format(
-                             "chunk_records={} doc_records={} pending={} chunk_size={} result=fail "
-                             "err='{}'",
-                             insertedChunkRecords, insertedDocRecords, insertBuffer.size(),
-                             insertChunkSize, vdb->getLastError()));
-                spdlog::error("EmbeddingService: vector insert failed (pending={}): {}",
-                              insertBuffer.size(), vdb->getLastError());
-                return false;
-            }
-
-            for (const auto& record : insertBuffer) {
-                auto& persistedCounts = persistedRecordCounts[record.document_hash];
-                if (record.level == yams::vector::EmbeddingLevel::DOCUMENT) {
-                    ++insertedDocRecords;
-                    ++persistedCounts.second;
-                } else {
-                    ++insertedChunkRecords;
-                    ++persistedCounts.first;
+        std::vector<embed::EmbedResultDocMeta> flusherDocs;
+        flusherDocs.reserve(docsToEmbed.size());
+        for (const auto& doc : docsToEmbed) {
+            flusherDocs.push_back({doc.hash, doc.fileName, doc.filePath, doc.mimeType});
+        }
+        embed::EmbedResultFlusher flusher(
+            embed::EmbedResultFlusherConfig{insertChunkSize, embeddingSpaceIdentity,
+                                            embeddingProviderVersion},
+            std::move(flusherDocs), std::move(plan.docPreviews),
+            [&](const std::vector<yams::vector::VectorRecord>& batch) -> Result<void> {
+                if (!vdb->insertVectorsBatch(batch)) {
+                    return Error{ErrorCode::DatabaseError, vdb->getLastError()};
                 }
-            }
+                return Result<void>();
+            });
 
-            insertBuffer.clear();
-            return true;
+        auto logVdbInsertFailure = [&](const Error& err) {
+            logPhase(
+                "vdb_insert", tInsert,
+                fmt::format("chunk_records={} doc_records={} pending={} chunk_size={} result=fail "
+                            "err='{}'",
+                            flusher.insertedChunkRecords(), flusher.insertedDocRecords(),
+                            flusher.pendingBufferSize(), flusher.insertChunkSize(), err.message));
+            spdlog::error("EmbeddingService: vector insert failed (pending={}): {}",
+                          flusher.pendingBufferSize(), err.message);
         };
 
-        auto dropBufferedRecordsForDocument = [&](std::string_view documentHash) {
-            if (insertBuffer.empty()) {
-                return;
+        auto markAllFailed = [&](std::string_view detail = "embedding job failed",
+                                 bool countAsDropped = false) {
+            std::vector<std::string> failedHashes;
+            failedHashes.reserve(docsToEmbed.size());
+            for (std::size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
+                const auto rollback = flusher.rollbackDocument(docIdx);
+                if (rollback.newlyFailed) {
+                    failedHashes.push_back(rollback.docHash);
+                }
             }
-            insertBuffer.erase(std::remove_if(insertBuffer.begin(), insertBuffer.end(),
-                                              [&](const yams::vector::VectorRecord& record) {
-                                                  return record.document_hash == documentHash;
-                                              }),
-                               insertBuffer.end());
+            const std::size_t newlyFailedCount = failedHashes.size();
+            if (newlyFailedCount > 0) {
+                countedFailureDocs += newlyFailedCount;
+                failed_.fetch_add(newlyFailedCount, std::memory_order_relaxed);
+                if (countAsDropped) {
+                    InternalEventBus::instance().incEmbedDropped(newlyFailedCount);
+                }
+                updateMonitorCounts([&](InternalEventBus::EmbedJobMonitor& mon) {
+                    mon.failedDocs += newlyFailedCount;
+                    mon.processedDocs = mon.succeededDocs + mon.failedDocs + mon.skippedDocs;
+                });
+                enqueueAttemptRepairStatusUpdate(std::move(failedHashes),
+                                                 metadata::RepairStatus::Failed,
+                                                 "EmbeddingService::chunkFailed");
+            }
+            finishMonitor("failed", std::string(detail));
         };
 
         auto advancePastDocumentChunks = [&](std::size_t cursor, std::size_t docIdx) {
@@ -2937,45 +2391,26 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         };
 
         auto markDocumentFailed = [&](std::size_t docIdx, const std::string& reason) {
-            if (docIdx >= docsToEmbed.size() || docFailed[docIdx]) {
+            const auto rollback = flusher.rollbackDocument(docIdx);
+            if (!rollback.newlyFailed) {
                 return;
             }
 
-            const auto& doc = docsToEmbed[docIdx];
-            docFailed[docIdx] = true;
-            dropBufferedRecordsForDocument(doc.hash);
-
-            if (auto it = persistedRecordCounts.find(doc.hash); it != persistedRecordCounts.end()) {
-                insertedChunkRecords = insertedChunkRecords >= it->second.first
-                                           ? insertedChunkRecords - it->second.first
-                                           : 0;
-                insertedDocRecords = insertedDocRecords >= it->second.second
-                                         ? insertedDocRecords - it->second.second
-                                         : 0;
-                persistedRecordCounts.erase(it);
-            }
-
-            // Do not delete by hash: another attempt may already have committed vectors.
-            // Begin invalidates readiness; generation-scoped partial-vector cleanup is separate.
-
-            auto& acc = docAccumulators[docIdx];
-            acc.sumEmbedding.clear();
-            acc.sourceChunkIds.clear();
-            docPreviews[docIdx].clear();
-
+            documentBoundaryFailed = true;
             countedFailureDocs += 1;
             failed_.fetch_add(1, std::memory_order_relaxed);
-            enqueueAttemptRepairStatusUpdate(std::vector<std::string>{doc.hash},
+            enqueueAttemptRepairStatusUpdate(std::vector<std::string>{rollback.docHash},
                                              metadata::RepairStatus::Failed,
                                              "EmbeddingService::embeddingFailed");
             updateMonitorCounts([&](InternalEventBus::EmbedJobMonitor& mon) {
                 mon.failedDocs += 1;
                 mon.processedDocs = approxProcessedDocs(mon);
-                mon.detail = "failed document " +
-                             doc.hash.substr(0, std::min<std::size_t>(12, doc.hash.size()));
+                mon.detail =
+                    "failed document " +
+                    rollback.docHash.substr(0, std::min<std::size_t>(12, rollback.docHash.size()));
             });
             spdlog::warn("EmbeddingService: skipping document {} after embedding failure: {}",
-                         doc.hash, reason);
+                         rollback.docHash, reason);
         };
 
         std::vector<std::size_t> subChunkIndices;
@@ -2989,7 +2424,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                 std::vector<std::string> pendingHashes;
                 pendingHashes.reserve(docsToEmbed.size());
                 for (std::size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
-                    if (!docFailed[docIdx]) {
+                    if (!flusher.isDocumentFailed(docIdx)) {
                         pendingHashes.push_back(docsToEmbed[docIdx].hash);
                         (void)vdb->deleteVectorsByDocument(docsToEmbed[docIdx].hash);
                     }
@@ -3007,12 +2442,10 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                     "EmbeddingService: aborting job={} before infer sub-batch start={} (chunks={} "
                     "docs={}) due to shutdown",
                     jobTag, start, allChunks.size(), docsToEmbed.size());
-                if (start == 0) {
-                    markAllFailed();
-                }
+                markAllFailed("Embedding service stopping", /*countAsDropped=*/true);
                 co_return;
             }
-            const std::size_t take = std::min(adaptiveBatchCap, allChunks.size() - start);
+            const std::size_t take = std::min(batchPolicy.cap, allChunks.size() - start);
             size_t end = start + take;
             // Provider buffer plus host copy for this exact ABI sub-batch, not the whole job.
             spdlog::debug("EmbeddingService: job={} provider_output_bytes={} batch={} dim={}",
@@ -3042,53 +2475,14 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
             spdlog::debug("EmbeddingService: generating embeddings for batch {}-{} of {}", start,
                           end, allChunks.size());
 
-            const auto tInfer = std::chrono::steady_clock::now();
-            const uint64_t inferToken =
-                inferTokenCounter_.fetch_add(1, std::memory_order_relaxed) + 1;
-            inferSubBatchStarted_.fetch_add(1, std::memory_order_relaxed);
-            {
-                std::lock_guard<std::mutex> lock(inferTrackerMutex_);
-                activeInferSubBatches_[inferToken] = tInfer;
-            }
-
-            uint64_t inferDurMs = 0;
-            auto inferFinalize = [&](const char* outcome) {
-                const uint64_t durMs =
-                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                              std::chrono::steady_clock::now() - tInfer)
-                                              .count());
-                inferDurMs = durMs;
-
-                inferSubBatchLastDurationMs_.store(durMs, std::memory_order_relaxed);
-                uint64_t prevMax = inferSubBatchMaxDurationMs_.load(std::memory_order_relaxed);
-                while (durMs > prevMax && !inferSubBatchMaxDurationMs_.compare_exchange_weak(
-                                              prevMax, durMs, std::memory_order_relaxed)) {
-                }
-
-                inferSubBatchCompleted_.fetch_add(1, std::memory_order_relaxed);
-                {
-                    std::lock_guard<std::mutex> lock(inferTrackerMutex_);
-                    activeInferSubBatches_.erase(inferToken);
-                }
-
-                if (durMs >= inferWarnMs) {
-                    inferSubBatchWarnCount_.fetch_add(1, std::memory_order_relaxed);
+            auto inferBatch = inferTracker_.track(
+                batchPolicy.warnMs, [&](std::uint64_t durMs, const char* outcome) {
                     spdlog::warn("[EmbeddingService] job={} slow infer {} dur_ms={} sub_batch=[{}, "
-                                 "{}) size={} "
-                                 "total_texts={} model='{}'",
+                                 "{}) size={} total_texts={} model='{}'",
                                  jobTag, outcome, durMs, start, end, subBatch.size(),
                                  allChunks.size(), modelName);
-                }
-            };
-
-            struct InferFinalizeGuard {
-                std::function<void()> fn;
-                ~InferFinalizeGuard() {
-                    if (fn) {
-                        fn();
-                    }
-                }
-            } inferGuard{[&]() { inferFinalize("exit"); }};
+                });
+            const auto tInfer = inferBatch.startedAt();
 
             if (timingEnabled || poolDebug) {
                 spdlog::info("[EmbeddingService] job={} infer_start sub_batch=[{}, {}) size={} "
@@ -3100,35 +2494,21 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
             bool usedSingleFallback = false;
             auto embedResult = provider->generateBatchEmbeddingsFor(modelName, subBatch);
             logPoolState("after_infer");
-            inferFinalize("done");
-            inferGuard.fn = nullptr;
+            const uint64_t inferDurMs = inferBatch.finish("done");
             logPhase("infer", tInfer,
                      fmt::format("sub_batch=[{}, {}) size={} total_texts={} model='{}'", start, end,
                                  subBatch.size(), allChunks.size(), modelName));
             if (!embedResult) {
-                if (take > 1 && isLikelyOomError(embedResult.error().message)) {
-                    restoreMovedChunkContent();
-                    const std::size_t prevCap = adaptiveBatchCap;
-                    adaptiveBatchCap =
-                        std::max<std::size_t>(1u, std::min(adaptiveBatchCap / 2, take / 2));
-                    successfulAdaptiveBatches = 0;
-                    spdlog::warn(
-                        "EmbeddingService: OOM-like failure for model '{}' at sub-batch [{}-{}) "
-                        "size={} (cap {} -> {}), retrying smaller batch: {}",
-                        modelName, start, end, take, prevCap, adaptiveBatchCap,
-                        embedResult.error().message);
-                    continue;
-                }
                 if (take > 1) {
                     restoreMovedChunkContent();
-                    const std::size_t prevCap = adaptiveBatchCap;
-                    adaptiveBatchCap =
-                        std::max<std::size_t>(1u, std::min(adaptiveBatchCap / 2, take / 2));
-                    successfulAdaptiveBatches = 0;
-                    spdlog::warn("EmbeddingService: transient batch failure for model '{}' at "
-                                 "sub-batch [{}-{}) "
+                    const std::size_t prevCap = batchPolicy.halveCap(take);
+                    const char* kind =
+                        AdaptiveBatchPolicy::isLikelyOomError(embedResult.error().message)
+                            ? "OOM-like"
+                            : "transient batch";
+                    spdlog::warn("EmbeddingService: {} failure for model '{}' at sub-batch [{}-{}) "
                                  "size={} (cap {} -> {}), retrying smaller batch: {}",
-                                 modelName, start, end, take, prevCap, adaptiveBatchCap,
+                                 kind, modelName, start, end, take, prevCap, batchPolicy.cap,
                                  embedResult.error().message);
                     continue;
                 }
@@ -3137,8 +2517,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                     fallbackEmbeddings.push_back(std::move(singleResult.value()));
                     usedSingleFallback = true;
                     spdlog::info("EmbeddingService: recovered failed single-item batch via "
-                                 "generateEmbeddingFor "
-                                 "for model '{}' at sub-batch [{}-{})",
+                                 "generateEmbeddingFor for model '{}' at sub-batch [{}-{})",
                                  modelName, start, end);
                 } else {
                     const auto failedDocIdx = allChunks[start].docIdx;
@@ -3151,32 +2530,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                 }
             }
 
-            const uint64_t adaptiveBackoffMs = std::max<uint64_t>(30000, inferWarnMs * 2);
-            if (take > 1 && adaptiveBatchCap > 1 && inferDurMs >= adaptiveBackoffMs) {
-                const std::size_t prevCap = adaptiveBatchCap;
-                adaptiveBatchCap =
-                    std::max<std::size_t>(1u, std::min(adaptiveBatchCap / 2, take / 2));
-                successfulAdaptiveBatches = 0;
-                if (adaptiveBatchCap != prevCap) {
-                    spdlog::info("EmbeddingService: reducing adaptive sub-batch cap {} -> {} after "
-                                 "slow infer "
-                                 "({}ms >= {}ms)",
-                                 prevCap, adaptiveBatchCap, inferDurMs, adaptiveBackoffMs);
-                }
-            }
-
-            if (adaptiveBatchCap < adaptiveMaxCap) {
-                successfulAdaptiveBatches++;
-                if (successfulAdaptiveBatches >= adaptiveGrowthSuccessTarget) {
-                    const std::size_t prevCap = adaptiveBatchCap;
-                    adaptiveBatchCap = std::min<std::size_t>(adaptiveMaxCap, adaptiveBatchCap * 2);
-                    successfulAdaptiveBatches = 0;
-                    if (adaptiveBatchCap != prevCap) {
-                        spdlog::info("EmbeddingService: increasing adaptive sub-batch cap {} -> {}",
-                                     prevCap, adaptiveBatchCap);
-                    }
-                }
-            }
+            batchPolicy.adjustAfterSuccess(take, inferDurMs);
 
             auto& batchEmbeddings = usedSingleFallback ? fallbackEmbeddings : embedResult.value();
             if (batchEmbeddings.size() != subBatch.size()) {
@@ -3189,36 +2543,11 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
             for (size_t local = 0; local < batchEmbeddings.size(); ++local) {
                 const size_t chunkIdx = start + local;
                 auto& chunk = allChunks[chunkIdx];
-                auto& emb = batchEmbeddings[local];
-                const auto& doc = docsToEmbed[chunk.docIdx];
-
-                auto& acc = docAccumulators[chunk.docIdx];
-                if (acc.sumEmbedding.empty()) {
-                    acc.sumEmbedding.assign(emb.size(), 0.0f);
-                }
-                const size_t dim = std::min(acc.sumEmbedding.size(), emb.size());
-                for (size_t j = 0; j < dim; ++j) {
-                    acc.sumEmbedding[j] += emb[j];
-                }
-                acc.sourceChunkIds.push_back(chunk.chunkId);
-
-                yams::vector::VectorRecord rec;
-                rec.document_hash = doc.hash;
-                rec.chunk_id = chunk.chunkId;
-                rec.embedding = std::move(emb);
-                rec.model_id = embeddingSpaceIdentity;
-                rec.model_version = embeddingProviderVersion;
-                rec.embedding_dim = rec.embedding.size();
-                rec.content = std::move(subBatch[local]);
-                rec.start_offset = chunk.startOffset;
-                rec.end_offset = chunk.endOffset;
-                rec.level = yams::vector::EmbeddingLevel::CHUNK;
-                rec.metadata["name"] = doc.fileName;
-                rec.metadata["mime_type"] = doc.mimeType;
-                rec.metadata["path"] = doc.filePath;
-                insertBuffer.push_back(std::move(rec));
-
-                if (insertBuffer.size() >= insertChunkSize && !flushInsertBuffer()) {
+                auto appendRes = flusher.appendChunkEmbedding(embed::ChunkEmbeddingInput{
+                    chunk.docIdx, chunk.chunkId, std::move(subBatch[local]), chunk.startOffset,
+                    chunk.endOffset, std::move(batchEmbeddings[local])});
+                if (!appendRes) {
+                    logVdbInsertFailure(appendRes.error());
                     markAllFailed();
                     co_return;
                 }
@@ -3235,81 +2564,30 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
             start = end;
         }
 
-        if (!flushInsertBuffer()) {
-            markAllFailed();
-            co_return;
-        }
-
-        std::vector<bool> docInserted(docsToEmbed.size(), false);
-        for (size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
-            auto& acc = docAccumulators[docIdx];
-            if (acc.sourceChunkIds.empty() || acc.sumEmbedding.empty()) {
-                continue;
-            }
-
-            float norm = 0.0f;
-            for (float v : acc.sumEmbedding) {
-                norm += v * v;
-            }
-            if (norm > 0.0f) {
-                norm = std::sqrt(norm);
-                for (float& v : acc.sumEmbedding) {
-                    v /= norm;
-                }
-            }
-
-            const auto& doc = docsToEmbed[docIdx];
-            semanticSourceDocuments.emplace_back(doc.hash, doc.filePath);
-            yams::vector::VectorRecord docRec;
-            docRec.document_hash = doc.hash;
-            docRec.chunk_id = yams::vector::utils::generateChunkId(doc.hash, 999999);
-            docRec.embedding = std::move(acc.sumEmbedding);
-            docRec.model_id = embeddingSpaceIdentity;
-            docRec.model_version = embeddingProviderVersion;
-            docRec.embedding_dim = docRec.embedding.size();
-            docRec.content = std::move(docPreviews[docIdx]);
-            docRec.level = yams::vector::EmbeddingLevel::DOCUMENT;
-            docRec.source_chunk_ids = std::move(acc.sourceChunkIds);
-            docRec.metadata["name"] = doc.fileName;
-            docRec.metadata["mime_type"] = doc.mimeType;
-            docRec.metadata["path"] = doc.filePath;
-            insertBuffer.push_back(std::move(docRec));
-            docInserted[docIdx] = true;
-
-            if (insertBuffer.size() >= insertChunkSize && !flushInsertBuffer()) {
-                markAllFailed();
-                co_return;
-            }
-        }
-
-        if (!flushInsertBuffer()) {
+        if (auto finalizeRes = flusher.finalizeDocuments(semanticSourceDocuments); !finalizeRes) {
+            logVdbInsertFailure(finalizeRes.error());
             markAllFailed();
             co_return;
         }
 
         logPhase("build_records", tBuild,
                  fmt::format("docs={} chunks={} chunk_records={} doc_records={}",
-                             docsToEmbed.size(), allChunks.size(), insertedChunkRecords,
-                             insertedDocRecords));
+                             docsToEmbed.size(), allChunks.size(), flusher.insertedChunkRecords(),
+                             flusher.insertedDocRecords()));
 
-        logPhase(
-            "vdb_insert", tInsert,
-            fmt::format("chunk_records={} doc_records={} total_records={} chunk_size={} result=ok",
-                        insertedChunkRecords, insertedDocRecords,
-                        insertedChunkRecords + insertedDocRecords, insertChunkSize));
+        logPhase("vdb_insert", tInsert,
+                 fmt::format("chunk_records={} doc_records={} total_records={} chunk_size={} "
+                             "result=ok",
+                             flusher.insertedChunkRecords(), flusher.insertedDocRecords(),
+                             flusher.insertedChunkRecords() + flusher.insertedDocRecords(),
+                             flusher.insertChunkSize()));
 
         // Update metadata and repair status for all succeeded documents (single transaction each).
         // Keep semantic graph timing separate: graph construction is part of post-ingest retrieval
         // quality, but it should not be hidden inside "metadata_update" when diagnosing ingestion
         // throughput.
         const auto tMeta = std::chrono::steady_clock::now();
-        std::vector<std::string> successHashes;
-        successHashes.reserve(docsToEmbed.size());
-        for (std::size_t docIdx = 0; docIdx < docsToEmbed.size(); ++docIdx) {
-            if (!docFailed[docIdx] && docInserted[docIdx]) {
-                successHashes.push_back(docsToEmbed[docIdx].hash);
-            }
-        }
+        auto successHashes = flusher.succeededDocumentHashes();
         const auto successCount = successHashes.size();
 
         if (!successHashes.empty()) {
@@ -3411,7 +2689,8 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
         }
 
         logPoolState("job_end");
-        finishMonitor("completed", "embedding job completed");
+        finishMonitor(documentBoundaryFailed ? "failed" : "completed",
+                      documentBoundaryFailed ? "embedding job failed" : "embedding job completed");
 
         spdlog::debug("EmbeddingService: batch complete (succeeded={}, skipped={}, failed={})",
                       successCount, skipped, failedGather + (docsToEmbed.size() - successCount));
@@ -3452,10 +2731,266 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
     finishMonitor(isJobCanceled()          ? "cancelled"
                   : documentBoundaryFailed ? "failed"
                                            : "completed",
-                  isJobCanceled()          ? "embedding job canceled"
-                  : documentBoundaryFailed ? "embedding job failed"
-                                           : "embedding job completed");
+                  isJobCanceled() ? "embedding job canceled"
+                  : documentBoundaryFailed
+                      ? (documentBoundaryFailureDetail.empty() ? std::string{"embedding job failed"}
+                                                               : documentBoundaryFailureDetail)
+                      : "embedding job completed");
 }
 
 } // namespace daemon
 } // namespace yams
+
+namespace yams::daemon::embed {
+
+std::optional<InternalEventBus::EmbedPreparedDoc>
+prepareEmbedPreparedDoc(const EmbedSourceDoc& src, yams::vector::DocumentChunker& chunker,
+                        const ConfigResolver::EmbeddingSelectionPolicy& selectionPolicy) {
+    if (src.hash.empty() || src.extractedText.empty()) {
+        return std::nullopt;
+    }
+
+    InternalEventBus::EmbedPreparedDoc doc;
+    doc.hash = src.hash;
+    doc.fileName = src.fileName;
+    doc.filePath = src.filePath;
+    doc.mimeType = src.mimeType;
+    doc.sourceTextHash = crypto::SHA256Hasher::hash(std::as_bytes(std::span(src.extractedText)));
+
+    auto chunks = chunker.chunkDocument(src.extractedText, src.hash);
+    if (chunks.empty()) {
+        InternalEventBus::EmbedPreparedChunk c;
+        c.chunkId = yams::vector::utils::generateChunkId(src.hash, 0);
+        c.content = src.extractedText;
+        c.startOffset = 0;
+        c.endOffset = src.extractedText.size();
+        doc.chunks.push_back(std::move(c));
+        return doc;
+    }
+
+    std::vector<std::string_view> chunkContents;
+    chunkContents.reserve(chunks.size());
+    for (const auto& c : chunks) {
+        chunkContents.emplace_back(c.content);
+    }
+
+    const auto selectedIndices = selectChunkIndices(chunkContents, selectionPolicy);
+    doc.chunks.reserve(selectedIndices.size());
+    for (const std::size_t idx : selectedIndices) {
+        auto& chunk = chunks[idx];
+        InternalEventBus::EmbedPreparedChunk out;
+        out.chunkId = chunk.chunk_id.empty() ? yams::vector::utils::generateChunkId(src.hash, idx)
+                                             : std::move(chunk.chunk_id);
+        out.content = std::move(chunk.content);
+        out.startOffset = chunk.start_offset;
+        out.endOffset = chunk.end_offset;
+        doc.chunks.push_back(std::move(out));
+    }
+
+    return doc;
+}
+
+namespace {
+constexpr std::size_t kDocumentSummaryChunkIndex = 999999;
+} // namespace
+
+EmbedResultFlusher::EmbedResultFlusher(EmbedResultFlusherConfig config,
+                                       std::vector<EmbedResultDocMeta> docs,
+                                       std::vector<std::string> docPreviews,
+                                       BatchInsertSink insertSink)
+    : config_(std::move(config)),
+      insertChunkSize_(std::max<std::size_t>(1u, config_.insertChunkSize)), docs_(std::move(docs)),
+      docPreviews_(std::move(docPreviews)), insertSink_(std::move(insertSink)),
+      docAccumulators_(docs_.size()), docFailed_(docs_.size(), false),
+      docInserted_(docs_.size(), false) {
+    YAMS_PRECONDITION(docPreviews_.size() == docs_.size(), "docPreviews must be parallel to docs");
+    YAMS_PRECONDITION(static_cast<bool>(insertSink_),
+                      "EmbedResultFlusher requires a valid insertSink");
+    docIdxByHash_.reserve(docs_.size());
+    for (std::size_t docIdx = 0; docIdx < docs_.size(); ++docIdx) {
+        docIdxByHash_[docs_[docIdx].hash] = docIdx;
+    }
+    insertBuffer_.reserve(insertChunkSize_);
+}
+
+Result<void> EmbedResultFlusher::appendChunkEmbedding(ChunkEmbeddingInput input) {
+    if (input.docIdx >= docs_.size()) {
+        return Error{ErrorCode::InvalidArgument, "EmbedResultFlusher: docIdx out of range"};
+    }
+    if (docFailed_[input.docIdx]) {
+        return Result<void>();
+    }
+
+    auto& acc = docAccumulators_[input.docIdx];
+    if (acc.sumEmbedding.empty()) {
+        acc.sumEmbedding.assign(input.embedding.size(), 0.0f);
+    }
+    const std::size_t dim = std::min(acc.sumEmbedding.size(), input.embedding.size());
+    for (std::size_t j = 0; j < dim; ++j) {
+        acc.sumEmbedding[j] += input.embedding[j];
+    }
+    acc.sourceChunkIds.push_back(input.chunkId);
+
+    const auto& doc = docs_[input.docIdx];
+    yams::vector::VectorRecord rec;
+    rec.document_hash = doc.hash;
+    rec.chunk_id = std::move(input.chunkId);
+    rec.embedding = std::move(input.embedding);
+    rec.model_id = config_.embeddingSpaceIdentity;
+    rec.model_version = config_.embeddingProviderVersion;
+    rec.embedding_dim = rec.embedding.size();
+    rec.content = std::move(input.content);
+    rec.start_offset = input.startOffset;
+    rec.end_offset = input.endOffset;
+    rec.level = yams::vector::EmbeddingLevel::CHUNK;
+    rec.metadata["name"] = doc.fileName;
+    rec.metadata["mime_type"] = doc.mimeType;
+    rec.metadata["path"] = doc.filePath;
+    insertBuffer_.push_back(std::move(rec));
+
+    if (insertBuffer_.size() >= insertChunkSize_) {
+        return flush();
+    }
+    return Result<void>();
+}
+
+DocRollbackResult EmbedResultFlusher::rollbackDocument(std::size_t docIdx) {
+    if (docIdx >= docs_.size()) {
+        return DocRollbackResult{false, {}};
+    }
+    if (docFailed_[docIdx]) {
+        return DocRollbackResult{false, docs_[docIdx].hash};
+    }
+
+    const auto& doc = docs_[docIdx];
+    docFailed_[docIdx] = true;
+    docInserted_[docIdx] = false;
+
+    if (!insertBuffer_.empty()) {
+        insertBuffer_.erase(std::remove_if(insertBuffer_.begin(), insertBuffer_.end(),
+                                           [&](const yams::vector::VectorRecord& record) {
+                                               return record.document_hash == doc.hash;
+                                           }),
+                            insertBuffer_.end());
+    }
+
+    if (auto it = persistedRecordCounts_.find(doc.hash); it != persistedRecordCounts_.end()) {
+        insertedChunkRecords_ = insertedChunkRecords_ >= it->second.first
+                                    ? insertedChunkRecords_ - it->second.first
+                                    : 0;
+        insertedDocRecords_ =
+            insertedDocRecords_ >= it->second.second ? insertedDocRecords_ - it->second.second : 0;
+        persistedRecordCounts_.erase(it);
+    }
+
+    auto& acc = docAccumulators_[docIdx];
+    acc.sumEmbedding.clear();
+    acc.sourceChunkIds.clear();
+    docPreviews_[docIdx].clear();
+
+    return DocRollbackResult{true, doc.hash};
+}
+
+Result<void> EmbedResultFlusher::finalizeDocuments(
+    std::vector<std::pair<std::string, std::string>>& semanticSourceDocumentsOut) {
+    if (auto res = flush(); !res) {
+        return res;
+    }
+
+    for (std::size_t docIdx = 0; docIdx < docs_.size(); ++docIdx) {
+        if (docFailed_[docIdx]) {
+            continue;
+        }
+        auto& acc = docAccumulators_[docIdx];
+        if (acc.sourceChunkIds.empty() || acc.sumEmbedding.empty()) {
+            continue;
+        }
+
+        float norm = 0.0f;
+        for (float v : acc.sumEmbedding) {
+            norm += v * v;
+        }
+        if (norm > 0.0f) {
+            norm = std::sqrt(norm);
+            for (float& v : acc.sumEmbedding) {
+                v /= norm;
+            }
+        }
+
+        const auto& doc = docs_[docIdx];
+        semanticSourceDocumentsOut.emplace_back(doc.hash, doc.filePath);
+
+        yams::vector::VectorRecord docRec;
+        docRec.document_hash = doc.hash;
+        docRec.chunk_id =
+            yams::vector::utils::generateChunkId(doc.hash, kDocumentSummaryChunkIndex);
+        docRec.embedding = std::move(acc.sumEmbedding);
+        docRec.model_id = config_.embeddingSpaceIdentity;
+        docRec.model_version = config_.embeddingProviderVersion;
+        docRec.embedding_dim = docRec.embedding.size();
+        docRec.content = std::move(docPreviews_[docIdx]);
+        docRec.level = yams::vector::EmbeddingLevel::DOCUMENT;
+        docRec.source_chunk_ids = std::move(acc.sourceChunkIds);
+        docRec.metadata["name"] = doc.fileName;
+        docRec.metadata["mime_type"] = doc.mimeType;
+        docRec.metadata["path"] = doc.filePath;
+        insertBuffer_.push_back(std::move(docRec));
+
+        if (insertBuffer_.size() >= insertChunkSize_) {
+            if (auto res = flush(); !res) {
+                return res;
+            }
+        }
+    }
+
+    return flush();
+}
+
+Result<void> EmbedResultFlusher::flush() {
+    if (insertBuffer_.empty()) {
+        return Result<void>();
+    }
+
+    auto res = insertSink_(insertBuffer_);
+    if (!res) {
+        return res;
+    }
+
+    for (const auto& record : insertBuffer_) {
+        auto& persistedCounts = persistedRecordCounts_[record.document_hash];
+        if (record.level == yams::vector::EmbeddingLevel::DOCUMENT) {
+            ++insertedDocRecords_;
+            ++persistedCounts.second;
+            if (auto it = docIdxByHash_.find(record.document_hash); it != docIdxByHash_.end()) {
+                docInserted_[it->second] = true;
+            }
+        } else {
+            ++insertedChunkRecords_;
+            ++persistedCounts.first;
+        }
+    }
+
+    insertBuffer_.clear();
+    return Result<void>();
+}
+
+bool EmbedResultFlusher::isDocumentFailed(std::size_t docIdx) const noexcept {
+    return docIdx < docFailed_.size() && docFailed_[docIdx];
+}
+
+bool EmbedResultFlusher::isDocumentInserted(std::size_t docIdx) const noexcept {
+    return docIdx < docInserted_.size() && docInserted_[docIdx];
+}
+
+std::vector<std::string> EmbedResultFlusher::succeededDocumentHashes() const {
+    std::vector<std::string> hashes;
+    hashes.reserve(docs_.size());
+    for (std::size_t docIdx = 0; docIdx < docs_.size(); ++docIdx) {
+        if (!docFailed_[docIdx] && docInserted_[docIdx]) {
+            hashes.push_back(docs_[docIdx].hash);
+        }
+    }
+    return hashes;
+}
+
+} // namespace yams::daemon::embed

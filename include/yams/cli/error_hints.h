@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -17,7 +18,55 @@ struct ErrorHint {
     std::string hint;    // Short actionable suggestion
     std::string command; // Suggested command to run (if any)
     std::string docLink; // Documentation link (if any)
+    // Stable machine-readable class for policy refusals (e.g. "immutable_path"); empty otherwise.
+    // Printed as its own "class:" line so scripts and agents can branch without parsing prose.
+    std::string errorClass;
 };
+
+/**
+ * Hints for metadata write-guard rejections. These come back as
+ * PermissionDenied, ResourceExhausted or Conflict, whose generic hints
+ * (file permissions, batch size, database lock) do not apply. Each carries a
+ * stable errorClass; the class names are a CLI contract, do not rename them.
+ */
+inline std::optional<ErrorHint> getWriteGuardHint(std::string_view message) {
+    auto has = [&](std::string_view needle) {
+        return message.find(needle) != std::string_view::npos;
+    };
+    ErrorHint hint;
+    if (has("is immutable and cannot be")) {
+        hint.hint = "Path was added with --immutable; it cannot be overwritten, updated or "
+                    "deleted while active: until its --ttl expires, or for good if it has "
+                    "none. Write to a new path instead";
+        hint.errorClass = "immutable_path";
+        return hint;
+    }
+    if (has("Locked metadata key '") || has("' is locked and cannot be modified")) {
+        hint.hint = "Key was locked with --lock-meta; resend it with its current value, or write "
+                    "to a new path";
+        hint.errorClass = "metadata_key_locked";
+        return hint;
+    }
+    if (has("active lease cap reached")) {
+        hint.hint = "--max-active limit reached for this lease scope; wait for a lease to expire, "
+                    "delete one, or raise --max-active";
+        hint.errorClass = "lease_cap_reached";
+        return hint;
+    }
+    if (has("uses reserved '")) {
+        hint.hint = "Metadata keys starting with 'yams:' are reserved for YAMS; rename the key";
+        hint.errorClass = "reserved_metadata_key";
+        return hint;
+    }
+    if (has("conflict: current_hash=") || has("conflict: metadata key '")) {
+        hint.hint = "Path head changed (--expect-hash, --expect-meta or --if-not-exists "
+                    "precondition failed); re-read the head and its metadata, merge, and retry "
+                    "with the current values";
+        hint.errorClass = "precondition_failed";
+        return hint;
+    }
+    return std::nullopt;
+}
 
 /**
  * Get an actionable hint for a given error.
@@ -71,7 +120,39 @@ inline ErrorHint getErrorHint(ErrorCode code, std::string_view message,
         }
     }
 
+    // Write guards (--immutable, --lock-meta, --max-active, reserved keys, CAS).
+    // Checked before the generic patterns: guard messages quote user paths and
+    // keys, which can contain words like "daemon", "vector" or "locked".
+    if (auto guard = getWriteGuardHint(message)) {
+        return *guard;
+    }
+
+    // Configuration key and file errors quote user key names (e.g. 'embeddings.model',
+    // 'search.fts_tokenizer', 'daemon.auto_start') or config file paths (e.g. '/tmp/daemon.toml')
+    // that contain words matched by generic subsystem heuristics below.
+    const bool isConfigKeyError = (code == ErrorCode::NotFound || code == ErrorCode::FileNotFound ||
+                                   code == ErrorCode::InvalidArgument) &&
+                                  (message.find("Key '") != std::string_view::npos ||
+                                   message.find("Configuration ") != std::string_view::npos ||
+                                   message.find("configuration") != std::string_view::npos);
+    if (isConfigKeyError) {
+        if (code == ErrorCode::FileNotFound) {
+            hint.hint = "Verify the file path exists and is accessible";
+        } else if (code == ErrorCode::InvalidArgument) {
+            hint.command =
+                command.empty() ? "yams --help" : "yams " + std::string(command) + " --help";
+        }
+        return hint;
+    }
+
     // Pattern-based hints (check message content first for specificity)
+    if (message.find("fts5: syntax error") != std::string_view::npos ||
+        message.find("FTS5 syntax error") != std::string_view::npos) {
+        hint.hint = "Query contains FTS5 syntax characters; retry with -F/--literal-text";
+        hint.command = "";
+        return hint;
+    }
+
     if (message.find("FTS5") != std::string_view::npos ||
         message.find("tokenize") != std::string_view::npos ||
         message.find("fts_") != std::string_view::npos) {
@@ -84,15 +165,20 @@ inline ErrorHint getErrorHint(ErrorCode code, std::string_view message,
         message.find("vector") != std::string_view::npos ||
         message.find("dimension mismatch") != std::string_view::npos) {
         hint.hint = "Embedding model or vector index issue detected";
-        hint.command = "yams doctor --check-embeddings";
+        hint.command = "yams doctor";
         return hint;
     }
 
     if (message.find("daemon") != std::string_view::npos ||
         message.find("socket") != std::string_view::npos ||
         message.find("connection refused") != std::string_view::npos) {
-        hint.hint = "Daemon connection issue detected";
-        hint.command = "yams daemon start";
+        if (command == "daemon") {
+            hint.hint = "Check daemon logs or run diagnostics";
+            hint.command = "yams daemon doctor";
+        } else {
+            hint.hint = "Daemon connection issue detected";
+            hint.command = "yams daemon start";
+        }
         return hint;
     }
 
@@ -105,8 +191,8 @@ inline ErrorHint getErrorHint(ErrorCode code, std::string_view message,
 
     if (message.find("no such table") != std::string_view::npos ||
         message.find("table not found") != std::string_view::npos) {
-        hint.hint = "Database schema may need migration";
-        hint.command = "yams migrate";
+        hint.hint = "Database schema may need repair or migration";
+        hint.command = "yams doctor --fix";
         return hint;
     }
 
@@ -114,7 +200,7 @@ inline ErrorHint getErrorHint(ErrorCode code, std::string_view message,
         message.find("SQLITE_BUSY") != std::string_view::npos ||
         message.find("database is locked") != std::string_view::npos) {
         hint.hint = "Database is locked by another process";
-        hint.command = "yams daemon stop && yams daemon start";
+        hint.command = "yams daemon restart";
         return hint;
     }
 
@@ -130,7 +216,7 @@ inline ErrorHint getErrorHint(ErrorCode code, std::string_view message,
         (message.find("not found") != std::string_view::npos ||
          message.find("load") != std::string_view::npos)) {
         hint.hint = "Embedding model may need to be downloaded";
-        hint.command = "yams init --download-model";
+        hint.command = "yams model --download";
         return hint;
     }
 
@@ -241,6 +327,8 @@ inline std::string formatErrorWithHint(ErrorCode code, std::string_view message,
     }
     if (!hint.docLink.empty())
         result += "\nsee: " + hint.docLink;
+    if (!hint.errorClass.empty())
+        result += "\nclass: " + hint.errorClass;
     return result;
 }
 

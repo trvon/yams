@@ -16,15 +16,18 @@ namespace yams::cli::doctor {
 
 class DoctorContext;
 
-/// Detects embedding dimension mismatches between DB and installed models,
-/// then fixes the config to use a matching model. Implements `yams doctor --vectors`.
+/// Detects embedding dimension and embedding-space mismatches between DB and active backend/model,
+/// then applies backend-safe config alignment. Implements `yams doctor --vectors`.
 class VectorFixRepair {
 public:
     struct Result {
+        std::string backend;
         std::optional<size_t> dbDim;
         std::optional<size_t> modelDim;
         std::string modelName;
         std::string matchingModel;
+        std::optional<std::string> foreignEmbeddingSpace;
+        bool spaceMismatch{false};
         bool mismatch{false};
         bool fixed{false};
         std::string error;

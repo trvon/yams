@@ -27,9 +27,13 @@
 
 #include <spdlog/spdlog.h>
 
+#include <yams/api/content_store_builder.h>
 #include <yams/app/services/graph_context_service.hpp>
 #include <yams/app/services/graph_query_service.hpp>
+#include <yams/app/services/services.hpp>
 #include <yams/app/services/session_service.hpp>
+#include <yams/config/schema_profiles.h>
+#include <yams/search/search_engine.h>
 #include <yams/crypto/hasher.h>
 #include <yams/daemon/components/DaemonLifecycleFsm.h>
 #include <yams/daemon/components/DaemonMetrics.h>
@@ -42,6 +46,7 @@
 #include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/components/TuningSnapshot.h>
 #include <yams/daemon/components/WorkCoordinator.h>
+#include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/daemon/daemon.h>
 #include <yams/daemon/daemon_lifecycle.h>
 #include <yams/daemon/ipc/fsm_metrics_registry.h>
@@ -49,6 +54,7 @@
 #include <yams/daemon/ipc/proto_serializer.h>
 #include <yams/daemon/ipc/request_context.h>
 #include <yams/daemon/ipc/request_context_registry.h>
+#include <yams/daemon/ipc/retrieval_session.h>
 #include <yams/daemon/metric_keys.h>
 #include <yams/daemon/resource/external_plugin_host.h>
 #include <yams/daemon/resource/model_provider.h>
@@ -499,14 +505,43 @@ public:
         return metadata::legacySnapshotEntries(all.value());
     }
 
+    Result<std::unordered_map<int64_t, std::vector<metadata::DocumentSnapshotEntry>>>
+    getDocumentSnapshotsBatch(std::span<const int64_t> documentIds) override {
+        std::unordered_map<int64_t, std::vector<metadata::DocumentSnapshotEntry>> out;
+        out.reserve(documentIds.size());
+        for (const int64_t id : documentIds) {
+            if (out.contains(id)) {
+                continue;
+            }
+            auto single = getDocumentSnapshots(id);
+            if (!single) {
+                return single.error();
+            }
+            out.emplace(id, std::move(single).value());
+        }
+        return out;
+    }
+
     Result<std::optional<metadata::DocumentInfo>>
-    findDocumentByExactPath(const std::string&) override {
+    findDocumentByExactPath(const std::string& path) override {
         std::lock_guard<std::mutex> lk(mu_);
         if (exactPathError_) {
             return *exactPathError_;
         }
         if (exactPathDocument_.has_value()) {
             return exactPathDocument_;
+        }
+        for (const auto& doc : docs_) {
+            if (doc.filePath == path) {
+                if (auto throwIt = throwOnLookup_.find(doc.sha256Hash);
+                    throwIt != throwOnLookup_.end()) {
+                    throw std::runtime_error(throwIt->second);
+                }
+                if (missingHashes_.count(doc.sha256Hash) > 0) {
+                    return std::optional<metadata::DocumentInfo>(std::nullopt);
+                }
+                return std::optional<metadata::DocumentInfo>(doc);
+            }
         }
         return std::optional<metadata::DocumentInfo>(std::nullopt);
     }
@@ -538,6 +573,11 @@ public:
             docs_.end());
         return Result<void>();
     }
+
+    // The stub has no schema; nothing in it is --immutable. Delete and prune
+    // consult these before deleting, so they must not fall through to SQL.
+    Result<bool> isDocumentImmutable(int64_t) override { return false; }
+    Result<bool> isPathImmutable(const std::string&) override { return false; }
 
 private:
     mutable std::mutex mu_;
@@ -1933,6 +1973,148 @@ TEST_CASE("RequestDispatcher: prune handler covers parsing and execution branche
     }
 }
 
+TEST_CASE("RequestDispatcher: prune preserves surviving paths that share a CAS hash",
+          "[daemon][prune][dispatcher][shared-hash]") {
+    const auto tempDir = makeTempDir("yams_prune_shared_hash_");
+    const auto dbPath =
+        yams::test::migrated_metadata_db_template().clone("yams_prune_shared_hash_db_");
+
+    // Declared first so temp artifacts are removed last, even on early REQUIRE failure.
+    struct TempArtifactCleanup {
+        std::filesystem::path dir;
+        std::filesystem::path db;
+        ~TempArtifactCleanup() {
+            yams::test::remove_sqlite_artifacts(db);
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } tempCleanup{tempDir, dbPath};
+
+    metadata::ConnectionPoolConfig poolCfg;
+    poolCfg.minConnections = 1;
+    poolCfg.maxConnections = 4;
+    auto pool = std::make_shared<metadata::ConnectionPool>(dbPath.string(), poolCfg);
+    REQUIRE(pool->initialize().has_value());
+
+    struct PoolShutdownGuard {
+        std::shared_ptr<metadata::ConnectionPool>& poolRef;
+        ~PoolShutdownGuard() {
+            if (poolRef) {
+                poolRef->shutdown();
+                poolRef.reset();
+            }
+        }
+    } poolShutdownGuard{pool};
+
+    auto repo = std::make_shared<metadata::MetadataRepository>(
+        *pool, nullptr, metadata::MetadataRepository::SchemaBootstrapMode::AssumeReady);
+    REQUIRE(repo->supportsDocumentPaths());
+
+    auto storeRes = api::ContentStoreBuilder()
+                        .withStoragePath(tempDir / "storage")
+                        .withChunkSize(65536)
+                        .withCompression(false)
+                        .withDeduplication(true)
+                        .build();
+    REQUIRE(storeRes.has_value());
+    std::shared_ptr<api::IContentStore> store(std::move(storeRes).value());
+
+    DaemonConfig cfg;
+    cfg.dataDir = tempDir;
+
+    StubLifecycle lifecycle;
+    StateComponent state;
+    state.readiness.contentStoreReady.store(true, std::memory_order_relaxed);
+    state.readiness.metadataRepoReady.store(true, std::memory_order_relaxed);
+    DaemonLifecycleFsm lifecycleFsm;
+    ServiceManager svc(cfg, state, lifecycleFsm);
+    svc.__test_setMetadataRepo(repo);
+    svc.__test_setContentStore(store);
+
+    // Stop and join WorkCoordinator (including detached prune coroutines) before releasing
+    // repo/store/pool or deleting temp files.
+    struct ServiceShutdownGuard {
+        ServiceManager& svcRef;
+        ~ServiceShutdownGuard() {
+            svcRef.shutdown();
+            svcRef.__test_setMetadataRepo(nullptr);
+            svcRef.__test_setContentStore(nullptr);
+        }
+    } serviceShutdownGuard{svc};
+
+    auto docSvc = app::services::makeDocumentService(svc.getAppContext());
+    REQUIRE(docSvc != nullptr);
+
+    auto storeFile = [&](const std::string& relPath, const std::string& content) {
+        const auto diskPath = tempDir / "corpus" / relPath;
+        std::filesystem::create_directories(diskPath.parent_path());
+        {
+            std::ofstream out(diskPath, std::ios::binary | std::ios::trunc);
+            out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        }
+        app::services::StoreDocumentRequest sreq;
+        sreq.path = diskPath.string();
+        sreq.name = relPath;
+        auto res = docSvc->store(sreq);
+        if (!res) {
+            FAIL("store failed for " << relPath << ": " << res.error().message);
+        }
+        return res.value().hash;
+    };
+
+    // Order A: prune target stored first, surviving source file stored second (empty SHA-256).
+    const std::string emptyHashLog = storeFile("logs/empty.log", "");
+    const std::string emptyHashPy = storeFile("src/__init__.py", "");
+    REQUIRE(emptyHashLog == emptyHashPy);
+
+    // Order B: surviving source file stored first, prune target stored second (shared non-empty).
+    const std::string sharedPayload = "shared-identical-payload-bytes";
+    const std::string sharedHashPy = storeFile("src/keep.py", sharedPayload);
+    const std::string sharedHashLog = storeFile("logs/dup.log", sharedPayload);
+    REQUIRE(sharedHashPy == sharedHashLog);
+
+    // Confirm all four logical paths are indexed before prune runs.
+    REQUIRE(repo->findDocumentByExactPath("logs/empty.log").value().has_value());
+    REQUIRE(repo->findDocumentByExactPath("src/__init__.py").value().has_value());
+    REQUIRE(repo->findDocumentByExactPath("src/keep.py").value().has_value());
+    REQUIRE(repo->findDocumentByExactPath("logs/dup.log").value().has_value());
+
+    RequestDispatcher dispatcher(&lifecycle, &svc, &state);
+
+    PruneRequest req;
+    req.dryRun = false;
+    req.categories = {"logs"};
+
+    auto resp = dispatchRequest(dispatcher, Request{req});
+    REQUIRE(std::holds_alternative<PruneResponse>(resp));
+
+    // Wait until both pruned log paths are gone from exact path lookup.
+    REQUIRE(waitForCondition([&] {
+        auto log1 = repo->findDocumentByExactPath("logs/empty.log");
+        auto log2 = repo->findDocumentByExactPath("logs/dup.log");
+        return log1 && !log1.value().has_value() && log2 && !log2.value().has_value();
+    }));
+
+    // Surviving non-log paths sharing the exact same hashes must remain indexed and readable!
+    auto pyInit = repo->findDocumentByExactPath("src/__init__.py");
+    REQUIRE(pyInit.has_value());
+    REQUIRE(pyInit.value().has_value());
+    CHECK(pyInit.value()->sha256Hash == emptyHashPy);
+    auto pyInitBytes = store->retrieveBytes(emptyHashPy);
+    REQUIRE(pyInitBytes.has_value());
+    CHECK(pyInitBytes.value().empty());
+
+    auto pyKeep = repo->findDocumentByExactPath("src/keep.py");
+    REQUIRE(pyKeep.has_value());
+    REQUIRE(pyKeep.value().has_value());
+    CHECK(pyKeep.value()->sha256Hash == sharedHashPy);
+    auto pyKeepBytes = store->retrieveBytes(sharedHashPy);
+    REQUIRE(pyKeepBytes.has_value());
+    std::string retrieved(reinterpret_cast<const char*>(pyKeepBytes.value().data()),
+                          pyKeepBytes.value().size());
+    CHECK(retrieved == sharedPayload);
+}
+
 TEST_CASE("RequestDispatcher: model handlers cover validation and status branches",
           "[daemon][model][dispatcher]") {
     DaemonConfig cfg;
@@ -3291,6 +3473,78 @@ TEST_CASE("RequestDispatcher: document handlers cover direct helper and error br
         CHECK(addResp.documentsAdded == 0);
         CHECK(addResp.hash.empty());
         CHECK(addResp.message == "Queued for deferred processing (system under pressure).");
+    }
+
+    SECTION("add document fails fast on schema validation before async directory enqueue") {
+        const auto cfgDir = makeTempDir("yams_documents_schema_gate_");
+        const auto configPath = cfgDir / "config.toml";
+        const auto schemasPath = cfgDir / "schemas.toml";
+        {
+            std::ofstream out(schemasPath, std::ios::trunc);
+            REQUIRE(out.good());
+            out << "[profiles.research_dir]\n"
+                   "match_collection = \"research\"\n"
+                   "required = [\"task\", \"owner\"]\n"
+                   "mode = \"error\"\n";
+        }
+        yams::test::ScopedEnvVar configEnv("YAMS_CONFIG", configPath.string());
+        yams::test::ScopedEnvVar compatConfigEnv("YAMS_CONFIG_PATH", std::nullopt);
+        yams::config::clearSchemaProfilesCache();
+        auto cleanup = ScopeExit([&] {
+            yams::config::clearSchemaProfilesCache();
+            drainStoreDocumentTasks();
+        });
+        drainStoreDocumentTasks();
+
+        AddDocumentRequest req;
+        req.path = makeTempDir("yams_documents_schema_dir_").string();
+        req.recursive = true;
+        req.collection = "research";
+        req.metadata = {{"task", "t-1"}}; // missing required 'owner'
+
+        auto resp = dispatchRequest(dispatcher, Request{req});
+        REQUIRE(std::holds_alternative<ErrorResponse>(resp));
+        const auto& err = std::get<ErrorResponse>(resp);
+        CHECK(err.code == ErrorCode::ValidationError);
+        CHECK(err.message.find("research_dir") != std::string::npos);
+        CHECK(err.message.find("owner") != std::string::npos);
+
+        auto channel = getStoreDocumentTaskChannel();
+        InternalEventBus::StoreDocumentTask popped;
+        CHECK_FALSE(channel->try_pop(popped));
+    }
+
+    SECTION("add document fails closed with IOError when schemas.toml cannot be stat'd") {
+        const auto cfgDir = makeTempDir("yams_documents_schema_io_err_");
+        const auto configPath = cfgDir / "config.toml";
+        const auto schemasPath = cfgDir / "schemas.toml";
+        std::error_code linkEc;
+        std::filesystem::create_symlink("schemas.toml", schemasPath, linkEc);
+        if (!linkEc) {
+            yams::test::ScopedEnvVar configEnv("YAMS_CONFIG", configPath.string());
+            yams::test::ScopedEnvVar compatConfigEnv("YAMS_CONFIG_PATH", std::nullopt);
+            yams::config::clearSchemaProfilesCache();
+            auto cleanup = ScopeExit([&] {
+                yams::config::clearSchemaProfilesCache();
+                drainStoreDocumentTasks();
+            });
+            drainStoreDocumentTasks();
+
+            AddDocumentRequest req;
+            req.path = makeTempDir("yams_documents_schema_io_dir_").string();
+            req.recursive = true;
+            req.collection = "research";
+            req.metadata = {{"task", "t-1"}};
+
+            auto resp = dispatchRequest(dispatcher, Request{req});
+            REQUIRE(std::holds_alternative<ErrorResponse>(resp));
+            const auto& err = std::get<ErrorResponse>(resp);
+            CHECK(err.code == ErrorCode::IOError);
+
+            auto channel = getStoreDocumentTaskChannel();
+            InternalEventBus::StoreDocumentTask popped;
+            CHECK_FALSE(channel->try_pop(popped));
+        }
     }
 
     SECTION("add document reports resource exhaustion when pressure queue is full") {
@@ -5724,6 +5978,155 @@ TEST_CASE("RequestDispatcher: graph query and ingest handlers cover dispatcher b
         const auto siblingDocs = listScoped("document", fixture.testDir / "corp");
         CHECK(siblingDocs.totalNodesFound == 0);
         CHECK(siblingDocs.connectedNodes.empty());
+    }
+
+    SECTION("graph link and unlink enforce namespace ownership") {
+        fixture.initMetadata();
+        fixture.upsertNode("paper:link-a", "A", "paper");
+        fixture.upsertNode("paper:link-b", "B", "paper");
+
+        GraphLinkRequest link;
+        link.src = "paper:link-a";
+        link.dst = "paper:link-b";
+        link.relation = "SUPPORTS";
+        link.weight = 0.75f;
+        link.ns = "opencode-blackboard";
+        link.note = "verified";
+        link.properties = {{"source", "ci"}};
+        auto linked = dispatchRequest(*fixture.dispatcher, Request{link});
+        REQUIRE(std::holds_alternative<GraphLinkResponse>(linked));
+        const auto& linkResp = std::get<GraphLinkResponse>(linked);
+        CHECK(linkResp.success);
+        CHECK(linkResp.inserted);
+        CHECK(linkResp.relation == "supports");
+        CHECK(linkResp.ns == "opencode-blackboard");
+        CHECK(linkResp.srcNodeKey == "paper:link-a");
+        CHECK(linkResp.dstNodeKey == "paper:link-b");
+        CHECK(linkResp.propertiesJson.find("source") != std::string::npos);
+
+        GraphUnlinkRequest wrongNs;
+        wrongNs.src = "paper:link-a";
+        wrongNs.dst = "paper:link-b";
+        wrongNs.relation = "supports";
+        wrongNs.ns = "other";
+        auto refused = dispatchRequest(*fixture.dispatcher, Request{wrongNs});
+        REQUIRE(std::holds_alternative<GraphUnlinkResponse>(refused));
+        CHECK(std::get<GraphUnlinkResponse>(refused).matched);
+        CHECK(std::get<GraphUnlinkResponse>(refused).refused);
+        CHECK(std::get<GraphUnlinkResponse>(refused).refuseReason == "ns_mismatch");
+
+        GraphUnlinkRequest dry;
+        dry.src = "paper:link-a";
+        dry.dst = "paper:link-b";
+        dry.relation = "supports";
+        dry.ns = "opencode-blackboard";
+        dry.dryRun = true;
+        auto dryResp = dispatchRequest(*fixture.dispatcher, Request{dry});
+        REQUIRE(std::holds_alternative<GraphUnlinkResponse>(dryResp));
+        CHECK(std::get<GraphUnlinkResponse>(dryResp).matched);
+        CHECK_FALSE(std::get<GraphUnlinkResponse>(dryResp).removed);
+        CHECK(std::get<GraphUnlinkResponse>(dryResp).dryRun);
+
+        GraphUnlinkRequest unlink = dry;
+        unlink.dryRun = false;
+        auto removed = dispatchRequest(*fixture.dispatcher, Request{unlink});
+        REQUIRE(std::holds_alternative<GraphUnlinkResponse>(removed));
+        CHECK(std::get<GraphUnlinkResponse>(removed).removed);
+        CHECK_FALSE(std::get<GraphUnlinkResponse>(removed).refused);
+
+        auto again = dispatchRequest(*fixture.dispatcher, Request{unlink});
+        REQUIRE(std::holds_alternative<GraphUnlinkResponse>(again));
+        CHECK_FALSE(std::get<GraphUnlinkResponse>(again).matched);
+
+        GraphUnlinkRequest missingNs = unlink;
+        missingNs.ns.clear();
+        auto bad = dispatchRequest(*fixture.dispatcher, Request{missingNs});
+        REQUIRE(std::holds_alternative<ErrorResponse>(bad));
+        CHECK(std::get<ErrorResponse>(bad).code == ErrorCode::InvalidArgument);
+    }
+
+    SECTION("graph link resolves documents, rejects ambiguous hashes, and preserves namespaces") {
+        fixture.initMetadata();
+        const auto specPath = fixture.testDir / "spec.md";
+        const auto resultPath = fixture.testDir / "result.md";
+        {
+            std::ofstream out(specPath);
+            out << "spec body";
+        }
+        {
+            std::ofstream out(resultPath);
+            out << "result body";
+        }
+        const std::string hashA = "abc123" + std::string(58, 'a');
+        const std::string hashB = "abc123" + std::string(58, 'b');
+        REQUIRE(
+            fixture.repo->insertDocument(makeGraphDispatcherDocument(specPath, hashA)).has_value());
+        REQUIRE(fixture.repo->insertDocument(makeGraphDispatcherDocument(resultPath, hashB))
+                    .has_value());
+
+        GraphLinkRequest link;
+        link.src = hashA;
+        link.dst = "result.md";
+        link.relation = "supports";
+        link.properties = {{"ns", "audit"}, {"source", "ci"}};
+        auto linked = dispatchRequest(*fixture.dispatcher, Request{link});
+        REQUIRE(std::holds_alternative<GraphLinkResponse>(linked));
+        const auto& linkResp = std::get<GraphLinkResponse>(linked);
+        CHECK(linkResp.success);
+        CHECK(linkResp.inserted);
+        CHECK(linkResp.ns == "audit");
+        CHECK(linkResp.srcNodeKey == "doc:" + hashA);
+        CHECK(linkResp.dstNodeKey == "doc:" + hashB);
+        CHECK(linkResp.propertiesJson.find("\"ns\":\"audit\"") != std::string::npos);
+        auto docNode = fixture.kgStore->getNodeByKey("doc:" + hashA);
+        REQUIRE(docNode.has_value());
+        REQUIRE(docNode.value().has_value());
+        CHECK_FALSE(docNode.value()->properties.has_value());
+
+        GraphLinkRequest conflict = link;
+        conflict.properties = {{"ns", "other"}};
+        auto conflictResp = dispatchRequest(*fixture.dispatcher, Request{conflict});
+        REQUIRE(std::holds_alternative<GraphLinkResponse>(conflictResp));
+        CHECK_FALSE(std::get<GraphLinkResponse>(conflictResp).success);
+        REQUIRE_FALSE(std::get<GraphLinkResponse>(conflictResp).nsConflicts.empty());
+
+        GraphLinkRequest ambiguous = link;
+        ambiguous.src = "abc123";
+        auto ambiguousResp = dispatchRequest(*fixture.dispatcher, Request{ambiguous});
+        REQUIRE(std::holds_alternative<ErrorResponse>(ambiguousResp));
+        CHECK(std::get<ErrorResponse>(ambiguousResp).code == ErrorCode::InvalidOperation);
+
+        for (const auto* bad : {"doc:%", "doc:a"}) {
+            GraphLinkRequest invalid = link;
+            invalid.src = bad;
+            auto resp = dispatchRequest(*fixture.dispatcher, Request{invalid});
+            REQUIRE(std::holds_alternative<ErrorResponse>(resp));
+            CHECK(std::get<ErrorResponse>(resp).code == ErrorCode::NotFound);
+        }
+
+        // Explicit cwd resolves a relative document name without relying on daemon cwd.
+        GraphLinkRequest relative = link;
+        relative.src = "spec.md";
+        relative.dst = hashB;
+        relative.relation = "refines";
+        relative.cwd = fixture.testDir.string();
+        auto relativeResp = dispatchRequest(*fixture.dispatcher, Request{relative});
+        REQUIRE(std::holds_alternative<GraphLinkResponse>(relativeResp));
+        CHECK(std::get<GraphLinkResponse>(relativeResp).success);
+
+        auto u1 = fixture.upsertNode("paper:unowned-a", "A", "paper");
+        auto u2 = fixture.upsertNode("paper:unowned-b", "B", "paper");
+        fixture.addEdge(u1, u2, "mentions");
+        GraphUnlinkRequest unowned;
+        unowned.src = "paper:unowned-a";
+        unowned.dst = "paper:unowned-b";
+        unowned.relation = "mentions";
+        unowned.ns = "audit";
+        auto unownedResp = dispatchRequest(*fixture.dispatcher, Request{unowned});
+        REQUIRE(std::holds_alternative<GraphUnlinkResponse>(unownedResp));
+        CHECK(std::get<GraphUnlinkResponse>(unownedResp).matched);
+        CHECK(std::get<GraphUnlinkResponse>(unownedResp).refused);
+        CHECK(std::get<GraphUnlinkResponse>(unownedResp).refuseReason == "unowned");
     }
 
     SECTION("graph query list by type reports store errors") {

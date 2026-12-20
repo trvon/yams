@@ -7,10 +7,12 @@
 #include <regex>
 #include <boost/asio/post.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <yams/api/content_store.h>
 #include <yams/common/fs_utils.h>
 #include <yams/daemon/components/dispatch_response.hpp>
 #include <yams/daemon/components/RequestDispatcher.h>
 #include <yams/daemon/components/ServiceManager.h>
+#include <yams/metadata/metadata_repository.h>
 #undef YAMS_DAEMON_TEST_HOOKS_IMPL
 
 namespace yams::daemon {

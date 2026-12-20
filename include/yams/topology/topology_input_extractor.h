@@ -1,14 +1,19 @@
 #pragma once
 
-#include <yams/metadata/knowledge_graph_store.h>
-#include <yams/metadata/metadata_repository.h>
 #include <yams/topology/topology_artifacts.h>
 
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
+
+namespace yams::metadata {
+class IMetadataRepository;
+class KnowledgeGraphStore;
+} // namespace yams::metadata
 
 namespace yams::vector {
 class VectorDatabase;

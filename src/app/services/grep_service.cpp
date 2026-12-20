@@ -1,4 +1,4 @@
-#include "../../cli/hot_cold_utils.h"
+#include <yams/api/content_store.h>
 #include <yams/app/services/grep_regex.hpp>
 #include <yams/app/services/literal_extractor.hpp>
 #include <yams/app/services/path_projection.hpp>
@@ -6,6 +6,7 @@
 #include <yams/app/services/service_utils.hpp>
 #include <yams/app/services/services.hpp>
 #include <yams/app/services/simd_newline_scanner.hpp>
+#include <yams/app/services/verified_blob_cache.hpp>
 #include <yams/common/fs_utils.h>
 #include <yams/common/string_utils.h>
 #include <yams/common/utf8_utils.h>
@@ -26,10 +27,12 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <future>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #ifndef _WIN32
 #include <unistd.h>
@@ -68,18 +71,55 @@ struct PathTreeConfigSettings {
 };
 
 static PathTreeConfigSettings loadPathTreeConfigSettings() {
+    struct CachedTomlSettings {
+        std::shared_mutex mutex;
+        bool initialized{false};
+        std::filesystem::path path;
+        bool exists{false};
+        std::filesystem::file_time_type mtime{};
+        PathTreeConfigSettings fileDefaults{};
+    };
+    static CachedTomlSettings s_cache;
+
     PathTreeConfigSettings cfg;
-    if (const auto cfgPath = yams::config::get_config_path(); std::filesystem::exists(cfgPath)) {
-        auto values = yams::config::parse_simple_toml(cfgPath);
-        if (auto it = values.find("search.path_tree.enable"); it != values.end()) {
-            auto v = yams::common::asciiToLowerCopy(it->second);
-            cfg.enabled = (v == "1" || v == "true" || v == "yes" || v == "on");
+    const auto cfgPath = yams::config::get_config_path();
+    std::error_code mtimeEc;
+    const auto currentMtime = std::filesystem::last_write_time(cfgPath, mtimeEc);
+    const bool currentExists = !mtimeEc;
+
+    bool cacheHit = false;
+    {
+        std::shared_lock<std::shared_mutex> lock(s_cache.mutex);
+        if (s_cache.initialized && s_cache.path == cfgPath && s_cache.exists == currentExists &&
+            (!currentExists || s_cache.mtime == currentMtime)) {
+            cfg = s_cache.fileDefaults;
+            cacheHit = true;
         }
-        if (auto it = values.find("search.path_tree.mode"); it != values.end()) {
-            auto v = yams::common::asciiToLowerCopy(it->second);
-            if (v == "preferred" || v == "fallback")
-                cfg.mode = v;
+    }
+
+    if (!cacheHit) {
+        PathTreeConfigSettings parsed;
+        if (currentExists) {
+            auto values = yams::config::parse_simple_toml(cfgPath);
+            if (auto it = values.find("search.path_tree.enable"); it != values.end()) {
+                auto v = yams::common::asciiToLowerCopy(it->second);
+                parsed.enabled = (v == "1" || v == "true" || v == "yes" || v == "on");
+            }
+            if (auto it = values.find("search.path_tree.mode"); it != values.end()) {
+                auto v = yams::common::asciiToLowerCopy(it->second);
+                if (v == "preferred" || v == "fallback")
+                    parsed.mode = v;
+            }
         }
+        {
+            std::unique_lock<std::shared_mutex> lock(s_cache.mutex);
+            s_cache.initialized = true;
+            s_cache.path = cfgPath;
+            s_cache.exists = currentExists;
+            s_cache.mtime = currentMtime;
+            s_cache.fileDefaults = parsed;
+        }
+        cfg = std::move(parsed);
     }
 
     if (const auto envEnable = yams::config::getenv_optional("YAMS_GREP_PATH_TREE")) {
@@ -100,19 +140,54 @@ static PathTreeConfigSettings loadPathTreeConfigSettings() {
     return cfg;
 }
 
+static bool needsLexicalNormalization(std::string_view path) noexcept {
+    const std::size_t n = path.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const char c = path[i];
+        if (c == '\\') {
+            return true;
+        }
+#if defined(_WIN32)
+        if (c == ':') {
+            return true;
+        }
+#endif
+        if (c == '/' && i + 1 < n && path[i + 1] == '/') {
+            return true;
+        }
+        if (c == '.' && (i == 0 || path[i - 1] == '/')) {
+            if (i + 1 == n || path[i + 1] == '/') {
+                return true;
+            }
+            if (path[i + 1] == '.' && (i + 2 == n || path[i + 2] == '/')) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static std::string normalizePathForCompare(const std::string& path) {
     if (path.empty())
         return {};
-    std::filesystem::path fs(path);
-    auto normalized = fs.lexically_normal();
-    std::string out = normalized.generic_string();
-    if (out.empty()) {
-        out = fs.generic_string();
+    std::string out;
+    if (!needsLexicalNormalization(path)) {
+        out = path;
+    } else {
+        std::filesystem::path fs(path);
+        auto normalized = fs.lexically_normal();
+        out = normalized.generic_string();
+        if (out.empty()) {
+            out = fs.generic_string();
+        }
     }
     out = yams::common::canonicalizeMacPathAlias(std::move(out));
 #if defined(_WIN32) || defined(__APPLE__)
-    std::transform(out.begin(), out.end(), out.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c + ('a' - 'A'));
+        }
+    }
 #endif
     return out;
 }
@@ -265,9 +340,17 @@ static std::size_t annotateResultRelations(std::vector<GrepFileResult>& results,
     }
 
     const std::size_t count = std::min(results.size(), maxFiles);
-    std::size_t enriched = 0;
+    std::vector<metadata::FileRelationQuery> queries;
+    queries.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
-        auto summary = metadata::collectFileRelationSummary(kgStore, results[i].file);
+        queries.push_back(
+            metadata::FileRelationQuery{.path = results[i].file, .hash = std::nullopt});
+    }
+
+    const auto summaries = metadata::collectFileRelationSummariesBatch(kgStore, queries);
+    std::size_t enriched = 0;
+    for (std::size_t i = 0; i < count && i < summaries.size(); ++i) {
+        const auto& summary = summaries[i];
         if (!summary.has_value()) {
             continue;
         }
@@ -299,6 +382,7 @@ public:
 
     Result<GrepResponse> grep(const GrepRequest& req) override {
         YAMS_ZONE_SCOPED_N("grep_service::grep");
+        metadata::MetadataOpScope opScope("client_grep");
         ActiveGrepRequestGuard activeGuard(g_activeGrepRequests);
         auto grep_start_time = GrepClock::now();
         YAMS_PLOT("grep::active_requests", activeGuard.active());
@@ -404,8 +488,32 @@ public:
         // --- Candidate Document Discovery ---
         std::vector<metadata::GrepCandidateProjection> docs;
         std::unordered_set<std::string> seenPaths;
+        const auto canSkipSeenPathsAfterQuery = [&]() noexcept {
+            return ctx_.metadataRepo->supportsDocumentPaths() &&
+                   !ctx_.metadataRepo->hasLegacyPathlessDocs();
+        };
 
-        auto addDocs = [&](std::vector<metadata::GrepCandidateProjection> newDocs) {
+        auto addDocs = [&](std::vector<metadata::GrepCandidateProjection> newDocs,
+                           bool preDeduplicated = false) {
+            if (newDocs.empty()) {
+                return;
+            }
+            // Fast-path: when candidate discovery runs a single query over document_path_heads
+            // (PRIMARY KEY on normalized file_path, no legacy pathless rows), avoid allocating
+            // an unordered_set of thousands of path strings and scanning every path.
+            if (docs.empty() && preDeduplicated) {
+                docs = std::move(newDocs);
+                return;
+            }
+            if (seenPaths.empty() && !docs.empty()) {
+                seenPaths.reserve(docs.size() + newDocs.size());
+                for (const auto& existing : docs) {
+                    seenPaths.insert(normalizePathForCompare(existing.filePath));
+                }
+            } else {
+                seenPaths.reserve(seenPaths.size() + newDocs.size());
+            }
+            docs.reserve(docs.size() + newDocs.size());
             for (auto& d : newDocs) {
                 if (seenPaths.insert(normalizePathForCompare(d.filePath)).second) {
                     docs.push_back(std::move(d));
@@ -480,8 +588,7 @@ public:
         constexpr std::size_t kUncoveredFallbackLimit = 10000;
         auto tryTrigramCandidateDiscovery = [&]() -> bool {
             if (req.invert || req.filesWithoutMatch || !req.tags.empty() ||
-                trigramRequiredLiterals.empty() ||
-                !ctx_.metadataRepo->grepTrigramIndexAvailable()) {
+                trigramRequiredLiterals.empty() || !ctx_.metadataRepo->grepTrigramHasCoverage()) {
                 return false;
             }
             auto matchesRes = retryMetadataOp(
@@ -516,6 +623,7 @@ public:
                               "uncovered -> short-circuit empty");
                 return true;
             }
+            const bool singleChunkCandidates = candidateIds.size() <= 300;
             metadata::DocumentQueryOptions opts;
             opts.usePathLocations = true;
             opts.currentPathsOnly = true;
@@ -527,7 +635,8 @@ public:
             if (!candidatesRes) {
                 return false;
             }
-            addDocs(std::move(candidatesRes.value()));
+            addDocs(std::move(candidatesRes.value()),
+                    singleChunkCandidates && canSkipSeenPathsAfterQuery());
             trigramPreFiltered = true;
             spdlog::debug("[GrepService] Trigram-first candidate discovery: {} hits + {} uncovered "
                           "-> {} candidate docs",
@@ -626,7 +735,7 @@ public:
                         },
                         4, std::chrono::milliseconds(25), &metadataTelemetry);
                     if (allDocsRes) {
-                        addDocs(std::move(allDocsRes.value()));
+                        addDocs(std::move(allDocsRes.value()), canSkipSeenPathsAfterQuery());
                     }
                 }
             } else if (!req.includePatterns.empty()) {
@@ -650,7 +759,7 @@ public:
                     },
                     4, std::chrono::milliseconds(25), &metadataTelemetry);
                 if (allDocsRes) {
-                    addDocs(std::move(allDocsRes.value()));
+                    addDocs(std::move(allDocsRes.value()), canSkipSeenPathsAfterQuery());
                 }
             }
         }
@@ -779,6 +888,31 @@ public:
                     dotPos != std::string_view::npos && dotPos < filePathView.size() - 1) {
                     ext = filePathView.substr(dotPos + 1);
                 }
+                // Fast-path common source/text extensions that are never binary build artifacts.
+                auto isCommonSourceExt = [](std::string_view e) noexcept -> bool {
+                    switch (e.size()) {
+                        case 1:
+                            return e == "c" || e == "h";
+                        case 2:
+                            return e == "cc" || e == "hh" || e == "py" || e == "rs" || e == "go" ||
+                                   e == "ts" || e == "js" || e == "md" || e == "sh";
+                        case 3:
+                            return e == "cpp" || e == "hpp" || e == "cxx" || e == "hxx" ||
+                                   e == "txt" || e == "yml" || e == "xml" || e == "sql" ||
+                                   e == "css" || e == "tsx" || e == "jsx" || e == "lua";
+                        case 4:
+                            return e == "json" || e == "yaml" || e == "toml" || e == "html" ||
+                                   e == "java" || e == "conf";
+                        case 5:
+                            return e == "build" || e == "meson" || e == "cmake" || e == "swift" ||
+                                   e == "proto";
+                        default:
+                            return false;
+                    }
+                };
+                if (isCommonSourceExt(ext)) {
+                    return false;
+                }
 
                 std::string_view leafName = filePathView;
                 if (const auto slashPos = filePathView.find_last_of("/\\");
@@ -852,8 +986,7 @@ public:
         const auto trigramStart = GrepClock::now();
         if (ctx_.metadataRepo && !trigramPreFiltered && !req.invert && !req.filesWithoutMatch &&
             !docs.empty()) {
-            if (!trigramRequiredLiterals.empty() &&
-                ctx_.metadataRepo->grepTrigramIndexAvailable()) {
+            if (!trigramRequiredLiterals.empty() && ctx_.metadataRepo->grepTrigramHasCoverage()) {
                 auto matches = ctx_.metadataRepo->grepTrigramMatches(trigramRequiredLiterals);
                 if (matches && matches.value()) {
                     auto coverage = ctx_.metadataRepo->grepTrigramCoverage();
@@ -896,17 +1029,27 @@ public:
         spdlog::debug("[GrepService] Using consolidated content scan path (CAS first, "
                       "extracted content fallback)");
 
-        // Dynamic, bounded parallelism (config-free): cap to a conservative small number
-        size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
-        size_t rec = hw > 1 ? (hw - 1) : 1;
+        // Dynamic, bounded parallelism: prefer the host-provided governor budget (avoids raw
+        // hardware_concurrency() + getloadavg() syscalls per RPC in daemon mode) and scale down
+        // intra-request fanout as concurrent grep requests rise.
+        size_t rec = 1;
+        size_t hw = 1;
+        if (ctx_.grepWorkerCapProvider) {
+            const uint32_t governedCap = std::max<uint32_t>(1u, ctx_.grepWorkerCapProvider());
+            hw = static_cast<size_t>(governedCap);
+            rec = hw;
+        } else {
+            hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+            rec = hw > 1 ? (hw - 1) : 1;
 #if !defined(_WIN32) && !defined(__ANDROID__)
-        double loads[3] = {0, 0, 0};
-        if (getloadavg(loads, 3) == 3) {
-            double load1 = loads[0];
-            double capacity = std::max(0.0, static_cast<double>(hw) - load1);
-            rec = static_cast<size_t>(std::clamp(capacity, 1.0, static_cast<double>(hw)));
-        }
+            double loads[3] = {0, 0, 0};
+            if (getloadavg(loads, 3) == 3) {
+                double load1 = loads[0];
+                double capacity = std::max(0.0, static_cast<double>(hw) - load1);
+                rec = static_cast<size_t>(std::clamp(capacity, 1.0, static_cast<double>(hw)));
+            }
 #endif
+        }
         size_t perRequestCap = 4;
         if (activeGuard.active() >= 4) {
             perRequestCap = 1;
@@ -961,6 +1104,18 @@ public:
         workerBreakdowns.reserve(workers);
 
         constexpr size_t kContentBatchSize = 32;
+#ifdef TRACY_ENABLE
+        const bool collectDetailedTiming = true;
+#else
+        const bool collectDetailedTiming = spdlog::should_log(spdlog::level::debug);
+#endif
+        const auto extractBasename = [](std::string_view p) noexcept -> std::string_view {
+            while (!p.empty() && (p.back() == '/' || p.back() == '\\')) {
+                p.remove_suffix(1);
+            }
+            const auto pos = p.find_last_of("/\\");
+            return (pos == std::string_view::npos) ? p : p.substr(pos + 1);
+        };
 
         auto worker = [&]() {
             YAMS_ZONE_SCOPED_N("grep_service::worker_thread");
@@ -975,6 +1130,7 @@ public:
             std::uint64_t localContentRetrievalMs = 0;
             const auto workerStart = GrepClock::now();
             std::vector<size_t> docBatchIndices;
+            std::vector<std::string> localFilesWithout;
             docBatchIndices.reserve(kContentBatchSize);
 
             while (true) {
@@ -1004,31 +1160,13 @@ public:
                     break;
 
                 std::unordered_map<int64_t, metadata::DocumentContent> extractedContentBatch;
-                if (ctx_.metadataRepo) {
-                    std::vector<int64_t> extractedDocIds;
-                    extractedDocIds.reserve(docBatchIndices.size());
-                    for (size_t docIndex : docBatchIndices) {
-                        const auto& candidate = docs[docIndex];
-                        if (candidate.contentExtracted) {
-                            extractedDocIds.push_back(candidate.id);
-                        }
-                    }
-                    if (!extractedDocIds.empty()) {
-                        const auto batchStart = GrepClock::now();
-                        auto batchResult = retryMetadataOp(
-                            [&]() { return ctx_.metadataRepo->batchGetContent(extractedDocIds); },
-                            4, std::chrono::milliseconds(25), &metadataTelemetry);
-                        localContentRetrievalMs += static_cast<std::uint64_t>(
-                            std::chrono::duration_cast<std::chrono::milliseconds>(GrepClock::now() -
-                                                                                  batchStart)
-                                .count());
-                        if (batchResult) {
-                            extractedContentBatch = std::move(batchResult.value());
-                        }
-                    }
-                }
+                bool fetchedExtractedFallback = false;
 
-                for (size_t docIndex : docBatchIndices) {
+                for (size_t batchPos = 0; batchPos < docBatchIndices.size(); ++batchPos) {
+                    if (stop.load(std::memory_order_relaxed)) {
+                        break;
+                    }
+                    const size_t docIndex = docBatchIndices[batchPos];
                     const auto& doc = docs[docIndex];
                     ++localDocsScanned;
 
@@ -1076,7 +1214,8 @@ public:
                         const char* lineData = line.c_str();
                         const size_t lineLen = line.size();
                         size_t searchOffset = 0;
-                        const auto regexScanStart = GrepClock::now();
+                        const auto regexScanStart =
+                            collectDetailedTiming ? GrepClock::now() : GrepClock::time_point{};
                         while (searchOffset <= lineLen) {
                             ++localRegexSearchCalls;
                             auto m = re.findNext(lineData, lineLen, searchOffset);
@@ -1086,24 +1225,37 @@ public:
                                 ++count;
                             searchOffset = m->position + std::max<size_t>(m->length, 1);
                         }
-                        localRegexScanNs += static_cast<std::uint64_t>(
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(GrepClock::now() -
-                                                                                 regexScanStart)
-                                .count());
+                        if (collectDetailedTiming) {
+                            localRegexScanNs += static_cast<std::uint64_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    GrepClock::now() - regexScanStart)
+                                    .count());
+                        }
                         return count;
                     };
 
                     GrepFileResult fileResult;
-                    fileResult.file = doc.filePath;
-                    fileResult.hash = doc.sha256Hash;
-                    fileResult.fileName = std::filesystem::path(doc.filePath).filename().string();
                     fileResult.matchCount = 0;
                     size_t ln_counter = 0;
+                    const size_t beforeCtx = static_cast<size_t>(
+                        std::max(0, req.context > 0 ? req.context : req.beforeContext));
+                    const size_t afterCtx = static_cast<size_t>(
+                        std::max(0, req.context > 0 ? req.context : req.afterContext));
+                    std::deque<std::string> recentBefore;
+                    std::vector<size_t> pendingAfterMatchIdx;
+                    auto pushBefore = [&](const std::string& sanitizedLine) {
+                        if (beforeCtx == 0)
+                            return;
+                        recentBefore.push_back(sanitizedLine);
+                        if (recentBefore.size() > beforeCtx) {
+                            recentBefore.pop_front();
+                        }
+                    };
                     auto onLine = [&](const std::string& line) {
                         if (stop.load(std::memory_order_relaxed))
                             return;
                         ++ln_counter;
-                        if (budget_ms > 0 && (ln_counter % 64 == 0)) {
+                        if (budget_ms > 0 && (ln_counter & 511U) == 0) {
                             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 GrepClock::now() - start_time);
                             if (elapsed.count() >= budget_ms) {
@@ -1111,6 +1263,24 @@ public:
                                 stop.store(true, std::memory_order_relaxed);
                                 return;
                             }
+                        }
+                        if (!pendingAfterMatchIdx.empty()) {
+                            const std::string sanitized = yams::common::sanitizeUtf8(line);
+                            size_t writeIdx = 0;
+                            for (size_t idx : pendingAfterMatchIdx) {
+                                auto& afterVec = fileResult.matches[idx].after;
+                                afterVec.push_back(sanitized);
+                                if (afterVec.size() < afterCtx) {
+                                    pendingAfterMatchIdx[writeIdx++] = idx;
+                                }
+                            }
+                            pendingAfterMatchIdx.resize(writeIdx);
+                        }
+                        const bool hitPerFileCap =
+                            req.maxCount > 0 &&
+                            static_cast<int>(fileResult.matchCount) >= req.maxCount;
+                        if (hitPerFileCap) {
+                            return;
                         }
                         size_t n = countMatches(line);
                         bool matched = (n > 0);
@@ -1120,8 +1290,12 @@ public:
                                 n = 1;
                             }
                         }
-                        if (!matched)
+                        if (!matched) {
+                            if (beforeCtx > 0) {
+                                pushBefore(yams::common::sanitizeUtf8(line));
+                            }
                             return;
+                        }
 
                         if (max_total_results > 0) {
                             const size_t limit = static_cast<size_t>(max_total_results);
@@ -1150,7 +1324,8 @@ public:
                         ++fileResult.matchedLines;
                         if (req.count)
                             return;
-                        const auto renderFieldsStart = GrepClock::now();
+                        const auto renderFieldsStart =
+                            collectDetailedTiming ? GrepClock::now() : GrepClock::time_point{};
                         GrepMatch gm;
                         gm.matchType =
                             req.literalText ? std::string("literal") : std::string("regex");
@@ -1158,22 +1333,27 @@ public:
                         // Always report the real line; lineNumbers only controls display.
                         gm.lineNumber = ln_counter;
                         gm.line = yams::common::sanitizeUtf8(line);
-                        localMatchRenderNs += static_cast<std::uint64_t>(
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(GrepClock::now() -
-                                                                                 renderFieldsStart)
-                                .count());
+                        if (collectDetailedTiming) {
+                            localMatchRenderNs += static_cast<std::uint64_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    GrepClock::now() - renderFieldsStart)
+                                    .count());
+                        }
                         if (!req.invert && !req.literalText) {
-                            const auto regexScanStart = GrepClock::now();
+                            const auto regexScanStart =
+                                collectDetailedTiming ? GrepClock::now() : GrepClock::time_point{};
                             ++localRegexSearchCalls;
                             auto firstMatch = re.findFirst(line);
                             if (firstMatch) {
                                 gm.columnStart = firstMatch->position + 1;
                                 gm.columnEnd = gm.columnStart + firstMatch->length;
                             }
-                            localRegexScanNs += static_cast<std::uint64_t>(
-                                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                    GrepClock::now() - regexScanStart)
-                                    .count());
+                            if (collectDetailedTiming) {
+                                localRegexScanNs += static_cast<std::uint64_t>(
+                                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        GrepClock::now() - regexScanStart)
+                                        .count());
+                            }
                         } else if (!req.invert && req.literalText) {
                             auto pos = line.find(rawPattern);
                             if (pos != std::string::npos) {
@@ -1181,105 +1361,240 @@ public:
                                 gm.columnEnd = gm.columnStart + rawPattern.size();
                             }
                         }
-                        const auto renderAppendStart = GrepClock::now();
+                        const auto renderAppendStart =
+                            collectDetailedTiming ? GrepClock::now() : GrepClock::time_point{};
+                        if (beforeCtx > 0 && !recentBefore.empty()) {
+                            gm.before.assign(recentBefore.begin(), recentBefore.end());
+                        }
+                        const std::string sanitizedMatchLine = gm.line;
+                        const size_t appendedIdx = fileResult.matches.size();
                         fileResult.matches.push_back(std::move(gm));
-                        localMatchRenderNs += static_cast<std::uint64_t>(
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(GrepClock::now() -
-                                                                                 renderAppendStart)
-                                .count());
+                        if (afterCtx > 0) {
+                            pendingAfterMatchIdx.push_back(appendedIdx);
+                        }
+                        if (beforeCtx > 0) {
+                            pushBefore(sanitizedMatchLine);
+                        }
+                        if (collectDetailedTiming) {
+                            localMatchRenderNs += static_cast<std::uint64_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    GrepClock::now() - renderAppendStart)
+                                    .count());
+                        }
                         ++localMatchesRendered;
                     };
 
                     // Consolidated scan path: prefer indexed blob bytes, then fall back to
                     // extracted indexed text if blob retrieval is unavailable.
-                    if (budget_ms > 0) {
-                        auto e3 = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            GrepClock::now() - start_time);
-                        if (e3.count() >= budget_ms) {
-                            budgetExpired.store(true, std::memory_order_relaxed);
-                            stop.store(true, std::memory_order_relaxed);
-                            break;
+                    const auto retrievalStart =
+                        collectDetailedTiming ? GrepClock::now() : GrepClock::time_point{};
+                    std::shared_ptr<const std::vector<std::byte>> cachedBytes;
+                    bool fileHasCR = false;
+                    bool knownCRStatus = false;
+                    if (ctx_.verifiedBlobCache && !doc.sha256Hash.empty()) {
+                        if (auto entry = ctx_.verifiedBlobCache->getEntry(doc.sha256Hash)) {
+                            cachedBytes = std::move(entry->data);
+                            fileHasCR = entry->hasCarriageReturn;
+                            knownCRStatus = true;
                         }
                     }
-                    const auto retrievalStart = GrepClock::now();
-                    auto bytesResult = ctx_.store->retrieveBytes(doc.sha256Hash);
-                    localContentRetrievalMs += static_cast<std::uint64_t>(
-                        std::chrono::duration_cast<std::chrono::milliseconds>(GrepClock::now() -
-                                                                              retrievalStart)
-                            .count());
+                    std::vector<std::byte> fetchedBytes;
+                    const char* data = nullptr;
+                    size_t dataSize = 0;
+                    bool hasBytes = false;
+                    if (cachedBytes) {
+                        data = reinterpret_cast<const char*>(cachedBytes->data());
+                        dataSize = cachedBytes->size();
+                        hasBytes = true;
+                    } else {
+                        auto bytesResult = ctx_.store->retrieveBytes(doc.sha256Hash);
+                        if (bytesResult) {
+                            if (ctx_.verifiedBlobCache && !doc.sha256Hash.empty() &&
+                                bytesResult.value().size() <=
+                                    ctx_.verifiedBlobCache->maxEntryBytes()) {
+                                auto shared = std::make_shared<const std::vector<std::byte>>(
+                                    std::move(bytesResult).value());
+                                ctx_.verifiedBlobCache->put(doc.sha256Hash, shared);
+                                cachedBytes = std::move(shared);
+                                data = reinterpret_cast<const char*>(cachedBytes->data());
+                                dataSize = cachedBytes->size();
+                            } else {
+                                fetchedBytes = std::move(bytesResult).value();
+                                data = reinterpret_cast<const char*>(fetchedBytes.data());
+                                dataSize = fetchedBytes.size();
+                            }
+                            hasBytes = true;
+                        }
+                    }
+                    if (collectDetailedTiming) {
+                        localContentRetrievalMs += static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(GrepClock::now() -
+                                                                                  retrievalStart)
+                                .count());
+                    }
 
-                    if (bytesResult) {
-                        const auto& bytes = bytesResult.value();
-                        const char* data = reinterpret_cast<const char*>(bytes.data());
-                        const size_t dataSize = bytes.size();
+                    if (hasBytes) {
                         localBytesScanned += dataSize;
+                        if (!knownCRStatus) {
+                            fileHasCR = (dataSize > 0 && memchr(data, '\r', dataSize) != nullptr);
+                        }
 
-                        const char* p = data;
-                        const char* end = data + dataSize;
-                        std::string lineBuffer;
-                        while (p < end) {
-                            if (stop.load(std::memory_order_relaxed))
-                                break;
-                            size_t remaining = static_cast<size_t>(end - p);
-                            size_t nlOffset = SimdNewlineScanner::findNewline(p, remaining);
+                        // Fast path: when no CR stripping, context lines, or inversion are needed
+                        // and we have a required BMH literal, jump directly from match to match
+                        // instead of splitting and copying every non-matching line in the file.
+                        const bool useMatchJump = !req.invert && beforeCtx == 0 && afterCtx == 0 &&
+                                                  bmhSearcher != nullptr && !fileHasCR &&
+                                                  rawPattern.find('\n') == std::string::npos;
+                        if (useMatchJump) {
+                            const std::string_view fileView(data, dataSize);
+                            size_t hitPos = bmhSearcher->find(fileView, 0);
+                            if (hitPos == std::string::npos) {
+                                ++localBmhPrefilterSkips;
+                            } else {
+                                size_t countedOffset = 0;
+                                std::string lineBuffer;
+                                while (hitPos != std::string::npos &&
+                                       !stop.load(std::memory_order_relaxed)) {
+                                    size_t lineStart = hitPos;
+                                    while (lineStart > countedOffset &&
+                                           data[lineStart - 1] != '\n') {
+                                        --lineStart;
+                                    }
+                                    // Advance ln_counter across skipped non-matching lines.
+                                    ln_counter += SimdNewlineScanner::countNewlines(
+                                        data + countedOffset, lineStart - countedOffset);
+                                    const size_t relNl = SimdNewlineScanner::findNewline(
+                                        data + hitPos, dataSize - hitPos);
+                                    const size_t lineEnd = hitPos + relNl;
+                                    lineBuffer.assign(data + lineStart, lineEnd - lineStart);
+                                    onLine(lineBuffer);
 
-                            const char* lineEnd = (nlOffset < remaining) ? (p + nlOffset) : end;
-                            size_t lineLen = static_cast<size_t>(lineEnd - p);
-
-                            size_t trimLen = lineLen;
-                            if (trimLen > 0 && p[trimLen - 1] == '\r')
-                                --trimLen;
-
-                            if (trimLen > 0 && memchr(p, '\r', trimLen) != nullptr) {
-                                lineBuffer.clear();
-                                const char* q = p;
-                                const char* segEnd = p + trimLen;
-                                while (q < segEnd) {
-                                    const char* r = static_cast<const char*>(
-                                        memchr(q, '\r', static_cast<size_t>(segEnd - q)));
-                                    if (!r) {
-                                        lineBuffer.append(q, segEnd);
+                                    if (req.maxCount > 0 &&
+                                        static_cast<int>(fileResult.matchCount) >= req.maxCount) {
                                         break;
                                     }
-                                    lineBuffer.append(q, r);
-                                    q = r + 1;
+
+                                    const size_t nextScan =
+                                        (lineEnd < dataSize) ? (lineEnd + 1) : dataSize;
+                                    countedOffset = nextScan;
+                                    if (nextScan >= dataSize) {
+                                        break;
+                                    }
+                                    hitPos = bmhSearcher->find(fileView, nextScan);
                                 }
-                                onLine(lineBuffer);
-                            } else {
-                                std::string line(p, trimLen);
-                                onLine(line);
                             }
+                        } else {
+                            // Whole-buffer literal pre-check: when no '\r' exists to fuse across CR
+                            // stripping and the required BMH literal does not appear anywhere in
+                            // the file, no line can match.
+                            const bool skipWholeFile =
+                                !req.invert && bmhSearcher != nullptr && !fileHasCR &&
+                                bmhSearcher->find(std::string_view(data, dataSize)) ==
+                                    std::string::npos;
+                            if (skipWholeFile) {
+                                ++localBmhPrefilterSkips;
+                            } else {
+                                const char* p = data;
+                                const char* end = data + dataSize;
+                                std::string lineBuffer;
+                                while (p < end) {
+                                    if (stop.load(std::memory_order_relaxed))
+                                        break;
+                                    size_t remaining = static_cast<size_t>(end - p);
+                                    size_t nlOffset = SimdNewlineScanner::findNewline(p, remaining);
 
-                            if (req.maxCount > 0 &&
-                                static_cast<int>(fileResult.matchCount) >= req.maxCount)
-                                break;
+                                    const char* lineEnd =
+                                        (nlOffset < remaining) ? (p + nlOffset) : end;
+                                    size_t lineLen = static_cast<size_t>(lineEnd - p);
 
-                            p = (nlOffset < remaining) ? (p + nlOffset + 1) : end;
-                        }
-                    } else if (auto extractedIt = extractedContentBatch.find(doc.id);
-                               extractedIt != extractedContentBatch.end()) {
-                        localBytesScanned += extractedIt->second.contentText.size();
-                        std::istringstream iss(extractedIt->second.contentText);
-                        std::string line;
-                        while (std::getline(iss, line)) {
-                            if (!line.empty() && line.back() == '\r')
-                                line.pop_back();
-                            onLine(line);
-                            if (req.maxCount > 0 &&
-                                static_cast<int>(fileResult.matchCount) >= req.maxCount)
-                                break;
-                            if (budget_ms > 0) {
-                                auto e2 = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    GrepClock::now() - start_time);
-                                if (e2.count() >= budget_ms) {
-                                    budgetExpired.store(true, std::memory_order_relaxed);
-                                    stop.store(true, std::memory_order_relaxed);
-                                    break;
+                                    size_t trimLen = lineLen;
+                                    if (fileHasCR && trimLen > 0 && p[trimLen - 1] == '\r')
+                                        --trimLen;
+
+                                    if (fileHasCR && trimLen > 0 &&
+                                        memchr(p, '\r', trimLen) != nullptr) {
+                                        lineBuffer.clear();
+                                        const char* q = p;
+                                        const char* segEnd = p + trimLen;
+                                        while (q < segEnd) {
+                                            const char* r = static_cast<const char*>(
+                                                memchr(q, '\r', static_cast<size_t>(segEnd - q)));
+                                            if (!r) {
+                                                lineBuffer.append(q, segEnd);
+                                                break;
+                                            }
+                                            lineBuffer.append(q, r);
+                                            q = r + 1;
+                                        }
+                                        onLine(lineBuffer);
+                                    } else {
+                                        lineBuffer.assign(p, trimLen);
+                                        onLine(lineBuffer);
+                                    }
+
+                                    if (req.maxCount > 0 &&
+                                        static_cast<int>(fileResult.matchCount) >= req.maxCount &&
+                                        pendingAfterMatchIdx.empty())
+                                        break;
+
+                                    p = (nlOffset < remaining) ? (p + nlOffset + 1) : end;
                                 }
                             }
                         }
                     } else {
-                        continue;
+                        if (!fetchedExtractedFallback && doc.contentExtracted &&
+                            ctx_.metadataRepo) {
+                            fetchedExtractedFallback = true;
+                            std::vector<int64_t> extractedDocIds;
+                            extractedDocIds.reserve(docBatchIndices.size() - batchPos);
+                            for (size_t j = batchPos; j < docBatchIndices.size(); ++j) {
+                                const auto& candidate = docs[docBatchIndices[j]];
+                                if (candidate.contentExtracted) {
+                                    extractedDocIds.push_back(candidate.id);
+                                }
+                            }
+                            if (!extractedDocIds.empty()) {
+                                const auto batchStart = GrepClock::now();
+                                auto batchResult = retryMetadataOp(
+                                    [&]() {
+                                        return ctx_.metadataRepo->batchGetContent(extractedDocIds);
+                                    },
+                                    4, std::chrono::milliseconds(25), &metadataTelemetry);
+                                localContentRetrievalMs += static_cast<std::uint64_t>(
+                                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        GrepClock::now() - batchStart)
+                                        .count());
+                                if (batchResult) {
+                                    extractedContentBatch = std::move(batchResult.value());
+                                }
+                            }
+                        }
+                        if (auto extractedIt = extractedContentBatch.find(doc.id);
+                            extractedIt != extractedContentBatch.end()) {
+                            localBytesScanned += extractedIt->second.contentText.size();
+                            std::istringstream iss(extractedIt->second.contentText);
+                            std::string line;
+                            while (std::getline(iss, line)) {
+                                if (!line.empty() && line.back() == '\r')
+                                    line.pop_back();
+                                onLine(line);
+                                if (req.maxCount > 0 &&
+                                    static_cast<int>(fileResult.matchCount) >= req.maxCount &&
+                                    pendingAfterMatchIdx.empty())
+                                    break;
+                                if (budget_ms > 0) {
+                                    auto e2 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        GrepClock::now() - start_time);
+                                    if (e2.count() >= budget_ms) {
+                                        budgetExpired.store(true, std::memory_order_relaxed);
+                                        stop.store(true, std::memory_order_relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            continue;
+                        }
                     }
 
                     // Early exit shaping for files-only/paths-only
@@ -1289,8 +1604,11 @@ public:
 
                     localLinesScanned += ln_counter;
 
-                    std::lock_guard<std::mutex> lk(outMutex);
                     if (fileResult.matchCount > 0) {
+                        fileResult.file = doc.filePath;
+                        fileResult.hash = doc.sha256Hash;
+                        fileResult.fileName = std::string(extractBasename(doc.filePath));
+                        std::lock_guard<std::mutex> lk(outMutex);
                         spdlog::debug("[GrepService] matched '{}' count={}", fileResult.file,
                                       fileResult.matchCount);
                         if (max_total_results <= 0) {
@@ -1310,8 +1628,16 @@ public:
                             stop.store(true, std::memory_order_relaxed);
                         }
                     } else {
-                        filesWithout.insert(doc.filePath);
+                        localFilesWithout.push_back(doc.filePath);
                     }
+                }
+            }
+
+            if (!localFilesWithout.empty()) {
+                std::lock_guard<std::mutex> lk(outMutex);
+                filesWithout.reserve(filesWithout.size() + localFilesWithout.size());
+                for (auto& fp : localFilesWithout) {
+                    filesWithout.insert(std::move(fp));
                 }
             }
 
@@ -1359,12 +1685,17 @@ public:
 
         {
             YAMS_ZONE_SCOPED_N("grep_service::worker_scan");
-            std::vector<std::thread> ths;
-            ths.reserve(workers);
-            for (size_t t = 0; t < workers; ++t)
-                ths.emplace_back(workerFunc);
-            for (auto& th : ths)
-                th.join();
+            if (workers <= 1) {
+                worker();
+            } else {
+                std::vector<std::thread> ths;
+                ths.reserve(workers - 1);
+                for (size_t t = 1; t < workers; ++t)
+                    ths.emplace_back(workerFunc);
+                worker();
+                for (auto& th : ths)
+                    th.join();
+            }
         }
         if (grepCanceled()) {
             return canceledError();

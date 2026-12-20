@@ -29,4 +29,9 @@ namespace yams::common {
     return value.size() >= 6 && value.size() <= 64 && isHexDigits(value);
 }
 
+/// True when the value is an exact 64-character hexadecimal SHA-256 digest.
+[[nodiscard]] inline bool isSha256Hex(std::string_view value) noexcept {
+    return value.size() == 64 && isHexDigits(value);
+}
+
 } // namespace yams::common

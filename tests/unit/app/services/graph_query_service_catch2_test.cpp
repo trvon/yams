@@ -10,6 +10,7 @@
 
 #include "../../../common/metadata_test_db.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <memory>
 
@@ -561,4 +562,129 @@ TEST_CASE("GraphQueryService: semantic relations rank above structural at same d
     REQUIRE((resp.allConnectedNodes.size() == 2));
     CHECK((resp.allConnectedNodes.front().nodeMetadata.node.nodeKey == "symbol:rank:semantic"));
     CHECK((resp.allConnectedNodes.back().nodeMetadata.node.nodeKey == "symbol:rank:structural"));
+}
+
+TEST_CASE("GraphQueryService: hydrates document tags and enforces maxResultsPerDepth",
+          "[services][graph]") {
+    GraphQueryServiceFixture fixture;
+    auto service = makeGraphQueryService(fixture.kgStore, fixture.metadataRepo);
+    REQUIRE((service != nullptr));
+
+    auto insertDocWithTags = [&](const std::string& path, const std::string& hash,
+                                 const std::vector<std::string>& tags) -> int64_t {
+        DocumentInfo doc;
+        doc.filePath = path;
+        doc.fileName = std::filesystem::path(path).filename().string();
+        doc.sha256Hash = hash;
+        doc.fileSize = 128;
+        doc.mimeType = "text/plain";
+        auto idRes = fixture.metadataRepo->insertDocument(doc);
+        REQUIRE((idRes.has_value()));
+        for (const auto& tag : tags) {
+            REQUIRE(
+                (fixture.metadataRepo->setMetadata(idRes.value(), "tag:" + tag, MetadataValue(tag))
+                     .has_value()));
+        }
+        return idRes.value();
+    };
+
+    const std::string originHash =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const std::string blobHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const std::string docHash = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const std::string extraHash =
+        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+    (void)insertDocWithTags("/repo/origin.txt", originHash, {"origin-tag"});
+    (void)insertDocWithTags("/repo/blob.txt", blobHash, {"alpha", "beta"});
+    (void)insertDocWithTags("/repo/doc.txt", docHash, {"gamma"});
+    (void)insertDocWithTags("/repo/extra.txt", extraHash, {"delta"});
+
+    auto originNodeId = fixture.kgStore->upsertNode(
+        KGNode{.nodeKey = "doc:" + originHash, .label = "origin.txt", .type = "document"});
+    auto blobNodeId = fixture.kgStore->upsertNode(
+        KGNode{.nodeKey = "blob:" + blobHash, .label = "blob.txt", .type = "blob"});
+    auto docNodeId = fixture.kgStore->upsertNode(
+        KGNode{.nodeKey = "doc:" + docHash, .label = "doc.txt", .type = "document"});
+    auto extraNodeId = fixture.kgStore->upsertNode(
+        KGNode{.nodeKey = "doc:" + extraHash, .label = "extra.txt", .type = "document"});
+    REQUIRE((originNodeId.has_value()));
+    REQUIRE((blobNodeId.has_value()));
+    REQUIRE((docNodeId.has_value()));
+    REQUIRE((extraNodeId.has_value()));
+
+    REQUIRE((fixture.kgStore
+                 ->addEdge(KGEdge{.srcNodeId = originNodeId.value(),
+                                  .dstNodeId = blobNodeId.value(),
+                                  .relation = "semantic_neighbor",
+                                  .weight = 0.9f})
+                 .has_value()));
+    REQUIRE((fixture.kgStore
+                 ->addEdge(KGEdge{.srcNodeId = originNodeId.value(),
+                                  .dstNodeId = docNodeId.value(),
+                                  .relation = "semantic_neighbor",
+                                  .weight = 0.8f})
+                 .has_value()));
+    REQUIRE((fixture.kgStore
+                 ->addEdge(KGEdge{.srcNodeId = originNodeId.value(),
+                                  .dstNodeId = extraNodeId.value(),
+                                  .relation = "semantic_neighbor",
+                                  .weight = 0.7f})
+                 .has_value()));
+
+    SECTION("populates tags on hydrated origin, blob:, and doc: nodes") {
+        GraphQueryRequest req;
+        req.nodeId = originNodeId.value();
+        req.maxDepth = 1;
+        req.maxResults = 10;
+        req.maxResultsPerDepth = 10;
+        req.hydrateFully = true;
+
+        auto result = service->query(req);
+        REQUIRE((result.has_value()));
+        const auto& resp = result.value();
+
+        CHECK((resp.originNode.documentPath == "/repo/origin.txt"));
+        CHECK((resp.originNode.tags == std::vector<std::string>{"origin-tag"}));
+        REQUIRE((resp.allConnectedNodes.size() == 3));
+        CHECK_FALSE(resp.truncated);
+
+        bool sawBlob = false;
+        bool sawDoc = false;
+        for (const auto& connected : resp.allConnectedNodes) {
+            if (connected.nodeMetadata.node.nodeKey == "blob:" + blobHash) {
+                sawBlob = true;
+                CHECK((connected.nodeMetadata.documentPath == "/repo/blob.txt"));
+                auto tags = connected.nodeMetadata.tags;
+                std::sort(tags.begin(), tags.end());
+                CHECK((tags == std::vector<std::string>{"alpha", "beta"}));
+            } else if (connected.nodeMetadata.node.nodeKey == "doc:" + docHash) {
+                sawDoc = true;
+                CHECK((connected.nodeMetadata.documentPath == "/repo/doc.txt"));
+                CHECK((connected.nodeMetadata.tags == std::vector<std::string>{"gamma"}));
+            }
+        }
+        CHECK(sawBlob);
+        CHECK(sawDoc);
+    }
+
+    SECTION("enforces maxResultsPerDepth cleanly and sets truncated") {
+        GraphQueryRequest req;
+        req.nodeId = originNodeId.value();
+        req.maxDepth = 1;
+        req.maxResults = 10;
+        req.maxResultsPerDepth = 2;
+        req.hydrateFully = true;
+
+        auto result = service->query(req);
+        REQUIRE((result.has_value()));
+        const auto& resp = result.value();
+
+        CHECK((resp.truncated));
+        CHECK((resp.totalNodesFound == 2));
+        REQUIRE((resp.allConnectedNodes.size() == 2));
+        for (const auto& connected : resp.allConnectedNodes) {
+            CHECK_FALSE(connected.nodeMetadata.tags.empty());
+        }
+    }
 }

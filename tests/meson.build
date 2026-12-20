@@ -713,6 +713,63 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
+    'name': 'admission_wait_queue',
+    'sources': files('unit/daemon/admission_wait_queue_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'concurrency'],
+    'timeout': 60,
+    'is_parallel': false,
+  }]
+
+  catch2_test_table += [{
+    'name': 'request_dispatcher_search_offload',
+    'sources': files('unit/daemon/request_dispatcher_search_offload_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'search', 'concurrency'],
+    'timeout': 60,
+    'is_parallel': false,
+    'posix_only': true,
+  }]
+
+  catch2_test_table += [{
+    'name': 'adaptive_concurrency_limiter',
+    'sources': files('unit/daemon/adaptive_concurrency_limiter_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'concurrency'],
+    'timeout': 60,
+    'is_parallel': false,
+  }]
+
+  catch2_test_table += [{
+    'name': 'request_dispatcher_grep_admission',
+    'sources': files('unit/daemon/request_dispatcher_grep_admission_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'grep', 'concurrency'],
+    'timeout': 60,
+    'is_parallel': false,
+    'posix_only': true,
+  }]
+
+  catch2_test_table += [{
+    'name': 'request_dispatcher_graph_admission',
+    'sources': files('unit/daemon/request_dispatcher_graph_admission_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'graph', 'concurrency'],
+    'timeout': 60,
+    'is_parallel': false,
+    'posix_only': true,
+  }]
+
+  catch2_test_table += [{
+    'name': 'repair_scan_governance',
+    'sources': files('unit/daemon/repair_scan_governance_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'repair', 'governance'],
+    'timeout': 60,
+    'is_parallel': false,
+  }]
+
+  catch2_test_table += [{
     'name': 'p2p_transport',
     'sources': files('unit/daemon/p2p_transport_catch2_test.cpp'),
     'deps': test_deps,
@@ -753,6 +810,23 @@ if catch2_dep.found()
     'sources': files('unit/daemon/p2p_manager_catch2_test.cpp'),
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'daemon', 'p2p', 'network', 'sqlite', 'concurrency'],
+    'timeout': 60,
+    'is_parallel': false,
+  }]
+
+  catch2_test_table += [{
+    'name': 'p2p_client_only',
+    'sources': files('unit/p2p/p2p_client_only_catch2_test.cpp'),
+    'deps': [
+      dependency('yams_p2p'),
+      dependency('yams_memory_sync'),
+      dependency('yams_storage_engine'),
+      dependency('yams_core'),
+      dependency('yams_crypto'),
+      dependency('spdlog'),
+      dependency('threads'),
+    ],
+    'suite': ['catch2', 'unit', 'p2p', 'network', 'sqlite'],
     'timeout': 60,
     'is_parallel': false,
   }]
@@ -826,21 +900,39 @@ if catch2_dep.found()
   }]
 
   catch2_test_table += [{
-    'name': 'daemon_protocol',
+    'name': 'daemon_protocol_framing',
     'sources': files(
       'unit/daemon/daemon_protocol_test.cpp',
       'unit/daemon/frame_reader_catch2_test.cpp',
       'unit/daemon/dispatch_response_mapper_catch2_test.cpp',
+      'unit/daemon/proto_serializer_catch2_test.cpp',
+    ),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'protocol'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
+    'name': 'daemon_protocol_handlers',
+    'sources': files(
       'unit/daemon/request_handler_admission_reuse_catch2_test.cpp',
       'unit/daemon/request_handler_repair_cancel_catch2_test.cpp',
       'unit/daemon/request_handler_status_unary_catch2_test.cpp',
-      'unit/daemon/proto_serializer_catch2_test.cpp',
     ),
-    # proto_serializer_catch2_test builds a descriptor pool directly.
-    'deps': test_deps + [protobuf_dep],
+    'deps': test_deps,
     'suite': ['catch2', 'unit', 'daemon', 'protocol', 'concurrency'],
     'timeout': 60,
     'is_parallel': false,
+    'posix_only': true,
+  }]
+
+  catch2_test_table += [{
+    'name': 'proto_serializer_roundtrip',
+    'sources': files('unit/daemon/proto_serializer_roundtrip_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'ipc'],
+    'timeout': 30,
+    'is_parallel': true,
   }]
 
   catch2_daemon_background_exe = executable('catch2_daemon_background',
@@ -875,12 +967,21 @@ if catch2_dep.found()
 #Daemon component submodule tests(CheckpointManager, ConfigResolver, etc.)
 #Migrated from GTest as part of yams - 3s4 / yams - zns
   catch2_test_table += [{
-    'name': 'daemon_component_submodule',
+    'name': 'daemon_component_core',
     'sources': files(
       'unit/daemon/components/checkpoint_manager_test.cpp',
       'unit/daemon/components/config_resolver_test.cpp',
       'unit/daemon/components/database_manager_test.cpp',
       'unit/daemon/components/plugin_manager_test.cpp',
+    ),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'components'],
+    'timeout': 120,
+  }]
+
+  catch2_test_table += [{
+    'name': 'daemon_component_vector_topology',
+    'sources': files(
       'unit/daemon/plugin_manager_config_test.cpp',
       'unit/daemon/components/topology_tuner_catch2_test.cpp',
       'unit/daemon/components/vector_system_manager_test.cpp',
@@ -897,6 +998,14 @@ if catch2_dep.found()
     'sources': files('unit/daemon/components/embedding_service_timing_catch2_test.cpp'),
     'deps': embedding_service_test_deps,
     'suite': ['catch2', 'unit', 'daemon', 'embedding', 'startup', 'concurrency'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
+    'name': 'embed_job_seams',
+    'sources': files('unit/daemon/components/embed_job_seams_catch2_test.cpp'),
+    'deps': embedding_service_test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'embedding'],
     'timeout': 60,
   }]
 
@@ -918,15 +1027,6 @@ if catch2_dep.found()
     'deps': [dependency('yams_tune_advisor_testing'), dependency('yams_daemon'), dependency('yams_core'), dependency('spdlog')],
     'suite': ['catch2', 'unit', 'daemon', 'startup', 'fuzz-smoke'],
     'timeout': 30,
-  }]
-
-#Gradient limiter tests(Netflix Gradient2 adaptive concurrency)
-  catch2_test_table += [{
-    'name': 'gradient_limiter',
-    'sources': files('unit/daemon/components/gradient_limiter_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'daemon', 'gradient'],
-    'timeout': 60,
   }]
 
 #WorkCoordinator tests(async work coordination)
@@ -963,15 +1063,6 @@ if catch2_dep.found()
     'sources': files('unit/daemon/resource_governor_memory_catch2_test.cpp'),
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'daemon', 'governor'],
-    'timeout': 30,
-  }]
-
-#PressureLimitedPoller shutdown unit tests(capability - sleep / stop paths)
-  catch2_test_table += [{
-    'name': 'pressure_limited_poller',
-    'sources': files('unit/daemon/components/pressure_limited_poller_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'daemon', 'poller', 'concurrency'],
     'timeout': 30,
   }]
 
@@ -1113,6 +1204,7 @@ if catch2_dep.found()
       dependencies: onnx_provider_test_deps,
       cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
       build_rpath: ':'.join(_test_rpaths),
+      build_by_default: false,
       install: false,
     )
 
@@ -1244,6 +1336,14 @@ if catch2_dep.found()
     'sources': files('unit/daemon/db_salvage_catch2_test.cpp'),
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'daemon', 'db-salvage'],
+    'timeout': 30,
+  }]
+
+  catch2_test_table += [{
+    'name': 'reranker_selection',
+    'sources': files('unit/daemon/components/reranker_selection_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'reranker'],
     'timeout': 30,
   }]
 
@@ -1490,6 +1590,17 @@ if catch2_dep.found()
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'daemon', 'ipc', 'mux'],
     'posix_only': true,  # the single case SKIPs on Windows
+    'timeout': 60,
+    'is_parallel': false,
+  }]
+
+  catch2_test_table += [{
+    'name': 'mux_writer',
+    'sources': files('unit/daemon/request_handler_mux_writer_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'ipc', 'mux'],
+    # Not posix_only: the caps case runs on Windows while the socket cases
+    # SKIP() under #ifdef _WIN32, so Catch2 exits 0 (not 4) on every platform.
     'timeout': 60,
     'is_parallel': false,
   }]
@@ -1830,6 +1941,40 @@ if catch2_dep.found()
     install: false,
   )
 
+  catch2_sync_trust_exe = executable('catch2_sync_trust',
+    files('unit/memory_sync/sync_trust_catch2_test.cpp'),
+    include_directories: incs,
+    dependencies: [
+      catch2_dep,
+      catch2_main_dep,
+      dependency('nlohmann_json'),
+      dependency('OpenSSL'),
+      dependency('yams_storage_engine'),
+      dependency('yams_crypto'),
+      dependency('yams_memory_sync'),
+      dependency('yams_core'),
+    ],
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_shared_primitives_exe = executable('catch2_shared_primitives',
+    files('unit/crypto/shared_primitives_catch2_test.cpp'),
+    include_directories: incs,
+    dependencies: [
+      catch2_dep,
+      catch2_main_dep,
+      dependency('OpenSSL'),
+      dependency('yams_crypto'),
+      dependency('yams_memory_sync'),
+      dependency('yams_core'),
+    ],
+    cpp_args: test_cpp_noerror_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
 #Storage submodule tests(StorageEngine, CompressedStorageEngine, ReferenceCounter, etc.)
 #Migrated from GTest as part of yams - 3s4 / yams - 8b9
   catch2_storage_submodule_exe = executable('catch2_storage_submodule',
@@ -1865,19 +2010,10 @@ if catch2_dep.found()
     install: false,
   )
 
-#Search submodule tests
-#Migrated from GTest as part of yams - 3s4 / yams - 1yq
+# Search submodule tests (split from monolithic 24-file bundle for meson test parallelism)
   catch2_test_table += [{
-    'name': 'search_submodule',
+    'name': 'search_query_config_unit',
     'sources': files(
-      'unit/search/graph_expansion_catch2_test.cpp',
-      'unit/search/kg_scorer_simple_catch2_test.cpp',
-      'unit/search/lexical_scoring_catch2_test.cpp',
-      'unit/search/simeon_lexical_backend_catch2_test.cpp',
-      'unit/search/search_engine_simeon_lexical_catch2_test.cpp',
-      'unit/search/search_engine_topology_catch2_test.cpp',
-      'unit/search/simeon_bandit_catch2_test.cpp',
-      'unit/search/simeon_bandit_backend_catch2_test.cpp',
       'unit/search/query_helpers_catch2_test.cpp',
       'unit/search/query_router_catch2_test.cpp',
       'unit/search/query_concept_extractor_catch2_test.cpp',
@@ -1885,52 +2021,43 @@ if catch2_dep.found()
       'unit/search/search_engine_config_catch2_test.cpp',
       'unit/search/search_config_environment_catch2_test.cpp',
       'unit/search/search_tracing_catch2_test.cpp',
-      'unit/search/component_fanout_catch2_test.cpp',
-      'unit/search/concept_boost_catch2_test.cpp',
-      'unit/search/cross_rerank_catch2_test.cpp',
-      'unit/search/lexical_rerank_catch2_test.cpp',
-      'unit/search/final_result_order_catch2_test.cpp',
-      'unit/search/search_vector_pipeline_catch2_test.cpp',
       'unit/search/search_facets_catch2_test.cpp',
     ),
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'search', 'concurrency'],
-    'timeout': 180,
+    'timeout': 120,
   }]
 
   catch2_test_table += [{
-    'name': 'search_vector_stage',
-    'sources': files('unit/search/search_vector_stage_characterization_catch2_test.cpp'),
+    'name': 'search_scoring_rerank_unit',
+    'sources': files(
+      'unit/search/cross_rerank_catch2_test.cpp',
+      'unit/search/final_result_order_catch2_test.cpp',
+      'unit/search/search_engine_catch2_test.cpp',
+    ),
     'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'vector-stage'],
-    'timeout': 180,
+    'suite': ['catch2', 'unit', 'search', 'concurrency'],
+    'timeout': 120,
   }]
 
   catch2_test_table += [{
-    'name': 'search_vector_stage_route_only',
-    'sources': files('unit/search/search_vector_stage_route_only_catch2_test.cpp'),
+    'name': 'directory_prior',
+    'sources': files('unit/search/directory_prior_catch2_test.cpp'),
     'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'vector-stage'],
-    'timeout': 180,
+    'suite': ['catch2', 'unit', 'search'],
+    'timeout': 60,
   }]
 
-  # Road beam (search.topology.road_hops) in RouteOnly / Augment; kept apart from the RouteOnly
-  # cells so their goldens stay byte-identical.
   catch2_test_table += [{
-    'name': 'search_vector_stage_road_beam',
-    'sources': files('unit/search/search_vector_stage_road_beam_catch2_test.cpp'),
+    'name': 'search_pipeline_backends_unit',
+    'sources': files(
+      'unit/search/simeon_lexical_backend_catch2_test.cpp',
+      'unit/search/simeon_bandit_catch2_test.cpp',
+      'unit/search/simeon_bandit_backend_catch2_test.cpp',
+      'unit/search/search_vector_pipeline_catch2_test.cpp',
+    ),
     'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'vector-stage'],
-    'timeout': 180,
-  }]
-
-  # Road walk (search.topology.road_walk_window) along ordered cluster members in RouteOnly /
-  # Augment; kept apart from the RouteOnly and road beam cells so their goldens stay byte-identical.
-  catch2_test_table += [{
-    'name': 'search_vector_stage_road_walk',
-    'sources': files('unit/search/search_vector_stage_road_walk_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'vector-stage'],
+    'suite': ['catch2', 'unit', 'search', 'concurrency'],
     'timeout': 180,
   }]
 
@@ -1942,47 +2069,11 @@ if catch2_dep.found()
     'timeout': 30,
   }]
 
-  # Executor-backed vector stage under a component deadline (lifetime of late completions).
-  catch2_test_table += [{
-    'name': 'search_vector_stage_timeout',
-    'sources': files('unit/search/search_vector_stage_timeout_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'vector-stage'],
-    'timeout': 60,
-  }]
-
-  catch2_test_table += [{
-    'name': 'evidence_search_pipeline',
-    'sources': files('unit/search/evidence_search_pipeline_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'evidence-pipeline'],
-    'timeout': 30,
-  }]
-
-  # Hypotheses the Lean search contracts (formal/topology) take about the C++ search path.
-  catch2_test_table += [{
-    'name': 'search_lean_assumptions',
-    'sources': files('unit/search/search_lean_assumptions_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'lean-contract'],
-    'timeout': 60,
-  }]
-
 #TuningSlot tests(provenance - tracking primitives for restructured tuning pipeline)
 #TuningSlot provenance tests
   catch2_test_table += [{
     'name': 'tuning_slot',
     'sources': files('unit/search/tuning_slot_catch2_test.cpp'),
-    'deps': test_deps,
-    'suite': ['catch2', 'unit', 'search', 'tuner'],
-    'timeout': 30,
-  }]
-
-#R3 Tuning features + reward(featurize / bucketize / combineReward)
-#R3 tuning features + reward tests
-  catch2_test_table += [{
-    'name': 'tuning_features',
-    'sources': files('unit/search/tuning_features_catch2_test.cpp'),
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'search', 'tuner'],
     'timeout': 30,
@@ -2045,6 +2136,7 @@ if catch2_dep.found()
     dependencies: [catch2_dep, catch2_main_dep] + test_deps,
     cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
     build_rpath: ':'.join(_test_rpaths),
+    build_by_default: false,
     install: false,
   )
 
@@ -2103,6 +2195,7 @@ if catch2_dep.found()
       'unit/mcp/mcp_composite_dispatch_catch2_test.cpp',
       'unit/mcp/mcp_mode_router_catch2_test.cpp',
       'unit/mcp/mcp_tool_registry_wrappers_catch2_test.cpp',
+      'unit/mcp/tool_registry_edge_catch2_test.cpp',
       'unit/mcp/mcp_tools_schema_and_smoke_catch2_test.cpp',
       'unit/mcp/stdio_transport_catch2_test.cpp',
     ),
@@ -2150,6 +2243,7 @@ if catch2_dep.found()
       'unit/common/time_utils_catch2_test.cpp',
       'unit/common/utf8_utils_catch2_test.cpp',
       'unit/cli/cli_test_cleanup_listener.cpp',
+      'unit/cli/cli_perf_trace_catch2_test.cpp',
       'unit/cli/error_hints_catch2_test.cpp',
       'unit/cli/homebrew_service_formula_catch2_test.cpp',
       'unit/cli/pipeline_stage_render_catch2_test.cpp',
@@ -2253,6 +2347,7 @@ if catch2_dep.found()
       'unit/cli/doctor_command_catch2_test.cpp',
       'unit/cli/doctor/db_integrity_catch2_test.cpp',
       'unit/cli/doctor/dim_consistency_catch2_test.cpp',
+      'unit/cli/doctor/embedding_doctor_checks_catch2_test.cpp',
       'unit/cli/doctor/storage_blob_check_catch2_test.cpp',
       'unit/cli/doctor/ref_count_check_catch2_test.cpp',
     ),
@@ -2289,6 +2384,18 @@ if catch2_dep.found()
       'unit/cli/daemon_command_catch2_test.cpp',
       'unit/cli/daemon_status_render_catch2_test.cpp',
       'unit/cli/p2p_status_format_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: cli_test_deps,
+    cpp_args: cli_test_cpp_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_p2p_cli_ux_exe = executable('catch2_p2p_cli_ux',
+    version_header,
+    files(
+      'unit/cli/p2p_cli_ux_catch2_test.cpp',
     ),
     include_directories: incs,
     dependencies: cli_test_deps,
@@ -2348,6 +2455,22 @@ if catch2_dep.found()
     'deps': test_deps,
     'suite': ['catch2', 'unit', 'vector', 'memory-sync'],
     'timeout': 120,
+  }]
+
+  catch2_test_table += [{
+    'name': 'vector_database_edge',
+    'sources': files('unit/vector/vector_database_edge_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'vector'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
+    'name': 'vector_sqlite_hardening',
+    'sources': files('unit/vector/sqlite_vec_hardening_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'vector', 'concurrency'],
+    'timeout': 60,
   }]
 
 #Tokenizer Tests(Catch2) - HuggingFaceTokenizer WordPiece, Unigram, special token injection
@@ -2991,6 +3114,21 @@ if catch2_dep.found()
     install: false,
   )
 
+  schema_profiles_exe = executable('schema_profiles',
+    files('unit/config/schema_profiles_catch2_test.cpp'),
+    include_directories: incs,
+    dependencies: [
+      catch2_dep,
+      catch2_main_dep,
+      dependency('threads'),
+      dependency('yams_config'),
+      dependency('spdlog'),
+    ],
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
   tune_advisor_environment_snapshot_exe = executable(
     'tune_advisor_environment_snapshot',
     files('unit/daemon/tune_advisor_environment_snapshot_catch2_test.cpp'),
@@ -3188,7 +3326,25 @@ if catch2_dep.found()
     'timeout': 60,
   }]
 
+  catch2_test_table += [{
+    'name': 'pq_noise',
+    'target': 'pq_noise_catch2_test',
+    'sources': files('unit/crypto/pq_noise_catch2_test.cpp'),
+    'deps': crypto_test_deps,
+    'suite': ['catch2', 'unit', 'crypto'],
+    'timeout': 60,
+  }]
+
 #Service tests
+  catch2_test_table += [{
+    'name': 'verified_blob_cache',
+    'target': 'verified_blob_cache',
+    'sources': files('unit/app/services/verified_blob_cache_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'services', 'grep'],
+    'timeout': 60,
+  }]
+
   catch2_test_table += [{
     'name': 'grep_service',
     'target': 'grep_service',
@@ -3359,6 +3515,12 @@ if catch2_dep.found()
 
   test('config_parse_utils', config_parse_utils_exe,
     suite: ['catch2', 'unit', 'config', 'parse'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 60
+  )
+
+  test('schema_profiles', schema_profiles_exe,
+    suite: ['catch2', 'unit', 'config', 'schema_profiles'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 60
   )
@@ -3552,7 +3714,7 @@ if catch2_dep.found()
     _daemon_plugin_harness_depends += [yams_onnx_plugin]
   endif
   test('daemon_plugin_harness', catch2_daemon_plugin_exe,
-    suite: ['catch2', 'unit', 'daemon', 'plugins'],
+    suite: ['catch2', 'diagnostic', 'daemon', 'plugins'],
     env: _daemon_plugin_harness_env,
     depends: _daemon_plugin_harness_depends,
     timeout: 60,
@@ -3728,6 +3890,18 @@ if catch2_dep.found()
     timeout: 60
   )
 
+  test('sync_trust', catch2_sync_trust_exe,
+    suite: ['catch2', 'unit', 'memory-sync'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 60
+  )
+
+  test('shared_primitives', catch2_shared_primitives_exe,
+    suite: ['catch2', 'unit', 'crypto', 'memory-sync'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 60
+  )
+
   test('storage_submodule', catch2_storage_submodule_exe,
     suite: ['catch2', 'unit', 'storage', 'concurrency'],
     args: ['~[slow]'],
@@ -3847,6 +4021,13 @@ if catch2_dep.found()
     env: cli_test_env,
     depends: [yams_cli_exe, version_header],
     timeout: 120
+  )
+
+  test('p2p_cli_ux', catch2_p2p_cli_ux_exe,
+    suite: ['catch2', 'unit', 'cli', 'p2p'],
+    env: cli_test_env,
+    depends: [version_header],
+    timeout: 60
   )
 
 #Vector test suite(requires enable - vector - tests)

@@ -11,7 +11,8 @@ name: Release Candidate
   workflow_dispatch: {}
 
 permissions:
-  contents: read
+  # contents: write is required by GitHub POST /releases/generate-notes (used by release-please changelog-type: github in --dry-run)
+  contents: write
   pull-requests: read
 
 concurrency:

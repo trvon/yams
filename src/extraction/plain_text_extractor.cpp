@@ -1,7 +1,10 @@
 #include <spdlog/spdlog.h>
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <fstream>
-#include <sstream>
+#include <yams/common/string_utils.h>
+#include <yams/common/utf8_utils.h>
 #include <yams/detection/file_type_detector.h>
 #include <yams/extraction/plain_text_extractor.h>
 
@@ -78,6 +81,12 @@ Result<ExtractionResult> PlainTextExtractor::extractFromBuffer(std::span<const s
     ExtractionResult result;
     result.extractionMethod = "plain_text_buffer";
 
+    if (data.size() > config.maxFileSize) {
+        result.success = false;
+        result.error = "Buffer too large: " + std::to_string(data.size()) + " bytes";
+        return result;
+    }
+
     // Check if data looks binary (improved heuristic with UTF-8 validation)
     if (isBinaryFile(data)) {
         result.success = false;
@@ -131,35 +140,51 @@ std::vector<std::string> PlainTextExtractor::supportedExtensions() const {
             ".toml", ".tex", ".bib", ".rst",  ".adoc", ".org"};
 }
 
-Result<std::string>
-PlainTextExtractor::readFileWithEncoding(const std::filesystem::path& path,
-                                         [[maybe_unused]] const ExtractionConfig& config) {
-    // Read entire file using simpler approach
-    std::ifstream file(path, std::ios::in);
+Result<std::string> PlainTextExtractor::readFileWithEncoding(const std::filesystem::path& path,
+                                                             const ExtractionConfig& config) {
+    // Open in binary mode and read with a strict upper bound to eliminate TOCTOU unbounded reads.
+    std::ifstream file(path, std::ios::binary);
     if (!file.is_open()) {
         return Error{ErrorCode::FileNotFound, "Failed to open file: " + path.string()};
     }
 
-    std::stringstream buffer;
-    buffer << file.rdbuf();
-    std::string content = buffer.str();
+    std::string content;
+    std::array<char, 65536> chunk{};
+    while (file) {
+        const size_t remaining = config.maxFileSize - content.size();
+        const size_t toRead =
+            (remaining == 0)
+                ? size_t{1}
+                : std::min(chunk.size(), remaining < chunk.size() ? remaining + 1 : chunk.size());
+        file.read(chunk.data(), static_cast<std::streamsize>(toRead));
+        const auto got = file.gcount();
+        if (got <= 0) {
+            break;
+        }
+        const auto bytesRead = static_cast<size_t>(got);
+        if (bytesRead > remaining) {
+            return Error{ErrorCode::ResourceExhausted,
+                         "File too large: " + std::to_string(content.size() + bytesRead) +
+                             " bytes"};
+        }
+        content.append(chunk.data(), bytesRead);
+    }
     file.close();
 
     if (content.empty()) {
         return std::string(); // Empty file
     }
 
-    // Simple encoding check - if it's valid UTF-8, use it
-    // Otherwise warn but still use the content
     double confidence = 0.0;
-    std::vector<std::byte> bytes;
-    bytes.reserve(content.size());
-    for (char c : content) {
-        bytes.push_back(static_cast<std::byte>(c));
-    }
+    std::span<const std::byte> bytes(reinterpret_cast<const std::byte*>(content.data()),
+                                     content.size());
     std::string encoding = EncodingDetector::detectEncoding(bytes, &confidence);
 
     if (encoding != "UTF-8" && encoding != "ASCII") {
+        auto converted = EncodingDetector::convertToUtf8(content, encoding);
+        if (converted) {
+            return std::move(converted).value();
+        }
         spdlog::warn("File may not be UTF-8 encoded (detected: {}), using raw text", encoding);
     }
 
@@ -169,8 +194,7 @@ PlainTextExtractor::readFileWithEncoding(const std::filesystem::path& path,
 void PlainTextExtractor::processTextByType(ExtractionResult& result,
                                            const std::filesystem::path& path,
                                            const ExtractionConfig& config) {
-    auto ext = path.extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    auto ext = yams::common::asciiToLowerCopy(path.extension().string());
 
     // Add file type to metadata
     result.metadata["file_type"] = ext;
@@ -257,43 +281,20 @@ bool PlainTextExtractor::isBinaryFile(std::span<const std::byte> data) {
 }
 
 bool PlainTextExtractor::isParseableText(std::span<const std::byte> data) {
-    // Validate UTF-8 encoding (allows ASCII as subset)
-    size_t checkSize = std::min(data.size(), size_t(8192));
+    // Validate strict UTF-8 encoding (rejects overlongs, surrogates, and >U+10FFFF).
+    const auto* bytes = reinterpret_cast<const unsigned char*>(data.data());
+    const size_t checkSize = std::min(data.size(), size_t(8192));
     size_t i = 0;
 
     while (i < checkSize) {
-        uint8_t byte = static_cast<uint8_t>(data[i]);
-
-        // ASCII range (0x00-0x7F)
-        if (byte <= 0x7F) {
-            i++;
-            continue;
+        const size_t seqLen = yams::common::wellFormedUtf8Length(bytes, i, data.size());
+        if (seqLen == 0) {
+            return false;
         }
-
-        // Multi-byte UTF-8 sequences
-        int seqLen = 0;
-        if ((byte & 0xE0) == 0xC0)
-            seqLen = 2; // 110xxxxx: 2-byte
-        else if ((byte & 0xF0) == 0xE0)
-            seqLen = 3; // 1110xxxx: 3-byte
-        else if ((byte & 0xF8) == 0xF0)
-            seqLen = 4; // 11110xxx: 4-byte
-        else
-            return false; // Invalid UTF-8 start byte
-
-        // Validate continuation bytes
-        for (int j = 1; j < seqLen; j++) {
-            if (i + j >= checkSize)
-                return true; // Truncated at boundary, assume valid
-            uint8_t cont = static_cast<uint8_t>(data[i + j]);
-            if ((cont & 0xC0) != 0x80)
-                return false; // Must be 10xxxxxx
-        }
-
         i += seqLen;
     }
 
-    return true; // All bytes validated as UTF-8 or ASCII
+    return true;
 }
 
 void PlainTextExtractor::extractFileMetadata(ExtractionResult& result,

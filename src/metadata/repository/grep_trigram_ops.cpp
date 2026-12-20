@@ -105,6 +105,25 @@ bool MetadataRepository::grepTrigramIndexAvailable() {
     return available;
 }
 
+bool MetadataRepository::grepTrigramHasCoverage() {
+    const int known = grepTrigramHasCoverage_.load(std::memory_order_acquire);
+    if (known >= 0) {
+        return known == 1;
+    }
+    if (!grepTrigramIndexAvailable()) {
+        grepTrigramHasCoverage_.store(0, std::memory_order_release);
+        return false;
+    }
+    auto hasAny = executeReadQuery<bool>([&](Database& db) -> Result<bool> {
+        YAMS_TRY_UNWRAP(stmt, db.prepare("SELECT 1 FROM grep_trigram_coverage LIMIT 1"));
+        YAMS_TRY_UNWRAP(row, stmt.step());
+        return row;
+    });
+    const bool covered = hasAny && hasAny.value();
+    grepTrigramHasCoverage_.store(covered ? 1 : 0, std::memory_order_release);
+    return covered;
+}
+
 Result<void> MetadataRepository::indexGrepTrigrams(int64_t documentId, std::string_view sha256Hash,
                                                    std::string_view bytes) {
     if (!grepTrigramIndexAvailable())
@@ -133,6 +152,8 @@ Result<void> MetadataRepository::indexGrepTrigrams(int64_t documentId, std::stri
         YAMS_TRY(cov.execute());
         YAMS_TRY(commitOrRollback(db));
         rollback.dismiss();
+        grepTrigramHasCoverage_.store(1, std::memory_order_release);
+        grepTrigramVersion_.fetch_add(1, std::memory_order_acq_rel);
         return Result<void>();
     });
 }
@@ -151,6 +172,8 @@ Result<void> MetadataRepository::removeGrepTrigrams(int64_t documentId) {
         YAMS_TRY(cov.execute());
         YAMS_TRY(commitOrRollback(db));
         rollback.dismiss();
+        grepTrigramHasCoverage_.store(-1, std::memory_order_release);
+        grepTrigramVersion_.fetch_add(1, std::memory_order_acq_rel);
         return Result<void>();
     });
 }
@@ -225,15 +248,17 @@ MetadataRepository::grepTrigramMatches(std::span<const std::string> literals) {
     }
     return executeReadQuery<std::optional<std::vector<int64_t>>>(
         [&](Database& db) -> Result<std::optional<std::vector<int64_t>>> {
-            YAMS_TRY_UNWRAP(stmt, db.prepare("SELECT rowid FROM grep_trigram_fts WHERE "
-                                             "grep_trigram_fts MATCH ?"));
-            YAMS_TRY(stmt.bind(1, expression));
+            YAMS_TRY_UNWRAP(stmt, db.prepareCached("SELECT rowid FROM grep_trigram_fts WHERE "
+                                                   "grep_trigram_fts MATCH ?"));
+            YAMS_TRY(stmt->reset());
+            YAMS_TRY(stmt->clearBindings());
+            YAMS_TRY(stmt->bind(1, expression));
             std::vector<int64_t> ids;
             while (true) {
-                YAMS_TRY_UNWRAP(row, stmt.step());
+                YAMS_TRY_UNWRAP(row, stmt->step());
                 if (!row)
                     break;
-                ids.push_back(stmt.getInt64(0));
+                ids.push_back(stmt->getInt64(0));
             }
             return std::optional<std::vector<int64_t>>{std::move(ids)};
         });
@@ -242,40 +267,98 @@ MetadataRepository::grepTrigramMatches(std::span<const std::string> literals) {
 Result<std::vector<int64_t>> MetadataRepository::grepTrigramUncoveredIds(std::size_t limit) {
     if (!grepTrigramIndexAvailable() || limit == 0)
         return std::vector<int64_t>{};
-    return executeReadQuery<std::vector<int64_t>>(
-        [&](Database& db) -> Result<std::vector<int64_t>> {
-            std::string sql = R"(
-                SELECT d.id FROM documents d
-                LEFT JOIN grep_trigram_coverage c ON c.document_id = d.id
-                WHERE (c.document_id IS NULL OR c.sha256_hash != d.sha256_hash)
-                  AND d.mime_type NOT LIKE 'image/%' AND d.mime_type NOT LIKE 'video/%'
-                  AND d.mime_type NOT LIKE 'audio/%'
-                  AND d.mime_type NOT IN ('application/pdf', 'application/zip',
-                                          'application/x-tar', 'application/x-gzip',
-                                          'application/x-bzip2', 'application/octet-stream')
-            )";
-            if (hasExpiresAt_) {
-                sql += " AND (d.expires_at IS NULL OR d.expires_at > ?)";
-            }
-            sql += " LIMIT ?";
-            YAMS_TRY_UNWRAP(stmt, db.prepare(sql));
+
+    const bool canCache = (!hasExpiresAt_ || getNextExpiryEpoch() == 0);
+    auto tryCacheHit = [&](uint64_t seq, uint64_t ver) -> std::optional<std::vector<int64_t>> {
+        std::lock_guard<std::mutex> lk(grepTrigramUncoveredCache_.mutex);
+        if (grepTrigramUncoveredCache_.valid && grepTrigramUncoveredCache_.changeSeq == seq &&
+            grepTrigramUncoveredCache_.trigramVersion == ver &&
+            grepTrigramUncoveredCache_.limit == limit) {
+            return grepTrigramUncoveredCache_.ids;
+        }
+        return std::nullopt;
+    };
+
+    if (canCache) {
+        const uint64_t seqNow = metadataChangeCounter_.load(std::memory_order_seq_cst);
+        const uint64_t verNow = grepTrigramVersion_.load(std::memory_order_acquire);
+        if (auto hit = tryCacheHit(seqNow, verNow)) {
+            return std::move(*hit);
+        }
+    }
+
+    // Single-flight refresh coalescing: under concurrent grep + add, only one reader queries
+    // SQLite after a changeSeq bump while peers reuse the freshly populated uncovered-ID vector.
+    std::unique_lock<std::mutex> refreshLock(grepTrigramUncoveredCache_.refreshMutex,
+                                             std::defer_lock);
+    if (canCache) {
+        refreshLock.lock();
+    }
+    const uint64_t seqBefore =
+        canCache ? metadataChangeCounter_.load(std::memory_order_seq_cst) : 0;
+    const uint64_t verBefore = canCache ? grepTrigramVersion_.load(std::memory_order_acquire) : 0;
+    if (canCache) {
+        if (auto hit = tryCacheHit(seqBefore, verBefore)) {
+            return std::move(*hit);
+        }
+    }
+
+    auto res =
+        executeReadQuery<std::vector<int64_t>>([&](Database& db) -> Result<std::vector<int64_t>> {
+            static constexpr const char* kSqlNoExpiry =
+                "SELECT d.id FROM documents d "
+                "LEFT JOIN grep_trigram_coverage c ON c.document_id = d.id "
+                "WHERE (c.document_id IS NULL OR c.sha256_hash != d.sha256_hash) "
+                "AND d.mime_type NOT LIKE 'image/%' AND d.mime_type NOT LIKE 'video/%' "
+                "AND d.mime_type NOT LIKE 'audio/%' "
+                "AND d.mime_type NOT IN ('application/pdf', 'application/zip', "
+                "'application/x-tar', 'application/x-gzip', "
+                "'application/x-bzip2', 'application/octet-stream') "
+                "LIMIT ?";
+            static constexpr const char* kSqlWithExpiry =
+                "SELECT d.id FROM documents d "
+                "LEFT JOIN grep_trigram_coverage c ON c.document_id = d.id "
+                "WHERE (c.document_id IS NULL OR c.sha256_hash != d.sha256_hash) "
+                "AND d.mime_type NOT LIKE 'image/%' AND d.mime_type NOT LIKE 'video/%' "
+                "AND d.mime_type NOT LIKE 'audio/%' "
+                "AND d.mime_type NOT IN ('application/pdf', 'application/zip', "
+                "'application/x-tar', 'application/x-gzip', "
+                "'application/x-bzip2', 'application/octet-stream') "
+                "AND (d.expires_at IS NULL OR d.expires_at > ?) "
+                "LIMIT ?";
+            YAMS_TRY_UNWRAP(stmt, db.prepareCached(hasExpiresAt_ ? kSqlWithExpiry : kSqlNoExpiry));
+            YAMS_TRY(stmt->reset());
+            YAMS_TRY(stmt->clearBindings());
             int paramIdx = 1;
             if (hasExpiresAt_) {
                 const auto nowEpoch = std::chrono::duration_cast<std::chrono::seconds>(
                                           std::chrono::system_clock::now().time_since_epoch())
                                           .count();
-                YAMS_TRY(stmt.bind(paramIdx++, static_cast<int64_t>(nowEpoch)));
+                YAMS_TRY(stmt->bind(paramIdx++, static_cast<int64_t>(nowEpoch)));
             }
-            YAMS_TRY(stmt.bind(paramIdx, static_cast<int64_t>(limit)));
+            YAMS_TRY(stmt->bind(paramIdx, static_cast<int64_t>(limit)));
             std::vector<int64_t> ids;
             while (true) {
-                YAMS_TRY_UNWRAP(row, stmt.step());
+                YAMS_TRY_UNWRAP(row, stmt->step());
                 if (!row)
                     break;
-                ids.push_back(stmt.getInt64(0));
+                ids.push_back(stmt->getInt64(0));
             }
             return ids;
         });
+
+    constexpr std::size_t kMaxCachedUncoveredIds = 50000;
+    if (canCache && res && res.value().size() <= kMaxCachedUncoveredIds &&
+        metadataChangeCounter_.load(std::memory_order_seq_cst) == seqBefore &&
+        grepTrigramVersion_.load(std::memory_order_acquire) == verBefore) {
+        std::lock_guard<std::mutex> lk(grepTrigramUncoveredCache_.mutex);
+        grepTrigramUncoveredCache_.changeSeq = seqBefore;
+        grepTrigramUncoveredCache_.trigramVersion = verBefore;
+        grepTrigramUncoveredCache_.limit = limit;
+        grepTrigramUncoveredCache_.ids = res.value();
+        grepTrigramUncoveredCache_.valid = true;
+    }
+    return res;
 }
 
 } // namespace yams::metadata

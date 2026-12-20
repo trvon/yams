@@ -21,7 +21,9 @@ std::vector<std::byte> takeFrame(FuzzedDataProvider& input) {
     const auto size = input.ConsumeIntegralInRange<std::size_t>(0, 64 * 1024);
     auto bytes = input.ConsumeBytes<std::uint8_t>(size);
     std::vector<std::byte> frame(bytes.size());
-    std::memcpy(frame.data(), bytes.data(), bytes.size());
+    if (!bytes.empty()) {
+        std::memcpy(frame.data(), bytes.data(), bytes.size());
+    }
     return frame;
 }
 

@@ -44,7 +44,7 @@
 #include <malloc/malloc.h>
 #endif
 
-#include "../../../include/yams/daemon/components/ServiceManager.h"
+#include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/components/thread_pool_naming.h>
 
 #include "service_manager/bootstrap_status.h"
@@ -61,9 +61,8 @@
 #include <simeon/static_embedding.hpp>
 #include <yams/api/content_store_builder.h>
 #include <yams/app/services/services.hpp>
-#include <yams/common/fs_utils.h>
+#include <yams/app/services/verified_blob_cache.hpp>
 #include <yams/compat/thread_stop_compat.h>
-#include <yams/config/config_helpers.h>
 #include <yams/config/static_embedding_table.h>
 #include <yams/core/types.h>
 #include <yams/daemon/components/BackgroundTaskManager.h>
@@ -78,20 +77,27 @@
 #include <yams/daemon/components/EmbeddingService.h>
 #include <yams/daemon/components/gliner_query_extractor.h>
 #include <yams/daemon/components/GraphComponent.h>
+#include <yams/daemon/components/GrepTrigramIndexer.h>
 #include <yams/daemon/components/IngestService.h>
 #include <yams/daemon/components/init_utils.hpp>
 #include <yams/daemon/components/LegacyVectorCleanup.h>
 #include <yams/daemon/components/PluginManager.h>
 #include <yams/daemon/components/RepairService.h>
+#include <yams/daemon/components/RequestExecutor.h>
+#include <yams/daemon/components/reranker_selection.h>
 #include <yams/daemon/components/ResourceGovernor.h>
+#include <yams/daemon/components/SearchComponent.h>
 #include <yams/daemon/components/sqlite_vacuum.h>
 #include <yams/daemon/components/StateComponent.h>
 #include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/components/VectorIndexCoordinator.h>
 #include <yams/daemon/components/VectorSystemManager.h>
+#include <yams/daemon/components/WorkCoordinator.h>
+#include <yams/daemon/components/WriteCoordinator.h>
 #include <yams/daemon/ipc/fsm_metrics_registry.h>
 #include <yams/daemon/ipc/retrieval_session.h>
 #include <yams/daemon/metric_keys.h>
+#include <yams/daemon/resource/abi_entity_extractor_adapter.h>
 #include <yams/daemon/resource/abi_model_provider_adapter.h>
 #include <yams/daemon/resource/external_plugin_host.h>
 #include <yams/daemon/resource/model_provider.h>
@@ -100,8 +106,12 @@
 #include <yams/daemon/resource/simeon_model_provider.h>
 #include <yams/daemon/shutdown_budget.h>
 #include <yams/extraction/builtin_text_content_extractor.h>
+#include <yams/extraction/content_extractor.h>
+#include <yams/metadata/knowledge_graph_store.h>
 #include <yams/metadata/metadata_insert_writer.h>
+#include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/migration.h>
+#include <yams/search/search_engine.h>
 #include <yams/storage/corpus_stats.h>
 #include <yams/storage/storage_runtime_resolver.h>
 #include <yams/vector/simeon_embedding_backend.h>
@@ -204,13 +214,13 @@ using yams::Result;
 namespace search = yams::search;
 
 ServiceManager::PluginStatusSnapshot ServiceManager::getPluginStatusSnapshot() const {
-    auto snap = std::atomic_load_explicit(&pluginStatusSnapshot_, std::memory_order_acquire);
+    auto snap = pluginStatusSnapshot_.load(std::memory_order_acquire);
     return snap ? *snap : PluginStatusSnapshot{};
 }
 
 std::shared_ptr<const ServiceManager::PluginStatusSnapshot>
 ServiceManager::getPluginStatusSnapshotPtr() const {
-    return std::atomic_load_explicit(&pluginStatusSnapshot_, std::memory_order_acquire);
+    return pluginStatusSnapshot_.load(std::memory_order_acquire);
 }
 
 void ServiceManager::refreshPluginStatusSnapshot() {
@@ -284,8 +294,7 @@ void ServiceManager::refreshPluginStatusSnapshot() {
         spdlog::debug("Failed to refresh plugin status snapshot: unknown error");
     }
     auto shared = std::make_shared<PluginStatusSnapshot>(std::move(snapshot));
-    std::atomic_store_explicit(&pluginStatusSnapshot_, std::move(shared),
-                               std::memory_order_release);
+    pluginStatusSnapshot_.store(std::move(shared), std::memory_order_release);
 }
 
 ServiceManager::ServiceManager(const DaemonConfig& config, StateComponent& state,
@@ -294,7 +303,7 @@ ServiceManager::ServiceManager(const DaemonConfig& config, StateComponent& state
       embeddingLifecycle_(EmbeddingLifecycleManager::Dependencies{
           [this]() { return loadModelProvider(); },
           [this]() -> std::shared_ptr<EmbeddingService> {
-              return std::atomic_load_explicit(&embeddingService_, std::memory_order_acquire);
+              return embeddingService_.load(std::memory_order_acquire);
           },
           &config_, &resolvedDataDir_, [this]() { return getResolvedEmbeddingConfig(); }}),
       topologyManager_(TopologyManager::Dependencies{
@@ -652,6 +661,13 @@ ServiceManager::ServiceManager(const DaemonConfig& config, StateComponent& state
             checkpointConfig.vector_index_insert_threshold =
                 TuneAdvisor::checkpointInsertThreshold();
             checkpointConfig.data_dir = config_.dataDir;
+            // Phase 3.6 stops CheckpointManager while IngestService, PostIngestQueue,
+            // WriteCoordinator, SearchEngine, and WorkCoordinator still hold active DB
+            // connections; a TRUNCATE checkpoint here contends with live readers/writers and can
+            // stall shutdown until SIGKILL. DatabaseManager::shutdown() performs the sole
+            // quiesced PRAGMA wal_checkpoint(TRUNCATE) after draining all pools and then
+            // publishes the clean-shutdown integrity stamp.
+            checkpointConfig.checkpoint_wal_on_stop = false;
 
             CheckpointManager::Dependencies checkpointDeps;
             checkpointDeps.vectorSystemManager = vectorSystemManager_.get();
@@ -839,6 +855,13 @@ ServiceManager::initializeImpl(const std::function<void()>& beforePoolConfigure)
     // Clear any stale shutdown marker from prior daemon lifecycles in this process.
     setOnnxShutdownMarker(false);
     shutdownCancellation_->store(false, std::memory_order_release);
+    if (!verifiedBlobCache_) {
+        const std::size_t blobCacheBytes =
+            TuneAdvisor::tuningProfile() == TuneAdvisor::Profile::Efficient
+                ? (8ULL * 1024ULL * 1024ULL)
+                : app::services::VerifiedBlobCache::kDefaultMaxTotalBytes;
+        verifiedBlobCache_ = std::make_shared<app::services::VerifiedBlobCache>(blobCacheBytes);
+    }
 
     // Validate data directory synchronously to fail fast if unwritable
     namespace fs = std::filesystem;
@@ -906,8 +929,7 @@ ServiceManager::initializeImpl(const std::function<void()>& beforePoolConfigure)
     // Wire immutable embedding identity and adaptive tuner state before publishing the snapshot.
     searchEngineManager_.setEmbeddingBackend(resolvedEmbeddingConfig->backend);
     searchEngineManager_.setTunerStatePath(resolvedDataDir_ / "tuner_state.json");
-    std::atomic_store_explicit(&embeddingConfig_, std::move(resolvedEmbeddingConfig),
-                               std::memory_order_release);
+    embeddingConfig_.store(std::move(resolvedEmbeddingConfig), std::memory_order_release);
 
     // File type detector init skipped to reduce compile-time deps; non-fatal fallback remains.
 
@@ -1199,8 +1221,7 @@ void ServiceManager::quiesceServicesBeforeWorkerShutdown(
     }
 
     spdlog::info("[ServiceManager] Phase 3.6.5: Quiescing post-ingest queue");
-    auto postIngestHold = std::atomic_exchange_explicit(
-        &postIngest_, std::shared_ptr<PostIngestQueue>{}, std::memory_order_acq_rel);
+    auto postIngestHold = postIngest_.exchange({}, std::memory_order_acq_rel);
     if (postIngestHold) {
         try {
             if (pluginManager_) {
@@ -1222,8 +1243,7 @@ void ServiceManager::quiesceServicesBeforeWorkerShutdown(
     }
 
     spdlog::info("[ServiceManager] Phase 3.7: Quiescing embedding service");
-    auto embeddingService =
-        std::atomic_load_explicit(&embeddingService_, std::memory_order_acquire);
+    auto embeddingService = embeddingService_.load(std::memory_order_acquire);
     if (embeddingService) {
         try {
             embeddingService->shutdown();
@@ -1265,9 +1285,7 @@ void ServiceManager::quiesceServicesBeforeWorkerShutdown(
         writeCoordinator_->shutdown();
         writeCoordinator_.reset();
     }
-    auto metadataInsertWriter = std::atomic_exchange_explicit(
-        &metadataInsertWriter_, std::shared_ptr<metadata::MetadataInsertWriter>{},
-        std::memory_order_acq_rel);
+    auto metadataInsertWriter = metadataInsertWriter_.exchange({}, std::memory_order_acq_rel);
     if (metadataInsertWriter) {
         metadataInsertWriter->shutdown();
     }
@@ -1279,6 +1297,9 @@ void ServiceManager::stopWorkCoordinatorForShutdown(
     // Cancel before interrupting SQL: a handler whose statement fails with SQLITE_INTERRUPT must
     // already observe the cancellation flag rather than retry or move on to the next query.
     shutdownCancellation_->store(true, std::memory_order_release);
+    if (verifiedBlobCache_) {
+        verifiedBlobCache_->clear();
+    }
     shutdownSignal_.emit(boost::asio::cancellation_type::terminal);
     if (databaseManager_) {
         databaseManager_->interruptPendingConnectionAcquiresForShutdown();
@@ -1289,6 +1310,10 @@ void ServiceManager::stopWorkCoordinatorForShutdown(
     }
     // Let the simeon-lexical build stop now; Phase 6.7 clearEngine() joins it.
     searchEngineManager_.requestShutdown();
+    // Stop and join the dedicated search runtime pool before the request executor or
+    // database/vector managers are torn down: an in-flight search posts its coroutine
+    // completion back to the request executor, so it must quiesce first.
+    searchEngineManager_.stopRuntime();
     if (workCoordinator_) {
         workCoordinator_->stop();
         spdlog::info("[ServiceManager] Phase 4: WorkCoordinator stop() called");
@@ -1354,6 +1379,7 @@ void ServiceManager::stopWorkCoordinatorForShutdown(
             // reference requestExecutor_. Intentionally park/leak the stopped executor
             // until process exit so a late completion cannot use-after-free it.
             [[maybe_unused]] auto* leaked = requestExecutor_.release();
+            requestExecutorRetained_.store(true, std::memory_order_release);
             spdlog::warn("[ServiceManager] Phase 5.2: Keeping RequestExecutor alive until process "
                          "exit because WorkCoordinator workers did not quiesce");
         }
@@ -1472,8 +1498,7 @@ void ServiceManager::shutdownRuntimeServices() {
     }
 
     spdlog::info("[ServiceManager] Phase 6.3: Resetting post-ingest queue");
-    auto postIngestHold = std::atomic_exchange_explicit(
-        &postIngest_, std::shared_ptr<PostIngestQueue>{}, std::memory_order_acq_rel);
+    auto postIngestHold = postIngest_.exchange({}, std::memory_order_acq_rel);
     if (postIngestHold) {
         if (pluginManager_) {
             pluginManager_->setPostIngestQueue(nullptr);
@@ -1486,8 +1511,7 @@ void ServiceManager::shutdownRuntimeServices() {
     }
 
     spdlog::info("[ServiceManager] Phase 6.3.5: Resetting embedding service");
-    auto embeddingServiceHold = std::atomic_exchange_explicit(
-        &embeddingService_, std::shared_ptr<EmbeddingService>{}, std::memory_order_acq_rel);
+    auto embeddingServiceHold = embeddingService_.exchange({}, std::memory_order_acq_rel);
     if (embeddingServiceHold) {
         embeddingServiceHold.reset();
         spdlog::info("[ServiceManager] Phase 6.3.5: Embedding service reset complete");
@@ -1528,8 +1552,7 @@ void ServiceManager::releaseDatabaseBackedState() {
             databaseManager_.reset();
             spdlog::info("[ServiceManager] Phase 6.9.5: DatabaseManager reset");
         }
-        std::atomic_store_explicit(&database_, std::shared_ptr<metadata::Database>{},
-                                   std::memory_order_release);
+        database_.store({}, std::memory_order_release);
     } catch (...) {
         spdlog::warn("[ServiceManager] Phase 6.9.5: Exception resetting DatabaseManager");
     }
@@ -1656,11 +1679,7 @@ void ServiceManager::shutdown() {
 
     // memory_sync callbacks use WorkCoordinator-owned vector rebuilds and database-backed
     // destinations. Stop and join the sync worker before either dependency starts teardown.
-    if (memorySync_) {
-        memorySync_->stop();
-        memorySync_.reset();
-        spdlog::info("[ServiceManager] Phase 1.9: memory_sync stopped before worker teardown");
-    }
+    stopMemorySyncForShutdown();
 
     quiesceServicesBeforeWorkerShutdown(checkpointManagerHold);
     stopWorkCoordinatorForShutdown(checkpointManagerHold);
@@ -1920,7 +1939,7 @@ bool ServiceManager::finalizeDatabaseStartup(const std::filesystem::path& dbPath
 
     // Publish only after open, integrity checks, and migrations complete. Readers therefore
     // never observe a Database while its externally visible path/state is still mutating.
-    std::atomic_store_explicit(&database_, database, std::memory_order_release);
+    database_.store(database, std::memory_order_release);
     databaseManager_->setDatabase(database);
     databaseManager_->setIntegrityStampEligible(
         databaseIntegrityStampEligible_.load(std::memory_order_acquire));
@@ -2344,7 +2363,7 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
                 spdlog::debug("[ServiceManager] post-ingest tuning apply failed");
             }
 
-            std::atomic_store_explicit(&postIngest_, newPostIngest, std::memory_order_release);
+            postIngest_.store(newPostIngest, std::memory_order_release);
         }
         spdlog::info("Post-ingest queue initialized (capacity={})", qcap);
 
@@ -2355,7 +2374,7 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
 
         // Wire PostIngestQueue drain to SearchEngineManager FSM
         {
-            auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+            auto piq = postIngest_.load(std::memory_order_acquire);
             if (piq) {
                 piq->setDrainCallback([this]() {
                     const bool disableDrainTopologyRebuild = []() {
@@ -2475,22 +2494,18 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
                         }
                     });
                 embeddingService->start();
-                std::atomic_store_explicit(&embeddingService_, std::move(embeddingService),
-                                           std::memory_order_release);
+                embeddingService_.store(std::move(embeddingService), std::memory_order_release);
                 spdlog::info("EmbeddingService initialized");
             } else {
                 spdlog::warn("EmbeddingService initialization failed: {}", initRes.error().message);
-                std::atomic_store_explicit(&embeddingService_, std::shared_ptr<EmbeddingService>{},
-                                           std::memory_order_release);
+                embeddingService_.store({}, std::memory_order_release);
             }
         } catch (const std::exception& e) {
             spdlog::warn("EmbeddingService init failed: {}", e.what());
-            std::atomic_store_explicit(&embeddingService_, std::shared_ptr<EmbeddingService>{},
-                                       std::memory_order_release);
+            embeddingService_.store({}, std::memory_order_release);
         } catch (...) {
             spdlog::warn("EmbeddingService init failed (unknown)");
-            std::atomic_store_explicit(&embeddingService_, std::shared_ptr<EmbeddingService>{},
-                                       std::memory_order_release);
+            embeddingService_.store({}, std::memory_order_release);
         }
     }
     spdlog::info("[ServiceManager] Phase: EmbeddingService Initialized.");
@@ -2499,8 +2514,7 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
     // concurrent document inserts into batched transactions. Shared via AppContext so per-task
     // DocumentService instances reuse the one writer.
     if (auto metaRepo = getMetadataRepo()) {
-        std::atomic_store_explicit(
-            &metadataInsertWriter_,
+        metadataInsertWriter_.store(
             std::make_shared<metadata::MetadataInsertWriter>(std::move(metaRepo)),
             std::memory_order_release);
         spdlog::info("[ServiceManager] Phase: MetadataInsertWriter Initialized.");
@@ -2528,12 +2542,11 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
                 *workCoordinator_->getIOContext(), kgStore, getMetadataRepo(), wcConfig);
             writeCoordinator_->start();
 
-            auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+            auto piq = postIngest_.load(std::memory_order_acquire);
             if (piq) {
                 piq->setWriteCoordinator(writeCoordinator_.get());
             }
-            if (auto emb =
-                    std::atomic_load_explicit(&embeddingService_, std::memory_order_acquire)) {
+            if (auto emb = embeddingService_.load(std::memory_order_acquire)) {
                 emb->setWriteCoordinatorGetter([this]() { return writeCoordinator_.get(); });
             }
             spdlog::debug("[ServiceManager] WriteCoordinator started");
@@ -2605,7 +2618,7 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
                     std::lock_guard lock(contentExtractorsMutex_);
                     contentExtractors_ = refreshedExtractors;
                 }
-                auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+                auto piq = postIngest_.load(std::memory_order_acquire);
                 if (piq) {
                     if (!refreshedExtractors.empty()) {
                         piq->setExtractors(refreshedExtractors);
@@ -2657,7 +2670,7 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
     // This was deferred from PIQ construction so that plugin-based content extractors
     // (zyp, etc.) are available before the first document is processed.
     {
-        auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+        auto piq = postIngest_.load(std::memory_order_acquire);
         if (piq) {
             if (!piq->hasTitleExtractor()) {
                 if (auto titleExtractor = createEntityExtractionFunc(getEntityExtractors())) {
@@ -3229,28 +3242,9 @@ void ServiceManager::recoverStaleWalIfPresent(const std::filesystem::path& dbPat
                      walSize);
     } else {
         const auto message = cpR.error().message;
-        spdlog::warn("[ServiceManager] WAL recovery checkpoint failed: {}", message);
-        tempDb->close();
-        if (message.find("malformed") != std::string::npos ||
-            message.find("corrupt") != std::string::npos) {
-            // The WAL may still hold committed transactions that were never checkpointed.
-            // Move it aside rather than deleting it so the data stays recoverable.
-            auto quarantined = quarantineSqliteSidecars(dbPath);
-            if (!quarantined) {
-                spdlog::error("[ServiceManager] Could not quarantine malformed stale WAL/SHM "
-                              "sidecars: {}",
-                              quarantined.error().message);
-            } else {
-                for (const auto& path : quarantined.value()) {
-                    spdlog::warn("[ServiceManager] Quarantined malformed stale SQLite sidecar to "
-                                 "{}; metadata DB will continue from its last checkpoint",
-                                 path.string());
-                }
-            }
-        } else {
-            spdlog::warn("[ServiceManager] Leaving WAL/SHM in place for a later retry");
-        }
-        return;
+        spdlog::warn("[ServiceManager] WAL recovery checkpoint failed: {}; leaving WAL/SHM paired "
+                     "with DB for integrity check / coherent quarantine",
+                     message);
     }
     tempDb->close();
 }
@@ -3758,6 +3752,10 @@ boost::asio::any_io_executor ServiceManager::getCliExecutor() const {
     return getWorkerExecutor();
 }
 
+boost::asio::any_io_executor ServiceManager::getSearchExecutor() {
+    return searchEngineManager_.getRuntimeExecutor();
+}
+
 std::shared_ptr<const simeon::StaticEmbedding> ServiceManager::loadStaticEmbeddingTable() {
     std::call_once(staticEmbeddingTableOnce_, [this]() {
         const auto policy = ConfigResolver::resolveSimeonEncoderPolicy();
@@ -3788,64 +3786,55 @@ void ServiceManager::wireSearchEngineRuntimeAdapters(
         spdlog::debug("[{}] Entity/concept extractor unavailable", contextLabel);
     }
 
-    std::string rerankerBackend = "auto";
-    auto rerankerPolicy = ConfigResolver::resolveRerankerBackendPolicy(config_);
-    if (rerankerPolicy.backend) {
-        rerankerBackend = *rerankerPolicy.backend;
+    const auto rerankerPolicy = ConfigResolver::resolveRerankerBackendPolicy(config_);
+    std::string configuredBackend = rerankerPolicy.backend.value_or("auto");
+    if (std::string env = yams::config::getenv_copy("YAMS_SEARCH_RERANKER_BACKEND"); !env.empty()) {
+        configuredBackend = std::move(env);
     }
-    if (const std::string env = yams::config::getenv_copy("YAMS_SEARCH_RERANKER_BACKEND");
-        !env.empty()) {
-        rerankerBackend = env;
-        std::transform(rerankerBackend.begin(), rerankerBackend.end(), rerankerBackend.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    }
-
-    auto modelProvider = loadModelProvider();
-    const bool storedAvailable = modelProvider && modelProvider->isAvailable();
-
-    bool outerMaxSim = engine ? engine->getConfig().simeonRerankOuterMaxSim : false;
+    bool outerMaxSim = engine->getConfig().simeonRerankOuterMaxSim;
     if (rerankerPolicy.simeonOuterMaxSim) {
         outerMaxSim = *rerankerPolicy.simeonOuterMaxSim;
     }
+
+    // The reranker is chosen from what the embedding provider can actually score with, so a
+    // configured backend is never served by a different scorer under its name.
+    auto embeddingProvider = loadModelProvider();
+    const bool embeddingAvailable = embeddingProvider && embeddingProvider->isAvailable();
+    const auto capability = classifyEmbeddingReranker(
+        embeddingAvailable, embeddingAvailable && isSimeonModelProvider(*embeddingProvider),
+        embeddingAvailable ? resolvePreferredModel() : std::string{});
+    const auto choice = chooseReranker(configuredBackend, capability, outerMaxSim);
+    if (!choice.warning.empty()) {
+        spdlog::warn("[{}] {}", contextLabel, choice.warning);
+    }
+
     const auto simeonMode = outerMaxSim ? SimeonScoringMode::FragmentOuterMaxSim
                                         : SimeonScoringMode::SingleVectorCosine;
-
     std::shared_ptr<IModelProvider> reranker;
-    if (rerankerBackend == "none" || rerankerBackend == "off") {
-        reranker = nullptr;
-    } else if (rerankerBackend == "onnx") {
-        if (storedAvailable) {
-            reranker = modelProvider;
-        }
-    } else if (rerankerBackend == "simeon") {
-        if (!simeonRerankerProvider_) {
-            simeonRerankerProvider_ = makeSimeonModelProvider(1024, simeonMode);
-        } else {
-            setSimeonScoringMode(*simeonRerankerProvider_, simeonMode);
-        }
-        if (simeonRerankerProvider_ && simeonRerankerProvider_->isAvailable()) {
-            reranker = simeonRerankerProvider_;
-        }
-    } else {
-        if (storedAvailable) {
-            reranker = modelProvider;
-        } else {
+    switch (choice.source) {
+        case RerankerSource::None:
+            break;
+        case RerankerSource::EmbeddingProvider:
+            reranker = embeddingProvider;
+            break;
+        case RerankerSource::DedicatedSimeon:
             if (!simeonRerankerProvider_) {
                 simeonRerankerProvider_ = makeSimeonModelProvider(1024, simeonMode);
-            } else {
-                setSimeonScoringMode(*simeonRerankerProvider_, simeonMode);
             }
-            if (simeonRerankerProvider_ && simeonRerankerProvider_->isAvailable()) {
-                reranker = simeonRerankerProvider_;
-            }
-        }
+            reranker = simeonRerankerProvider_;
+            break;
+    }
+    if (reranker && isSimeonModelProvider(*reranker)) {
+        // Scoring mode only affects scoreDocuments, so setting it on the shared Simeon
+        // embedding provider leaves embeddings untouched.
+        setSimeonScoringMode(*reranker, simeonMode);
+    }
+    if (reranker && !reranker->isAvailable()) {
+        reranker.reset();
     }
 
     if (reranker) {
-        std::string scoringMode = "model";
-        if (reranker == simeonRerankerProvider_) {
-            scoringMode = outerMaxSim ? "simeon_outer_maxsim" : "simeon_cosine";
-        }
+        const std::string& scoringMode = choice.scoringMode;
         std::weak_ptr<IModelProvider> weakProvider = reranker;
         engine->setCrossReranker(
             [weakProvider](const std::string& query, const std::vector<std::string>& documents)
@@ -3858,10 +3847,10 @@ void ServiceManager::wireSearchEngineRuntimeAdapters(
             },
             scoringMode);
         spdlog::debug("[{}] reranker wired to search engine (backend={}, mode={})", contextLabel,
-                      rerankerBackend, scoringMode);
+                      configuredBackend, scoringMode);
     } else {
         engine->setCrossReranker({});
-        spdlog::debug("[{}] reranker unavailable (backend={})", contextLabel, rerankerBackend);
+        spdlog::debug("[{}] reranker off (backend={})", contextLabel, configuredBackend);
     }
 }
 
@@ -4145,6 +4134,9 @@ yams::app::services::AppContext ServiceManager::getAppContext() const {
         context.topologyOverlayHashes = self->getTopologyOverlayHashes();
         return context;
     };
+    ctx.grepWorkerCapProvider = []() -> std::uint32_t {
+        return std::max<std::uint32_t>(1u, ResourceGovernor::instance().maxGrepConcurrency());
+    };
     ctx.enqueuePostIngestBatch =
         [self = const_cast<ServiceManager*>(this)](const std::vector<std::string>& hashes,
                                                    const std::string& mime) {
@@ -4153,8 +4145,7 @@ yams::app::services::AppContext ServiceManager::getAppContext() const {
     ctx.store = getContentStore(); // Thread-safe via atomic_load
     auto metadataRepo = getMetadataRepo();
     ctx.metadataRepo = metadataRepo;
-    ctx.metadataInsertWriter =
-        std::atomic_load_explicit(&metadataInsertWriter_, std::memory_order_acquire);
+    ctx.metadataInsertWriter = metadataInsertWriter_.load(std::memory_order_acquire);
     ctx.searchEngine = getSearchEngineSnapshot();
     ctx.vectorDatabase = getVectorDatabase();
     ctx.kgStore = getKgStore(); // PBI-043: tree diff KG integration
@@ -4164,6 +4155,14 @@ yams::app::services::AppContext ServiceManager::getAppContext() const {
                                 : (graphComponent ? graphComponent->getQueryService() : nullptr);
     ctx.contentExtractors = getContentExtractors();
     ctx.cancellationSignal = shutdownCancellation_;
+    if (verifiedBlobCache_) {
+        const auto pressure = ResourceGovernor::instance().getPressureLevel();
+        if (pressure >= ResourcePressureLevel::Critical) {
+            verifiedBlobCache_->clear();
+        } else {
+            ctx.verifiedBlobCache = verifiedBlobCache_;
+        }
+    }
 
     // Log vector capability status
     auto modelProvider = loadModelProvider();
@@ -4368,7 +4367,7 @@ void ServiceManager::testing_setModelProviderDegraded(bool degraded, const std::
 }
 
 void ServiceManager::enqueuePostIngestTasks(std::vector<PostIngestQueue::Task> tasks) {
-    auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+    auto piq = postIngest_.load(std::memory_order_acquire);
     if (!piq || tasks.empty()) {
         return;
     }
@@ -4394,7 +4393,7 @@ void ServiceManager::enqueuePostIngestTasks(std::vector<PostIngestQueue::Task> t
 }
 
 void ServiceManager::enqueuePostIngest(const std::string& hash, const std::string& mime) {
-    auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+    auto piq = postIngest_.load(std::memory_order_acquire);
     if (!piq) {
         return;
     }
@@ -4410,7 +4409,7 @@ void ServiceManager::enqueuePostIngest(const std::string& hash, const std::strin
 
 void ServiceManager::enqueuePostIngestBatch(const std::vector<std::string>& hashes,
                                             const std::string& mime) {
-    auto piq = std::atomic_load_explicit(&postIngest_, std::memory_order_acquire);
+    auto piq = postIngest_.load(std::memory_order_acquire);
     if (!piq || hashes.empty()) {
         return;
     }
@@ -4445,7 +4444,7 @@ ServiceManager::rebuildTopologyArtifacts(const std::string& reason, bool dryRun,
 Result<std::size_t>
 ServiceManager::rebuildSemanticNeighborGraph(const std::string& reason,
                                              const std::string& requestedModel) {
-    auto embSvc = std::atomic_load_explicit(&embeddingService_, std::memory_order_acquire);
+    auto embSvc = embeddingService_.load(std::memory_order_acquire);
     if (!embSvc) {
         return Error{ErrorCode::InvalidState,
                      "rebuildSemanticNeighborGraph: embedding service unavailable"};
@@ -4494,11 +4493,10 @@ void ServiceManager::requestTopologyRebuild(const std::string& reason,
             self->topologyRebuildPending_.store(false, std::memory_order_release);
 
             const auto ingestMetrics = self->getIngestMetricsSnapshot();
-            auto piq = std::atomic_load_explicit(&self->postIngest_, std::memory_order_acquire);
+            auto piq = self->postIngest_.load(std::memory_order_acquire);
             const auto postQueued = piq ? piq->size() : 0U;
             const auto postInFlight = piq ? piq->totalInFlight() : 0U;
-            auto embeddingService =
-                std::atomic_load_explicit(&self->embeddingService_, std::memory_order_acquire);
+            auto embeddingService = self->embeddingService_.load(std::memory_order_acquire);
             const auto embedQueued = embeddingService ? embeddingService->queuedJobs() : 0U;
             const auto embedInFlight = embeddingService ? embeddingService->inFlightJobs() : 0U;
             auto* writeCoordinator = self->getWriteCoordinator();
@@ -4696,6 +4694,74 @@ void ServiceManager::startRepairService(std::function<size_t()> activeConnFn) {
 
 void ServiceManager::stopRepairService() {
     repairServiceHost_.stop();
+}
+
+std::size_t ServiceManager::getWorkerThreads() const {
+    return workCoordinator_ ? workCoordinator_->getWorkerCount() : 0;
+}
+
+void ServiceManager::setEmbeddingPhaseTimingSink(std::shared_ptr<EmbeddingPhaseTimingSink> sink) {
+    if (auto svc = embeddingService_.load(std::memory_order_acquire)) {
+        svc->setPhaseTimingSink(std::move(sink));
+    }
+}
+
+std::string ServiceManager::getMetadataDatabasePath() const {
+    auto db = database_.load(std::memory_order_acquire);
+    return db ? db->path() : std::string{};
+}
+
+std::string ServiceManager::getVectorDatabasePath() const {
+    auto vectorDb = getVectorDatabase();
+    return vectorDb ? vectorDb->getConfig().database_path : std::string{};
+}
+
+yams::search::IndexFreshnessSnapshot ServiceManager::getIndexFreshnessSnapshot() const {
+    yams::search::IndexFreshnessSnapshot snapshot;
+    const auto ingest = getIngestMetricsSnapshot();
+    snapshot.ingestQueued = static_cast<std::uint32_t>(
+        std::min<std::size_t>(ingest.queued, std::numeric_limits<std::uint32_t>::max()));
+    snapshot.ingestInFlight = static_cast<std::uint32_t>(
+        std::min<std::size_t>(ingest.active, std::numeric_limits<std::uint32_t>::max()));
+    if (auto postIngest = getPostIngestQueue()) {
+        snapshot.postIngestQueued = static_cast<std::uint32_t>(
+            std::min<std::size_t>(postIngest->size(), std::numeric_limits<std::uint32_t>::max()));
+        snapshot.postIngestInFlight = static_cast<std::uint32_t>(std::min<std::size_t>(
+            postIngest->totalInFlight(), std::numeric_limits<std::uint32_t>::max()));
+    }
+    const auto lexicalDelta = searchEngineManager_.getLexicalDeltaSnapshot();
+    snapshot.lexicalDeltaQueuedEpoch = lexicalDelta.queuedEpoch;
+    snapshot.lexicalDeltaPublishedEpoch = lexicalDelta.publishedEpoch;
+    snapshot.lexicalDeltaPendingDocs = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        lexicalDelta.pendingDocs, std::numeric_limits<std::uint32_t>::max()));
+    snapshot.lexicalDeltaPublishedDocs = lexicalDelta.publishedDocs;
+    snapshot.lexicalDeltaRecentDocs = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        lexicalDelta.recentDocs, std::numeric_limits<std::uint32_t>::max()));
+    const auto topology = topologyManager_.getTelemetrySnapshot();
+    snapshot.topologyStatusKnown = true;
+    snapshot.topologyEpoch = topologyManager_.publishedEpoch();
+    snapshot.topologyArtifactsFresh = topology.artifactsFresh;
+    snapshot.topologyRebuildRunning = topology.rebuildRunning;
+    snapshot.topologyDirtyDocuments = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        topology.dirtyDocumentCount, std::numeric_limits<std::uint32_t>::max()));
+    const auto searchSnapshot = searchEngineManager_.getSnapshot();
+    snapshot.awaitingDrain = searchSnapshot.state == SearchEngineState::AwaitingDrain;
+    snapshot.lexicalReady = searchSnapshot.state == SearchEngineState::Ready;
+    snapshot.vectorReady = searchSnapshot.vectorEnabled && snapshot.lexicalReady;
+    snapshot.kgReady =
+        snapshot.lexicalReady && snapshot.postIngestQueued == 0 && snapshot.postIngestInFlight == 0;
+    snapshot.topologyReady = isTopologyRoutingReady(snapshot);
+    if (auto engine = searchEngineManager_.getCachedEngine()) {
+        const auto lexical = engine->getSimeonLexicalStatus();
+        snapshot.simeonLexicalConfigured = lexical.configured;
+        snapshot.simeonLexicalReady = lexical.ready;
+        snapshot.simeonLexicalBuilding = lexical.building;
+        snapshot.simeonFragmentGeometryReady = lexical.fragmentGeometryReady;
+        snapshot.simeonLexicalConceptMiningEnabled = lexical.conceptMiningEnabled;
+        snapshot.simeonLexicalDocCount = lexical.docCount;
+        snapshot.simeonLexicalConceptCount = lexical.conceptCount;
+    }
+    return snapshot;
 }
 
 } // namespace yams::daemon

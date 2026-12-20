@@ -180,6 +180,20 @@ public:
         std::optional<float> vectorWeight;
         std::optional<std::size_t> lexicalRerankDepth;
         std::optional<float> lexicalRerankWeight;
+        std::optional<float> v2ProseLexicalWeight;
+        std::optional<float> v2CodeLexicalWeight;
+        std::optional<float> v2SimeonLexicalBlend;
+        std::optional<std::size_t> v2CandidateLimit;
+        std::optional<bool> v2EnableSimeonLexical;
+        std::optional<bool> v2EnableVector;
+        std::optional<bool> v2AutoTuneFromCorpus;
+        std::optional<bool> v2EnableQppAlpha;
+        std::optional<std::size_t> v2RerankTopK;
+        std::optional<float> v2RerankBlend;
+        std::optional<bool> enableDirectoryPrior;
+        std::optional<float> directoryPriorWeight;
+        std::optional<std::size_t> directoryPriorMinDirs;
+        std::optional<bool> enableSelectiveFilterPushdown;
     };
 
     struct TopologyEnginePolicy {
@@ -680,9 +694,10 @@ public:
      * @brief Resolve reranker backend selection from config.
      *
      * Canonical key:
-     * - search.reranker_backend = "simeon" | "onnx" | "colbert" | "auto"
+     * - search.reranker_backend = "auto" | "simeon" | "colbert" | "none"
+     *   ("onnx" is accepted for old configs; see chooseReranker in reranker_selection.h)
      *
-     * When unset, callers should default to "simeon".
+     * When unset, callers default to "auto".
      */
     static RerankerBackendPolicy resolveRerankerBackendPolicy(const DaemonConfig& config);
 

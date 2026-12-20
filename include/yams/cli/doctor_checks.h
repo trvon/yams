@@ -52,13 +52,19 @@ DaemonCheckResult checkDaemon(YamsCLI* cli, std::optional<daemon::StatusResponse
 
 struct ModelInfo {
     std::string name;
-    int dimension{-1}; // -1 if unknown
+    int dimension{-1};     // -1 if unknown
+    std::string dimSource; // "metadata", "heuristic", or ""
     bool hasConfig{false};
     bool hasTokenizer{false};
     std::filesystem::path path;
 };
 
 struct ModelsCheckResult {
+    std::string backend;
+    bool isTrainingFree{false};
+    std::string activeModel;
+    bool activeModelMissing{false};
+    bool onnxPluginFound{false};
     std::vector<ModelInfo> installed;
     std::vector<std::string> warnings;
     size_t oldLocationCount{0}; // Models found in deprecated ~/.yams/models
@@ -100,7 +106,11 @@ struct DimensionCheckResult {
     size_t dbDimension{0};
     size_t targetDimension{0};
     std::string targetSource; // Where target dimension came from
+    std::string backend;
+    std::string preferredModel;
     bool matches{false};
+    bool spaceMismatch{false};
+    std::optional<std::string> foreignEmbeddingSpace;
     std::vector<std::string> recommendations;
 };
 

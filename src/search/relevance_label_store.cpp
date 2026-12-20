@@ -1,5 +1,6 @@
 #include <yams/search/relevance_label_store.h>
 
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <fstream>

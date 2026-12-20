@@ -33,6 +33,7 @@ public:
         std::chrono::seconds checkpoint_interval{300};
         size_t vector_index_insert_threshold{1000};
         std::filesystem::path data_dir;
+        bool checkpoint_wal_on_stop{true};
     };
 
     struct Dependencies {
@@ -79,6 +80,7 @@ public:
     }
 
 private:
+    bool isStopRequested() const noexcept;
     void launchCheckpointLoop();
 
     bool checkpointVectorIndex();
@@ -89,6 +91,7 @@ private:
     Dependencies deps_;
     Stats stats_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> stopSignaled_{false};
     // Path 1b fix: run the periodic checkpoint on a dedicated thread rather
     // than on Dependencies::executor. Under heavy ingest the shared executor's
     // thread pool saturates and an asio timer completion never gets picked up;

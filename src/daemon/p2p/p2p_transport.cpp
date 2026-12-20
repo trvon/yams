@@ -3,7 +3,7 @@
 
 #define YAMS_DAEMON_TEST_HOOKS_IMPL 1
 #include <yams/core/thread_name.h>
-#include <yams/daemon/components/ResourceGovernor.h>
+#include <yams/crypto/encoding.h>
 #include <yams/daemon/p2p/p2p_transport.h>
 #include <yams/profiling.h>
 #undef YAMS_DAEMON_TEST_HOOKS_IMPL
@@ -42,15 +42,8 @@
 namespace yams::daemon::p2p {
 
 std::string toHex(std::span<const std::byte> bytes) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(bytes.size() * 2);
-    for (const std::byte byte : bytes) {
-        const auto value = static_cast<unsigned char>(byte);
-        out.push_back(kHex[value >> 4]);
-        out.push_back(kHex[value & 0xf]);
-    }
-    return out;
+    return yams::crypto::hexEncode(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
 }
 
 namespace {
@@ -164,10 +157,37 @@ std::string certificatePin(X509* cert) {
 }
 
 std::string certificateCommonName(X509* cert) {
-    char name[256] = {0};
-    const int length = X509_NAME_get_text_by_NID(X509_get_subject_name(cert), NID_commonName, name,
-                                                 static_cast<int>(sizeof(name)));
-    return length > 0 ? std::string(name, static_cast<std::size_t>(length)) : std::string{};
+    const X509_NAME* subject = X509_get_subject_name(cert);
+    if (subject == nullptr) {
+        return {};
+    }
+    const int index = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
+    if (index < 0) {
+        return {};
+    }
+    // Reject ambiguous certificates carrying multiple CN entries.
+    if (X509_NAME_get_index_by_NID(subject, NID_commonName, index) >= 0) {
+        return {};
+    }
+    const X509_NAME_ENTRY* entry = X509_NAME_get_entry(subject, index);
+    const ASN1_STRING* data = entry != nullptr ? X509_NAME_ENTRY_get_data(entry) : nullptr;
+    if (data == nullptr) {
+        return {};
+    }
+    unsigned char* utf8 = nullptr;
+    const int length = ASN1_STRING_to_UTF8(&utf8, data);
+    if (length <= 0 || utf8 == nullptr) {
+        OPENSSL_free(utf8);
+        return {};
+    }
+    std::string cn(reinterpret_cast<const char*>(utf8), static_cast<std::size_t>(length));
+    OPENSSL_free(utf8);
+    // Reject embedded NUL bytes (avoiding the C-string truncation pitfall of
+    // deprecated X509_NAME_get_text_by_NID).
+    if (cn.find('\0') != std::string::npos) {
+        return {};
+    }
+    return cn;
 }
 
 Result<Cert> makeSelfSignedCertificate(EVP_PKEY* key, std::string_view nodeId) {
@@ -289,6 +309,9 @@ Error transportError(const TimedOperation& operation, std::string_view action,
     }
     if (locallyClosed || operation.error == boost::asio::error::operation_aborted) {
         return Error{ErrorCode::OperationCancelled, std::string(action) + " cancelled"};
+    }
+    if (operation.error == boost::asio::ssl::error::stream_truncated) {
+        return Error{ErrorCode::NotFound, "peer closed connection (stream truncated)"};
     }
     if (operation.error == boost::asio::error::eof ||
         operation.error == boost::asio::error::connection_reset ||
@@ -440,6 +463,7 @@ public:
     std::unique_ptr<TlsStream> stream;
     std::string localNodeId;
     std::string peerPin;
+    std::string peerPublicKeyPem;
     std::string peerCn;
     std::atomic<bool> closed{false};
     std::mutex operationMutex;
@@ -555,6 +579,19 @@ public:
         std::unique_ptr<X509, decltype(&X509_free)> peerGuard(peer, X509_free);
         peerPin = certificatePin(peer);
         peerCn = certificateCommonName(peer);
+        if (auto* peerKey = X509_get0_pubkey(peer);
+            peerKey != nullptr && EVP_PKEY_base_id(peerKey) == EVP_PKEY_ED25519) {
+            if (auto* bio = BIO_new(BIO_s_mem()); bio != nullptr) {
+                std::unique_ptr<BIO, decltype(&BIO_free)> bioGuard(bio, BIO_free);
+                if (PEM_write_bio_PUBKEY(bio, peerKey) == 1) {
+                    char* pemData = nullptr;
+                    const long pemLen = BIO_get_mem_data(bio, &pemData);
+                    if (pemLen > 0 && pemData != nullptr) {
+                        peerPublicKeyPem.assign(pemData, static_cast<std::size_t>(pemLen));
+                    }
+                }
+            }
+        }
         if (peerPin.empty() || peerCn.empty()) {
             return Error{ErrorCode::Unauthorized, "p2p peer certificate identity is incomplete"};
         }
@@ -685,6 +722,9 @@ Result<std::vector<std::byte>> P2pConnection::readFrame(std::chrono::millisecond
 }
 std::string P2pConnection::peerSpkiPin() const {
     return impl_ ? impl_->peerPin : std::string{};
+}
+std::string P2pConnection::peerPublicKeyPem() const {
+    return impl_ ? impl_->peerPublicKeyPem : std::string{};
 }
 std::string P2pConnection::peerCertCn() const {
     return impl_ ? impl_->peerCn : std::string{};
@@ -931,9 +971,7 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 continue;
             }
-            if (ResourceGovernor::instance().getPressureLevel() >=
-                    ResourcePressureLevel::Emergency ||
-                !ResourceGovernor::instance().canAdmitWork()) {
+            if (!admitP2pWork(options.canAdmitWork)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 continue;
             }

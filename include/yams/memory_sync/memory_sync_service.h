@@ -265,6 +265,21 @@ public:
     MemorySyncService(const MemorySyncService&) = delete;
     MemorySyncService& operator=(const MemorySyncService&) = delete;
 
+    /// Configure runtime peer trust and local writer/reader role on the underlying sync loop.
+    /// Must be called before starting periodic sync or invoking direct-delta sessions.
+    void setRuntimeTrust(std::shared_ptr<RuntimeTrustStore> trustStore,
+                         SyncRole localRole = SyncRole::Writer) {
+        std::lock_guard<std::mutex> lock(loopMutex_);
+        loop_.setRuntimeTrust(std::move(trustStore), localRole);
+    }
+
+    /// Enroll an authenticated peer's Ed25519 public key into runtime trust if not already present.
+    Result<void> enrollRuntimePeer(std::string_view nodeId, std::string_view publicKeyPem,
+                                   SyncRole role = SyncRole::Writer) {
+        std::lock_guard<std::mutex> lock(loopMutex_);
+        return loop_.enrollRuntimePeer(nodeId, publicKeyPem, role);
+    }
+
     /// Start the periodic sync worker (idempotent).
     Result<void> start() {
         if (activeCallbackSnapshot() != nullptr) {
@@ -657,8 +672,9 @@ public:
             return ready.error();
         }
         std::filesystem::path directory;
-        if (typeid(*backend_) == typeid(storage::FilesystemBackend)) {
-            directory = static_cast<storage::FilesystemBackend&>(*backend_).scratchDirectory();
+        const auto& backend = *backend_;
+        if (typeid(backend) == typeid(storage::FilesystemBackend)) {
+            directory = static_cast<const storage::FilesystemBackend&>(backend).scratchDirectory();
         }
         const auto rowBytes =
             std::max<std::size_t>(4096, std::min<std::size_t>(config_.limits.maxEnvelopeBytes,
@@ -759,7 +775,8 @@ public:
             // Only the built-in filesystem's independent streams and immutable base path
             // have been audited for concurrent reads/writes. Preserve serialization for
             // unknown wrappers/plugins rather than inventing a backend threading contract.
-            if (typeid(*backend_) != typeid(storage::FilesystemBackend)) {
+            const auto& backend = *backend_;
+            if (typeid(backend) != typeid(storage::FilesystemBackend)) {
                 auto fetched = loop_.fetchPinnedPayload(record);
                 if (auto valid = loop_.validatePinnedPayloadRead(record); !valid) {
                     return valid.error();
@@ -955,6 +972,13 @@ public:
         std::uint64_t maxWriterCounter = std::numeric_limits<std::uint64_t>::max()) {
         std::lock_guard<std::mutex> lock(loopMutex_);
         return loop_.exportLocalDeltasAfter(peerVersion, maxDeltas, maxWriterCounter);
+    }
+
+    Result<MemoryDeltaBatch>
+    exportAllDeltasAfter(const VersionVector& peerVersion, std::size_t maxDeltas = 128,
+                         const std::map<NodeId, std::uint64_t>& maxWriterCounters = {}) {
+        std::lock_guard<std::mutex> lock(loopMutex_);
+        return loop_.exportAllDeltasAfter(peerVersion, maxDeltas, maxWriterCounters);
     }
 
     Result<ColdBootstrapSnapshot> exportColdBootstrap(const ReplicationState& frozen,

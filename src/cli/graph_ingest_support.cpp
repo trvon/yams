@@ -373,4 +373,31 @@ json graphRemoveResponseToJson(const daemon::KgRemoveResponse& r, std::string_vi
     return out;
 }
 
+json graphLinkResponseToJson(const GraphLinkJsonSummary& summary) {
+    const bool ok = summary.ingest.success && summary.ingest.unresolvedEdges.empty() &&
+                    summary.ingest.nsConflicts.empty();
+    json out{{"action", "link"},
+             {"success", ok},
+             {"src_node_key", summary.srcNodeKey},
+             {"dst_node_key", summary.dstNodeKey},
+             {"relation", summary.relation},
+             {"weight", summary.weight},
+             {"nodes_inserted", summary.ingest.nodesInserted},
+             {"nodes_updated", summary.ingest.nodesUpdated},
+             {"nodes_skipped", summary.ingest.nodesSkipped},
+             {"edges_inserted", summary.ingest.edgesInserted},
+             {"edges_updated", summary.ingest.edgesUpdated},
+             {"edges_skipped", summary.ingest.edgesSkipped}};
+    if (!summary.ns.empty()) {
+        out["ns"] = summary.ns;
+    }
+    if (!summary.propertiesJson.empty()) {
+        auto parsed = json::parse(summary.propertiesJson, nullptr, false);
+        if (!parsed.is_discarded()) {
+            out["properties"] = std::move(parsed);
+        }
+    }
+    return out;
+}
+
 } // namespace yams::cli

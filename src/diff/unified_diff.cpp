@@ -5,10 +5,13 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace yams::diff {
@@ -24,6 +27,17 @@ struct RawLine {
     bool operator==(const RawLine& other) const noexcept {
         return hasNewline == other.hasNewline && text == other.text;
     }
+};
+
+struct RawLineHash {
+    std::size_t operator()(const RawLine& line) const noexcept {
+        const std::size_t h = std::hash<std::string_view>{}(line.text);
+        return h ^ (line.hasNewline ? static_cast<std::size_t>(0x9e3779b9U) : 0U);
+    }
+};
+
+struct RawLineEq {
+    bool operator()(const RawLine& lhs, const RawLine& rhs) const noexcept { return lhs == rhs; }
 };
 
 std::vector<RawLine> splitLines(std::string_view input, std::size_t maxLines = 0) {
@@ -63,12 +77,11 @@ struct MiddleSnake {
 
 class MyersLinearDiff {
 public:
-    MyersLinearDiff(const std::vector<RawLine>& a, const std::vector<RawLine>& b,
+    MyersLinearDiff(std::span<const std::uint32_t> a, std::span<const std::uint32_t> b,
                     std::size_t maxEditDistance)
         : a_(a), b_(b), maxEditDistance_(maxEditDistance) {}
 
-    bool run(std::vector<EditOp>& ops) {
-        ops.clear();
+    bool runAppend(std::vector<EditOp>& ops) {
         truncated_ = false;
         diffRange(0, a_.size(), 0, b_.size(), maxEditDistance_, ops);
         return !truncated_;
@@ -77,8 +90,8 @@ public:
     bool truncated() const noexcept { return truncated_; }
 
 private:
-    const std::vector<RawLine>& a_;
-    const std::vector<RawLine>& b_;
+    std::span<const std::uint32_t> a_;
+    std::span<const std::uint32_t> b_;
     std::size_t maxEditDistance_ = 0;
     bool truncated_ = false;
     std::vector<std::int64_t> vf_;
@@ -349,18 +362,70 @@ UnifiedDiffResult computeUnifiedDiff(std::string_view textA, std::string_view te
         }
     }
 
-    std::vector<EditOp> rawOps;
-    if (lineCapTruncated) {
-        // When truncated by maxLines, avoid expensive Myers search if edit distance is huge;
-        // still run bounded Myers on the capped prefix.
-        MyersLinearDiff differ(linesA, linesB, opts.maxEditDistance);
-        differ.run(rawOps);
-        result.truncated = true;
-    } else {
-        MyersLinearDiff differ(linesA, linesB, opts.maxEditDistance);
-        differ.run(rawOps);
-        result.truncated = differ.truncated();
+    // Trim common prefix and suffix on RawLine views first so only the differing middle slices
+    // need line interning and Myers O(ND) search.
+    std::size_t prefix = 0;
+    while (prefix < linesA.size() && prefix < linesB.size() && linesA[prefix] == linesB[prefix]) {
+        ++prefix;
     }
+
+    const std::size_t remA = linesA.size() - prefix;
+    const std::size_t remB = linesB.size() - prefix;
+    std::size_t suffix = 0;
+    while (suffix < remA && suffix < remB &&
+           linesA[linesA.size() - 1 - suffix] == linesB[linesB.size() - 1 - suffix]) {
+        ++suffix;
+    }
+
+    const std::size_t midA = remA - suffix;
+    const std::size_t midB = remB - suffix;
+
+    std::vector<EditOp> rawOps;
+    rawOps.reserve(linesA.size() + linesB.size());
+    rawOps.insert(rawOps.end(), prefix, EditOp::Equal);
+
+    bool myersTruncated = false;
+    if (midA == 0) {
+        rawOps.insert(rawOps.end(), midB, EditOp::Insert);
+    } else if (midB == 0) {
+        rawOps.insert(rawOps.end(), midA, EditOp::Delete);
+    } else if (midA == 1 && midB == 1) {
+        // Outer prefix/suffix trimming guarantees linesA[prefix] != linesB[prefix].
+        rawOps.push_back(EditOp::Delete);
+        rawOps.push_back(EditOp::Insert);
+    } else {
+        // Intern middle-slice lines into compact uint32_t IDs so Myers inner snake loops compare
+        // integers instead of scanning strings byte-by-byte.
+        std::unordered_map<RawLine, std::uint32_t, RawLineHash, RawLineEq> internTable;
+        internTable.reserve(midA + midB);
+        std::uint32_t nextId = 0;
+        auto intern = [&](const RawLine& line) -> std::uint32_t {
+            auto [it, inserted] = internTable.try_emplace(line, nextId);
+            if (inserted) {
+                ++nextId;
+            }
+            return it->second;
+        };
+
+        std::vector<std::uint32_t> idsA;
+        idsA.reserve(midA);
+        for (std::size_t i = 0; i < midA; ++i) {
+            idsA.push_back(intern(linesA[prefix + i]));
+        }
+
+        std::vector<std::uint32_t> idsB;
+        idsB.reserve(midB);
+        for (std::size_t i = 0; i < midB; ++i) {
+            idsB.push_back(intern(linesB[prefix + i]));
+        }
+
+        MyersLinearDiff differ(idsA, idsB, opts.maxEditDistance);
+        differ.runAppend(rawOps);
+        myersTruncated = differ.truncated();
+    }
+
+    rawOps.insert(rawOps.end(), suffix, EditOp::Equal);
+    result.truncated = lineCapTruncated || myersTruncated;
 
     // Normalize every contiguous non-Equal run so all deletions ('-') precede additions ('+'),
     // matching git diff readability while preserving minimal edit distance and exact line order.

@@ -107,10 +107,8 @@ void DatabaseManager::shutdown() {
         deps_.state->readiness.metadataRepoReady.store(false, std::memory_order_release);
     }
 
-    std::atomic_store_explicit(&kgStore_, std::shared_ptr<metadata::KnowledgeGraphStore>{},
-                               std::memory_order_release);
-    auto metadataRepo = std::atomic_exchange_explicit(
-        &metadataRepo_, std::shared_ptr<metadata::MetadataRepository>{}, std::memory_order_acq_rel);
+    kgStore_.store({}, std::memory_order_release);
+    auto metadataRepo = metadataRepo_.exchange({}, std::memory_order_acq_rel);
     if (metadataRepo) {
         try {
             metadataRepo->shutdown();
@@ -170,8 +168,7 @@ void DatabaseManager::shutdown() {
     std::string dbPath;
     bool checkpointCompleted = false;
     bool quarantineMalformedSidecars = false;
-    auto database = std::atomic_exchange_explicit(&database_, std::shared_ptr<metadata::Database>{},
-                                                  std::memory_order_acq_rel);
+    auto database = database_.exchange({}, std::memory_order_acq_rel);
     if (database && database->isOpen()) {
         dbPath = database->path();
         auto checkpointResult = database->execute("PRAGMA wal_checkpoint(TRUNCATE)");
@@ -187,19 +184,22 @@ void DatabaseManager::shutdown() {
         }
     }
 
+    bool primaryClosed = true;
     if (database) {
         try {
             database->close();
         } catch (const std::exception& e) {
             checkpointCompleted = false;
+            primaryClosed = false;
             spdlog::debug("[DatabaseManager] database close failed: {}", e.what());
         } catch (...) {
             checkpointCompleted = false;
+            primaryClosed = false;
             spdlog::debug("[DatabaseManager] database close failed: unknown exception");
         }
     }
 
-    if (!dbPath.empty() && checkpointCompleted && poolsQuiesced) {
+    if (!dbPath.empty() && checkpointCompleted && poolsQuiesced && primaryClosed) {
         auto sidecarsCleared = clearDbCleanShutdownSidecars(dbPath);
         if (!sidecarsCleared) {
             checkpointCompleted = false;
@@ -209,17 +209,25 @@ void DatabaseManager::shutdown() {
     }
 
     if (quarantineMalformedSidecars && !dbPath.empty()) {
-        // Every connection is closed, so the sidecars can be moved safely. Keep them rather
-        // than deleting: the WAL may hold committed transactions that never reached the DB.
-        auto quarantined = quarantineSqliteSidecars(std::filesystem::path(dbPath));
-        if (!quarantined) {
-            spdlog::error("[DatabaseManager] Could not quarantine malformed SQLite WAL/SHM "
-                          "sidecars: {}",
-                          quarantined.error().message);
+        if (!poolsQuiesced || !primaryClosed) {
+            spdlog::warn(
+                "[DatabaseManager] Skipping malformed SQLite sidecar quarantine because "
+                "database handles did not fully close (poolsQuiesced={}, primaryClosed={}); "
+                "leaving WAL/SHM intact",
+                poolsQuiesced, primaryClosed);
         } else {
-            for (const auto& path : quarantined.value()) {
-                spdlog::warn("[DatabaseManager] Quarantined malformed SQLite sidecar to {}",
-                             path.string());
+            // Pools quiesced and primary handle closed. Keep sidecars rather than deleting: the
+            // WAL may hold committed transactions that never reached the DB.
+            auto quarantined = quarantineSqliteSidecars(std::filesystem::path(dbPath));
+            if (!quarantined) {
+                spdlog::error("[DatabaseManager] Could not quarantine malformed SQLite WAL/SHM "
+                              "sidecars: {}",
+                              quarantined.error().message);
+            } else {
+                for (const auto& path : quarantined.value()) {
+                    spdlog::warn("[DatabaseManager] Quarantined malformed SQLite sidecar to {}",
+                                 path.string());
+                }
             }
         }
     }
@@ -282,7 +290,7 @@ std::size_t DatabaseManager::interruptActiveConnectionsForShutdown() {
 }
 
 bool DatabaseManager::initializePools(const std::filesystem::path& dbPath) {
-    auto database = std::atomic_load_explicit(&database_, std::memory_order_acquire);
+    auto database = database_.load(std::memory_order_acquire);
     if (!database) {
         spdlog::warn("[DatabaseManager] Cannot init pools: database not open");
         return false;
@@ -361,6 +369,15 @@ bool DatabaseManager::initializePools(const std::filesystem::path& dbPath) {
             value && *value > 0) {
             readCfg.minConnections = *value;
         }
+        // Keep aggregate read-pool SQLite page-cache ceiling near 256 MiB when scaling past 8
+        // read connections unless the operator explicitly overrides cache size via env.
+        if (readCfg.maxConnections > 8 &&
+            !yams::config::read_env_int("YAMS_DB_READ_CACHE_SIZE_MB").value &&
+            !yams::config::read_env_int("YAMS_DB_CACHE_SIZE_MB").value) {
+            const int perConnKb =
+                std::clamp<int>(static_cast<int>(262144 / readCfg.maxConnections), 16384, 32768);
+            readCfg.cacheSizeKb = perConnKb;
+        }
 
         std::shared_ptr<metadata::ConnectionPool> readPool;
         {
@@ -399,8 +416,7 @@ bool DatabaseManager::initializePools(const std::filesystem::path& dbPath) {
             auto metadataRepo =
                 std::make_shared<metadata::MetadataRepository>(*writePool, readPoolSnap.get());
             metadataRepo->initializeCounters();
-            std::atomic_store_explicit(&metadataRepo_, std::move(metadataRepo),
-                                       std::memory_order_release);
+            metadataRepo_.store(std::move(metadataRepo), std::memory_order_release);
             if (deps_.state) {
                 deps_.state->readiness.metadataRepoReady = true;
             }

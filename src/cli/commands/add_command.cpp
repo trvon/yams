@@ -14,7 +14,6 @@
 #include <sstream>
 #include <thread>
 #include <utility>
-#include <yams/api/content_metadata.h>
 #include <yams/cli/command.h>
 #include <yams/cli/error_hints.h>
 #include <yams/cli/metadata_arg_parser.h>
@@ -24,7 +23,6 @@
 #include <yams/detection/file_type_detector.h>
 #include <yams/metadata/document_metadata.h>
 #include <yams/metadata/metadata_repository.h>
-#include <yams/vector/embedding_service.h>
 // App services for service-based architecture
 #include <yams/app/services/services.hpp>
 #include <yams/app/services/session_service.hpp>
@@ -392,6 +390,11 @@ public:
                         "Name for the document (especially useful for stdin)");
         cmd->add_option("-t,--tags", tags_, "Tags for the document (comma-separated)")
             ->delimiter(',');
+        cmd->add_option(
+               "--dir-tag,--directory-tags", dirTags_,
+               "Tags attached once to each added directory's path-tree node (comma-separated, "
+               "inherited by descendants during search and tag filtering)")
+            ->delimiter(',');
         cmd->add_option("-m,--metadata", metadata_,
                         "Metadata key=value pairs (comma-separated or repeatable)");
         cmd->add_option("--mime-type", mimeType_, "MIME type of the document");
@@ -457,6 +460,21 @@ public:
         cmd->add_flag("--if-not-exists", ifNotExists_,
                       "CAS precondition: fail with conflict if live document already exists at "
                       "path (alias for --expect-hash none)");
+        cmd->add_flag("--immutable", immutable_,
+                      "Mark path head as write-once immutable while active (cannot be "
+                      "overwritten, updated, or deleted until TTL expiry)");
+        cmd->add_option("--lock-meta", lockMetaKeys_,
+                        "Lock metadata key(s) against modification on update or overwrite "
+                        "(repeatable, e.g., --lock-meta owner)");
+        cmd->add_option("--max-active", maxActiveLeases_,
+                        "Atomically enforce maximum live active documents matching "
+                        "--lease-prefix/--lease-meta (0 = disabled)")
+            ->check(CLI::NonNegativeNumber);
+        cmd->add_option("--lease-prefix", leasePrefix_,
+                        "Path prefix scope for --max-active (e.g., lease/)");
+        cmd->add_option("--lease-meta", leaseMetaRaw_,
+                        "Metadata filter scope for --max-active as key=value (repeatable, "
+                        "e.g., --lease-meta owner=swarm-2)");
 
         cmd->add_option("--format", format_, "Output format: text, json")
             ->default_val("text")
@@ -496,6 +514,24 @@ public:
             }
             const std::string effectiveExpectHash =
                 ifNotExists_ ? std::string("none") : yams::common::trimCopy(expectHash_);
+            for (const auto& lockKey : lockMetaKeys_) {
+                if (!metadata::isValidLockMetaKey(lockKey)) {
+                    co_return Error{ErrorCode::InvalidArgument,
+                                    "Invalid --lock-meta key '" + lockKey +
+                                        "': must be non-empty, non-reserved, and free of "
+                                        "commas/spaces"};
+                }
+            }
+            std::map<std::string, std::string> parsedLeaseMeta;
+            if (!leaseMetaRaw_.empty()) {
+                auto lmRes = sanitizeMetadata(leaseMetaRaw_);
+                if (!lmRes) {
+                    co_return lmRes.error();
+                }
+                for (const auto& [k, v] : lmRes.value()) {
+                    parsedLeaseMeta[k] = v;
+                }
+            }
             // Attempt daemon-first add; fall back to service-based local execution
             {
                 // Determine effective paths list (prefer multi-path if provided)
@@ -516,6 +552,10 @@ public:
                             co_return Error{ErrorCode::InvalidArgument,
                                             "Stdin '-' cannot be combined with other paths"};
                         }
+                    }
+                    if (!yams::common::trimCopy(documentName_).empty()) {
+                        co_return Error{ErrorCode::InvalidArgument,
+                                        "--name cannot be used when adding multiple files"};
                     }
                 }
 
@@ -585,6 +625,12 @@ public:
                     co_return sanitizedTagsRes.error();
                 const auto& sanitizedTags = sanitizedTagsRes.value();
 
+                auto sanitizedDirTagsRes =
+                    sanitizeStringList(dirTags_, "Directory tag", kMaxTagLength);
+                if (!sanitizedDirTagsRes)
+                    co_return sanitizedDirTagsRes.error();
+                const auto& sanitizedDirTags = sanitizedDirTagsRes.value();
+
                 auto sanitizedIncludeRes =
                     sanitizeStringList(includePatterns_, "Include pattern", kMaxPatternLength);
                 if (!sanitizedIncludeRes)
@@ -601,6 +647,33 @@ public:
                 if (!sanitizedMetadataRes)
                     co_return sanitizedMetadataRes.error();
                 const auto& sanitizedMetadata = sanitizedMetadataRes.value();
+                for (const auto& [mk, mv] : sanitizedMetadata) {
+                    (void)mv;
+                    if (metadata::isReservedMetadataKey(mk)) {
+                        co_return Error{ErrorCode::PermissionDenied,
+                                        "Metadata key '" + mk + "' uses reserved '" +
+                                            std::string(metadata::kReservedMetadataPrefix) +
+                                            "' namespace"};
+                    }
+                }
+                const bool hasSingleDocIntegrityFlags =
+                    immutable_ || !lockMetaKeys_.empty() || maxActiveLeases_ > 0;
+                if (hasSingleDocIntegrityFlags) {
+                    bool hasDirTarget = recursive_;
+                    for (const auto& p : paths) {
+                        std::error_code dirEc;
+                        if (p.string() != "-" && std::filesystem::is_directory(p, dirEc)) {
+                            hasDirTarget = true;
+                            break;
+                        }
+                    }
+                    if (hasDirTarget) {
+                        co_return Error{
+                            ErrorCode::InvalidArgument,
+                            "--immutable, --lock-meta, and --max-active are only supported for "
+                            "single-document adds, not directory or recursive adds"};
+                    }
+                }
 
                 std::string sanitizedCollection = yams::common::trimCopy(collection_);
                 if (hasUnsupportedControlChars(sanitizedCollection)) {
@@ -776,6 +849,11 @@ public:
                     if (!effectiveExpectHash.empty()) {
                         aopts.expectHash = effectiveExpectHash;
                     }
+                    aopts.immutable = immutable_;
+                    aopts.lockMetaKeys = lockMetaKeys_;
+                    aopts.maxActiveLeases = static_cast<uint32_t>(maxActiveLeases_);
+                    aopts.leasePrefix = leasePrefix_;
+                    aopts.leaseMetadataFilters = parsedLeaseMeta;
                     return aopts;
                 };
 
@@ -788,6 +866,10 @@ public:
                 if (hasUnsupportedControlChars(sanitizedName)) {
                     co_return Error{ErrorCode::InvalidArgument,
                                     "Document name contains unsupported control characters"};
+                }
+                if (!sanitizedName.empty() && singleFiles.size() > 1) {
+                    co_return Error{ErrorCode::InvalidArgument,
+                                    "--name cannot be used when adding multiple files"};
                 }
 
                 // Build batch of AddOptions for single files
@@ -803,6 +885,7 @@ public:
 
                 // Process single files in parallel batch
                 if (!fileBatch.empty()) {
+                    CliPerfTraceScope addBatchScope("add.daemon_batch", "ok");
                     auto batchResult = co_await ing.addBatchAsync(fileBatch, maxConcurrent_);
                     for (size_t i = 0; i < batchResult.results.size(); ++i) {
                         completedRequests++;
@@ -858,6 +941,8 @@ public:
                             successfulRequests++;
                         } else if (result.error().code != ErrorCode::Conflict &&
                                    result.error().code != ErrorCode::InvalidArgument &&
+                                   result.error().code != ErrorCode::PermissionDenied &&
+                                   result.error().code != ErrorCode::ResourceExhausted &&
                                    cli_->getAppContext()) {
                             // Socket-only client builds cannot fall back to embedded daemon mode.
                             // Stdin is already buffered here, so preserve `yams add -` usability by
@@ -878,6 +963,11 @@ public:
                             if (!effectiveExpectHash.empty()) {
                                 req.expectHash = effectiveExpectHash;
                             }
+                            req.immutable = immutable_;
+                            req.lockMetaKeys = lockMetaKeys_;
+                            req.maxActiveLeases = static_cast<uint32_t>(maxActiveLeases_);
+                            req.leasePrefix = leasePrefix_;
+                            req.leaseMetadataFilters = parsedLeaseMeta;
                             for (const auto& [key, value] : aopts.metadata) {
                                 req.metadata[key] = value;
                             }
@@ -927,6 +1017,7 @@ public:
                     aopts.path = dir.string();
                     aopts.recursive = true;
                     aopts.includePatterns = sanitizedInclude;
+                    aopts.directoryTags = sanitizedDirTags;
                     aopts.name = sanitizedName;
                     dirBatch.push_back(std::move(aopts));
                     dirPaths.push_back(dir);
@@ -1021,18 +1112,16 @@ private:
                   {"success", false},
                   {"error", err.message},
                   {"code", static_cast<int>(err.code)}};
-        if (err.code == ErrorCode::Conflict && err.detailsJson.has_value() &&
-            !err.detailsJson->empty()) {
+        if ((err.code == ErrorCode::Conflict || err.code == ErrorCode::ResourceExhausted) &&
+            err.detailsJson.has_value() && !err.detailsJson->empty()) {
             const auto parsed = json::parse(*err.detailsJson, nullptr, false);
             if (parsed.is_object()) {
-                if (parsed.contains("current_hash")) {
-                    item["current_hash"] = parsed["current_hash"];
-                }
-                if (parsed.contains("current_version")) {
-                    item["current_version"] = parsed["current_version"];
-                }
-                if (parsed.contains("current_metadata")) {
-                    item["current_metadata"] = parsed["current_metadata"];
+                for (const char* field :
+                     {"current_hash", "current_version", "current_metadata", "active_count",
+                      "max_active", "path_prefix", "lease_metadata"}) {
+                    if (parsed.contains(field)) {
+                        item[field] = parsed[field];
+                    }
                 }
             }
         }
@@ -1169,6 +1258,10 @@ private:
             paths.push_back(legacyTargetPath_);
         } else {
             paths.push_back(std::filesystem::path("-"));
+        }
+        if (!yams::common::trimCopy(documentName_).empty() && paths.size() > 1) {
+            return Error{ErrorCode::InvalidArgument,
+                         "--name cannot be used when adding multiple files"};
         }
 
         if (cli_->getJsonOutput()) {
@@ -1524,7 +1617,8 @@ private:
         // Build service request
         app::services::StoreDocumentRequest req;
         req.content = content;
-        req.name = documentName_.empty() ? "stdin" : documentName_;
+        const auto trimmedName = yams::common::trimCopy(documentName_);
+        req.name = trimmedName.empty() ? "stdin" : trimmedName;
         req.tags = tags_;
         req.noEmbeddings = noEmbeddings_;
         req.collection = collection_;
@@ -1560,6 +1654,19 @@ private:
             req.expectHash = "none";
         } else if (!expectHash_.empty()) {
             req.expectHash = yams::common::trimCopy(expectHash_);
+        }
+        req.immutable = immutable_;
+        req.lockMetaKeys = lockMetaKeys_;
+        req.maxActiveLeases = static_cast<uint32_t>(maxActiveLeases_);
+        req.leasePrefix = leasePrefix_;
+        if (!leaseMetaRaw_.empty()) {
+            auto lmRes = sanitizeMetadata(leaseMetaRaw_);
+            if (!lmRes) {
+                return lmRes.error();
+            }
+            for (const auto& [k, v] : lmRes.value()) {
+                req.leaseMetadataFilters[k] = v;
+            }
         }
 
         return documentService->store(req);
@@ -1591,6 +1698,10 @@ private:
         // Build service request
         app::services::StoreDocumentRequest req;
         req.path = filePath.string();
+        const auto trimmedName = yams::common::trimCopy(documentName_);
+        if (!trimmedName.empty()) {
+            req.name = trimmedName;
+        }
         req.tags = tags_;
         req.noEmbeddings = noEmbeddings_;
         req.collection = collection_;
@@ -1626,6 +1737,19 @@ private:
             req.expectHash = "none";
         } else if (!expectHash_.empty()) {
             req.expectHash = yams::common::trimCopy(expectHash_);
+        }
+        req.immutable = immutable_;
+        req.lockMetaKeys = lockMetaKeys_;
+        req.maxActiveLeases = static_cast<uint32_t>(maxActiveLeases_);
+        req.leasePrefix = leasePrefix_;
+        if (!leaseMetaRaw_.empty()) {
+            auto lmRes = sanitizeMetadata(leaseMetaRaw_);
+            if (!lmRes) {
+                return lmRes.error();
+            }
+            for (const auto& [k, v] : lmRes.value()) {
+                req.leaseMetadataFilters[k] = v;
+            }
         }
 
         return documentService->store(req);
@@ -1700,6 +1824,8 @@ private:
         app::services::AddDirectoryRequest req;
         req.directoryPath = dirPath.string();
         req.collection = collection_;
+        req.tags = tags_;
+        req.directoryTags = dirTags_;
         req.includePatterns = includePatterns_;
         req.excludePatterns = excludePatterns_;
         req.recursive = recursive_;
@@ -1751,6 +1877,7 @@ private:
     std::filesystem::path legacyTargetPath_;
     std::string documentName_;
     std::vector<std::string> tags_;
+    std::vector<std::string> dirTags_;
     CLI::Option* changedOption_{nullptr};
     std::string changedDirectory_;
     std::vector<std::string> metadata_;
@@ -1773,10 +1900,15 @@ private:
     // Session isolation options (PBI-082)
     bool bypassSession_ = false;
 
-    // Scratchpad / TTL / CAS options
+    // Scratchpad / TTL / CAS / integrity / lease-cap options
     std::string ttlRaw_;
     std::string expectHash_;
     bool ifNotExists_ = false;
+    bool immutable_ = false;
+    std::vector<std::string> lockMetaKeys_;
+    int maxActiveLeases_ = 0;
+    std::string leasePrefix_;
+    std::vector<std::string> leaseMetaRaw_;
     std::string format_ = "text";
     bool hashOnly_ = false;
 

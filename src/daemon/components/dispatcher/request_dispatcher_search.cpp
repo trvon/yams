@@ -4,6 +4,8 @@
 #include <atomic>
 #include <chrono>
 #include <string_view>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <fmt/ranges.h>
 #include <yams/app/services/services.hpp>
 #include <yams/config/config_helpers.h>
@@ -24,12 +26,37 @@ boost::asio::awaitable<Response> RequestDispatcher::handleSearchRequest(const Se
     try {
         const auto requestStart = std::chrono::steady_clock::now();
         const std::string traceId = yams::core::generateUUID();
-        const uint32_t searchCap = ResourceGovernor::instance().maxSearchConcurrency();
+        if (serviceManager_ == nullptr) {
+            co_return yams::daemon::dispatch::makeErrorResponse(ErrorCode::NotInitialized,
+                                                                "Service manager not available");
+        }
+        const uint32_t searchCap = effectiveSearchConcurrencyLimit();
         auto searchGuard = co_await acquireSearchAdmission(searchCap);
-        if (serviceManager_ != nullptr && !searchGuard) {
+        if (!searchGuard) {
+            recordSearchLatencySample(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                          std::chrono::steady_clock::now() - requestStart)
+                                          .count()),
+                searchCap, /*contention=*/true);
             co_return admission::makeBusyError("Search concurrency limit reached",
                                                admission::captureSnapshot(serviceManager_, state_));
         }
+
+        const auto admittedAt = std::chrono::steady_clock::now();
+        const uint32_t observedInFlight =
+            std::max<uint32_t>(1u, serviceManager_->getSearchLoadMetrics().active);
+        struct SearchLatencyScope {
+            RequestDispatcher* self;
+            std::chrono::steady_clock::time_point start;
+            uint32_t inFlight;
+            ~SearchLatencyScope() {
+                const auto us = static_cast<uint64_t>(
+                    std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(
+                                             std::chrono::steady_clock::now() - start)
+                                             .count()));
+                self->recordSearchLatencySample(us, inFlight, false);
+            }
+        } searchLatencyScope{this, admittedAt, observedInFlight};
 
         spdlog::debug("[RequestDispatcher] Received SearchRequest with {} pathPatterns: {}",
                       req.pathPatterns.size(), req.pathPatterns.size());
@@ -90,7 +117,19 @@ boost::asio::awaitable<Response> RequestDispatcher::handleSearchRequest(const Se
         }
 
         const auto serviceStart = std::chrono::steady_clock::now();
-        auto result = co_await searchService->search(serviceReq);
+        // Hop the entire search coroutine off the RequestExecutor threads onto the dedicated
+        // search runtime pool. hybridSearch()/metadataSearch() (plus hash/path lookup, snippet
+        // hydration, extract-scope, relation enrichment, and recordQuery) run synchronously on
+        // the calling thread, so leaving them on RequestExecutor would let searchConcurrencyLimit
+        // searches pin every IPC request thread and starve status/list/get/cat/graph.
+        const auto searchExecutor = getSearchExecutor();
+        auto result = co_await boost::asio::co_spawn(
+            searchExecutor,
+            [searchService = std::move(searchService), serviceReq = std::move(serviceReq)]() mutable
+                -> boost::asio::awaitable<Result<app::services::SearchResponse>> {
+                co_return co_await searchService->search(serviceReq);
+            },
+            boost::asio::use_awaitable);
         const auto serviceMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                    std::chrono::steady_clock::now() - serviceStart)
                                    .count();

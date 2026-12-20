@@ -836,3 +836,61 @@ TEST_CASE("SimeonLexicalBackend flat doc_id_to_index_ lookup parity",
     CHECK(sessionRes.value().scores[2] == Catch::Approx(baseline.value()[0]));
     CHECK(sessionRes.value().scores[4] == Catch::Approx(0.0f));
 }
+
+TEST_CASE("SimeonLexicalBackend skips concept mining when retained text + index exceeds memory "
+          "budget",
+          "[search][simeon][concepts][memory-budget][catch2]") {
+    // 120 docs x ~4 KiB = ~480 KiB of indexed text. During build (pre-finalize), the live BM25
+    // index is ~1.3-1.45 MiB across stdlibs (shrinking to ~374 KiB post-finalize), while live
+    // BM25 + retained conceptTexts (~480 KiB) reaches ~1.75-1.95 MiB.
+    const auto docs = conceptCorpusDocs();
+    auto corpus = makeCorpus(docs);
+
+    SimeonLexicalBackend::Config generousCfg;
+    generousCfg.concept_mining_enabled = true;
+    generousCfg.fragment_geometry_enabled = false;
+    generousCfg.max_index_bytes = 64ULL * 1024ULL * 1024ULL;
+    SimeonLexicalBackend generous(generousCfg);
+    REQUIRE(generous.buildAsync(corpus.repo).has_value());
+    REQUIRE(waitReady(generous, std::chrono::seconds(30)));
+    REQUIRE(generous.doc_count() == 120u);
+    REQUIRE(generous.concept_count() > 0u);
+
+    // Tight indexCap (1600 KiB): BM25 index alone fits during build, but retaining ~480 KiB of
+    // conceptTexts pushes live build memory over indexCap. Concept mining must be
+    // skipped gracefully while the BM25 index still completes and serves queries.
+    SECTION("skips concept mining when retained text + live BM25 exceeds max_index_bytes") {
+        SimeonLexicalBackend::Config tightCfg;
+        tightCfg.concept_mining_enabled = true;
+        tightCfg.fragment_geometry_enabled = false;
+        tightCfg.max_index_bytes = 1600ULL * 1024ULL;
+        SimeonLexicalBackend tight(tightCfg);
+        REQUIRE(tight.buildAsync(corpus.repo).has_value());
+        REQUIRE(waitNotBuilding(tight, std::chrono::seconds(30)));
+        REQUIRE(tight.ready());
+        CHECK(tight.doc_count() == 120u);
+        CHECK(tight.concept_count() == 0u);
+        auto scores = tight.score("quantum entanglement", corpus.docIds);
+        REQUIRE(scores.has_value());
+        CHECK(scores.value().size() == 120u);
+    }
+
+    // Dedicated max_concept_corpus_bytes cap: even with a generous indexCap (matching the 4 GiB
+    // production daemon budget), concept mining stops once retained text exceeds its own cap.
+    SECTION("skips concept mining when retained text exceeds max_concept_corpus_bytes") {
+        SimeonLexicalBackend::Config capCfg;
+        capCfg.concept_mining_enabled = true;
+        capCfg.fragment_geometry_enabled = false;
+        capCfg.max_index_bytes = 64ULL * 1024ULL * 1024ULL;
+        capCfg.max_concept_corpus_bytes = 64ULL * 1024ULL;
+        SimeonLexicalBackend capped(capCfg);
+        REQUIRE(capped.buildAsync(corpus.repo).has_value());
+        REQUIRE(waitNotBuilding(capped, std::chrono::seconds(30)));
+        REQUIRE(capped.ready());
+        CHECK(capped.doc_count() == 120u);
+        CHECK(capped.concept_count() == 0u);
+        auto scores = capped.score("quantum entanglement", corpus.docIds);
+        REQUIRE(scores.has_value());
+        CHECK(scores.value().size() == 120u);
+    }
+}

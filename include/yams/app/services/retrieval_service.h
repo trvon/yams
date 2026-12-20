@@ -74,6 +74,9 @@ struct GrepOptions {
     bool invertMatch = false;
     int contextLines = 0;
     size_t maxMatches = 0;
+    // Cap on match records returned across all files. Unset: daemon default window (20).
+    // 0: no cap.
+    std::optional<size_t> resultLimit;
     std::vector<std::string> includePatterns;
     bool recursive = true;
     bool wholeWord = false;
@@ -118,7 +121,11 @@ struct ListOptions {
     std::string changeWindow = "24h";
     std::string filterTags;
     std::string namePattern;
-    std::string sessionId; // filter by session ID
+    std::string sessionId;      // filter by session ID
+    std::string collection;     // filter by collection name (always ANDed)
+    std::string ifNoneMatch;    // Optional ETag for 304-equivalent unchanged short-circuit
+    uint64_t afterSeq = 0;      // Optional change_seq cursor for reactive long-poll
+    uint32_t waitTimeoutMs = 0; // Optional max wait in ms for change_seq > cursor (clamped to 60s)
     int offset = 0;
     int recentCount = 0;
     int snippetLength = 50;

@@ -119,7 +119,7 @@ private:
     }
     SweepStore(const std::filesystem::path& directory, std::size_t maxBytes, Verifier verifier,
                std::size_t pageLimit, std::size_t maxRowBytes,
-               const std::function<Result<void>()>& cooperate)
+               const std::function<Result<void>()>& cooperate, bool openTransaction = true)
         : file_(directory, cooperate), verifier_(std::move(verifier)), adapterWorkCheck_(cooperate),
           pageLimit_(pageLimit) {
         sqlite3* raw = nullptr;
@@ -135,7 +135,7 @@ private:
         sql("PRAGMA page_size=4096");
         sql("PRAGMA cache_size=-1024");
         sql("PRAGMA temp_store=FILE");
-        sql("PRAGMA journal_mode=OFF");
+        sql(openTransaction ? "PRAGMA journal_mode=OFF" : "PRAGMA journal_mode=MEMORY");
         sql("PRAGMA synchronous=OFF");
         // Bound index/encoding amplification as well as resident cache. All ordering uses
         // an explicit index, so no unbounded ORDER BY spill lands in the OS tmpfs.
@@ -152,7 +152,9 @@ private:
             "PRIMARY KEY(logical,generation DESC)) WITHOUT ROWID");
         sql("CREATE TABLE banned(origin TEXT PRIMARY KEY,generation INTEGER) WITHOUT ROWID");
         sql("CREATE TABLE adapter_index(key TEXT PRIMARY KEY,value TEXT) WITHOUT ROWID");
-        sql("BEGIN");
+        if (openTransaction) {
+            sql("BEGIN");
+        }
     }
 
 public:
@@ -172,10 +174,11 @@ public:
     static Result<std::shared_ptr<SweepStore>>
     create(const std::filesystem::path& directory, std::size_t maxBytes, Verifier verifier = {},
            std::size_t pageLimit = 512, std::size_t maxRowBytes = std::size_t{1024} * 1024,
-           const std::function<Result<void>()>& cooperate = {}) {
+           const std::function<Result<void>()>& cooperate = {}, bool openTransaction = true) {
         try {
-            return std::shared_ptr<SweepStore>(new SweepStore(
-                directory, maxBytes, std::move(verifier), pageLimit, maxRowBytes, cooperate));
+            return std::shared_ptr<SweepStore>(
+                new SweepStore(directory, maxBytes, std::move(verifier), pageLimit, maxRowBytes,
+                               cooperate, openTransaction));
         } catch (const std::exception& error) {
             return failure(error);
         }

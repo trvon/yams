@@ -1,12 +1,32 @@
+#include <nlohmann/json.hpp>
+#include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <sstream>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 #include "file_history_json.h"
+#include <yams/api/content_store.h>
 #include <yams/app/services/factory.hpp>
 #include <yams/app/services/list_input_resolver.hpp>
 #include <yams/app/services/retrieval_service.h>
 #include <yams/app/services/services.hpp>
 #include <yams/cli/command.h>
 #include <yams/cli/daemon_helpers.h>
-#include <yams/cli/time_filters.h>
+#include <yams/cli/metadata_arg_parser.h>
+#include <yams/cli/result_helpers.h>
 #include <yams/cli/time_parser.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
@@ -17,28 +37,6 @@
 #include <yams/metadata/document_metadata.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/tree_builder.h>
-#if defined(YAMS_HAS_STD_FORMAT) && YAMS_HAS_STD_FORMAT
-#include <format>
-namespace yamsfmt = std;
-#else
-#include <spdlog/fmt/fmt.h>
-namespace yamsfmt = fmt;
-#endif
-#include <nlohmann/json.hpp>
-#include <algorithm>
-#include <chrono>
-#include <cstdlib>
-#include <filesystem>
-#include <fstream>
-#include <iomanip>
-#include <iostream>
-#include <limits>
-#include <mutex>
-#include <optional>
-#include <sstream>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 namespace yams::cli {
 
@@ -82,8 +80,9 @@ public:
             cli_->registerReadOptions(*cmd);
         cmd->alias("ls"); // Add ls as alias for list
 
-        cmd->add_option("--name,-p,--pattern", namePattern_,
+        cmd->add_option("--name,-p,--pattern,--path", namePattern_,
                         "Filter by name/path pattern (supports wildcards: * and ?)");
+        cmd->add_flag("--cwd,--here", scopeToCwd_, "Scope listing to current working directory");
         // Positional pattern argument (uses same variable as --name/--pattern)
         auto* positional = cmd->add_option("positional_pattern", positionalName_,
                                            "Name or path pattern (positional argument)");
@@ -100,8 +99,11 @@ public:
 
         cmd->add_flag("--reverse,-r", reverse_, "Reverse sort order");
         cmd->add_option("--limit,-n", limit_, "Limit number of results (0 = unlimited)")
-            ->default_val(100);
-        cmd->add_option("--offset", offset_, "Offset for pagination")->default_val(0);
+            ->default_val(100)
+            ->check(CLI::NonNegativeNumber);
+        cmd->add_option("--offset", offset_, "Offset for pagination")
+            ->default_val(0)
+            ->check(CLI::NonNegativeNumber);
         cmd->add_option("--recent", recentCount_,
                         "Show at most N most recent documents, one per line")
             ->check(CLI::PositiveNumber);
@@ -114,7 +116,8 @@ public:
         // New options for enhanced metadata display
         cmd->add_flag("--show-snippets", showSnippets_, "Show content previews (default: true)")
             ->default_val(true);
-        cmd->add_flag("--show-metadata", showMetadata_, "Show all metadata for each document");
+        cmd->add_flag("--show-metadata,--include-metadata", showMetadata_,
+                      "Show all metadata for each document");
         cmd->add_flag("--show-tags", showTags_, "Show document tags (default: true)")
             ->default_val(true);
         cmd->add_flag("--group-by-session", groupBySession_, "Group documents by time periods");
@@ -123,6 +126,8 @@ public:
         cmd->add_flag("--no-snippets", noSnippets_, "Disable content previews");
         cmd->add_flag("--compact", compact_,
                       "Compact output: disable snippets and omit empty fields in JSON");
+        cmd->add_flag("--no-truncate", noTruncate_,
+                      "Do not truncate table columns or summary lines to terminal width");
         cmd->add_option("--metadata-values", metadataValuesRaw_,
                         "Show unique metadata values with counts for keys (comma-separated)");
         cmd->add_option("--metadata-values-limit", metadataValuesLimit_,
@@ -132,26 +137,30 @@ public:
                       "Show all metadata values (override default limit)");
 
         // Metadata filters (key/value)
-        cmd->add_option("--metadata", metadataFiltersRaw_,
-                        "Filter add -m metadata: key=value (repeatable; e.g. task, source, phase, "
-                        "owner, worktree, branch)")
+        cmd->add_option("-m,--metadata", metadataFiltersRaw_,
+                        "Filter add -m metadata: key=value (repeatable or comma-separated; e.g. "
+                        "task, source, phase, owner, worktree, branch)")
             ->take_all();
         cmd->add_flag("--match-any-metadata", matchAnyMetadata_,
                       "Use OR across metadata filters (default AND)");
+        cmd->add_option("-c,--collection", collection_,
+                        "Filter by collection name (always ANDed with other filters)");
 
         // File type filters
-        cmd->add_option("--type", fileType_,
+        cmd->add_option("--type,--file-type", fileType_,
                         "Filter by file type (image, document, archive, audio, video, text, "
-                        "executable, binary)");
-        cmd->add_option("--mime", mimeType_,
+                        "executable, binary)")
+            ->check(CLI::IsMember({"image", "document", "archive", "audio", "video", "text",
+                                   "executable", "binary"}));
+        cmd->add_option("--mime,--mime-type", mimeType_,
                         "Filter by MIME type (e.g., image/jpeg, application/pdf)");
-        cmd->add_option("--extension", extensions_,
+        cmd->add_option("--extension,--ext", extensions_,
                         "Filter by file extension(s), comma-separated (e.g., .jpg,.png)");
-        cmd->add_flag("--binary", binaryOnly_, "Show only binary files");
-        cmd->add_flag("--text", textOnly_, "Show only text files");
+        cmd->add_flag("--binary,--binary-only", binaryOnly_, "Show only binary files");
+        cmd->add_flag("--text,--text-only", textOnly_, "Show only text files");
 
         // Tag filtering
-        cmd->add_option("--tags,-t", filterTags_,
+        cmd->add_option("--tags,--tag,-t", filterTags_,
                         "Filter by tags (comma-separated, e.g., 'task,important')");
         cmd->add_flag("--match-all-tags", matchAllTags_,
                       "Require all specified tags to match (default: match any)");
@@ -184,6 +193,14 @@ public:
         cmd->add_option("--change-window", changeWindow_,
                         "Time window for considering files as 'recently changed' (default: 24h)")
             ->default_val("24h");
+        cmd->add_option("--if-none-match", ifNoneMatch_,
+                        "Skip query and return unchanged if index ETag matches (from prior JSON "
+                        "output)");
+        cmd->add_option("--after-seq", afterSeq_,
+                        "Return unchanged if index change_seq has not advanced past this cursor");
+        cmd->add_option("--wait", waitSeconds_,
+                        "Block up to N seconds (1-60) waiting for an index change before listing")
+            ->check(CLI::Range(1, 60));
 
         // Snapshot operations (Task 043-05b)
         cmd->add_flag("--snapshots", listSnapshots_, "List all available snapshots");
@@ -211,23 +228,44 @@ public:
                 namePattern_ = positionalName_;
             }
 
+            if (cli_) {
+                cli_->setPendingCommand(this);
+                return;
+            }
             auto result = execute();
             if (!result) {
-                spdlog::error("List failed: {}", result.error().message);
-                throw CLI::RuntimeError(1);
+                std::cerr << "error: " << result.error().message << "\n";
+                throw CLI::RuntimeError(cliExitCode(result.error().code));
             }
         });
     }
 
     Result<void> execute() override {
-        OutputBudget outputBudget(std::cout, cli_ ? cli_->outputBudgetChars() : 0);
+        if (jsonFlag_ || (cli_ && cli_->getJsonOutput()))
+            format_ = "json";
+        auto result = executeImpl();
+        if (!result && format_ == "json") {
+            json errOut;
+            errOut["error"] = result.error().message;
+            errOut["documents"] = json::array();
+            errOut["total"] = 0;
+            std::cout << errOut.dump(2) << std::endl;
+        }
+        return result;
+    }
+
+    Result<void> executeImpl() {
+        OutputBudget outputBudget(std::cout,
+                                  (cli_ && format_ != "json") ? cli_->outputBudgetChars() : 0);
         try {
             const bool cliOneShot = yams::cli::cli_one_shot_enabled();
             if (recentCount_ > 0)
                 limit_ = limit_ > 0 ? std::min(limit_, recentCount_) : recentCount_;
 
-            if (jsonFlag_ || (cli_ && cli_->getJsonOutput()))
-                format_ = "json";
+            if (!compareTo_.empty() && snapshotId_.empty()) {
+                return Error{ErrorCode::InvalidArgument,
+                             "--compare-to requires --snapshot-id and a concrete file path"};
+            }
             if (!metadataValuesRaw_.empty()) {
                 return listMetadataValues();
             }
@@ -236,15 +274,29 @@ public:
                 return listAllSnapshots();
             }
 
-            resolvedLocalFilePath_.reset();
+            if (scopeToCwd_) {
+                std::error_code ec;
+                const auto cwd = std::filesystem::current_path(ec);
+                if (!ec && !cwd.empty()) {
+                    std::string prefix = cwd.generic_string();
+                    while (prefix.size() > 1 && prefix.back() == '/') {
+                        prefix.pop_back();
+                    }
+                    if (namePattern_.empty()) {
+                        namePattern_ = prefix + "/*";
+                    } else if (!std::filesystem::path(namePattern_).is_absolute()) {
+                        if (namePattern_.rfind("./", 0) == 0) {
+                            namePattern_ = namePattern_.substr(2);
+                        }
+                        namePattern_ = prefix + "/" + namePattern_;
+                    }
+                }
+            }
 
             yams::app::services::ResolvedListInput resolvedInput;
             if (!namePattern_.empty()) {
                 resolvedInput = yams::app::services::resolveNameToPatternIfLocalFile(namePattern_);
                 namePattern_ = resolvedInput.pattern;
-                if (resolvedInput.kind == yams::app::services::ResolvedListInputKind::LocalFile) {
-                    resolvedLocalFilePath_ = resolvedInput.absPath;
-                }
             }
 
             const bool hasWildcard = namePattern_.find('*') != std::string::npos ||
@@ -252,6 +304,11 @@ public:
             const bool useFileHistory =
                 resolvedInput.kind == yams::app::services::ResolvedListInputKind::LocalFile ||
                 resolvedInput.kind == yams::app::services::ResolvedListInputKind::HistoricalPath;
+
+            if (!compareTo_.empty() && (namePattern_.empty() || hasWildcard)) {
+                return Error{ErrorCode::InvalidArgument,
+                             "--compare-to requires a concrete file path (not a wildcard pattern)"};
+            }
 
             if (!namePattern_.empty() && !hasWildcard && !snapshotId_.empty() &&
                 !compareTo_.empty()) {
@@ -278,20 +335,17 @@ public:
             dreq.limit = limit_;
             dreq.offset = offset_;
             dreq.recentCount = recentCount_;
-            dreq.recent = (recentCount_ > 0) || (limit_ <= 100);
+            dreq.recent = (recentCount_ > 0);
 
             // Format and display options
-            const bool includeCompactMetadataSummary = recentCount_ == 0 && !showMetadata_ &&
-                                                       format_ == "table" &&
-                                                       !cli_->getJsonOutput() && !pathsOnly_;
             dreq.format = format_;
             dreq.sortBy = sortBy_;
             dreq.reverse = reverse_;
-            dreq.verbose = verbose_ || cli_->getVerbose();
+            dreq.verbose = verbose_ || (cli_ && cli_->getVerbose());
             dreq.pathsOnly = pathsOnly_;
             dreq.showSnippets = showSnippets_ && !noSnippets_;
             dreq.snippetLength = snippetLength_;
-            dreq.showMetadata = showMetadata_ || includeCompactMetadataSummary;
+            dreq.showMetadata = shouldFetchMetadata();
             dreq.showTags = showTags_;
             dreq.groupBySession = groupBySession_;
             dreq.noSnippets = noSnippets_;
@@ -324,38 +378,35 @@ public:
             dreq.matchAllTags = matchAllTags_;
 
             // Metadata filters (arbitrary key=value)
-
-            std::map<std::string, std::string> metadataFilters;
-
-            for (const auto& kv : metadataFiltersRaw_) {
-                auto pos = kv.find('=');
-                if (pos == std::string::npos) {
-                    return Error{ErrorCode::InvalidArgument, "Metadata filters must be key=value"};
-                }
-                std::string key = kv.substr(0, pos);
-                std::string value = kv.substr(pos + 1);
-                config::trim(key);
-                config::trim(value);
-                if (key.empty()) {
-                    return Error{ErrorCode::InvalidArgument, "Metadata key cannot be empty"};
-                }
-                metadataFilters[key] = value;
+            auto metadataFiltersRes = parseMetadataFilterMap();
+            if (!metadataFiltersRes) {
+                return metadataFiltersRes.error();
             }
-
-            dreq.metadataFilters = std::move(metadataFilters);
+            dreq.metadataFilters = std::move(metadataFiltersRes.value());
             dreq.matchAllMetadata = !matchAnyMetadata_;
             dreq.latestPerName = latestPerName_;
 
-            // Session filtering
+            // Session and collection filtering
             if (!sessionFilter_.empty()) {
                 dreq.sessionId = sessionFilter_;
             }
+            if (!collection_.empty()) {
+                dreq.collection = collection_;
+            }
+            if (!ifNoneMatch_.empty()) {
+                dreq.ifNoneMatch = ifNoneMatch_;
+            }
+            if (afterSeq_ > 0) {
+                dreq.afterSeq = afterSeq_;
+            }
+            if (waitSeconds_ > 0) {
+                dreq.waitTimeoutMs = static_cast<uint32_t>(std::min(waitSeconds_, 60)) * 1000U;
+            }
 
-            // Name pattern filtering (detect local file path and normalize)
+            // Name pattern filtering
             if (!namePattern_.empty()) {
-                auto resolved = yams::app::services::resolveNameToPatternIfLocalFile(namePattern_);
-                dreq.namePattern = resolved.pattern;
-                resolvedLocalFilePath_ = resolved.isLocalFile ? resolved.absPath : std::nullopt;
+                dreq.namePattern =
+                    yams::app::services::resolveNameToPatternIfLocalFile(namePattern_).pattern;
             }
 
             bool showSpinner = !cli_->getQuiet() && !cli_->getJsonOutput() && !pathsOnly_ &&
@@ -363,7 +414,8 @@ public:
             std::optional<ui::SpinnerRunner> spinner;
             if (showSpinner) {
                 spinner.emplace();
-                spinner->start("Listing documents...");
+                spinner->start(waitSeconds_ > 0 ? "Waiting for document changes..."
+                                                : "Listing documents...");
             }
 
             auto render = [&](const yams::daemon::ListResponse& rawResp) -> Result<void> {
@@ -371,34 +423,49 @@ public:
                     spinner->stop();
                 }
                 auto resp = rawResp;
+                if (resp.unchanged) {
+                    std::string effectiveFormat = format_;
+                    if (effectiveFormat == "table" && cli_->getJsonOutput()) {
+                        effectiveFormat = "json";
+                    }
+                    if (!pathsOnly_ && effectiveFormat == "json") {
+                        json output;
+                        output["documents"] = json::array();
+                        output["total"] = 0;
+                        output["count"] = 0;
+                        output["limit"] = limit_;
+                        output["offset"] = offset_;
+                        output["has_more"] = false;
+                        output["unchanged"] = true;
+                        if (waitSeconds_ > 0 || resp.timedOut) {
+                            output["timed_out"] = resp.timedOut;
+                        }
+                        output["change_seq"] = resp.changeSeq;
+                        if (!resp.etag.empty()) {
+                            output["etag"] = resp.etag;
+                        }
+                        std::cout << output.dump(2) << std::endl;
+                    } else if ((verbose_ || (cli_ && cli_->getVerbose())) && !pathsOnly_ &&
+                               effectiveFormat == "table") {
+                        if (resp.timedOut) {
+                            std::cout << "Timed out (change_seq=" << resp.changeSeq << ")\n";
+                        } else if (!resp.etag.empty()) {
+                            std::cout << "Unchanged (etag=" << resp.etag << ")\n";
+                        } else {
+                            std::cout << "Unchanged (change_seq=" << resp.changeSeq << ")\n";
+                        }
+                    }
+                    return Result<void>();
+                }
                 if (limit_ > 0 && resp.items.size() > static_cast<std::size_t>(limit_))
                     resp.items.resize(static_cast<std::size_t>(limit_));
-                if (recentCount_ > 0 && format_ == "table" && !cli_->getJsonOutput() &&
-                    !pathsOnly_) {
-                    for (const auto& entry : resp.items) {
-                        std::cout << compactSnippet(entry.path.empty() ? entry.name : entry.path,
-                                                    240)
-                                  << ": " << compactSnippet(entry.snippet) << '\n';
-                        noteOutputResult(std::cout);
-                    }
-                    return Result<void>();
-                }
-                // Handle paths-only output
-                if (pathsOnly_) {
-                    for (const auto& e : resp.items) {
-                        std::cout << e.path << std::endl;
-                        noteOutputResult(std::cout);
-                    }
-                    return Result<void>();
-                }
 
-                // Convert daemon response to EnhancedDocumentInfo for display compatibility
+                // Convert daemon response to EnhancedDocumentInfo for unified rendering
                 std::vector<EnhancedDocumentInfo> documents;
+                documents.reserve(resp.items.size());
 
                 for (const auto& e : resp.items) {
                     EnhancedDocumentInfo doc;
-
-                    // Map daemon ListEntry to EnhancedDocumentInfo
                     doc.info.fileName = e.fileName.empty() ? e.name : e.fileName;
                     doc.info.filePath = e.path;
                     doc.info.sha256Hash = e.hash;
@@ -406,7 +473,6 @@ public:
                     doc.info.fileSize = static_cast<int64_t>(e.size);
                     doc.info.mimeType = e.mimeType;
 
-                    // Convert timestamps (seconds precision)
                     doc.info.createdTime =
                         std::chrono::sys_seconds{std::chrono::seconds{e.created}};
                     doc.info.modifiedTime =
@@ -414,14 +480,12 @@ public:
                     doc.info.indexedTime =
                         std::chrono::sys_seconds{std::chrono::seconds{e.indexed}};
 
-                    // Content and metadata
                     doc.contentSnippet = e.snippet;
                     doc.language = e.language;
                     doc.extractionMethod = e.extractionMethod;
                     doc.extractionStatus = e.extractionStatus;
                     doc.hasContent = !e.snippet.empty();
 
-                    // Handle metadata and tags
                     for (const auto& [key, value] : e.metadata) {
                         metadata::MetadataValue metaVal;
                         metaVal.value = value;
@@ -429,36 +493,14 @@ public:
                     }
                     doc.tags = e.tags;
 
-                    documents.push_back(doc);
-                }
-
-                // Handle diff-tags grouping if requested
-                if (showDiffTags_) {
-                    outputDiffTags(documents);
-                    return Result<void>();
-                }
-
-                // Output results - respect global --json flag
-                std::string effectiveFormat = format_;
-                if (effectiveFormat == "table" && cli_->getJsonOutput()) {
-                    effectiveFormat = "json";
+                    documents.push_back(std::move(doc));
                 }
 
                 const std::size_t effectiveOffset = static_cast<std::size_t>(std::max(0, offset_));
                 const std::size_t totalFound =
                     std::max<std::size_t>(resp.totalCount, effectiveOffset + documents.size());
-
-                if (effectiveFormat == "json") {
-                    outputJson(documents, totalFound);
-                } else if (effectiveFormat == "csv") {
-                    outputCsv(documents);
-                } else if (effectiveFormat == "minimal") {
-                    outputMinimal(documents);
-                } else {
-                    outputTable(documents, totalFound);
-                }
-
-                return Result<void>();
+                return renderDocuments(documents, totalFound, resp.changeSeq, resp.etag,
+                                       resp.timedOut);
             };
 
             // Use RetrievalService with helper-resolved daemon transport plan.
@@ -466,13 +508,17 @@ public:
                 const auto explicitDataDir = (cli_ && cli_->hasExplicitDataDir())
                                                  ? cli_->getDataPath()
                                                  : std::filesystem::path{};
+                const bool requiresLiveDaemon = dreq.waitTimeoutMs > 0 || dreq.afterSeq > 0;
                 yams::cli::CliDaemonRequestOptions daemonOpts;
-                daemonOpts.accessPolicy = yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback;
+                daemonOpts.accessPolicy =
+                    requiresLiveDaemon ? yams::cli::CliDaemonAccessPolicy::RequireSocket
+                                       : yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback;
                 daemonOpts.enableChunkedResponses = enableStreaming_;
-                daemonOpts.requestTimeout = std::chrono::milliseconds(30000);
-                daemonOpts.headerTimeout = std::chrono::milliseconds(30000);
-                daemonOpts.bodyTimeout = std::chrono::milliseconds(120000);
-                daemonOpts.singleUseConnections = cliOneShot;
+                const auto waitExtraMs = std::chrono::milliseconds(dreq.waitTimeoutMs);
+                daemonOpts.requestTimeout = std::chrono::milliseconds(30000) + waitExtraMs;
+                daemonOpts.headerTimeout = std::chrono::milliseconds(30000) + waitExtraMs;
+                daemonOpts.bodyTimeout = std::chrono::milliseconds(120000) + waitExtraMs;
+                daemonOpts.singleUseConnections = cliOneShot || dreq.waitTimeoutMs > 0;
 
                 auto preparedRes =
                     yams::cli::prepare_cli_retrieval(getExecutor(), explicitDataDir, daemonOpts);
@@ -490,11 +536,21 @@ public:
                         prepared.plan.fallbackReason);
                 }
                 yams::app::services::RetrievalService rsvc;
-                auto res = rsvc.list(dreq, prepared.options);
+                Result<yams::daemon::ListResponse> res(Error{ErrorCode::Unknown, "uninitialized"});
+                {
+                    CliPerfTraceScope daemonCallScope("list.daemon_call", "ok");
+                    res = rsvc.list(dreq, prepared.options);
+                    if (!res) {
+                        daemonCallScope.setNote("error");
+                    }
+                }
                 if (res) {
+                    CliPerfTraceScope renderScope("list.render", "ok");
                     auto r = render(res.value());
-                    if (!r)
+                    if (!r) {
+                        renderScope.setNote("error");
                         return r;
+                    }
                     return Result<void>();
                 }
 
@@ -505,6 +561,12 @@ public:
                 // so an embedded ServiceManager cannot retain conflicting database ownership.
                 prepared.options.transport.reset();
                 prepared.plan.config.transport.reset();
+                if (requiresLiveDaemon || res.error().code == ErrorCode::InvalidArgument ||
+                    res.error().code == ErrorCode::PermissionDenied ||
+                    res.error().code == ErrorCode::NotFound ||
+                    res.error().code == ErrorCode::ResourceExhausted) {
+                    return res.error();
+                }
                 return yams::cli::detail::daemon_error_or_local_fallback(
                     res.error(), "list", [&]() { return executeWithServices(&spinner); });
             }
@@ -515,9 +577,6 @@ public:
     }
 
 private:
-    // Track normalized local file path if user passed a concrete file via --name
-    std::optional<std::string> resolvedLocalFilePath_;
-
     /**
      * List all available snapshots from both tree_snapshots and document metadata tables.
      * This merges snapshots from two sources:
@@ -630,8 +689,8 @@ private:
                 std::cout << j.dump(2) << std::endl;
             } else {
                 // Table format
-                std::cout << yamsfmt::format("{:<28} {:<40} {:<20} {:<10} {:<8}\n", "SNAPSHOT ID",
-                                             "DIRECTORY", "LABEL", "GIT", "FILES");
+                std::cout << fmt::format("{:<28} {:<40} {:<20} {:<10} {:<8}\n", "SNAPSHOT ID",
+                                         "DIRECTORY", "LABEL", "GIT", "FILES");
                 std::cout << std::string(110, '-') << "\n";
 
                 for (const auto& rec : snapshots) {
@@ -649,7 +708,7 @@ private:
                     std::string shortPath =
                         path.length() > 38 ? "..." + path.substr(path.length() - 35) : path;
 
-                    std::cout << yamsfmt::format(
+                    std::cout << fmt::format(
                         "{:<28} {:<40} {:<20} {:<10} {:>8}\n", rec.snapshotId.substr(0, 26),
                         shortPath, displayLabel.substr(0, 18), shortCommit, rec.fileCount);
                 }
@@ -839,6 +898,8 @@ private:
             const auto& snap = snapRes.value().value();
             if (!snap.rootTreeHash.empty() && contentStore) {
                 std::unordered_set<std::string> visitedTreeHashes;
+                std::unordered_set<std::string> seenDocHashes;
+                std::vector<std::string> docHashes;
                 bool loadedRoot = false;
 
                 std::function<void(const std::string&, const std::string&)> collectTree =
@@ -850,11 +911,8 @@ private:
                         if (!bytesRes) {
                             return;
                         }
-                        std::vector<uint8_t> raw(bytesRes.value().size());
-                        for (size_t i = 0; i < bytesRes.value().size(); ++i) {
-                            raw[i] = static_cast<uint8_t>(bytesRes.value()[i]);
-                        }
-                        auto nodeRes = metadata::TreeNode::deserialize(raw);
+                        auto nodeRes = metadata::TreeNode::deserialize(
+                            std::span<const std::byte>(bytesRes.value()));
                         if (!nodeRes) {
                             return;
                         }
@@ -874,20 +932,8 @@ private:
                             entry.hash = te.hash;
                             entry.size = te.size;
                             entry.indexedTime = snap.createdTime;
-                            if (!te.hash.empty()) {
-                                auto docRes = metaRepo->getDocumentByHash(te.hash);
-                                if (docRes && docRes.value().has_value()) {
-                                    const auto& doc = docRes.value().value();
-                                    entry.size = doc.fileSize;
-                                    entry.mimeType = doc.mimeType;
-                                    const auto ts =
-                                        std::chrono::duration_cast<std::chrono::seconds>(
-                                            doc.indexedTime.time_since_epoch())
-                                            .count();
-                                    if (ts > 0) {
-                                        entry.indexedTime = ts;
-                                    }
-                                }
+                            if (!te.hash.empty() && seenDocHashes.insert(te.hash).second) {
+                                docHashes.push_back(te.hash);
                             }
                             entries.push_back(std::move(entry));
                         }
@@ -895,6 +941,30 @@ private:
 
                 collectTree(snap.rootTreeHash, "");
                 if (loadedRoot) {
+                    if (!docHashes.empty()) {
+                        auto docsRes = metaRepo->batchGetDocumentsByHash(docHashes);
+                        if (docsRes) {
+                            const auto& docsByHash = docsRes.value();
+                            for (auto& entry : entries) {
+                                if (entry.hash.empty()) {
+                                    continue;
+                                }
+                                auto it = docsByHash.find(entry.hash);
+                                if (it == docsByHash.end()) {
+                                    continue;
+                                }
+                                const auto& doc = it->second;
+                                entry.size = doc.fileSize;
+                                entry.mimeType = doc.mimeType;
+                                const auto ts = std::chrono::duration_cast<std::chrono::seconds>(
+                                                    doc.indexedTime.time_since_epoch())
+                                                    .count();
+                                if (ts > 0) {
+                                    entry.indexedTime = ts;
+                                }
+                            }
+                        }
+                    }
                     return entries;
                 }
             }
@@ -998,7 +1068,7 @@ private:
                 out["snapshot_id"] = snapshotId;
                 out["name"] = matched->name;
                 out["path"] = matched->path;
-                out["hash"] = matched->hash;
+                addContentReference(out, matched->hash);
                 out["size"] = matched->size;
                 if (!matched->mimeType.empty()) {
                     out["mime_type"] = matched->mimeType;
@@ -1247,12 +1317,13 @@ private:
             if (format_ == "json" || (cli_ && cli_->getJsonOutput())) {
                 json docs = json::array();
                 for (const auto& e : page) {
-                    docs.push_back(json{{"name", e.name},
-                                        {"path", e.path},
-                                        {"hash", e.hash},
-                                        {"size", e.size},
-                                        {"mime_type", e.mimeType},
-                                        {"indexed_at", e.indexedTime}});
+                    json item{{"name", e.name},
+                              {"path", e.path},
+                              {"size", e.size},
+                              {"mime_type", e.mimeType},
+                              {"indexed_at", e.indexedTime}};
+                    addContentReference(item, e.hash);
+                    docs.push_back(std::move(item));
                 }
                 json out{{"snapshot_id", snapshotId},
                          {"total", total},
@@ -1313,12 +1384,10 @@ private:
                 serviceReq.recent = recentCount_;
             }
 
-            // Name pattern filter (reuse normalized path if detected)
+            // Name pattern filter
             if (!namePattern_.empty()) {
-                auto resolved = yams::app::services::resolveNameToPatternIfLocalFile(namePattern_);
-                serviceReq.pattern = resolved.pattern;
-                if (!resolvedLocalFilePath_.has_value())
-                    resolvedLocalFilePath_ = resolved.isLocalFile ? resolved.absPath : std::nullopt;
+                serviceReq.pattern =
+                    yams::app::services::resolveNameToPatternIfLocalFile(namePattern_).pattern;
             }
 
             // File type filters
@@ -1357,44 +1426,30 @@ private:
             }
             serviceReq.matchAllTags = matchAllTags_;
 
-            // Session filtering
+            // Session and collection filtering
             if (!sessionFilter_.empty()) {
                 serviceReq.sessionId = sessionFilter_;
             }
+            if (!collection_.empty()) {
+                serviceReq.collection = collection_;
+            }
 
             // Display options
-            const bool includeCompactMetadataSummary = recentCount_ == 0 && !showMetadata_ &&
-                                                       format_ == "table" &&
-                                                       !cli_->getJsonOutput() && !pathsOnly_;
             serviceReq.format = format_;
             serviceReq.showSnippets = showSnippets_ && !noSnippets_;
             serviceReq.snippetLength = snippetLength_;
-            serviceReq.showMetadata = showMetadata_ || includeCompactMetadataSummary;
+            serviceReq.showMetadata = shouldFetchMetadata();
             serviceReq.showTags = showTags_;
             serviceReq.groupBySession = groupBySession_;
-            serviceReq.verbose = verbose_ || cli_->getVerbose();
+            serviceReq.verbose = verbose_ || (cli_ && cli_->getVerbose());
 
             // Metadata filters
             {
-                std::map<std::string, std::string> metadataFilters;
-
-                for (const auto& kv : metadataFiltersRaw_) {
-                    auto pos = kv.find('=');
-                    if (pos == std::string::npos) {
-                        return Error{ErrorCode::InvalidArgument,
-                                     "Metadata filters must be key=value"};
-                    }
-                    std::string key = kv.substr(0, pos);
-                    std::string value = kv.substr(pos + 1);
-                    config::trim(key);
-                    config::trim(value);
-                    if (key.empty()) {
-                        return Error{ErrorCode::InvalidArgument, "Metadata key cannot be empty"};
-                    }
-                    metadataFilters[key] = value;
+                auto metadataFiltersRes = parseMetadataFilterMap();
+                if (!metadataFiltersRes) {
+                    return metadataFiltersRes.error();
                 }
-
-                serviceReq.metadataFilters = std::move(metadataFilters);
+                serviceReq.metadataFilters = std::move(metadataFiltersRes.value());
                 serviceReq.matchAllMetadata = !matchAnyMetadata_;
             }
             serviceReq.latestPerName = latestPerName_;
@@ -1409,12 +1464,10 @@ private:
             // Call service
             auto result = documentService->list(serviceReq);
             if (!result) {
-                spdlog::warn("Service failed, falling back to filesystem scanning: {}",
-                             result.error().message);
                 if (spinner && *spinner) {
                     (*spinner)->stop();
                 }
-                return fallbackToFilesystemScanning();
+                return result.error();
             }
 
             const auto& serviceResponse = result.value();
@@ -1465,44 +1518,10 @@ private:
                 documents.push_back(doc);
             }
 
-            // Handle paths-only output
-            if (pathsOnly_) {
-                for (const auto& doc : documents) {
-                    std::cout << doc.info.filePath << std::endl;
-                }
-                return Result<void>();
-            }
-
-            // Handle diff-tags grouping if requested
-            if (showDiffTags_) {
-                outputDiffTags(documents);
-                return Result<void>();
-            }
-
-            // Output results - respect global --json flag
-            std::string effectiveFormat = format_;
-            if (effectiveFormat == "table" && cli_->getJsonOutput()) {
-                effectiveFormat = "json";
-            }
-
             const std::size_t effectiveOffset = static_cast<std::size_t>(std::max(0, offset_));
             const std::size_t totalFound = std::max<std::size_t>(
                 serviceResponse.totalFound, effectiveOffset + documents.size());
-
-            if (effectiveFormat == "json") {
-                outputJson(documents, totalFound);
-            } else if (effectiveFormat == "csv") {
-                outputCsv(documents);
-            } else if (effectiveFormat == "minimal") {
-                outputMinimal(documents);
-            } else {
-                outputTable(documents, totalFound);
-            }
-
-            // If a concrete file path was provided, try to show a diff against indexed
-            (void)printPathDiffIfApplicable();
-
-            return Result<void>();
+            return renderDocuments(documents, totalFound);
 
         } catch (const std::exception& e) {
             return Error{ErrorCode::Unknown, std::string(e.what())};
@@ -1580,8 +1599,8 @@ private:
 
     Result<void> listMetadataValues() {
         // Start spinner early (before any blocking operations)
-        bool showSpinner = cli_ && !cli_->getJsonOutput() && format_ != "json" &&
-                           format_ != "csv" && format_ != "minimal";
+        bool showSpinner = cli_ && !cli_->getQuiet() && !cli_->getJsonOutput() &&
+                           format_ != "json" && format_ != "csv" && format_ != "minimal";
         std::shared_ptr<ui::SpinnerRunner> spinner =
             showSpinner ? std::make_shared<ui::SpinnerRunner>() : nullptr;
         if (spinner) {
@@ -1601,10 +1620,12 @@ private:
 
         // Check if we can use the fast path (no document filters)
         bool canUseFastPath =
-            namePattern_.empty() && extensions_.empty() && mimeType_.empty() && !textOnly_ &&
-            !binaryOnly_ && filterTags_.empty() && createdAfter_.empty() &&
-            createdBefore_.empty() && modifiedAfter_.empty() && modifiedBefore_.empty() &&
-            indexedAfter_.empty() && indexedBefore_.empty() && !showChanges_ && sinceTime_.empty();
+            namePattern_.empty() && extensions_.empty() && mimeType_.empty() && fileType_.empty() &&
+            !textOnly_ && !binaryOnly_ && filterTags_.empty() && collection_.empty() &&
+            sessionFilter_.empty() && snapshotId_.empty() && !latestPerName_ &&
+            metadataFiltersRaw_.empty() && createdAfter_.empty() && createdBefore_.empty() &&
+            modifiedAfter_.empty() && modifiedBefore_.empty() && indexedAfter_.empty() &&
+            indexedBefore_.empty() && !showChanges_ && sinceTime_.empty();
 
         Result<std::unordered_map<std::string, std::vector<metadata::MetadataValueCount>>> metaRes;
 
@@ -1613,21 +1634,15 @@ private:
             metaRes =
                 cli_->fastMetadataValueCounts(keys, allMetadataValues_ ? 0 : metadataValuesLimit_);
         } else {
-            // Full path: initialize storage and use metadata repository
+            stopSpinner();
             return Error{ErrorCode::InvalidArgument,
                          "--metadata-values does not support document filters"};
         }
 
-        if (!metaRes) {
-            stopSpinner();
-            return metaRes.error();
-        }
         stopSpinner();
         if (!metaRes) {
-            stopSpinner();
             return metaRes.error();
         }
-        stopSpinner();
 
         auto makeRows = [&](const std::string& key) -> std::vector<metadata::MetadataValueCount> {
             auto it = metaRes.value().find(key);
@@ -1751,7 +1766,7 @@ private:
         };
 
         constexpr int kGap = 2;
-        bool isVerbose = verbose_ || cli_->getVerbose();
+        bool isVerbose = verbose_ || (cli_ && cli_->getVerbose());
         std::vector<ColumnSpec> columns;
         columns.reserve(5);
         columns.push_back({"NAME", 24, 12, false});
@@ -1765,35 +1780,74 @@ private:
         columns.push_back(
             {isVerbose ? "INDEXED" : "WHEN", isVerbose ? 19u : 12u, isVerbose ? 16u : 8u, false});
 
-        size_t totalWidth = 0;
-        for (const auto& col : columns) {
-            totalWidth += col.width;
-        }
-        if (!columns.empty()) {
-            totalWidth += static_cast<size_t>(kGap) * (columns.size() - 1);
+        std::vector<std::vector<std::string>> rows;
+        rows.reserve(documents.size());
+        for (const auto& doc : documents) {
+            std::vector<std::string> cells;
+            cells.reserve(columns.size());
+            cells.push_back(doc.info.fileName);
+            cells.push_back(doc.getFileType());
+            cells.push_back(doc.getFormattedSize());
+            if (snippetIndex != std::numeric_limits<size_t>::max()) {
+                std::string snippetDisplay;
+                if (!doc.contentSnippet.empty()) {
+                    snippetDisplay = formatSnippetForDisplay(doc.contentSnippet, snippetLength_);
+                    if (snippetDisplay.empty())
+                        snippetDisplay = "-";
+                } else if (doc.extractionStatus == "pending") {
+                    snippetDisplay = "[pending]";
+                } else if (doc.extractionStatus == "failed") {
+                    snippetDisplay = "[failed]";
+                } else {
+                    snippetDisplay = "-";
+                }
+                cells.push_back(std::move(snippetDisplay));
+            }
+            cells.push_back(isVerbose ? doc.getFormattedDate() : doc.getRelativeTime());
+            rows.push_back(std::move(cells));
         }
 
-        const int termWidth = ui::terminal_width();
-        auto reduceColumn = [&](size_t idx) {
-            if (idx >= columns.size())
-                return;
-            if (totalWidth <= static_cast<size_t>(termWidth))
-                return;
-            auto& col = columns[idx];
-            if (col.width <= col.min_width)
-                return;
-            size_t over = totalWidth - static_cast<size_t>(termWidth);
-            size_t reducible = col.width - col.min_width;
-            size_t delta = std::min(over, reducible);
-            col.width -= delta;
-            totalWidth -= delta;
-        };
+        if (noTruncate_) {
+            for (size_t i = 0; i < columns.size(); ++i) {
+                size_t maxWidth = ui::visible_width(columns[i].header);
+                for (const auto& cells : rows) {
+                    if (i < cells.size()) {
+                        maxWidth = std::max(maxWidth, ui::visible_width(cells[i]));
+                    }
+                }
+                columns[i].width = maxWidth;
+            }
+        } else {
+            size_t totalWidth = 0;
+            for (const auto& col : columns) {
+                totalWidth += col.width;
+            }
+            if (!columns.empty()) {
+                totalWidth += static_cast<size_t>(kGap) * (columns.size() - 1);
+            }
 
-        reduceColumn(snippetIndex);
-        reduceColumn(0);                  // name
-        reduceColumn(1);                  // type
-        reduceColumn(2);                  // size
-        reduceColumn(columns.size() - 1); // date
+            const int termWidth = ui::terminal_width();
+            auto reduceColumn = [&](size_t idx) {
+                if (idx >= columns.size())
+                    return;
+                if (totalWidth <= static_cast<size_t>(termWidth))
+                    return;
+                auto& col = columns[idx];
+                if (col.width <= col.min_width)
+                    return;
+                size_t over = totalWidth - static_cast<size_t>(termWidth);
+                size_t reducible = col.width - col.min_width;
+                size_t delta = std::min(over, reducible);
+                col.width -= delta;
+                totalWidth -= delta;
+            };
+
+            reduceColumn(snippetIndex);
+            reduceColumn(0);                  // name
+            reduceColumn(1);                  // type
+            reduceColumn(2);                  // size
+            reduceColumn(columns.size() - 1); // date
+        }
 
         // Header
         for (size_t i = 0; i < columns.size(); ++i) {
@@ -1868,42 +1922,27 @@ private:
                 line += summaryParts[i];
             }
 
-            const int termWidth = ui::terminal_width();
-            if (termWidth > 8) {
-                line = ui::truncate_to_width(line, static_cast<size_t>(termWidth - 4));
+            if (!noTruncate_) {
+                const int termWidth = ui::terminal_width();
+                if (termWidth > 8) {
+                    line = ui::truncate_to_width(line, static_cast<size_t>(termWidth - 4));
+                }
             }
             std::cout << "    " << line << "\n";
             return true;
         };
 
-        for (const auto& doc : documents) {
-            std::vector<std::string> cells;
-            cells.reserve(columns.size());
-            cells.push_back(doc.info.fileName);
-            cells.push_back(doc.getFileType());
-            cells.push_back(doc.getFormattedSize());
-            if (snippetIndex != std::numeric_limits<size_t>::max()) {
-                std::string snippetDisplay;
-                if (!doc.contentSnippet.empty()) {
-                    snippetDisplay = formatSnippetForDisplay(doc.contentSnippet, snippetLength_);
-                    if (snippetDisplay.empty())
-                        snippetDisplay = "-";
-                } else if (doc.extractionStatus == "pending") {
-                    snippetDisplay = "[pending]";
-                } else if (doc.extractionStatus == "failed") {
-                    snippetDisplay = "[failed]";
-                } else {
-                    snippetDisplay = "-";
-                }
-                cells.push_back(snippetDisplay);
-            }
-            cells.push_back(isVerbose ? doc.getFormattedDate() : doc.getRelativeTime());
+        for (size_t rowIdx = 0; rowIdx < documents.size(); ++rowIdx) {
+            const auto& doc = documents[rowIdx];
+            const auto& cells = rows[rowIdx];
 
             for (size_t i = 0; i < columns.size(); ++i) {
                 if (i > 0)
                     std::cout << std::string(kGap, ' ');
                 std::string cell = i < cells.size() ? cells[i] : "";
-                cell = ui::truncate_to_width(cell, columns[i].width);
+                if (!noTruncate_) {
+                    cell = ui::truncate_to_width(cell, columns[i].width);
+                }
                 if (columns[i].align_right) {
                     std::cout << ui::pad_left(cell, columns[i].width);
                 } else {
@@ -1959,147 +1998,59 @@ private:
         }
     }
 
-    // Attempt to show a simple line diff between local file content and indexed content
-    // when the user provided a concrete file path via --name.
-    Result<void> printPathDiffIfApplicable() {
-        try {
-            if (!resolvedLocalFilePath_.has_value())
-                return Result<void>();
-            fs::path p{*resolvedLocalFilePath_};
-            if (!fs::exists(p) || !fs::is_regular_file(p))
-                return Result<void>();
+    Result<void> renderDocuments(const std::vector<EnhancedDocumentInfo>& documents,
+                                 std::size_t totalFound, uint64_t changeSeq = 0,
+                                 const std::string& etag = {}, bool timedOut = false) {
+        std::string effectiveFormat = format_;
+        if (effectiveFormat == "table" && cli_ && cli_->getJsonOutput()) {
+            effectiveFormat = "json";
+        }
 
-            // Resolve absolute path and attempt to find corresponding indexed document
-            std::error_code ec;
-            fs::path abs = fs::weakly_canonical(p, ec);
-            if (ec) {
-                std::error_code ec2;
-                fs::path tmp = fs::absolute(p, ec2);
-                abs = ec2 ? p : tmp;
+        if (recentCount_ > 0 && effectiveFormat == "table" && !pathsOnly_) {
+            for (const auto& doc : documents) {
+                std::cout << compactSnippet(doc.info.filePath.empty() ? doc.info.fileName
+                                                                      : doc.info.filePath,
+                                            240)
+                          << ": " << compactSnippet(doc.contentSnippet) << '\n';
+                noteOutputResult(std::cout);
             }
-
-            auto appContext = cli_->getAppContext();
-            if (!appContext)
-                return Result<void>();
-            auto documentService = app::services::makeDocumentService(*appContext);
-            if (!documentService)
-                return Result<void>();
-
-            auto findByPattern =
-                [&](const std::string& pat) -> std::vector<app::services::DocumentEntry> {
-                app::services::ListDocumentsRequest req;
-                req.pattern = pat;
-                req.limit = 1000;
-                req.pathsOnly = false;
-                auto lr = documentService->list(req);
-                if (lr && !lr.value().documents.empty())
-                    return lr.value().documents;
-                return {};
-            };
-
-            std::vector<app::services::DocumentEntry> matches;
-            // Try exact path first
-            matches = findByPattern(abs.string());
-            // Try suffix match if empty
-            if (matches.empty()) {
-                matches = findByPattern(std::string("%/") + abs.string());
-            }
-            // Try basename anywhere as last resort
-            if (matches.empty()) {
-                matches = findByPattern(std::string("%") + abs.filename().string() + "%");
-            }
-            if (matches.empty())
-                return Result<void>();
-
-            // Pick newest by indexed time
-            const app::services::DocumentEntry* chosen = &matches.front();
-            for (const auto& d : matches) {
-                if (d.indexed > chosen->indexed)
-                    chosen = &d;
-            }
-
-            // Retrieve indexed content
-            yams::app::services::RetrievalService rsvc;
-            yams::app::services::RetrievalOptions ropts;
-            yams::daemon::ClientConfig daemonCfg;
-            daemonCfg.executor = getExecutor();
-            if (cli_->hasExplicitDataDir()) {
-                daemonCfg.dataDir = cli_->getDataPath();
-            }
-            auto daemonPlanRes = yams::cli::prepare_cli_daemon_client_plan(
-                daemonCfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
-            if (!daemonPlanRes) {
-                return Result<void>();
-            }
-            yams::cli::apply_cli_daemon_plan_to_retrieval_options(daemonPlanRes.value(), ropts);
-            yams::app::services::GetOptions greq;
-            greq.hash = chosen->hash;
-            greq.metadataOnly = false;
-            auto gr = rsvc.get(greq, ropts);
-            if (!gr)
-                return Result<void>();
-            const auto& indexed = gr.value();
-
-            // Read local file (limit size for safety)
-            std::ifstream ifs(abs);
-            if (!ifs)
-                return Result<void>();
-            std::string localContent((std::istreambuf_iterator<char>(ifs)),
-                                     std::istreambuf_iterator<char>());
-
-            // If identical, print a short note and return
-            if (indexed.content == localContent) {
-                if (!cli_->getJsonOutput()) {
-                    std::cout << "\nNo differences: local file matches indexed content ("
-                              << abs.string() << ")\n";
-                }
-                return Result<void>();
-            }
-
-            // Produce a simple line-based diff (first 200 differing lines)
-            auto toLines = [](const std::string& s) {
-                std::vector<std::string> lines;
-                std::stringstream ss(s);
-                std::string line;
-                while (std::getline(ss, line))
-                    lines.push_back(line);
-                return lines;
-            };
-            auto a = toLines(localContent);
-            auto b = toLines(indexed.content);
-            size_t i = 0, j = 0;
-            size_t shown = 0, maxShown = 200;
-            if (!cli_->getJsonOutput()) {
-                std::cout << "\n=== Diff (local vs indexed) for: " << abs.string() << " ===\n";
-            }
-            while ((i < a.size() || j < b.size()) && shown < maxShown) {
-                const std::string* la = (i < a.size()) ? &a[i] : nullptr;
-                const std::string* lb = (j < b.size()) ? &b[j] : nullptr;
-                if (la && lb && *la == *lb) {
-                    ++i;
-                    ++j;
-                    continue;
-                }
-                if (la) {
-                    if (!cli_->getJsonOutput())
-                        std::cout << "- " << *la << "\n";
-                    ++shown;
-                    ++i;
-                }
-                if (lb && shown < maxShown) {
-                    if (!cli_->getJsonOutput())
-                        std::cout << "+ " << *lb << "\n";
-                    ++shown;
-                    ++j;
-                }
-            }
-            if (!cli_->getJsonOutput() && (i < a.size() || j < b.size())) {
-                std::cout << "... (diff truncated)\n";
-            }
-            return Result<void>();
-        } catch (...) {
             return Result<void>();
         }
+
+        if (pathsOnly_) {
+            if (effectiveFormat == "json") {
+                json pathsArr = json::array();
+                for (const auto& doc : documents) {
+                    pathsArr.push_back(doc.info.filePath);
+                }
+                json out{{"paths", std::move(pathsArr)},
+                         {"count", documents.size()},
+                         {"total", totalFound}};
+                std::cout << out.dump(2) << std::endl;
+                return Result<void>();
+            }
+            for (const auto& doc : documents) {
+                std::cout << doc.info.filePath << std::endl;
+                noteOutputResult(std::cout);
+            }
+            return Result<void>();
+        }
+
+        if (showDiffTags_ && effectiveFormat == "table") {
+            outputDiffTags(documents);
+            return Result<void>();
+        }
+
+        if (effectiveFormat == "json") {
+            outputJson(documents, totalFound, changeSeq, etag, timedOut);
+        } else if (effectiveFormat == "csv") {
+            outputCsv(documents);
+        } else if (effectiveFormat == "minimal") {
+            outputMinimal(documents);
+        } else {
+            outputTable(documents, totalFound);
+        }
+        return Result<void>();
     }
 
     void outputDiffTags(const std::vector<EnhancedDocumentInfo>& documents) {
@@ -2158,9 +2109,9 @@ private:
             std::cout << "\n";
         };
 
-        renderGroup("[+]", "ADDED", ui::Ansi::GREEN, addedDocs);
-        renderGroup("[M]", "MODIFIED", ui::Ansi::YELLOW, modifiedDocs);
-        renderGroup("[D]", "DELETED", ui::Ansi::RED, deletedDocs);
+        renderGroup("ADDED", "[+]", ui::Ansi::GREEN, addedDocs);
+        renderGroup("MODIFIED", "[M]", ui::Ansi::YELLOW, modifiedDocs);
+        renderGroup("DELETED", "[D]", ui::Ansi::RED, deletedDocs);
 
         if (addedDocs.empty() && modifiedDocs.empty() && deletedDocs.empty()) {
             std::cout << ui::colorize("No recent changes found in the specified time window.",
@@ -2175,7 +2126,8 @@ private:
         std::cout << ui::colorize(total, ui::Ansi::DIM) << "\n";
     }
 
-    void outputJson(const std::vector<EnhancedDocumentInfo>& documents, std::size_t totalFound) {
+    void outputJson(const std::vector<EnhancedDocumentInfo>& documents, std::size_t totalFound,
+                    uint64_t changeSeq = 0, const std::string& etag = {}, bool timedOut = false) {
         json output;
         json docs = json::array();
 
@@ -2219,7 +2171,7 @@ private:
                 }
                 metadata_obj[key] = value.value;
             }
-            if (!compact_ || !metadata_obj.empty()) {
+            if (!compact_ || showMetadata_ || !metadata_obj.empty()) {
                 d["metadata"] = metadata_obj;
             }
 
@@ -2240,6 +2192,16 @@ private:
         output["has_more"] = hasMore;
         if (hasMore) {
             output["next_offset"] = effectiveOffset + documents.size();
+        }
+        if (changeSeq > 0) {
+            output["change_seq"] = changeSeq;
+        }
+        if (!etag.empty()) {
+            output["unchanged"] = false;
+            output["etag"] = etag;
+        }
+        if (waitSeconds_ > 0 || timedOut) {
+            output["timed_out"] = timedOut;
         }
 
         std::cout << output.dump(2) << std::endl;
@@ -2278,143 +2240,40 @@ private:
         }
     }
 
-    Result<void> fallbackToFilesystemScanning() {
-        // Minimal fallback - just show that metadata repo is not available
-        if (format_ == "json" || cli_->getJsonOutput()) {
-            json output;
-            output["error"] = "Metadata repository not available";
-            output["fallback"] = true;
-            output["documents"] = json::array();
-            output["total"] = 0;
-            std::cout << output.dump(2) << std::endl;
-        } else {
-            std::cout << "No documents found. Metadata repository not initialized.\n";
-            std::cout << "Try running: yams init\n";
+    bool isJsonFormat() const { return format_ == "json" || (cli_ && cli_->getJsonOutput()); }
+
+    bool shouldFetchMetadata() const {
+        if (pathsOnly_) {
+            return false;
         }
-        return Result<void>();
+        if (showMetadata_) {
+            return true;
+        }
+        if (isJsonFormat()) {
+            // Default JSON output always populates "metadata"; --compact omits it unless
+            // --include-metadata / --show-metadata was explicitly requested.
+            return !compact_;
+        }
+        return recentCount_ == 0 && format_ == "table";
     }
 
-    bool applyTimeFilters(const metadata::DocumentInfo& doc) {
-        const yams::cli::DocTimeFilters filters{.createdAfter = createdAfter_,
-                                                .createdBefore = createdBefore_,
-                                                .modifiedAfter = modifiedAfter_,
-                                                .modifiedBefore = modifiedBefore_,
-                                                .indexedAfter = indexedAfter_,
-                                                .indexedBefore = indexedBefore_};
-        return yams::cli::applyDocTimeFilters(doc, filters);
-    }
-
-    bool applyFileTypeFilters(const metadata::DocumentInfo& doc) {
-        // Extension filter
-        if (!extensions_.empty()) {
-            std::string ext = doc.fileExtension;
-            if (ext.empty() && !doc.fileName.empty()) {
-                auto pos = doc.fileName.rfind('.');
-                if (pos != std::string::npos) {
-                    ext = doc.fileName.substr(pos);
-                }
-            }
-
-            // Parse comma-separated extensions
-            std::istringstream ss(extensions_);
-            std::string token;
-            bool found = false;
-            while (std::getline(ss, token, ',')) {
-                yams::config::trim(token);
-
-                // Add dot if not present
-                if (!token.empty() && token[0] != '.') {
-                    token = "." + token;
-                }
-
-                if (ext == token) {
-                    found = true;
-                    break;
-                }
-            }
-
-            if (!found) {
-                return false;
-            }
+    Result<std::map<std::string, std::string>> parseMetadataFilterMap() const {
+        auto parsedRes = parseMetadataArgs(metadataFiltersRaw_, "--metadata");
+        if (!parsedRes) {
+            return parsedRes.error();
         }
-
-        // MIME type filter
-        if (!mimeType_.empty()) {
-            if (doc.mimeType != mimeType_) {
-                // Also check if it's a wildcard match (e.g., "image/*")
-                if (mimeType_.back() == '*' && mimeType_.size() > 1) {
-                    std::string prefix = mimeType_.substr(0, mimeType_.size() - 1);
-                    if (doc.mimeType.find(prefix) != 0) {
-                        return false;
-                    }
-                } else {
-                    return false;
-                }
+        std::map<std::string, std::string> metadataFilters;
+        for (const auto& [rawKey, rawValue] : parsedRes.value()) {
+            std::string key = rawKey;
+            std::string value = rawValue;
+            config::trim(key);
+            config::trim(value);
+            if (key.empty()) {
+                return Error{ErrorCode::InvalidArgument, "Metadata key cannot be empty"};
             }
+            metadataFilters[key] = value;
         }
-
-        // File type category filter or binary/text filter
-        if (!fileType_.empty() || binaryOnly_ || textOnly_) {
-            // Detect file type if not already in metadata
-            detection::FileSignature sig;
-
-            if (!doc.mimeType.empty()) {
-                sig.mimeType = doc.mimeType;
-                sig.fileType =
-                    detection::FileTypeDetector::instance().getFileTypeCategory(doc.mimeType);
-                sig.isBinary =
-                    detection::FileTypeDetector::instance().isBinaryMimeType(doc.mimeType);
-            } else {
-                // Try to detect from file path if available
-                fs::path filePath = doc.filePath;
-                if (fs::exists(filePath)) {
-                    auto detectResult =
-                        detection::FileTypeDetector::instance().detectFromFile(filePath);
-                    if (detectResult) {
-                        sig = detectResult.value();
-                    } else {
-                        // Fall back to extension-based detection
-                        std::string ext = filePath.extension().string();
-                        sig.mimeType = detection::FileTypeDetector::getMimeTypeFromExtension(ext);
-                        sig.fileType = detection::FileTypeDetector::instance().getFileTypeCategory(
-                            sig.mimeType);
-                        sig.isBinary =
-                            detection::FileTypeDetector::instance().isBinaryMimeType(sig.mimeType);
-                    }
-                } else {
-                    // Use extension only
-                    std::string ext = doc.fileExtension;
-                    if (ext.empty() && !doc.fileName.empty()) {
-                        auto pos = doc.fileName.rfind('.');
-                        if (pos != std::string::npos) {
-                            ext = doc.fileName.substr(pos);
-                        }
-                    }
-                    sig.mimeType = detection::FileTypeDetector::getMimeTypeFromExtension(ext);
-                    sig.fileType =
-                        detection::FileTypeDetector::instance().getFileTypeCategory(sig.mimeType);
-                    sig.isBinary =
-                        detection::FileTypeDetector::instance().isBinaryMimeType(sig.mimeType);
-                }
-            }
-
-            // Apply file type category filter
-            if (!fileType_.empty()) {
-                if (sig.fileType != fileType_) {
-                    return false;
-                }
-            }
-
-            // Apply binary/text filter
-            if (binaryOnly_ && !sig.isBinary) {
-                return false;
-            }
-            if (textOnly_ && sig.isBinary) {
-                return false;
-            }
-        }
-
-        return true;
+        return metadataFilters;
     }
 
     YamsCLI* cli_ = nullptr;
@@ -2438,11 +2297,13 @@ private:
     int snippetLength_ = 50;
     bool noSnippets_ = false;
     bool compact_ = false;
+    bool noTruncate_ = false;
     std::string metadataValuesRaw_{};
     int metadataValuesLimit_ = 10000;
     bool allMetadataValues_ = false;
     std::vector<std::string> metadataFiltersRaw_;
     bool matchAnyMetadata_ = false;
+    std::string collection_;
     bool latestPerName_ = false;
 
     // File type filters
@@ -2466,10 +2327,14 @@ private:
     bool showDiffTags_ = false;
     bool showDeleted_ = false;
     std::string changeWindow_;
+    std::string ifNoneMatch_;
+    uint64_t afterSeq_ = 0;
+    int waitSeconds_ = 0;
 
     // Tag filtering
     std::string filterTags_;
     bool matchAllTags_ = false;
+    bool scopeToCwd_ = false;
 
     // Session filtering
     std::string sessionFilter_;

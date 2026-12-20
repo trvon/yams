@@ -17,6 +17,9 @@ class MetadataRepository;
 struct VersionRetentionPolicy {
     std::size_t keepLatest{1};
     std::optional<std::string> seriesKey{};
+    /// Optional cap on candidates returned (0 = unlimited). When set, limits the
+    /// over-cap series SQL lookup and stops hydrating further series once reached.
+    std::size_t maxCandidates{0};
 };
 
 struct VersionRetentionCandidate {

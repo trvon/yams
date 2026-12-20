@@ -156,6 +156,12 @@ public:
         bool concept_mining_enabled = false;
         float concept_weight = 0.5f;
         std::uint32_t concept_max_concepts = 200'000;
+        // Hard cap on retained indexed text bytes held in RAM for concept mining.
+        // Concept mining is also skipped gracefully whenever live BM25 index bytes
+        // plus retained text bytes would exceed max_index_bytes (or the dynamic
+        // index_budget_provider grant). 0 disables the standalone cap and bounds
+        // concept mining solely by the index memory grant.
+        std::size_t max_concept_corpus_bytes = 128ULL * 1024ULL * 1024ULL;
 
         // Reserved for backend-owned bandit flows. Normal SearchEngine bandit
         // routing is controlled per request by SearchEngineConfig::simeonBanditArm.

@@ -18,27 +18,89 @@ Result<int64_t> MetadataRepository::insertSearchHistory(const SearchHistoryEntry
     });
 }
 
+void MetadataRepository::flushPendingSearchHistory() {
+    std::lock_guard<std::mutex> flushLock(searchHistoryFlushMutex_);
+    std::vector<SearchHistoryEntry> batch;
+    std::size_t maxEntries = 0;
+    {
+        std::lock_guard<std::mutex> lock(searchHistoryMutex_);
+        if (pendingSearchHistory_.empty()) {
+            return;
+        }
+        batch.swap(pendingSearchHistory_);
+        maxEntries = pendingSearchHistoryMaxEntries_;
+        lastSearchHistoryFlush_ = std::chrono::steady_clock::now();
+    }
+
+    (void)executeBestEffortWrite<void>([&](Database& db) -> Result<void> {
+        YAMS_TRY(db.execute("BEGIN IMMEDIATE"));
+        int64_t lastInsertedId = 0;
+        repository::CrudOps<SearchHistoryEntry> ops;
+        for (const auto& entry : batch) {
+            auto inserted = ops.insert(db, entry);
+            if (!inserted) {
+                (void)db.execute("ROLLBACK");
+                return inserted.error();
+            }
+            lastInsertedId = inserted.value();
+        }
+        // Ids only grow, so everything at or below (newest - cap) is beyond the retention cap.
+        if (maxEntries > 0 && lastInsertedId > 0 &&
+            static_cast<std::uint64_t>(lastInsertedId) > maxEntries) {
+            auto stmtRes = db.prepareCached("DELETE FROM search_history WHERE id <= ?");
+            if (!stmtRes) {
+                (void)db.execute("ROLLBACK");
+                return stmtRes.error();
+            }
+            auto& stmt = stmtRes.value();
+            auto bindRes = stmt->bind(1, lastInsertedId - static_cast<int64_t>(maxEntries));
+            if (!bindRes) {
+                (void)db.execute("ROLLBACK");
+                return bindRes.error();
+            }
+            auto stepRes = stmt->step();
+            if (!stepRes) {
+                (void)db.execute("ROLLBACK");
+                return stepRes.error();
+            }
+        }
+        return db.execute("COMMIT");
+    });
+}
+
 Result<void> MetadataRepository::recordSearchQuery(const SearchHistoryEntry& entry,
                                                    std::size_t maxEntries) {
     if (maxEntries == 0 || entry.query.empty()) {
         return Result<void>();
     }
-    return executeBestEffortWrite<void>([&](Database& db) -> Result<void> {
-        repository::CrudOps<SearchHistoryEntry> ops;
-        YAMS_TRY_UNWRAP(insertedId, ops.insert(db, entry));
-        // Ids only grow, so everything at or below (newest - cap) is beyond the retention cap.
-        // Compare unsigned first: a cap above the id is never converted to a signed value.
-        if (insertedId > 0 && static_cast<std::uint64_t>(insertedId) > maxEntries) {
-            YAMS_TRY_UNWRAP(stmt, db.prepare("DELETE FROM search_history WHERE id <= ?"));
-            YAMS_TRY(stmt.bind(1, insertedId - static_cast<int64_t>(maxEntries)));
-            YAMS_TRY_UNWRAP(done, stmt.step());
-            (void)done;
+    constexpr std::size_t kFlushBatchSize = 256;
+    constexpr auto kFlushInterval = std::chrono::seconds(2);
+
+    bool shouldFlush = false;
+    {
+        std::lock_guard<std::mutex> lock(searchHistoryMutex_);
+        pendingSearchHistory_.push_back(entry);
+        pendingSearchHistoryMaxEntries_ = maxEntries;
+        if (pendingSearchHistory_.size() > maxEntries) {
+            const auto excess = pendingSearchHistory_.size() - maxEntries;
+            pendingSearchHistory_.erase(pendingSearchHistory_.begin(),
+                                        pendingSearchHistory_.begin() +
+                                            static_cast<std::ptrdiff_t>(excess));
         }
-        return Result<void>();
-    });
+        const auto now = std::chrono::steady_clock::now();
+        if (pendingSearchHistory_.size() >= kFlushBatchSize ||
+            (now - lastSearchHistoryFlush_) >= kFlushInterval) {
+            shouldFlush = true;
+        }
+    }
+    if (shouldFlush) {
+        flushPendingSearchHistory();
+    }
+    return Result<void>();
 }
 
 Result<std::vector<SearchHistoryEntry>> MetadataRepository::getRecentSearches(int limit) {
+    flushPendingSearchHistory();
     return executeReadQuery<std::vector<SearchHistoryEntry>>(
         [&](Database& db) -> Result<std::vector<SearchHistoryEntry>> {
             repository::CrudOps<SearchHistoryEntry> ops;

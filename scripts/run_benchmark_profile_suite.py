@@ -193,6 +193,7 @@ def main() -> int:
             "metadata/write-path",
             ["scripts/run_tracy_benchmark.sh", "write_coordinator_bench"],
             env={
+                "YAMS_BUILD_DIR": str(build_dir),
                 "YAMS_BENCH_NUM_FILES": "2",
                 "YAMS_BENCH_FILE_SIZE_BYTES": "128",
                 "YAMS_BENCH_VERSION_ITERATIONS": "1",
