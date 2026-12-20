@@ -13,7 +13,7 @@
 #include <string_view>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 #include <yams/core/types.h>
 #include <yams/memory_sync/version_vector.h>
@@ -214,7 +214,7 @@ public:
     /// Deserialize trust store from JSON, validating all public keys and roles.
     static Result<RuntimeTrustStore> fromJson(const nlohmann::json& json);
 
-    [[nodiscard]] std::string toJsonString() const { return toJson().dump(); }
+    [[nodiscard]] std::string toJsonString() const;
     static Result<RuntimeTrustStore> fromJsonString(std::string_view jsonText);
 
 private:
