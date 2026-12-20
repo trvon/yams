@@ -369,6 +369,15 @@ bool DatabaseManager::initializePools(const std::filesystem::path& dbPath) {
             value && *value > 0) {
             readCfg.minConnections = *value;
         }
+        // Keep aggregate read-pool SQLite page-cache ceiling near 256 MiB when scaling past 8
+        // read connections unless the operator explicitly overrides cache size via env.
+        if (readCfg.maxConnections > 8 &&
+            !yams::config::read_env_int("YAMS_DB_READ_CACHE_SIZE_MB").value &&
+            !yams::config::read_env_int("YAMS_DB_CACHE_SIZE_MB").value) {
+            const int perConnKb =
+                std::clamp<int>(static_cast<int>(262144 / readCfg.maxConnections), 16384, 32768);
+            readCfg.cacheSizeKb = perConnKb;
+        }
 
         std::shared_ptr<metadata::ConnectionPool> readPool;
         {

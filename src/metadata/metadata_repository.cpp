@@ -887,6 +887,7 @@ MetadataRepository::~MetadataRepository() {
 }
 
 void MetadataRepository::shutdown() {
+    flushPendingSearchHistory();
     std::lock_guard<std::mutex> lock(symspellInitMutex_);
     symspellIndex_.reset();
     symspellDb_.reset();

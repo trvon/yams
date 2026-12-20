@@ -2,6 +2,7 @@
 
 #include <yams/core/types.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -315,6 +316,9 @@ public:
     // Useful when the cache is stale and the overlay path needs
     // fresh counts without a full document-table reconcile.
     virtual void initializeEntityCountSnapshot() {}
+
+    // Monotonic per-instance identifier preventing ABA pointer reuse in external caches.
+    [[nodiscard]] std::uint64_t instanceId() const noexcept { return instanceId_; }
 
     // Count of write transactions this store has committed (single writes and write batches).
     // Two equal readings mean no write landed through this store in between, so a scan that
@@ -707,6 +711,13 @@ public:
         }
         return types;
     }
+
+private:
+    static std::uint64_t nextInstanceId() noexcept {
+        static std::atomic<std::uint64_t> sNext{1};
+        return sNext.fetch_add(1, std::memory_order_relaxed);
+    }
+    std::uint64_t instanceId_{nextInstanceId()};
 };
 
 /**

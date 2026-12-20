@@ -1701,6 +1701,17 @@ private:
     mutable std::vector<int64_t> ftsIndexedIdsCache_;
     mutable std::atomic<bool> ftsIndexedIdsCacheReady_{false};
 
+    // Batched search_history buffer so high-QPS read-only search workloads do not commit a
+    // SQLite write transaction on every search RPC (which advances WalIndexHdr and resets
+    // every reader's 32 MiB page cache). Flushed on batch/age threshold, getRecentSearches(),
+    // and shutdown().
+    void flushPendingSearchHistory();
+    mutable std::mutex searchHistoryFlushMutex_;
+    mutable std::mutex searchHistoryMutex_;
+    std::vector<SearchHistoryEntry> pendingSearchHistory_;
+    std::size_t pendingSearchHistoryMaxEntries_{0};
+    std::chrono::steady_clock::time_point lastSearchHistoryFlush_{std::chrono::steady_clock::now()};
+
     // Helper method to execute queries on a pool with retry for lock errors.
     // Emits detailed timing when YAMS_METADATA_TRACE=1:
     //   - acquire_ms: pool connection acquisition latency
