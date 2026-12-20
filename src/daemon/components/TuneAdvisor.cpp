@@ -3067,7 +3067,13 @@ uint32_t TuneAdvisor::defaultReadPoolMaxConnectionsForHw(unsigned hw, uint32_t c
     const auto model = defaultReadPathCapacityModel(hw);
     uint32_t derived = std::max<uint32_t>(
         {4u, model.workerThreads, model.searchConcurrencyLimit, listInflightLimit()});
-    const uint32_t capped = std::clamp<uint32_t>(derived, 4u, 8u);
+    // Keep Efficient capped at 8 for memory-constrained hosts; let Balanced/Aggressive scale up
+    // to daemon thread capacity (capped at 16) so high-concurrency search/list/grep workloads do
+    // not queue behind an 8-connection wall on 12-16+ core hosts.
+    const uint32_t upperBound = (tuningProfile() == Profile::Efficient)
+                                    ? 8u
+                                    : std::clamp<uint32_t>(daemonThreadCapacity(hw), 4u, 16u);
+    const uint32_t capped = std::clamp<uint32_t>(derived, 4u, upperBound);
     return std::min(capped, std::max<uint32_t>(1u, configuredMax));
 }
 

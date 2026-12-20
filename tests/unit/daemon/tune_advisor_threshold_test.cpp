@@ -964,26 +964,39 @@ TEST_CASE("Read pool max connections follow centralized capacity model",
         const auto derived = std::max<uint32_t>({4u, TuneAdvisor::workCoordinatorThreads(),
                                                  TuneAdvisor::searchConcurrencyLimit(),
                                                  TuneAdvisor::listInflightLimit()});
-        return std::min<uint32_t>(8u, derived);
+        return std::clamp<uint32_t>(derived, 4u, 8u);
     }();
     const auto balancedExpected = [&]() {
         ProfileGuard guard(TuneAdvisor::Profile::Balanced);
         const auto derived = std::max<uint32_t>({4u, TuneAdvisor::workCoordinatorThreads(),
                                                  TuneAdvisor::searchConcurrencyLimit(),
                                                  TuneAdvisor::listInflightLimit()});
-        return std::min<uint32_t>(8u, derived);
+        const auto upper = std::clamp<uint32_t>(TuneAdvisor::daemonThreadCapacity(16), 4u, 16u);
+        return std::clamp<uint32_t>(derived, 4u, upper);
     }();
     const auto aggressiveExpected = [&]() {
         ProfileGuard guard(TuneAdvisor::Profile::Aggressive);
         const auto derived = std::max<uint32_t>({4u, TuneAdvisor::workCoordinatorThreads(),
                                                  TuneAdvisor::searchConcurrencyLimit(),
                                                  TuneAdvisor::listInflightLimit()});
-        return std::min<uint32_t>(8u, derived);
+        const auto upper = std::clamp<uint32_t>(TuneAdvisor::daemonThreadCapacity(16), 4u, 16u);
+        return std::clamp<uint32_t>(derived, 4u, upper);
     }();
 
     CHECK(efficientCap == efficientExpected);
     CHECK(balancedCap == balancedExpected);
     CHECK(aggressiveCap == aggressiveExpected);
+    CHECK(efficientCap <= 8u);
+    CHECK(balancedCap > 8u);
+    CHECK(balancedCap <= 16u);
+
+    {
+        HardwareGuard smallHw(4);
+        ProfileGuard guard(TuneAdvisor::Profile::Balanced);
+        const auto smallCap = TuneAdvisor::readPoolMaxConnections(32);
+        CHECK(smallCap >= 4u);
+        CHECK(smallCap <= 8u);
+    }
 
     const auto cappedConfiguredMax = [&]() {
         ProfileGuard guard(TuneAdvisor::Profile::Balanced);

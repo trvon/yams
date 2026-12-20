@@ -240,3 +240,67 @@ TEST_CASE("KGRelationSummary batch matches single-file queries and respects bidi
     CHECK_FALSE(batch[2].has_value());
     CHECK_FALSE(batch[3].has_value());
 }
+
+TEST_CASE("KGRelationSummary batch cache invalidates on KG writes and isolates store instances",
+          "[unit][metadata][kg][relations][cache]") {
+    KGRelationSummaryFixture fix;
+
+    KGNode fileNode;
+    fileNode.nodeKey = "path:file:/repo/cached.cpp";
+    fileNode.type = std::string("file");
+    auto fileId = fix.store->upsertNode(fileNode);
+    REQUIRE(fileId.has_value());
+
+    KGNode sym1;
+    sym1.nodeKey = "symbol:c1";
+    sym1.type = std::string("symbol");
+    auto sym1Id = fix.store->upsertNode(sym1);
+    REQUIRE(sym1Id.has_value());
+
+    KGNode sym2;
+    sym2.nodeKey = "symbol:c2";
+    sym2.type = std::string("symbol");
+    auto sym2Id = fix.store->upsertNode(sym2);
+    REQUIRE(sym2Id.has_value());
+
+    KGEdge edge1;
+    edge1.srcNodeId = fileId.value();
+    edge1.dstNodeId = sym1Id.value();
+    edge1.relation = "calls";
+    REQUIRE(fix.store->addEdge(edge1).has_value());
+
+    const std::vector<FileRelationQuery> queries{
+        FileRelationQuery{.path = "/repo/cached.cpp", .hash = std::nullopt},
+    };
+
+    const auto genBefore = fix.store->changeGeneration();
+    auto first = collectFileRelationSummariesBatch(fix.store.get(), queries);
+    auto second = collectFileRelationSummariesBatch(fix.store.get(), queries);
+    REQUIRE(first.size() == 1);
+    REQUIRE(first[0].has_value());
+    CHECK(first[0]->totalEdges == 1);
+    REQUIRE(second.size() == 1);
+    REQUIRE(second[0].has_value());
+    CHECK(second[0]->totalEdges == 1);
+    CHECK(fix.store->changeGeneration() == genBefore);
+
+    // Mutate the KG: changeGeneration() advances and the next query must reflect the new edge.
+    KGEdge edge2;
+    edge2.srcNodeId = fileId.value();
+    edge2.dstNodeId = sym2Id.value();
+    edge2.relation = "includes";
+    REQUIRE(fix.store->addEdge(edge2).has_value());
+    CHECK(fix.store->changeGeneration() > genBefore);
+
+    auto afterWrite = collectFileRelationSummariesBatch(fix.store.get(), queries);
+    REQUIRE(afterWrite.size() == 1);
+    REQUIRE(afterWrite[0].has_value());
+    CHECK(afterWrite[0]->totalEdges == 2);
+
+    // A separate store instance must have a distinct instanceId so caches cannot collide.
+    KGRelationSummaryFixture secondFix;
+    CHECK(secondFix.store->instanceId() != fix.store->instanceId());
+    auto emptyResult = collectFileRelationSummariesBatch(secondFix.store.get(), queries);
+    REQUIRE(emptyResult.size() == 1);
+    CHECK_FALSE(emptyResult[0].has_value());
+}
