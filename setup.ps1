@@ -1045,7 +1045,7 @@ if (-not (Test-Path (Join-Path $buildDir 'meson-private'))) {
     $mesonArgs = @('setup', $buildDir, "--buildtype=$buildTypeLower", "--prefix=$InstallPrefix", "-Ddatabase-backend=$dbBackend")
     if ($enableZyp) { $mesonArgs += '-Dplugin-zyp=true' }
     if ($enableGlint) { $mesonArgs += '-Dplugin-glint=true' }
-    if ($enableOnnx) { $mesonArgs += '-Denable-onnx=enabled' } else { $mesonArgs += @('-Denable-onnx=disabled', '-Dplugin-onnx=false') }
+    if ($enableOnnx) { $mesonArgs += @('-Denable-onnx=enabled', '-Dplugin-onnx=true') } else { $mesonArgs += @('-Denable-onnx=disabled', '-Dplugin-onnx=false') }
     if ($enableMobileBindingsArg) { $mesonArgs += $enableMobileBindingsArg }
     if ($mesonToolchainArg) { $mesonArgs += $mesonToolchainArg }
     if ($mesonToolchainFile) { $mesonArgs += $mesonToolchainFile }
