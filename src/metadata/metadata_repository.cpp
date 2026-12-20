@@ -858,8 +858,30 @@ MetadataRepository::MetadataRepository(ConnectionPool& pool, ConnectionPool* rea
                 }
             }
         }
-        if (auto paths = db.tableExists("document_path_heads"); paths)
+        if (auto paths = db.tableExists("document_path_heads"); paths) {
             hasDocumentPaths_ = paths.value();
+            if (hasDocumentPaths_) {
+                if (auto legacyStmt =
+                        db.prepare("SELECT 1 FROM main.documents d "
+                                   "WHERE NOT EXISTS (SELECT 1 FROM document_path_heads h "
+                                   "WHERE h.file_path = d.file_path) LIMIT 1");
+                    legacyStmt) {
+                    if (auto stepped = legacyStmt.value().step(); stepped) {
+                        hasLegacyPathlessDocs_.store(stepped.value(), std::memory_order_release);
+                    }
+                }
+                if (auto histStmt =
+                        db.prepare("SELECT 1 FROM main.documents d "
+                                   "JOIN document_path_heads h ON h.file_path = d.file_path "
+                                   "WHERE h.deleted = 0 AND h.document_id <> d.id LIMIT 1");
+                    histStmt) {
+                    if (auto stepped = histStmt.value().step(); stepped) {
+                        hasHistoricalPathVersions_.store(stepped.value(),
+                                                         std::memory_order_release);
+                    }
+                }
+            }
+        }
 
         auto ftsResult = db.tableExists("documents_path_fts");
         if (ftsResult) {
@@ -1925,6 +1947,7 @@ MetadataRepository::queryDocuments(const DocumentQueryOptions& requested) {
     auto options = requested;
     options.usePathLocations = requested.usePathLocations && hasDocumentPaths_;
     options.containsUsesFts = requested.containsUsesFts && !options.usePathLocations;
+
     constexpr std::size_t kMaxDocumentIdChunkSize = 300;
     if (options.documentIds.size() > kMaxDocumentIdChunkSize) {
         std::vector<int64_t> uniqueIds = options.documentIds;
@@ -2035,7 +2058,9 @@ MetadataRepository::queryDocuments(const DocumentQueryOptions& requested) {
                            repository::documentPathQueryCte(
                                opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_, 0, false,
                                false, nullptr, pushedDocumentIds.empty() ? nullptr : &cteParams,
-                               pushedDocumentIds));
+                               pushedDocumentIds,
+                               hasLegacyPathlessDocs_.load(std::memory_order_acquire),
+                               hasHistoricalPathVersions_.load(std::memory_order_acquire)));
                 if (!cteParams.empty()) {
                     cteParams.insert(cteParams.end(), std::make_move_iterator(params.begin()),
                                      std::make_move_iterator(params.end()));
@@ -2101,6 +2126,47 @@ Result<int64_t> MetadataRepository::countDocuments(const DocumentQueryOptions& r
                 return entry.count;
             }
             unfilteredCacheSlot = slot;
+        }
+    }
+
+    // Single-flight lock on unfiltered count cache misses so concurrent list calls coalesce into
+    // one SQLite query after an add bumps metadataChangeCounter_.
+    std::unique_lock<std::mutex> countRefreshLock(unfilteredCountRefreshMutex_, std::defer_lock);
+    if (unfilteredCacheSlot.has_value()) {
+        countRefreshLock.lock();
+        cacheChangeSeq = getChangeSequence();
+        {
+            std::lock_guard<std::mutex> lock(unfilteredCountCacheMutex_);
+            const auto& entry = unfilteredCountCache_[*unfilteredCacheSlot];
+            if (entry.valid && entry.changeSequence == cacheChangeSeq) {
+                return entry.count;
+            }
+        }
+        const bool legacyDocs = hasLegacyPathlessDocs_.load(std::memory_order_acquire);
+        const bool historicalVersions = hasHistoricalPathVersions_.load(std::memory_order_acquire);
+        const bool noActiveExpiry =
+            options.includeExpired || !hasExpiresAt_ || getNextExpiryEpoch() == 0;
+        if (options.usePathLocations && !legacyDocs &&
+            (options.currentPathsOnly || !historicalVersions) && noActiveExpiry) {
+            auto fastRes = executeReadQuery<int64_t>([&](Database& db) -> Result<int64_t> {
+                YAMS_TRY_UNWRAP(
+                    stmt,
+                    db.prepareCached("SELECT COUNT(*) FROM document_path_heads WHERE deleted = 0"));
+                YAMS_TRY(stmt->reset());
+                YAMS_TRY(stmt->clearBindings());
+                YAMS_TRY_UNWRAP(hasRow, stmt->step());
+                return hasRow ? stmt->getInt64(0) : int64_t{0};
+            });
+            if (fastRes) {
+                if (metadataChangeCounter_.load(std::memory_order_acquire) == cacheChangeSeq) {
+                    std::lock_guard<std::mutex> lock(unfilteredCountCacheMutex_);
+                    auto& entry = unfilteredCountCache_[*unfilteredCacheSlot];
+                    entry.changeSequence = cacheChangeSeq;
+                    entry.count = fastRes.value();
+                    entry.valid = true;
+                }
+            }
+            return fastRes;
         }
     }
 
@@ -2174,7 +2240,9 @@ Result<int64_t> MetadataRepository::countDocuments(const DocumentQueryOptions& r
                                   opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_, 0,
                                   false, false,
                                   pushedMetadataFilters.empty() ? nullptr : &pushedMetadataFilters,
-                                  hasCteParams ? &cteParams : nullptr, pushedDocumentIds));
+                                  hasCteParams ? &cteParams : nullptr, pushedDocumentIds,
+                                  hasLegacyPathlessDocs_.load(std::memory_order_acquire),
+                                  hasHistoricalPathVersions_.load(std::memory_order_acquire)));
                 if (!cteParams.empty()) {
                     cteParams.insert(cteParams.end(), std::make_move_iterator(params.begin()),
                                      std::make_move_iterator(params.end()));
@@ -2828,7 +2896,9 @@ MetadataRepository::queryDocumentsForListProjection(const DocumentQueryOptions& 
                                    opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_,
                                    topKLimit, opts.orderByIndexedDesc, opts.orderByNameAsc,
                                    pushedMetadataFilters.empty() ? nullptr : &pushedMetadataFilters,
-                                   pushedMetadataFilters.empty() ? nullptr : &cteParams));
+                                   pushedMetadataFilters.empty() ? nullptr : &cteParams, {},
+                                   hasLegacyPathlessDocs_.load(std::memory_order_acquire),
+                                   hasHistoricalPathVersions_.load(std::memory_order_acquire)));
                     if (!cteParams.empty()) {
                         cteParams.insert(cteParams.end(), std::make_move_iterator(params.begin()),
                                          std::make_move_iterator(params.end()));
@@ -2889,9 +2959,25 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
 
     const bool canCacheUnfiltered =
         isUnfilteredGrepCandidateQuery(options) && (!hasExpiresAt_ || getNextExpiryEpoch() == 0);
-    const uint64_t cacheSeqBefore =
+    uint64_t cacheSeqBefore =
         canCacheUnfiltered ? metadataChangeCounter_.load(std::memory_order_seq_cst) : 0;
     if (canCacheUnfiltered) {
+        std::lock_guard<std::mutex> lk(grepCandidatesCache_.mutex);
+        if (grepCandidatesCache_.valid && grepCandidatesCache_.changeSeq == cacheSeqBefore &&
+            grepCandidatesCache_.usePathLocations == options.usePathLocations &&
+            grepCandidatesCache_.currentPathsOnly == options.currentPathsOnly &&
+            grepCandidatesCache_.excludeBinaryMimeTypes == options.excludeBinaryMimeTypes) {
+            YAMS_PLOT("metadata_repo::grep_candidates_results",
+                      static_cast<int64_t>(grepCandidatesCache_.items.size()));
+            return grepCandidatesCache_.items;
+        }
+    }
+    // Single-flight coalescing on unfiltered grep candidate misses to prevent SQLite scan
+    // stampedes when concurrent adds advance metadataChangeCounter_.
+    std::unique_lock<std::mutex> grepRefreshLock(grepCandidatesRefreshMutex_, std::defer_lock);
+    if (canCacheUnfiltered) {
+        grepRefreshLock.lock();
+        cacheSeqBefore = metadataChangeCounter_.load(std::memory_order_seq_cst);
         std::lock_guard<std::mutex> lk(grepCandidatesCache_.mutex);
         if (grepCandidatesCache_.valid && grepCandidatesCache_.changeSeq == cacheSeqBefore &&
             grepCandidatesCache_.usePathLocations == options.usePathLocations &&
@@ -3019,7 +3105,9 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
                                       opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_,
                                       topKLimit, opts.orderByIndexedDesc, opts.orderByNameAsc,
                                       nullptr, pushedDocumentIds.empty() ? nullptr : &cteParams,
-                                      pushedDocumentIds));
+                                      pushedDocumentIds,
+                                      hasLegacyPathlessDocs_.load(std::memory_order_acquire),
+                                      hasHistoricalPathVersions_.load(std::memory_order_acquire)));
                     if (!cteParams.empty()) {
                         cteParams.insert(cteParams.end(), std::make_move_iterator(params.begin()),
                                          std::make_move_iterator(params.end()));

@@ -382,6 +382,7 @@ public:
 
     Result<GrepResponse> grep(const GrepRequest& req) override {
         YAMS_ZONE_SCOPED_N("grep_service::grep");
+        metadata::MetadataOpScope opScope("client_grep");
         ActiveGrepRequestGuard activeGuard(g_activeGrepRequests);
         auto grep_start_time = GrepClock::now();
         YAMS_PLOT("grep::active_requests", activeGuard.active());
@@ -1068,6 +1069,7 @@ public:
             std::uint64_t localContentRetrievalMs = 0;
             const auto workerStart = GrepClock::now();
             std::vector<size_t> docBatchIndices;
+            std::vector<std::string> localFilesWithout;
             docBatchIndices.reserve(kContentBatchSize);
 
             while (true) {
@@ -1538,8 +1540,8 @@ public:
 
                     localLinesScanned += ln_counter;
 
-                    std::lock_guard<std::mutex> lk(outMutex);
                     if (fileResult.matchCount > 0) {
+                        std::lock_guard<std::mutex> lk(outMutex);
                         spdlog::debug("[GrepService] matched '{}' count={}", fileResult.file,
                                       fileResult.matchCount);
                         if (max_total_results <= 0) {
@@ -1559,8 +1561,16 @@ public:
                             stop.store(true, std::memory_order_relaxed);
                         }
                     } else {
-                        filesWithout.insert(doc.filePath);
+                        localFilesWithout.push_back(doc.filePath);
                     }
+                }
+            }
+
+            if (!localFilesWithout.empty()) {
+                std::lock_guard<std::mutex> lk(outMutex);
+                filesWithout.reserve(filesWithout.size() + localFilesWithout.size());
+                for (auto& fp : localFilesWithout) {
+                    filesWithout.insert(std::move(fp));
                 }
             }
 
@@ -1608,12 +1618,17 @@ public:
 
         {
             YAMS_ZONE_SCOPED_N("grep_service::worker_scan");
-            std::vector<std::thread> ths;
-            ths.reserve(workers);
-            for (size_t t = 0; t < workers; ++t)
-                ths.emplace_back(workerFunc);
-            for (auto& th : ths)
-                th.join();
+            if (workers <= 1) {
+                worker();
+            } else {
+                std::vector<std::thread> ths;
+                ths.reserve(workers - 1);
+                for (size_t t = 1; t < workers; ++t)
+                    ths.emplace_back(workerFunc);
+                worker();
+                for (auto& th : ths)
+                    th.join();
+            }
         }
         if (grepCanceled()) {
             return canceledError();

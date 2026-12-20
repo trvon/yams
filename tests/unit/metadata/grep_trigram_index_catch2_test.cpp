@@ -417,3 +417,76 @@ TEST_CASE(
     REQUIRE(uncovered2.has_value());
     CHECK(uncovered2.value().size() == 2);
 }
+
+TEST_CASE("Path CTE fast path stays exact across path-head, legacy, and historical writes",
+          "[metadata][grep][list][path_cte][catch2]") {
+    TrigramFixture f;
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+
+    auto makeDoc = [&](std::string path, std::string hash, std::chrono::sys_seconds ts) {
+        DocumentInfo d;
+        d.filePath = std::move(path);
+        d.fileName = std::filesystem::path(d.filePath).filename().string();
+        d.fileExtension = ".cpp";
+        d.fileSize = 64;
+        d.sha256Hash = std::move(hash);
+        d.mimeType = "text/plain";
+        d.contentExtracted = true;
+        auto derived = computePathDerivedValues(d.filePath);
+        d.pathPrefix = derived.pathPrefix;
+        d.reversePath = derived.reversePath;
+        d.pathHash = derived.pathHash;
+        d.parentHash = derived.parentHash;
+        d.pathDepth = derived.pathDepth;
+        d.createdTime = d.modifiedTime = d.indexedTime = ts;
+        return d;
+    };
+
+    // 1. Insert brand-new unique paths with inline path-head recording (fast path active).
+    std::vector<BatchDocumentInsert> batch;
+    for (int i = 0; i < 3; ++i) {
+        BatchDocumentInsert item;
+        item.info = makeDoc("/repo/fast_" + std::to_string(i) + ".cpp",
+                            "fast_hash_" + std::to_string(i), now + std::chrono::seconds(i));
+        item.recordPathHeadInTransaction = true;
+        item.initializePathSeriesInTransaction = true;
+        batch.push_back(std::move(item));
+    }
+    auto batchRes = f.repo->batchInsertDocumentsWithMetadata(batch);
+    REQUIRE(batchRes.has_value());
+    REQUIRE(batchRes.value().size() == 3);
+
+    DocumentQueryOptions allOpts;
+    allOpts.usePathLocations = true;
+    allOpts.currentPathsOnly = false;
+    allOpts.orderByIndexedDesc = true;
+    allOpts.limit = 10;
+
+    DocumentQueryOptions curOpts = allOpts;
+    curOpts.currentPathsOnly = true;
+
+    CHECK(f.repo->countDocuments(allOpts).value() == 3);
+    CHECK(f.repo->countDocuments(curOpts).value() == 3);
+    CHECK(f.repo->queryDocumentsForListProjection(allOpts).value().size() == 3);
+    CHECK(f.repo->queryDocumentsForGrepCandidates(curOpts).value().size() == 3);
+
+    // 2. Insert a legacy pathless document: legacy branch latch must surface it immediately.
+    auto legacyId = f.repo->insertDocument(
+        makeDoc("/repo/legacy.cpp", "legacy_hash", now + std::chrono::seconds(10)));
+    REQUIRE(legacyId.has_value());
+    CHECK(f.repo->countDocuments(allOpts).value() == 4);
+    CHECK(f.repo->countDocuments(curOpts).value() == 4);
+    CHECK(f.repo->queryDocumentsForListProjection(allOpts).value().size() == 4);
+
+    // 3. Overwrite an existing path with a newer version: currentPathsOnly=true returns 4 while
+    //    currentPathsOnly=false returns 5 (including historical row).
+    auto v2Doc = makeDoc("/repo/fast_0.cpp", "fast_hash_0_v2", now + std::chrono::seconds(20));
+    auto v2Id = f.repo->insertDocument(v2Doc);
+    REQUIRE(v2Id.has_value());
+    REQUIRE(f.repo->recordDocumentPath(v2Doc, v2Id.value(), {}).has_value());
+
+    CHECK(f.repo->countDocuments(curOpts).value() == 4);
+    CHECK(f.repo->countDocuments(allOpts).value() == 5);
+    CHECK(f.repo->queryDocumentsForListProjection(curOpts).value().size() == 4);
+    CHECK(f.repo->queryDocumentsForListProjection(allOpts).value().size() == 5);
+}

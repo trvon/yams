@@ -68,7 +68,8 @@ std::string
 documentPathQueryCte(bool currentOnly, bool includeExpired, bool hasExpiresAt, int topKLimit,
                      bool orderByIndexedDesc, bool orderByNameAsc,
                      const std::vector<std::pair<std::string, std::string>>* metadataFilters,
-                     std::vector<BindParam>* cteParams, std::span<const int64_t> documentIds) {
+                     std::vector<BindParam>* cteParams, std::span<const int64_t> documentIds,
+                     bool includeLegacyPathless, bool includeHistoricalVersions) {
     // The leading columns intentionally shadow the content row's canonical path
     // columns. Consumers select explicit column names, never SELECT *.
     const bool filterExpired = hasExpiresAt && !includeExpired;
@@ -129,47 +130,49 @@ documentPathQueryCte(bool currentOnly, bool includeExpired, bool hasExpiresAt, i
         appendDocIdFilter(branch1, "h.document_id");
     }
 
-    std::string branch2 = R"(
+    std::string sql = "WITH documents AS (" + wrapBranch(std::move(branch1), headOrder);
+
+    if (includeLegacyPathless) {
+        std::string branch2 = R"(
             SELECT d.file_path, d.file_name, d.file_extension, d.modified_time,
                    d.indexed_time, d.path_prefix, d.reverse_path, d.path_hash,
                    d.parent_hash, d.path_depth, NULL, 1, d.*
             FROM main.documents d
             WHERE NOT EXISTS (SELECT 1 FROM document_path_heads h WHERE h.file_path = d.file_path)
     )";
-    if (filterExpired) {
-        branch2 +=
-            " AND (d.expires_at IS NULL OR d.expires_at > CAST(strftime('%s', 'now') AS INTEGER))";
-    }
-    if (pushMeta) {
-        for (const auto& [key, value] : *metadataFilters) {
-            appendTableMetadataFilter(branch2, *cteParams, "d.id", key, value);
+        if (filterExpired) {
+            branch2 += " AND (d.expires_at IS NULL OR d.expires_at > CAST(strftime('%s', 'now') AS "
+                       "INTEGER))";
         }
-    }
-    if (pushDocIds) {
-        appendDocIdFilter(branch2, "d.id");
-    }
-    if (currentOnly) {
-        branch2 += R"(
+        if (pushMeta) {
+            for (const auto& [key, value] : *metadataFilters) {
+                appendTableMetadataFilter(branch2, *cteParams, "d.id", key, value);
+            }
+        }
+        if (pushDocIds) {
+            appendDocIdFilter(branch2, "d.id");
+        }
+        if (currentOnly) {
+            branch2 += R"(
             AND d.id = (SELECT candidate.id FROM main.documents candidate
                         WHERE candidate.path_hash = d.path_hash AND candidate.file_path = d.file_path
         )";
-        if (filterExpired) {
-            branch2 += " AND (candidate.expires_at IS NULL OR candidate.expires_at > "
-                       "CAST(strftime('%s', 'now') AS INTEGER))";
-        }
-        branch2 += R"(
+            if (filterExpired) {
+                branch2 += " AND (candidate.expires_at IS NULL OR candidate.expires_at > "
+                           "CAST(strftime('%s', 'now') AS INTEGER))";
+            }
+            branch2 += R"(
                         ORDER BY COALESCE((SELECT value FROM metadata WHERE document_id = candidate.id
                                            AND key = 'is_latest'), '0') IN ('1', 'true') DESC,
                                  COALESCE((SELECT CAST(value AS INTEGER) FROM metadata
                                            WHERE document_id = candidate.id AND key = 'version'), 0) DESC,
                                  candidate.indexed_time DESC, candidate.id DESC LIMIT 1)
         )";
+        }
+        sql += " UNION ALL " + wrapBranch(std::move(branch2), docOrder);
     }
 
-    std::string sql = "WITH documents AS (" + wrapBranch(std::move(branch1), headOrder) +
-                      " UNION ALL " + wrapBranch(std::move(branch2), docOrder);
-
-    if (!currentOnly) {
+    if (!currentOnly && includeHistoricalVersions) {
         // Preserve the legacy list/history view for canonical historical rows.
         // Retired paths stay retired; immutable snapshot graph history is kept.
         std::string branch3 = R"(
@@ -517,8 +520,10 @@ MetadataRepository::recordDocumentPathsBatch(std::span<const DocumentPathRecordI
             return Result<void>{};
         });
     });
-    if (result)
+    if (result) {
+        hasHistoricalPathVersions_.store(true, std::memory_order_release);
         bumpChangeSequence(1);
+    }
     return result;
 }
 
@@ -587,8 +592,10 @@ Result<void> MetadataRepository::retireDocumentPath(const std::string& path) {
             return statement->execute();
         });
     });
-    if (result)
+    if (result) {
+        hasHistoricalPathVersions_.store(true, std::memory_order_release);
         bumpChangeSequence(1);
+    }
     return result;
 }
 
@@ -835,8 +842,10 @@ Result<void> MetadataRepository::applyDocumentPathMetadata(
                                                                       hasExpiresAt_);
         });
     });
-    if (result)
+    if (result) {
+        hasHistoricalPathVersions_.store(true, std::memory_order_release);
         bumpChangeSequence(1);
+    }
     return result;
 }
 
