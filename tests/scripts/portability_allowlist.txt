@@ -17,7 +17,7 @@ include/yams/daemon/resource/gpu_info.h:370:portability/env-read # reviewed raw 
 include/yams/daemon/resource/gpu_info.h:387:portability/env-read # reviewed raw environment read
 include/yams/daemon/resource/gpu_info.h:441:portability/env-read # reviewed raw environment read
 include/yams/mcp/tool_registry.h:32:portability/env-read # reviewed raw environment read
-include/yams/metadata/connection_pool.h:319:portability/jthread # feature-test guarded std::jthread
+include/yams/metadata/connection_pool.h:330:portability/jthread # feature-test guarded std::jthread
 plugins/glint/gliner_session.cpp:37:portability/env-read # reviewed raw environment read
 plugins/onnx/model_provider.cpp:90:portability/env-read # reviewed raw environment read
 plugins/onnx/model_provider.cpp:101:portability/env-read # reviewed raw environment read
@@ -67,8 +67,8 @@ src/daemon/components/DaemonMetrics.cpp:229:portability/env-read # reviewed raw 
 src/daemon/components/DaemonMetrics.cpp:2195:portability/env-read # reviewed raw environment read
 src/daemon/components/RequestDispatcher.cpp:1374:portability/env-read # reviewed raw environment read
 src/daemon/components/RequestDispatcher.cpp:1377:portability/env-read # reviewed raw environment read
-src/metadata/connection_pool.cpp:1040:portability/jthread # feature-test guarded std::jthread
-src/metadata/database.cpp:486:portability/path-cstr # std::string filename, not filesystem::path
+src/metadata/connection_pool.cpp:924:portability/jthread # feature-test guarded std::jthread
+src/metadata/database.cpp:438:portability/path-cstr # std::string filename, not filesystem::path
 src/metadata/migration.cpp:1606:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:122:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:139:portability/env-read # reviewed raw environment read
@@ -76,12 +76,12 @@ src/metadata/repository/search_ops.cpp:156:portability/env-read # reviewed raw e
 src/metadata/versioning_util.cpp:395:portability/env-read # reviewed raw environment read
 src/storage/reference_counter.cpp:215:portability/env-read # reviewed raw environment read
 src/storage/reference_counter.cpp:272:portability/env-read # reviewed raw environment read
-src/storage/reference_db.cpp:357:portability/path-cstr # std::string filename, not filesystem::path
+src/storage/reference_db.cpp:263:portability/path-cstr # std::string filename, not filesystem::path
 src/storage/s3_signer.cpp:73:portability/env-read # reviewed raw environment read
 src/storage/s3_signer.cpp:150:portability/env-read # reviewed raw environment read
 src/storage/s3_signer.cpp:152:portability/env-read # reviewed raw environment read
 src/storage/s3_signer.cpp:154:portability/env-read # reviewed raw environment read
-src/vector/sqlite_vec_schema_conn.cpp:409:portability/path-cstr # std::string filename, not filesystem::path
+src/vector/sqlite_vec_schema_conn.cpp:351:portability/path-cstr # std::string filename, not filesystem::path
 tests/benchmarks/beir_loader.h:89:portability/env-read # reviewed raw environment read
 tests/benchmarks/bench_utils.h:42:portability/env-read # reviewed raw environment read
 tests/benchmarks/bench_utils.h:56:portability/env-read # reviewed raw environment read

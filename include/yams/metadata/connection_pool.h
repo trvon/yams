@@ -108,10 +108,19 @@ public:
     void markAcquired(std::string_view tag) {
         acquiredAt_ = std::chrono::steady_clock::now();
         holderTag_.assign(tag.data(), tag.size());
+        hasCallerLocation_ = false;
+    }
+
+    void markAcquired(std::string_view explicitTag, std::source_location callerLocation) {
+        acquiredAt_ = std::chrono::steady_clock::now();
+        holderTag_.assign(explicitTag.data(), explicitTag.size());
+        holderLocation_ = callerLocation;
+        hasCallerLocation_ = explicitTag.empty();
     }
 
     [[nodiscard]] std::chrono::steady_clock::time_point acquiredAt() const { return acquiredAt_; }
-    [[nodiscard]] const std::string& holderTag() const { return holderTag_; }
+    [[nodiscard]] const std::string& holderTag() const;
+    [[nodiscard]] std::string formatHolderTag() const;
 
 private:
     friend class ConnectionPool; // Allow ConnectionPool to access private members
@@ -121,7 +130,9 @@ private:
     std::chrono::steady_clock::time_point lastAccessed_;
     std::chrono::steady_clock::time_point createdAt_{std::chrono::steady_clock::now()};
     std::chrono::steady_clock::time_point acquiredAt_{std::chrono::steady_clock::now()};
-    std::string holderTag_;
+    mutable std::string holderTag_;
+    std::source_location holderLocation_{};
+    bool hasCallerLocation_{false};
     std::atomic<bool> returned_{false};
     uint64_t generation_ = 0; // PBI-079: Track which refresh generation this connection is from
 };
@@ -331,6 +342,15 @@ private:
      */
     Result<std::unique_ptr<Database>>
     createConnectionOutsideLock(std::unique_lock<std::mutex>& lock);
+
+    // Unified creation + shutdown/interrupt/stale-generation disposal helper shared by
+    // acquire() and healthCheck(). Returns nullptr DB (with success) when stale-gen retry needed.
+    struct FreshConnectionResult {
+        std::unique_ptr<Database> db;
+        std::uint64_t generation{0};
+    };
+    Result<FreshConnectionResult>
+    tryCreateFreshConnectionLocked(std::unique_lock<std::mutex>& lock);
 
     /**
      * @brief Configure a new connection

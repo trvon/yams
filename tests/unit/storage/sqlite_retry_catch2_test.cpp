@@ -79,3 +79,34 @@ TEST_CASE("SQLite retry policy tunes document update metadata bursts", "[storage
     CHECK((downloadMetadataPolicy.baseDelayMs == 5));
     CHECK((downloadMetadataPolicy.maxDelayMs == 10));
 }
+
+TEST_CASE("SQLite unified runtime helpers execute, step, and count statements",
+          "[storage][sqlite][retry]") {
+    using namespace yams::storage::sqlite_retry;
+
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    REQUIRE(db != nullptr);
+
+    const auto policy = BusyRetryPolicy{2, std::chrono::milliseconds{1}};
+    auto createRes =
+        retrySqliteExec(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)", policy);
+    CHECK(createRes.rc == SQLITE_OK);
+    CHECK_FALSE(createRes.exhausted);
+
+    auto txRes = retrySqliteExec(db, beginTransactionSql(), policy);
+    CHECK(txRes.rc == SQLITE_OK);
+
+    sqlite3_stmt* stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(db, "INSERT INTO t (id, val) VALUES (1, 'ok')", -1, &stmt,
+                               nullptr) == SQLITE_OK);
+    CHECK(countLiveStatements(db) == 1);
+    auto stepRes = retrySqliteStep(stmt, policy);
+    CHECK(stepRes.rc == SQLITE_DONE);
+    CHECK_FALSE(stepRes.exhausted);
+    sqlite3_finalize(stmt);
+    CHECK(countLiveStatements(db) == 0);
+
+    CHECK(retrySqliteExec(db, "COMMIT", policy).rc == SQLITE_OK);
+    CHECK(sqlite3_close(db) == SQLITE_OK);
+}

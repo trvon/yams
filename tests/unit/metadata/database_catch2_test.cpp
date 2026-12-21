@@ -799,3 +799,17 @@ TEST_CASE("Database: configureProcessDefaults is idempotent and preserves normal
     REQUIRE(step.value());
     CHECK(stmt.value().getString(0) == "ok");
 }
+
+TEST_CASE("Database: CachedStatement destroyed after close does not repopulate statementCache",
+          "[unit][metadata][database][cache]") {
+    Database db;
+    REQUIRE(db.open(":memory:", ConnectionMode::Memory).has_value());
+    REQUIRE(db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)").has_value());
+    {
+        auto cached = db.prepareCached("SELECT v FROM t");
+        REQUIRE(cached.has_value());
+        db.close();
+        // Destroying `cached` after db.close() must not re-insert into statementCache_.
+    }
+    CHECK(db.getStatementCacheStats().currentSize == 0);
+}
