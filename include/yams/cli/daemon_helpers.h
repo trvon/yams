@@ -69,13 +69,15 @@ public:
         Entry& operator=(const Entry&) = delete;
     };
 
+    struct State;
+
     class Lease {
     public:
         Lease() = default;
-        Lease(DaemonClientPool* pool, std::shared_ptr<struct Entry> entry,
+        Lease(std::shared_ptr<State> state, std::shared_ptr<Entry> entry,
               yams::daemon::DaemonClient* client, std::chrono::milliseconds waited,
               size_t client_id)
-            : pool_(pool), entry_(std::move(entry)), client_(client), waited_(waited),
+            : state_(std::move(state)), entry_(std::move(entry)), client_(client), waited_(waited),
               client_id_cached_(client_id) {}
 
         ~Lease() { release(); }
@@ -83,7 +85,7 @@ public:
         Lease(const Lease&) = delete;
         Lease& operator=(const Lease&) = delete;
 
-        Lease(Lease&& other) noexcept : pool_(nullptr), client_(nullptr), waited_(0) {
+        Lease(Lease&& other) noexcept : client_(nullptr), waited_(0) {
             move_from(std::move(other));
         }
         Lease& operator=(Lease&& other) noexcept {
@@ -109,19 +111,18 @@ public:
         void release();
 
         void move_from(Lease&& other) noexcept {
-            pool_ = other.pool_;
+            state_ = std::move(other.state_);
             entry_ = std::move(other.entry_);
             client_ = other.client_;
             waited_ = other.waited_;
             client_id_cached_ = other.client_id_cached_;
-            other.pool_ = nullptr;
             other.client_ = nullptr;
             other.waited_ = std::chrono::milliseconds{0};
             other.client_id_cached_ = static_cast<size_t>(-1);
         }
 
-        DaemonClientPool* pool_ = nullptr;
-        std::shared_ptr<struct Entry> entry_;
+        std::shared_ptr<State> state_;
+        std::shared_ptr<Entry> entry_;
         yams::daemon::DaemonClient* client_ = nullptr;
         std::chrono::milliseconds waited_{0};
         size_t client_id_cached_ = static_cast<size_t>(-1);
@@ -145,7 +146,7 @@ public:
 
     Stats stats() const;
 
-    const Config& config() const { return cfg_; }
+    const Config& config() const;
 
 private:
     static constexpr size_t npos = static_cast<size_t>(-1);
@@ -154,55 +155,21 @@ private:
     size_t create_entry_unlocked();
     Result<Lease> make_lease_unlocked(std::unique_lock<std::mutex>& lk, size_t idx,
                                       std::chrono::milliseconds waited);
-    void pruning_loop();
+    static void pruning_loop(std::shared_ptr<State> state);
 
-    Config cfg_;
-    mutable std::mutex mtx_;
-    std::condition_variable cv_;
-    std::vector<std::shared_ptr<Entry>> entries_;
-    std::atomic<size_t> next_id_;
+    std::shared_ptr<State> state_;
     std::thread pruning_thread_;
-    bool stop_;
-
-    size_t total_acquires_ = 0;
-    size_t total_releases_ = 0;
-    size_t acquire_timeouts_ = 0;
-    size_t connect_failures_ = 0;
 
     friend class Lease;
 };
 
 // ============================================================================
-// Streaming heuristics & PooledRequestManager
+// Streaming heuristics
 // ============================================================================
 
 bool should_stream(const yams::daemon::SearchRequest& r);
 bool should_stream(const yams::daemon::ListRequest& r);
 bool should_stream(const yams::daemon::GrepRequest& r);
-
-template <typename TRequest, typename TResponse = yams::daemon::ResponseOfT<TRequest>>
-class PooledRequestManager {
-public:
-    using RenderFunc = std::function<Result<void>(const TResponse&)>;
-
-    explicit PooledRequestManager(DaemonClientPool::Config pool_cfg = DaemonClientPool::Config{})
-        : pool_(std::make_unique<DaemonClientPool>(std::move(pool_cfg))) {}
-
-    DaemonClientPool& pool() { return *pool_; }
-    const DaemonClientPool& pool() const { return *pool_; }
-
-    struct RecoveryStats {
-        size_t daemon_failures = 0;
-        size_t fallbacks_succeeded = 0;
-        size_t fallbacks_failed = 0;
-    };
-
-private:
-    std::unique_ptr<DaemonClientPool> pool_;
-    std::atomic<size_t> daemon_failures_{0};
-    std::atomic<size_t> fallbacks_succeeded_{0};
-    std::atomic<size_t> fallbacks_failed_{0};
-};
 
 bool operator==(const yams::daemon::ClientConfig& lhs, const yams::daemon::ClientConfig& rhs);
 bool operator!=(const yams::daemon::ClientConfig& lhs, const yams::daemon::ClientConfig& rhs);
@@ -349,6 +316,20 @@ inline Result<T> run_result(boost::asio::awaitable<Result<T>> aw,
                            std::chrono::duration_cast<std::chrono::microseconds>(
                                std::chrono::steady_clock::now() - start));
     return result;
+}
+
+// Typed CLI RPC dispatch: acquires a pooled client under `policy` and runs `client.call(req)`.
+template <typename TRequest, typename TResponse = yams::daemon::ResponseOfT<TRequest>>
+inline Result<TResponse>
+call_cli_daemon_rpc(const yams::daemon::ClientConfig& requestedCfg, const TRequest& req,
+                    std::chrono::milliseconds timeout = std::chrono::milliseconds{0},
+                    CliDaemonAccessPolicy policy = CliDaemonAccessPolicy::AllowInProcessFallback) {
+    auto leaseRes = acquire_cli_daemon_client_shared_with_fallback(requestedCfg, policy);
+    if (!leaseRes) {
+        return leaseRes.error();
+    }
+    const auto effectiveTimeout = timeout.count() > 0 ? timeout : requestedCfg.requestTimeout;
+    return run_result<TResponse>((*leaseRes.value())->call(req), effectiveTimeout);
 }
 
 } // namespace yams::cli

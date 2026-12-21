@@ -284,24 +284,122 @@ namespace {
     yams::cli::failCommand(err, "Failed to acquire daemon client");
 }
 
+yams::daemon::ClientConfig buildPluginClientConfig(YamsCLI* cli, std::chrono::milliseconds timeout,
+                                                   bool enableChunked = true,
+                                                   bool autoStart = true) {
+    yams::daemon::ClientConfig cfg;
+    if (cli && cli->hasExplicitDataDir()) {
+        cfg.dataDir = cli->getDataPath();
+    }
+    cfg.enableChunkedResponses = enableChunked;
+    cfg.autoStart = autoStart;
+    cfg.requestTimeout = timeout;
+    return cfg;
+}
+
+std::shared_ptr<DaemonClientPool::Lease>
+acquirePluginClientOrFail(YamsCLI* cli, std::chrono::milliseconds timeout, const char* actionLabel,
+                          bool enableChunked = true, bool autoStart = true) {
+    auto cfg = buildPluginClientConfig(cli, timeout, enableChunked, autoStart);
+    auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
+        cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
+    if (!leaseRes) {
+        failDaemonAcquire(actionLabel, leaseRes.error());
+    }
+    return std::move(leaseRes.value());
+}
+
+template <typename TRequest, typename TResponse = yams::daemon::ResponseOfT<TRequest>>
+TResponse callPluginRpcWithStatusHint(yams::daemon::DaemonClient& client, const TRequest& req,
+                                      std::chrono::milliseconds timeout, const char* actionLabel) {
+    auto res = yams::cli::run_result<TResponse>(client.call(req), timeout);
+    if (!res) {
+        auto statusFetcher = [&]() -> plugin::StatusResult {
+            return yams::cli::run_result<yams::daemon::StatusResponse>(
+                client.status(), std::chrono::milliseconds(5000));
+        };
+        plugin::handle_plugin_rpc_error(res.error(), statusFetcher, actionLabel);
+    }
+    return std::move(res.value());
+}
+
+bool resolvePluginStrictMode(const std::map<std::string, std::string>& cfgMap) {
+    bool strictMode = false;
+    if (auto it = cfgMap.find("daemon.plugin_dir_strict"); it != cfgMap.end()) {
+        strictMode = yams::config::parse_bool(it->second, strictMode);
+    }
+    return yams::config::read_env_bool("YAMS_PLUGIN_DIR_STRICT").valueOr(strictMode);
+}
+
+std::vector<std::filesystem::path> resolveDefaultPluginRoots(bool strictMode) {
+    std::vector<std::filesystem::path> defaultRoots;
+    if (!strictMode) {
+#ifdef _WIN32
+        defaultRoots.push_back(yams::config::get_data_dir() / "plugins");
+#else
+        if (auto home = yams::config::getenv_optional("HOME")) {
+            defaultRoots.push_back(std::filesystem::path(*home) / ".local" / "lib" / "yams" /
+                                   "plugins");
+        }
+#ifdef __APPLE__
+        defaultRoots.push_back(std::filesystem::path("/opt/homebrew/lib/yams/plugins"));
+#endif
+        defaultRoots.push_back(std::filesystem::path("/usr/local/lib/yams/plugins"));
+        defaultRoots.push_back(std::filesystem::path("/usr/lib/yams/plugins"));
+#endif
+#ifdef YAMS_INSTALL_PREFIX
+        defaultRoots.push_back(std::filesystem::path(YAMS_INSTALL_PREFIX) / "lib" / "yams" /
+                               "plugins");
+#endif
+    }
+    return plugin::dedupePluginRoots(std::move(defaultRoots));
+}
+
+void parsePluginStatsJson(const yams::daemon::GetStatsResponse& stats,
+                          std::map<std::string, std::vector<std::string>>& ifaceMap,
+                          std::map<std::string, std::string>* typeMap = nullptr) {
+    auto it = stats.additionalStats.find("plugins_json");
+    if (it == stats.additionalStats.end()) {
+        return;
+    }
+    try {
+        nlohmann::json pj = nlohmann::json::parse(it->second, nullptr, false);
+        if (pj.is_discarded()) {
+            return;
+        }
+        for (const auto& rec : pj) {
+            auto pname = rec.value("name", std::string{});
+            if (pname.empty()) {
+                continue;
+            }
+            if (rec.contains("interfaces")) {
+                std::vector<std::string> v;
+                for (const auto& s : rec["interfaces"]) {
+                    if (s.is_string()) {
+                        v.push_back(s.get<std::string>());
+                    }
+                }
+                if (!v.empty()) {
+                    ifaceMap[pname] = std::move(v);
+                }
+            }
+            if (typeMap && rec.contains("type")) {
+                (*typeMap)[pname] = rec["type"].get<std::string>();
+            }
+        }
+    } catch (const std::exception& e) {
+        spdlog::debug("Failed to parse plugin interface stats JSON: {}", e.what());
+    }
+}
+
 } // namespace
 
 void PluginCommand::listPlugins() {
     using namespace yams::daemon;
     try {
-        ClientConfig cfg;
-        if (cli_->hasExplicitDataDir()) {
-            cfg.dataDir = cli_->getDataPath();
-        }
-        cfg.enableChunkedResponses = false;
-        cfg.requestTimeout = std::chrono::milliseconds(5000); // Fast timeout for simple list
-        cfg.autoStart = false;
-        auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
-            cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
-        if (!leaseRes) {
-            failDaemonAcquire("Plugin list", leaseRes.error());
-        }
-        auto leaseHandle = std::move(leaseRes.value());
+        auto leaseHandle = acquirePluginClientOrFail(cli_, std::chrono::milliseconds(5000),
+                                                     "Plugin list", /*enableChunked=*/false,
+                                                     /*autoStart=*/false);
         auto& client = **leaseHandle;
 
         // Simple case: just get status with provider list (fast path)
@@ -343,31 +441,9 @@ void PluginCommand::listPlugins() {
         if (verboseList_) {
             GetStatsRequest greq;
             greq.detailed = true;
-            auto gres = yams::cli::run_result<GetStatsResponse>(client.call(greq),
-                                                                std::chrono::milliseconds(10000));
-            if (gres) {
-                auto it = gres.value().additionalStats.find("plugins_json");
-                if (it != gres.value().additionalStats.end()) {
-                    try {
-                        nlohmann::json pj = nlohmann::json::parse(it->second, nullptr, false);
-                        if (!pj.is_discarded()) {
-                            for (const auto& rec : pj) {
-                                auto name = rec.value("name", std::string{});
-                                if (!name.empty() && rec.contains("interfaces")) {
-                                    std::vector<std::string> v;
-                                    for (const auto& s : rec["interfaces"]) {
-                                        if (s.is_string())
-                                            v.push_back(s.get<std::string>());
-                                    }
-                                    if (!v.empty())
-                                        ifaceMap[name] = std::move(v);
-                                }
-                            }
-                        }
-                    } catch (const std::exception& e) {
-                        spdlog::debug("Failed to parse plugin interface stats JSON: {}", e.what());
-                    }
-                }
+            if (auto gres = yams::cli::run_result<GetStatsResponse>(
+                    client.call(greq), std::chrono::milliseconds(10000))) {
+                parsePluginStatsJson(gres.value(), ifaceMap);
             }
         }
 
@@ -446,18 +522,8 @@ void PluginCommand::listPlugins() {
 void PluginCommand::showPluginInfo(const std::string& name) {
     using namespace yams::daemon;
     try {
-        ClientConfig cfg;
-        if (cli_->hasExplicitDataDir()) {
-            cfg.dataDir = cli_->getDataPath();
-        }
-        cfg.enableChunkedResponses = false;
-        cfg.requestTimeout = std::chrono::milliseconds(10000);
-        auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
-            cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
-        if (!leaseRes) {
-            failDaemonAcquire("Plugin info", leaseRes.error());
-        }
-        auto leaseHandle = std::move(leaseRes.value());
+        auto leaseHandle = acquirePluginClientOrFail(cli_, std::chrono::milliseconds(10000),
+                                                     "Plugin info", /*enableChunked=*/false);
         auto& client = **leaseHandle;
 
         // First try StatusResponse which has typed provider info
@@ -550,19 +616,9 @@ void PluginCommand::showPluginInfo(const std::string& name) {
 void PluginCommand::showPluginHealth(const std::string& name) {
     using namespace yams::daemon;
     try {
-        ClientConfig cfg;
-        if (cli_->hasExplicitDataDir()) {
-            cfg.dataDir = cli_->getDataPath();
-        }
-        cfg.enableChunkedResponses = false;
         // Use shorter timeout for health check - it uses cached daemon metrics
-        cfg.requestTimeout = std::chrono::milliseconds(5000);
-        auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
-            cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
-        if (!leaseRes) {
-            failDaemonAcquire("Plugin health", leaseRes.error());
-        }
-        auto leaseHandle = std::move(leaseRes.value());
+        auto leaseHandle = acquirePluginClientOrFail(cli_, std::chrono::milliseconds(5000),
+                                                     "Plugin health", /*enableChunked=*/false);
         auto& client = **leaseHandle;
 
         // Get StatusResponse which has typed provider info (uses cached metrics - non-blocking)
@@ -592,35 +648,11 @@ void PluginCommand::showPluginHealth(const std::string& name) {
         // Also get stats for extended plugin info (interfaces, type) - uses cached metrics
         GetStatsRequest greq;
         greq.detailed = true;
-        auto gres = yams::cli::run_result<GetStatsResponse>(client.call(greq),
-                                                            std::chrono::milliseconds(5000));
-
-        // Build interface map from plugins_json
         std::map<std::string, std::vector<std::string>> ifaceMap;
         std::map<std::string, std::string> typeMap;
-        if (gres) {
-            auto it = gres.value().additionalStats.find("plugins_json");
-            if (it != gres.value().additionalStats.end()) {
-                nlohmann::json pj = nlohmann::json::parse(it->second, nullptr, false);
-                if (!pj.is_discarded()) {
-                    for (const auto& rec : pj) {
-                        auto pname = rec.value("name", std::string{});
-                        if (!pname.empty()) {
-                            if (rec.contains("interfaces")) {
-                                std::vector<std::string> v;
-                                for (const auto& s : rec["interfaces"]) {
-                                    if (s.is_string())
-                                        v.push_back(s.get<std::string>());
-                                }
-                                if (!v.empty())
-                                    ifaceMap[pname] = std::move(v);
-                            }
-                            if (rec.contains("type"))
-                                typeMap[pname] = rec["type"].get<std::string>();
-                        }
-                    }
-                }
-            }
+        if (auto gres = yams::cli::run_result<GetStatsResponse>(client.call(greq),
+                                                                std::chrono::milliseconds(5000))) {
+            parsePluginStatsJson(gres.value(), ifaceMap, &typeMap);
         }
 
         bool found = false;
@@ -722,23 +754,13 @@ namespace yams::cli {
 void PluginCommand::scanPlugins(const std::string& dir, const std::string& target) {
     using namespace yams::daemon;
     try {
-        ClientConfig cfg;
-        if (cli_->hasExplicitDataDir()) {
-            cfg.dataDir = cli_->getDataPath();
-        }
-        cfg.requestTimeout = std::chrono::milliseconds(15000);
-        auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
-            cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
-        if (!leaseRes) {
-            failDaemonAcquire("Plugin scan", leaseRes.error());
-        }
-        auto leaseHandle = std::move(leaseRes.value());
-        auto& client = **leaseHandle;
+        auto leaseHandle =
+            acquirePluginClientOrFail(cli_, std::chrono::milliseconds(15000), "Plugin scan");
         PluginScanRequest req;
         req.dir = dir;
         req.target = target;
-        auto res = yams::cli::run_result<yams::daemon::PluginScanResponse>(
-            client.call(req), std::chrono::milliseconds(15000));
+        auto res = yams::cli::run_result<PluginScanResponse>((*leaseHandle)->call(req),
+                                                             std::chrono::milliseconds(15000));
         if (!res) {
             failCommand(res.error(), "Plugin scan");
         }
@@ -785,25 +807,13 @@ void PluginCommand::scanPlugins(const std::string& dir, const std::string& targe
 Result<void> PluginCommand::autoLoadInstalledPlugin(const std::filesystem::path& pluginPath) {
     using namespace yams::daemon;
 
-    ClientConfig cfg;
-    if (cli_->hasExplicitDataDir()) {
-        cfg.dataDir = cli_->getDataPath();
-    }
-    cfg.requestTimeout = std::chrono::milliseconds(20000);
-    auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
-        cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
-    if (!leaseRes) {
-        return leaseRes.error();
-    }
-
-    auto leaseHandle = std::move(leaseRes.value());
-    auto& client = **leaseHandle;
     PluginLoadRequest req;
     req.pathOrName = pluginPath.string();
     req.dryRun = false;
 
-    auto res = yams::cli::run_result<PluginLoadResponse>(client.call(req),
-                                                         std::chrono::milliseconds(20000));
+    auto res = yams::cli::call_cli_daemon_rpc(
+        buildPluginClientConfig(cli_, std::chrono::milliseconds(20000)), req,
+        std::chrono::milliseconds(20000));
     if (!res) {
         return res.error();
     }
@@ -819,32 +829,14 @@ Result<void> PluginCommand::autoLoadInstalledPlugin(const std::filesystem::path&
 void PluginCommand::loadPlugin(const std::string& arg, const std::string& cfgJson, bool dryRun) {
     using namespace yams::daemon;
     try {
-        ClientConfig cfg;
-        if (cli_->hasExplicitDataDir()) {
-            cfg.dataDir = cli_->getDataPath();
-        }
-        cfg.requestTimeout = std::chrono::milliseconds(20000);
-        auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
-            cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
-        if (!leaseRes) {
-            failDaemonAcquire("Plugin load", leaseRes.error());
-        }
-        auto leaseHandle = std::move(leaseRes.value());
-        auto& client = **leaseHandle;
+        auto leaseHandle =
+            acquirePluginClientOrFail(cli_, std::chrono::milliseconds(20000), "Plugin load");
         PluginLoadRequest req;
         req.pathOrName = arg;
         req.configJson = cfgJson;
         req.dryRun = dryRun;
-        auto res = yams::cli::run_result<PluginLoadResponse>(client.call(req),
-                                                             std::chrono::milliseconds(20000));
-        if (!res) {
-            auto statusFetcher = [&]() -> plugin::StatusResult {
-                return yams::cli::run_result<yams::daemon::StatusResponse>(
-                    client.status(), std::chrono::milliseconds(5000));
-            };
-            plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin load");
-        }
-        const auto& r = res.value();
+        const auto r = callPluginRpcWithStatusHint(**leaseHandle, req,
+                                                   std::chrono::milliseconds(20000), "Plugin load");
         std::cout << (r.loaded ? "Loaded" : "Scanned") << ": " << r.record.name << " v"
                   << r.record.version << " (ABI " << r.record.abiVersion << ")\n";
         if (!r.message.empty())
@@ -859,29 +851,12 @@ void PluginCommand::loadPlugin(const std::string& arg, const std::string& cfgJso
 void PluginCommand::unloadPlugin(const std::string& name) {
     using namespace yams::daemon;
     try {
-        ClientConfig cfg;
-        if (cli_->hasExplicitDataDir()) {
-            cfg.dataDir = cli_->getDataPath();
-        }
-        cfg.requestTimeout = std::chrono::milliseconds(10000);
-        auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
-            cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
-        if (!leaseRes) {
-            failDaemonAcquire("Plugin unload", leaseRes.error());
-        }
-        auto leaseHandle = std::move(leaseRes.value());
-        auto& client = **leaseHandle;
+        auto leaseHandle =
+            acquirePluginClientOrFail(cli_, std::chrono::milliseconds(10000), "Plugin unload");
         PluginUnloadRequest req;
         req.name = name;
-        auto res = yams::cli::run_result<SuccessResponse>(client.call(req),
-                                                          std::chrono::milliseconds(10000));
-        if (!res) {
-            auto statusFetcher = [&]() -> plugin::StatusResult {
-                return yams::cli::run_result<yams::daemon::StatusResponse>(
-                    client.status(), std::chrono::milliseconds(5000));
-            };
-            plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin unload");
-        }
+        (void)callPluginRpcWithStatusHint(**leaseHandle, req, std::chrono::milliseconds(10000),
+                                          "Plugin unload");
         std::cout << "Unloaded: " << name << "\n";
     } catch (const CLI::RuntimeError&) {
         throw;
@@ -893,62 +868,18 @@ void PluginCommand::unloadPlugin(const std::string& name) {
 void PluginCommand::trustList(bool details) {
     using namespace yams::daemon;
     try {
-        ClientConfig cfg;
-        if (cli_->hasExplicitDataDir()) {
-            cfg.dataDir = cli_->getDataPath();
-        }
-        cfg.requestTimeout = std::chrono::milliseconds(15000);
-        auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
-            cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
-        if (!leaseRes) {
-            failDaemonAcquire("Plugin trust list", leaseRes.error());
-        }
-        auto leaseHandle = std::move(leaseRes.value());
-        auto& client = **leaseHandle;
+        auto leaseHandle =
+            acquirePluginClientOrFail(cli_, std::chrono::milliseconds(15000), "Plugin trust list");
         PluginTrustListRequest req;
-        auto res = yams::cli::run_result<PluginTrustListResponse>(client.call(req),
-                                                                  std::chrono::milliseconds(15000));
-        if (!res) {
-            auto statusFetcher = [&]() -> plugin::StatusResult {
-                return yams::cli::run_result<yams::daemon::StatusResponse>(
-                    client.status(), std::chrono::milliseconds(5000));
-            };
-            plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin trust list");
-        }
-        const auto& r = res.value();
+        const auto r = callPluginRpcWithStatusHint(
+            **leaseHandle, req, std::chrono::milliseconds(15000), "Plugin trust list");
         const bool jsonOut = cli_ && cli_->getJsonOutput();
         if (jsonOut) {
             nlohmann::json out = {{"paths", r.paths}};
             if (details) {
-                bool strictMode = false;
-                auto cfgMap = yams::config::parse_simple_toml(yams::config::get_config_path());
-                if (auto it = cfgMap.find("daemon.plugin_dir_strict"); it != cfgMap.end()) {
-                    strictMode = yams::config::parse_bool(it->second, strictMode);
-                }
-                strictMode =
-                    yams::config::read_env_bool("YAMS_PLUGIN_DIR_STRICT").valueOr(strictMode);
-
-                std::vector<std::filesystem::path> defaultRoots;
-                if (!strictMode) {
-#ifdef _WIN32
-                    defaultRoots.push_back(yams::config::get_data_dir() / "plugins");
-#else
-                    if (auto home = yams::config::getenv_optional("HOME")) {
-                        defaultRoots.push_back(std::filesystem::path(*home) / ".local" / "lib" /
-                                               "yams" / "plugins");
-                    }
-#ifdef __APPLE__
-                    defaultRoots.push_back(std::filesystem::path("/opt/homebrew/lib/yams/plugins"));
-#endif
-                    defaultRoots.push_back(std::filesystem::path("/usr/local/lib/yams/plugins"));
-                    defaultRoots.push_back(std::filesystem::path("/usr/lib/yams/plugins"));
-#endif
-#ifdef YAMS_INSTALL_PREFIX
-                    defaultRoots.push_back(std::filesystem::path(YAMS_INSTALL_PREFIX) / "lib" /
-                                           "yams" / "plugins");
-#endif
-                }
-                defaultRoots = plugin::dedupePluginRoots(std::move(defaultRoots));
+                const bool strictMode = resolvePluginStrictMode(
+                    yams::config::parse_simple_toml(yams::config::get_config_path()));
+                const auto defaultRoots = resolveDefaultPluginRoots(strictMode);
                 nlohmann::json rootsJson = nlohmann::json::array();
                 for (const auto& p : defaultRoots) {
                     rootsJson.push_back(p.string());
@@ -971,34 +902,9 @@ void PluginCommand::trustList(bool details) {
             std::cout << "Legacy trust file: "
                       << yams::config::get_legacy_plugin_trust_file().string() << "\n";
 
-            bool strictMode = false;
-            auto cfgMap = yams::config::parse_simple_toml(yams::config::get_config_path());
-            if (auto it = cfgMap.find("daemon.plugin_dir_strict"); it != cfgMap.end()) {
-                strictMode = yams::config::parse_bool(it->second, strictMode);
-            }
-            strictMode = yams::config::read_env_bool("YAMS_PLUGIN_DIR_STRICT").valueOr(strictMode);
-
-            std::vector<std::filesystem::path> defaultRoots;
-            if (!strictMode) {
-#ifdef _WIN32
-                defaultRoots.push_back(yams::config::get_data_dir() / "plugins");
-#else
-                if (auto home = yams::config::getenv_optional("HOME")) {
-                    defaultRoots.push_back(std::filesystem::path(*home) / ".local" / "lib" /
-                                           "yams" / "plugins");
-                }
-#ifdef __APPLE__
-                defaultRoots.push_back(std::filesystem::path("/opt/homebrew/lib/yams/plugins"));
-#endif
-                defaultRoots.push_back(std::filesystem::path("/usr/local/lib/yams/plugins"));
-                defaultRoots.push_back(std::filesystem::path("/usr/lib/yams/plugins"));
-#endif
-#ifdef YAMS_INSTALL_PREFIX
-                defaultRoots.push_back(std::filesystem::path(YAMS_INSTALL_PREFIX) / "lib" / "yams" /
-                                       "plugins");
-#endif
-            }
-            defaultRoots = plugin::dedupePluginRoots(std::move(defaultRoots));
+            const bool strictMode = resolvePluginStrictMode(
+                yams::config::parse_simple_toml(yams::config::get_config_path()));
+            const auto defaultRoots = resolveDefaultPluginRoots(strictMode);
 
             std::cout << "Strict plugin-dir mode: " << (strictMode ? "on" : "off") << "\n";
             std::cout << "Default plugin roots (" << defaultRoots.size() << "):\n";
@@ -1016,29 +922,12 @@ void PluginCommand::trustList(bool details) {
 void PluginCommand::trustAdd(const std::string& path) {
     using namespace yams::daemon;
     try {
-        ClientConfig cfg;
-        if (cli_->hasExplicitDataDir()) {
-            cfg.dataDir = cli_->getDataPath();
-        }
-        cfg.requestTimeout = std::chrono::milliseconds(15000);
-        auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
-            cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
-        if (!leaseRes) {
-            failDaemonAcquire("Plugin trust add", leaseRes.error());
-        }
-        auto leaseHandle = std::move(leaseRes.value());
-        auto& client = **leaseHandle;
+        auto leaseHandle =
+            acquirePluginClientOrFail(cli_, std::chrono::milliseconds(15000), "Plugin trust add");
         PluginTrustAddRequest req;
         req.path = path;
-        auto res = yams::cli::run_result<SuccessResponse>(client.call(req),
-                                                          std::chrono::milliseconds(15000));
-        if (!res) {
-            auto statusFetcher = [&]() -> plugin::StatusResult {
-                return yams::cli::run_result<yams::daemon::StatusResponse>(
-                    client.status(), std::chrono::milliseconds(5000));
-            };
-            plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin trust add");
-        }
+        (void)callPluginRpcWithStatusHint(**leaseHandle, req, std::chrono::milliseconds(15000),
+                                          "Plugin trust add");
         std::cout << "Trusted: " << path
                   << " (scan/load queued in background; run 'yams plugin list' shortly)\n";
     } catch (const CLI::RuntimeError&) {
@@ -1051,29 +940,12 @@ void PluginCommand::trustAdd(const std::string& path) {
 void PluginCommand::trustRemove(const std::string& path) {
     using namespace yams::daemon;
     try {
-        ClientConfig cfg;
-        if (cli_->hasExplicitDataDir()) {
-            cfg.dataDir = cli_->getDataPath();
-        }
-        cfg.requestTimeout = std::chrono::milliseconds(15000);
-        auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
-            cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
-        if (!leaseRes) {
-            failDaemonAcquire("Plugin trust remove", leaseRes.error());
-        }
-        auto leaseHandle = std::move(leaseRes.value());
-        auto& client = **leaseHandle;
+        auto leaseHandle = acquirePluginClientOrFail(cli_, std::chrono::milliseconds(15000),
+                                                     "Plugin trust remove");
         PluginTrustRemoveRequest req;
         req.path = path;
-        auto res = yams::cli::run_result<SuccessResponse>(client.call(req),
-                                                          std::chrono::milliseconds(15000));
-        if (!res) {
-            auto statusFetcher = [&]() -> plugin::StatusResult {
-                return yams::cli::run_result<yams::daemon::StatusResponse>(
-                    client.status(), std::chrono::milliseconds(5000));
-            };
-            plugin::handle_plugin_rpc_error(res.error(), statusFetcher, "Plugin trust remove");
-        }
+        (void)callPluginRpcWithStatusHint(**leaseHandle, req, std::chrono::milliseconds(15000),
+                                          "Plugin trust remove");
         std::cout << "Untrusted: " << path << "\n";
     } catch (const CLI::RuntimeError&) {
         throw;
@@ -1085,32 +957,14 @@ void PluginCommand::trustRemove(const std::string& path) {
 void PluginCommand::trustReset() {
     using namespace yams::daemon;
     try {
-        ClientConfig cfg;
-        if (cli_->hasExplicitDataDir()) {
-            cfg.dataDir = cli_->getDataPath();
-        }
-        cfg.requestTimeout = std::chrono::milliseconds(15000);
-        auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
-            cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
-        if (!leaseRes) {
-            failDaemonAcquire("Plugin trust reset", leaseRes.error());
-        }
-
-        auto leaseHandle = std::move(leaseRes.value());
+        auto leaseHandle =
+            acquirePluginClientOrFail(cli_, std::chrono::milliseconds(15000), "Plugin trust reset");
         auto& client = **leaseHandle;
 
         PluginTrustListRequest listReq;
-        auto listRes = yams::cli::run_result<PluginTrustListResponse>(
-            client.call(listReq), std::chrono::milliseconds(15000));
-        if (!listRes) {
-            auto statusFetcher = [&]() -> plugin::StatusResult {
-                return yams::cli::run_result<yams::daemon::StatusResponse>(
-                    client.status(), std::chrono::milliseconds(5000));
-            };
-            plugin::handle_plugin_rpc_error(listRes.error(), statusFetcher, "Plugin trust reset");
-        }
-
-        const auto& paths = listRes.value().paths;
+        const auto listResp = callPluginRpcWithStatusHint(
+            client, listReq, std::chrono::milliseconds(15000), "Plugin trust reset");
+        const auto& paths = listResp.paths;
         if (paths.empty()) {
             std::cout << "Trust list is already empty.\n";
             return;
@@ -1179,33 +1033,8 @@ void PluginCommand::trustStatus() {
     };
 
     auto cfgMap = yams::config::parse_simple_toml(yams::config::get_config_path());
-    bool strictMode = false;
-    if (auto it = cfgMap.find("daemon.plugin_dir_strict"); it != cfgMap.end()) {
-        strictMode = yams::config::parse_bool(it->second, strictMode);
-    }
-    strictMode = yams::config::read_env_bool("YAMS_PLUGIN_DIR_STRICT").valueOr(strictMode);
-
-    std::vector<std::filesystem::path> defaultRoots;
-    if (!strictMode) {
-#ifdef _WIN32
-        defaultRoots.push_back(yams::config::get_data_dir() / "plugins");
-#else
-        if (auto home = yams::config::getenv_optional("HOME")) {
-            defaultRoots.push_back(std::filesystem::path(*home) / ".local" / "lib" / "yams" /
-                                   "plugins");
-        }
-#ifdef __APPLE__
-        defaultRoots.push_back(std::filesystem::path("/opt/homebrew/lib/yams/plugins"));
-#endif
-        defaultRoots.push_back(std::filesystem::path("/usr/local/lib/yams/plugins"));
-        defaultRoots.push_back(std::filesystem::path("/usr/lib/yams/plugins"));
-#endif
-#ifdef YAMS_INSTALL_PREFIX
-        defaultRoots.push_back(std::filesystem::path(YAMS_INSTALL_PREFIX) / "lib" / "yams" /
-                               "plugins");
-#endif
-    }
-    defaultRoots = plugin::dedupePluginRoots(std::move(defaultRoots));
+    const bool strictMode = resolvePluginStrictMode(cfgMap);
+    const auto defaultRoots = resolveDefaultPluginRoots(strictMode);
 
     std::set<std::string> effectiveRoots;
     for (const auto& p : defaultRoots) {
@@ -1214,22 +1043,11 @@ void PluginCommand::trustStatus() {
 
     std::vector<std::string> trustedPaths;
     try {
-        ClientConfig cfg;
-        if (cli_->hasExplicitDataDir()) {
-            cfg.dataDir = cli_->getDataPath();
-        }
-        cfg.requestTimeout = std::chrono::milliseconds(15000);
-        auto leaseRes = yams::cli::acquire_cli_daemon_client_shared_with_fallback(
-            cfg, yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback);
-        if (leaseRes) {
-            auto leaseHandle = std::move(leaseRes.value());
-            auto& client = **leaseHandle;
-            PluginTrustListRequest req;
-            auto res = yams::cli::run_result<PluginTrustListResponse>(
-                client.call(req), std::chrono::milliseconds(15000));
-            if (res) {
-                trustedPaths = res.value().paths;
-            }
+        PluginTrustListRequest req;
+        if (auto res = yams::cli::call_cli_daemon_rpc(
+                buildPluginClientConfig(cli_, std::chrono::milliseconds(15000)), req,
+                std::chrono::milliseconds(15000))) {
+            trustedPaths = res.value().paths;
         }
     } catch (const std::exception& e) {
         spdlog::debug("Failed to query plugin trust list for status: {}", e.what());
