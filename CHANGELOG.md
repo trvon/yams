@@ -1,6 +1,8 @@
 # Changelog
 
-## [0.26.0](https://github.com/trvon/yams/compare/v0.25.0...v0.26.0) (2026-12-20)
+## [0.26.1](https://github.com/trvon/yams/compare/v0.25.0...v0.26.1) (2026-12-20)
+
+*Supersedes the unpublished `v0.26.0` draft with Linux/Windows release packaging fixes (#904).*
 
 ### Added
 
@@ -27,6 +29,7 @@
 * **daemon,repair,windows:** gated full-corpus repair scans on `ResourceGovernor` with mid-scan yields, offloaded search execution off the IPC request executor, enforced write admission on graph RPCs, protected SQLite WAL/SHM sidecars and shared hashes on prune, made `doctor` dim/vector checks backend-aware for Simeon and ONNX, fixed MSVC right-to-left `std::move` evaluation crashes in `PostIngestQueue` and `AdmissionWaitQueue`, and added Windows `MoveFileExW` sharing-violation retries (#743, #753, #767, #769, #820, #856–#859, #865, #899).
 * **mcp,cli:** fixed `MCPServer` teardown ordering and concurrent local-service snapshot races, hardened restore path containment, honored `dry_run` on `update` and trimmed oversized MCP responses, honored `--json` and stderr consistency across `config`/`plugin`, preserved TOML formatting/types in `config set`, and fixed CLI outcome-path reachability across `daemon`, `search`, `list`, and `grep` (#712, #852–#855, #860, #861, #865, #873).
 * **security,mobile:** capped zstd decompression allocations, fixed HTML entity O(N²) DoS and libmagic/FTS5 NEAR edge cases, validated untrusted JSON types in P2P/sync/topology codecs, and hardened `libyams_mobile` C ABI exception guards and FFI lifetimes (#794–#798, #811, #825, #830, #847).
+* **release,packaging:** raised `bin/yams-mcp-server` Linux ELF install-surface budget to cover protobuf 7.36.2 and local MCP service wiring, and passed `-Dplugin-onnx=true` alongside `-Denable-onnx=enabled` in `setup.ps1` for Windows MSI builds (#904).
 
 ## [0.25.0](https://github.com/trvon/yams/compare/v0.24.0...v0.25.0) (2026-12-04)
 
