@@ -9,7 +9,6 @@
 #include <utility>
 #include <yams/config/config_helpers.h>
 #include <yams/metadata/database.h>
-#include <yams/metadata/db_lock_telemetry.h>
 #include <yams/storage/sqlite_retry.h>
 
 namespace yams::metadata {
@@ -286,9 +285,8 @@ Result<void> Statement::execute() {
     if (outcome.rc == SQLITE_DONE) {
         return {};
     }
-    if (outcome.exhausted) {
-        reportDbLockError();
-    }
+    // Outer retry boundaries (e.g. MetadataRepository::executeQueryOnPool) own
+    // db_lock_telemetry reporting so inner statement failures are not double-counted.
     return formatStepFailure(stmt_, outcome.rc, "execute", /*includeConstraintSql=*/true);
 }
 
@@ -299,9 +297,6 @@ Result<bool> Statement::step() {
     }
     if (outcome.rc == SQLITE_DONE) {
         return false;
-    }
-    if (outcome.exhausted) {
-        reportDbLockError();
     }
     return formatStepFailure(stmt_, outcome.rc, "step", /*includeConstraintSql=*/false);
 }
