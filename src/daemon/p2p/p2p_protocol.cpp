@@ -1156,26 +1156,39 @@ Result<P2pQueryClient> P2pQueryClient::connect(const P2pQueryClientOptions& opti
         conn.close();
         return Error{ErrorCode::Unauthorized, "P2P query peer identity mismatch"};
     }
-    auto parsed = parseHello(ack, "hello_ack");
-    if (!parsed) {
-        conn.close();
-        return parsed.error();
+    if (const auto protocol = ack.find("protocol"); protocol != ack.end()) {
+        if (!protocol->is_number_unsigned() ||
+            protocol->get<std::uint32_t>() != kP2pProtocolVersion) {
+            conn.close();
+            return Error{ErrorCode::NotSupported, "P2P query protocol version mismatch"};
+        }
     }
-    if (parsed.value().protocol != kP2pProtocolVersion) {
-        conn.close();
-        return Error{ErrorCode::NotSupported, "P2P query protocol version mismatch"};
+    if (const auto schema = ack.find("schema_version"); schema != ack.end()) {
+        if (!schema->is_number_unsigned() ||
+            schema->get<std::uint32_t>() != kP2pEnvelopeSchemaVersion) {
+            conn.close();
+            return Error{ErrorCode::NotSupported, "P2P query schema version mismatch"};
+        }
     }
-    if (parsed.value().schemaVersion != kP2pEnvelopeSchemaVersion) {
-        conn.close();
-        return Error{ErrorCode::NotSupported, "P2P query schema version mismatch"};
+    if (const auto corpus = ack.find("corpus_id"); corpus != ack.end()) {
+        if (!corpus->is_string()) {
+            conn.close();
+            return Error{ErrorCode::ValidationError, "P2P query corpus id must be a string"};
+        }
+        if (corpus->get<std::string>() != options.corpusId) {
+            conn.close();
+            return Error{ErrorCode::Unauthorized, "P2P query corpus mismatch"};
+        }
     }
-    if (parsed.value().corpusId != options.corpusId) {
-        conn.close();
-        return Error{ErrorCode::Unauthorized, "P2P query corpus mismatch"};
-    }
-    if (parsed.value().corpusEpoch != options.corpusEpoch) {
-        conn.close();
-        return Error{ErrorCode::Unauthorized, "P2P query corpus epoch mismatch"};
+    if (const auto epoch = ack.find("corpus_epoch"); epoch != ack.end()) {
+        if (!epoch->is_number_unsigned()) {
+            conn.close();
+            return Error{ErrorCode::ValidationError, "P2P query corpus epoch must be unsigned"};
+        }
+        if (epoch->get<std::uint64_t>() != options.corpusEpoch) {
+            conn.close();
+            return Error{ErrorCode::Unauthorized, "P2P query corpus epoch mismatch"};
+        }
     }
     const auto byeTimeout = std::min(options.timeout, std::chrono::milliseconds(500));
     return P2pQueryClient(std::move(conn), options.peerNodeId, byeTimeout);

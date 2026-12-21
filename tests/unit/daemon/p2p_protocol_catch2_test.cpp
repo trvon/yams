@@ -805,7 +805,7 @@ TEST_CASE("computeSpkiPinFromPublicKeyPem matches TlsIdentity::spkiPin and rejec
     CHECK(invalid.error().code == yams::ErrorCode::InvalidData);
 }
 
-TEST_CASE("P2pQueryClient rejects deeply nested query response frames against stack DoS",
+TEST_CASE("P2pQueryClient accepts legacy sparse handshake and rejects nested query response",
           "[daemon][p2p][query][network]") {
     auto serverKey = yams::memory_sync::generateWriterKeyPair();
     auto clientKey = yams::memory_sync::generateWriterKeyPair();
@@ -828,18 +828,9 @@ TEST_CASE("P2pQueryClient rejects deeply nested query response frames against st
                                               .maxConcurrentSessions = 1});
     listener.setHandler([&](P2pConnection conn) {
         (void)conn.readFrame(2s); // hello
+        // Older query peers acknowledged only the fields required to establish query mode.
         const nlohmann::json ack{
-            {"type", "hello_ack"},
-            {"accepted", true},
-            {"mode", "query"},
-            {"protocol", yams::daemon::p2p::kP2pProtocolVersion},
-            {"schema_version", yams::daemon::p2p::kP2pEnvelopeSchemaVersion},
-            {"node_id", "srv-query"},
-            {"corpus_id", "q-corpus"},
-            {"corpus_epoch", 3},
-            {"max_writer_advance", yams::daemon::p2p::kMaxP2pWriterAdvance},
-            {"max_writer_window_bytes", yams::daemon::p2p::kMaxP2pWriterWindowBytes},
-        };
+            {"type", "hello_ack"}, {"accepted", true}, {"mode", "query"}, {"node_id", "srv-query"}};
         const auto ackStr = ack.dump();
         (void)conn.writeFrame(std::span<const std::byte>(
                                   reinterpret_cast<const std::byte*>(ackStr.data()), ackStr.size()),
