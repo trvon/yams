@@ -1909,10 +1909,13 @@ Result<std::vector<VectorRecord>> SqliteVecBackend::Impl::simeonPqSearchUnlocked
         return std::vector<VectorRecord>{};
     }
 
-    const auto rerankFactor = it->second->rerank_factor;
-    const size_t rerankBudget = k > std::numeric_limits<size_t>::max() / rerankFactor
-                                    ? std::numeric_limits<size_t>::max()
-                                    : k * rerankFactor;
+    const std::size_t rerankFactor =
+        std::max<std::size_t>(1, static_cast<std::size_t>(it->second->rerank_factor));
+    const std::size_t requestedK = static_cast<std::size_t>(k);
+    const std::size_t rerankBudget =
+        requestedK > std::numeric_limits<std::size_t>::max() / rerankFactor
+            ? std::numeric_limits<std::size_t>::max()
+            : requestedK * rerankFactor;
     const size_t approxK = resultSelection == detail::SimeonResultSelection::DocumentTopK
                                ? candidateCount
                                : std::min(candidateCount, std::max(k, rerankBudget));
