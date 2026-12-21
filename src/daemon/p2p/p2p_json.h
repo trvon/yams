@@ -101,21 +101,18 @@ template <typename T> T unsignedField(const Json& object, const char* key) {
 }
 
 inline Result<Json> parseJsonFrame(std::span<const std::byte> frame) {
-    try {
-        const std::string_view text(reinterpret_cast<const char*>(frame.data()), frame.size());
-        if (exceedsJsonNestingDepth(text, kMaxP2pJsonNestingDepth)) {
-            return Error{ErrorCode::ValidationError, "p2p JSON exceeds maximum nesting depth"};
-        }
-        auto parsed = Json::parse(text);
-        if (containsNonUnsignedNumber(parsed)) {
-            return Error{ErrorCode::ValidationError,
-                         "p2p JSON numbers must be non-negative integers"};
-        }
-        return parsed;
-    } catch (const std::exception& error) {
-        return Error{ErrorCode::SerializationError,
-                     std::string("invalid p2p JSON: ") + error.what()};
+    const std::string_view text(reinterpret_cast<const char*>(frame.data()), frame.size());
+    if (exceedsJsonNestingDepth(text, kMaxP2pJsonNestingDepth)) {
+        return Error{ErrorCode::ValidationError, "p2p JSON exceeds maximum nesting depth"};
     }
+    auto parsed = Json::parse(text, nullptr, false);
+    if (parsed.is_discarded()) {
+        return Error{ErrorCode::SerializationError, "invalid p2p JSON"};
+    }
+    if (containsNonUnsignedNumber(parsed)) {
+        return Error{ErrorCode::ValidationError, "p2p JSON numbers must be non-negative integers"};
+    }
+    return parsed;
 }
 
 struct JsonFrame {

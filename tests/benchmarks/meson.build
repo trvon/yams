@@ -706,6 +706,25 @@ if catch2_with_main_dep.found()
     build_rpath: ':'.join(_test_rpaths),
     install: false,
   )
+
+  # Direct-P2P handshake, control-frame validation, delta exchange, and query benchmark.
+  p2p_protocol_bench = executable('p2p_protocol_bench',
+    files('p2p_protocol_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('nlohmann_json'),
+      dependency('yams_storage_engine'),
+      dependency('yams_crypto'),
+      dependency('yams_memory_sync'),
+      dependency('yams_p2p'),
+      dependency('yams_core'),
+      dependency('threads'),
+    ],
+    cpp_args: ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_p2p_protocol', p2p_protocol_bench)
 else
   message('Catch2 not found, skipping hnsw_entity_search_bench and multi_client_ingestion_bench')
 endif

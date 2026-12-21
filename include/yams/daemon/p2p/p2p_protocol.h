@@ -169,4 +169,63 @@ Result<PeerHandshakeResult> acceptPeerHandshake(P2pConnection& connection,
                                                 const PeerHandshakeConfig& config,
                                                 IPeerTrustStore& trustStore);
 
+/// Options for establishing a pinned, read-only P2P query session (`mode: "query"`).
+struct P2pQueryClientOptions {
+    std::string host;
+    std::uint16_t port{0};
+    std::string localNodeId;
+    std::string localPrivateKeyPem;
+    std::string peerNodeId;
+    std::string peerPublicKeyPem;
+    std::string corpusId;
+    std::uint64_t corpusEpoch{0};
+    std::chrono::milliseconds timeout{std::chrono::seconds(10)};
+    std::chrono::milliseconds minSessionTimeout{std::chrono::seconds(10)};
+};
+
+struct P2pRemoteSearchRequest {
+    std::string query;
+    std::size_t limit{20};
+    std::vector<std::string> tags;
+    std::string searchType{"hybrid"};
+};
+
+struct P2pRemoteFetchRequest {
+    std::string hash;
+    std::size_t maxBytes{kP2pMaxValuePayloadBytes};
+};
+
+struct P2pRemoteFetchResult {
+    std::string metadataJson;
+    std::vector<std::byte> payload;
+};
+
+/// Shared pinned query-mode client used by mobile and daemon callers. Enforces the same
+/// strict JSON nesting/integer guards, SPKI pinning, handshake checks, and SHA-256 fetch
+/// verification as the daemon query server, and closes cleanly with `bye` on destruction.
+class P2pQueryClient {
+public:
+    static Result<P2pQueryClient> connect(const P2pQueryClientOptions& options);
+
+    P2pQueryClient(P2pQueryClient&&) noexcept = default;
+    P2pQueryClient& operator=(P2pQueryClient&&) noexcept = default;
+    P2pQueryClient(const P2pQueryClient&) = delete;
+    P2pQueryClient& operator=(const P2pQueryClient&) = delete;
+    ~P2pQueryClient();
+
+    Result<std::string> remoteSearchJson(const P2pRemoteSearchRequest& request,
+                                         std::chrono::milliseconds timeout);
+    Result<P2pRemoteFetchResult> remoteFetch(const P2pRemoteFetchRequest& request,
+                                             std::chrono::milliseconds timeout);
+    void close() noexcept;
+
+private:
+    P2pQueryClient(P2pConnection connection, std::string peerNodeId,
+                   std::chrono::milliseconds byeTimeout);
+
+    std::optional<P2pConnection> connection_;
+    std::string peerNodeId_;
+    std::chrono::milliseconds byeTimeout_{std::chrono::milliseconds(500)};
+};
+
 } // namespace yams::daemon::p2p

@@ -2,10 +2,12 @@
 // Copyright 2026 YAMS Contributors
 
 // pi-lens-ignore: fatal error
+#include <yams/crypto/hasher.h>
 #include <yams/daemon/p2p/p2p_protocol.h>
 
 #include "p2p_json.h"
 #include "p2p_session_internal.h"
+#include "p2p_wire_codec.h"
 
 #include <algorithm>
 #include <cctype>
@@ -16,10 +18,16 @@ namespace yams::daemon::p2p {
 namespace {
 
 using detail::ChannelIdentity;
+using detail::decodeCommitments;
+using detail::encodeCommitments;
 using detail::FrameSource;
 using detail::Json;
 using detail::readJson;
+using detail::readQueryJson;
+using detail::stringFieldView;
+using detail::validVersionVectorBounds;
 using detail::writeJson;
+using detail::writeQueryJson;
 
 struct WireHello {
     std::uint32_t protocol{0};
@@ -39,22 +47,19 @@ struct WireState {
     std::set<memory_sync::NodeId> quarantinedWriters{};
 };
 
-struct WireWindowFrontier {
-    std::string writerId;
-    std::uint64_t counter{0};
-    std::string digest{};
-};
-
-struct WireHistoryProof {
+/// Shared wire tuple for both `writer_window` and `history_proof` frames.
+struct WireWriterPoint {
     std::string writerId;
     std::uint64_t counter{0};
     std::string digest{};
 };
 
 struct ValidatedHistoryProof {
-    WireHistoryProof proof;
+    WireWriterPoint proof;
     bool matchesLocalPrefix{false};
 };
+
+enum class HandshakeRole : std::uint8_t { Initiator, Acceptor };
 
 Result<void> validateConfig(const PeerHandshakeConfig& config) {
     if (config.nodeId.empty() || config.nodeId == "default" || config.corpusId.empty() ||
@@ -92,8 +97,10 @@ Result<void> validateConfig(const PeerHandshakeConfig& config) {
     return {};
 }
 
-Json helloJson(const PeerHandshakeConfig& config) {
-    Json json{{"type", "hello"},
+Json encodeHello(const PeerHandshakeConfig& config, std::string_view type = "hello",
+                 std::optional<bool> accepted = std::nullopt, std::string_view reason = {},
+                 std::string_view modeOverride = {}) {
+    Json json{{"type", std::string(type)},
               {"protocol", kP2pProtocolVersion},
               {"schema_version", kP2pEnvelopeSchemaVersion},
               {"node_id", config.nodeId},
@@ -101,15 +108,26 @@ Json helloJson(const PeerHandshakeConfig& config) {
               {"corpus_epoch", config.corpusEpoch},
               {"max_writer_advance", config.maxWriterAdvance},
               {"max_writer_window_bytes", config.maxWriterWindowBytes}};
-    if (!config.mode.empty() && config.mode != "sync") {
-        json["mode"] = config.mode;
+    if (accepted.has_value()) {
+        json["accepted"] = *accepted;
+    }
+    const std::string_view effectiveMode =
+        !modeOverride.empty() ? modeOverride : std::string_view(config.mode);
+    if (!effectiveMode.empty() && effectiveMode != "sync") {
+        json["mode"] = std::string(effectiveMode);
+    }
+    if (!reason.empty()) {
+        json["reason"] = reason;
+        if (accepted.has_value() && !*accepted) {
+            json["error"] = reason;
+        }
     }
     return json;
 }
 
 Result<WireHello> parseHello(const Json& json, std::string_view expectedType) {
     try {
-        if (!json.is_object() || json.value("type", std::string{}) != expectedType) {
+        if (stringFieldView(json, "type") != expectedType) {
             return Error{ErrorCode::ValidationError, "unexpected p2p handshake message type"};
         }
         std::string mode = "sync";
@@ -163,48 +181,17 @@ Result<void> validatePeerHello(const WireHello& peer, const PeerHandshakeConfig&
     return {};
 }
 
-Json acknowledgementJson(const PeerHandshakeConfig& config, bool accepted,
-                         std::string_view reason = {}, std::string_view modeOverride = {}) {
-    Json json{{"type", "hello_ack"},
-              {"accepted", accepted},
-              {"protocol", kP2pProtocolVersion},
-              {"schema_version", kP2pEnvelopeSchemaVersion},
-              {"node_id", config.nodeId},
-              {"corpus_id", config.corpusId},
-              {"corpus_epoch", config.corpusEpoch},
-              {"max_writer_advance", config.maxWriterAdvance},
-              {"max_writer_window_bytes", config.maxWriterWindowBytes}};
-    const std::string_view effectiveMode =
-        !modeOverride.empty() ? modeOverride : std::string_view(config.mode);
-    if (!effectiveMode.empty() && effectiveMode != "sync") {
-        json["mode"] = std::string(effectiveMode);
-    }
-    if (!reason.empty()) {
-        json["reason"] = reason;
-        if (!accepted) {
-            json["error"] = reason;
-        }
-    }
-    return json;
-}
-
 Json stateJson(const PeerHandshakeConfig& config) {
-    Json commitments = Json::array();
-    for (const auto& [writer, commitment] : config.localCommitments) {
-        commitments.push_back({{"writer_id", writer},
-                               {"counter", commitment.counter},
-                               {"digest", commitment.digest}});
-    }
     return {{"type", "state"},
             {"vv", config.localVersion},
             {"seen", config.localVersion.counters()},
-            {"commitments", std::move(commitments)},
+            {"commitments", encodeCommitments(config.localCommitments)},
             {"quarantined_writers", config.localQuarantinedWriters}};
 }
 
 Result<WireState> parseState(const Json& json) {
     try {
-        if (!json.is_object() || json.value("type", std::string{}) != "state") {
+        if (stringFieldView(json, "type") != "state") {
             return Error{ErrorCode::ValidationError, "unexpected p2p state message type"};
         }
         WireState state{.version = json.at("vv").get<memory_sync::VersionVector>(),
@@ -214,36 +201,23 @@ Result<WireState> parseState(const Json& json) {
             return Error{ErrorCode::ValidationError,
                          "p2p state watermark does not match version vector"};
         }
-        if (state.seen.size() > kMaxP2pReplicationWriters ||
-            std::ranges::any_of(state.seen, [](const auto& entry) {
-                return entry.first.empty() || entry.first.size() > kMaxP2pIdentityBytes;
-            })) {
+        if (!validVersionVectorBounds(state.version)) {
             return Error{ErrorCode::ValidationError, "p2p version vector violates writer bounds"};
         }
-        const auto& commitments = json.at("commitments");
         const auto& quarantined = json.at("quarantined_writers");
-        if (!commitments.is_array() || !quarantined.is_array() ||
-            commitments.size() > kMaxP2pReplicationWriters ||
-            quarantined.size() > kMaxP2pReplicationWriters) {
+        if (!quarantined.is_array() || quarantined.size() > kMaxP2pReplicationWriters) {
             return Error{ErrorCode::ValidationError,
                          "p2p replication state violates writer bounds"};
         }
-        for (const auto& entry : commitments) {
-            const auto writer = entry.at("writer_id").get<std::string>();
-            memory_sync::WriterHistoryCommitment commitment{
-                .counter = detail::unsignedField<std::uint64_t>(entry, "counter"),
-                .digest = entry.at("digest").get<std::string>()};
-            if (writer.empty() || writer.size() > kMaxP2pIdentityBytes || commitment.counter == 0 ||
-                commitment.counter != state.version.get(writer) ||
-                !memory_sync::isSha256Digest(commitment.digest) ||
-                !state.commitments.emplace(writer, std::move(commitment)).second) {
-                return Error{ErrorCode::ValidationError, "p2p history commitment is invalid"};
-            }
+        auto commitments = decodeCommitments(json.at("commitments"), &state.version);
+        if (!commitments) {
+            return commitments.error();
         }
+        state.commitments = std::move(commitments.value());
         for (const auto& entry : quarantined) {
-            const auto writer = entry.get<std::string>();
+            auto writer = entry.get<std::string>();
             if (writer.empty() || writer.size() > kMaxP2pIdentityBytes ||
-                !state.quarantinedWriters.insert(writer).second) {
+                !state.quarantinedWriters.insert(std::move(writer)).second) {
                 return Error{ErrorCode::ValidationError, "p2p writer quarantine set is invalid"};
             }
         }
@@ -253,31 +227,33 @@ Result<WireState> parseState(const Json& json) {
     }
 }
 
-Json windowFrontierJson(const WireWindowFrontier& frontier) {
-    return {{"type", "writer_window"},
-            {"writer_id", frontier.writerId},
-            {"counter", frontier.counter},
-            {"digest", frontier.digest}};
+Json writerPointJson(std::string_view type, const WireWriterPoint& point) {
+    return {{"type", std::string(type)},
+            {"writer_id", point.writerId},
+            {"counter", point.counter},
+            {"digest", point.digest}};
 }
 
-Result<WireWindowFrontier> parseWindowFrontier(const Json& json) {
+Result<WireWriterPoint> parseWriterPoint(const Json& json, std::string_view expectedType) {
     try {
-        if (!json.is_object() || json.value("type", std::string{}) != "writer_window") {
-            return Error{ErrorCode::ValidationError, "unexpected p2p writer-window message type"};
+        if (stringFieldView(json, "type") != expectedType) {
+            return Error{ErrorCode::ValidationError, std::string("unexpected p2p ") +
+                                                         std::string(expectedType) +
+                                                         " message type"};
         }
-        WireWindowFrontier frontier{.writerId = json.at("writer_id").get<std::string>(),
-                                    .counter =
-                                        detail::unsignedField<std::uint64_t>(json, "counter"),
-                                    .digest = json.at("digest").get<std::string>()};
-        if (frontier.writerId.empty() || frontier.writerId.size() > kMaxP2pIdentityBytes ||
-            (frontier.counter == 0 ? !frontier.digest.empty()
-                                   : !memory_sync::isSha256Digest(frontier.digest))) {
-            return Error{ErrorCode::ValidationError, "p2p writer-window frontier is invalid"};
+        WireWriterPoint point{.writerId = json.at("writer_id").get<std::string>(),
+                              .counter = detail::unsignedField<std::uint64_t>(json, "counter"),
+                              .digest = json.at("digest").get<std::string>()};
+        if (point.writerId.empty() || point.writerId.size() > kMaxP2pIdentityBytes ||
+            (point.counter == 0 ? !point.digest.empty()
+                                : !memory_sync::isSha256Digest(point.digest))) {
+            return Error{ErrorCode::ValidationError,
+                         std::string("p2p ") + std::string(expectedType) + " is invalid"};
         }
-        return frontier;
+        return point;
     } catch (const std::exception& error) {
         return Error{ErrorCode::ValidationError,
-                     std::string("invalid p2p writer-window frontier: ") + error.what()};
+                     std::string("invalid p2p ") + std::string(expectedType) + ": " + error.what()};
     }
 }
 
@@ -299,9 +275,40 @@ std::uint64_t boundedWriterCounter(std::uint64_t receiverCounter, std::uint64_t 
                                    : receiverCounter + static_cast<std::uint64_t>(maxAdvance);
 }
 
-Result<WireWindowFrontier> makeLocalWindowFrontier(const PeerHandshakeConfig& config,
-                                                   const WireState& peerState,
-                                                   const WireHello& peerHello) {
+Result<memory_sync::WriterHistoryCommitment>
+resolveLocalWriterCommitment(const PeerHandshakeConfig& config, std::uint64_t counter,
+                             std::uint64_t localCounter, std::string_view context) {
+    memory_sync::WriterHistoryCommitment commitment;
+    if (counter == localCounter) {
+        const auto current = config.localCommitments.find(config.nodeId);
+        if (current == config.localCommitments.end()) {
+            return Error{ErrorCode::InvalidState,
+                         std::string("local writer commitment is unavailable for ") +
+                             std::string(context)};
+        }
+        commitment = current->second;
+    } else {
+        if (!config.resolveLocalCommitment) {
+            return Error{ErrorCode::InvalidState,
+                         "historical writer commitment resolver is unavailable"};
+        }
+        auto resolved = config.resolveLocalCommitment(counter);
+        if (!resolved) {
+            return resolved.error();
+        }
+        commitment = std::move(resolved.value());
+    }
+    if (commitment.counter != counter || !memory_sync::isSha256Digest(commitment.digest)) {
+        return Error{ErrorCode::InvalidState,
+                     std::string("local writer commitment is inconsistent for ") +
+                         std::string(context)};
+    }
+    return commitment;
+}
+
+Result<WireWriterPoint> makeLocalWindowFrontier(const PeerHandshakeConfig& config,
+                                                const WireState& peerState,
+                                                const WireHello& peerHello) {
     const auto localCounter = config.localVersion.get(config.nodeId);
     const auto peerCounter = peerState.version.get(config.nodeId);
     if (peerCounter > localCounter) {
@@ -319,8 +326,6 @@ Result<WireWindowFrontier> makeLocalWindowFrontier(const PeerHandshakeConfig& co
     auto counter =
         boundedWriterCounter(peerCounter, localCounter, negotiatedRecords, fullBootstrap);
     if (!fullBootstrap && counter > peerCounter) {
-        // The resolver reads live history, which local writes may have advanced past the
-        // frozen snapshot; bound it by the snapshot window rather than the negotiated cap.
         const auto frozenRecords = static_cast<std::size_t>(counter - peerCounter);
         auto selected = config.resolveLocalWindow(peerCounter, frozenRecords, negotiatedBytes);
         if (!selected) {
@@ -334,35 +339,19 @@ Result<WireWindowFrontier> makeLocalWindowFrontier(const PeerHandshakeConfig& co
         counter = selected.value().counter;
     }
     if (counter == 0) {
-        return WireWindowFrontier{.writerId = config.nodeId};
+        return WireWriterPoint{.writerId = config.nodeId};
     }
-    memory_sync::WriterHistoryCommitment commitment;
-    if (counter == localCounter) {
-        const auto current = config.localCommitments.find(config.nodeId);
-        if (current == config.localCommitments.end()) {
-            return Error{ErrorCode::InvalidState,
-                         "local writer commitment is unavailable for bounded handshake"};
-        }
-        commitment = current->second;
-    } else {
-        if (!config.resolveLocalCommitment) {
-            return Error{ErrorCode::InvalidState,
-                         "historical writer commitment resolver is unavailable"};
-        }
-        auto resolved = config.resolveLocalCommitment(counter);
-        if (!resolved) {
-            return resolved.error();
-        }
-        commitment = std::move(resolved.value());
+    auto commitment =
+        resolveLocalWriterCommitment(config, counter, localCounter, "bounded handshake");
+    if (!commitment) {
+        return commitment.error();
     }
-    if (commitment.counter != counter || !memory_sync::isSha256Digest(commitment.digest)) {
-        return Error{ErrorCode::InvalidState, "bounded local writer commitment is inconsistent"};
-    }
-    return WireWindowFrontier{
-        .writerId = config.nodeId, .counter = counter, .digest = std::move(commitment.digest)};
+    return WireWriterPoint{.writerId = config.nodeId,
+                           .counter = counter,
+                           .digest = std::move(commitment.value().digest)};
 }
 
-WireState replaceWriterFrontier(WireState state, const WireWindowFrontier& frontier) {
+WireState replaceWriterFrontier(WireState state, const WireWriterPoint& frontier) {
     memory_sync::VersionVector version;
     for (const auto& [writer, counter] : state.version.counters()) {
         if (writer != frontier.writerId) {
@@ -383,7 +372,7 @@ WireState replaceWriterFrontier(WireState state, const WireWindowFrontier& front
 
 Result<WireState> validatePeerWindowFrontier(const PeerHandshakeConfig& config,
                                              const WireState& peerState, const WireHello& peerHello,
-                                             const WireWindowFrontier& frontier) {
+                                             const WireWriterPoint& frontier) {
     if (frontier.writerId != peerHello.nodeId) {
         return Error{ErrorCode::Unauthorized, "p2p writer-window identity differs from TLS peer"};
     }
@@ -418,155 +407,31 @@ Result<WireState> validatePeerWindowFrontier(const PeerHandshakeConfig& config,
     return replaceWriterFrontier(peerState, frontier);
 }
 
-Result<PeerTrustDecision> preflightTrust(IPeerTrustStore& trustStore, std::string_view nodeId,
-                                         std::string_view spkiPin, bool allowFirstContact) {
-    auto verified = trustStore.verifyOrPin(nodeId, spkiPin, false);
-    if (verified) {
-        return verified.value();
-    }
-    if (verified.error().code != ErrorCode::Unauthorized) {
-        return verified.error(); // Storage/config failures always fail closed.
-    }
-    const auto pinned = trustStore.pinnedPin(nodeId);
-    if (pinned || !allowFirstContact) {
-        return verified.error(); // Existing mismatch or unknown peer without TOFU.
-    }
-    // Defer first-contact pin commit until state validation succeeds.
-    return PeerTrustDecision{.firstContactPinned = true, .pinnedByOperator = false};
-}
-
-Result<PeerTrustDecision> validatePeerAndPreflightTrust(IPeerTrustStore& trustStore,
-                                                        const ChannelIdentity& identity,
-                                                        const PeerHandshakeConfig& local,
-                                                        const WireHello& peer) {
-    if (auto valid = validatePeerHello(peer, local, identity.peerCertCn); !valid) {
-        return valid.error();
-    }
-    return preflightTrust(trustStore, peer.nodeId, identity.peerSpkiPin, local.allowFirstContact);
-}
-
-Result<PeerTrustDecision> commitTrust(IPeerTrustStore& trustStore, std::string_view nodeId,
-                                      std::string_view spkiPin,
-                                      PeerTrustDecision preflightDecision) {
-    if (!preflightDecision.firstContactPinned) {
-        return preflightDecision;
-    }
-    return trustStore.verifyOrPin(nodeId, spkiPin, true);
-}
-
-Result<PeerHandshakeResult> makeHandshakeResult(const ChannelIdentity& identity,
-                                                WireState localState, WireState peerState,
-                                                const ValidatedHistoryProof& proof,
-                                                PeerTrustDecision trust) {
-    return PeerHandshakeResult{.peerNodeId = identity.peerCertCn,
-                               .peerSpkiPin = identity.peerSpkiPin,
-                               .localVersion = std::move(localState.version),
-                               .peerVersion = std::move(peerState.version),
-                               .peerSeen = std::move(peerState.seen),
-                               .peerCommitments = std::move(peerState.commitments),
-                               .peerQuarantinedWriters = std::move(peerState.quarantinedWriters),
-                               .peerPrefixCounter = proof.proof.counter,
-                               .peerPrefixVerified = true,
-                               .peerPrefixMatches = proof.matchesLocalPrefix,
-                               .firstContactPinned = trust.firstContactPinned,
-                               .pinnedByOperator = trust.pinnedByOperator};
-}
-
-Result<void> validateLocalHandshake(const ChannelIdentity& identity,
-                                    const PeerHandshakeConfig& config) {
-    if (auto valid = validateConfig(config); !valid) {
-        return valid.error();
-    }
-    if (config.nodeId != identity.localNodeId) {
-        return Error{ErrorCode::InvalidState, "p2p local node id does not match TLS identity"};
-    }
-    return {};
-}
-
-Result<WireState> readStateFrame(FrameSource& frames, std::chrono::milliseconds timeout) {
-    auto stateJsonValue = readJson(frames, timeout);
-    if (!stateJsonValue) {
-        return stateJsonValue.error();
-    }
-    return parseState(stateJsonValue.value());
-}
-
-Result<PeerTrustDecision> finalizeTrust(IPeerTrustStore& trustStore,
-                                        const ChannelIdentity& identity,
-                                        std::string_view peerNodeId,
-                                        PeerTrustDecision preflightDecision) {
-    return commitTrust(trustStore, peerNodeId, identity.peerSpkiPin, preflightDecision);
-}
-
-Json historyProofJson(const WireHistoryProof& proof) {
-    return {{"type", "history_proof"},
-            {"writer_id", proof.writerId},
-            {"counter", proof.counter},
-            {"digest", proof.digest}};
-}
-
-Result<WireHistoryProof> parseHistoryProof(const Json& json) {
-    try {
-        if (!json.is_object() || json.value("type", std::string{}) != "history_proof") {
-            return Error{ErrorCode::ValidationError, "unexpected p2p history proof message type"};
-        }
-        WireHistoryProof proof{.writerId = json.at("writer_id").get<std::string>(),
-                               .counter = detail::unsignedField<std::uint64_t>(json, "counter"),
-                               .digest = json.at("digest").get<std::string>()};
-        if (proof.writerId.empty() || proof.writerId.size() > kMaxP2pIdentityBytes ||
-            (proof.counter == 0 ? !proof.digest.empty()
-                                : !memory_sync::isSha256Digest(proof.digest))) {
-            return Error{ErrorCode::ValidationError, "p2p history proof is invalid"};
-        }
-        return proof;
-    } catch (const std::exception& error) {
-        return Error{ErrorCode::ValidationError,
-                     std::string("invalid p2p history proof: ") + error.what()};
-    }
-}
-
-Result<WireHistoryProof> makeLocalHistoryProof(const PeerHandshakeConfig& config,
-                                               const WireState& peerState) {
+Result<WireWriterPoint> makeLocalHistoryProof(const PeerHandshakeConfig& config,
+                                              const WireState& peerState) {
     const auto requestedCounter = peerState.version.get(config.nodeId);
     if (requestedCounter == 0) {
-        return WireHistoryProof{.writerId = config.nodeId};
+        return WireWriterPoint{.writerId = config.nodeId};
     }
     const auto localCounter = config.localVersion.get(config.nodeId);
     if (requestedCounter > localCounter) {
         return Error{ErrorCode::ValidationError,
                      "peer history is ahead of the authenticated local writer"};
     }
-    memory_sync::WriterHistoryCommitment commitment;
-    if (requestedCounter == localCounter) {
-        const auto current = config.localCommitments.find(config.nodeId);
-        if (current == config.localCommitments.end()) {
-            return Error{ErrorCode::InvalidState,
-                         "local writer commitment is unavailable for history proof"};
-        }
-        commitment = current->second;
-    } else {
-        if (!config.resolveLocalCommitment) {
-            return Error{ErrorCode::InvalidState,
-                         "historical writer commitment resolver is unavailable"};
-        }
-        auto resolved = config.resolveLocalCommitment(requestedCounter);
-        if (!resolved) {
-            return resolved.error();
-        }
-        commitment = std::move(resolved.value());
+    auto commitment =
+        resolveLocalWriterCommitment(config, requestedCounter, localCounter, "history proof");
+    if (!commitment) {
+        return commitment.error();
     }
-    if (commitment.counter != requestedCounter || !memory_sync::isSha256Digest(commitment.digest)) {
-        return Error{ErrorCode::InvalidState, "local writer history proof is inconsistent"};
-    }
-    return WireHistoryProof{.writerId = config.nodeId,
-                            .counter = requestedCounter,
-                            .digest = std::move(commitment.digest)};
+    return WireWriterPoint{.writerId = config.nodeId,
+                           .counter = requestedCounter,
+                           .digest = std::move(commitment.value().digest)};
 }
 
 Result<ValidatedHistoryProof> validatePeerHistoryProof(const Json& json,
                                                        const PeerHandshakeConfig& config,
                                                        std::string_view peerNodeId) {
-    auto proof = parseHistoryProof(json);
+    auto proof = parseWriterPoint(json, "history_proof");
     if (!proof) {
         return proof.error();
     }
@@ -587,14 +452,251 @@ Result<ValidatedHistoryProof> validatePeerHistoryProof(const Json& json,
     return ValidatedHistoryProof{.proof = std::move(proof.value()), .matchesLocalPrefix = matches};
 }
 
-Result<ValidatedHistoryProof> readAndValidatePeerHistoryProof(FrameSource& frames,
-                                                              const PeerHandshakeConfig& config,
-                                                              std::string_view peerNodeId) {
-    auto json = readJson(frames, config.timeout);
-    if (!json) {
-        return json.error();
+Result<PeerTrustDecision> preflightTrust(IPeerTrustStore& trustStore, std::string_view nodeId,
+                                         std::string_view spkiPin, bool allowFirstContact) {
+    auto verified = trustStore.verifyOrPin(nodeId, spkiPin, false);
+    if (verified) {
+        return verified.value();
     }
-    return validatePeerHistoryProof(json.value(), config, peerNodeId);
+    if (verified.error().code != ErrorCode::Unauthorized) {
+        return verified.error();
+    }
+    if (trustStore.pinnedPin(nodeId) || !allowFirstContact) {
+        return verified.error();
+    }
+    return PeerTrustDecision{.firstContactPinned = true, .pinnedByOperator = false};
+}
+
+Result<void> validateLocalHandshake(const ChannelIdentity& identity,
+                                    const PeerHandshakeConfig& config) {
+    if (auto valid = validateConfig(config); !valid) {
+        return valid.error();
+    }
+    if (config.nodeId != identity.localNodeId) {
+        return Error{ErrorCode::InvalidState, "p2p local node id does not match TLS identity"};
+    }
+    return {};
+}
+
+template <HandshakeRole Role, typename SendFn, typename RecvFn>
+Result<void> exchangeRound(SendFn&& sendFn, RecvFn&& recvFn) {
+    if constexpr (Role == HandshakeRole::Initiator) {
+        if (auto s = sendFn(); !s) {
+            return s.error();
+        }
+        return recvFn();
+    } else {
+        if (auto r = recvFn(); !r) {
+            return r.error();
+        }
+        return sendFn();
+    }
+}
+
+/// Role-parameterized 4-round sync handshake (modeled in formal/tla/P2pSessionProtocol.tla):
+///   1. hello / hello_ack + deferred TOFU preflight
+///   2. state exchange
+///   3. bounded writer_window exchange
+///   4. history_proof exchange + deferred TOFU commit ONLY after prefix matches
+template <HandshakeRole Role>
+Result<PeerHandshakeResult> runSyncHandshake(FrameSource& frames, const ChannelIdentity& identity,
+                                             const PeerHandshakeConfig& config,
+                                             IPeerTrustStore& trustStore,
+                                             const Json* inboundHelloJson) {
+    const auto fail = [&](Error error) -> Result<PeerHandshakeResult> {
+        frames.close();
+        return error;
+    };
+    const auto reject = [&](Error error) -> Result<PeerHandshakeResult> {
+        if constexpr (Role == HandshakeRole::Acceptor) {
+            (void)writeJson(frames, encodeHello(config, "hello_ack", false, error.message),
+                            config.timeout);
+        }
+        return fail(std::move(error));
+    };
+    if (auto valid = validateLocalHandshake(identity, config); !valid) {
+        return fail(valid.error());
+    }
+
+    // Round 1: hello / hello_ack + trust preflight.
+    WireHello peerHello;
+    if constexpr (Role == HandshakeRole::Initiator) {
+        if (auto written = writeJson(frames, encodeHello(config), config.timeout); !written) {
+            return fail(written.error());
+        }
+        auto ackRes = readJson(frames, config.timeout);
+        if (!ackRes) {
+            return fail(ackRes.error());
+        }
+        const auto& ack = ackRes.value();
+        if (stringFieldView(ack, "type") != "hello_ack") {
+            return fail(Error{ErrorCode::ValidationError, "unexpected p2p hello acknowledgement"});
+        }
+        const auto acceptedIt = ack.find("accepted");
+        if (acceptedIt == ack.end() || !acceptedIt->is_boolean()) {
+            return fail(Error{ErrorCode::ValidationError, "invalid p2p hello acknowledgement"});
+        }
+        if (!acceptedIt->get<bool>()) {
+            const auto reason = stringFieldView(ack, "reason").value_or("p2p handshake rejected");
+            return fail(Error{ErrorCode::Unauthorized, std::string(reason)});
+        }
+        auto parsed = parseHello(ack, "hello_ack");
+        if (!parsed) {
+            return fail(parsed.error());
+        }
+        peerHello = std::move(parsed.value());
+    } else {
+        auto parsed = parseHello(*inboundHelloJson, "hello");
+        if (!parsed) {
+            return reject(parsed.error());
+        }
+        if (parsed.value().mode != "sync") {
+            return reject(Error{ErrorCode::ValidationError, "unexpected p2p hello mode for sync"});
+        }
+        peerHello = std::move(parsed.value());
+    }
+
+    if (auto validPeer = validatePeerHello(peerHello, config, identity.peerCertCn); !validPeer) {
+        return reject(validPeer.error());
+    }
+    auto pendingTrust = preflightTrust(trustStore, peerHello.nodeId, identity.peerSpkiPin,
+                                       config.allowFirstContact);
+    if (!pendingTrust) {
+        return reject(pendingTrust.error());
+    }
+    if constexpr (Role == HandshakeRole::Acceptor) {
+        if (auto written =
+                writeJson(frames, encodeHello(config, "hello_ack", true), config.timeout);
+            !written) {
+            return fail(written.error());
+        }
+    }
+
+    // Round 2: replication state exchange.
+    WireState peerState;
+    auto stateRound = exchangeRound<Role>(
+        [&]() -> Result<void> { return writeJson(frames, stateJson(config), config.timeout); },
+        [&]() -> Result<void> {
+            auto json = readJson(frames, config.timeout);
+            if (!json) {
+                return json.error();
+            }
+            auto parsed = parseState(json.value());
+            if (!parsed) {
+                return parsed.error();
+            }
+            peerState = std::move(parsed.value());
+            return {};
+        });
+    if (!stateRound) {
+        return fail(stateRound.error());
+    }
+
+    // Round 3: bounded writer_window frontier exchange.
+    WireWriterPoint localWindow;
+    WireState boundedPeer;
+    auto windowRound = exchangeRound<Role>(
+        [&]() -> Result<void> {
+            auto lw = makeLocalWindowFrontier(config, peerState, peerHello);
+            if (!lw) {
+                return lw.error();
+            }
+            localWindow = std::move(lw.value());
+            return writeJson(frames, writerPointJson("writer_window", localWindow), config.timeout);
+        },
+        [&]() -> Result<void> {
+            auto json = readJson(frames, config.timeout);
+            if (!json) {
+                return json.error();
+            }
+            auto pw = parseWriterPoint(json.value(), "writer_window");
+            if (!pw) {
+                return pw.error();
+            }
+            auto bp = validatePeerWindowFrontier(config, peerState, peerHello, pw.value());
+            if (!bp) {
+                return bp.error();
+            }
+            boundedPeer = std::move(bp.value());
+            return {};
+        });
+    if (!windowRound) {
+        return fail(windowRound.error());
+    }
+
+    WireState localState{.version = config.localVersion,
+                         .seen = config.localVersion.counters(),
+                         .commitments = config.localCommitments,
+                         .quarantinedWriters = config.localQuarantinedWriters};
+    auto boundedLocal = replaceWriterFrontier(std::move(localState), localWindow);
+
+    // Round 4: history_proof exchange. First-contact peers failing prefix verification are
+    // rejected BEFORE TOFU trust is committed.
+    ValidatedHistoryProof peerProof;
+    auto proofRound = exchangeRound<Role>(
+        [&]() -> Result<void> {
+            auto lp = makeLocalHistoryProof(config, peerState);
+            if (!lp) {
+                return lp.error();
+            }
+            return writeJson(frames, writerPointJson("history_proof", lp.value()), config.timeout);
+        },
+        [&]() -> Result<void> {
+            auto json = readJson(frames, config.timeout);
+            if (!json) {
+                return json.error();
+            }
+            auto pp = validatePeerHistoryProof(json.value(), config, peerHello.nodeId);
+            if (!pp) {
+                return pp.error();
+            }
+            if (!pp.value().matchesLocalPrefix && pendingTrust.value().firstContactPinned) {
+                return Error{ErrorCode::Unauthorized,
+                             "first-contact peer failed writer prefix verification"};
+            }
+            peerProof = std::move(pp.value());
+            return {};
+        });
+    if (!proofRound) {
+        return fail(proofRound.error());
+    }
+
+    auto trust = pendingTrust.value().firstContactPinned
+                     ? trustStore.verifyOrPin(peerHello.nodeId, identity.peerSpkiPin, true)
+                     : Result<PeerTrustDecision>{pendingTrust.value()};
+    if (!trust) {
+        return fail(trust.error());
+    }
+    return PeerHandshakeResult{.peerNodeId = identity.peerCertCn,
+                               .peerSpkiPin = identity.peerSpkiPin,
+                               .localVersion = std::move(boundedLocal.version),
+                               .peerVersion = std::move(boundedPeer.version),
+                               .peerSeen = std::move(boundedPeer.seen),
+                               .peerCommitments = std::move(boundedPeer.commitments),
+                               .peerQuarantinedWriters = std::move(boundedPeer.quarantinedWriters),
+                               .peerPrefixCounter = peerProof.proof.counter,
+                               .peerPrefixVerified = true,
+                               .peerPrefixMatches = peerProof.matchesLocalPrefix,
+                               .firstContactPinned = trust.value().firstContactPinned,
+                               .pinnedByOperator = trust.value().pinnedByOperator};
+}
+
+ErrorCode classifyRemoteQueryError(std::string_view error, ErrorCode defaultCode) {
+    if (error.find("max_bytes") != std::string_view::npos ||
+        error.find("maxBytes") != std::string_view::npos ||
+        error.find("invalid") != std::string_view::npos ||
+        error.find("must be") != std::string_view::npos) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (error.find("scope") != std::string_view::npos ||
+        error.find("allowed") != std::string_view::npos ||
+        error.find("unauthorized") != std::string_view::npos) {
+        return ErrorCode::Unauthorized;
+    }
+    if (error.find("cancel") != std::string_view::npos) {
+        return ErrorCode::OperationCancelled;
+    }
+    return defaultCode;
 }
 
 } // namespace
@@ -604,53 +706,53 @@ Result<void> detail::validateHandshakeControlFrame(std::span<const std::byte> fr
     if (!parsed) {
         return parsed.error();
     }
-    try {
-        const auto type = parsed.value().value("type", std::string{});
-        if (type == "hello" || type == "hello_ack") {
-            auto hello = parseHello(parsed.value(), type);
-            if (!hello) {
-                return hello.error();
+    const auto type = stringFieldView(parsed.value(), "type");
+    if (!type) {
+        return Error{ErrorCode::ValidationError, "unknown p2p handshake control message"};
+    }
+    if (*type == "hello" || *type == "hello_ack") {
+        auto hello = parseHello(parsed.value(), *type);
+        if (!hello) {
+            return hello.error();
+        }
+        if (hello.value().protocol != kP2pProtocolVersion ||
+            hello.value().schemaVersion != kP2pEnvelopeSchemaVersion) {
+            return Error{ErrorCode::NotSupported, "p2p protocol or schema version mismatch"};
+        }
+        if (hello.value().nodeId.empty() || hello.value().corpusId.empty() ||
+            hello.value().nodeId.size() > kMaxP2pIdentityBytes ||
+            hello.value().corpusId.size() > kMaxP2pIdentityBytes ||
+            hello.value().corpusEpoch == 0 || hello.value().maxWriterAdvance == 0 ||
+            hello.value().maxWriterAdvance > kMaxP2pWriterAdvance ||
+            hello.value().maxWriterWindowBytes == 0 ||
+            hello.value().maxWriterWindowBytes > kMaxP2pWriterWindowBytes) {
+            return Error{ErrorCode::ValidationError, "p2p hello violates protocol bounds"};
+        }
+        if (*type == "hello_ack") {
+            const auto acc = parsed.value().find("accepted");
+            if (acc == parsed.value().end() || !acc->is_boolean()) {
+                return Error{ErrorCode::ValidationError, "invalid p2p handshake control message"};
             }
-            if (hello.value().protocol != kP2pProtocolVersion ||
-                hello.value().schemaVersion != kP2pEnvelopeSchemaVersion) {
-                return Error{ErrorCode::NotSupported, "p2p protocol or schema version mismatch"};
-            }
-            if (hello.value().nodeId.empty() || hello.value().corpusId.empty() ||
-                hello.value().nodeId.size() > kMaxP2pIdentityBytes ||
-                hello.value().corpusId.size() > kMaxP2pIdentityBytes ||
-                hello.value().corpusEpoch == 0 || hello.value().maxWriterAdvance == 0 ||
-                hello.value().maxWriterAdvance > kMaxP2pWriterAdvance ||
-                hello.value().maxWriterWindowBytes == 0 ||
-                hello.value().maxWriterWindowBytes > kMaxP2pWriterWindowBytes) {
-                return Error{ErrorCode::ValidationError, "p2p hello violates protocol bounds"};
-            }
-            if (type == "hello_ack") {
-                (void)parsed.value().at("accepted").get<bool>();
-                const auto reason = parsed.value().value("reason", std::string{});
-                if (reason.size() > kMaxP2pIdentityBytes) {
+            if (const auto reasonIt = parsed.value().find("reason");
+                reasonIt != parsed.value().end()) {
+                if (!reasonIt->is_string() ||
+                    reasonIt->get_ref<const std::string&>().size() > kMaxP2pIdentityBytes) {
                     return Error{ErrorCode::ValidationError,
                                  "p2p acknowledgement reason exceeds bound"};
                 }
             }
-            return {};
         }
-        if (type == "state") {
-            auto state = parseState(parsed.value());
-            return state ? Result<void>{} : Result<void>{state.error()};
-        }
-        if (type == "writer_window") {
-            auto frontier = parseWindowFrontier(parsed.value());
-            return frontier ? Result<void>{} : Result<void>{frontier.error()};
-        }
-        if (type == "history_proof") {
-            auto proof = parseHistoryProof(parsed.value());
-            return proof ? Result<void>{} : Result<void>{proof.error()};
-        }
-        return Error{ErrorCode::ValidationError, "unknown p2p handshake control message"};
-    } catch (const std::exception& error) {
-        return Error{ErrorCode::ValidationError,
-                     std::string("invalid p2p handshake control message: ") + error.what()};
+        return {};
     }
+    if (*type == "state") {
+        auto state = parseState(parsed.value());
+        return state ? Result<void>{} : Result<void>{state.error()};
+    }
+    if (*type == "writer_window" || *type == "history_proof") {
+        auto point = parseWriterPoint(parsed.value(), *type);
+        return point ? Result<void>{} : Result<void>{point.error()};
+    }
+    return Error{ErrorCode::ValidationError, "unknown p2p handshake control message"};
 }
 
 Result<void> detail::validatePeerHelloFrame(std::span<const std::byte> frame,
@@ -691,7 +793,7 @@ Result<detail::BoundedPeerWindow> detail::validatePeerWindowFrames(
     if (!windowJson) {
         return windowJson.error();
     }
-    auto window = parseWindowFrontier(windowJson.value());
+    auto window = parseWriterPoint(windowJson.value(), "writer_window");
     if (!window) {
         return window.error();
     }
@@ -816,11 +918,8 @@ Result<bool> requiresPeerWriterQuarantine(const memory_sync::ReplicationState& l
     const auto peerCounter = peer.peerVersion.get(peer.peerNodeId);
     const auto peerCommitment = peer.peerCommitments.find(peer.peerNodeId);
     if (localCounter > peerCounter) {
-        // Only sessions with this peer deliver its writer, so a local prefix beyond the frozen
-        // frontier came from a concurrent session; the durable prefix at the frontier tells
-        // that race apart from a peer that rolled its history back.
         if (peerCounter == 0) {
-            return false; // An empty frontier is a prefix of any history.
+            return false;
         }
         if (!resolveLocalPrefix) {
             return Error{ErrorCode::ValidationError,
@@ -839,8 +938,6 @@ Result<bool> requiresPeerWriterQuarantine(const memory_sync::ReplicationState& l
         return localAtFrontier.value() != peerCommitment->second;
     }
     if (localCounter < peerCounter) {
-        // The handshake proved the local prefix at peerPrefixCounter; a concurrent session may
-        // have extended it since. Delta exchange verifies the rest against the frontier.
         if (!peer.peerPrefixVerified || localCounter < peer.peerPrefixCounter) {
             return Error{ErrorCode::ValidationError,
                          "authenticated peer writer prefix was not verified"};
@@ -867,103 +964,8 @@ Result<PeerHandshakeResult> detail::initiatePeerHandshake(FrameSource& frames,
                                                           const ChannelIdentity& identity,
                                                           const PeerHandshakeConfig& config,
                                                           IPeerTrustStore& trustStore) {
-    const auto fail = [&](Error error) -> Result<PeerHandshakeResult> {
-        frames.close();
-        return error;
-    };
-    if (auto valid = validateLocalHandshake(identity, config); !valid) {
-        return fail(valid.error());
-    }
-    if (auto written = writeJson(frames, helloJson(config), config.timeout); !written) {
-        return fail(written.error());
-    }
-    auto acknowledgement = readJson(frames, config.timeout);
-    if (!acknowledgement) {
-        return fail(acknowledgement.error());
-    }
-    const auto& ack = acknowledgement.value();
-    const auto typeIt = ack.is_object() ? ack.find("type") : ack.end();
-    if (!ack.is_object() || typeIt == ack.end() || !typeIt->is_string() ||
-        typeIt->get_ref<const std::string&>() != "hello_ack") {
-        return fail(Error{ErrorCode::ValidationError, "unexpected p2p hello acknowledgement"});
-    }
-    const auto acceptedIt = ack.find("accepted");
-    if (acceptedIt == ack.end() || !acceptedIt->is_boolean()) {
-        return fail(Error{ErrorCode::ValidationError, "invalid p2p hello acknowledgement"});
-    }
-    if (!acceptedIt->get<bool>()) {
-        std::string reason = "p2p handshake rejected";
-        if (const auto reasonIt = ack.find("reason");
-            reasonIt != ack.end() && reasonIt->is_string()) {
-            reason = reasonIt->get_ref<const std::string&>();
-        }
-        return fail(Error{ErrorCode::Unauthorized, std::move(reason)});
-    }
-    auto peerHello = parseHello(acknowledgement.value(), "hello_ack");
-    if (!peerHello) {
-        return fail(peerHello.error());
-    }
-    auto pendingTrust =
-        validatePeerAndPreflightTrust(trustStore, identity, config, peerHello.value());
-    if (!pendingTrust) {
-        return fail(pendingTrust.error());
-    }
-    if (auto written = writeJson(frames, stateJson(config), config.timeout); !written) {
-        return fail(written.error());
-    }
-    auto peerState = readStateFrame(frames, config.timeout);
-    if (!peerState) {
-        return fail(peerState.error());
-    }
-    auto localWindow = makeLocalWindowFrontier(config, peerState.value(), peerHello.value());
-    if (!localWindow) {
-        return fail(localWindow.error());
-    }
-    if (auto written = writeJson(frames, windowFrontierJson(localWindow.value()), config.timeout);
-        !written) {
-        return fail(written.error());
-    }
-    auto peerWindowJson = readJson(frames, config.timeout);
-    if (!peerWindowJson) {
-        return fail(peerWindowJson.error());
-    }
-    auto peerWindow = parseWindowFrontier(peerWindowJson.value());
-    if (!peerWindow) {
-        return fail(peerWindow.error());
-    }
-    auto boundedPeer = validatePeerWindowFrontier(config, peerState.value(), peerHello.value(),
-                                                  peerWindow.value());
-    if (!boundedPeer) {
-        return fail(boundedPeer.error());
-    }
-    WireState localState{.version = config.localVersion,
-                         .seen = config.localVersion.counters(),
-                         .commitments = config.localCommitments,
-                         .quarantinedWriters = config.localQuarantinedWriters};
-    auto boundedLocal = replaceWriterFrontier(std::move(localState), localWindow.value());
-    auto localProof = makeLocalHistoryProof(config, peerState.value());
-    if (!localProof) {
-        return fail(localProof.error());
-    }
-    if (auto written = writeJson(frames, historyProofJson(localProof.value()), config.timeout);
-        !written) {
-        return fail(written.error());
-    }
-    auto peerProof = readAndValidatePeerHistoryProof(frames, config, peerHello.value().nodeId);
-    if (!peerProof) {
-        return fail(peerProof.error());
-    }
-    if (!peerProof.value().matchesLocalPrefix && pendingTrust.value().firstContactPinned) {
-        return fail(
-            Error{ErrorCode::Unauthorized, "first-contact peer failed writer prefix verification"});
-    }
-    auto trust =
-        finalizeTrust(trustStore, identity, peerHello.value().nodeId, pendingTrust.value());
-    if (!trust) {
-        return fail(trust.error());
-    }
-    return makeHandshakeResult(identity, std::move(boundedLocal), std::move(boundedPeer.value()),
-                               peerProof.value(), trust.value());
+    return runSyncHandshake<HandshakeRole::Initiator>(frames, identity, config, trustStore,
+                                                      nullptr);
 }
 
 Result<PeerHandshakeResult> detail::acceptPeerHandshakeWithHello(FrameSource& frames,
@@ -971,87 +973,8 @@ Result<PeerHandshakeResult> detail::acceptPeerHandshakeWithHello(FrameSource& fr
                                                                  const PeerHandshakeConfig& config,
                                                                  IPeerTrustStore& trustStore,
                                                                  const nlohmann::json& helloJson) {
-    const auto fail = [&](Error error) -> Result<PeerHandshakeResult> {
-        frames.close();
-        return error;
-    };
-    const auto reject = [&](Error error) -> Result<PeerHandshakeResult> {
-        (void)writeJson(frames, acknowledgementJson(config, false, error.message), config.timeout);
-        return fail(std::move(error));
-    };
-    if (auto valid = validateLocalHandshake(identity, config); !valid) {
-        return fail(valid.error());
-    }
-    auto hello = parseHello(helloJson, "hello");
-    if (!hello) {
-        return reject(hello.error());
-    }
-    if (hello.value().mode != "sync") {
-        return reject(Error{ErrorCode::ValidationError, "unexpected p2p hello mode for sync"});
-    }
-    auto pendingTrust = validatePeerAndPreflightTrust(trustStore, identity, config, hello.value());
-    if (!pendingTrust) {
-        return reject(pendingTrust.error());
-    }
-    if (auto written = writeJson(frames, acknowledgementJson(config, true), config.timeout);
-        !written) {
-        return fail(written.error());
-    }
-    auto peerState = readStateFrame(frames, config.timeout);
-    if (!peerState) {
-        return fail(peerState.error());
-    }
-    if (auto written = writeJson(frames, stateJson(config), config.timeout); !written) {
-        return fail(written.error());
-    }
-    auto peerWindowJson = readJson(frames, config.timeout);
-    if (!peerWindowJson) {
-        return fail(peerWindowJson.error());
-    }
-    auto peerWindow = parseWindowFrontier(peerWindowJson.value());
-    if (!peerWindow) {
-        return fail(peerWindow.error());
-    }
-    auto boundedPeer =
-        validatePeerWindowFrontier(config, peerState.value(), hello.value(), peerWindow.value());
-    if (!boundedPeer) {
-        return fail(boundedPeer.error());
-    }
-    auto localWindow = makeLocalWindowFrontier(config, peerState.value(), hello.value());
-    if (!localWindow) {
-        return fail(localWindow.error());
-    }
-    if (auto written = writeJson(frames, windowFrontierJson(localWindow.value()), config.timeout);
-        !written) {
-        return fail(written.error());
-    }
-    WireState localState{.version = config.localVersion,
-                         .seen = config.localVersion.counters(),
-                         .commitments = config.localCommitments,
-                         .quarantinedWriters = config.localQuarantinedWriters};
-    auto boundedLocal = replaceWriterFrontier(std::move(localState), localWindow.value());
-    auto peerProof = readAndValidatePeerHistoryProof(frames, config, hello.value().nodeId);
-    if (!peerProof) {
-        return fail(peerProof.error());
-    }
-    if (!peerProof.value().matchesLocalPrefix && pendingTrust.value().firstContactPinned) {
-        return fail(
-            Error{ErrorCode::Unauthorized, "first-contact peer failed writer prefix verification"});
-    }
-    auto localProof = makeLocalHistoryProof(config, peerState.value());
-    if (!localProof) {
-        return fail(localProof.error());
-    }
-    if (auto written = writeJson(frames, historyProofJson(localProof.value()), config.timeout);
-        !written) {
-        return fail(written.error());
-    }
-    auto trust = finalizeTrust(trustStore, identity, hello.value().nodeId, pendingTrust.value());
-    if (!trust) {
-        return fail(trust.error());
-    }
-    return makeHandshakeResult(identity, std::move(boundedLocal), std::move(boundedPeer.value()),
-                               peerProof.value(), trust.value());
+    return runSyncHandshake<HandshakeRole::Acceptor>(frames, identity, config, trustStore,
+                                                     &helloJson);
 }
 
 Result<std::string>
@@ -1064,7 +987,7 @@ detail::acceptQueryHandshakeWithHello(FrameSource& frames, const ChannelIdentity
         return error;
     };
     const auto reject = [&](Error error) -> Result<std::string> {
-        (void)writeJson(frames, acknowledgementJson(config, false, error.message, "query"),
+        (void)writeJson(frames, encodeHello(config, "hello_ack", false, error.message, "query"),
                         config.timeout);
         return fail(std::move(error));
     };
@@ -1082,8 +1005,7 @@ detail::acceptQueryHandshakeWithHello(FrameSource& frames, const ChannelIdentity
         !validPeer) {
         return reject(validPeer.error());
     }
-    // Require an already-pinned peer: never allow first-contact TOFU during a query session,
-    // while allowing peers that were paired and pinned via sync or explicit enrollment.
+    // Query sessions never permit TOFU first-contact or quarantined peers.
     auto trust = trustStore.verifyOrPin(hello.value().nodeId, identity.peerSpkiPin,
                                         /*allowFirstContact=*/false);
     if (!trust) {
@@ -1099,7 +1021,7 @@ detail::acceptQueryHandshakeWithHello(FrameSource& frames, const ChannelIdentity
         return reject(Error{ErrorCode::NotSupported, "remote query handlers are not configured"});
     }
     if (auto written =
-            writeJson(frames, acknowledgementJson(config, true, {}, "query"), config.timeout);
+            writeJson(frames, encodeHello(config, "hello_ack", true, {}, "query"), config.timeout);
         !written) {
         return fail(written.error());
     }
@@ -1133,6 +1055,239 @@ Result<PeerHandshakeResult> acceptPeerHandshake(P2pConnection& connection,
     detail::ConnectionFrameSource frames(connection);
     return detail::acceptPeerHandshake(frames, detail::channelIdentity(connection), config,
                                        trustStore);
+}
+
+// --- P2pQueryClient ---------------------------------------------------------------------------
+
+P2pQueryClient::P2pQueryClient(P2pConnection connection, std::string peerNodeId,
+                               std::chrono::milliseconds byeTimeout)
+    : connection_(std::move(connection)), peerNodeId_(std::move(peerNodeId)),
+      byeTimeout_(byeTimeout) {}
+
+P2pQueryClient::~P2pQueryClient() {
+    close();
+}
+
+void P2pQueryClient::close() noexcept {
+    if (!connection_) {
+        return;
+    }
+    try {
+        detail::ConnectionFrameSource frames(*connection_);
+        (void)writeQueryJson(frames, Json{{"type", "bye"}}, byeTimeout_);
+    } catch (...) {
+    }
+    connection_->close();
+    connection_.reset();
+}
+
+Result<P2pQueryClient> P2pQueryClient::connect(const P2pQueryClientOptions& options) {
+    auto pinRes = computeSpkiPinFromPublicKeyPem(options.peerPublicKeyPem);
+    if (!pinRes) {
+        return pinRes.error();
+    }
+    auto identityRes =
+        TlsIdentity::fromPrivateKeyPem(options.localNodeId, options.localPrivateKeyPem);
+    if (!identityRes) {
+        return identityRes.error();
+    }
+    const auto sessionTimeout = std::max(options.timeout, options.minSessionTimeout);
+    auto connRes = p2pConnect(P2pClientOptions{
+        .host = options.host,
+        .port = options.port,
+        .identity = std::move(identityRes.value()),
+        .expectedPeerPin = pinRes.value(),
+        .allowUnpinnedPeer = false,
+        .connectTimeout = options.timeout,
+        .handshakeTimeout = options.timeout,
+        .sessionTimeout = sessionTimeout,
+    });
+    if (!connRes) {
+        return connRes.error();
+    }
+    auto conn = std::move(connRes.value());
+    detail::ConnectionFrameSource frames(conn);
+
+    PeerHandshakeConfig helloCfg;
+    helloCfg.nodeId = options.localNodeId;
+    helloCfg.corpusId = options.corpusId;
+    helloCfg.corpusEpoch = options.corpusEpoch;
+    helloCfg.mode = "query";
+    helloCfg.timeout = options.timeout;
+
+    if (auto written = writeJson(frames, encodeHello(helloCfg), options.timeout); !written) {
+        conn.close();
+        return written.error();
+    }
+    auto ackRes = readJson(frames, options.timeout);
+    if (!ackRes) {
+        conn.close();
+        return ackRes.error();
+    }
+    const auto& ack = ackRes.value();
+    if (stringFieldView(ack, "type") != "hello_ack") {
+        conn.close();
+        return Error{ErrorCode::ValidationError, "unexpected P2P query handshake response"};
+    }
+    const auto acceptedIt = ack.find("accepted");
+    if (acceptedIt == ack.end() || !acceptedIt->is_boolean()) {
+        conn.close();
+        return Error{ErrorCode::ValidationError, "P2P query handshake acceptance must be boolean"};
+    }
+    if (!acceptedIt->get<bool>()) {
+        conn.close();
+        std::string_view reason = "P2P query handshake rejected";
+        if (const auto err = stringFieldView(ack, "error")) {
+            reason = *err;
+        } else if (const auto r = stringFieldView(ack, "reason")) {
+            reason = *r;
+        }
+        const bool unsupported = reason.find("not configured") != std::string_view::npos ||
+                                 reason.find("not supported") != std::string_view::npos;
+        return Error{unsupported ? ErrorCode::NotSupported : ErrorCode::Unauthorized,
+                     std::string(reason)};
+    }
+    if (stringFieldView(ack, "mode") != "query") {
+        conn.close();
+        return Error{ErrorCode::NotSupported, "peer does not support query mode"};
+    }
+    if (stringFieldView(ack, "node_id") != options.peerNodeId ||
+        conn.peerCertCn() != options.peerNodeId) {
+        conn.close();
+        return Error{ErrorCode::Unauthorized, "P2P query peer identity mismatch"};
+    }
+    auto parsed = parseHello(ack, "hello_ack");
+    if (!parsed) {
+        conn.close();
+        return parsed.error();
+    }
+    if (parsed.value().protocol != kP2pProtocolVersion) {
+        conn.close();
+        return Error{ErrorCode::NotSupported, "P2P query protocol version mismatch"};
+    }
+    if (parsed.value().schemaVersion != kP2pEnvelopeSchemaVersion) {
+        conn.close();
+        return Error{ErrorCode::NotSupported, "P2P query schema version mismatch"};
+    }
+    if (parsed.value().corpusId != options.corpusId) {
+        conn.close();
+        return Error{ErrorCode::Unauthorized, "P2P query corpus mismatch"};
+    }
+    if (parsed.value().corpusEpoch != options.corpusEpoch) {
+        conn.close();
+        return Error{ErrorCode::Unauthorized, "P2P query corpus epoch mismatch"};
+    }
+    const auto byeTimeout = std::min(options.timeout, std::chrono::milliseconds(500));
+    return P2pQueryClient(std::move(conn), options.peerNodeId, byeTimeout);
+}
+
+Result<std::string> P2pQueryClient::remoteSearchJson(const P2pRemoteSearchRequest& request,
+                                                     std::chrono::milliseconds timeout) {
+    if (!connection_) {
+        return Error{ErrorCode::InvalidState, "P2P query client is closed"};
+    }
+    detail::ConnectionFrameSource frames(*connection_);
+    Json searchFrame{
+        {"type", "remote_search"},
+        {"query", request.query},
+        {"limit", request.limit},
+        {"tags", request.tags},
+        {"search_type", request.searchType},
+    };
+    if (auto written = writeQueryJson(frames, searchFrame, timeout); !written) {
+        close();
+        return written.error();
+    }
+    auto respRes = readQueryJson(frames, timeout);
+    if (!respRes) {
+        close();
+        return respRes.error();
+    }
+    auto resp = std::move(respRes.value());
+    if (stringFieldView(resp, "type") != "remote_search_result") {
+        return Error{ErrorCode::ValidationError, "unexpected remote_search response type"};
+    }
+    const auto okIt = resp.find("ok");
+    if (okIt == resp.end() || !okIt->is_boolean()) {
+        return Error{ErrorCode::ValidationError, "remote_search ok must be boolean"};
+    }
+    if (!okIt->get<bool>()) {
+        std::string_view error = "remote search failed";
+        if (const auto errIt = resp.find("error"); errIt != resp.end()) {
+            if (!errIt->is_string()) {
+                return Error{ErrorCode::ValidationError, "remote_search error must be a string"};
+            }
+            error = errIt->get_ref<const std::string&>();
+        }
+        return Error{classifyRemoteQueryError(error, ErrorCode::InternalError), std::string(error)};
+    }
+    if (!resp.contains("results") || !resp["results"].is_array()) {
+        return Error{ErrorCode::ValidationError, "remote_search response missing results array"};
+    }
+    resp["peerNodeId"] = peerNodeId_;
+    return resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+Result<P2pRemoteFetchResult> P2pQueryClient::remoteFetch(const P2pRemoteFetchRequest& request,
+                                                         std::chrono::milliseconds timeout) {
+    if (!connection_) {
+        return Error{ErrorCode::InvalidState, "P2P query client is closed"};
+    }
+    detail::ConnectionFrameSource frames(*connection_);
+    Json fetchFrame{
+        {"type", "remote_fetch"},
+        {"hash", request.hash},
+        {"max_bytes", request.maxBytes},
+    };
+    if (auto written = writeQueryJson(frames, fetchFrame, timeout); !written) {
+        close();
+        return written.error();
+    }
+    auto metaRes = readQueryJson(frames, timeout);
+    if (!metaRes) {
+        close();
+        return metaRes.error();
+    }
+    const auto& meta = metaRes.value();
+    if (stringFieldView(meta, "type") != "remote_fetch_meta") {
+        close();
+        return Error{ErrorCode::ValidationError, "unexpected remote_fetch response type"};
+    }
+    const auto okIt = meta.find("ok");
+    if (okIt == meta.end() || !okIt->is_boolean()) {
+        close();
+        return Error{ErrorCode::ValidationError, "remote_fetch ok must be boolean"};
+    }
+    if (!okIt->get<bool>()) {
+        std::string_view error = "remote fetch failed";
+        if (const auto errIt = meta.find("error"); errIt != meta.end()) {
+            if (!errIt->is_string()) {
+                close();
+                return Error{ErrorCode::ValidationError, "remote_fetch error must be a string"};
+            }
+            error = errIt->get_ref<const std::string&>();
+        }
+        return Error{classifyRemoteQueryError(error, ErrorCode::NotFound), std::string(error)};
+    }
+    const std::size_t frameCap = std::min<std::size_t>(request.maxBytes, kP2pMaxValuePayloadBytes);
+    auto payloadRes = connection_->readFrame(timeout, frameCap);
+    if (!payloadRes) {
+        close();
+        return payloadRes.error();
+    }
+    auto payload = std::move(payloadRes.value());
+    if (payload.size() > request.maxBytes) {
+        return Error{ErrorCode::InvalidData, "remote fetch payload exceeded max_bytes"};
+    }
+    const std::string computedHash =
+        yams::crypto::SHA256Hasher::hash(std::span<const std::byte>(payload));
+    if (computedHash != request.hash) {
+        return Error{ErrorCode::InvalidData, "remote fetch SHA-256 digest mismatch"};
+    }
+    return P2pRemoteFetchResult{
+        .metadataJson = meta.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+        .payload = std::move(payload),
+    };
 }
 
 } // namespace yams::daemon::p2p
