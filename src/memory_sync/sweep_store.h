@@ -21,7 +21,7 @@ namespace yams::memory_sync {
 class MemorySyncLoop::SweepStore : public MemorySyncLoop::AdapterIndex,
                                    public std::enable_shared_from_this<SweepStore> {
 public:
-    using Verifier = std::function<bool(const MemoryIndexRecord&)>;
+    using Verifier = std::function<bool(const MemoryIndexRecord&, std::string_view)>;
 
 private:
     struct SqlError : std::runtime_error {
@@ -310,7 +310,8 @@ private:
             reinterpret_cast<const std::byte*>(encoded.data()), encoded.size()});
         if (!record)
             return record.error();
-        if (record.value().logicalKey != key || (verifier_ && !verifier_(record.value()))) {
+        if (record.value().logicalKey != key ||
+            (verifier_ && !verifier_(record.value(), encoded))) {
             return Error{ErrorCode::Unauthorized,
                          "committed winner failed identity/authentication"};
         }

@@ -776,6 +776,25 @@ if catch2_with_main_dep.found()
     install: false,
   )
   alias_target('bench_p2p_protocol', p2p_protocol_bench)
+
+  # Clean-room Slice 5 benchmark: MemorySyncLoop publish/sync, delta export/apply,
+  # erase outbox, cold bootstrap, and runtime-trust verification.
+  memory_sync_core_bench = executable('memory_sync_core_bench',
+    files('memory_sync_core_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('nlohmann_json'),
+      dependency('spdlog'),
+      dependency('yams_storage_engine'),
+      dependency('yams_crypto'),
+      dependency('yams_memory_sync'),
+      dependency('yams_core'),
+    ],
+    cpp_args: ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_memory_sync_core', memory_sync_core_bench)
 else
   message('Catch2 not found, skipping hnsw_entity_search_bench and multi_client_ingestion_bench')
 endif
