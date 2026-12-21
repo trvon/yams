@@ -381,7 +381,7 @@ namespace {
 std::shared_ptr<AdaptiveConcurrencyLimiter> makeLaneLimiter(uint32_t baseline) {
     const uint32_t hw = std::max<uint32_t>(1u, TuneAdvisor::hardwareConcurrency());
     const uint32_t init = std::max<uint32_t>(1u, baseline);
-    const uint32_t maxLim = std::clamp<uint32_t>(std::max(init, hw), init, 16u);
+    const uint32_t maxLim = std::max(init, std::min<uint32_t>(hw, 16u));
     const uint32_t minLim = std::max<uint32_t>(2u, std::min<uint32_t>(init, (init + 1u) / 2u));
     return std::make_shared<AdaptiveConcurrencyLimiter>(AdaptiveConcurrencyLimiter::Config{
         .initialLimit = init,
