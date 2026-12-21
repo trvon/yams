@@ -422,6 +422,24 @@ ipc_stream_bench = executable('ipc_stream_bench', files('ipc_streaming_bench.cpp
 
 alias_target('bench_ipc_stream', ipc_stream_bench)
 
+mcp_stream_dispatch_bench = executable('mcp_stream_dispatch_bench',
+  files('mcp_stream_dispatch_bench.cpp'),
+  include_directories: incs,
+  dependencies: [
+    boost_dep,
+    dependency('yams_daemon'),
+    dependency('yams_daemon_client'),
+    dependency('yams_mcp'),
+    dependency('nlohmann_json'),
+    dependency('spdlog'),
+  ] + yams_tracy_deps,
+  cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
+  build_rpath: ':'.join(_test_rpaths),
+  install: false,
+)
+
+alias_target('bench_mcp_stream_dispatch', mcp_stream_dispatch_bench)
+
 # Socket accept and metrics performance benchmark (Catch2-based)
 _catch2_with_main_dep_bench = dependency('catch2-with-main', required: false)
 if _catch2_with_main_dep_bench.found()

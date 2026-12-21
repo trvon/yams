@@ -1,3 +1,5 @@
+#include "mcp_request_slot.hpp"
+
 #include <yams/common/fs_utils.h>
 #include <yams/core/uuid.h>
 #include <yams/mcp/error_handling.h>
@@ -22,6 +24,8 @@
 #include <yams/metadata/migration.h>
 #endif
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/bind_executor.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -812,55 +816,181 @@ void MCPServer::enqueueOutbound(std::string payload) {
     {
         std::lock_guard<std::mutex> lk(outboundMutex_);
         outboundQueue_.push_back(std::move(payload));
-        // If not currently draining, start the drain coroutine
         bool expected = false;
         if (!outboundDraining_.compare_exchange_strong(expected, true)) {
             return; // drain already active
         }
     }
+    auto keepAlive = weak_from_this().lock();
     if (outboundStrand_) {
-        boost::asio::co_spawn(*outboundStrand_, outboundDrainAsync(), boost::asio::detached);
-    } else {
-        // Best-effort fallback: use a global/system executor.
-#if defined(YAMS_WASI)
-        boost::asio::co_spawn(boost::asio::system_executor(), outboundDrainAsync(),
+        boost::asio::co_spawn(*outboundStrand_, outboundDrainAsync(std::move(keepAlive)),
                               boost::asio::detached);
+    } else {
+#if defined(YAMS_WASI)
+        boost::asio::co_spawn(boost::asio::system_executor(),
+                              outboundDrainAsync(std::move(keepAlive)), boost::asio::detached);
 #else
         boost::asio::co_spawn(yams::daemon::GlobalIOContext::global_executor(),
-                              outboundDrainAsync(), boost::asio::detached);
+                              outboundDrainAsync(std::move(keepAlive)), boost::asio::detached);
 #endif
     }
 }
 
-// Drain queue sequentially; choose best transport per message
-boost::asio::awaitable<void> MCPServer::outboundDrainAsync() {
+// Drain queue sequentially; notify shutdown waiter when drained.
+boost::asio::awaitable<void> MCPServer::outboundDrainAsync(std::shared_ptr<MCPServer> keepAlive) {
+    (void)keepAlive;
     for (;;) {
         std::string next;
         {
             std::lock_guard<std::mutex> lk(outboundMutex_);
             if (outboundQueue_.empty()) {
-                // Mark not draining, but re-check in case a producer raced us
-                outboundDraining_.store(false);
+                outboundDraining_.store(false, std::memory_order_release);
                 if (outboundQueue_.empty()) {
+                    outboundDrainCv_.notify_all();
                     break;
                 }
-                // New item arrived after store(false); claim draining again
-                outboundDraining_.store(true);
+                outboundDraining_.store(true, std::memory_order_release);
             }
             next = std::move(outboundQueue_.front());
             outboundQueue_.pop_front();
         }
 
         if (auto* stdio = dynamic_cast<StdioTransport*>(transport_.get())) {
-            // Synchronous path; next is a serialized JSON string. Use framed string sender
             stdio->sendFramedSerialized(next);
+        } else if (transport_ && transport_->isConnected()) {
+            try {
+                transport_->send(nlohmann::json::parse(next));
+            } catch (const std::exception& e) {
+                spdlog::debug("outboundDrainAsync: custom transport send failed: {}", e.what());
+            }
         } else {
-            // No supported transport for raw framed write; drop with error
-            spdlog::error("outboundDrainAsync: unsupported transport type for framed write; "
-                          "dropping message");
+            spdlog::debug("outboundDrainAsync: dropping frame on disconnected non-stdio transport");
         }
     }
     co_return;
+}
+
+void MCPServer::finishActiveRequest(const std::string& idKey,
+                                    const std::shared_ptr<ActiveRequestSlot>& slot) {
+    if (slot) {
+        slot->cancelTimerOnly();
+    }
+    bool notifyDrain = false;
+    {
+        std::lock_guard<std::mutex> lk(cancelMutex_);
+        if (auto it = activeRequestSlots_.find(idKey);
+            it != activeRequestSlots_.end() && it->second == slot) {
+            activeRequestSlots_.erase(it);
+        }
+        cancelTokens_.erase(idKey);
+        if (activeRequestCount_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            notifyDrain = true;
+        }
+    }
+    if (notifyDrain) {
+        shutdownDrainCv_.notify_all();
+    }
+}
+
+void MCPServer::dispatchToolCallSupervised(const nlohmann::json& request,
+                                           const nlohmann::json& params) {
+    if (stopping_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const auto toolName = params.value("name", "");
+    const auto toolArgs = params.value("arguments", json::object());
+    auto idCopy = request.value("id", json{});
+    const std::string idKey = idCopy.is_string() ? idCopy.get<std::string>() : idCopy.dump();
+    auto progressToken = extractProgressToken(params);
+    sendProgress("tool", 0.0, std::string("calling ") + toolName, progressToken);
+
+    auto self = shared_from_this();
+#if defined(YAMS_WASI)
+    boost::asio::any_io_executor exec = boost::asio::system_executor();
+#else
+    boost::asio::any_io_executor exec = yams::daemon::GlobalIOContext::global_executor();
+#endif
+    auto slot = std::make_shared<ActiveRequestSlot>(exec);
+    {
+        std::lock_guard<std::mutex> lk(cancelMutex_);
+        if (stopping_.load(std::memory_order_acquire)) {
+            return;
+        }
+        activeRequestSlots_[idKey] = slot;
+        activeRequestCount_.fetch_add(1, std::memory_order_acq_rel);
+        if (cancelTokens_.find(idKey) == cancelTokens_.end()) {
+            cancelTokens_[idKey] = std::make_shared<std::atomic<bool>>(false);
+        }
+    }
+
+    const auto timeout = toolCallTimeout_;
+    slot->deadlineTimer->expires_after(timeout);
+    slot->deadlineTimer->async_wait(boost::asio::bind_executor(
+        slot->strand, [self, slot, toolName, idCopy, timeout](const boost::system::error_code& ec) {
+            if (ec) {
+                return; // Timer cancelled on normal completion, client cancel, or stop().
+            }
+            if (!slot->settled.exchange(true, std::memory_order_acq_rel)) {
+                if (slot->cancelSignal) {
+                    slot->cancelSignal->emit(boost::asio::cancellation_type::terminal);
+                }
+                const auto secs = std::chrono::duration_cast<std::chrono::seconds>(timeout).count();
+                const std::string msg =
+                    secs > 0 ? (std::string("Tool '") + toolName + "' timed out after " +
+                                std::to_string(secs) + "s deadline")
+                             : (std::string("Tool '") + toolName + "' timed out after " +
+                                std::to_string(timeout.count()) + "ms deadline");
+                json err = {{"code", -32603}, {"message", msg}};
+                self->sendResponse(
+                    {{"jsonrpc", protocol::JSONRPC_VERSION}, {"error", err}, {"id", idCopy}});
+            }
+        }));
+
+    boost::asio::co_spawn(
+        slot->strand,
+        [self, slot, idKey, toolName, toolArgs, idCopy,
+         progressToken]() -> boost::asio::awaitable<void> {
+            struct SlotCleanupGuard {
+                std::shared_ptr<MCPServer> server;
+                std::string key;
+                std::shared_ptr<ActiveRequestSlot> activeSlot;
+                ~SlotCleanupGuard() { server->finishActiveRequest(key, activeSlot); }
+            } cleanup{self, idKey, slot};
+
+            try {
+                json raw = co_await self->callToolAsync(toolName, toolArgs);
+                if (!self->isCanceled(idCopy) &&
+                    !slot->settled.exchange(true, std::memory_order_acq_rel)) {
+                    if (raw.is_object() && raw.contains("error")) {
+                        self->sendResponse({{"jsonrpc", protocol::JSONRPC_VERSION},
+                                            {"error", raw["error"]},
+                                            {"id", idCopy}});
+                    } else {
+                        self->sendResponse(self->createResponse(idCopy, raw));
+                    }
+                    self->sendProgress("tool", 100.0, std::string("completed ") + toolName,
+                                       progressToken);
+                }
+            } catch (const std::exception& e) {
+                if (!self->isCanceled(idCopy) &&
+                    !slot->settled.exchange(true, std::memory_order_acq_rel)) {
+                    json err = {{"code", -32603}, {"message", e.what()}};
+                    self->sendResponse({{"jsonrpc", protocol::JSONRPC_VERSION},
+                                        {"error", std::move(err)},
+                                        {"id", idCopy}});
+                }
+            } catch (...) {
+                if (!self->isCanceled(idCopy) &&
+                    !slot->settled.exchange(true, std::memory_order_acq_rel)) {
+                    json err = {{"code", -32603}, {"message", "Tool call failed"}};
+                    self->sendResponse({{"jsonrpc", protocol::JSONRPC_VERSION},
+                                        {"error", std::move(err)},
+                                        {"id", idCopy}});
+                }
+            }
+            co_return;
+        },
+        boost::asio::bind_cancellation_slot(slot->cancelSignal->slot(), boost::asio::detached));
 }
 
 #if !defined(YAMS_WASI)
@@ -1143,6 +1273,7 @@ void MCPServer::start() {
     if (running_.exchange(true)) {
         return; // Already running
     }
+    stopping_.store(false, std::memory_order_release);
 
     // Ensure stdout is not buffered for real-time communication
     std::cout.setf(std::ios::unitbuf);
@@ -1249,109 +1380,7 @@ void MCPServer::start() {
                 }
 
                 if (method == "tools/call") {
-                    const auto toolName = params.value("name", "");
-                    const auto toolArgs = params.value("arguments", json::object());
-                    auto id_copy = request.value("id", json{});
-                    std::optional<json> progressToken;
-                    try {
-                        if (params.contains("_meta") && params["_meta"].is_object()) {
-                            const auto& meta = params["_meta"];
-                            if (meta.contains("progressToken")) {
-                                progressToken = meta["progressToken"];
-                            }
-                        }
-                    } catch (const std::exception& error) {
-                        spdlog::debug("MCP progress token parse failed: {}", error.what());
-                    } catch (...) {
-                        spdlog::debug("MCP progress token parse failed with unknown error");
-                    }
-                    this->sendProgress("tool", 0.0, std::string("calling ") + toolName,
-                                       progressToken);
-
-                    // Keep the server alive while the detached coroutine runs.
-                    // Without this, a fast shutdown (or scope exit) can destroy MCPServer
-                    // while a tool is still executing, leading to use-after-free.
-                    auto self = this->shared_from_this();
-
-                    // Shared flag: first coroutine to CAS false→true owns the response.
-                    // This guards against double-response when the deadline timer fires
-                    // concurrently with the tool result.
-                    auto completed = std::make_shared<std::atomic<bool>>(false);
-
-                    // Deadline timer: fires after 30s to prevent indefinite hangs
-                    // when the daemon client is slow or unresponsive.
-                    boost::asio::co_spawn(
-#if defined(YAMS_WASI)
-                        boost::asio::system_executor(),
-#else
-                        yams::daemon::GlobalIOContext::global_executor(),
-#endif
-                        [self, toolName, id_copy, completed]() -> boost::asio::awaitable<void> {
-                            auto exec = co_await boost::asio::this_coro::executor;
-                            boost::asio::steady_timer timer(exec);
-                            timer.expires_after(std::chrono::seconds(30));
-                            co_await timer.async_wait(boost::asio::use_awaitable);
-                            bool expected = false;
-                            if (completed->compare_exchange_strong(expected, true)) {
-                                json err = {{"code", -32603},
-                                            {"message", std::string("Tool '") + toolName +
-                                                            "' timed out after 30s deadline"}};
-                                self->sendResponse({{"jsonrpc", protocol::JSONRPC_VERSION},
-                                                    {"error", err},
-                                                    {"id", id_copy}});
-                            }
-                            co_return;
-                        },
-                        boost::asio::detached);
-
-                    // Tool execution coroutine
-                    boost::asio::co_spawn(
-#if defined(YAMS_WASI)
-                        boost::asio::system_executor(),
-#else
-                        yams::daemon::GlobalIOContext::global_executor(),
-#endif
-                        [self, toolName, toolArgs, id_copy, progressToken,
-                         completed]() -> boost::asio::awaitable<void> {
-                            if (progressToken)
-                                MCPServer::tlsProgressToken_ = *progressToken;
-                            try {
-                                json raw = co_await self->callToolAsync(toolName, toolArgs);
-                                bool expected = false;
-                                if (completed->compare_exchange_strong(expected, true)) {
-                                    if (raw.is_object() && raw.contains("error")) {
-                                        const auto& err = raw["error"];
-                                        self->sendResponse({{"jsonrpc", protocol::JSONRPC_VERSION},
-                                                            {"error", err},
-                                                            {"id", id_copy}});
-                                    } else {
-                                        self->sendResponse(self->createResponse(id_copy, raw));
-                                    }
-                                    self->sendProgress("tool", 100.0,
-                                                       std::string("completed ") + toolName,
-                                                       progressToken);
-                                }
-                            } catch (const std::exception& e) {
-                                bool expected = false;
-                                if (completed->compare_exchange_strong(expected, true)) {
-                                    json err = {{"code", -32603}, {"message", e.what()}};
-                                    self->sendResponse({{"jsonrpc", protocol::JSONRPC_VERSION},
-                                                        {"error", std::move(err)},
-                                                        {"id", id_copy}});
-                                }
-                            } catch (...) {
-                                bool expected = false;
-                                if (completed->compare_exchange_strong(expected, true)) {
-                                    json err = {{"code", -32603}, {"message", "Tool call failed"}};
-                                    self->sendResponse({{"jsonrpc", protocol::JSONRPC_VERSION},
-                                                        {"error", std::move(err)},
-                                                        {"id", id_copy}});
-                                }
-                            }
-                            MCPServer::tlsProgressToken_ = nullptr;
-                            co_return;
-                        },
-                        boost::asio::detached);
+                    this->dispatchToolCallSupervised(request, params);
                     return;
                 }
 
@@ -1456,10 +1485,43 @@ boost::asio::awaitable<void> MCPServer::startAsync() {
 }
 
 void MCPServer::stop() {
-    running_.store(false);
+    running_.store(false, std::memory_order_release);
+    stopping_.store(true, std::memory_order_release);
 
     if (transport_) {
         transport_->close();
+    }
+
+    // Cancel all supervised in-flight requests outside cancelMutex_.
+    std::vector<std::shared_ptr<ActiveRequestSlot>> toCancel;
+    {
+        std::lock_guard<std::mutex> lk(cancelMutex_);
+        toCancel.reserve(activeRequestSlots_.size());
+        for (auto& [key, slot] : activeRequestSlots_) {
+            slot->settled.store(true, std::memory_order_release);
+            if (auto cit = cancelTokens_.find(key); cit != cancelTokens_.end()) {
+                cit->second->store(true, std::memory_order_release);
+            }
+            toCancel.push_back(slot);
+        }
+    }
+    for (const auto& slot : toCancel) {
+        slot->cancelAll();
+    }
+
+    // Bounded drain of supervised requests and outbound frame queue.
+    const auto deadline = std::chrono::steady_clock::now() + stopDrainTimeout_;
+    {
+        std::unique_lock<std::mutex> lk(cancelMutex_);
+        shutdownDrainCv_.wait_until(lk, deadline, [this]() {
+            return activeRequestCount_.load(std::memory_order_acquire) == 0;
+        });
+    }
+    {
+        std::unique_lock<std::mutex> lk(outboundMutex_);
+        outboundDrainCv_.wait_until(lk, deadline, [this]() {
+            return !outboundDraining_.load(std::memory_order_acquire) && outboundQueue_.empty();
+        });
     }
 }
 } // namespace yams::mcp

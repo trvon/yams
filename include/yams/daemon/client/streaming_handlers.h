@@ -40,36 +40,6 @@ public:
     }
 };
 
-template <typename ResponseType, typename Accumulator>
-class ComplexAccumulatingHandler : public BaseStreamingHandler {
-public:
-    Accumulator accumulator;
-    std::optional<ResponseType> value;
-
-    void onHeaderReceived(const Response& r) override {
-        if (auto* resp = std::get_if<ResponseType>(&r)) {
-            value = *resp;
-        } else if (auto* err = std::get_if<ErrorResponse>(&r)) {
-            error_ = Error{err->code, err->message};
-        }
-    }
-
-    bool onChunkReceived(const Response& r, bool isLast) override {
-        if (auto* err = std::get_if<ErrorResponse>(&r)) {
-            error_ = Error{err->code, err->message};
-            return false;
-        }
-        if constexpr (requires { accumulator.add(r, isLast); }) {
-            if (!accumulator.add(r, isLast)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    Accumulator&& release() { return std::move(accumulator); }
-};
-
 template <typename SuccessResponseType> class SuccessHandler : public BaseStreamingHandler {
 public:
     bool success = false;

@@ -228,8 +228,9 @@ boost::asio::awaitable<MessageResult> MCPServer::handleRequestAsync(const json& 
             recordEarlyFeatureUse();
             const auto toolName = params.value("name", "");
             const auto toolArgs = params.value("arguments", json::object());
+            const auto progressToken = extractProgressToken(params);
             spdlog::debug("MCP async tool call: '{}' with args: {}", toolName, toolArgs.dump());
-            sendProgress("tool", 0.0, std::string("calling ") + toolName);
+            sendProgress("tool", 0.0, std::string("calling ") + toolName, progressToken);
 
 #ifdef TRACY_ENABLE
             const auto toolStart = std::chrono::steady_clock::now();
@@ -247,11 +248,11 @@ boost::asio::awaitable<MessageResult> MCPServer::handleRequestAsync(const json& 
 #endif
             if (raw.is_object() && raw.contains("error")) {
                 const auto& err = raw["error"];
-                sendProgress("tool", 100.0, std::string("completed ") + toolName);
+                sendProgress("tool", 100.0, std::string("completed ") + toolName, progressToken);
                 co_return json{{"jsonrpc", protocol::JSONRPC_VERSION}, {"error", err}, {"id", id}};
             }
 
-            sendProgress("tool", 100.0, std::string("completed ") + toolName);
+            sendProgress("tool", 100.0, std::string("completed ") + toolName, progressToken);
             co_return createResponse(id, raw);
         }
 
