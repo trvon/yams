@@ -123,6 +123,19 @@ vector_persistence_warm_start_bench = executable('vector_persistence_warm_start_
 
 alias_target('bench_vector_persistence_warm_start', vector_persistence_warm_start_bench)
 
+vector_stack_bench = executable('vector_stack_bench',
+  files('vector_stack_bench.cpp'),
+  include_directories: incs,
+  dependencies: tune_advisor_testing_link + [
+    dependency('yams_vector'),
+    dependency('spdlog'),
+  ] + yams_tracy_deps,
+  cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
+  install: false,
+)
+
+alias_target('bench_vector_stack', vector_stack_bench)
+
 # Large-scale ingestion benchmark (requires google-benchmark and provides its own main)
 if benchmark_dep.found()
   large_scale_ingestion_bench_deps = tune_advisor_testing_link + [

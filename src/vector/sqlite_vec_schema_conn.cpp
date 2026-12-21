@@ -506,11 +506,9 @@ void SqliteVecBackend::Impl::close() {
 
     initialized_.store(false, std::memory_order_release);
     query_dim_counts_.clear();
-    vec0_ready_dims_.clear();
-    vec0_dirty_dims_.clear();
+    vec0_dims_.clear();
     simeon_pq_indices_.clear();
-    simeon_pq_ready_dims_.clear();
-    simeon_pq_dirty_dims_.clear();
+    spq_dims_.clear();
     detail::trace_vector_db_lifetime("close.end", this, db_path_, db_);
 }
 
@@ -883,11 +881,9 @@ Result<void> SqliteVecBackend::Impl::rollbackTransaction() {
     in_transaction_ = false;
     transaction_owner_ = {};
     refreshQueryDimCountsUnlocked();
-    vec0_ready_dims_.clear();
-    vec0_dirty_dims_.clear();
+    vec0_dims_.clear();
     simeon_pq_indices_.clear();
-    simeon_pq_ready_dims_.clear();
-    simeon_pq_dirty_dims_.clear();
+    spq_dims_.clear();
     return Result<void>{};
 }
 
@@ -1093,14 +1089,12 @@ Result<void> SqliteVecBackend::Impl::dropTableGroups(VectorTableGroups groups) {
     vectorsDropped = groups.vectors;
 
     if (groups.vectors) {
-        vec0_ready_dims_.clear();
-        vec0_dirty_dims_.clear();
+        vec0_dims_.clear();
         query_dim_counts_.clear();
     }
     if (groups.vectors || groups.simeonPq) {
         simeon_pq_indices_.clear();
-        simeon_pq_ready_dims_.clear();
-        simeon_pq_dirty_dims_.clear();
+        spq_dims_.clear();
     }
 
     spdlog::info("Dropped {} vector-related tables", tables_to_drop.size());
@@ -1135,51 +1129,36 @@ void SqliteVecBackend::Impl::prepareStatements() {
     prepare(kGetRowidByChunkId, stmt_get_rowid_);
     prepare(kCountVectors, stmt_count_);
     prepare(kHasEmbedding, stmt_has_embedding_);
+    prepare("SELECT generation FROM vector_index_generation WHERE id = 1", stmt_select_generation_);
+    prepare("SELECT embedding_dim FROM vectors ORDER BY embedding_dim ASC LIMIT 1",
+            stmt_has_legacy_dim_);
 }
 
 // Finalize all statements
 void SqliteVecBackend::Impl::finalizeStatements() {
     std::lock_guard stmt_lock(stmt_mutex_);
-    if (stmt_insert_)
-        sqlite3_finalize(stmt_insert_);
-    if (stmt_select_by_chunk_id_)
-        sqlite3_finalize(stmt_select_by_chunk_id_);
-    if (stmt_select_by_rowid_)
-        sqlite3_finalize(stmt_select_by_rowid_);
-    if (stmt_select_rerank_by_rowid_)
-        sqlite3_finalize(stmt_select_rerank_by_rowid_);
-    if (stmt_select_rerank_batch_by_rowid_)
-        sqlite3_finalize(stmt_select_rerank_batch_by_rowid_);
-    if (stmt_select_full_batch_by_rowid_)
-        sqlite3_finalize(stmt_select_full_batch_by_rowid_);
-    if (stmt_select_snippet_batch_by_rowid_)
-        sqlite3_finalize(stmt_select_snippet_batch_by_rowid_);
-    if (stmt_select_by_doc_)
-        sqlite3_finalize(stmt_select_by_doc_);
-    if (stmt_delete_by_chunk_id_)
-        sqlite3_finalize(stmt_delete_by_chunk_id_);
-    if (stmt_delete_by_doc_)
-        sqlite3_finalize(stmt_delete_by_doc_);
-    if (stmt_get_rowid_)
-        sqlite3_finalize(stmt_get_rowid_);
-    if (stmt_count_)
-        sqlite3_finalize(stmt_count_);
-    if (stmt_has_embedding_)
-        sqlite3_finalize(stmt_has_embedding_);
-
-    stmt_insert_ = nullptr;
-    stmt_select_by_chunk_id_ = nullptr;
-    stmt_select_by_rowid_ = nullptr;
-    stmt_select_rerank_by_rowid_ = nullptr;
-    stmt_select_rerank_batch_by_rowid_ = nullptr;
-    stmt_select_full_batch_by_rowid_ = nullptr;
-    stmt_select_snippet_batch_by_rowid_ = nullptr;
-    stmt_select_by_doc_ = nullptr;
-    stmt_delete_by_chunk_id_ = nullptr;
-    stmt_delete_by_doc_ = nullptr;
-    stmt_get_rowid_ = nullptr;
-    stmt_count_ = nullptr;
-    stmt_has_embedding_ = nullptr;
+    for (sqlite3_stmt** slot : {
+             &stmt_insert_,
+             &stmt_select_by_chunk_id_,
+             &stmt_select_by_rowid_,
+             &stmt_select_rerank_by_rowid_,
+             &stmt_select_rerank_batch_by_rowid_,
+             &stmt_select_full_batch_by_rowid_,
+             &stmt_select_snippet_batch_by_rowid_,
+             &stmt_select_by_doc_,
+             &stmt_delete_by_chunk_id_,
+             &stmt_delete_by_doc_,
+             &stmt_get_rowid_,
+             &stmt_count_,
+             &stmt_has_embedding_,
+             &stmt_select_generation_,
+             &stmt_has_legacy_dim_,
+         }) {
+        if (*slot) {
+            sqlite3_finalize(*slot);
+            *slot = nullptr;
+        }
+    }
 }
 
 // beginBulkLoad/finalizeBulkLoad are kept in the public API for ABI compatibility
