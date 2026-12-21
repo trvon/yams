@@ -446,6 +446,8 @@ BenchResult runBench(std::size_t scale) {
         constexpr std::size_t kVec0Rows = 512;
         std::vector<VectorRecord> rows;
         rows.reserve(kVec0Rows);
+        std::unordered_set<std::string> vec0ChunkIds;
+        vec0ChunkIds.reserve(kVec0Rows);
         for (std::size_t i = 0; i < kVec0Rows; ++i) {
             VectorRecord rec;
             rec.chunk_id = "v0_" + std::to_string(i);
@@ -453,6 +455,7 @@ BenchResult runBench(std::size_t scale) {
             rec.embedding = makeDeterministicEmbedding(64, 420000ULL + i * 37ULL);
             rec.embedding_dim = 64;
             rec.content = "vec0 row " + rec.chunk_id;
+            vec0ChunkIds.insert(rec.chunk_id);
             rows.push_back(std::move(rec));
         }
         if (!db.insertVectorsBatch(rows) || !db.prepareSearchIndex()) {
@@ -475,10 +478,24 @@ BenchResult runBench(std::size_t scale) {
             if (!res) {
                 throw std::runtime_error("Vec0 search failed: " + res.error().message);
             }
-            vec0Oracle = fnvMixU64(vec0Oracle, res.value().size());
-            if (!res.value().empty()) {
-                vec0Oracle = fnvMix(vec0Oracle, res.value().front().chunk_id);
+            if (res.value().size() != p.k ||
+                !std::ranges::all_of(res.value(),
+                                     [&](const auto& record) {
+                                         return std::isfinite(record.relevance_score) &&
+                                                vec0ChunkIds.contains(record.chunk_id);
+                                     }) ||
+                !std::ranges::is_sorted(res.value(), [](const auto& lhs, const auto& rhs) {
+                    if (lhs.relevance_score != rhs.relevance_score) {
+                        return lhs.relevance_score > rhs.relevance_score;
+                    }
+                    return lhs.chunk_id < rhs.chunk_id;
+                })) {
+                throw std::runtime_error("Vec0 search returned invalid ranked results");
             }
+            // Vec0 uses an approximate HNSW graph whose parallel build may select different
+            // valid neighbors. Hash stable result invariants rather than graph-specific IDs.
+            vec0Oracle = fnvMixU64(vec0Oracle, q);
+            vec0Oracle = fnvMixU64(vec0Oracle, res.value().size());
         }
         const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - t0)
