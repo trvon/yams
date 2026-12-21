@@ -4,6 +4,7 @@
 #include <yams/api/progress_reporter.h>
 #include <yams/chunking/chunker.h>
 #include <yams/common/fs_utils.h>
+#include <yams/common/phase_timing_registry.hpp>
 #include <yams/crypto/hasher.h>
 #include <yams/manifest/manifest_manager.h>
 #include <yams/profiling.h>
@@ -59,12 +60,50 @@ ContentMetadata sanitizeStoredMetadata(ContentMetadata metadata, const std::stri
     return metadata;
 }
 
-struct AtomicContentStorePhaseTiming {
-    std::atomic<std::uint64_t> calls{0};
-    std::atomic<std::uint64_t> totalMs{0};
-    std::atomic<std::uint64_t> maxMs{0};
-    std::atomic<std::uint64_t> totalUs{0};
-    std::atomic<std::uint64_t> maxUs{0};
+bool isNotFoundError(ErrorCode code) noexcept {
+    return code == ErrorCode::FileNotFound || code == ErrorCode::ChunkNotFound ||
+           code == ErrorCode::NotFound;
+}
+
+std::optional<std::string> resolveTrustedHashHint(const std::filesystem::path& path,
+                                                  uint64_t fileSize,
+                                                  const ContentMetadata& metadata) {
+    const auto trustedHint = metadata.tags.find(std::string{kTrustedHashHintTag});
+    if (trustedHint == metadata.tags.end() || trustedHint->second != "1" ||
+        metadata.contentHash.empty() || metadata.size != fileSize) {
+        return std::nullopt;
+    }
+    if (const auto mtimeIt = metadata.tags.find(std::string{kHashHintMtimeNsTag});
+        mtimeIt != metadata.tags.end()) {
+        std::error_code ec;
+        const auto currentMtime = std::filesystem::last_write_time(path, ec);
+        const auto expectedMtime = parseInt64(mtimeIt->second);
+        if (ec || !expectedMtime || *expectedMtime != fileTimeNs(currentMtime)) {
+            return std::nullopt;
+        }
+    }
+    return metadata.contentHash;
+}
+
+struct ScopedTempFile {
+    std::filesystem::path path;
+
+    ScopedTempFile(const std::filesystem::path& storagePath, std::string_view prefix) {
+        static std::atomic<std::uint64_t> seqCounter{0};
+        const auto seq = seqCounter.fetch_add(1, std::memory_order_relaxed);
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        path = storagePath / "temp" /
+               (std::string(prefix) + "_" + std::to_string(now) + "_" + std::to_string(seq));
+        yams::common::ensureDirectories(path.parent_path());
+    }
+
+    ~ScopedTempFile() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+
+    ScopedTempFile(const ScopedTempFile&) = delete;
+    ScopedTempFile& operator=(const ScopedTempFile&) = delete;
 };
 
 constexpr std::array<std::string_view, 17> kContentStorePhaseNames{
@@ -78,71 +117,24 @@ constexpr std::array<std::string_view, 17> kContentStorePhaseNames{
     "batch_ref_commit",  "batch_publish",
     "batch_total"};
 
-std::array<AtomicContentStorePhaseTiming, kContentStorePhaseNames.size()>& contentStoreTimings() {
-    static std::array<AtomicContentStorePhaseTiming, kContentStorePhaseNames.size()> timings;
-    return timings;
-}
-
-std::optional<std::size_t> contentStorePhaseIndex(std::string_view phase) {
-    for (std::size_t i = 0; i < kContentStorePhaseNames.size(); ++i) {
-        if (kContentStorePhaseNames[i] == phase) {
-            return i;
-        }
-    }
-    return std::nullopt;
-}
-
-void updateMaxRelaxed(std::atomic<std::uint64_t>& target, std::uint64_t value) {
-    auto current = target.load(std::memory_order_relaxed);
-    while (current < value &&
-           !target.compare_exchange_weak(current, value, std::memory_order_relaxed,
-                                         std::memory_order_relaxed)) {
-    }
+yams::common::AtomicMetricRegistry<kContentStorePhaseNames.size()>& contentStoreTimings() {
+    static yams::common::AtomicMetricRegistry<kContentStorePhaseNames.size()> registry(
+        kContentStorePhaseNames);
+    return registry;
 }
 
 void recordContentStorePhase(std::string_view phase, std::chrono::steady_clock::time_point start) {
-    const auto index = contentStorePhaseIndex(phase);
-    if (!index) {
-        return;
-    }
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
-    const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
-    const auto ms = static_cast<std::uint64_t>(std::max<int64_t>(0, elapsedMs));
-    const auto us = static_cast<std::uint64_t>(std::max<int64_t>(0, elapsedUs));
-    auto& timing = contentStoreTimings()[*index];
-    timing.calls.fetch_add(1, std::memory_order_relaxed);
-    timing.totalMs.fetch_add(ms, std::memory_order_relaxed);
-    timing.totalUs.fetch_add(us, std::memory_order_relaxed);
-    updateMaxRelaxed(timing.maxMs, ms);
-    updateMaxRelaxed(timing.maxUs, us);
+    contentStoreTimings().recordTiming(phase, start);
 }
 
 } // namespace
 
 void resetContentStorePhaseTimings() {
-    for (auto& timing : contentStoreTimings()) {
-        timing.calls.store(0, std::memory_order_relaxed);
-        timing.totalMs.store(0, std::memory_order_relaxed);
-        timing.maxMs.store(0, std::memory_order_relaxed);
-        timing.totalUs.store(0, std::memory_order_relaxed);
-        timing.maxUs.store(0, std::memory_order_relaxed);
-    }
+    contentStoreTimings().reset();
 }
 
 std::unordered_map<std::string, ContentStorePhaseTiming> getContentStorePhaseTimingsSnapshot() {
-    std::unordered_map<std::string, ContentStorePhaseTiming> snapshot;
-    snapshot.reserve(kContentStorePhaseNames.size());
-    const auto& timings = contentStoreTimings();
-    for (std::size_t i = 0; i < kContentStorePhaseNames.size(); ++i) {
-        snapshot.emplace(std::string(kContentStorePhaseNames[i]),
-                         ContentStorePhaseTiming{timings[i].calls.load(std::memory_order_relaxed),
-                                                 timings[i].totalMs.load(std::memory_order_relaxed),
-                                                 timings[i].maxMs.load(std::memory_order_relaxed),
-                                                 timings[i].totalUs.load(std::memory_order_relaxed),
-                                                 timings[i].maxUs.load(std::memory_order_relaxed)});
-    }
-    return snapshot;
+    return contentStoreTimings().snapshot<ContentStorePhaseTiming>();
 }
 
 // Implementation of the content store
@@ -188,23 +180,10 @@ public:
 
         const auto hashStart = std::chrono::steady_clock::now();
         std::string fileHash;
-        const auto trustedHint = metadata.tags.find(std::string{kTrustedHashHintTag});
-        if (trustedHint != metadata.tags.end() && trustedHint->second == "1" &&
-            !metadata.contentHash.empty() && metadata.size == fileSize) {
-            bool mtimeMatches = true;
-            const auto mtimeIt = metadata.tags.find(std::string{kHashHintMtimeNsTag});
-            if (mtimeIt != metadata.tags.end()) {
-                std::error_code ec;
-                const auto currentMtime = std::filesystem::last_write_time(path, ec);
-                const auto expectedMtime = parseInt64(mtimeIt->second);
-                mtimeMatches = !ec && expectedMtime && *expectedMtime == fileTimeNs(currentMtime);
-            }
-            if (mtimeMatches) {
-                fileHash = metadata.contentHash;
-                spdlog::debug("Reusing precomputed file hash: {} for {}", fileHash, path.string());
-            }
-        }
-        if (fileHash.empty()) {
+        if (auto hint = resolveTrustedHashHint(path, fileSize, metadata)) {
+            fileHash = std::move(*hint);
+            spdlog::debug("Reusing precomputed file hash: {} for {}", fileHash, path.string());
+        } else {
             // ContentStore is shared across daemon worker threads. Hash with a per-operation hasher
             // instead of serializing all ingest workers behind the injected mutable hasher.
             auto fileHasher = crypto::createSHA256Hasher();
@@ -248,172 +227,16 @@ public:
         recordContentStorePhase("chunk_file", chunkStart);
         spdlog::debug("File chunked into {} chunks", chunks.size());
 
-        // Store chunks and track deduplication
-        uint64_t bytesStored = 0;
-        uint64_t bytesDeduped = 0;
-
-        storage::RefTransactionBatch refBatch;
-        refBatch.operations.reserve(chunks.size());
-        std::vector<std::string> storedChunks;
-        std::vector<std::size_t> dedupedChunkIndices;
-
-        auto rollbackStore = []() {
-            // Chunk objects are content-addressed — do not delete by hash on rollback.
-        };
-
-        const auto chunkStoreStart = std::chrono::steady_clock::now();
-        for (std::size_t chunkIdx = 0; chunkIdx < chunks.size(); ++chunkIdx) {
-            const auto& chunk = chunks[chunkIdx];
-            // Check if chunk already exists
-            auto existsResult = storage_->exists(chunk.hash);
-            if (!existsResult) {
-                rollbackStore();
-                return Result<StoreResult>(existsResult.error());
-            }
-
-            if (existsResult.value()) {
-                // Chunk already exists, just increment reference
-                bytesDeduped += chunk.size;
-                dedupedChunkIndices.push_back(chunkIdx);
-
-                // Get on-disk (compressed) size for reference counting
-                auto blockSizeResult = storage_->getBlockSize(chunk.hash);
-                size_t compressedSize =
-                    blockSizeResult ? static_cast<size_t>(blockSizeResult.value()) : chunk.size;
-
-                refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
-                                               .blockHash = chunk.hash,
-                                               .compressedSize = compressedSize,
-                                               .uncompressedSize = chunk.size});
-            } else {
-                // Store new chunk
-                auto storeResult = storage_->store(
-                    chunk.hash, std::span<const std::byte>(chunk.data.data(), chunk.data.size()));
-                if (!storeResult) {
-                    rollbackStore();
-                    return Result<StoreResult>(storeResult.error());
-                }
-                storedChunks.push_back(chunk.hash);
-
-                bytesStored += chunk.size;
-
-                // Get on-disk (compressed) size for reference counting
-                auto blockSizeResult = storage_->getBlockSize(chunk.hash);
-                size_t compressedSize =
-                    blockSizeResult ? static_cast<size_t>(blockSizeResult.value()) : chunk.size;
-
-                // Add initial reference with both compressed and uncompressed sizes
-                refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
-                                               .blockHash = chunk.hash,
-                                               .compressedSize = compressedSize,
-                                               .uncompressedSize = chunk.size});
-            }
-
-            // Report progress
-            reporter.addProgress(chunk.size);
+        auto result = storeChunkedContent(
+            fileHash, fileSize, fileInfo, metadata, chunks,
+            [](const chunking::Chunk& c) {
+                return std::span<const std::byte>(c.data.data(), c.data.size());
+            },
+            &reporter, startTime, /*recordPhases=*/true);
+        if (result) {
+            spdlog::debug("Stored file {} with hash {}, dedup ratio: {:.2f}%", path.string(),
+                          fileHash, result.value().dedupRatio() * 100);
         }
-        recordContentStorePhase("chunk_store_refs", chunkStoreStart);
-
-        const auto manifestCreateStart = std::chrono::steady_clock::now();
-        auto manifestData = createSerializedManifest(fileInfo, chunks);
-        if (!manifestData) {
-            rollbackStore();
-            return Result<StoreResult>(manifestData.error());
-        }
-        recordContentStorePhase("manifest_create", manifestCreateStart);
-
-        auto ensureDedupedChunksPresent = [&]() -> Result<void> {
-            // Now that ref_count >= 1 is committed in refs.db, GC can no longer delete these
-            // chunks. Re-verify any chunk we skipped storing due to dedup in case GC removed a
-            // zero-ref blob between our initial exists() probe and commitReferenceBatch().
-            for (const std::size_t idx : dedupedChunkIndices) {
-                const auto& chunk = chunks[idx];
-                auto stillThere = storage_->exists(chunk.hash);
-                if (!stillThere) {
-                    return stillThere.error();
-                }
-                if (!stillThere.value()) {
-                    auto restored =
-                        storage_->store(chunk.hash, std::span<const std::byte>(chunk.data.data(),
-                                                                               chunk.data.size()));
-                    if (!restored) {
-                        return restored.error();
-                    }
-                }
-            }
-            return {};
-        };
-
-        const auto manifestStoreStart = std::chrono::steady_clock::now();
-        auto manifestHash = fileHash + ".manifest";
-        refBatch.operations.push_back(
-            {.type = storage::RefDelta::Type::IncrementManifest, .blockHash = manifestHash});
-        auto manifestStoreResult =
-            storage_->store(manifestHash, std::span<const std::byte>(manifestData.value()));
-        if (!manifestStoreResult) {
-            if (reconcileAmbiguousManifestStore(manifestHash, manifestData.value(),
-                                                manifestStoreResult.error())) {
-                auto commitResult2 = commitReferenceBatch(std::move(refBatch));
-                if (!commitResult2) {
-                    cleanupStoredObject(manifestHash);
-                    return Result<StoreResult>(commitResult2.error());
-                }
-                if (auto verified = ensureDedupedChunksPresent(); !verified) {
-                    return Result<StoreResult>(verified.error());
-                }
-                {
-                    std::unique_lock lock(metadataMutex_);
-                    metadataStore_[fileHash] = sanitizeStoredMetadata(metadata, fileHash, fileSize);
-                }
-                updateStats(bytesStored, bytesDeduped, 0, 1, 1, 0, 0);
-                auto endTime = std::chrono::steady_clock::now();
-                auto duration =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime);
-                return StoreResult{.contentHash = fileHash,
-                                   .bytesStored = fileSize,
-                                   .bytesDeduped = bytesDeduped,
-                                   .duration = duration};
-            }
-            rollbackStore();
-            return Result<StoreResult>(manifestStoreResult.error());
-        }
-        recordContentStorePhase("manifest_store", manifestStoreStart);
-
-        // Commit references before metadata publication.
-        const auto refCommitStart = std::chrono::steady_clock::now();
-        auto commitResult = commitReferenceBatch(std::move(refBatch));
-        if (!commitResult) {
-            cleanupStoredObject(manifestHash);
-            return Result<StoreResult>(commitResult.error());
-        }
-        recordContentStorePhase("ref_commit", refCommitStart);
-        if (auto verified = ensureDedupedChunksPresent(); !verified) {
-            return Result<StoreResult>(verified.error());
-        }
-
-        const auto metadataStatsStart = std::chrono::steady_clock::now();
-        // Store manifest metadata only after durable data and refs commit.
-        {
-            std::unique_lock lock(metadataMutex_);
-            metadataStore_[fileHash] = sanitizeStoredMetadata(metadata, fileHash, fileSize);
-        }
-
-        // Update statistics
-        updateStats(bytesStored, bytesDeduped, 0, 1, 1, 0, 0);
-        recordContentStorePhase("metadata_stats", metadataStatsStart);
-
-        auto endTime = std::chrono::steady_clock::now();
-        recordContentStorePhase("store_total", startTime);
-        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime);
-
-        StoreResult result{.contentHash = fileHash,
-                           .bytesStored = fileSize,
-                           .bytesDeduped = bytesDeduped,
-                           .duration = duration};
-
-        spdlog::debug("Stored file {} with hash {}, dedup ratio: {:.2f}%", path.string(), fileHash,
-                      result.dedupRatio() * 100);
-
         return result;
     }
 
@@ -436,11 +259,7 @@ public:
         auto manifestHash = hash + ".manifest";
         auto manifestResult = storage_->retrieve(manifestHash);
         if (!manifestResult) {
-            const auto code = manifestResult.error().code;
-            const bool manifestMissing = code == ErrorCode::FileNotFound ||
-                                         code == ErrorCode::ChunkNotFound ||
-                                         code == ErrorCode::NotFound;
-            if (!manifestMissing) {
+            if (!isNotFoundError(manifestResult.error().code)) {
                 return Result<RetrieveResult>(manifestResult.error());
             }
 
@@ -555,80 +374,50 @@ public:
     // Stream-based store operation
     Result<StoreResult> storeStream(std::istream& stream, const ContentMetadata& metadata,
                                     ProgressCallback progress) override {
-        static std::atomic<std::uint64_t> streamTempSeq{0};
-        const auto seq = streamTempSeq.fetch_add(1, std::memory_order_relaxed);
-        auto tempPath =
-            config_.storagePath / "temp" /
-            ("store_" +
-             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "_" +
-             std::to_string(seq));
-        yams::common::ensureDirectories(tempPath.parent_path());
-
-        struct TempFileGuard {
-            std::filesystem::path path;
-            ~TempFileGuard() {
-                std::error_code ec;
-                std::filesystem::remove(path, ec);
-            }
-        } tempGuard{tempPath};
+        ScopedTempFile tempFile(config_.storagePath, "store");
 
         // Write stream to temporary file
         {
-            std::ofstream tempFile(tempPath, std::ios::binary);
-            if (!tempFile) {
+            std::ofstream out(tempFile.path, std::ios::binary);
+            if (!out) {
                 return Result<StoreResult>(ErrorCode::PermissionDenied);
             }
 
             if (stream.peek() != std::istream::traits_type::eof()) {
-                tempFile << stream.rdbuf();
+                out << stream.rdbuf();
             }
-            tempFile.flush();
-            if (!tempFile || stream.bad()) {
+            out.flush();
+            if (!out || stream.bad()) {
                 return Result<StoreResult>(ErrorCode::IOError);
             }
         }
 
         // Store using file-based method
-        return store(tempPath, metadata, progress);
+        return store(tempFile.path, metadata, progress);
     }
 
     // Stream-based retrieve operation
     Result<RetrieveResult> retrieveStream(const std::string& hash, std::ostream& output,
                                           ProgressCallback progress) override {
-        static std::atomic<std::uint64_t> retrieveTempSeq{0};
-        const auto seq = retrieveTempSeq.fetch_add(1, std::memory_order_relaxed);
-        auto tempPath =
-            config_.storagePath / "temp" /
-            (hash + "_" +
-             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "_" +
-             std::to_string(seq));
-        yams::common::ensureDirectories(tempPath.parent_path());
-
-        struct TempFileGuard {
-            std::filesystem::path path;
-            ~TempFileGuard() {
-                std::error_code ec;
-                std::filesystem::remove(path, ec);
-            }
-        } tempGuard{tempPath};
+        ScopedTempFile tempFile(config_.storagePath, hash);
 
         // Retrieve to temporary file
-        auto result = retrieve(hash, tempPath, progress);
+        auto result = retrieve(hash, tempFile.path, progress);
         if (!result) {
             return result;
         }
 
         // Stream file to output
-        std::ifstream tempFile(tempPath, std::ios::binary);
-        if (!tempFile) {
+        std::ifstream in(tempFile.path, std::ios::binary);
+        if (!in) {
             return Result<RetrieveResult>(ErrorCode::Unknown);
         }
 
-        if (tempFile.peek() != std::ifstream::traits_type::eof()) {
-            output << tempFile.rdbuf();
+        if (in.peek() != std::ifstream::traits_type::eof()) {
+            output << in.rdbuf();
         }
         output.flush();
-        if (!output || tempFile.bad()) {
+        if (!output || in.bad()) {
             return Result<RetrieveResult>(ErrorCode::IOError);
         }
 
@@ -653,9 +442,7 @@ public:
                                                                  uint64_t size) {
         auto manifestBytes = storage_->retrieve(hash + ".manifest");
         if (!manifestBytes) {
-            const auto code = manifestBytes.error().code;
-            if (code == ErrorCode::FileNotFound || code == ErrorCode::ChunkNotFound ||
-                code == ErrorCode::NotFound) {
+            if (isNotFoundError(manifestBytes.error().code)) {
                 return std::optional<ExistingManifest>{};
             }
             return manifestBytes.error();
@@ -813,7 +600,8 @@ public:
         }
 
         // For small data with no existing manifest, store directly without chunking while
-        // still tracking persistent reference counts so duplicate stores and restarts remain safe.
+        // still tracking persistent reference counts (coalesced through refWriter_ when
+        // available) so duplicate stores and restarts remain safe.
         if (data.size() <= config_.chunkSize) {
             auto existedRes = storage_->exists(dataHash);
             if (!existedRes) {
@@ -828,16 +616,17 @@ public:
             }
 
             if (refCounter_) {
-                auto tx = refCounter_->beginTransaction();
                 const size_t trackedSize = std::max<size_t>(1, data.size());
-                tx->increment(dataHash, trackedSize, trackedSize);
-                auto commitRes = tx->commit();
-                if (!commitRes) {
-                    tx->rollback();
+                storage::RefTransactionBatch refBatch;
+                refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
+                                               .blockHash = dataHash,
+                                               .compressedSize = trackedSize,
+                                               .uncompressedSize = trackedSize});
+                if (auto commitRes = commitReferenceBatch(std::move(refBatch)); !commitRes) {
                     return Result<StoreResult>(commitRes.error());
                 }
                 // Re-verify presence after ref_count >= 1 is committed in case GC collected a
-                // previously zero-ref direct object between exists()/store() and tx->commit().
+                // previously zero-ref direct object between exists()/store() and commit.
                 auto stillThere = storage_->exists(dataHash);
                 if (!stillThere) {
                     return Result<StoreResult>(stillThere.error());
@@ -850,10 +639,9 @@ public:
                 }
             }
 
-            // Store metadata
             {
                 std::unique_lock lock(metadataMutex_);
-                metadataStore_[dataHash] = metadata;
+                metadataStore_[dataHash] = sanitizeStoredMetadata(metadata, dataHash, data.size());
             }
 
             const uint64_t newBytes = existed ? 0 : data.size();
@@ -876,161 +664,20 @@ public:
         auto chunks = chunker_->chunkDataLazy(data);
         spdlog::debug("Data chunked into {} chunks (in-memory)", chunks.size());
 
-        // Store chunks and track deduplication
-        uint64_t bytesStored = 0;
-        uint64_t bytesDeduped = 0;
-
-        storage::RefTransactionBatch refBatch;
-        refBatch.operations.reserve(chunks.size());
-        std::vector<std::string> storedChunks;
-        std::vector<std::size_t> dedupedChunkIndices;
-
-        auto rollbackStore = []() {
-            // Chunk objects are content-addressed — do not delete by hash on rollback.
-        };
-
-        for (std::size_t chunkIdx = 0; chunkIdx < chunks.size(); ++chunkIdx) {
-            const auto& chunk = chunks[chunkIdx];
-            // Check if chunk already exists
-            auto existsResult = storage_->exists(chunk.hash);
-            if (!existsResult) {
-                rollbackStore();
-                return Result<StoreResult>(existsResult.error());
-            }
-
-            if (existsResult.value()) {
-                // Chunk already exists, just increment reference
-                bytesDeduped += chunk.size;
-                dedupedChunkIndices.push_back(chunkIdx);
-
-                // Get on-disk (compressed) size for reference counting
-                auto blockSizeResult = storage_->getBlockSize(chunk.hash);
-                size_t compressedSize =
-                    blockSizeResult ? static_cast<size_t>(blockSizeResult.value()) : chunk.size;
-
-                refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
-                                               .blockHash = chunk.hash,
-                                               .compressedSize = compressedSize,
-                                               .uncompressedSize = chunk.size});
-            } else {
-                // Store new chunk — use source buffer subspan (lazy chunks have no data copy)
-                auto storeResult =
-                    storage_->store(chunk.hash, data.subspan(chunk.offset, chunk.size));
-                if (!storeResult) {
-                    rollbackStore();
-                    return Result<StoreResult>(storeResult.error());
-                }
-                storedChunks.push_back(chunk.hash);
-
-                bytesStored += chunk.size;
-
-                // Get on-disk (compressed) size for reference counting
-                auto blockSizeResult = storage_->getBlockSize(chunk.hash);
-                size_t compressedSize =
-                    blockSizeResult ? static_cast<size_t>(blockSizeResult.value()) : chunk.size;
-
-                // Add initial reference with both compressed and uncompressed sizes
-                refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
-                                               .blockHash = chunk.hash,
-                                               .compressedSize = compressedSize,
-                                               .uncompressedSize = chunk.size});
-            }
-        }
-
-        // Create file info for manifest
         FileInfo fileInfo{.hash = dataHash,
                           .size = data.size(),
                           .mimeType = metadata.mimeType,
                           .createdAt = metadata.createdAt,
                           .originalName = metadata.name};
 
-        auto manifestData = createSerializedManifest(fileInfo, chunks);
-        if (!manifestData) {
-            rollbackStore();
-            return Result<StoreResult>(manifestData.error());
+        auto result = storeChunkedContent(
+            dataHash, data.size(), fileInfo, metadata, chunks,
+            [data](const chunking::Chunk& c) { return data.subspan(c.offset, c.size); },
+            /*reporter=*/nullptr, startTime, /*recordPhases=*/false);
+        if (result) {
+            spdlog::debug("Stored data with hash {}, dedup ratio: {:.2f}%", dataHash,
+                          result.value().dedupRatio() * 100);
         }
-
-        auto ensureDedupedChunksPresent = [&]() -> Result<void> {
-            for (const std::size_t idx : dedupedChunkIndices) {
-                const auto& chunk = chunks[idx];
-                auto stillThere = storage_->exists(chunk.hash);
-                if (!stillThere) {
-                    return stillThere.error();
-                }
-                if (!stillThere.value()) {
-                    auto restored =
-                        storage_->store(chunk.hash, data.subspan(chunk.offset, chunk.size));
-                    if (!restored) {
-                        return restored.error();
-                    }
-                }
-            }
-            return {};
-        };
-
-        auto manifestHash = dataHash + ".manifest";
-        refBatch.operations.push_back(
-            {.type = storage::RefDelta::Type::IncrementManifest, .blockHash = manifestHash});
-        auto manifestStoreResult =
-            storage_->store(manifestHash, std::span<const std::byte>(manifestData.value()));
-        if (!manifestStoreResult) {
-            if (reconcileAmbiguousManifestStore(manifestHash, manifestData.value(),
-                                                manifestStoreResult.error())) {
-                auto commitResult2 = commitReferenceBatch(std::move(refBatch));
-                if (!commitResult2) {
-                    cleanupStoredObject(manifestHash);
-                    return Result<StoreResult>(commitResult2.error());
-                }
-                if (auto verified = ensureDedupedChunksPresent(); !verified) {
-                    return Result<StoreResult>(verified.error());
-                }
-                {
-                    std::unique_lock lock(metadataMutex_);
-                    metadataStore_[dataHash] = metadata;
-                }
-                updateStats(bytesStored, bytesDeduped, 0, 1, 1, 0, 0);
-                auto endTime = std::chrono::steady_clock::now();
-                auto duration =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime);
-                return StoreResult{.contentHash = dataHash,
-                                   .bytesStored = data.size(),
-                                   .bytesDeduped = bytesDeduped,
-                                   .duration = duration};
-            }
-            rollbackStore();
-            return Result<StoreResult>(manifestStoreResult.error());
-        }
-
-        // Commit references before metadata publication.
-        auto commitResult = commitReferenceBatch(std::move(refBatch));
-        if (!commitResult) {
-            cleanupStoredObject(manifestHash);
-            return Result<StoreResult>(commitResult.error());
-        }
-        if (auto verified = ensureDedupedChunksPresent(); !verified) {
-            return Result<StoreResult>(verified.error());
-        }
-
-        // Store manifest metadata only after durable data and refs commit.
-        {
-            std::unique_lock lock(metadataMutex_);
-            metadataStore_[dataHash] = metadata;
-        }
-
-        // Update statistics
-        updateStats(bytesStored, bytesDeduped, 0, 1, 1, 0, 0);
-
-        auto endTime = std::chrono::steady_clock::now();
-        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime);
-
-        StoreResult result{.contentHash = dataHash,
-                           .bytesStored = data.size(),
-                           .bytesDeduped = bytesDeduped,
-                           .duration = duration};
-
-        spdlog::debug("Stored data with hash {}, dedup ratio: {:.2f}%", dataHash,
-                      result.dedupRatio() * 100);
-
         return result;
     }
 
@@ -1103,9 +750,7 @@ public:
                 updateStats(0, 0, data.size(), 0, 0, 1, 0);
                 return data;
             }
-        } else if (dataResult.error().code != ErrorCode::ChunkNotFound &&
-                   dataResult.error().code != ErrorCode::FileNotFound &&
-                   dataResult.error().code != ErrorCode::NotFound) {
+        } else if (!isNotFoundError(dataResult.error().code)) {
             return dataResult.error();
         }
 
@@ -1194,10 +839,7 @@ public:
         auto manifestResult = storage_->retrieve(manifestHash);
         if (!manifestResult) {
             const auto errorCode = manifestResult.error().code;
-            const bool manifestMissing = errorCode == ErrorCode::FileNotFound ||
-                                         errorCode == ErrorCode::ChunkNotFound ||
-                                         errorCode == ErrorCode::NotFound;
-            if (!manifestMissing) {
+            if (!isNotFoundError(errorCode)) {
                 if (errorCode == ErrorCode::InvalidArgument) {
                     return Result<bool>(false);
                 }
@@ -2063,20 +1705,8 @@ private:
         }
         prepared.fileSize = std::filesystem::file_size(path);
 
-        const auto trustedHint = prepared.metadata.tags.find(std::string{kTrustedHashHintTag});
-        if (trustedHint != prepared.metadata.tags.end() && trustedHint->second == "1" &&
-            !prepared.metadata.contentHash.empty() && prepared.metadata.size == prepared.fileSize) {
-            bool mtimeMatches = true;
-            const auto mtimeIt = prepared.metadata.tags.find(std::string{kHashHintMtimeNsTag});
-            if (mtimeIt != prepared.metadata.tags.end()) {
-                std::error_code ec;
-                const auto currentMtime = std::filesystem::last_write_time(path, ec);
-                const auto expectedMtime = parseInt64(mtimeIt->second);
-                mtimeMatches = !ec && expectedMtime && *expectedMtime == fileTimeNs(currentMtime);
-            }
-            if (mtimeMatches) {
-                prepared.fileHash = prepared.metadata.contentHash;
-            }
+        if (auto hint = resolveTrustedHashHint(path, prepared.fileSize, prepared.metadata)) {
+            prepared.fileHash = std::move(*hint);
         }
         if (prepared.fileHash.empty()) {
             const auto* rabinChunker = dynamic_cast<const chunking::RabinChunker*>(chunker_.get());
@@ -2281,10 +1911,123 @@ private:
         return result;
     }
 
-    void cleanupStoredObjects(std::span<const std::string> hashes) {
-        for (auto it = hashes.rbegin(); it != hashes.rend(); ++it) {
-            cleanupStoredObject(*it);
+    template <typename ChunkBytesFn>
+    Result<StoreResult>
+    storeChunkedContent(const std::string& contentHash, uint64_t contentSize,
+                        const FileInfo& fileInfo, const ContentMetadata& metadata,
+                        std::span<const chunking::Chunk> chunks, ChunkBytesFn chunkBytes,
+                        ProgressReporter* reporter, std::chrono::steady_clock::time_point startTime,
+                        bool recordPhases) {
+        uint64_t bytesStored = 0;
+        uint64_t bytesDeduped = 0;
+
+        storage::RefTransactionBatch refBatch;
+        refBatch.operations.reserve(chunks.size() + 1);
+        std::vector<std::size_t> dedupedChunkIndices;
+
+        const auto chunkStoreStart = std::chrono::steady_clock::now();
+        for (std::size_t chunkIdx = 0; chunkIdx < chunks.size(); ++chunkIdx) {
+            const auto& chunk = chunks[chunkIdx];
+            auto existsResult = storage_->exists(chunk.hash);
+            if (!existsResult) {
+                return Result<StoreResult>(existsResult.error());
+            }
+
+            if (existsResult.value()) {
+                bytesDeduped += chunk.size;
+                dedupedChunkIndices.push_back(chunkIdx);
+            } else {
+                auto storeResult = storage_->store(chunk.hash, chunkBytes(chunk));
+                if (!storeResult) {
+                    return Result<StoreResult>(storeResult.error());
+                }
+                bytesStored += chunk.size;
+            }
+
+            auto blockSizeResult = storage_->getBlockSize(chunk.hash);
+            const size_t compressedSize =
+                blockSizeResult ? static_cast<size_t>(blockSizeResult.value()) : chunk.size;
+            refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
+                                           .blockHash = chunk.hash,
+                                           .compressedSize = compressedSize,
+                                           .uncompressedSize = chunk.size});
+
+            if (reporter) {
+                reporter->addProgress(chunk.size);
+            }
         }
+        if (recordPhases) {
+            recordContentStorePhase("chunk_store_refs", chunkStoreStart);
+        }
+
+        const auto manifestCreateStart = std::chrono::steady_clock::now();
+        auto manifestData = createSerializedManifest(fileInfo, chunks);
+        if (!manifestData) {
+            return Result<StoreResult>(manifestData.error());
+        }
+        if (recordPhases) {
+            recordContentStorePhase("manifest_create", manifestCreateStart);
+        }
+
+        const auto manifestStoreStart = std::chrono::steady_clock::now();
+        const auto manifestHash = contentHash + ".manifest";
+        refBatch.operations.push_back(
+            {.type = storage::RefDelta::Type::IncrementManifest, .blockHash = manifestHash});
+        auto manifestStoreResult =
+            storage_->store(manifestHash, std::span<const std::byte>(manifestData.value()));
+        if (!manifestStoreResult &&
+            !reconcileAmbiguousManifestStore(manifestHash, manifestData.value(),
+                                             manifestStoreResult.error())) {
+            return Result<StoreResult>(manifestStoreResult.error());
+        }
+        if (recordPhases) {
+            recordContentStorePhase("manifest_store", manifestStoreStart);
+        }
+
+        // Commit references before metadata publication.
+        const auto refCommitStart = std::chrono::steady_clock::now();
+        if (auto commitResult = commitReferenceBatch(std::move(refBatch)); !commitResult) {
+            cleanupStoredObject(manifestHash);
+            return Result<StoreResult>(commitResult.error());
+        }
+        if (recordPhases) {
+            recordContentStorePhase("ref_commit", refCommitStart);
+        }
+
+        // Now that ref_count >= 1 is committed in refs.db, GC can no longer delete these chunks.
+        // Re-verify any chunk we skipped storing due to dedup in case GC removed a zero-ref blob
+        // between our initial exists() probe and commitReferenceBatch().
+        for (const std::size_t idx : dedupedChunkIndices) {
+            const auto& chunk = chunks[idx];
+            auto stillThere = storage_->exists(chunk.hash);
+            if (!stillThere) {
+                return Result<StoreResult>(stillThere.error());
+            }
+            if (!stillThere.value()) {
+                if (auto restored = storage_->store(chunk.hash, chunkBytes(chunk)); !restored) {
+                    return Result<StoreResult>(restored.error());
+                }
+            }
+        }
+
+        const auto metadataStatsStart = std::chrono::steady_clock::now();
+        {
+            std::unique_lock lock(metadataMutex_);
+            metadataStore_[contentHash] =
+                sanitizeStoredMetadata(metadata, contentHash, contentSize);
+        }
+        updateStats(bytesStored, bytesDeduped, 0, 1, 1, 0, 0);
+        if (recordPhases) {
+            recordContentStorePhase("metadata_stats", metadataStatsStart);
+            recordContentStorePhase("store_total", startTime);
+        }
+
+        const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - startTime);
+        return StoreResult{.contentHash = contentHash,
+                           .bytesStored = contentSize,
+                           .bytesDeduped = bytesDeduped,
+                           .duration = duration};
     }
 
     void cleanupStoredObject(const std::string& hash) {
