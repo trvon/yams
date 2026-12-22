@@ -413,6 +413,31 @@ std::unique_ptr<StatementCache> createReferenceStatementCache(Database& db) {
     return stmtCache;
 }
 
+// Drops the per-commit WAL sync for the enclosing scope. The caller must hold the exclusive
+// connection lock, and any transaction must end before the scope does.
+class RelaxedWalSync {
+public:
+    RelaxedWalSync(Database& db, bool enabled) : db_(enabled ? &db : nullptr) {
+        if (db_) {
+            db_->execute("PRAGMA synchronous = NORMAL");
+        }
+    }
+    ~RelaxedWalSync() {
+        if (db_) {
+            try {
+                db_->execute("PRAGMA synchronous = FULL");
+            } catch (const std::exception& e) {
+                spdlog::error("Failed to restore PRAGMA synchronous = FULL: {}", e.what());
+            }
+        }
+    }
+    RelaxedWalSync(const RelaxedWalSync&) = delete;
+    RelaxedWalSync& operator=(const RelaxedWalSync&) = delete;
+
+private:
+    Database* db_;
+};
+
 bool isTransientInitLock(const std::string& message) {
     return message.find("database is locked") != std::string::npos ||
            message.find("database table is locked") != std::string::npos ||
@@ -840,6 +865,9 @@ Result<bool>
 ReferenceCounter::collectIfUnreferenced(std::string_view blockHash,
                                         const std::function<Result<void>()>& removeBlock) {
     return withDbLocked<bool>(pImpl, true, "collectIfUnreferenced", [&]() -> Result<bool> {
+        // The decrement to zero is already durable. Pruning the row is cleanup: if a crash loses
+        // it, GC collects the row again, so this WAL commit does not need its own sync.
+        const RelaxedWalSync relaxedSync(*pImpl->db, pImpl->config.enableWAL);
         // Acquire SQLite RESERVED write lock before checking ref_count so a concurrent process
         // cannot increment 0 -> 1 between the check and removeBlock().
         pImpl->db->execute("BEGIN IMMEDIATE");
