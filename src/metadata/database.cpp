@@ -631,11 +631,11 @@ Result<void> Database::checkFullIntegrity(const std::function<bool()>& shouldCan
     return runIntegrityCheckPragma(db_, "PRAGMA integrity_check", "integrity_check", shouldCancel);
 }
 
-Result<void> Database::beginTransaction() {
+Result<void> Database::beginTransaction(bool immediate) {
     if (inTransaction_) {
         return Error{ErrorCode::InvalidState, "Already in transaction"};
     }
-    auto result = execute("BEGIN");
+    auto result = execute(immediate ? "BEGIN IMMEDIATE" : "BEGIN");
     if (result) {
         inTransaction_ = true;
     }
