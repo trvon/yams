@@ -13,12 +13,12 @@
 
 using namespace std::chrono_literals;
 
-TEST_CASE("awaitResultSync drains a cancelled coroutine before returning a timeout",
+TEST_CASE("awaitResultSyncDrained drains a cancelled coroutine before returning a timeout",
           "[daemon][client][timeout]") {
     auto coroutineExited = std::make_shared<std::atomic<bool>>(false);
 
     const auto startedAt = std::chrono::steady_clock::now();
-    const auto result = yams::daemon::detail::awaitResultSync<void>(
+    const auto result = yams::daemon::detail::awaitResultSyncDrained<void>(
         yams::daemon::GlobalIOContext::global_executor(),
         [coroutineExited]() -> boost::asio::awaitable<yams::Result<void>> {
             struct ExitMark {
