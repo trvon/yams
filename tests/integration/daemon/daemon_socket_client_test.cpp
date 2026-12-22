@@ -1987,6 +1987,8 @@ TEST_CASE("Daemon client repair request execution", "[daemon][socket][requests][
     RepairRequest repairReq;
     repairReq.repairOrphans = true;
     repairReq.dryRun = true;
+    // The daemon defers background scans while the host is busy.
+    repairReq.foreground = true;
     repairReq.verbose = true;
 
     std::vector<RepairEvent> events;
