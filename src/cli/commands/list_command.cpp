@@ -1,6 +1,9 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
+
+#include <boost/asio/detached.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
