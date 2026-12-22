@@ -357,8 +357,7 @@ DocumentIngestionService::addViaDaemon(const AddOptions& opts) const {
         [client = std::move(client), opts]() mutable {
             return addViaDaemonWithClient(std::move(client), std::move(opts));
         },
-        detail::calculateAddTimeout(opts), "add",
-        yams::daemon::detail::AtDeadline::FinishInBackground);
+        detail::calculateAddTimeout(opts), "add");
 }
 
 boost::asio::awaitable<BatchAddResult>
@@ -445,8 +444,7 @@ DocumentIngestionService::deleteDocument(const DeleteOptions& opts) const {
     return yams::daemon::detail::awaitResultSync<yams::daemon::DeleteResponse>(
         yams::daemon::GlobalIOContext::global_executor(),
         [client = std::move(client), dreq = std::move(dreq)]() { return client->remove(dreq); },
-        std::chrono::milliseconds(std::max(1, opts.timeoutMs)), "delete",
-        yams::daemon::detail::AtDeadline::FinishInBackground);
+        std::chrono::milliseconds(std::max(1, opts.timeoutMs)), "delete");
 }
 
 Result<yams::daemon::UpdateDocumentResponse>
@@ -465,8 +463,7 @@ DocumentIngestionService::updateDocument(const UpdateOptions& opts) const {
         [client = std::move(client), dreq = std::move(dreq)]() {
             return client->updateDocument(dreq);
         },
-        std::chrono::milliseconds(std::max(1, opts.timeoutMs)), "update",
-        yams::daemon::detail::AtDeadline::FinishInBackground);
+        std::chrono::milliseconds(std::max(1, opts.timeoutMs)), "update");
 }
 
 } // namespace yams::app::services

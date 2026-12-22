@@ -14,12 +14,12 @@
 
 using namespace std::chrono_literals;
 
-TEST_CASE("awaitResultSync drains a cancelled coroutine before returning a timeout",
+TEST_CASE("awaitResultSyncDrained drains a cancelled coroutine before returning a timeout",
           "[daemon][client][timeout]") {
     auto coroutineExited = std::make_shared<std::atomic<bool>>(false);
 
     const auto startedAt = std::chrono::steady_clock::now();
-    const auto result = yams::daemon::detail::awaitResultSync<void>(
+    const auto result = yams::daemon::detail::awaitResultSyncDrained<void>(
         yams::daemon::GlobalIOContext::global_executor(),
         [coroutineExited]() -> boost::asio::awaitable<yams::Result<void>> {
             struct ExitMark {
@@ -55,7 +55,7 @@ TEST_CASE("awaitResultSync finishes owned work in the background when asked",
             finished->set_value();
             co_return yams::Result<void>();
         },
-        10ms, "background", yams::daemon::detail::AtDeadline::FinishInBackground);
+        10ms, "background");
 
     REQUIRE_FALSE(result);
     CHECK(result.error().code == yams::ErrorCode::Timeout);
@@ -63,13 +63,13 @@ TEST_CASE("awaitResultSync finishes owned work in the background when asked",
     CHECK(finishedFuture.wait_for(5s) == std::future_status::ready);
 }
 
-TEST_CASE("awaitResultSync stops waiting for a coroutine that ignores cancellation",
+TEST_CASE("awaitResultSyncDrained stops waiting for a coroutine that ignores cancellation",
           "[daemon][client][timeout]") {
     auto release = std::make_shared<std::promise<void>>();
     auto finished = std::make_shared<std::promise<void>>();
     auto finishedFuture = finished->get_future();
 
-    const auto result = yams::daemon::detail::awaitResultSync<void>(
+    const auto result = yams::daemon::detail::awaitResultSyncDrained<void>(
         yams::daemon::GlobalIOContext::global_executor(),
         [release, finished]() -> boost::asio::awaitable<yams::Result<void>> {
             release->get_future().wait();
