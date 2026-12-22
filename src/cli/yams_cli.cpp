@@ -673,7 +673,7 @@ int YamsCLI::runPendingCommand() {
     }
 
     const auto execStart = std::chrono::steady_clock::now();
-    auto result = yams::daemon::detail::awaitResultSync<void>(
+    auto result = yams::daemon::detail::awaitResultSyncDrained<void>(
         executor_, [this] { return pendingCommand_->executeAsync(); }, std::chrono::minutes(10),
         "Command");
     cli_perf_trace(result || result.error().code != ErrorCode::Timeout ? "cli.command_wait.complete"
