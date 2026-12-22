@@ -852,7 +852,10 @@ if catch2_dep.found()
   }]
 
   catch2_daemon_client_link_exe = executable('catch2_daemon_client_link',
-    files('unit/daemon/daemon_client_link_catch2_test.cpp'),
+    files(
+      'unit/daemon/await_result_sync_catch2_test.cpp',
+      'unit/daemon/daemon_client_link_catch2_test.cpp',
+    ),
     dependencies: [catch2_dep, catch2_main_dep, dependency('yams_daemon_client')],
     cpp_args: test_cpp_noerror_args,
     build_rpath: ':'.join(_test_rpaths),
@@ -2298,24 +2301,83 @@ if catch2_dep.found()
     version_header,
     files(
       'unit/cli/cli_test_cleanup_listener.cpp',
-      'unit/cli/add_command_stdin_catch2_test.cpp',
-      'unit/cli/agent_ux_cli_flags_and_list_pagination_catch2_test.cpp',
-      'unit/cli/graph_ingest_cli_catch2_test.cpp',
       'unit/cli/command_registry_catch2_test.cpp',
-      'unit/cli/content_roundtrip_catch2_test.cpp',
       'unit/cli/completion_command_catch2_test.cpp',
-      'unit/cli/delete_command_catch2_test.cpp',
-      'unit/cli/download_command_catch2_test.cpp',
       'unit/cli/error_format_contract_catch2_test.cpp',
       'unit/cli/exit_code_contract_catch2_test.cpp',
+      'unit/cli/watch_command_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: cli_test_deps,
+    cpp_args: cli_test_cpp_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_cli_content_commands_exe = executable('catch2_cli_content_commands',
+    version_header,
+    files(
+      'unit/cli/cli_test_cleanup_listener.cpp',
+      'unit/cli/add_command_stdin_catch2_test.cpp',
+      'unit/cli/content_roundtrip_catch2_test.cpp',
+      'unit/cli/delete_command_catch2_test.cpp',
+      'unit/cli/download_command_catch2_test.cpp',
+      'unit/cli/name_resolution_contract_catch2_test.cpp',
+      'unit/cli/update_command_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: cli_test_deps,
+    cpp_args: cli_test_cpp_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_cli_query_commands_exe = executable('catch2_cli_query_commands',
+    version_header,
+    files(
+      'unit/cli/cli_test_cleanup_listener.cpp',
+      'unit/cli/agent_ux_cli_flags_and_list_pagination_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: cli_test_deps,
+    cpp_args: cli_test_cpp_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_cli_grep_commands_exe = executable('catch2_cli_grep_commands',
+    version_header,
+    files(
+      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/grep_output_contract_catch2_test.cpp',
       'unit/cli/list_time_filters_catch2_test.cpp',
-      'unit/cli/watch_command_catch2_test.cpp',
-      # init_command_catch2_test.cpp runs in its own cli_init_command target (serial).
-      'unit/cli/name_resolution_contract_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: cli_test_deps,
+    cpp_args: cli_test_cpp_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_cli_status_commands_exe = executable('catch2_cli_status_commands',
+    version_header,
+    files(
+      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/search_no_match_contract_catch2_test.cpp',
       'unit/cli/status_data_dir_catch2_test.cpp',
-      'unit/cli/update_command_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: cli_test_deps,
+    cpp_args: cli_test_cpp_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_cli_graph_commands_exe = executable('catch2_cli_graph_commands',
+    version_header,
+    files(
+      'unit/cli/cli_test_cleanup_listener.cpp',
+      'unit/cli/graph_ingest_cli_catch2_test.cpp',
     ),
     include_directories: incs,
     dependencies: cli_test_deps,
@@ -3990,6 +4052,41 @@ if catch2_dep.found()
 
   test('cli_commands', catch2_cli_commands_exe,
     suite: ['catch2', 'unit', 'cli', 'commands'],
+    env: cli_test_env,
+    depends: [yams_cli_exe, version_header],
+    timeout: 180
+  )
+
+  test('cli_content_commands', catch2_cli_content_commands_exe,
+    suite: ['catch2', 'unit', 'cli', 'commands'],
+    env: cli_test_env,
+    depends: [yams_cli_exe, version_header],
+    timeout: 180
+  )
+
+  test('cli_query_commands', catch2_cli_query_commands_exe,
+    suite: ['catch2', 'unit', 'cli', 'commands'],
+    env: cli_test_env,
+    depends: [yams_cli_exe, version_header],
+    timeout: 180
+  )
+
+  test('cli_grep_commands', catch2_cli_grep_commands_exe,
+    suite: ['catch2', 'unit', 'cli', 'commands', 'grep'],
+    env: cli_test_env,
+    depends: [yams_cli_exe, version_header],
+    timeout: 180
+  )
+
+  test('cli_status_commands', catch2_cli_status_commands_exe,
+    suite: ['catch2', 'unit', 'cli', 'commands', 'status'],
+    env: cli_test_env,
+    depends: [yams_cli_exe, version_header],
+    timeout: 180
+  )
+
+  test('cli_graph_commands', catch2_cli_graph_commands_exe,
+    suite: ['catch2', 'unit', 'cli', 'commands', 'graph'],
     env: cli_test_env,
     depends: [yams_cli_exe, version_header],
     timeout: 180

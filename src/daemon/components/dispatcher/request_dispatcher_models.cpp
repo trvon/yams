@@ -1,5 +1,8 @@
 // Split from RequestDispatcher.cpp: model-related handlers
 #include <spdlog/spdlog.h>
+
+#include <boost/asio/detached.hpp>
+
 #include <cstdlib>
 #include <yams/common/utf8_utils.h>
 #include <yams/config/config_helpers.h>
