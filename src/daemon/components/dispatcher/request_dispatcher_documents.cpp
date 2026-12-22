@@ -897,6 +897,27 @@ RequestDispatcher::handleAddDocumentRequest(const AddDocumentRequest& req) {
                 req.waitForProcessing || !req.expectHash.empty() || req.immutable ||
                 !req.lockMetaKeys.empty() || req.maxActiveLeases > 0 ||
                 (!isDir && !req.recursive && envRequestsSyncSingleFileAdd());
+            LifecycleSnapshot lifecycle;
+            try {
+                if (lifecycle_) {
+                    lifecycle = lifecycle_->getLifecycleSnapshot();
+                }
+            } catch (...) {
+                lifecycle = {}; // Unknown: handled like a daemon that is still starting.
+            }
+            // Nothing will read the queue in these states, so "queued" would lose the add.
+            if (lifecycle.state == LifecycleState::Failed ||
+                lifecycle.state == LifecycleState::Stopping ||
+                lifecycle.state == LifecycleState::Stopped) {
+                if (state_) {
+                    state_->stats.addRequestsRejected.fetch_add(1, std::memory_order_acq_rel);
+                }
+                co_return yams::daemon::dispatch::makeErrorResponse(
+                    ErrorCode::InvalidState,
+                    lifecycle.state == LifecycleState::Failed
+                        ? "Not added: the daemon failed to start: " + lifecycle.lastError
+                        : std::string("Not added: the daemon is stopping"));
+            }
             if (!ResourceGovernor::instance().canAdmitWork()) {
                 if (synchronousRequested) {
                     if (state_) {
@@ -913,16 +934,8 @@ RequestDispatcher::handleAddDocumentRequest(const AddDocumentRequest& req) {
             }
 
             // Check if daemon is ready for synchronous operations
-            bool daemonReady = false;
-            if (lifecycle_) {
-                try {
-                    auto lifecycleSnapshot = lifecycle_->getLifecycleSnapshot();
-                    daemonReady = (lifecycleSnapshot.state == LifecycleState::Ready ||
-                                   lifecycleSnapshot.state == LifecycleState::Degraded);
-                } catch (...) {
-                    daemonReady = false;
-                }
-            }
+            const bool daemonReady = lifecycle.state == LifecycleState::Ready ||
+                                     lifecycle.state == LifecycleState::Degraded;
 
             if (!daemonReady && synchronousRequested) {
                 if (state_) {

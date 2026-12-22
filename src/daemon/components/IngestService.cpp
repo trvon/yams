@@ -115,6 +115,23 @@ void postIngestWake(const std::shared_ptr<IngestService::WakeState>& wake) {
         }
     });
 }
+
+// With kPollerExitBudget and the WorkCoordinator joins this stays inside
+// shutdown_budget::kDefaultGracefulShutdownWaitTimeout, after which the daemon is killed.
+constexpr auto kDrainBudget = std::chrono::seconds(30);
+constexpr auto kPollerExitBudget = std::chrono::seconds(15);
+
+using StoreTask = InternalEventBus::StoreDocumentTask;
+
+auto storeTaskChannel() {
+    return InternalEventBus::instance().get_or_create_channel<StoreTask>(
+        "store_document_tasks",
+        static_cast<std::size_t>(TuneAdvisor::storeDocumentChannelCapacity()));
+}
+
+std::string taskLabel(const StoreTask& task) {
+    return task.request.path.empty() ? task.request.name : task.request.path;
+}
 } // namespace
 
 IngestService::IngestService(ServiceManager* sm, WorkCoordinator* coordinator)
@@ -162,7 +179,7 @@ void IngestService::notifyLifecycle() {
 
 void IngestService::stop() {
     YAMS_ZONE_SCOPED_N("IngestService::stop");
-    stop_.store(true);
+    const bool firstStop = !stop_.exchange(true);
     {
         std::lock_guard<std::mutex> lock(gIngestWakeMutex);
         if (gActiveIngestWake == wake_) {
@@ -175,7 +192,8 @@ void IngestService::stop() {
     notifyLifecycle();
     spdlog::info("[IngestService] Stop requested");
 
-    constexpr auto kWaitBudget = std::chrono::milliseconds(15000);
+    const std::chrono::milliseconds kWaitBudget =
+        firstStop ? kDrainBudget + kPollerExitBudget : kPollerExitBudget;
     auto deadline = std::chrono::steady_clock::now() + kWaitBudget;
     bool exited = false;
     {
@@ -190,6 +208,55 @@ void IngestService::stop() {
         spdlog::warn("[IngestService] Stop timed out after {}ms waiting for channel poller to "
                      "exit",
                      kWaitBudget.count());
+        return;
+    }
+    dropQueued();
+}
+
+void IngestService::dropQueued() {
+    const auto channel = storeTaskChannel();
+    StoreTask task;
+    while (channel->try_pop(task)) {
+        unsaved_.push_back(taskLabel(task));
+    }
+    if (unsaved_.empty()) {
+        return;
+    }
+    spdlog::error(
+        "[IngestService] {} queued add(s) were not saved before shutdown; add them again:",
+        unsaved_.size());
+    for (const auto& label : unsaved_) {
+        spdlog::error("[IngestService] not saved: {}", label);
+    }
+    unsaved_.clear();
+}
+
+boost::asio::awaitable<void> IngestService::drainQueuedFiles() {
+    constexpr std::size_t kDrainBatch = 16;
+    const auto channel = storeTaskChannel();
+    const auto deadline = std::chrono::steady_clock::now() + kDrainBudget;
+    bool more = true;
+    while (more && std::chrono::steady_clock::now() < deadline) {
+        std::vector<StoreTask> batch;
+        StoreTask task;
+        while (batch.size() < kDrainBatch && (more = channel->try_pop(task))) {
+            // A folder is one task of unknown length that cannot be interrupted.
+            std::error_code ec;
+            if (task.request.recursive || std::filesystem::is_directory(task.request.path, ec)) {
+                unsaved_.push_back(taskLabel(task));
+            } else {
+                batch.push_back(std::move(task));
+            }
+        }
+        if (batch.empty()) {
+            continue;
+        }
+        try {
+            auto pending = co_await dispatchBatchToCoordinator(sm_, coordinator_, std::move(batch));
+            flushPendingPostIngestBatches(sm_, pending);
+        } catch (const std::exception& e) {
+            spdlog::error("[IngestService] task batch failed during shutdown: {}", e.what());
+        }
     }
 }
 
@@ -231,11 +298,7 @@ boost::asio::awaitable<void> IngestService::channelPoller() {
         }
     } runningGuard{running_, startGuard_, this};
 
-    const std::size_t channelCapacity =
-        static_cast<std::size_t>(TuneAdvisor::storeDocumentChannelCapacity());
-    auto channel =
-        InternalEventBus::instance().get_or_create_channel<InternalEventBus::StoreDocumentTask>(
-            "store_document_tasks", channelCapacity);
+    const auto channel = storeTaskChannel();
 
     boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
     {
@@ -339,6 +402,7 @@ boost::asio::awaitable<void> IngestService::channelPoller() {
         }
     }
 
+    co_await drainQueuedFiles();
     spdlog::info("[IngestService] Channel poller exited");
 }
 
