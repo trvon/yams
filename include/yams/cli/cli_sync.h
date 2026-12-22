@@ -21,7 +21,7 @@ inline yams::Result<T> run_sync(boost::asio::awaitable<yams::Result<T>> aw,
     if (timeout > std::chrono::duration<Rep, Period>::zero() && timeoutMs.count() == 0) {
         timeoutMs = std::chrono::milliseconds{1};
     }
-    return yams::daemon::detail::awaitResultSync<T>(
+    return yams::daemon::detail::awaitResultSyncDrained<T>(
         yams::daemon::GlobalIOContext::global_executor(), std::move(aw), timeoutMs,
         "CLI operation");
 }
