@@ -474,6 +474,26 @@ public:
         return bytes;
     }
 
+    Result<void> storeManifestChunk(const manifest::ChunkRef& chunk, const RangeReader& readRange) {
+        auto bytes = readManifestChunk(chunk, readRange);
+        if (!bytes) {
+            return bytes.error();
+        }
+        return storage_->store(chunk.hash, std::span<const std::byte>(bytes.value()));
+    }
+
+    // Call for every object of a store once its ref_count >= 1 is committed; from then on GC and
+    // remove() leave it alone. Before the commit, either could delete the object through a
+    // leftover zero-ref row, including one this store had just written.
+    template <typename RestoreFn>
+    Result<void> ensurePresent(std::string_view hash, RestoreFn&& restore) {
+        auto present = storage_->exists(hash);
+        if (!present) {
+            return present.error();
+        }
+        return present.value() ? Result<void>{} : std::forward<RestoreFn>(restore)();
+    }
+
     static RangeReader fileRangeReader(const std::filesystem::path& path) {
         return [path](uint64_t offset, uint32_t size) -> Result<std::vector<std::byte>> {
             std::ifstream in(path, std::ios::binary);
@@ -504,26 +524,17 @@ public:
         const std::string manifestHash = hash + ".manifest";
         storage::RefTransactionBatch refBatch;
         refBatch.operations.reserve(manifest.chunks.size() + 2);
-        std::vector<std::size_t> dedupedChunkIndices;
         uint64_t bytesStored = 0;
         uint64_t bytesDeduped = 0;
-        for (std::size_t chunkIdx = 0; chunkIdx < manifest.chunks.size(); ++chunkIdx) {
-            const auto& chunk = manifest.chunks[chunkIdx];
+        for (const auto& chunk : manifest.chunks) {
             auto exists = storage_->exists(chunk.hash);
             if (!exists) {
                 return exists.error();
             }
             if (exists.value()) {
                 bytesDeduped += chunk.size;
-                dedupedChunkIndices.push_back(chunkIdx);
             } else {
-                auto bytes = readManifestChunk(chunk, readRange);
-                if (!bytes) {
-                    return bytes.error();
-                }
-                if (auto stored =
-                        storage_->store(chunk.hash, std::span<const std::byte>(bytes.value()));
-                    !stored) {
+                if (auto stored = storeManifestChunk(chunk, readRange); !stored) {
                     return stored.error();
                 }
                 bytesStored += chunk.size;
@@ -542,24 +553,11 @@ public:
         if (auto committed = commitReferenceBatch(std::move(refBatch)); !committed) {
             return committed.error();
         }
-        // Re-verify deduped chunks after ref_count >= 1 is committed so a concurrent GC run
-        // cannot have deleted a zero-ref chunk between exists() and commitReferenceBatch().
-        for (const std::size_t idx : dedupedChunkIndices) {
-            const auto& chunk = manifest.chunks[idx];
-            auto stillThere = storage_->exists(chunk.hash);
-            if (!stillThere) {
-                return stillThere.error();
-            }
-            if (!stillThere.value()) {
-                auto bytes = readManifestChunk(chunk, readRange);
-                if (!bytes) {
-                    return bytes.error();
-                }
-                if (auto restored =
-                        storage_->store(chunk.hash, std::span<const std::byte>(bytes.value()));
-                    !restored) {
-                    return restored.error();
-                }
+        for (const auto& chunk : manifest.chunks) {
+            if (auto present =
+                    ensurePresent(chunk.hash, [&] { return storeManifestChunk(chunk, readRange); });
+                !present) {
+                return present.error();
             }
         }
         {
@@ -625,17 +623,10 @@ public:
                 if (auto commitRes = commitReferenceBatch(std::move(refBatch)); !commitRes) {
                     return Result<StoreResult>(commitRes.error());
                 }
-                // Re-verify presence after ref_count >= 1 is committed in case GC collected a
-                // previously zero-ref direct object between exists()/store() and commit.
-                auto stillThere = storage_->exists(dataHash);
-                if (!stillThere) {
-                    return Result<StoreResult>(stillThere.error());
-                }
-                if (!stillThere.value()) {
-                    auto restored = storage_->store(dataHash, data);
-                    if (!restored) {
-                        return Result<StoreResult>(restored.error());
-                    }
+                if (auto present =
+                        ensurePresent(dataHash, [&] { return storage_->store(dataHash, data); });
+                    !present) {
+                    return Result<StoreResult>(present.error());
                 }
             }
 
@@ -867,11 +858,17 @@ public:
                     transaction->rollback();
                     return Result<bool>(commitRes.error());
                 }
-                auto remaining = refCounter_->getRefCount(hash);
-                if (!remaining) {
-                    return Result<bool>(remaining.error());
+                // Check and delete under the refs DB lock, so another content's store cannot commit
+                // a reference to this block in between.
+                auto collected = refCounter_->collectIfUnreferenced(
+                    hash, [&] { return storage_->remove(hash); });
+                if (!collected) {
+                    if (isNotFoundError(collected.error().code)) {
+                        return Result<bool>(false);
+                    }
+                    return Result<bool>(collected.error());
                 }
-                if (remaining.value() > 0) {
+                if (!collected.value()) {
                     return Result<bool>(true);
                 }
             } else {
@@ -879,17 +876,17 @@ public:
                 if (!metadataStore_.contains(hash)) {
                     return Result<bool>(false);
                 }
-            }
-
-            auto directExists = storage_->exists(hash);
-            if (!directExists) {
-                return directExists.error();
-            }
-            if (!directExists.value()) {
-                return Result<bool>(false);
-            }
-            if (auto removed = storage_->remove(hash); !removed) {
-                return removed.error();
+                lock.unlock();
+                auto directExists = storage_->exists(hash);
+                if (!directExists) {
+                    return directExists.error();
+                }
+                if (!directExists.value()) {
+                    return Result<bool>(false);
+                }
+                if (auto removed = storage_->remove(hash); !removed) {
+                    return removed.error();
+                }
             }
             {
                 std::unique_lock lock(metadataMutex_);
@@ -1218,8 +1215,6 @@ public:
                 outcomes[i] = refsCommitted.error();
             }
         } else {
-            // Re-verify deduped chunks now that ref_count >= 1 is durable in refs.db, restoring
-            // any chunk that a concurrent GC run evicted between exists() and commit.
             for (std::size_t i = 0; i < prepared.size(); ++i) {
                 auto& item = prepared[i];
                 if (!item || outcomes[i]) {
@@ -1227,36 +1222,19 @@ public:
                 }
                 const auto readRange = fileRangeReader(paths[i]);
                 for (const auto& chunk : item->chunks) {
-                    if (chunkWriteIndex.contains(chunk.hash)) {
-                        continue;
-                    }
-                    auto stillThere = storage_->exists(chunk.hash);
-                    if (!stillThere) {
-                        outcomes[i] = stillThere.error();
-                        break;
-                    }
-                    if (!stillThere.value()) {
-                        Result<void> restored;
+                    auto present = ensurePresent(chunk.hash, [&]() -> Result<void> {
+                        // Chunks this batch wrote had their bytes moved into the write request.
                         if (!chunk.data.empty()) {
-                            restored = storage_->store(
-                                chunk.hash,
-                                std::span<const std::byte>(chunk.data.data(), chunk.data.size()));
-                        } else {
-                            manifest::ChunkRef ref{.hash = chunk.hash,
+                            return storage_->store(chunk.hash, chunk.data);
+                        }
+                        return storeManifestChunk({.hash = chunk.hash,
                                                    .offset = chunk.offset,
-                                                   .size = static_cast<uint32_t>(chunk.size)};
-                            auto bytes = readManifestChunk(ref, readRange);
-                            if (!bytes) {
-                                outcomes[i] = bytes.error();
-                                break;
-                            }
-                            restored = storage_->store(chunk.hash,
-                                                       std::span<const std::byte>(bytes.value()));
-                        }
-                        if (!restored) {
-                            outcomes[i] = restored.error();
-                            break;
-                        }
+                                                   .size = static_cast<uint32_t>(chunk.size)},
+                                                  readRange);
+                    });
+                    if (!present) {
+                        outcomes[i] = present.error();
+                        break;
                     }
                 }
             }
@@ -1923,11 +1901,9 @@ private:
 
         storage::RefTransactionBatch refBatch;
         refBatch.operations.reserve(chunks.size() + 1);
-        std::vector<std::size_t> dedupedChunkIndices;
 
         const auto chunkStoreStart = std::chrono::steady_clock::now();
-        for (std::size_t chunkIdx = 0; chunkIdx < chunks.size(); ++chunkIdx) {
-            const auto& chunk = chunks[chunkIdx];
+        for (const auto& chunk : chunks) {
             auto existsResult = storage_->exists(chunk.hash);
             if (!existsResult) {
                 return Result<StoreResult>(existsResult.error());
@@ -1935,7 +1911,6 @@ private:
 
             if (existsResult.value()) {
                 bytesDeduped += chunk.size;
-                dedupedChunkIndices.push_back(chunkIdx);
             } else {
                 auto storeResult = storage_->store(chunk.hash, chunkBytes(chunk));
                 if (!storeResult) {
@@ -1994,19 +1969,11 @@ private:
             recordContentStorePhase("ref_commit", refCommitStart);
         }
 
-        // Now that ref_count >= 1 is committed in refs.db, GC can no longer delete these chunks.
-        // Re-verify any chunk we skipped storing due to dedup in case GC removed a zero-ref blob
-        // between our initial exists() probe and commitReferenceBatch().
-        for (const std::size_t idx : dedupedChunkIndices) {
-            const auto& chunk = chunks[idx];
-            auto stillThere = storage_->exists(chunk.hash);
-            if (!stillThere) {
-                return Result<StoreResult>(stillThere.error());
-            }
-            if (!stillThere.value()) {
-                if (auto restored = storage_->store(chunk.hash, chunkBytes(chunk)); !restored) {
-                    return Result<StoreResult>(restored.error());
-                }
+        for (const auto& chunk : chunks) {
+            if (auto present = ensurePresent(
+                    chunk.hash, [&] { return storage_->store(chunk.hash, chunkBytes(chunk)); });
+                !present) {
+                return Result<StoreResult>(present.error());
             }
         }
 
