@@ -694,6 +694,14 @@ public:
             return Error{ErrorCode::NotFound, "Object not found"};
         }
         auto rawObj = std::move(storageRes).value();
+        if (crypto::SHA256Hasher::hash(std::span<const std::byte>(rawObj.data)) != hash) {
+            auto decoded = storage::bytesForContentHash(rawObj.data);
+            if (!decoded ||
+                crypto::SHA256Hasher::hash(std::span<const std::byte>(decoded.value())) != hash) {
+                return Error{ErrorCode::HashMismatch,
+                             "raw content bytes do not match the requested hash"};
+            }
+        }
         RawContent out;
         out.data = std::move(rawObj.data);
         if (rawObj.header) {
