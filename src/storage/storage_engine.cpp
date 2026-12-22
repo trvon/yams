@@ -283,9 +283,9 @@ struct StorageEngine::Impl {
     // and join fresh OS threads.
     struct BatchWritePool {
         using TaskFn = std::function<void()>;
-        // Cap persistent pool helpers at 7 (8 total concurrent writers including the caller thread)
-        // to bound idle thread footprint even when StorageConfig::maxConcurrentWriters is larger.
-        static constexpr std::size_t kMaxBatchPoolWorkers = 7;
+        // Bounds the idle threads (32 writers with the caller) when maxConcurrentWriters is larger.
+        // Writers mostly wait for syncs, and syncs that wait together share a disk commit.
+        static constexpr std::size_t kMaxBatchPoolWorkers = 31;
 
         std::mutex dispatchMutex;
         std::mutex stateMutex;

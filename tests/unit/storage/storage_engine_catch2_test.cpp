@@ -255,7 +255,7 @@ TEST_CASE_METHOD(StorageEngineFixture, "StorageEngine batch operations",
 
 TEST_CASE("StorageEngine bounds default durable writer fanout",
           "[storage][engine][batch][config][catch2]") {
-    CHECK(StorageConfig{}.maxConcurrentWriters == 16);
+    CHECK(StorageConfig{}.maxConcurrentWriters == 32);
 }
 
 TEST_CASE_METHOD(StorageEngineFixture, "StorageEngine concurrent reads",
