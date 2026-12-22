@@ -252,7 +252,8 @@ Result<T> runClientCallWithTimeout(const RetrievalOptions& opts, std::string_vie
                                    AwaitableFactory&& makeAwaitable) {
     return yams::daemon::detail::awaitResultSync<T>(
         selectExecutor(opts), std::forward<AwaitableFactory>(makeAwaitable),
-        std::chrono::milliseconds(std::max(1, opts.requestTimeoutMs)), opName);
+        std::chrono::milliseconds(std::max(1, opts.requestTimeoutMs)), opName,
+        yams::daemon::detail::AtDeadline::FinishInBackground);
 }
 
 std::shared_ptr<yams::daemon::DaemonClient>

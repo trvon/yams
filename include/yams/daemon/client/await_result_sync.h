@@ -3,6 +3,7 @@
 #include <chrono>
 #include <exception>
 #include <future>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -14,30 +15,49 @@
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/error.hpp>
-#include <boost/asio/use_future.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/system/system_error.hpp>
 
 #include <yams/core/types.h>
 
 namespace yams::daemon::detail {
 
+enum class AtDeadline {
+    // Cancel the coroutine and wait for it to finish, for coroutines that borrow caller state.
+    CancelAndDrain,
+    // Return at once and let the coroutine finish, for factories that own everything they use.
+    FinishInBackground,
+};
+
+// How long CancelAndDrain waits for a cancelled coroutine. One that ignores cancellation for
+// longer is left running and may still use state borrowed from the caller.
+inline constexpr std::chrono::milliseconds kCancelDrainLimit{5000};
+
 // Runs an awaitable factory on the supplied executor and synchronously returns its result.
-// A zero or negative timeout preserves the established unbounded-wait behavior. On timeout,
-// cancellation is requested and the coroutine is drained before returning so references captured
-// by the awaitable cannot outlive their caller.
+// A zero or negative timeout waits without a limit.
 template <typename T, typename AwaitableFactory>
 Result<T> awaitResultSync(boost::asio::any_io_executor executor, AwaitableFactory&& makeAwaitable,
                           std::chrono::milliseconds timeout = std::chrono::milliseconds{0},
-                          std::string_view operation = "Awaitable") {
+                          std::string_view operation = "Awaitable",
+                          AtDeadline atDeadline = AtDeadline::CancelAndDrain) {
     using Factory = std::decay_t<AwaitableFactory>;
 
-    boost::asio::cancellation_signal cancelSignal;
+    if (atDeadline == AtDeadline::CancelAndDrain) {
+        // Cancellation is not thread-safe: it must run on the same strand as the coroutine.
+        executor = boost::asio::make_strand(executor);
+    }
+
+    // The coroutine's cancellation state lives inside the signal, so the completion handler keeps
+    // the signal alive for a coroutine that outlasts this call.
+    auto cancelSignal = std::make_shared<boost::asio::cancellation_signal>();
+    auto promise = std::make_shared<std::promise<Result<T>>>();
+    auto future = promise->get_future();
     auto operationName = std::string(operation);
-    std::future<Result<T>> future;
 
     try {
-        future = boost::asio::co_spawn(
-            std::move(executor),
+        boost::asio::co_spawn(
+            executor,
             [makeAwaitable = Factory(std::forward<AwaitableFactory>(makeAwaitable)),
              operationName]() mutable -> boost::asio::awaitable<Result<T>> {
                 try {
@@ -57,7 +77,15 @@ Result<T> awaitResultSync(boost::asio::any_io_executor executor, AwaitableFactor
                                     operationName + " failed with unknown exception"};
                 }
             },
-            boost::asio::bind_cancellation_slot(cancelSignal.slot(), boost::asio::use_future));
+            boost::asio::bind_cancellation_slot(
+                cancelSignal->slot(),
+                [promise, cancelSignal](std::exception_ptr failure, Result<T> result) {
+                    if (failure) {
+                        promise->set_exception(std::move(failure));
+                    } else {
+                        promise->set_value(std::move(result));
+                    }
+                }));
     } catch (const std::exception& exception) {
         return Error{ErrorCode::InternalError,
                      operationName + " failed to start: " + exception.what()};
@@ -65,32 +93,25 @@ Result<T> awaitResultSync(boost::asio::any_io_executor executor, AwaitableFactor
         return Error{ErrorCode::InternalError, operationName + " failed to start"};
     }
 
-    const bool timedOut =
-        timeout.count() > 0 && future.wait_for(timeout) != std::future_status::ready;
-    if (timedOut) {
-        try {
-            cancelSignal.emit(boost::asio::cancellation_type::terminal);
-        } catch (...) {
-            // Draining below is the lifetime guarantee even if a cancellation handler misbehaves.
+    if (timeout.count() > 0 && future.wait_for(timeout) != std::future_status::ready) {
+        auto message = operationName + " timed out";
+        if (atDeadline == AtDeadline::CancelAndDrain) {
+            boost::asio::post(executor, [cancelSignal] {
+                cancelSignal->emit(boost::asio::cancellation_type::terminal);
+            });
+            if (future.wait_for(kCancelDrainLimit) != std::future_status::ready) {
+                message += " and is still running after cancellation";
+            }
         }
+        return Error{ErrorCode::Timeout, std::move(message)};
     }
 
     try {
-        auto result = future.get();
-        if (timedOut) {
-            return Error{ErrorCode::Timeout, operationName + " timed out"};
-        }
-        return result;
+        return future.get();
     } catch (const std::exception& exception) {
-        if (timedOut) {
-            return Error{ErrorCode::Timeout, operationName + " timed out"};
-        }
         return Error{ErrorCode::InternalError,
                      operationName + " failed with exception: " + exception.what()};
     } catch (...) {
-        if (timedOut) {
-            return Error{ErrorCode::Timeout, operationName + " timed out"};
-        }
         return Error{ErrorCode::InternalError, operationName + " failed with unknown exception"};
     }
 }
