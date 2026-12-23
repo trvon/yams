@@ -134,7 +134,8 @@ public:
     // Build an AddDocumentRequest from AddOptions (exposed for MCP reuse)
     static yams::daemon::AddDocumentRequest buildRequest(const AddOptions& opts);
 
-    static int testing_resolveBatchConcurrency(std::size_t batchSize, int maxConcurrent);
+    static int testing_resolveBatchConcurrency(std::size_t batchSize, int maxConcurrent,
+                                               std::uint64_t batchBytes = 0);
 
 private:
     mutable std::shared_ptr<yams::daemon::DaemonClient> client_;

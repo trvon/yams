@@ -664,6 +664,8 @@ public:
     static void setEnableParallelIngest(bool en);
 
     static uint32_t maxIngestWorkers();
+    /// The configured ingest worker limit, or 0 when it is automatic.
+    static uint32_t explicitMaxIngestWorkers();
     static void setMaxIngestWorkers(uint32_t v);
 
     static uint32_t storagePoolSize();

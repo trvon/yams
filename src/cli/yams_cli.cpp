@@ -21,6 +21,7 @@
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/client/global_io_context.h>
 #include <yams/daemon/components/ConfigResolver.h>
+#include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/daemon.h>
 #include <yams/daemon/resource/abi_model_provider_adapter.h>
 #include <yams/daemon/resource/abi_plugin_loader.h>
@@ -180,6 +181,18 @@ void YamsCLI::setPendingCommand(ICommand* cmd) {
 
 std::filesystem::path YamsCLI::resolveConfiguredDaemonSocketPath() {
     return yams::daemon::DaemonClient::resolveSocketPathConfigFirst();
+}
+
+void YamsCLI::loadTuningSettings() {
+    daemon::TuneAdvisor::refreshCompatibilityEnvironmentSnapshot();
+    const auto configPath = config::get_config_path();
+    std::error_code ec;
+    if (!std::filesystem::exists(configPath, ec)) {
+        return;
+    }
+    if (auto parsed = config::ConfigMigrator{}.parseTomlConfig(configPath)) {
+        daemon::ConfigResolver::applyRuntimeTuning(parsed.value(), {});
+    }
 }
 
 std::filesystem::path YamsCLI::resolveConfiguredDaemonPidFilePath() {
