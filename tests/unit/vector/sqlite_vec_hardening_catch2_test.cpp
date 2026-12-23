@@ -531,6 +531,42 @@ TEST_CASE_METHOD(HardeningFixture,
 }
 
 TEST_CASE_METHOD(HardeningFixture,
+                 "forEachDocumentLevelVector pages through full-length document hashes",
+                 "[unit][vector][hardening][catch2]") {
+    SqliteVecBackend::Config cfg;
+    cfg.embedding_dim = 4;
+    SqliteVecBackend backend(cfg);
+
+    REQUIRE(backend.initialize(createTempDbPath("foreach_long_hash")).has_value());
+    REQUIRE(backend.createTables(4).has_value());
+
+    // SHA-256-length hashes live on the heap, so the page cursor must not be freed or
+    // overwritten while SQLite still reads the bound value.
+    constexpr size_t kDocCount = 600;
+    std::vector<std::string> expected;
+    std::vector<VectorRecord> batch;
+    expected.reserve(kDocCount);
+    batch.reserve(kDocCount);
+    for (size_t i = 0; i < kDocCount; ++i) {
+        const auto suffix = std::to_string(1000 + i);
+        expected.push_back(std::string(64 - suffix.size(), 'a') + suffix);
+        batch.push_back(makeDocVector("chunk_" + suffix, expected.back(),
+                                      makeUnitVec4(1.0f, static_cast<float>(i + 1), 0.0f, 0.0f),
+                                      EmbeddingLevel::DOCUMENT));
+    }
+    REQUIRE(backend.insertVectorsBatch(batch).has_value());
+
+    std::vector<std::string> visited;
+    auto res = backend.forEachDocumentLevelVector([&](VectorRecord&& rec) {
+        visited.push_back(rec.document_hash);
+        return visited.size() <= kDocCount;
+    });
+    REQUIRE(res.has_value());
+    CHECK(res.value() == kDocCount);
+    CHECK(visited == expected);
+}
+
+TEST_CASE_METHOD(HardeningFixture,
                  "forEachDocumentLevelVector invokes visitor unlocked and paginates >256 rows",
                  "[unit][vector][hardening][concurrency][catch2]") {
     SqliteVecBackend::Config cfg;

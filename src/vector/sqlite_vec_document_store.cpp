@@ -504,8 +504,9 @@ Result<size_t> SqliteVecBackend::Impl::forEachDocumentLevelVector(
 
             sqlite3_bind_int(stmt, 1, static_cast<int>(EmbeddingLevel::DOCUMENT));
             if (hasCursor) {
+                // The loop below overwrites lastDocHash while the statement is still running.
                 sqlite3_bind_text(stmt, 2, lastDocHash.data(), static_cast<int>(lastDocHash.size()),
-                                  SQLITE_STATIC);
+                                  SQLITE_TRANSIENT);
                 sqlite3_bind_int64(stmt, 3, lastRowid);
                 sqlite3_bind_int64(stmt, 4, static_cast<sqlite3_int64>(kPageSize));
             } else {
