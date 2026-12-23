@@ -31,11 +31,7 @@
 // Daemon client API for daemon-first add
 #include <yams/cli/daemon_helpers.h>
 #include <yams/common/string_utils.h>
-#include <yams/config/config_helpers.h>
-#include <yams/config/config_migration.h>
 #include <yams/daemon/client/daemon_client.h>
-#include <yams/daemon/components/ConfigResolver.h>
-#include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
 #include <yams/daemon/ipc/response_of.hpp>
 // Async helpers for interim non-blocking daemon operations
@@ -52,18 +48,6 @@ namespace yams::cli {
 using json = nlohmann::json;
 
 namespace {
-
-// The add limit is chosen in this process, so it needs the same tuning settings as the daemon.
-void loadTuningSettings(const std::filesystem::path& configPath) {
-    yams::daemon::TuneAdvisor::refreshCompatibilityEnvironmentSnapshot();
-    std::error_code ec;
-    if (!std::filesystem::exists(configPath, ec)) {
-        return;
-    }
-    if (auto parsed = yams::config::ConfigMigrator{}.parseTomlConfig(configPath)) {
-        yams::daemon::ConfigResolver::applyRuntimeTuning(parsed.value(), {});
-    }
-}
 
 std::string scrubDaemonLoadMessage(std::string_view message) {
     std::string cleaned(message);
@@ -605,7 +589,7 @@ public:
                 }();
 
                 if (maxConcurrent_ == 0) {
-                    loadTuningSettings(yams::config::get_config_path());
+                    YamsCLI::loadTuningSettings();
                 }
 
                 yams::cli::CliDaemonRequestOptions daemonOpts;
