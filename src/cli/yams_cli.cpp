@@ -1,6 +1,5 @@
 #include <spdlog/spdlog.h>
 #include <array>
-#include <future>
 #include <iostream>
 #include <map>
 #include <set>
@@ -99,10 +98,6 @@ namespace fs = std::filesystem;
 #include <string>
 #include <string_view>
 #include <vector>
-// Async runner for deferred command execution
-#include <boost/asio/awaitable.hpp>
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/detached.hpp>
 
 namespace yams::cli {
 // NOTE: KG store is now managed as an instance member on YamsCLI (kgStore_)
@@ -677,30 +672,12 @@ int YamsCLI::runPendingCommand() {
         return 0;
     }
 
-    std::promise<Result<void>> prom;
-    auto fut = prom.get_future();
     const auto execStart = std::chrono::steady_clock::now();
-    boost::asio::co_spawn(
-        executor_,
-        [this, &prom]() -> boost::asio::awaitable<void> {
-            auto r = co_await pendingCommand_->executeAsync();
-            prom.set_value(std::move(r));
-            co_return;
-        },
-        boost::asio::detached);
-
-    auto status = fut.wait_for(std::chrono::minutes(10));
-    if (status != std::future_status::ready) {
-        cli_perf_trace("cli.command_wait.timeout",
-                       std::chrono::duration_cast<std::chrono::microseconds>(
-                           std::chrono::steady_clock::now() - execStart));
-        spdlog::error("Command timed out");
-        std::cerr << formatErrorWithHint(ErrorCode::Timeout, "Command timed out") << "\n";
-        return 1;
-    }
-
-    auto result = fut.get();
-    cli_perf_trace("cli.command_wait.complete",
+    auto result = yams::daemon::detail::awaitResultSyncDrained<void>(
+        executor_, [this] { return pendingCommand_->executeAsync(); }, std::chrono::minutes(10),
+        "Command");
+    cli_perf_trace(result || result.error().code != ErrorCode::Timeout ? "cli.command_wait.complete"
+                                                                       : "cli.command_wait.timeout",
                    std::chrono::duration_cast<std::chrono::microseconds>(
                        std::chrono::steady_clock::now() - execStart));
     if (!result) {
