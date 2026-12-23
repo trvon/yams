@@ -9,9 +9,43 @@
 
 namespace yams::vector {
 
+namespace {
+
+size_t effectiveRecordDim(const VectorRecord& record) noexcept {
+    return !record.embedding.empty() ? record.embedding.size() : record.embedding_dim;
+}
+
+std::string makeVectorSelectSql(std::string_view suffix) {
+    std::string sql;
+    sql.reserve(8 + detail::kVectorSelectColumns.size() + 14 + suffix.size());
+    sql.append("SELECT ");
+    sql.append(detail::kVectorSelectColumns);
+    sql.append(" FROM vectors ");
+    sql.append(suffix);
+    return sql;
+}
+
+} // namespace
+
+Result<void> SqliteVecBackend::Impl::deleteChunkIdRowUnlocked(const std::string& chunk_id,
+                                                              const char* context) {
+    if (!stmt_delete_by_chunk_id_) {
+        return Error{ErrorCode::DatabaseError,
+                     std::string(context) +
+                         ": delete statement not prepared: " + sqlite3_errmsg(db_)};
+    }
+    sqlite3_reset(stmt_delete_by_chunk_id_);
+    detail::StmtResetGuard deleteGuard(stmt_delete_by_chunk_id_);
+    sqlite3_bind_text(stmt_delete_by_chunk_id_, 1, chunk_id.data(),
+                      static_cast<int>(chunk_id.size()), SQLITE_STATIC);
+    if (detail::stepWithRetry(stmt_delete_by_chunk_id_) != SQLITE_DONE) {
+        return Error{ErrorCode::DatabaseError, std::string(context) + ": " + sqlite3_errmsg(db_)};
+    }
+    return Result<void>{};
+}
+
 Result<void> SqliteVecBackend::Impl::insertVector(const VectorRecord& record) {
     std::unique_lock lock(mutex_);
-
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
@@ -19,28 +53,19 @@ Result<void> SqliteVecBackend::Impl::insertVector(const VectorRecord& record) {
         return owner;
     }
 
-    auto rowid_result = insertVectorUnlocked(record);
-    if (!rowid_result) {
-        return rowid_result.error();
+    auto rowidResult = insertVectorUnlocked(record);
+    if (!rowidResult) {
+        return rowidResult.error();
     }
 
-    int64_t rowid = rowid_result.value();
-    (void)rowid;
-    const size_t record_dim = record.embedding.size();
-    query_dim_counts_[record_dim] += 1;
-    if (usesVec0SearchEngine()) {
-        markVec0DimDirtyUnlocked(record_dim);
-    }
-    if (usesSimeonPqSearchEngine()) {
-        markSimeonPqDimDirtyUnlocked(record_dim);
-    }
-
+    const size_t recordDim = record.embedding.size();
+    adjustQueryDimCountUnlocked(recordDim, 1);
+    markActiveEngineDimDirtyUnlocked(recordDim);
     return Result<void>{};
 }
 
 Result<void> SqliteVecBackend::Impl::insertVectorsBatch(const std::vector<VectorRecord>& records) {
     std::unique_lock lock(mutex_);
-
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
@@ -51,7 +76,6 @@ Result<void> SqliteVecBackend::Impl::insertVectorsBatch(const std::vector<Vector
         return Error{ErrorCode::InvalidState,
                      "Batch insertion cannot start inside an explicit transaction"};
     }
-
     if (records.empty()) {
         return Result<void>{};
     }
@@ -65,107 +89,67 @@ Result<void> SqliteVecBackend::Impl::insertVectorsBatch(const std::vector<Vector
         return Error{ErrorCode::DatabaseError, "Failed to prepare batch insert statements"};
     }
 
-    // Begin transaction with libsql-aware retry logic
     if (!detail::beginTransactionWithRetry(db_)) {
         return Error{ErrorCode::DatabaseError, "Failed to begin transaction"};
     }
 
     std::vector<int64_t> rowids(records.size(), -1);
-    std::vector<std::optional<size_t>> old_dims(records.size(), std::nullopt);
-    std::vector<std::optional<int64_t>> old_rowids(records.size(), std::nullopt);
-    std::unordered_set<size_t> vec0_affected_dims;
+    std::vector<std::optional<size_t>> oldDims(records.size(), std::nullopt);
+    std::unordered_set<size_t> affectedDims;
 
-    std::vector<size_t> unique_indices;
-    unique_indices.reserve(records.size());
-    std::unordered_map<std::string, size_t> chunk_to_pos;
-    chunk_to_pos.reserve(records.size());
+    std::vector<size_t> uniqueIndices;
+    uniqueIndices.reserve(records.size());
+    std::unordered_map<std::string_view, size_t> chunkToPos;
+    chunkToPos.reserve(records.size());
 
-    size_t skipped_duplicates = 0;
+    size_t skippedDuplicates = 0;
     for (size_t i = 0; i < records.size(); ++i) {
-        const auto& record = records[i];
-        auto it = chunk_to_pos.find(record.chunk_id);
-        if (it == chunk_to_pos.end()) {
-            chunk_to_pos.emplace(record.chunk_id, unique_indices.size());
-            unique_indices.push_back(i);
+        auto [it, inserted] = chunkToPos.emplace(records[i].chunk_id, uniqueIndices.size());
+        if (inserted) {
+            uniqueIndices.push_back(i);
         } else {
-            unique_indices[it->second] = i; // last write wins
-            ++skipped_duplicates;
+            uniqueIndices[it->second] = i; // last write wins
+            ++skippedDuplicates;
         }
     }
 
-    size_t skipped_existing = 0;
-    size_t inserted_count = 0;
-    size_t updated_existing = 0;
+    size_t skippedExisting = 0;
+    size_t insertedCount = 0;
+    size_t updatedExisting = 0;
 
-    for (size_t idx : unique_indices) {
+    for (size_t idx : uniqueIndices) {
         const auto& record = records[idx];
-        auto existing_rowid = getRowidByChunkIdUnlocked(record.chunk_id);
-        if (existing_rowid) {
+        const bool exists = getRowidByChunkIdUnlocked(record.chunk_id).has_value();
+        if (exists) {
             if (!detail::updateOnDuplicateEnabled()) {
-                ++skipped_existing;
+                ++skippedExisting;
                 continue;
             }
-
-            auto old_record = getVectorByChunkIdUnlocked(record.chunk_id);
-            if (old_record) {
-                old_dims[idx] = !old_record->embedding.empty() ? old_record->embedding.size()
-                                                               : old_record->embedding_dim;
-                old_rowids[idx] = existing_rowid;
-                if (old_dims[idx]) {
-                    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-                    vec0_affected_dims.insert(*old_dims[idx]);
-                }
+            if (auto oldRecord = getVectorByChunkIdUnlocked(record.chunk_id)) {
+                const size_t prevDim = effectiveRecordDim(*oldRecord);
+                oldDims[idx] = prevDim;
+                affectedDims.insert(prevDim);
             }
-
-            if (!stmt_delete_by_chunk_id_) {
+            if (auto del = deleteChunkIdRowUnlocked(record.chunk_id,
+                                                    "Failed to replace existing vector in batch");
+                !del) {
                 (void)detail::execWithRetry(db_, "ROLLBACK");
-                return Error{ErrorCode::DatabaseError,
-                             "Delete statement not prepared during batch replacement: " +
-                                 std::string(sqlite3_errmsg(db_))};
+                return del;
             }
-            {
-                sqlite3_reset(stmt_delete_by_chunk_id_);
-                detail::StmtResetGuard deleteGuard(stmt_delete_by_chunk_id_);
-                sqlite3_bind_text(stmt_delete_by_chunk_id_, 1, record.chunk_id.c_str(), -1,
-                                  SQLITE_TRANSIENT);
-                if (const int rc = detail::stepWithRetry(stmt_delete_by_chunk_id_);
-                    rc != SQLITE_DONE) {
-                    (void)detail::execWithRetry(db_, "ROLLBACK");
-                    return Error{ErrorCode::DatabaseError,
-                                 "Failed to replace existing vector in batch: " +
-                                     std::string(sqlite3_errmsg(db_))};
-                }
-            }
-
-            auto rowid_result = insertVectorUnlocked(record);
-            if (!rowid_result) {
-                detail::execWithRetry(db_, "ROLLBACK");
-                return rowid_result.error();
-            }
-            rowids[idx] = rowid_result.value();
-            size_t new_dim =
-                !record.embedding.empty() ? record.embedding.size() : record.embedding_dim;
-            if (new_dim > 0) {
-                vec0_affected_dims.insert(new_dim);
-            }
-            ++updated_existing;
-            continue;
         }
 
-        auto rowid_result = insertVectorUnlocked(record);
-        if (!rowid_result) {
-            detail::execWithRetry(db_, "ROLLBACK");
-            return rowid_result.error();
+        auto rowidResult = insertVectorUnlocked(record);
+        if (!rowidResult) {
+            (void)detail::execWithRetry(db_, "ROLLBACK");
+            return rowidResult.error();
         }
-        rowids[idx] = rowid_result.value();
-        size_t new_dim = !record.embedding.empty() ? record.embedding.size() : record.embedding_dim;
-        if (new_dim > 0) {
-            vec0_affected_dims.insert(new_dim);
+        rowids[idx] = rowidResult.value();
+        if (const size_t newDim = effectiveRecordDim(record); newDim > 0) {
+            affectedDims.insert(newDim);
         }
-        ++inserted_count;
+        ++(exists ? updatedExisting : insertedCount);
     }
 
-    // Commit transaction with retry
     if (!detail::execWithRetry(db_, "COMMIT")) {
         const std::string commitError = sqlite3_errmsg(db_);
         const bool rolledBack = detail::execWithRetry(db_, "ROLLBACK");
@@ -174,44 +158,30 @@ Result<void> SqliteVecBackend::Impl::insertVectorsBatch(const std::vector<Vector
                          (rolledBack ? "" : "; rollback also failed")};
     }
 
-    if (usesVec0SearchEngine()) {
-        markVec0DimsDirtyUnlocked(vec0_affected_dims);
-    }
-    if (usesSimeonPqSearchEngine()) {
-        markSimeonPqDimsDirtyUnlocked(vec0_affected_dims);
-    }
-
-    for (size_t idx : unique_indices) {
+    markActiveEngineDimsDirtyUnlocked(affectedDims);
+    for (size_t idx : uniqueIndices) {
         if (rowids[idx] >= 0) {
-            if (old_dims[idx].has_value()) {
-                auto oldIt = query_dim_counts_.find(*old_dims[idx]);
-                if (oldIt != query_dim_counts_.end() && oldIt->second > 0) {
-                    --oldIt->second;
-                }
+            if (oldDims[idx].has_value()) {
+                adjustQueryDimCountUnlocked(*oldDims[idx], -1);
             }
-            const size_t effectiveDim = !records[idx].embedding.empty()
-                                            ? records[idx].embedding.size()
-                                            : records[idx].embedding_dim;
-            if (effectiveDim > 0) {
-                query_dim_counts_[effectiveDim] += 1;
+            if (const size_t effectiveDim = effectiveRecordDim(records[idx]); effectiveDim > 0) {
+                adjustQueryDimCountUnlocked(effectiveDim, 1);
             }
         }
     }
 
-    if (skipped_existing > 0 || skipped_duplicates > 0 || updated_existing > 0) {
+    if (skippedExisting > 0 || skippedDuplicates > 0 || updatedExisting > 0) {
         spdlog::debug(
             "[VectorDB] Batch summary: inserted={}, updated_existing={}, skipped_existing={}, "
             "skipped_duplicates={}",
-            inserted_count, updated_existing, skipped_existing, skipped_duplicates);
+            insertedCount, updatedExisting, skippedExisting, skippedDuplicates);
     }
-
     return Result<void>{};
 }
 
 Result<void> SqliteVecBackend::Impl::updateVector(const std::string& chunk_id,
                                                   const VectorRecord& record) {
     std::unique_lock lock(mutex_);
-
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
@@ -229,21 +199,13 @@ Result<void> SqliteVecBackend::Impl::updateVector(const std::string& chunk_id,
                      "Update vector statements not prepared: " + std::string(sqlite3_errmsg(db_))};
     }
 
-    // Get existing rowid
-    auto rowid_opt = getRowidByChunkIdUnlocked(chunk_id);
-    if (!rowid_opt) {
+    if (!getRowidByChunkIdUnlocked(chunk_id)) {
         return Error{ErrorCode::NotFound, "Vector not found: " + chunk_id};
     }
 
-    int64_t old_rowid = *rowid_opt;
-
-    // Get old dimension before deleting (need to know which search index to update).
-    // Use embedding_dim when embedding blob is absent (quantized-primary mode).
-    std::optional<size_t> old_dim;
-    auto old_record = getVectorByChunkIdUnlocked(chunk_id);
-    if (old_record) {
-        old_dim = !old_record->embedding.empty() ? old_record->embedding.size()
-                                                 : old_record->embedding_dim;
+    std::optional<size_t> oldDim;
+    if (auto oldRecord = getVectorByChunkIdUnlocked(chunk_id)) {
+        oldDim = effectiveRecordDim(*oldRecord);
     }
 
     if (!detail::execWithRetry(db_, "SAVEPOINT yams_update_vector")) {
@@ -255,24 +217,16 @@ Result<void> SqliteVecBackend::Impl::updateVector(const std::string& chunk_id,
         (void)detail::execWithRetry(db_, "RELEASE yams_update_vector");
     };
 
-    // Delete old record inside the savepoint.
-    {
-        sqlite3_reset(stmt_delete_by_chunk_id_);
-        detail::StmtResetGuard deleteGuard(stmt_delete_by_chunk_id_);
-        sqlite3_bind_text(stmt_delete_by_chunk_id_, 1, chunk_id.c_str(), -1, SQLITE_TRANSIENT);
-        if (const int rc = detail::stepWithRetry(stmt_delete_by_chunk_id_); rc != SQLITE_DONE) {
-            const std::string error = sqlite3_errmsg(db_);
-            rollbackReplacement();
-            return Error{ErrorCode::DatabaseError,
-                         "Failed to delete vector during replacement: " + error};
-        }
+    if (auto del = deleteChunkIdRowUnlocked(chunk_id, "Failed to delete vector during replacement");
+        !del) {
+        rollbackReplacement();
+        return del;
     }
 
-    // Insert new record
-    auto rowid_result = insertVectorUnlocked(record);
-    if (!rowid_result) {
+    auto rowidResult = insertVectorUnlocked(record);
+    if (!rowidResult) {
         rollbackReplacement();
-        return rowid_result.error();
+        return rowidResult.error();
     }
     if (!detail::execWithRetry(db_, "RELEASE yams_update_vector")) {
         const std::string error = sqlite3_errmsg(db_);
@@ -281,38 +235,18 @@ Result<void> SqliteVecBackend::Impl::updateVector(const std::string& chunk_id,
                      "Failed to commit atomic vector replacement: " + error};
     }
 
-    (void)old_rowid;
-    (void)rowid_result.value();
-    size_t new_dim = !record.embedding.empty()
-                         ? record.embedding.size()
-                         : (record.embedding_dim > 0 ? record.embedding_dim : 0);
-
-    if (old_dim) {
-        auto oldIt = query_dim_counts_.find(*old_dim);
-        if (oldIt != query_dim_counts_.end() && oldIt->second > 0) {
-            --oldIt->second;
-        }
+    const size_t newDim = effectiveRecordDim(record);
+    if (oldDim) {
+        adjustQueryDimCountUnlocked(*oldDim, -1);
+        markActiveEngineDimDirtyUnlocked(*oldDim);
     }
-    query_dim_counts_[new_dim] += 1;
-    if (usesVec0SearchEngine()) {
-        if (old_dim) {
-            markVec0DimDirtyUnlocked(*old_dim);
-        }
-        markVec0DimDirtyUnlocked(new_dim);
-    }
-    if (usesSimeonPqSearchEngine()) {
-        if (old_dim) {
-            markSimeonPqDimDirtyUnlocked(*old_dim);
-        }
-        markSimeonPqDimDirtyUnlocked(new_dim);
-    }
-
+    adjustQueryDimCountUnlocked(newDim, 1);
+    markActiveEngineDimDirtyUnlocked(newDim);
     return Result<void>{};
 }
 
 Result<void> SqliteVecBackend::Impl::deleteVector(const std::string& chunk_id) {
     std::unique_lock lock(mutex_);
-
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
@@ -328,52 +262,28 @@ Result<void> SqliteVecBackend::Impl::deleteVector(const std::string& chunk_id) {
                      "Delete vector statements not prepared: " + std::string(sqlite3_errmsg(db_))};
     }
 
-    // Get rowid and dimension first
-    auto rowid_opt = getRowidByChunkIdUnlocked(chunk_id);
-    if (!rowid_opt) {
+    if (!getRowidByChunkIdUnlocked(chunk_id)) {
         return Result<void>{}; // Not found is OK for delete
     }
 
-    int64_t rowid = *rowid_opt;
-
-    // Get dimension before deleting (use embedding_dim when blob is absent)
     std::optional<size_t> dim;
-    auto record = getVectorByChunkIdUnlocked(chunk_id);
-    if (record) {
-        dim = !record->embedding.empty() ? record->embedding.size() : record->embedding_dim;
+    if (auto record = getVectorByChunkIdUnlocked(chunk_id)) {
+        dim = effectiveRecordDim(*record);
     }
 
-    // Delete from SQLite
-    {
-        sqlite3_reset(stmt_delete_by_chunk_id_);
-        detail::StmtResetGuard deleteGuard(stmt_delete_by_chunk_id_);
-        sqlite3_bind_text(stmt_delete_by_chunk_id_, 1, chunk_id.c_str(), -1, SQLITE_TRANSIENT);
-        if (const int rc = detail::stepWithRetry(stmt_delete_by_chunk_id_); rc != SQLITE_DONE) {
-            return Error{ErrorCode::DatabaseError,
-                         "Failed to delete vector: " + std::string(sqlite3_errmsg(db_))};
-        }
+    if (auto del = deleteChunkIdRowUnlocked(chunk_id, "Failed to delete vector"); !del) {
+        return del;
     }
 
     if (dim && *dim > 0) {
-        auto dimIt = query_dim_counts_.find(*dim);
-        if (dimIt != query_dim_counts_.end() && dimIt->second > 0) {
-            --dimIt->second;
-        }
-        if (usesVec0SearchEngine()) {
-            markVec0DimDirtyUnlocked(*dim);
-        }
-        if (usesSimeonPqSearchEngine()) {
-            markSimeonPqDimDirtyUnlocked(*dim);
-        }
+        adjustQueryDimCountUnlocked(*dim, -1);
+        markActiveEngineDimDirtyUnlocked(*dim);
     }
-
-    (void)rowid;
     return Result<void>{};
 }
 
 Result<void> SqliteVecBackend::Impl::deleteVectorsByDocument(const std::string& document_hash) {
     std::unique_lock lock(mutex_);
-
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
@@ -381,44 +291,38 @@ Result<void> SqliteVecBackend::Impl::deleteVectorsByDocument(const std::string& 
         return owner;
     }
 
-    // Get all rowids and their effective dimensions for this document (falling back to
-    // validated BLOB length for legacy rows where embedding_dim IS NULL or <= 0).
-    std::vector<std::pair<int64_t, size_t>> rowid_dims; // (rowid, dimension)
+    std::vector<size_t> dimsToRemove;
     static constexpr const char* kQuerySql =
-        "SELECT rowid, "
+        "SELECT "
         "CASE "
         "WHEN embedding_dim IS NOT NULL AND embedding_dim > 0 THEN embedding_dim "
         "WHEN embedding IS NOT NULL AND LENGTH(embedding) >= 4 "
         "AND (LENGTH(embedding) % 4) = 0 THEN LENGTH(embedding) / 4 "
         "ELSE 0 END "
         "FROM vectors WHERE document_hash = ?";
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, kQuerySql, -1, &stmt, nullptr) != SQLITE_OK) {
-        return Error{ErrorCode::DatabaseError, "Failed to prepare document-vector deletion: " +
-                                                   std::string(sqlite3_errmsg(db_))};
-    }
-    int queryRc = SQLITE_OK;
-    std::string queryErr;
     {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, kQuerySql, -1, &stmt, nullptr) != SQLITE_OK) {
+            return Error{ErrorCode::DatabaseError, "Failed to prepare document-vector deletion: " +
+                                                       std::string(sqlite3_errmsg(db_))};
+        }
         detail::StmtFinalizeGuard finalize(stmt);
-        sqlite3_bind_text(stmt, 1, document_hash.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 1, document_hash.data(), static_cast<int>(document_hash.size()),
+                          SQLITE_STATIC);
+        int queryRc = SQLITE_OK;
         while ((queryRc = sqlite3_step(stmt)) == SQLITE_ROW) {
-            int64_t rowid = sqlite3_column_int64(stmt, 0);
-            int64_t dim = sqlite3_column_int64(stmt, 1);
+            const int64_t dim = sqlite3_column_int64(stmt, 0);
             if (dim > 0) {
-                rowid_dims.emplace_back(rowid, static_cast<size_t>(dim));
+                dimsToRemove.push_back(static_cast<size_t>(dim));
             }
         }
         if (queryRc != SQLITE_DONE) {
-            queryErr = sqlite3_errmsg(db_);
+            return Error{ErrorCode::DatabaseError,
+                         "Failed to read document vectors before deletion: " +
+                             std::string(sqlite3_errmsg(db_))};
         }
     }
-    if (queryRc != SQLITE_DONE) {
-        return Error{ErrorCode::DatabaseError,
-                     "Failed to read document vectors before deletion: " + queryErr};
-    }
 
-    // Delete from SQLite
     if (!stmt_delete_by_doc_) {
         prepareStatements();
     }
@@ -429,82 +333,64 @@ Result<void> SqliteVecBackend::Impl::deleteVectorsByDocument(const std::string& 
     {
         sqlite3_reset(stmt_delete_by_doc_);
         detail::StmtResetGuard deleteGuard(stmt_delete_by_doc_);
-        sqlite3_bind_text(stmt_delete_by_doc_, 1, document_hash.c_str(), -1, SQLITE_TRANSIENT);
-        if (const int rc = detail::stepWithRetry(stmt_delete_by_doc_); rc != SQLITE_DONE) {
+        sqlite3_bind_text(stmt_delete_by_doc_, 1, document_hash.data(),
+                          static_cast<int>(document_hash.size()), SQLITE_STATIC);
+        if (detail::stepWithRetry(stmt_delete_by_doc_) != SQLITE_DONE) {
             return Error{ErrorCode::DatabaseError,
                          "Failed to delete document vectors: " + std::string(sqlite3_errmsg(db_))};
         }
     }
 
     std::unordered_set<size_t> affectedDims;
-    for (const auto& [_, dim] : rowid_dims) {
-        auto dimIt = query_dim_counts_.find(dim);
-        if (dimIt != query_dim_counts_.end() && dimIt->second > 0) {
-            --dimIt->second;
-        }
+    for (const size_t dim : dimsToRemove) {
+        adjustQueryDimCountUnlocked(dim, -1);
         affectedDims.insert(dim);
     }
-    if (usesVec0SearchEngine()) {
-        markVec0DimsDirtyUnlocked(affectedDims);
-    }
-    if (usesSimeonPqSearchEngine()) {
-        markSimeonPqDimsDirtyUnlocked(affectedDims);
-    }
-
+    markActiveEngineDimsDirtyUnlocked(affectedDims);
     return Result<void>{};
 }
 
 Result<std::optional<VectorRecord>> SqliteVecBackend::Impl::getVector(const std::string& chunk_id) {
     std::shared_lock lock(mutex_);
-
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
-
     return getVectorByChunkIdUnlocked(chunk_id);
 }
 
 Result<std::map<std::string, VectorRecord>>
 SqliteVecBackend::Impl::getVectorsBatch(const std::vector<std::string>& chunk_ids) {
     std::shared_lock lock(mutex_);
-
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
-
     std::map<std::string, VectorRecord> results;
-
-    for (const auto& chunk_id : chunk_ids) {
-        auto record_opt = getVectorByChunkIdUnlocked(chunk_id);
-        if (record_opt) {
-            results[chunk_id] = std::move(*record_opt);
+    for (const auto& chunkId : chunk_ids) {
+        if (auto recordOpt = getVectorByChunkIdUnlocked(chunkId)) {
+            results[chunkId] = std::move(*recordOpt);
         }
     }
-
     return results;
 }
 
 Result<std::vector<VectorRecord>>
 SqliteVecBackend::Impl::getVectorsByDocument(const std::string& document_hash) {
     std::shared_lock lock(mutex_);
-
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
 
     std::vector<VectorRecord> results;
-
     if (stmt_select_by_doc_) {
-        std::lock_guard stmt_lock(stmt_mutex_);
+        std::lock_guard stmtLock(stmt_mutex_);
         sqlite3_reset(stmt_select_by_doc_);
         detail::StmtResetGuard guard(stmt_select_by_doc_);
-        sqlite3_bind_text(stmt_select_by_doc_, 1, document_hash.c_str(), -1, SQLITE_TRANSIENT);
-
+        sqlite3_bind_text(stmt_select_by_doc_, 1, document_hash.data(),
+                          static_cast<int>(document_hash.size()), SQLITE_STATIC);
         while (sqlite3_step(stmt_select_by_doc_) == SQLITE_ROW) {
             results.push_back(recordFromStatement(stmt_select_by_doc_));
         }
     }
-
     return results;
 }
 
@@ -520,27 +406,20 @@ SqliteVecBackend::Impl::getVectorsPage(std::string_view afterDocumentHash,
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
 
-    static constexpr const char* kSelectPage = R"sql(
-SELECT rowid, chunk_id, document_hash, embedding, embedding_dim, content,
-   start_offset, end_offset, metadata,
-   model_id, model_version, embedding_version, content_hash,
-   created_at, embedded_at, is_stale, level,
-   source_chunk_ids, parent_document_hash, child_document_hashes
-FROM vectors
-WHERE document_hash > ?1 OR (document_hash = ?1 AND chunk_id > ?2)
-ORDER BY document_hash ASC, chunk_id ASC
-LIMIT ?3
-)sql";
+    static const std::string kSelectPage =
+        makeVectorSelectSql("WHERE document_hash > ?1 OR (document_hash = ?1 AND chunk_id > ?2) "
+                            "ORDER BY document_hash ASC, chunk_id ASC LIMIT ?3");
 
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, kSelectPage, -1, &stmt, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db_, kSelectPage.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
         return Error{ErrorCode::DatabaseError,
                      std::string{"prepare getVectorsPage: "} + sqlite3_errmsg(db_)};
     }
+    detail::StmtFinalizeGuard finalize(stmt);
     sqlite3_bind_text(stmt, 1, afterDocumentHash.data(), static_cast<int>(afterDocumentHash.size()),
-                      SQLITE_TRANSIENT);
+                      SQLITE_STATIC);
     sqlite3_bind_text(stmt, 2, afterChunkId.data(), static_cast<int>(afterChunkId.size()),
-                      SQLITE_TRANSIENT);
+                      SQLITE_STATIC);
     sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(limit));
 
     std::vector<VectorRecord> results;
@@ -548,7 +427,6 @@ LIMIT ?3
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         results.push_back(recordFromStatement(stmt));
     }
-    sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) {
         return Error{ErrorCode::DatabaseError,
                      std::string{"getVectorsPage iteration failed: "} + sqlite3_errmsg(db_)};
@@ -559,30 +437,20 @@ LIMIT ?3
 Result<std::unordered_map<std::string, VectorRecord>>
 SqliteVecBackend::Impl::getDocumentLevelVectorsAll() {
     std::shared_lock lock(mutex_);
-
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
 
-    static constexpr const char* kSelectAllDocLevel = R"sql(
-SELECT rowid, chunk_id, document_hash, embedding, embedding_dim, content,
-   start_offset, end_offset, metadata,
-   model_id, model_version, embedding_version, content_hash,
-   created_at, embedded_at, is_stale, level,
-   source_chunk_ids, parent_document_hash, child_document_hashes
-FROM vectors WHERE level = ?
-)sql";
-
-    std::unordered_map<std::string, VectorRecord> results;
-
-    std::lock_guard stmt_lock(stmt_mutex_);
+    static const std::string kSelectAllDocLevel = makeVectorSelectSql("WHERE level = ?");
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, kSelectAllDocLevel, -1, &stmt, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db_, kSelectAllDocLevel.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
         return Error{ErrorCode::DatabaseError,
                      std::string{"prepare getDocumentLevelVectorsAll: "} + sqlite3_errmsg(db_)};
     }
+    detail::StmtFinalizeGuard finalize(stmt);
     sqlite3_bind_int(stmt, 1, static_cast<int>(EmbeddingLevel::DOCUMENT));
 
+    std::unordered_map<std::string, VectorRecord> results;
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         auto record = recordFromStatement(stmt);
         auto hash = record.document_hash;
@@ -590,9 +458,6 @@ FROM vectors WHERE level = ?
             results.emplace(std::move(hash), std::move(record));
         }
     }
-    lock.unlock();
-    sqlite3_finalize(stmt);
-
     return results;
 }
 
@@ -603,32 +468,14 @@ Result<size_t> SqliteVecBackend::Impl::forEachDocumentLevelVector(
     }
 
     // Buffer bounded keyset-paginated pages along idx_vectors_level(level, document_hash)
-    // (implicitly (level, document_hash, rowid)) under shared_lock(mutex_) using a local
-    // statement (no stmt_mutex_), then release all locks before invoking `visitor`
-    // so re-entrant reader/writer/close calls never deadlock.
+    // under shared_lock(mutex_), then release all locks before invoking `visitor` so
+    // re-entrant reader/writer/close calls never deadlock.
     static constexpr std::size_t kPageSize = 256;
-    static constexpr const char* kSelectDocLevelFirstPage = R"sql(
-SELECT rowid, chunk_id, document_hash, embedding, embedding_dim, content,
-   start_offset, end_offset, metadata,
-   model_id, model_version, embedding_version, content_hash,
-   created_at, embedded_at, is_stale, level,
-   source_chunk_ids, parent_document_hash, child_document_hashes
-FROM vectors
-WHERE level = ?1
-ORDER BY document_hash ASC, rowid ASC
-LIMIT ?2
-)sql";
-    static constexpr const char* kSelectDocLevelNextPage = R"sql(
-SELECT rowid, chunk_id, document_hash, embedding, embedding_dim, content,
-   start_offset, end_offset, metadata,
-   model_id, model_version, embedding_version, content_hash,
-   created_at, embedded_at, is_stale, level,
-   source_chunk_ids, parent_document_hash, child_document_hashes
-FROM vectors
-WHERE level = ?1 AND (document_hash, rowid) > (?2, ?3)
-ORDER BY document_hash ASC, rowid ASC
-LIMIT ?4
-)sql";
+    static const std::string kSelectDocLevelFirstPage =
+        makeVectorSelectSql("WHERE level = ?1 ORDER BY document_hash ASC, rowid ASC LIMIT ?2");
+    static const std::string kSelectDocLevelNextPage =
+        makeVectorSelectSql("WHERE level = ?1 AND (document_hash, rowid) > (?2, ?3) "
+                            "ORDER BY document_hash ASC, rowid ASC LIMIT ?4");
 
     size_t delivered = 0;
     std::string lastDocHash;
@@ -646,9 +493,9 @@ LIMIT ?4
                 return Error{ErrorCode::NotInitialized, "Database not initialized"};
             }
 
-            const char* sql = hasCursor ? kSelectDocLevelNextPage : kSelectDocLevelFirstPage;
+            const std::string& sql = hasCursor ? kSelectDocLevelNextPage : kSelectDocLevelFirstPage;
             sqlite3_stmt* stmt = nullptr;
-            if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+            if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
                 return Error{ErrorCode::DatabaseError,
                              std::string{"prepare forEachDocumentLevelVector: "} +
                                  sqlite3_errmsg(db_)};
@@ -657,6 +504,7 @@ LIMIT ?4
 
             sqlite3_bind_int(stmt, 1, static_cast<int>(EmbeddingLevel::DOCUMENT));
             if (hasCursor) {
+                // The loop below overwrites lastDocHash while the statement is still running.
                 sqlite3_bind_text(stmt, 2, lastDocHash.data(), static_cast<int>(lastDocHash.size()),
                                   SQLITE_TRANSIENT);
                 sqlite3_bind_int64(stmt, 3, lastRowid);
@@ -667,19 +515,15 @@ LIMIT ?4
 
             int rc = SQLITE_OK;
             while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-                const int64_t rowid = sqlite3_column_int64(stmt, 0);
-                const char* docHashTxt =
-                    reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
-                lastDocHash = docHashTxt ? docHashTxt : "";
-                lastRowid = rowid;
+                lastRowid = sqlite3_column_int64(stmt, 0);
+                lastDocHash = detail::safeColumnText(stmt, 2);
                 hasCursor = true;
                 ++rawRowsFetched;
 
                 auto record = recordFromStatement(stmt);
-                if (record.document_hash.empty()) {
-                    continue;
+                if (!record.document_hash.empty()) {
+                    page.push_back(std::move(record));
                 }
-                page.push_back(std::move(record));
             }
             if (rc != SQLITE_DONE) {
                 return Error{ErrorCode::DatabaseError,
@@ -694,33 +538,29 @@ LIMIT ?4
                 return delivered;
             }
         }
-
         if (rawRowsFetched < kPageSize) {
             break;
         }
     }
-
     return delivered;
 }
 
 Result<bool> SqliteVecBackend::Impl::hasEmbedding(const std::string& document_hash) {
     std::shared_lock lock(mutex_);
-
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
 
-    // Lazily prepare statements if not yet done (e.g., when opening existing DB)
     if (!stmt_has_embedding_) {
         lock.unlock();
-        std::unique_lock write_lock(mutex_);
+        std::unique_lock writeLock(mutex_);
         if (!db_) {
             return Error{ErrorCode::NotInitialized, "Database not initialized"};
         }
         if (!stmt_has_embedding_) {
             prepareStatements();
         }
-        write_lock.unlock();
+        writeLock.unlock();
         lock.lock();
         if (!db_) {
             return Error{ErrorCode::NotInitialized, "Database not initialized"};
@@ -728,48 +568,43 @@ Result<bool> SqliteVecBackend::Impl::hasEmbedding(const std::string& document_ha
     }
 
     if (stmt_has_embedding_) {
-        std::lock_guard stmt_lock(stmt_mutex_);
+        std::lock_guard stmtLock(stmt_mutex_);
         sqlite3_reset(stmt_has_embedding_);
         detail::StmtResetGuard guard(stmt_has_embedding_);
-        sqlite3_bind_text(stmt_has_embedding_, 1, document_hash.c_str(), -1, SQLITE_TRANSIENT);
-
+        sqlite3_bind_text(stmt_has_embedding_, 1, document_hash.data(),
+                          static_cast<int>(document_hash.size()), SQLITE_STATIC);
         return sqlite3_step(stmt_has_embedding_) == SQLITE_ROW;
     }
-
     return false;
 }
 
 Result<std::unordered_set<std::string>> SqliteVecBackend::Impl::getEmbeddedDocumentHashes() {
     std::shared_lock lock(mutex_);
-
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
 
-    std::unordered_set<std::string> hashes;
-    const char* sql = "SELECT DISTINCT document_hash FROM vectors";
     sqlite3_stmt* stmt = nullptr;
-    int rc = sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr);
-    if (rc != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db_, "SELECT DISTINCT document_hash FROM vectors", -1, &stmt, nullptr) !=
+        SQLITE_OK) {
         return Error{ErrorCode::DatabaseError,
                      std::string("Failed to prepare getEmbeddedDocumentHashes: ") +
                          sqlite3_errmsg(db_)};
     }
+    detail::StmtFinalizeGuard finalize(stmt);
 
+    std::unordered_set<std::string> hashes;
+    int rc = SQLITE_OK;
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        const char* hash = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-        if (hash) {
+        if (const auto* hash = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0))) {
             hashes.emplace(hash);
         }
     }
-    sqlite3_finalize(stmt);
-
     if (rc != SQLITE_DONE) {
         return Error{ErrorCode::DatabaseError,
                      std::string("getEmbeddedDocumentHashes iteration failed: ") +
                          sqlite3_errmsg(db_)};
     }
-
     return hashes;
 }
 
@@ -796,14 +631,14 @@ ORDER BY embedded_at DESC, rowid ASC
                          sqlite3_errmsg(db_)};
     }
     detail::StmtFinalizeGuard finalize(stmt);
-    sqlite3_bind_text(stmt, 1, modelId.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, modelVersion.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 1, modelId.data(), static_cast<int>(modelId.size()), SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 2, modelVersion.data(), static_cast<int>(modelVersion.size()),
+                      SQLITE_STATIC);
 
     std::vector<std::string> chunkIds;
     int rc = SQLITE_OK;
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        const char* chunkId = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-        if (chunkId != nullptr) {
+        if (const auto* chunkId = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0))) {
             chunkIds.emplace_back(chunkId);
         }
     }
@@ -821,25 +656,17 @@ SqliteVecBackend::Impl::getEmbeddingsByVersion(const std::string& modelVersion, 
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
 
-    static constexpr const char* kSql = R"sql(
-SELECT rowid, chunk_id, document_hash, embedding, embedding_dim, content,
-   start_offset, end_offset, metadata,
-   model_id, model_version, embedding_version, content_hash,
-   created_at, embedded_at, is_stale, level,
-   source_chunk_ids, parent_document_hash, child_document_hashes
-FROM vectors
-WHERE model_version = ?1
-ORDER BY embedded_at DESC, rowid ASC
-LIMIT ?2
-)sql";
+    static const std::string kSql = makeVectorSelectSql(
+        "WHERE model_version = ?1 ORDER BY embedded_at DESC, rowid ASC LIMIT ?2");
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db_, kSql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
         return Error{ErrorCode::DatabaseError,
                      std::string{"Failed to prepare embedding version query: "} +
                          sqlite3_errmsg(db_)};
     }
     detail::StmtFinalizeGuard finalize(stmt);
-    sqlite3_bind_text(stmt, 1, modelVersion.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 1, modelVersion.data(), static_cast<int>(modelVersion.size()),
+                      SQLITE_STATIC);
     sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(limit));
 
     std::vector<VectorRecord> records;
@@ -864,16 +691,17 @@ Result<void> SqliteVecBackend::Impl::markAsStale(const std::string& chunkId) {
         return owner;
     }
 
-    sqlite3_stmt* existsStmt = nullptr;
-    static constexpr const char* kExistsSql = "SELECT 1 FROM vectors WHERE chunk_id = ? LIMIT 1";
-    if (sqlite3_prepare_v2(db_, kExistsSql, -1, &existsStmt, nullptr) != SQLITE_OK) {
-        return Error{ErrorCode::DatabaseError,
-                     std::string{"Failed to prepare stale existence query: "} +
-                         sqlite3_errmsg(db_)};
-    }
     {
+        sqlite3_stmt* existsStmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT 1 FROM vectors WHERE chunk_id = ? LIMIT 1", -1,
+                               &existsStmt, nullptr) != SQLITE_OK) {
+            return Error{ErrorCode::DatabaseError,
+                         std::string{"Failed to prepare stale existence query: "} +
+                             sqlite3_errmsg(db_)};
+        }
         detail::StmtFinalizeGuard finalize(existsStmt);
-        sqlite3_bind_text(existsStmt, 1, chunkId.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(existsStmt, 1, chunkId.data(), static_cast<int>(chunkId.size()),
+                          SQLITE_STATIC);
         const int rc = sqlite3_step(existsStmt);
         if (rc == SQLITE_DONE) {
             return Error{ErrorCode::NotFound, "Vector not found for chunk_id: " + chunkId};
@@ -886,15 +714,16 @@ Result<void> SqliteVecBackend::Impl::markAsStale(const std::string& chunkId) {
     }
 
     sqlite3_stmt* updateStmt = nullptr;
-    static constexpr const char* kUpdateSql = "UPDATE vectors SET is_stale = 1 WHERE chunk_id = ?";
-    if (sqlite3_prepare_v2(db_, kUpdateSql, -1, &updateStmt, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db_, "UPDATE vectors SET is_stale = 1 WHERE chunk_id = ?", -1,
+                           &updateStmt, nullptr) != SQLITE_OK) {
         return Error{ErrorCode::DatabaseError,
                      std::string{"Failed to prepare stale update statement: "} +
                          sqlite3_errmsg(db_)};
     }
     detail::StmtFinalizeGuard finalize(updateStmt);
-    sqlite3_bind_text(updateStmt, 1, chunkId.c_str(), -1, SQLITE_TRANSIENT);
-    if (const int rc = detail::stepWithRetry(updateStmt); rc != SQLITE_DONE) {
+    sqlite3_bind_text(updateStmt, 1, chunkId.data(), static_cast<int>(chunkId.size()),
+                      SQLITE_STATIC);
+    if (detail::stepWithRetry(updateStmt) != SQLITE_DONE) {
         return Error{ErrorCode::DatabaseError,
                      std::string{"Failed to mark vector as stale: "} + sqlite3_errmsg(db_)};
     }
@@ -903,12 +732,11 @@ Result<void> SqliteVecBackend::Impl::markAsStale(const std::string& chunkId) {
 
 Result<size_t> SqliteVecBackend::Impl::getVectorCount() {
     std::shared_lock lock(mutex_);
-
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
 
-    std::lock_guard stmt_lock(stmt_mutex_);
+    std::lock_guard stmtLock(stmt_mutex_);
     if (stmt_count_) {
         sqlite3_reset(stmt_count_);
         detail::StmtResetGuard guard(stmt_count_);
@@ -916,48 +744,42 @@ Result<size_t> SqliteVecBackend::Impl::getVectorCount() {
             return static_cast<size_t>(sqlite3_column_int64(stmt_count_, 0));
         }
     }
-
     return size_t{0};
 }
 
 Result<VectorDatabaseStats> SqliteVecBackend::Impl::getStats() {
     std::shared_lock lock(mutex_);
-
     if (!db_) {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
 
     VectorDatabaseStats stats;
-    std::lock_guard stmt_lock(stmt_mutex_);
-
-    // Get vector count
-    if (stmt_count_) {
-        sqlite3_reset(stmt_count_);
-        detail::StmtResetGuard countGuard(stmt_count_);
-        if (sqlite3_step(stmt_count_) == SQLITE_ROW) {
-            stats.total_vectors = static_cast<size_t>(sqlite3_column_int64(stmt_count_, 0));
+    {
+        std::lock_guard stmtLock(stmt_mutex_);
+        if (stmt_count_) {
+            sqlite3_reset(stmt_count_);
+            detail::StmtResetGuard countGuard(stmt_count_);
+            if (sqlite3_step(stmt_count_) == SQLITE_ROW) {
+                stats.total_vectors = static_cast<size_t>(sqlite3_column_int64(stmt_count_, 0));
+            }
         }
     }
 
-    // Get unique document count
     sqlite3_stmt* stmt = nullptr;
-    const char* sql = "SELECT COUNT(DISTINCT document_hash) FROM vectors";
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(db_, "SELECT COUNT(DISTINCT document_hash) FROM vectors", -1, &stmt,
+                           nullptr) == SQLITE_OK) {
+        detail::StmtFinalizeGuard finalize(stmt);
         if (sqlite3_step(stmt) == SQLITE_ROW) {
             stats.total_documents = static_cast<size_t>(sqlite3_column_int64(stmt, 0));
         }
-        sqlite3_finalize(stmt);
     }
-
     return stats;
 }
 
-// Insert vector and return rowid (assumes lock held)
 Result<int64_t> SqliteVecBackend::Impl::insertVectorUnlocked(const VectorRecord& record) {
     if (!stmt_insert_) {
         prepareStatements();
     }
-
     if (!stmt_insert_) {
         return Error{ErrorCode::DatabaseError, "Insert statement not prepared"};
     }
@@ -965,30 +787,23 @@ Result<int64_t> SqliteVecBackend::Impl::insertVectorUnlocked(const VectorRecord&
     sqlite3_reset(stmt_insert_);
     detail::StmtResetGuard insertGuard(stmt_insert_);
 
-    // Bind parameters with SQLITE_STATIC + explicit lengths (all buffers outlive
-    // stepWithRetry(stmt_insert_) below).
     sqlite3_bind_text(stmt_insert_, 1, record.chunk_id.data(),
                       static_cast<int>(record.chunk_id.size()), SQLITE_STATIC);
     sqlite3_bind_text(stmt_insert_, 2, record.document_hash.data(),
                       static_cast<int>(record.document_hash.size()), SQLITE_STATIC);
-
     sqlite3_bind_blob(stmt_insert_, 3, record.embedding.data(),
                       static_cast<int>(record.embedding.size() * sizeof(float)), SQLITE_STATIC);
-
-    size_t effective_dim =
+    const size_t effectiveDim =
         record.embedding_dim > 0 ? record.embedding_dim : record.embedding.size();
-    sqlite3_bind_int64(stmt_insert_, 4, static_cast<int64_t>(effective_dim));
-
+    sqlite3_bind_int64(stmt_insert_, 4, static_cast<int64_t>(effectiveDim));
     sqlite3_bind_text(stmt_insert_, 5, record.content.data(),
                       static_cast<int>(record.content.size()), SQLITE_STATIC);
     sqlite3_bind_int64(stmt_insert_, 6, static_cast<int64_t>(record.start_offset));
     sqlite3_bind_int64(stmt_insert_, 7, static_cast<int64_t>(record.end_offset));
 
-    // Metadata as JSON
-    std::string metadata_json = detail::serializeMetadata(record.metadata);
-    sqlite3_bind_text(stmt_insert_, 8, metadata_json.data(), static_cast<int>(metadata_json.size()),
+    const std::string metadataJson = detail::serializeMetadata(record.metadata);
+    sqlite3_bind_text(stmt_insert_, 8, metadataJson.data(), static_cast<int>(metadataJson.size()),
                       SQLITE_STATIC);
-
     sqlite3_bind_text(stmt_insert_, 9, record.model_id.data(),
                       static_cast<int>(record.model_id.size()), SQLITE_STATIC);
     sqlite3_bind_text(stmt_insert_, 10, record.model_version.data(),
@@ -996,72 +811,58 @@ Result<int64_t> SqliteVecBackend::Impl::insertVectorUnlocked(const VectorRecord&
     sqlite3_bind_int(stmt_insert_, 11, static_cast<int>(record.embedding_version));
     sqlite3_bind_text(stmt_insert_, 12, record.content_hash_at_embedding.data(),
                       static_cast<int>(record.content_hash_at_embedding.size()), SQLITE_STATIC);
-
     sqlite3_bind_int64(stmt_insert_, 13, yams::common::timePointToEpochSeconds(record.created_at));
     sqlite3_bind_int64(stmt_insert_, 14, yams::common::timePointToEpochSeconds(record.embedded_at));
     sqlite3_bind_int(stmt_insert_, 15, record.is_stale ? 1 : 0);
     sqlite3_bind_int(stmt_insert_, 16, static_cast<int>(record.level));
 
-    // JSON arrays
-    std::string source_chunks_json = detail::serializeStringVector(record.source_chunk_ids);
-    sqlite3_bind_text(stmt_insert_, 17, source_chunks_json.data(),
-                      static_cast<int>(source_chunks_json.size()), SQLITE_STATIC);
+    const std::string sourceChunksJson = detail::serializeStringVector(record.source_chunk_ids);
+    sqlite3_bind_text(stmt_insert_, 17, sourceChunksJson.data(),
+                      static_cast<int>(sourceChunksJson.size()), SQLITE_STATIC);
     sqlite3_bind_text(stmt_insert_, 18, record.parent_document_hash.data(),
                       static_cast<int>(record.parent_document_hash.size()), SQLITE_STATIC);
-    std::string child_hashes_json = detail::serializeStringVector(record.child_document_hashes);
-    sqlite3_bind_text(stmt_insert_, 19, child_hashes_json.data(),
-                      static_cast<int>(child_hashes_json.size()), SQLITE_STATIC);
+    const std::string childHashesJson = detail::serializeStringVector(record.child_document_hashes);
+    sqlite3_bind_text(stmt_insert_, 19, childHashesJson.data(),
+                      static_cast<int>(childHashesJson.size()), SQLITE_STATIC);
 
-    int rc = detail::stepWithRetry(stmt_insert_);
-    if (rc != SQLITE_DONE) {
-        std::string err = sqlite3_errmsg(db_);
-        return Error{ErrorCode::DatabaseError, "Failed to insert vector: " + err};
+    if (detail::stepWithRetry(stmt_insert_) != SQLITE_DONE) {
+        return Error{ErrorCode::DatabaseError,
+                     "Failed to insert vector: " + std::string(sqlite3_errmsg(db_))};
     }
-
     return sqlite3_last_insert_rowid(db_);
 }
 
-// Get rowid by chunk_id (assumes lock held)
 std::optional<int64_t>
 SqliteVecBackend::Impl::getRowidByChunkIdUnlocked(const std::string& chunk_id) {
     if (!stmt_get_rowid_) {
         return std::nullopt;
     }
-
     sqlite3_reset(stmt_get_rowid_);
     detail::StmtResetGuard guard(stmt_get_rowid_);
     sqlite3_bind_text(stmt_get_rowid_, 1, chunk_id.data(), static_cast<int>(chunk_id.size()),
                       SQLITE_STATIC);
-
     if (sqlite3_step(stmt_get_rowid_) == SQLITE_ROW) {
         return sqlite3_column_int64(stmt_get_rowid_, 0);
     }
-
     return std::nullopt;
 }
 
-// Get vector by chunk_id (assumes lock held)
 std::optional<VectorRecord>
 SqliteVecBackend::Impl::getVectorByChunkIdUnlocked(const std::string& chunk_id) {
-    std::lock_guard stmt_lock(stmt_mutex_);
+    std::lock_guard stmtLock(stmt_mutex_);
     if (!stmt_select_by_chunk_id_) {
         return std::nullopt;
     }
-
     sqlite3_reset(stmt_select_by_chunk_id_);
     detail::StmtResetGuard guard(stmt_select_by_chunk_id_);
-    sqlite3_bind_text(stmt_select_by_chunk_id_, 1, chunk_id.c_str(), -1, SQLITE_TRANSIENT);
-
+    sqlite3_bind_text(stmt_select_by_chunk_id_, 1, chunk_id.data(),
+                      static_cast<int>(chunk_id.size()), SQLITE_STATIC);
     if (sqlite3_step(stmt_select_by_chunk_id_) == SQLITE_ROW) {
         return recordFromStatement(stmt_select_by_chunk_id_);
     }
-
     return std::nullopt;
 }
 
-// Batch-fetch VectorRecords by rowid in sorted 64-rowid chunks (assumes lock held).
-// When snippetOnly is true, fetches only (rowid, chunk_id, document_hash, content snippet,
-// level) to avoid reading 4 KB embedding blobs and parsing metadata JSON during search.
 std::unordered_map<int64_t, VectorRecord>
 SqliteVecBackend::Impl::getVectorsByRowidsUnlocked(const std::vector<int64_t>& rowids,
                                                    bool snippetOnly) const {
@@ -1075,41 +876,22 @@ SqliteVecBackend::Impl::getVectorsByRowidsUnlocked(const std::vector<int64_t>& r
     std::sort(sortedRowids.begin(), sortedRowids.end());
     sortedRowids.erase(std::unique(sortedRowids.begin(), sortedRowids.end()), sortedRowids.end());
 
-    std::lock_guard stmt_lock(stmt_mutex_);
-    if (snippetOnly && sortedRowids.size() > 1 && stmt_select_snippet_batch_by_rowid_ != nullptr) {
-        for (std::size_t base = 0; base < sortedRowids.size(); base += detail::kRerankBatchSize) {
-            const std::size_t end = std::min(sortedRowids.size(), base + detail::kRerankBatchSize);
-            sqlite3_reset(stmt_select_snippet_batch_by_rowid_);
-            detail::StmtResetGuard guard(stmt_select_snippet_batch_by_rowid_);
-            for (std::size_t slot = 0; slot < detail::kRerankBatchSize; ++slot) {
-                const int64_t bindRowid = (base + slot < end) ? sortedRowids[base + slot] : -1;
-                sqlite3_bind_int64(stmt_select_snippet_batch_by_rowid_, static_cast<int>(slot + 1),
-                                   bindRowid);
-            }
-            while (sqlite3_step(stmt_select_snippet_batch_by_rowid_) == SQLITE_ROW) {
-                const int64_t rowid = sqlite3_column_int64(stmt_select_snippet_batch_by_rowid_, 0);
-                results.emplace(rowid,
-                                snippetRecordFromStatement(stmt_select_snippet_batch_by_rowid_));
-            }
+    std::lock_guard stmtLock(stmt_mutex_);
+    if (sortedRowids.size() > 1) {
+        if (snippetOnly && stmt_select_snippet_batch_by_rowid_ != nullptr) {
+            detail::forEachRowidBatchUnlocked(
+                stmt_select_snippet_batch_by_rowid_, sortedRowids, [&](sqlite3_stmt* row) {
+                    results.emplace(sqlite3_column_int64(row, 0), snippetRecordFromStatement(row));
+                });
+            return results;
         }
-        return results;
-    }
-    if (sortedRowids.size() > 1 && stmt_select_full_batch_by_rowid_ != nullptr) {
-        for (std::size_t base = 0; base < sortedRowids.size(); base += detail::kRerankBatchSize) {
-            const std::size_t end = std::min(sortedRowids.size(), base + detail::kRerankBatchSize);
-            sqlite3_reset(stmt_select_full_batch_by_rowid_);
-            detail::StmtResetGuard guard(stmt_select_full_batch_by_rowid_);
-            for (std::size_t slot = 0; slot < detail::kRerankBatchSize; ++slot) {
-                const int64_t bindRowid = (base + slot < end) ? sortedRowids[base + slot] : -1;
-                sqlite3_bind_int64(stmt_select_full_batch_by_rowid_, static_cast<int>(slot + 1),
-                                   bindRowid);
-            }
-            while (sqlite3_step(stmt_select_full_batch_by_rowid_) == SQLITE_ROW) {
-                const int64_t rowid = sqlite3_column_int64(stmt_select_full_batch_by_rowid_, 0);
-                results.emplace(rowid, recordFromStatement(stmt_select_full_batch_by_rowid_));
-            }
+        if (stmt_select_full_batch_by_rowid_ != nullptr) {
+            detail::forEachRowidBatchUnlocked(
+                stmt_select_full_batch_by_rowid_, sortedRowids, [&](sqlite3_stmt* row) {
+                    results.emplace(sqlite3_column_int64(row, 0), recordFromStatement(row));
+                });
+            return results;
         }
-        return results;
     }
 
     if (!stmt_select_by_rowid_) {
@@ -1128,76 +910,46 @@ SqliteVecBackend::Impl::getVectorsByRowidsUnlocked(const std::vector<int64_t>& r
 
 VectorRecord SqliteVecBackend::Impl::snippetRecordFromStatement(sqlite3_stmt* stmt) const {
     VectorRecord record;
-    const char* chunk_id_txt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-    record.chunk_id = chunk_id_txt ? chunk_id_txt : "";
-    const char* doc_hash_txt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
-    record.document_hash = doc_hash_txt ? doc_hash_txt : "";
-    const char* content = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
-    record.content = content ? content : "";
+    record.chunk_id = detail::safeColumnText(stmt, 1);
+    record.document_hash = detail::safeColumnText(stmt, 2);
+    record.content = detail::safeColumnText(stmt, 3);
     record.level = static_cast<EmbeddingLevel>(sqlite3_column_int(stmt, 4));
     return record;
 }
 
-// Build VectorRecord from statement (current row)
 VectorRecord SqliteVecBackend::Impl::recordFromStatement(sqlite3_stmt* stmt) const {
     VectorRecord record;
+    record.chunk_id = detail::safeColumnText(stmt, 1);
+    record.document_hash = detail::safeColumnText(stmt, 2);
 
-    // Column indices match SELECT statement
-    // 0: rowid, 1: chunk_id, 2: document_hash, 3: embedding, 4: embedding_dim, 5: content, ...
-
-    const char* chunk_id_txt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-    record.chunk_id = chunk_id_txt ? chunk_id_txt : "";
-    const char* doc_hash_txt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
-    record.document_hash = doc_hash_txt ? doc_hash_txt : "";
-
-    // Embedding blob
     const void* blob = sqlite3_column_blob(stmt, 3);
-    int blob_size = sqlite3_column_bytes(stmt, 3);
-    if (blob && blob_size > 0 && (static_cast<size_t>(blob_size) % sizeof(float)) == 0) {
-        size_t num_floats = static_cast<size_t>(blob_size) / sizeof(float);
-        record.embedding.resize(num_floats);
-        std::memcpy(record.embedding.data(), blob, static_cast<size_t>(blob_size));
-        record.embedding_dim = num_floats;
+    const int blobSize = sqlite3_column_bytes(stmt, 3);
+    if (blob && blobSize > 0 && (static_cast<size_t>(blobSize) % sizeof(float)) == 0) {
+        const size_t numFloats = static_cast<size_t>(blobSize) / sizeof(float);
+        record.embedding.resize(numFloats);
+        std::memcpy(record.embedding.data(), blob, static_cast<size_t>(blobSize));
+        record.embedding_dim = numFloats;
     } else {
-        const int64_t stored_dim = sqlite3_column_int64(stmt, 4);
-        record.embedding_dim = stored_dim > 0 ? static_cast<size_t>(stored_dim) : 0;
+        const int64_t storedDim = sqlite3_column_int64(stmt, 4);
+        record.embedding_dim = storedDim > 0 ? static_cast<size_t>(storedDim) : 0;
     }
 
-    const char* content = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 5));
-    record.content = content ? content : "";
-
+    record.content = detail::safeColumnText(stmt, 5);
     record.start_offset = static_cast<size_t>(sqlite3_column_int64(stmt, 6));
     record.end_offset = static_cast<size_t>(sqlite3_column_int64(stmt, 7));
-
-    const char* metadata_json = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 8));
-    record.metadata = detail::deserializeMetadata(metadata_json ? metadata_json : "");
-
-    const char* model_id = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 9));
-    record.model_id = model_id ? model_id : "";
-
-    const char* model_version = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 10));
-    record.model_version = model_version ? model_version : "";
-
+    record.metadata = detail::deserializeMetadata(detail::safeColumnText(stmt, 8));
+    record.model_id = detail::safeColumnText(stmt, 9);
+    record.model_version = detail::safeColumnText(stmt, 10);
     record.embedding_version = static_cast<uint32_t>(sqlite3_column_int(stmt, 11));
-
-    const char* content_hash = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 12));
-    record.content_hash_at_embedding = content_hash ? content_hash : "";
-
+    record.content_hash_at_embedding = detail::safeColumnText(stmt, 12);
     record.created_at = yams::common::epochSecondsToTimePoint(sqlite3_column_int64(stmt, 13));
     record.embedded_at = yams::common::epochSecondsToTimePoint(sqlite3_column_int64(stmt, 14));
     record.is_stale = sqlite3_column_int(stmt, 15) != 0;
     record.level = static_cast<EmbeddingLevel>(sqlite3_column_int(stmt, 16));
-
-    const char* source_chunks = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 17));
-    record.source_chunk_ids = detail::deserializeStringVector(source_chunks ? source_chunks : "");
-
-    const char* parent_hash = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 18));
-    record.parent_document_hash = parent_hash ? parent_hash : "";
-
-    const char* child_hashes = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 19));
+    record.source_chunk_ids = detail::deserializeStringVector(detail::safeColumnText(stmt, 17));
+    record.parent_document_hash = detail::safeColumnText(stmt, 18);
     record.child_document_hashes =
-        detail::deserializeStringVector(child_hashes ? child_hashes : "");
-
+        detail::deserializeStringVector(detail::safeColumnText(stmt, 19));
     return record;
 }
 

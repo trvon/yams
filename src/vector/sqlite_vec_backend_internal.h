@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -352,6 +353,124 @@ struct StmtFinalizeGuard {
 
 inline constexpr std::size_t kRerankBatchSize = 64;
 
+inline constexpr std::string_view kVectorSelectColumns =
+    "rowid, chunk_id, document_hash, embedding, embedding_dim, content, "
+    "start_offset, end_offset, metadata, "
+    "model_id, model_version, embedding_version, content_hash, "
+    "created_at, embedded_at, is_stale, level, "
+    "source_chunk_ids, parent_document_hash, child_document_hashes";
+
+/// Tracks per-dimension ready/dirty state while structurally enforcing `ready ∩ dirty == ∅`.
+class DimIndexTracker {
+public:
+    void markDirty(std::size_t dim) {
+        if (dim == 0) {
+            return;
+        }
+        dirty_.insert(dim);
+        ready_.erase(dim);
+    }
+
+    void markDirty(const std::unordered_set<std::size_t>& dims) {
+        for (const std::size_t dim : dims) {
+            markDirty(dim);
+        }
+    }
+
+    void markReady(std::size_t dim) {
+        dirty_.erase(dim);
+        ready_.insert(dim);
+    }
+
+    void erase(std::size_t dim) {
+        dirty_.erase(dim);
+        ready_.erase(dim);
+    }
+
+    void clear() {
+        dirty_.clear();
+        ready_.clear();
+    }
+
+    [[nodiscard]] bool isReady(std::size_t dim) const { return ready_.contains(dim); }
+    [[nodiscard]] bool isDirty(std::size_t dim) const { return dirty_.contains(dim); }
+    [[nodiscard]] bool isReadyAndClean(std::size_t dim) const {
+        return ready_.contains(dim) && !dirty_.contains(dim);
+    }
+    [[nodiscard]] bool hasDirty() const noexcept { return !dirty_.empty(); }
+    [[nodiscard]] const std::unordered_set<std::size_t>& readyDims() const noexcept {
+        return ready_;
+    }
+
+private:
+    std::unordered_set<std::size_t> ready_;
+    std::unordered_set<std::size_t> dirty_;
+};
+
+/// Execute a 64-slot `WHERE rowid IN (?1, ..., ?64)` batch statement over `rowids`.
+/// Caller must hold `stmt_mutex_`.
+template <typename OnRow>
+inline void forEachRowidBatchUnlocked(sqlite3_stmt* stmt, std::span<const int64_t> rowids,
+                                      OnRow&& onRow) {
+    for (std::size_t base = 0; base < rowids.size(); base += kRerankBatchSize) {
+        const std::size_t end = std::min(rowids.size(), base + kRerankBatchSize);
+        sqlite3_reset(stmt);
+        StmtResetGuard guard(stmt);
+        for (std::size_t slot = 0; slot < kRerankBatchSize; ++slot) {
+            const int64_t bindRowid = (base + slot < end) ? rowids[base + slot] : -1;
+            sqlite3_bind_int64(stmt, static_cast<int>(slot + 1), bindRowid);
+        }
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            onRow(stmt);
+        }
+    }
+}
+
+/// View a SQLite float BLOB as a `std::span<const float>`, avoiding copies when naturally aligned.
+inline std::span<const float> viewFloatBlob(const void* blob, int bytes,
+                                            std::vector<float>& scratch) {
+    if (!blob || bytes <= 0 || (static_cast<std::size_t>(bytes) % sizeof(float)) != 0) {
+        return {};
+    }
+    const std::size_t count = static_cast<std::size_t>(bytes) / sizeof(float);
+    if ((reinterpret_cast<std::uintptr_t>(blob) % alignof(float)) == 0) {
+        return std::span<const float>(static_cast<const float*>(blob), count);
+    }
+    scratch.resize(count);
+    std::memcpy(scratch.data(), blob, static_cast<std::size_t>(bytes));
+    return scratch;
+}
+
+/// Compute cosine similarity between `query` (with precomputed `queryNorm`) and `stored`,
+/// validating finiteness and non-zero stored norm in a single pass.
+inline std::optional<float> computeFiniteCosine(std::span<const float> query, double queryNorm,
+                                                std::span<const float> stored) noexcept {
+    if (query.size() != stored.size() || query.empty() || queryNorm <= 0.0) {
+        return std::nullopt;
+    }
+    double normSq = 0.0;
+    double dot = 0.0;
+    for (std::size_t i = 0; i < query.size(); ++i) {
+        const float v = stored[i];
+        if (!std::isfinite(v)) {
+            return std::nullopt;
+        }
+        const double sv = static_cast<double>(v);
+        const double qv = static_cast<double>(query[i]);
+        normSq += sv * sv;
+        dot += sv * qv;
+    }
+    if (normSq <= 0.0) {
+        return std::nullopt;
+    }
+    const double denom = std::sqrt(normSq) * queryNorm;
+    const double sim = denom > 0.0 ? dot / denom : 0.0;
+    if (!std::isfinite(sim)) {
+        return std::nullopt;
+    }
+    return static_cast<float>(sim);
+}
+
 // Lifetime tracing & SQLite retry / JSON helpers (defined in sqlite_vec_schema_conn.cpp)
 void trace_vector_db_lifetime(const char* event, const void* self, std::string_view path,
                               sqlite3* db, int rc = SQLITE_OK, int liveStatements = -1);
@@ -464,15 +583,15 @@ public:
     // ---- ANN index lifecycle & search (sqlite_vec_ann_index.cpp) ----
     std::uint32_t normalizedSimeonPqSubquantizers(size_t dim) const;
     std::string vec0TableName(size_t dim) const;
-    void markVec0DimDirtyUnlocked(size_t dim);
-    void markVec0DimsDirtyUnlocked(const std::unordered_set<size_t>& dims);
-    void markSimeonPqDimDirtyUnlocked(size_t dim);
-    void markSimeonPqDimsDirtyUnlocked(const std::unordered_set<size_t>& dims);
+    void markActiveEngineDimDirtyUnlocked(size_t dim);
+    void markActiveEngineDimsDirtyUnlocked(const std::unordered_set<size_t>& dims);
+    void adjustQueryDimCountUnlocked(size_t dim, int64_t delta);
     std::optional<sqlite3_int64> sqliteDataVersionUnlocked() const;
+    bool loadCurrentGenerationUnlocked(std::uint64_t& generation) const;
     bool stampPersistedBackingStoreUnlocked(detail::SimeonPqIndexState& state) const;
     bool persistedBackingStoreUnchangedUnlocked(const detail::SimeonPqIndexState& state) const;
-    bool hasCurrentSimeonPqStateUnlocked(size_t dim);
-    bool hasReadyCurrentSimeonPqStateUnlocked(size_t dim);
+    bool hasCurrentSimeonPqStateUnlocked(size_t dim) const;
+    bool hasReadyCurrentSimeonPqStateUnlocked(size_t dim) const;
     SqliteVecBackend::SimeonPqIndexStats simeonPqIndexStats() const;
 
     Result<std::vector<VectorRecord>> searchSimilar(
@@ -522,10 +641,16 @@ private:
     Result<void> finalizeBulkLoadUnlocked();
 
     // ---- Entity helpers (sqlite_vec_entity_store.cpp) ----
-    EntityVectorRecord parseEntityVectorRow(sqlite3_stmt* stmt) const;
+    Result<void> execEntitySingleKeyWrite(const char* sql, std::string_view key,
+                                          std::string_view opName, const char* prepErr,
+                                          const char* execErr);
+    Result<std::vector<EntityVectorRecord>> queryEntitiesBySingleKey(const char* sql,
+                                                                     std::string_view key);
+    EntityVectorRecord parseEntityVectorRow(sqlite3_stmt* stmt, bool includeEmbedding = true) const;
 
     // ---- Document store helpers (sqlite_vec_document_store.cpp) ----
     Result<int64_t> insertVectorUnlocked(const VectorRecord& record);
+    Result<void> deleteChunkIdRowUnlocked(const std::string& chunk_id, const char* context);
     std::optional<int64_t> getRowidByChunkIdUnlocked(const std::string& chunk_id);
     std::optional<VectorRecord> getVectorByChunkIdUnlocked(const std::string& chunk_id);
     std::unordered_map<int64_t, VectorRecord>
@@ -535,6 +660,10 @@ private:
 
     // ---- ANN / vec0 / Simeon PQ / exact search helpers (sqlite_vec_ann_index.cpp) ----
     bool hasLegacyEmbeddingDimRowsUnlocked() const;
+    Result<bool> ensureVec0DimReadyForRead(std::shared_lock<std::shared_mutex>& lock, size_t dim);
+    template <typename PqBody, typename ExactFallback>
+    auto runLinearizedSimeonPqRead(std::shared_lock<std::shared_mutex>& lock, size_t dim,
+                                   PqBody&& pqBody, ExactFallback&& exactFallback);
     Result<std::vector<size_t>> queryVectorDimsUnlocked();
     Result<void> ensureVec0TableUnlocked(size_t dim);
     std::optional<std::pair<size_t, std::vector<float>>>
@@ -595,12 +724,10 @@ private:
     std::thread::id transaction_owner_{};
 
     std::unordered_map<size_t, std::unique_ptr<detail::SimeonPqIndexState>> simeon_pq_indices_;
-    std::unordered_set<size_t> simeon_pq_ready_dims_;
-    std::unordered_set<size_t> simeon_pq_dirty_dims_;
+    detail::DimIndexTracker spq_dims_;
     SqliteVecBackend::SimeonPqIndexStats simeon_pq_stats_; // guarded by mutex_
     std::unordered_map<size_t, size_t> query_dim_counts_;
-    std::unordered_set<size_t> vec0_ready_dims_;
-    std::unordered_set<size_t> vec0_dirty_dims_;
+    detail::DimIndexTracker vec0_dims_;
 
     // Prepared statements
     sqlite3_stmt* stmt_insert_ = nullptr;
@@ -616,6 +743,8 @@ private:
     sqlite3_stmt* stmt_get_rowid_ = nullptr;
     sqlite3_stmt* stmt_count_ = nullptr;
     sqlite3_stmt* stmt_has_embedding_ = nullptr;
+    mutable sqlite3_stmt* stmt_select_generation_ = nullptr;
+    mutable sqlite3_stmt* stmt_has_legacy_dim_ = nullptr;
 
     // Thread safety: acquire `mutex_` before `stmt_mutex_`.
     mutable std::shared_mutex mutex_;
