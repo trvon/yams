@@ -104,8 +104,9 @@ MCPServer::dispatchCoreMethod(const json& id, const std::string& method, const j
         recordEarlyFeatureUse();
         const auto toolName = params.value("name", "");
         const auto toolArgs = params.value("arguments", json::object());
+        const auto progressToken = extractProgressToken(params);
         spdlog::debug("MCP tool call: '{}' with args: {}", toolName, toolArgs.dump());
-        sendProgress("tool", 0.0, std::string("calling ") + toolName);
+        sendProgress("tool", 0.0, std::string("calling ") + toolName, progressToken);
         json raw = callTool(toolName, toolArgs);
 #ifdef TRACY_ENABLE
         const auto toolUs = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -120,7 +121,7 @@ MCPServer::dispatchCoreMethod(const json& id, const std::string& method, const j
                 json{{"jsonrpc", protocol::JSONRPC_VERSION}, {"error", err}, {"id", id}}};
         }
 
-        sendProgress("tool", 100.0, std::string("completed ") + toolName);
+        sendProgress("tool", 100.0, std::string("completed ") + toolName, progressToken);
         return MessageResult{createResponse(id, raw)};
     }
 

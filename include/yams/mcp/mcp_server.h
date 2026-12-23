@@ -214,8 +214,10 @@ private:
         true}; // YAMS_MCP_LIMIT_DUP_CONTENT=0 to allow full data duplication for large tool results
     bool enableYamsExtensions_{true}; // YAMS_DISABLE_EXTENSIONS=1 to disable YAMS-specific features
 
-    // Throttle concurrent MCP add/store operations (stability under high add rates)
+    // Throttle concurrent MCP add/store operations (event-driven wait queue, no polling)
     std::atomic<int> addInFlight_{0};
+    std::mutex addThrottleMutex_;
+    std::deque<std::function<void()>> addWaiters_;
     // Handshake state / diagnostics
     std::atomic<int> readyClientCount_{0};
     std::atomic<bool> initializedNotificationSeen_{false};
@@ -245,9 +247,16 @@ private:
     std::once_flag uiResourcesInitOnce_{};
     std::unordered_map<std::string, UIResource> uiResources_;
 
-    // Each in-flight request id can be marked cancelable; a cancellation sets the token to true.
+    // Supervised in-flight async requests: cancellation + single-owner settlement + stop drain.
+    struct ActiveRequestSlot;
     mutable std::mutex cancelMutex_;
     std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> cancelTokens_;
+    std::unordered_map<std::string, std::shared_ptr<ActiveRequestSlot>> activeRequestSlots_;
+    std::atomic<std::size_t> activeRequestCount_{0};
+    std::atomic<bool> stopping_{false};
+    std::condition_variable shutdownDrainCv_;
+    std::chrono::milliseconds toolCallTimeout_{std::chrono::seconds(30)};
+    std::chrono::milliseconds stopDrainTimeout_{std::chrono::seconds(2)};
 
     // Single multiplexed daemon client instance shared across MCP handlers.
 #if !defined(YAMS_WASI)
@@ -304,9 +313,13 @@ private:
     nlohmann::json buildServerCapabilities() const;
     // Cancel request handler (JSON-RPC "cancel" -> params { "id": <original request id> })
     void handleCancelRequest(const nlohmann::json& params, const nlohmann::json& id);
-    // Progress notification helper (emits "notifications/progress")
+    // Progress notification helper (emits "notifications/progress" only when token is present)
+    static std::optional<nlohmann::json> extractProgressToken(const nlohmann::json& params);
     void sendProgress(const std::string& phase, double percent, const std::string& message = "",
                       std::optional<nlohmann::json> progressToken = std::nullopt);
+    void dispatchToolCallSupervised(const nlohmann::json& request, const nlohmann::json& params);
+    void finishActiveRequest(const std::string& idKey,
+                             const std::shared_ptr<ActiveRequestSlot>& slot);
     // Spec-defined lifecycle placeholders; no automatic ready transition is performed.
     // Record that a feature was used prior to client 'initialized'
     void recordEarlyFeatureUse();
@@ -330,17 +343,16 @@ private:
 
     // --- Unified outbound mechanism (strand-like ordering on IO context) ---
     void enqueueOutbound(std::string payload);
-    boost::asio::awaitable<void> outboundDrainAsync();
+    boost::asio::awaitable<void> outboundDrainAsync(std::shared_ptr<MCPServer> keepAlive);
 
     std::mutex outboundMutex_;
+    std::condition_variable outboundDrainCv_;
     std::deque<std::string> outboundQueue_;
     std::atomic<bool> outboundDraining_{false};
     std::unique_ptr<boost::asio::strand<boost::asio::any_io_executor>> outboundStrand_;
 
     // Notification routing for HTTP mode
     static thread_local std::string tlsSessionId_;
-    // Spec-compliant progress token associated with the current in-flight request (if any)
-    static thread_local nlohmann::json tlsProgressToken_;
     std::function<void(const std::string&, const nlohmann::json&)> httpPublisher_;
 
     // Telemetry counters (FSM-integrated)
@@ -353,6 +365,11 @@ private:
 public:
     void testSetPromptsDir(const std::filesystem::path& p) { promptsDir_ = p; }
     void testSendResponse(const nlohmann::json& message) { sendResponse(message); }
+    void testSetToolCallTimeout(std::chrono::milliseconds timeout) { toolCallTimeout_ = timeout; }
+    void testSetStopDrainTimeout(std::chrono::milliseconds timeout) { stopDrainTimeout_ = timeout; }
+    std::size_t testActiveRequestCount() const noexcept {
+        return activeRequestCount_.load(std::memory_order_acquire);
+    }
 #endif
 
 #if defined(YAMS_TESTING) && !defined(YAMS_WASI)

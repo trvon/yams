@@ -27,11 +27,21 @@
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
+#include <boost/asio/redirect_error.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 
 #include <nlohmann/json.hpp>
+#include <yams/daemon/client/client_transport.h>
 #include <yams/daemon/client/global_io_context.h>
 #include <yams/mcp/mcp_server.h>
 #include <yams/mcp/tool_registry.h>
+
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 #include "../../common/test_helpers_catch2.h"
 
@@ -259,4 +269,262 @@ TEST_CASE("consecutive callTool calls do not progressively slow down",
 
     server->testShutdown();
     std::filesystem::remove(socketPath, ec);
+}
+
+namespace {
+
+class ScriptedMcpWireTransport final : public yams::mcp::ITransport {
+public:
+    void pushIncoming(json msg) {
+        std::lock_guard<std::mutex> lk(mu_);
+        incoming_.push_back(std::move(msg));
+        cv_.notify_one();
+    }
+
+    void signalEof() {
+        std::lock_guard<std::mutex> lk(mu_);
+        eof_ = true;
+        cv_.notify_all();
+    }
+
+    void send(const json& message) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        sent_.push_back(message);
+        cv_.notify_all();
+    }
+
+    yams::mcp::MessageResult receive() override {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&]() { return !incoming_.empty() || eof_ || closed_; });
+        if (!incoming_.empty()) {
+            auto msg = std::move(incoming_.front());
+            incoming_.pop_front();
+            return msg;
+        }
+        return yams::Error{yams::ErrorCode::NetworkError, "EOF"};
+    }
+
+    bool isConnected() const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return !closed_;
+    }
+
+    void close() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        closed_ = true;
+        cv_.notify_all();
+    }
+
+    yams::mcp::TransportState getState() const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return closed_ ? yams::mcp::TransportState::Disconnected
+                       : yams::mcp::TransportState::Connected;
+    }
+
+    bool waitForSentCount(std::size_t n, std::chrono::milliseconds timeout = 2000ms) {
+        std::unique_lock<std::mutex> lk(mu_);
+        return cv_.wait_for(lk, timeout, [&]() { return sent_.size() >= n; });
+    }
+
+    std::vector<json> sentSnapshot() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return sent_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<json> incoming_;
+    std::vector<json> sent_;
+    bool eof_{false};
+    bool closed_{false};
+};
+
+class DelayedDaemonTransport final : public yams::daemon::IClientTransport {
+public:
+    explicit DelayedDaemonTransport(std::chrono::milliseconds delay) : delay_(delay) {}
+
+    boost::asio::awaitable<yams::Result<yams::daemon::Response>, boost::asio::any_io_executor>
+    send_request(yams::daemon::Request) override {
+        co_return yams::daemon::Response{yams::daemon::SuccessResponse{"ok"}};
+    }
+
+    boost::asio::awaitable<yams::Result<void>, boost::asio::any_io_executor>
+    send_request_streaming(yams::daemon::Request, const HeaderCallback& onHeader,
+                           const ChunkCallback&, const ErrorCallback& onError,
+                           const CompleteCallback& onComplete) override {
+        auto exec = co_await boost::asio::this_coro::executor;
+        boost::asio::steady_timer timer(exec);
+        timer.expires_after(delay_);
+        boost::system::error_code ec;
+        co_await timer.async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, ec));
+        if (ec == boost::asio::error::operation_aborted) {
+            canceledCount_.fetch_add(1, std::memory_order_relaxed);
+            auto err = yams::Error{yams::ErrorCode::OperationCancelled, "cancelled"};
+            if (onError)
+                onError(err);
+            co_return err;
+        }
+        yams::daemon::SearchResponse resp{};
+        resp.totalCount = 1;
+        if (onHeader)
+            onHeader(yams::daemon::Response{std::move(resp)});
+        if (onComplete)
+            onComplete();
+        co_return yams::Result<void>();
+    }
+
+    int canceledCount() const noexcept { return canceledCount_.load(std::memory_order_relaxed); }
+
+private:
+    std::chrono::milliseconds delay_;
+    std::atomic<int> canceledCount_{0};
+};
+
+} // namespace
+
+TEST_CASE("Supervised tools/call cancels on timeout, emits exactly once, and drains on stop",
+          "[mcp][timeout][supervised]") {
+    auto wire = std::make_unique<ScriptedMcpWireTransport>();
+    auto* wirePtr = wire.get();
+    auto daemon = std::make_shared<DelayedDaemonTransport>(5000ms);
+
+    auto server = std::make_shared<yams::mcp::MCPServer>(std::move(wire));
+    yams::daemon::ClientConfig cfg;
+    cfg.transport = daemon;
+    cfg.autoStart = false;
+    cfg.socketPath = "/tmp/yams-mcp-supervised-timeout.sock";
+    server->testConfigureDaemonClient(cfg);
+    server->testSetToolCallTimeout(80ms);
+    server->testSetStopDrainTimeout(1000ms);
+
+    std::thread srvThread([&]() { server->start(); });
+
+    wirePtr->pushIncoming(json{{"jsonrpc", "2.0"},
+                               {"id", 42},
+                               {"method", "tools/call"},
+                               {"params",
+                                {{"name", "search"},
+                                 {"arguments", {{"query", "slow"}}},
+                                 {"_meta", {{"progressToken", "tok-42"}}}}}});
+
+    REQUIRE(wirePtr->waitForSentCount(2, 2000ms));
+    std::this_thread::sleep_for(40ms);
+
+    server->stop();
+    wirePtr->signalEof();
+    srvThread.join();
+
+    CHECK(server->testActiveRequestCount() == 0);
+    CHECK(daemon->canceledCount() >= 1);
+
+    int respFor42 = 0;
+    bool sawTimeoutErr = false;
+    for (const auto& msg : wirePtr->sentSnapshot()) {
+        if (msg.contains("id") && msg["id"] == 42) {
+            ++respFor42;
+            if (msg.contains("error") &&
+                msg["error"]["message"].get<std::string>().find("timed out") != std::string::npos) {
+                sawTimeoutErr = true;
+            }
+        }
+    }
+    CHECK(respFor42 == 1);
+    CHECK(sawTimeoutErr);
+}
+
+TEST_CASE("Supervised tools/call honors notifications/cancelled and suppresses late response",
+          "[mcp][cancel][supervised]") {
+    auto wire = std::make_unique<ScriptedMcpWireTransport>();
+    auto* wirePtr = wire.get();
+    auto daemon = std::make_shared<DelayedDaemonTransport>(5000ms);
+
+    auto server = std::make_shared<yams::mcp::MCPServer>(std::move(wire));
+    yams::daemon::ClientConfig cfg;
+    cfg.transport = daemon;
+    cfg.autoStart = false;
+    cfg.socketPath = "/tmp/yams-mcp-supervised-cancel.sock";
+    server->testConfigureDaemonClient(cfg);
+    server->testSetToolCallTimeout(5000ms);
+    server->testSetStopDrainTimeout(1000ms);
+
+    std::thread srvThread([&]() { server->start(); });
+
+    wirePtr->pushIncoming(json{{"jsonrpc", "2.0"},
+                               {"id", 77},
+                               {"method", "tools/call"},
+                               {"params", {{"name", "search"}, {"arguments", {{"query", "c"}}}}}});
+    std::this_thread::sleep_for(30ms);
+    wirePtr->pushIncoming(json{{"jsonrpc", "2.0"},
+                               {"method", "notifications/cancelled"},
+                               {"params", {{"requestId", 77}}}});
+    std::this_thread::sleep_for(60ms);
+
+    server->stop();
+    wirePtr->signalEof();
+    srvThread.join();
+
+    CHECK(server->testActiveRequestCount() == 0);
+    CHECK(daemon->canceledCount() >= 1);
+    for (const auto& msg : wirePtr->sentSnapshot()) {
+        CHECK_FALSE((msg.contains("id") && msg["id"] == 77));
+    }
+}
+
+TEST_CASE("Supervised tools/call isolates progressTokens across concurrent requests",
+          "[mcp][progress][supervised]") {
+    auto wire = std::make_unique<ScriptedMcpWireTransport>();
+    auto* wirePtr = wire.get();
+    auto daemon = std::make_shared<DelayedDaemonTransport>(25ms);
+
+    auto server = std::make_shared<yams::mcp::MCPServer>(std::move(wire));
+    yams::daemon::ClientConfig cfg;
+    cfg.transport = daemon;
+    cfg.autoStart = false;
+    cfg.socketPath = "/tmp/yams-mcp-supervised-progress.sock";
+    server->testConfigureDaemonClient(cfg);
+    server->testSetToolCallTimeout(2000ms);
+
+    std::thread srvThread([&]() { server->start(); });
+
+    wirePtr->pushIncoming(json{{"jsonrpc", "2.0"},
+                               {"id", 101},
+                               {"method", "tools/call"},
+                               {"params",
+                                {{"name", "search"},
+                                 {"arguments", {{"query", "a"}}},
+                                 {"_meta", {{"progressToken", "tok-A"}}}}}});
+    wirePtr->pushIncoming(json{{"jsonrpc", "2.0"},
+                               {"id", 102},
+                               {"method", "tools/call"},
+                               {"params", {{"name", "search"}, {"arguments", {{"query", "b"}}}}}});
+
+    REQUIRE(wirePtr->waitForSentCount(4, 3000ms));
+    server->stop();
+    wirePtr->signalEof();
+    srvThread.join();
+
+    CHECK(server->testActiveRequestCount() == 0);
+
+    int progressTokA = 0;
+    int unexpectedProgress = 0;
+    int resp101 = 0;
+    int resp102 = 0;
+    for (const auto& msg : wirePtr->sentSnapshot()) {
+        if (msg.value("method", "") == "notifications/progress") {
+            if (msg["params"]["progressToken"] == "tok-A") {
+                ++progressTokA;
+            } else {
+                ++unexpectedProgress;
+            }
+        }
+        if (msg.contains("id") && msg["id"] == 101)
+            ++resp101;
+        if (msg.contains("id") && msg["id"] == 102)
+            ++resp102;
+    }
+    CHECK(progressTokA == 2);
+    CHECK(unexpectedProgress == 0);
+    CHECK(resp101 == 1);
+    CHECK(resp102 == 1);
 }
