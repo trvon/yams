@@ -802,6 +802,7 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
 
     std::vector<std::string> waiting;
     waiting.reserve(readinessList.size());
+    namespace metrics = yams::daemon::metrics;
     namespace readiness = yams::daemon::readiness;
     auto suppressDerivedWaiting = [&](std::string_view key) {
         if (key == readiness::kTopologyArtifactsFresh ||
@@ -884,7 +885,20 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
                         status.running ? (status.ready ? "ready" : "starting") : "stopped"});
     overview.push_back({"Version", status.version.empty() ? "unknown" : status.version, ""});
     overview.push_back({"Uptime", format_duration(status.uptimeSeconds), ""});
-    overview.push_back({"Requests", std::to_string(status.requestsProcessed),
+    // "3 processed since start · 120 total"; daemons that keep no totals report the first part.
+    const auto sinceStart = [&status](std::uint64_t session, std::string_view noun,
+                                      std::string_view totalKey) {
+        std::string text = std::to_string(session) + std::string(noun);
+        const auto it = status.requestCounts.find(std::string(totalKey));
+        if (it != status.requestCounts.end()) {
+            // The total is sampled with the snapshot and can trail the live count.
+            text += " since start · " +
+                    std::to_string(std::max<std::uint64_t>(session, it->second)) + " total";
+        }
+        return text;
+    };
+    overview.push_back({"Requests",
+                        sinceStart(status.requestsProcessed, "", metrics::kLifetimeRequests),
                         std::string{"connections: "} + std::to_string(status.activeConnections)});
     if (status.retryAfterMs > 0) {
         overview.push_back(
@@ -1094,9 +1108,10 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
     std::ostringstream base;
     base << searchMetrics.active << " active · " << searchMetrics.queued << " queued";
     std::ostringstream extra;
-    extra << "executed " << searchMetrics.executed << " · cache " << std::fixed
-          << std::setprecision(1) << (searchMetrics.cacheHitRate * 100.0) << "% · latency "
-          << searchMetrics.avgLatencyUs << "µs";
+    extra << "executed " << sinceStart(searchMetrics.executed, "", metrics::kLifetimeSearches)
+          << " · cache " << std::fixed << std::setprecision(1)
+          << (searchMetrics.cacheHitRate * 100.0) << "% · latency " << searchMetrics.avgLatencyUs
+          << "µs";
     Severity searchSeverity = searchMetrics.queued > 50
                                   ? Severity::Bad
                                   : (searchMetrics.queued > 10 ? Severity::Warn : Severity::Good);
@@ -1156,9 +1171,9 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
         }
 
         std::ostringstream stats;
-        stats << processed << " processed";
+        stats << sinceStart(processed, " processed", metrics::kLifetimePostIngestProcessed);
         if (failed > 0)
-            stats << " · " << failed << " failed";
+            stats << " · " << sinceStart(failed, " failed", metrics::kLifetimePostIngestFailed);
         Severity statSev = failed > 0 ? Severity::Warn : Severity::Good;
         postIngestRows.push_back({"Stats", paintStatus(statSev, stats.str()), ""});
 
@@ -1301,7 +1316,8 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
     repairRows.push_back({"Queue", queue.str(), ""});
 
     std::ostringstream repairStats;
-    repairStats << repairBatches << " batches · " << repairEmbeddings << " embeddings";
+    repairStats << sinceStart(repairBatches, " batches", metrics::kLifetimeRepairBatches) << " · "
+                << sinceStart(repairEmbeddings, " embeddings", metrics::kLifetimeRepairEmbeddings);
     if (repairPathTree > 0) {
         repairStats << " · " << repairPathTree << " path-tree";
     }
@@ -1426,11 +1442,18 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
         size << "logical " << humanBytes(logical);
         if (physical > 0)
             size << " · physical " << humanBytes(physical);
+        else if (findCount(metrics::kPhysicalScanPending.data()) > 0)
+            size << " · physical calculating…";
         storageRows.push_back({"Storage", size.str(), ""});
     }
-    if (dedup > 0 || comp > 0) {
+    const auto dedupTotal =
+        status.requestCounts.find(std::string(metrics::kLifetimeDedupSavedBytes));
+    const bool hasDedupTotal = dedupTotal != status.requestCounts.end();
+    if (dedup > 0 || comp > 0 || (hasDedupTotal && dedupTotal->second > 0)) {
         std::ostringstream savings;
         savings << "dedup " << humanBytes(dedup);
+        if (hasDedupTotal)
+            savings << " since start · " << humanBytes(dedupTotal->second) << " total";
         if (comp > 0)
             savings << " · compress " << humanBytes(comp);
         storageRows.push_back({"Savings", savings.str(), ""});
@@ -1699,7 +1722,7 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
             std::transform(lowerKey.begin(), lowerKey.end(), lowerKey.begin(), ::tolower);
 
             // Skip internal state/tuning counters
-            bool isInternal = lowerKey.find("tuning_") == 0 ||
+            bool isInternal = lowerKey.find("tuning_") == 0 || lowerKey.find("lifetime_") == 0 ||
                               lowerKey.find("_fsm_state") != std::string::npos ||
                               lowerKey.find("service_fsm") != std::string::npos ||
                               lowerKey.find("embedding_state") != std::string::npos ||

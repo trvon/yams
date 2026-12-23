@@ -4236,6 +4236,9 @@ RepairService::generateMissingEmbeddingsAsync(const RepairRequest& req, const Pr
         // Batch semantic graph maintenance outside the per-job embedding hot path.
         // Per-job corpus scans cause large transient heap spikes during repair.
         job.updateSemanticGraph = false;
+        // Nobody waits for these jobs here, so the embedding service counts what they commit.
+        // The foreground path below adds its own results and must not set this.
+        job.fromRepair = true;
 
         const std::string jobLabel =
             "embed batch " + std::to_string(batchIndex) + "/" + std::to_string(totalBatches);

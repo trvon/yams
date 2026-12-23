@@ -8075,6 +8075,54 @@ TEST_CASE("DaemonMetrics: repair idle and busy counters export from state",
     CHECK(snap->repairBusyTicks == 9);
 }
 
+TEST_CASE("DaemonMetrics: totals continue after a restart while session counts start over",
+          "[daemon][metrics][lifetime]") {
+    DaemonConfig cfg;
+    cfg.dataDir = makeTempDir("yams_lifetime_totals_");
+    const auto countOf = [](const MetricsSnapshot& snap, LifetimeCounter counter) {
+        return (*snap.lifetimeTotals)[static_cast<std::size_t>(counter)];
+    };
+    const auto runDaemon = [&](std::uint64_t requests, std::uint64_t embeddings) {
+        StateComponent state;
+        DaemonLifecycleFsm lifecycleFsm;
+        ServiceManager svc(cfg, state, lifecycleFsm);
+        auto metrics =
+            std::make_shared<DaemonMetrics>(nullptr, &state, &svc, svc.getWorkCoordinator());
+        // As in a real start: polling runs before the data directory is known.
+        metrics->startPolling();
+        REQUIRE(waitForCondition([&] { return metrics->pollingIterations() > 0; }, 300));
+        CHECK_FALSE(metrics->getSnapshot()->lifetimeTotals.has_value());
+
+        svc.__test_publishResolvedDataDir(cfg.dataDir);
+        state.stats.requestsProcessed.store(requests);
+        state.stats.repairEmbeddingsGenerated.store(embeddings);
+        // Loaded at the next poll, not a save interval (a minute) later.
+        CHECK(waitForCondition(
+            [&] {
+                metrics->refresh();
+                const auto snap = metrics->getSnapshot();
+                return snap->lifetimeTotals.has_value() && snap->requestsProcessed == requests;
+            },
+            300));
+        metrics->stopPolling();
+        metrics->saveLifetimeCounters();
+        // Counts are read live even though polling no longer refreshes the cached snapshot.
+        state.stats.repairBatchesAttempted.store(4);
+        CHECK(metrics->getSnapshot(true)->repairBatchesAttempted == 4);
+        return metrics->getSnapshot();
+    };
+
+    const auto first = runDaemon(5, 3);
+    REQUIRE(first->lifetimeTotals.has_value());
+    CHECK(countOf(*first, LifetimeCounter::Requests) == 5);
+
+    const auto second = runDaemon(2, 0);
+    REQUIRE(second->lifetimeTotals.has_value());
+    CHECK(second->requestsProcessed == 2);
+    CHECK(countOf(*second, LifetimeCounter::Requests) == 7);
+    CHECK(countOf(*second, LifetimeCounter::RepairEmbeddings) == 3);
+}
+
 TEST_CASE("StatusResponse: post_ingest_rpc requestCounts keys round-trip",
           "[daemon][status][protocol][post_ingest]") {
     StatusResponse s{};

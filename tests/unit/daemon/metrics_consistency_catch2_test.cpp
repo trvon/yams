@@ -59,7 +59,12 @@ TEST_CASE("Metrics consistency: unique keys", "[unit][daemon][metrics]") {
         kStorageLogicalBytes, kStoragePhysicalBytes, kStorageDocuments, kStorageSavedBytes,
         kStorageSavedPct, kCasPhysicalBytes, kCasUniqueRawBytes, kCasDedupSavedBytes,
         kCasCompressSavedBytes, kMetadataPhysicalBytes, kIndexPhysicalBytes, kVectorPhysicalBytes,
-        kLogsTmpPhysicalBytes, kPhysicalTotalBytes,
+        kLogsTmpPhysicalBytes, kPhysicalTotalBytes, kPhysicalScanPending,
+
+        // Totals across restarts
+        kLifetimeRequests, kLifetimeSearches, kLifetimePostIngestProcessed,
+        kLifetimePostIngestFailed, kLifetimeRepairBatches, kLifetimeRepairEmbeddings,
+        kLifetimeDedupSavedBytes,
 
         // Counts
         kDocumentsTotal, kDocumentsIndexed, kDocumentsContentExtracted, kDocumentsEmbedded,

@@ -895,6 +895,8 @@ namespace {
 // iteration while its io_context runs; it never completes when the WorkCoordinator stopped first
 // (the frame is abandoned at its co_await until the io_context is destroyed).
 constexpr auto kPollingStopBudget = std::chrono::milliseconds(2000);
+// A crash loses at most this much of the lifetime totals.
+constexpr auto kLifetimeSaveInterval = std::chrono::seconds(60);
 } // namespace
 
 void DaemonMetrics::stopPolling() {
@@ -929,10 +931,103 @@ void DaemonMetrics::stopPolling() {
     while (std::chrono::steady_clock::now() < deadline) {
         const bool anyInFlight = physicalWalkInFlight_.load(std::memory_order_acquire) ||
                                  detailedCollectInFlight_.load(std::memory_order_acquire) ||
-                                 storeStatsCollectInFlight_.load(std::memory_order_acquire);
+                                 storeStatsCollectInFlight_.load(std::memory_order_acquire) ||
+                                 lifetimeIoInFlight_.load(std::memory_order_acquire);
         if (!anyInFlight)
             break;
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+void DaemonMetrics::observeLifetimeCounters() const {
+    std::lock_guard observeLock(lifetimeObserveMutex_);
+    if (state_) {
+        const auto& stats = state_->stats;
+        lifetime_.observe(LifetimeCounter::Requests,
+                          stats.requestsProcessed.load(std::memory_order_relaxed));
+        lifetime_.observe(LifetimeCounter::RepairBatches,
+                          stats.repairBatchesAttempted.load(std::memory_order_relaxed));
+        lifetime_.observe(LifetimeCounter::RepairEmbeddings,
+                          stats.repairEmbeddingsGenerated.load(std::memory_order_relaxed));
+    }
+    if (services_) {
+        // Without an engine the count reads zero, which observe() would take as a restart.
+        if (auto engine = services_->getSearchEngineSnapshot()) {
+            lifetime_.observe(LifetimeCounter::Searches,
+                              engine->getStatistics().totalQueries.load(std::memory_order_relaxed));
+        }
+        if (auto queue = services_->getPostIngestQueue()) {
+            lifetime_.observe(LifetimeCounter::PostIngestProcessed, queue->processed());
+            lifetime_.observe(LifetimeCounter::PostIngestFailed, queue->failed());
+        }
+    }
+    std::shared_lock lock(cacheMutex_);
+    if (cachedStoreStats_.populated) {
+        lifetime_.observe(LifetimeCounter::DedupSavedBytes, cachedStoreStats_.deduplicatedBytes);
+    }
+}
+
+void DaemonMetrics::populateCumulativeCounts(MetricsSnapshot& out) const {
+    observeLifetimeCounters();
+    // Cached snapshots can be tens of seconds old, and the search count restarts with the
+    // engine. Take the counts since start from the same place as the totals.
+    const auto current = lifetime_.sinceStart();
+    const auto of = [&current](LifetimeCounter counter) {
+        return current[static_cast<std::size_t>(counter)];
+    };
+    out.requestsProcessed = of(LifetimeCounter::Requests);
+    out.searchExecuted = of(LifetimeCounter::Searches);
+    out.postIngestProcessed = of(LifetimeCounter::PostIngestProcessed);
+    out.postIngestFailed = of(LifetimeCounter::PostIngestFailed);
+    out.repairBatchesAttempted = of(LifetimeCounter::RepairBatches);
+    out.repairEmbeddingsGenerated = of(LifetimeCounter::RepairEmbeddings);
+    out.casDedupSavedBytes = of(LifetimeCounter::DedupSavedBytes);
+    if (lifetime_.isOpen()) {
+        out.lifetimeTotals = lifetime_.totals();
+    }
+}
+
+void DaemonMetrics::openOrSaveLifetimeCounters() {
+    if (!lifetime_.isOpen()) {
+        const auto dataDir = services_ ? services_->getResolvedDataDir() : std::filesystem::path{};
+        if (dataDir.empty()) {
+            return;
+        }
+        if (auto opened = lifetime_.open(dataDir / "lifetime_counters.json"); !opened) {
+            spdlog::warn("DaemonMetrics: {}", opened.error().message);
+            return;
+        }
+    }
+    if (auto saved = lifetime_.save(); !saved) {
+        spdlog::warn("DaemonMetrics: {}", saved.error().message);
+    }
+}
+
+void DaemonMetrics::dispatchLifetimeIo(std::chrono::steady_clock::time_point now) {
+    if (lastLifetimeIoAt_.time_since_epoch().count() != 0 &&
+        now - lastLifetimeIoAt_ < kLifetimeSaveInterval) {
+        return;
+    }
+    if (!services_ || services_->getResolvedDataDir().empty()) {
+        return; // polling starts before the data directory is known; look again next time
+    }
+    lastLifetimeIoAt_ = now;
+    dispatchOffStrand(lifetimeIoInFlight_, "lifetime counters",
+                      [self = shared_from_this()]() { self->openOrSaveLifetimeCounters(); });
+}
+
+void DaemonMetrics::saveLifetimeCounters() {
+    try {
+        if (auto store = services_ ? services_->getContentStore() : nullptr) {
+            const auto deduplicated = store->getStats().deduplicatedBytes;
+            std::unique_lock lock(cacheMutex_);
+            cachedStoreStats_.deduplicatedBytes = deduplicated;
+            cachedStoreStats_.populated = true;
+        }
+        observeLifetimeCounters();
+        openOrSaveLifetimeCounters();
+    } catch (const std::exception& e) {
+        spdlog::warn("DaemonMetrics: lifetime counters not saved: {}", e.what());
     }
 }
 
@@ -1096,6 +1191,7 @@ boost::asio::awaitable<void> DaemonMetrics::pollingLoop() {
                 lastUpdate_ = publishedAt;
             }
             refreshQueued_.store(false, std::memory_order_release);
+            dispatchLifetimeIo(publishedAt);
             // collectSnapshot(true) runs enrichDetailedSnapshot which hits SQLite
             // (corpus stats) and SearchEngineManager; can take tens of seconds on
             // big corpora. Run it off the strand so fast snapshot publishes are
@@ -1410,6 +1506,7 @@ std::shared_ptr<const MetricsSnapshot> DaemonMetrics::buildDecoratedSnapshot(boo
             out.searchActive = searchLoad.active;
             out.searchQueued = searchLoad.queued;
             out.searchExecuted = searchLoad.executed;
+            populateCumulativeCounts(out);
         } catch (...) {
             spdlog::debug(
                 "[DaemonMetrics] best-effort live atomic overlay failed with unknown exception");
@@ -1444,6 +1541,7 @@ MetricsSnapshot DaemonMetrics::collectSnapshot(bool detailed) const {
     if (detailed) {
         enrichDetailedSnapshot(out);
     }
+    populateCumulativeCounts(out);
     return out;
 }
 
@@ -2255,6 +2353,7 @@ void DaemonMetrics::populateCommonSnapshot(MetricsSnapshot& out, bool detailed) 
                         out.vectorPhysicalBytes = cached_.vectorPhysicalBytes;
                         out.logsTmpPhysicalBytes = cached_.logsTmpPhysicalBytes;
                         out.physicalTotalBytes = cached_.physicalTotalBytes;
+                        out.physicalScanPending = lastPhysicalAt_.time_since_epoch().count() == 0;
                     }
                     if (services_) {
                         dataDirForVolume = services_->getResolvedDataDir();

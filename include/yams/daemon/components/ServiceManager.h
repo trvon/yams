@@ -768,6 +768,9 @@ public:
     void testing_setModelProvider(std::shared_ptr<IModelProvider> provider) {
         storeModelProvider(std::move(provider));
     }
+    void __test_publishResolvedDataDir(std::filesystem::path dir) {
+        publishResolvedDataDir(std::move(dir));
+    }
     void __test_setMetadataRepo(std::shared_ptr<metadata::MetadataRepository> repo) {
         if (databaseManager_) {
             databaseManager_->setMetadataRepo(std::move(repo));

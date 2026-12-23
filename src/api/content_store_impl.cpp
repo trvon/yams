@@ -1336,17 +1336,16 @@ public:
             }
         }
 
-        // Get unique block count and total bytes from reference counter
+        // stats_ counts this process only. The reference database describes the whole store, so
+        // its sizes win once it has recorded anything, including blocks since removed.
         if (refCounter_) {
-            auto refStats = refCounter_->getStats();
-            if (refStats) {
-                currentStats.uniqueBlocks = refStats.value().totalBlocks;
-                // Use ref counter's byte count if we don't have one
-                if (currentStats.totalBytes == 0 && refStats.value().totalBytes > 0) {
-                    currentStats.totalBytes = refStats.value().totalBytes;
+            if (auto refStats = refCounter_->getStats()) {
+                const auto& refs = refStats.value();
+                currentStats.uniqueBlocks = refs.totalBlocks;
+                currentStats.totalUncompressedBytes = refs.totalUncompressedBytes;
+                if (refs.totalBlocks > 0 || refs.transactions > 0) {
+                    currentStats.totalBytes = refs.totalBytes;
                 }
-                // Get uncompressed bytes from persistent storage
-                currentStats.totalUncompressedBytes = refStats.value().totalUncompressedBytes;
             }
         }
 
