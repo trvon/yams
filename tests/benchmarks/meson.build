@@ -795,6 +795,23 @@ if catch2_with_main_dep.found()
     install: false,
   )
   alias_target('bench_memory_sync_core', memory_sync_core_bench)
+
+  # Clean-room Slice 6 benchmark: DaemonClientPool concurrency, shared lease, lifecycle & heuristics.
+  cli_pool_dispatch_bench = executable('cli_pool_dispatch_bench',
+    files('cli_pool_dispatch_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('nlohmann_json'),
+      dependency('spdlog'),
+      dependency('yams_cli'),
+      dependency('yams_daemon_client'),
+      dependency('yams_core'),
+    ],
+    cpp_args: ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_cli_pool_dispatch', cli_pool_dispatch_bench)
 else
   message('Catch2 not found, skipping hnsw_entity_search_bench and multi_client_ingestion_bench')
 endif

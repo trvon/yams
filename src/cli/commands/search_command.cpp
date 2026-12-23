@@ -15,8 +15,8 @@
 #include <yams/app/services/services.hpp>
 #include <yams/cli/cli_perf_trace.h>
 #include <yams/cli/command.h>
+#include <yams/cli/content_reference.h>
 #include <yams/cli/graph_helpers.h>
-#include <yams/cli/result_renderer.h>
 #include <yams/cli/session_store.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>

@@ -39,6 +39,46 @@ TEST_CASE("DaemonClientPool pruning thread exits promptly on shutdown", "[cli][d
     CHECK(worst < 1100ms);
 }
 
+TEST_CASE("DaemonClientPool Lease safely outlives destroyed or replaced pool",
+          "[cli][daemon][pool]") {
+    yams::daemon::ClientConfig clientCfg;
+    clientCfg.transportMode = yams::daemon::ClientTransportMode::InProcess;
+    clientCfg.autoStart = false;
+
+    yams::cli::DaemonClientPool::Config poolCfg;
+    poolCfg.min_clients = 1;
+    poolCfg.max_clients = 2;
+    poolCfg.idle_timeout = std::chrono::seconds(60);
+    poolCfg.client_config = clientCfg;
+
+    // 1. Direct pool destruction while a Lease is still held must not UAF on release.
+    {
+        std::optional<yams::cli::DaemonClientPool::Lease> dangling;
+        {
+            auto pool = std::make_unique<yams::cli::DaemonClientPool>(poolCfg);
+            auto acq = pool->acquire();
+            REQUIRE(acq.has_value());
+            REQUIRE(acq.value().valid());
+            dangling.emplace(std::move(acq.value()));
+            // Moved-from lease must not double-release.
+            CHECK_FALSE(acq.value().valid());
+        }
+        REQUIRE(dangling.has_value());
+        CHECK(dangling->valid());
+        dangling.reset();
+    }
+
+    // 2. Global pool shutdown while a raw Lease from acquire_cli_daemon_client() is held.
+    {
+        yams::cli::shutdown_cli_daemon_client_pool();
+        auto lease = yams::cli::acquire_cli_daemon_client(clientCfg, 1, 2);
+        REQUIRE(lease.has_value());
+        REQUIRE(lease.value().valid());
+        yams::cli::shutdown_cli_daemon_client_pool();
+        CHECK(lease.value().valid());
+    }
+}
+
 TEST_CASE("is_transport_failure classifies 'Daemon not ready yet' as transport",
           "[cli][daemon][transport]") {
     using yams::Error;
