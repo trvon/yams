@@ -4230,3 +4230,57 @@ TEST_CASE("cancelStagedErase drops an unprepared intent and keeps the record",
     REQUIRE(restarted.syncFully().has_value());
     CHECK(restarted.hasMergedRecord("user/keep"));
 }
+
+TEST_CASE("runtime-trust verifier cache enforces immediate peer revocation",
+          "[memory-sync][auth][runtime-trust]") {
+    BackendFixture writerFix{"rt-cache-writer"};
+    BackendFixture readerFix{"rt-cache-reader"};
+    const auto writerKey = generateWriterKey();
+    const auto readerKey = generateWriterKey();
+
+    auto wAuth = writerAuth("rt-writer", "rt-k1", writerKey,
+                            {{"rt-writer", "rt-k1", writerKey.publicPem, false}});
+    WriterAuthConfig readerCfg;
+    readerCfg.required = false;
+    readerCfg.localWriterId = "rt-reader";
+    readerCfg.localKeyId = "rd-k1";
+    readerCfg.localPrivateKeyPem = readerKey.privatePem;
+    readerCfg.trustedKeys.push_back({"rt-reader", "rd-k1", readerKey.publicPem, false});
+    auto rAuth = WriterAuthenticator::create(std::move(readerCfg), "auth-corpus", 1);
+    REQUIRE(rAuth.has_value());
+
+    MemorySyncControl excl{.exclusiveBackend = true};
+    MemorySyncLoop writer{
+        writerFix.backend, "rt-writer", "auth-corpus", 1, false, {}, excl, {}, wAuth};
+    MemorySyncLoop reader{readerFix.backend, "rt-reader", "auth-corpus", 1, false, {}, excl, {},
+                          rAuth.value()};
+
+    auto trust = std::make_shared<RuntimeTrustStore>();
+    REQUIRE(trust->enrollPeer("rt-writer", writerKey.publicPem, SyncRole::Writer).has_value());
+    reader.setRuntimeTrust(trust, SyncRole::Writer);
+
+    REQUIRE(writer.publish("doc/a", bytes("alpha")).has_value());
+    REQUIRE(writer.publish("doc/b", bytes("beta")).has_value());
+    auto batch1 = writer.exportLocalDeltasAfter(VersionVector{}, 8);
+    REQUIRE(batch1.has_value());
+    REQUIRE(batch1.value().deltas.size() == 2);
+
+    auto applied1 = reader.applyDeltas(batch1.value().deltas);
+    REQUIRE(applied1.has_value());
+    CHECK(applied1.value().merged == 2);
+    CHECK(reader.readCommitted("doc/b").has_value());
+
+    // Revoke the peer at counter 2; counter 3 must be quarantined immediately even though the
+    // peer's Ed25519 key was previously cached and verified.
+    REQUIRE(trust->revokePeer("rt-writer", 2).has_value());
+    REQUIRE(writer.publish("doc/c", bytes("gamma")).has_value());
+    auto batch2 = writer.exportLocalDeltasAfter(applied1.value().version, 8);
+    REQUIRE(batch2.has_value());
+    REQUIRE(batch2.value().deltas.size() == 1);
+
+    auto applied2 = reader.applyDeltas(batch2.value().deltas);
+    REQUIRE(applied2.has_value());
+    CHECK(applied2.value().merged == 0);
+    CHECK(applied2.value().quarantined.size() == 1);
+    CHECK_FALSE(reader.readCommitted("doc/c").has_value());
+}
