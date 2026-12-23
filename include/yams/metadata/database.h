@@ -329,8 +329,9 @@ public:
 
     /**
      * @brief Begin transaction
+     * @param immediate Take the write lock now instead of at the first write
      */
-    Result<void> beginTransaction();
+    Result<void> beginTransaction(bool immediate = false);
 
     /**
      * @brief Commit transaction
@@ -347,8 +348,8 @@ public:
     /**
      * @brief Execute within transaction
      */
-    template <typename Func> Result<void> transaction(Func&& func) {
-        auto beginResult = beginTransaction();
+    template <typename Func> Result<void> transaction(Func&& func, bool immediate = false) {
+        auto beginResult = beginTransaction(immediate);
         if (!beginResult)
             return beginResult;
 

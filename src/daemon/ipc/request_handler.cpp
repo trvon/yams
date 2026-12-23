@@ -663,8 +663,8 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
 
                 if (feed_result.status == FrameReader::FrameStatus::InvalidFrame) {
                     spdlog::error("Invalid frame received");
-                    (void)co_await send_error(*sock, ErrorCode::InvalidArgument,
-                                              "Invalid frame format");
+                    (void)co_await send_final_error(*sock, ErrorCode::InvalidArgument,
+                                                    "Invalid frame format");
                     close_connection_socket();
                     feed_error = true;
                     break;
@@ -672,8 +672,8 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
 
                 if (feed_result.status == FrameReader::FrameStatus::FrameTooLarge) {
                     spdlog::error("Frame too large");
-                    (void)co_await send_error(*sock, ErrorCode::InvalidArgument,
-                                              "Frame exceeds maximum size");
+                    (void)co_await send_final_error(*sock, ErrorCode::InvalidArgument,
+                                                    "Frame exceeds maximum size");
                     close_connection_socket();
                     feed_error = true;
                     break;
@@ -690,8 +690,8 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                     if (!frame_result) {
                         spdlog::error("Closing connection: failed to get frame: {}",
                                       frame_result.error().message);
-                        (void)co_await send_error(*sock, ErrorCode::SerializationError,
-                                                  "Failed to get frame");
+                        (void)co_await send_final_error(*sock, ErrorCode::SerializationError,
+                                                        "Failed to get frame");
                         close_connection_socket();
                         should_exit = true;
                         break;
@@ -719,8 +719,9 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                                 correlated_id = 0;
                             }
                         }
-                        (void)co_await send_error(*sock, message_result.error().code,
-                                                  message_result.error().message, correlated_id);
+                        (void)co_await send_final_error(*sock, message_result.error().code,
+                                                        message_result.error().message,
+                                                        correlated_id);
                         close_connection_socket();
                         should_exit = true;
                         break;
@@ -732,8 +733,9 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                     if (!request_ptr) {
                         spdlog::error("Closing connection: received non-request message");
                         // Correlate error with the observed message requestId and close
-                        (void)co_await send_error(*sock, ErrorCode::InvalidArgument,
-                                                  "Expected request message", message.requestId);
+                        (void)co_await send_final_error(*sock, ErrorCode::InvalidArgument,
+                                                        "Expected request message",
+                                                        message.requestId);
                         close_connection_socket();
                         should_exit = true;
                         break;
@@ -757,7 +759,7 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                         if (decision.has_value()) {
                             stats_.requests_failed++;
                             completed_requests->fetch_add(1, std::memory_order_release);
-                            (void)co_await send_error_response(*sock, decision->code,
+                            (void)co_await send_error_response(sock, decision->code,
                                                                decision->message, message.requestId,
                                                                decision->retry, &fsm);
                             continue;
@@ -770,12 +772,12 @@ boost::asio::awaitable<void> RequestHandler::handle_connection(
                         if (cur >= config_.max_inflight_per_connection) {
                             completed_requests->fetch_add(1, std::memory_order_release);
                             (void)co_await send_error_response(
-                                *sock, ErrorCode::ResourceExhausted, "Too many in-flight requests",
+                                sock, ErrorCode::ResourceExhausted, "Too many in-flight requests",
                                 message.requestId, std::nullopt, &fsm);
                         } else if (find_request_context(message.requestId) != nullptr) {
                             completed_requests->fetch_add(1, std::memory_order_release);
                             (void)co_await send_error_response(
-                                *sock, ErrorCode::InvalidArgument, "Duplicate live request_id",
+                                sock, ErrorCode::InvalidArgument, "Duplicate live request_id",
                                 message.requestId, std::nullopt, &fsm);
                         } else {
                             inflight_.fetch_add(1, std::memory_order_relaxed);

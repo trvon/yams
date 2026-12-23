@@ -24,7 +24,15 @@ namespace yams::app::services {
 
 namespace {
 
-std::size_t resolveBatchConcurrency(std::size_t batchSize, int maxConcurrent) {
+// Small adds mostly wait for disk syncs, and adds that arrive together share them, so the default
+// is not tied to the CPU count. The byte budget keeps large files at the CPU-based limit: more of
+// them in flight only makes each one wait longer, up to its timeout.
+constexpr std::size_t kDefaultInFlightAdds = 32;
+constexpr std::uint64_t kInFlightByteBudget = 32ULL * 1024 * 1024;
+
+std::size_t resolveBatchConcurrency(std::size_t batchSize, int maxConcurrent,
+                                    std::uint64_t batchBytes) {
+    using yams::daemon::TuneAdvisor;
     if (batchSize == 0) {
         return 1;
     }
@@ -33,26 +41,37 @@ std::size_t resolveBatchConcurrency(std::size_t batchSize, int maxConcurrent) {
         return std::min<std::size_t>(static_cast<std::size_t>(maxConcurrent), batchSize);
     }
 
-    if (!yams::daemon::TuneAdvisor::enableParallelIngest()) {
+    if (!TuneAdvisor::enableParallelIngest()) {
         return 1;
     }
 
-    std::size_t cap = yams::daemon::TuneAdvisor::maxIngestWorkers();
-    if (cap == 0) {
-        cap = yams::daemon::TuneAdvisor::recommendedThreads();
+    std::size_t cap = TuneAdvisor::maxIngestWorkers();
+    if (TuneAdvisor::explicitMaxIngestWorkers() == 0 &&
+        TuneAdvisor::tuningProfile() != TuneAdvisor::Profile::Efficient) {
+        const auto averageBytes = std::max<std::uint64_t>(1, batchBytes / batchSize);
+        cap = std::max(cap, static_cast<std::size_t>(std::min<std::uint64_t>(
+                                kDefaultInFlightAdds, kInFlightByteBudget / averageBytes)));
     }
 
-    const std::size_t storageCap = yams::daemon::TuneAdvisor::storagePoolSize();
+    const std::size_t storageCap = TuneAdvisor::storagePoolSize();
     if (storageCap > 0) {
         cap = std::min(cap, storageCap);
-    }
-    if (cap == 0) {
-        cap = 1;
     }
 
     const auto result = std::min(batchSize, cap);
     YAMS_POSTCONDITION(result >= 1, "batch concurrency must be at least 1");
     return result;
+}
+
+std::uint64_t totalBytes(const std::vector<AddOptions>& batch) {
+    std::uint64_t total = 0;
+    for (const auto& item : batch) {
+        std::error_code ec;
+        const auto size =
+            item.path.empty() ? item.content.size() : std::filesystem::file_size(item.path, ec);
+        total += ec ? 0 : size;
+    }
+    return total;
 }
 
 using MillisecondsRep = std::chrono::milliseconds::rep;
@@ -369,7 +388,8 @@ DocumentIngestionService::addBatchAsync(const std::vector<AddOptions>& batch,
     if (batch.empty())
         co_return out;
 
-    const std::size_t concurrency = resolveBatchConcurrency(batch.size(), maxConcurrent);
+    const std::size_t concurrency =
+        resolveBatchConcurrency(batch.size(), maxConcurrent, totalBytes(batch));
     auto exec = co_await boost::asio::this_coro::executor;
 
     // Sliding-window worker pool: each worker pulls the next pending index as
@@ -424,8 +444,9 @@ DocumentIngestionService::addBatchAsync(const std::vector<AddOptions>& batch,
 }
 
 int DocumentIngestionService::testing_resolveBatchConcurrency(std::size_t batchSize,
-                                                              int maxConcurrent) {
-    return static_cast<int>(resolveBatchConcurrency(batchSize, maxConcurrent));
+                                                              int maxConcurrent,
+                                                              std::uint64_t batchBytes) {
+    return static_cast<int>(resolveBatchConcurrency(batchSize, maxConcurrent, batchBytes));
 }
 
 Result<yams::daemon::DeleteResponse>

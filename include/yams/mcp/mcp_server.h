@@ -260,6 +260,7 @@ private:
 
     // Single multiplexed daemon client instance shared across MCP handlers.
 #if !defined(YAMS_WASI)
+    std::mutex daemonClientMutex_; // Guards creation of the client and its facades
     std::shared_ptr<yams::daemon::DaemonClient> daemon_client_shared_;
     yams::daemon::DaemonClient* daemon_client_{nullptr};
     yams::daemon::ClientConfig daemon_client_config_{};

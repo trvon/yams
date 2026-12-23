@@ -117,26 +117,12 @@ Result<void> MigrationManager::migrateTo(int targetVersion) {
                 progressCallback_(appliedMigrations, totalMigrations, migration.name);
             }
 
-            auto start = std::chrono::steady_clock::now();
-
-            auto result = applyMigration(migration);
-
-            auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start);
-
-            if (!result) {
-                auto recordResult = recordMigration(version, migration.name, duration, false,
-                                                    result.error().message);
-                if (!recordResult) {
-                    spdlog::error("Failed to record migration failure for version {}: {}", version,
-                                  recordResult.error().message);
+            if (auto result = applyMigration(migration); !result) {
+                // Another process may have applied it while this one was trying.
+                if (auto stored = getCurrentVersion(); !stored || stored.value() < version) {
+                    return result;
                 }
-                return result;
             }
-
-            auto recordResult = recordMigration(version, migration.name, duration, true);
-            if (!recordResult)
-                return recordResult;
 
             currentVersion = version;
         }
@@ -284,7 +270,20 @@ void MigrationManager::setProgressCallback(ProgressCallback callback) {
 }
 
 Result<void> MigrationManager::applyMigration(const Migration& migration) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto elapsed = [&] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start);
+    };
     auto run = [&]() -> Result<void> {
+        // Read again under the write lock: another process may have opened the same store.
+        auto stored = getCurrentVersion();
+        if (!stored) {
+            return stored.error();
+        }
+        if (stored.value() >= migration.version) {
+            return {};
+        }
         if (!migration.upSQL.empty()) {
             auto result = db_.execute(migration.upSQL);
             if (!result) {
@@ -292,19 +291,27 @@ Result<void> MigrationManager::applyMigration(const Migration& migration) {
             }
         }
         if (migration.upFunc) {
-            return migration.upFunc(db_);
+            auto result = migration.upFunc(db_);
+            if (!result) {
+                return result;
+            }
         }
         if (migration.upSQL.empty() && !migration.upFunc) {
             return Error{ErrorCode::InvalidData, "Migration has no up function or SQL"};
         }
-        return {};
+        return recordMigration(migration.version, migration.name, elapsed(), true);
     };
 
-    if (migration.wrapInTransaction) {
-        return db_.transaction(run);
+    auto result = migration.wrapInTransaction ? db_.transaction(run, /*immediate=*/true) : run();
+    if (!result) {
+        auto recordResult = recordMigration(migration.version, migration.name, elapsed(), false,
+                                            result.error().message);
+        if (!recordResult) {
+            spdlog::error("Failed to record migration failure for version {}: {}",
+                          migration.version, recordResult.error().message);
+        }
     }
-
-    return run();
+    return result;
 }
 
 Result<void> MigrationManager::rollbackMigration(const Migration& migration) {
@@ -342,7 +349,9 @@ Result<void> MigrationManager::recordMigration(int version, const std::string& n
         "VALUES (?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(version) DO UPDATE SET "
         " name=excluded.name, applied_at=excluded.applied_at, duration_ms=excluded.duration_ms,"
-        " success=excluded.success, error=excluded.error");
+        " success=excluded.success, error=excluded.error "
+        // A failure never replaces another process's success.
+        "WHERE excluded.success = 1 OR migration_history.success = 0");
     if (!stmtResult)
         return stmtResult.error();
 

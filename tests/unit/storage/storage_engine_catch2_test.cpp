@@ -13,6 +13,7 @@
 #include <fstream>
 #include <optional>
 #include <random>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -254,7 +255,7 @@ TEST_CASE_METHOD(StorageEngineFixture, "StorageEngine batch operations",
 
 TEST_CASE("StorageEngine bounds default durable writer fanout",
           "[storage][engine][batch][config][catch2]") {
-    CHECK(StorageConfig{}.maxConcurrentWriters == 16);
+    CHECK(StorageConfig{}.maxConcurrentWriters == 32);
 }
 
 TEST_CASE_METHOD(StorageEngineFixture, "StorageEngine concurrent reads",
@@ -1155,6 +1156,41 @@ TEST_CASE("StorageEngine verifyReads disabled does not check",
     std::error_code ec;
     std::filesystem::remove_all(testDir, ec);
 }
+
+#ifndef _WIN32
+TEST_CASE_METHOD(StorageEngineFixture, "StorageEngine reports a store whose folder sync failed",
+                 "[storage][engine][durability][catch2]") {
+    if (::geteuid() == 0) {
+        SKIP("root can open unreadable directories");
+    }
+    const auto data = generateRandomBytes(1024);
+    const auto hash = crypto::SHA256Hasher::hash(std::span<const std::byte>(data));
+    const auto objects = storage->getBasePath() / "objects";
+    const auto shard = objects / hash.substr(0, 2);
+
+    // Writable but not readable: the rename works, opening the folder to sync it does not.
+    std::filesystem::path unreadable;
+    SECTION("the object's shard folder") {
+        std::filesystem::create_directories(shard);
+        unreadable = shard;
+    }
+    SECTION("the folder that holds a new shard") {
+        unreadable = objects;
+    }
+    std::filesystem::permissions(unreadable, std::filesystem::perms::owner_write |
+                                                 std::filesystem::perms::owner_exec);
+    const auto failed = storage->store(hash, data);
+    std::filesystem::permissions(unreadable, std::filesystem::perms::owner_all);
+
+    CHECK_FALSE(failed.has_value());
+    CHECK_FALSE(std::filesystem::exists(shard / hash.substr(2)));
+
+    REQUIRE(storage->store(hash, data).has_value());
+    const auto stored = storage->retrieve(hash);
+    REQUIRE(stored.has_value());
+    CHECK(stored.value() == data);
+}
+#endif
 
 TEST_CASE("StorageEngine fsyncBeforeRename=false writes correctly",
           "[storage][engine][durability][catch2]") {
