@@ -99,6 +99,11 @@ SqliteConnectionPool_noreserve invariant:CapacityBound
 SqliteConnectionPool_nostalecheck invariant:NoStalePublished
 SqliteConnectionPool_nomaintjoin invariant:NoWorkAfterShutdownReturns
 SqliteConnectionPool_nocacheguard invariant:NoReturnToClosedCache
+RefCountGcStore_new pass
+RefCountGcStore_noreverify invariant:NoDanglingPublishedManifest
+RefCountGcStore_nogclock invariant:NoLiveBlockEvictedByGc
+RefCountGcStore_nosanitize invariant:NoUnsanitizedMetadata
+RefCountGcStore_nodrain invariant:WriterDrainComplete
 "
 
 sha256_of() {

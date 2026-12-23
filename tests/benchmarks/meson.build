@@ -456,6 +456,23 @@ sqlite_runtime_bench = executable('sqlite_runtime_bench',
 
 alias_target('bench_sqlite_runtime', sqlite_runtime_bench)
 
+refcount_content_store_bench = executable('refcount_content_store_bench',
+  files('refcount_content_store_bench.cpp'),
+  include_directories: incs,
+  dependencies: [
+    dependency('yams_api'),
+    dependency('yams_storage_engine'),
+    dependency('yams_reference_counter'),
+    dependency('nlohmann_json'),
+    dependency('spdlog'),
+  ] + yams_tracy_deps,
+  cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
+  build_rpath: ':'.join(_test_rpaths),
+  install: false,
+)
+
+alias_target('bench_refcount_content_store', refcount_content_store_bench)
+
 # Socket accept and metrics performance benchmark (Catch2-based)
 _catch2_with_main_dep_bench = dependency('catch2-with-main', required: false)
 if _catch2_with_main_dep_bench.found()

@@ -12,6 +12,7 @@
 #include <yams/crypto/hasher.h>
 #include <yams/manifest/manifest_manager.h>
 #include <yams/storage/reference_counter.h>
+#include <yams/storage/reference_counter_writer.h>
 #include <yams/storage/storage_engine.h>
 
 #include <sqlite3.h>
@@ -2841,6 +2842,75 @@ TEST_CASE("ContentStore: removing multi-chunk file with shared chunks deletes it
         REQUIRE(gotV2.has_value());
         CHECK(gotV2.value() == v2);
         CHECK(store->verify().has_value());
+    }
+}
+
+TEST_CASE("ContentStore storeBytes sanitizes metadata and coalesces small direct refs",
+          "[api][content_store][refcount]") {
+    ContentStoreFixture fixture;
+
+    auto makePollutedMetadata = [](std::string name) {
+        ContentMetadata meta;
+        meta.name = std::move(name);
+        meta.contentHash = "stale-wrong-hash";
+        meta.size = 999999999;
+        meta.tags["__yams_trusted_hash_hint"] = "1";
+        meta.tags["__yams_hash_hint_mtime_ns"] = "1234567890";
+        meta.tags["user_tag"] = "preserved";
+        return meta;
+    };
+
+    SECTION("small direct payload sanitizes metadata and routes refs through RefCounterWriter") {
+        yams::storage::resetRefCounterWriterMetrics();
+        const std::string text = "small direct payload for sanitization and ref writer check";
+        std::vector<std::byte> payload(text.size());
+        std::transform(text.begin(), text.end(), payload.begin(),
+                       [](char c) { return static_cast<std::byte>(c); });
+
+        auto res = fixture.store_->storeBytes(payload, makePollutedMetadata("small.bin"));
+        REQUIRE(res.has_value());
+        const auto& hash = res.value().contentHash;
+
+        auto meta = fixture.store_->getMetadata(hash);
+        REQUIRE(meta.has_value());
+        CHECK(meta.value().contentHash == hash);
+        CHECK(meta.value().size == payload.size());
+        CHECK(meta.value().tags.find("__yams_trusted_hash_hint") == meta.value().tags.end());
+        CHECK(meta.value().tags.find("__yams_hash_hint_mtime_ns") == meta.value().tags.end());
+        REQUIRE(meta.value().tags.contains("user_tag"));
+        CHECK(meta.value().tags.at("user_tag") == "preserved");
+
+        const auto writerTimings = yams::storage::getRefCounterWriterTimingsSnapshot();
+        REQUIRE(writerTimings.contains("commit_batches_total"));
+        CHECK(writerTimings.at("commit_batches_total").calls >= 1);
+
+        auto got = fixture.store_->retrieveBytes(hash);
+        REQUIRE(got.has_value());
+        CHECK(got.value() == payload);
+    }
+
+    SECTION("large chunked payload sanitizes metadata identically to file store") {
+        std::vector<std::byte> payload(256 * 1024);
+        for (std::size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<std::byte>((i * 31 + 17) & 0xff);
+        }
+
+        auto res = fixture.store_->storeBytes(payload, makePollutedMetadata("large.bin"));
+        REQUIRE(res.has_value());
+        const auto& hash = res.value().contentHash;
+
+        auto meta = fixture.store_->getMetadata(hash);
+        REQUIRE(meta.has_value());
+        CHECK(meta.value().contentHash == hash);
+        CHECK(meta.value().size == payload.size());
+        CHECK(meta.value().tags.find("__yams_trusted_hash_hint") == meta.value().tags.end());
+        CHECK(meta.value().tags.find("__yams_hash_hint_mtime_ns") == meta.value().tags.end());
+        REQUIRE(meta.value().tags.contains("user_tag"));
+        CHECK(meta.value().tags.at("user_tag") == "preserved");
+
+        auto got = fixture.store_->retrieveBytes(hash);
+        REQUIRE(got.has_value());
+        CHECK(got.value() == payload);
     }
 }
 

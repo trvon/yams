@@ -74,8 +74,8 @@ src/metadata/repository/search_ops.cpp:122:portability/env-read # reviewed raw e
 src/metadata/repository/search_ops.cpp:139:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:156:portability/env-read # reviewed raw environment read
 src/metadata/versioning_util.cpp:395:portability/env-read # reviewed raw environment read
-src/storage/reference_counter.cpp:215:portability/env-read # reviewed raw environment read
-src/storage/reference_counter.cpp:272:portability/env-read # reviewed raw environment read
+src/storage/reference_counter.cpp:61:portability/env-read # reviewed raw environment read
+src/storage/reference_counter.cpp:108:portability/env-read # reviewed raw environment read
 src/storage/reference_db.cpp:263:portability/path-cstr # std::string filename, not filesystem::path
 src/storage/s3_signer.cpp:73:portability/env-read # reviewed raw environment read
 src/storage/s3_signer.cpp:150:portability/env-read # reviewed raw environment read
