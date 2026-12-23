@@ -36,6 +36,37 @@ TEST_CASE("DocumentIngestionService batch concurrency auto-sizes from ingest tun
            4));
 }
 
+TEST_CASE("DocumentIngestionService default batch concurrency does not depend on CPU count",
+          "[unit][app][services][ingestion][batch]") {
+    using yams::daemon::TuneAdvisor;
+    TuneAdvisorBatchReset reset;
+    const auto resolve = [](std::uint64_t bytesPerFile) {
+        constexpr std::size_t kFiles = 500;
+        return yams::app::services::DocumentIngestionService::testing_resolveBatchConcurrency(
+            kFiles, 0, kFiles * bytesPerFile);
+    };
+    const auto savedCores = TuneAdvisor::hardwareConcurrency();
+    const auto savedProfile = TuneAdvisor::tuningProfile();
+    TuneAdvisor::setHardwareConcurrencyForTests(2);
+    TuneAdvisor::setTuningProfile(TuneAdvisor::Profile::Balanced);
+    const auto cpuLimit = static_cast<int>(TuneAdvisor::maxIngestWorkers());
+
+    CHECK((resolve(2048) == 32));
+    CHECK((resolve(8ULL * 1024 * 1024) == 4));
+    CHECK((resolve(1024ULL * 1024 * 1024) == cpuLimit));
+
+    // A configured limit wins, even one equal to the automatic value.
+    TuneAdvisor::setMaxIngestWorkers(static_cast<uint32_t>(cpuLimit));
+    CHECK((resolve(2048) == cpuLimit));
+    TuneAdvisor::setMaxIngestWorkers(0);
+
+    TuneAdvisor::setTuningProfile(TuneAdvisor::Profile::Efficient);
+    CHECK((resolve(2048) == static_cast<int>(TuneAdvisor::maxIngestWorkers())));
+
+    TuneAdvisor::setTuningProfile(savedProfile);
+    TuneAdvisor::setHardwareConcurrencyForTests(savedCores);
+}
+
 TEST_CASE("DocumentIngestionService batch concurrency disables auto fan-out when ingest is off",
           "[unit][app][services][ingestion][batch]") {
     TuneAdvisorBatchReset reset;

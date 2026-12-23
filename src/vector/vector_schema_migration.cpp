@@ -36,44 +36,21 @@ bool tableExists(sqlite3* db, const char* table_name) {
 
 // Execute SQL statement with retry for transient lock errors
 Result<void> executeSQL(sqlite3* db, const char* sql) {
-    const auto retryPolicy = yams::storage::sqlite_retry::vectorWritePolicy();
-    auto backoff = retryPolicy.initialBackoff;
-
-    for (int attempt = 0; attempt < retryPolicy.maxRetries; ++attempt) {
-        char* err_msg = nullptr;
-        int rc = sqlite3_exec(db, sql, nullptr, nullptr, &err_msg);
-
-        if (rc == SQLITE_OK) {
-            return Result<void>{};
-        }
-
-        std::string err = err_msg ? err_msg : "Unknown error";
-        sqlite3_free(err_msg);
-
-        // Check for transient lock errors
-        if (yams::storage::sqlite_retry::canRetry(rc, attempt, retryPolicy)) {
-            spdlog::debug("[Migration] transient lock on '{}', retry {}/{}", sql, attempt + 1,
-                          retryPolicy.maxRetries);
-            yams::storage::sqlite_retry::sleepAndBackoff(backoff);
-            continue;
-        }
-
-        return Error{ErrorCode::DatabaseError, std::move(err)};
+    const auto outcome = yams::storage::sqlite_retry::retrySqliteExec(
+        db, sql, yams::storage::sqlite_retry::vectorWritePolicy());
+    if (outcome.rc == SQLITE_OK) {
+        return Result<void>{};
     }
-
-    metadata::reportDbLockError(); // Signal contention for adaptive scaling
-    return Error{ErrorCode::DatabaseError, "Max retries exceeded"};
+    if (outcome.exhausted) {
+        metadata::reportDbLockError();
+        return Error{ErrorCode::DatabaseError, "Max retries exceeded"};
+    }
+    return Error{ErrorCode::DatabaseError, outcome.error};
 }
 
 // Begin transaction with backend-appropriate semantics
 Result<void> beginTransaction(sqlite3* db) {
-#if YAMS_LIBSQL_BACKEND
-    // libsql MVCC: use regular BEGIN (deferred) for better concurrency
-    return executeSQL(db, "BEGIN");
-#else
-    // SQLite: use BEGIN IMMEDIATE to acquire write lock immediately
-    return executeSQL(db, "BEGIN IMMEDIATE");
-#endif
+    return executeSQL(db, yams::storage::sqlite_retry::beginTransactionSql());
 }
 
 class TransactionGuard {

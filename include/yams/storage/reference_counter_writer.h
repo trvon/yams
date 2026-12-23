@@ -4,18 +4,13 @@
 #include <yams/storage/reference_counter.h>
 
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <future>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
-#include <vector>
 
 namespace yams::storage {
 
@@ -64,28 +59,8 @@ public:
     void shutdown();
 
 private:
-    struct QueueItem {
-        std::uint64_t sequence{0};
-        std::chrono::steady_clock::time_point enqueuedAt{};
-        RefTransactionBatch batch;
-        std::promise<Result<void>> promise;
-    };
-
-    void run();
-    std::vector<QueueItem> takeBatch(std::unique_lock<std::mutex>& lock);
-
-    std::shared_ptr<ReferenceCounter> counter_;
-    Options options_;
-
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    std::condition_variable drainedCv_;
-    std::deque<QueueItem> queue_;
-    std::thread worker_;
-    bool stopping_{false};
-    bool accepting_{true};
-    std::uint64_t nextSequence_{1};
-    std::uint64_t completedSequence_{0};
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace yams::storage

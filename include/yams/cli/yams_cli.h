@@ -56,6 +56,9 @@ public:
     /// Resolve the daemon PID file using config.toml when present, else daemon defaults.
     static std::filesystem::path resolveConfiguredDaemonPidFilePath();
 
+    /// Apply the daemon's tuning settings (config file and environment) to this process.
+    static void loadTuningSettings();
+
     /**
      * Get the executor for async operations
      */

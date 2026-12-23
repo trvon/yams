@@ -11,7 +11,7 @@ namespace yams::daemon {
 
 struct Message {
     uint32_t version = 1;
-    uint64_t requestId;
+    uint64_t requestId{};
     std::chrono::steady_clock::time_point timestamp;
 
     // Payload

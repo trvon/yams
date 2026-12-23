@@ -1620,7 +1620,7 @@ void TuneAdvisor::setEnableParallelIngest(bool en) {
     enableParallelIngestOverride_.store(en ? 1 : 0, std::memory_order_relaxed);
 }
 
-uint32_t TuneAdvisor::maxIngestWorkers() {
+uint32_t TuneAdvisor::explicitMaxIngestWorkers() {
     uint32_t ov = maxIngestWorkersOverride_.load(std::memory_order_relaxed);
     if (ov > 0)
         return ov;
@@ -1633,7 +1633,12 @@ uint32_t TuneAdvisor::maxIngestWorkers() {
             ignoreInvalidEnvParseFailure();
         }
     }
-    return std::max(1u, recommendedThreads(1.0));
+    return 0;
+}
+
+uint32_t TuneAdvisor::maxIngestWorkers() {
+    const uint32_t configured = explicitMaxIngestWorkers();
+    return configured > 0 ? configured : std::max(1u, recommendedThreads(1.0));
 }
 
 void TuneAdvisor::setMaxIngestWorkers(uint32_t v) {

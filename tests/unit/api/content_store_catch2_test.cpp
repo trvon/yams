@@ -3,6 +3,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <yams/api/content_metadata.h>
 #include <yams/api/content_store.h>
@@ -12,6 +13,7 @@
 #include <yams/crypto/hasher.h>
 #include <yams/manifest/manifest_manager.h>
 #include <yams/storage/reference_counter.h>
+#include <yams/storage/reference_counter_writer.h>
 #include <yams/storage/storage_engine.h>
 
 #include <sqlite3.h>
@@ -21,6 +23,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <mutex>
 #include <random>
@@ -83,6 +86,9 @@ public:
     size_t storeBatchCalls{0};
     size_t removeCalls{0};
     std::vector<std::string> removedKeys;
+    // Interleaving seams: run after an object lands / before an object is deleted.
+    std::function<void(const std::string&)> afterStore;
+    std::function<void(const std::string&)> beforeRemove;
 
     Result<void> store(std::string_view hash, std::span<const std::byte> data) override {
         ++storeCalls;
@@ -109,6 +115,9 @@ public:
             return Error{ErrorCode::WriteError, "scripted manifest write failure"};
         }
         objects_[key] = std::vector<std::byte>(data.begin(), data.end());
+        if (afterStore) {
+            afterStore(key);
+        }
         return {};
     }
 
@@ -141,6 +150,9 @@ public:
     Result<void> remove(std::string_view hash) override {
         ++removeCalls;
         removedKeys.emplace_back(hash.data(), hash.size());
+        if (beforeRemove) {
+            beforeRemove(std::string(hash));
+        }
         objects_.erase(std::string(hash));
         return {};
     }
@@ -292,6 +304,21 @@ public:
         return it == refCounts.end() ? uint64_t{0} : it->second;
     }
     Result<bool> hasReferences(std::string_view) const override { return false; }
+    Result<bool> collectIfUnreferenced(std::string_view hash,
+                                       const std::function<Result<void>()>& removeBlock) override {
+        const auto count = getRefCount(hash);
+        if (!count) {
+            return count.error();
+        }
+        if (count.value() > 0 || !refCounts.contains(std::string(hash))) {
+            return false;
+        }
+        if (auto removed = removeBlock(); !removed) {
+            return removed.error();
+        }
+        refCounts.erase(std::string(hash));
+        return true;
+    }
 
     Result<yams::storage::RefCountStats> getStats() const override {
         return yams::storage::RefCountStats{};
@@ -2842,6 +2869,235 @@ TEST_CASE("ContentStore: removing multi-chunk file with shared chunks deletes it
         CHECK(gotV2.value() == v2);
         CHECK(store->verify().has_value());
     }
+}
+
+TEST_CASE("ContentStore: retrieveRaw rejects damaged objects", "[api][content-store][integrity]") {
+    ContentStoreFixture fixture;
+    const std::string text(GENERATE(std::size_t{64}, std::size_t{16384}), 'r');
+    const auto stored = fixture.store_->storeBytes(std::as_bytes(std::span(text)));
+    REQUIRE(stored.has_value());
+    const auto hash = stored.value().contentHash;
+    REQUIRE(fixture.store_->retrieveRaw(hash).has_value());
+
+    fs::path object;
+    for (const auto& entry : fs::recursive_directory_iterator(fixture.testDir_)) {
+        if (entry.is_regular_file() && entry.path().filename() == hash.substr(2)) {
+            object = entry.path();
+        }
+    }
+    REQUIRE_FALSE(object.empty());
+
+    SECTION("empty") {
+        fs::resize_file(object, 0);
+    }
+    SECTION("truncated") {
+        fs::resize_file(object, fs::file_size(object) - 1);
+    }
+    SECTION("same length, wrong bytes") {
+        std::fstream file(object, std::ios::in | std::ios::out | std::ios::binary);
+        file.seekg(-1, std::ios::end);
+        const int last = file.get();
+        file.seekp(-1, std::ios::end);
+        file.put(static_cast<char>(last ^ 1));
+        file.close();
+        REQUIRE(file.good());
+    }
+    CHECK_FALSE(fixture.store_->retrieveRaw(hash).has_value());
+}
+
+TEST_CASE("ContentStore storeBytes sanitizes metadata and coalesces small direct refs",
+          "[api][content_store][refcount]") {
+    ContentStoreFixture fixture;
+
+    auto makePollutedMetadata = [](std::string name) {
+        ContentMetadata meta;
+        meta.name = std::move(name);
+        meta.contentHash = "stale-wrong-hash";
+        meta.size = 999999999;
+        meta.tags["__yams_trusted_hash_hint"] = "1";
+        meta.tags["__yams_hash_hint_mtime_ns"] = "1234567890";
+        meta.tags["user_tag"] = "preserved";
+        return meta;
+    };
+
+    SECTION("small direct payload sanitizes metadata and routes refs through RefCounterWriter") {
+        yams::storage::resetRefCounterWriterMetrics();
+        const std::string text = "small direct payload for sanitization and ref writer check";
+        std::vector<std::byte> payload(text.size());
+        std::transform(text.begin(), text.end(), payload.begin(),
+                       [](char c) { return static_cast<std::byte>(c); });
+
+        auto res = fixture.store_->storeBytes(payload, makePollutedMetadata("small.bin"));
+        REQUIRE(res.has_value());
+        const auto& hash = res.value().contentHash;
+
+        auto meta = fixture.store_->getMetadata(hash);
+        REQUIRE(meta.has_value());
+        CHECK(meta.value().contentHash == hash);
+        CHECK(meta.value().size == payload.size());
+        CHECK(meta.value().tags.find("__yams_trusted_hash_hint") == meta.value().tags.end());
+        CHECK(meta.value().tags.find("__yams_hash_hint_mtime_ns") == meta.value().tags.end());
+        REQUIRE(meta.value().tags.contains("user_tag"));
+        CHECK(meta.value().tags.at("user_tag") == "preserved");
+
+        const auto writerTimings = yams::storage::getRefCounterWriterTimingsSnapshot();
+        REQUIRE(writerTimings.contains("commit_batches_total"));
+        CHECK(writerTimings.at("commit_batches_total").calls >= 1);
+
+        auto got = fixture.store_->retrieveBytes(hash);
+        REQUIRE(got.has_value());
+        CHECK(got.value() == payload);
+    }
+
+    SECTION("large chunked payload sanitizes metadata identically to file store") {
+        std::vector<std::byte> payload(256 * 1024);
+        for (std::size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<std::byte>((i * 31 + 17) & 0xff);
+        }
+
+        auto res = fixture.store_->storeBytes(payload, makePollutedMetadata("large.bin"));
+        REQUIRE(res.has_value());
+        const auto& hash = res.value().contentHash;
+
+        auto meta = fixture.store_->getMetadata(hash);
+        REQUIRE(meta.has_value());
+        CHECK(meta.value().contentHash == hash);
+        CHECK(meta.value().size == payload.size());
+        CHECK(meta.value().tags.find("__yams_trusted_hash_hint") == meta.value().tags.end());
+        CHECK(meta.value().tags.find("__yams_hash_hint_mtime_ns") == meta.value().tags.end());
+        REQUIRE(meta.value().tags.contains("user_tag"));
+        CHECK(meta.value().tags.at("user_tag") == "preserved");
+
+        auto got = fixture.store_->retrieveBytes(hash);
+        REQUIRE(got.has_value());
+        CHECK(got.value() == payload);
+    }
+}
+
+namespace {
+
+// Real SQLite reference counts over scripted storage, so a test can place a GC run or a competing
+// store at an exact point inside a ContentStore operation.
+struct RefRaceFixture {
+    fs::path dir{makeTempDir("yams_cs_ref_race")};
+    std::shared_ptr<ScriptedStorageEngine> storage{std::make_shared<ScriptedStorageEngine>()};
+    std::shared_ptr<yams::storage::ReferenceCounter> refs;
+    std::unique_ptr<IContentStore> store;
+
+    RefRaceFixture() {
+        yams::storage::ReferenceCounter::Config refConfig;
+        refConfig.databasePath = dir / "race_refs.db";
+        refs = std::make_shared<yams::storage::ReferenceCounter>(std::move(refConfig));
+        ContentStoreBuilder builder;
+        auto built = builder.withConfig(readinessConfig(dir))
+                         .withStorageEngine(storage)
+                         .withReferenceCounter(refs)
+                         .build();
+        REQUIRE(built.has_value());
+        store = std::move(built).value();
+    }
+
+    ~RefRaceFixture() {
+        store.reset();
+        refs.reset();
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+
+    // Leave the zero-ref row that a decrement keeps until GC reaps it.
+    void leaveZeroRefRow(const std::string& hash) const {
+        REQUIRE(refs->increment(hash, 1, 1).has_value());
+        REQUIRE(refs->decrement(hash).has_value());
+    }
+
+    // What GarbageCollector does per block, run once when `trigger` is stored.
+    void collectWhenStored(const std::string& trigger, const std::string& victim, bool& collected) {
+        storage->afterStore = [this, trigger, victim, &collected](const std::string& key) {
+            if (key != trigger || collected) {
+                return;
+            }
+            auto res = refs->collectIfUnreferenced(
+                victim, [this, &victim] { return storage->remove(victim); });
+            collected = res.has_value() && res.value();
+        };
+    }
+};
+
+} // namespace
+
+TEST_CASE("ContentStore: a chunk written by this store survives GC before its ref commit",
+          "[api][content-store][gc][race]") {
+    RefRaceFixture fx;
+    const std::string text = "freshly written chunk with a leftover zero-ref row";
+    const auto path = fx.dir / "fresh.txt";
+    std::ofstream(path, std::ios::binary) << text;
+    // One chunk: the chunk hash equals the content hash.
+    const auto hash = yams::crypto::SHA256Hasher::hash(std::as_bytes(std::span(text)));
+    const auto manifest = hash + ".manifest";
+    bool collected = false;
+
+    SECTION("store") {
+        fx.leaveZeroRefRow(hash);
+        fx.collectWhenStored(manifest, hash, collected);
+        REQUIRE(fx.store->store(path).has_value());
+    }
+    SECTION("storeBatch") {
+        fx.leaveZeroRefRow(hash);
+        fx.collectWhenStored(manifest, hash, collected);
+        const std::vector<fs::path> paths{path};
+        const auto results = fx.store->storeBatch(paths);
+        REQUIRE(results.size() == 1);
+        REQUIRE(results.front().has_value());
+    }
+    SECTION("store against an existing manifest") {
+        REQUIRE(fx.store->store(path).has_value());
+        REQUIRE(fx.refs->decrement(hash).has_value());
+        REQUIRE(fx.storage->remove(hash).has_value());
+        fx.collectWhenStored(hash, hash, collected);
+        REQUIRE(fx.store->store(path).has_value());
+    }
+
+    REQUIRE(collected);
+    CHECK(fx.refs->getRefCount(hash).value() == 1);
+    CHECK(fx.storage->exists(hash).value());
+    const auto bytes = fx.store->retrieveBytes(hash);
+    REQUIRE(bytes.has_value());
+    CHECK(std::ranges::equal(bytes.value(), std::as_bytes(std::span(text))));
+}
+
+TEST_CASE("ContentStore: remove() of a direct object keeps a chunk another store just referenced",
+          "[api][content-store][remove][race]") {
+    RefRaceFixture fx;
+    const std::string text = "direct object shared as a chunk of another file";
+    const auto bytes = std::as_bytes(std::span(text));
+    const auto stored = fx.store->storeBytes(bytes);
+    REQUIRE(stored.has_value());
+    const auto hash = stored.value().contentHash;
+
+    // The other file's store has already seen the chunk; it commits its reference and then
+    // re-checks presence, as storeChunkedContent() does.
+    std::atomic<bool> rechecked{false};
+    std::future<void> other;
+    fx.storage->beforeRemove = [&](const std::string&) {
+        other = std::async(std::launch::async, [&] {
+            const auto committed = fx.refs->increment(hash, bytes.size(), bytes.size());
+            if (committed && !fx.storage->exists(hash).value()) {
+                (void)fx.storage->store(hash, bytes);
+            }
+            rechecked = true;
+        });
+        // Unserialized deletes let the other store finish here. Serialized ones hold it back
+        // until the delete is done, so waiting must be bounded.
+        (void)other.wait_for(250ms);
+    };
+
+    REQUIRE(fx.store->remove(hash).has_value());
+    REQUIRE(other.valid());
+    other.get();
+
+    CHECK(rechecked);
+    CHECK(fx.refs->getRefCount(hash).value() == 1);
+    CHECK(fx.storage->exists(hash).value());
 }
 
 // NOLINTEND(bugprone-chained-comparison)

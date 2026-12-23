@@ -529,19 +529,41 @@ TEST_CASE("RequestHandler: producer stream write failure aborts and cancels prod
     REQUIRE(ctx != nullptr);
     REQUIRE_FALSE(ctx->canceled.load(std::memory_order_relaxed));
 
-    // Saturate FairWriter's per_request_queue_cap for kRequestId while keeping the connection open
-    // so the next keepalive chunk write fails with ResourceExhausted, exercising
-    // ProducerEventStream::abort() without a socket disconnect. Keepalive frames emitted on
-    // stream_chunk_timeout may also consume slots concurrently, so stop as soon as the queue
-    // reports ResourceExhausted.
+    // Atomically claim the idle writer through enqueue() before filling the queue. Ignoring the
+    // returned ownership bit lets a live drain consume frames concurrently, so the test may never
+    // actually reach the cap.
+    bool claimedWriter = false;
+    const auto claimDeadline = std::chrono::steady_clock::now() + 2s;
+    while (std::chrono::steady_clock::now() < claimDeadline) {
+        const auto snapshot = handler->testing_mux_snapshot();
+        if (!snapshot.writer_running && snapshot.active == 0 && snapshot.total_queued_bytes == 0) {
+            auto claim =
+                handler->testing_enqueue_frame_sync(kRequestId, std::vector<uint8_t>{1}, false);
+            REQUIRE(claim.has_value());
+            if (claim.value()) {
+                claimedWriter = true;
+                break;
+            }
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(claimedWriter);
+
+    // With the writer claimed but no drain started, saturation is deterministic. The producer's
+    // next chunk observes RateLimited and aborts without requiring a socket disconnect.
+    bool saturated = false;
     const auto frameCap = TuneAdvisor::serverQueueFramesCap();
-    for (size_t i = 0; i < frameCap; ++i) {
-        auto sat = handler->testing_enqueue_frame_sync(kRequestId, std::vector<uint8_t>{1}, false);
-        if (!sat.has_value()) {
-            REQUIRE(sat.error().code == ErrorCode::ResourceExhausted);
+    for (size_t i = 1; i <= frameCap; ++i) {
+        auto fill = handler->testing_enqueue_frame_sync(kRequestId, std::vector<uint8_t>{1}, false);
+        if (!fill.has_value()) {
+            REQUIRE(fill.error().code == ErrorCode::RateLimited);
+            saturated = true;
             break;
         }
+        if (fill.value()) {
+            FAIL("queue fill unexpectedly reacquired writer ownership");
+        }
     }
-
+    REQUIRE(saturated);
     REQUIRE(waitForCondition(2s, [&] { return ctx->canceled.load(std::memory_order_relaxed); }));
 }

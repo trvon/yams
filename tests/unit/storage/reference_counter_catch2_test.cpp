@@ -3055,6 +3055,43 @@ TEST_CASE("ReferenceCounter pruneAuditHistory drops/recreates audit tables safel
     }
 }
 
+TEST_CASE("ReferenceCounter restores PRAGMA synchronous = FULL after collecting a block",
+          "[storage][reference][durability][catch2]") {
+    ReferenceCounterFixture fixture;
+    auto& refs = *fixture.refCounter;
+    const std::string hash(64, 'c');
+    REQUIRE(refs.increment(hash, 1, 1).has_value());
+
+    SECTION("skipped: still referenced") {
+        const auto res = refs.collectIfUnreferenced(hash, [] { return yams::Result<void>(); });
+        REQUIRE(res.has_value());
+        CHECK_FALSE(res.value());
+    }
+    SECTION("collected") {
+        REQUIRE(refs.decrement(hash).has_value());
+        const auto res = refs.collectIfUnreferenced(hash, [] { return yams::Result<void>(); });
+        REQUIRE(res.has_value());
+        CHECK(res.value());
+    }
+    SECTION("delete fails") {
+        REQUIRE(refs.decrement(hash).has_value());
+        CHECK_FALSE(refs.collectIfUnreferenced(
+                            hash, [] { return yams::Result<void>(yams::ErrorCode::IOError); })
+                        .has_value());
+    }
+    SECTION("delete throws") {
+        REQUIRE(refs.decrement(hash).has_value());
+        CHECK_FALSE(
+            refs.collectIfUnreferenced(
+                    hash, []() -> yams::Result<void> { throw std::runtime_error("delete failed"); })
+                .has_value());
+    }
+
+    const auto mode = refs.testing_querySynchronousMode();
+    REQUIRE(mode.has_value());
+    CHECK(mode.value() == 2);
+}
+
 TEST_CASE("ReferenceCounter opens refs.db with PRAGMA synchronous = FULL",
           "[storage][reference][durability][catch2]") {
     ReferenceCounterFixture fixture;
