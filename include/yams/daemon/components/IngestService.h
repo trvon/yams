@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/strand.hpp>
@@ -20,6 +22,8 @@ public:
     ~IngestService();
 
     void start();
+    /// Stores the single files that are still queued, within a time budget, then stops the poller.
+    /// Queued folders and anything past the budget are dropped and logged.
     void stop();
 
     /// Wake the channel poller from its idle wait because a store_document task was enqueued.
@@ -44,6 +48,8 @@ private:
                                                 double cpuUsagePercent, bool canAdmitWork,
                                                 bool correctnessMode, bool backlogHigh);
     boost::asio::awaitable<void> channelPoller();
+    boost::asio::awaitable<void> drainQueuedFiles();
+    void dropQueued();
     void notifyLifecycle();
 
     ServiceManager* sm_;
@@ -51,6 +57,7 @@ private:
     boost::asio::strand<boost::asio::io_context::executor_type> strand_;
     std::shared_ptr<WakeState> wake_;
     std::atomic<bool> stop_{false};
+    std::vector<std::string> unsaved_; // Written by the poller, read by stop() after it exits.
     std::atomic<bool> startGuard_{false};
     std::atomic<bool> running_{false};
     std::mutex lifecycleMutex_;
