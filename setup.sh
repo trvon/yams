@@ -250,7 +250,7 @@ MESON_CPPSTD="c++${CPPSTD}"
 # libc++ hardening mode (only applies when using libc++)
 # Options: none, fast, extensive, debug
 # Override with YAMS_LIBCXX_HARDENING=fast|extensive|debug|none
-LIBCXX_HARDENING=${YAMS_LIBCXX_HARDENING:-none}
+LIBCXX_HARDENING=${YAMS_LIBCXX_HARDENING:-fast}
 
 # Check if using explicit Conan profile (CI mode)
 CONAN_HOST_PROFILE=${YAMS_CONAN_HOST_PROFILE:-}
@@ -960,10 +960,7 @@ if [[ -n "${YAMS_PROTOC_PATH}" ]]; then
 	MESON_OPTIONS+=("-Dprotoc-path=${YAMS_PROTOC_PATH}")
 fi
 
-# Add libc++ hardening mode if specified
-if [[ "${LIBCXX_HARDENING}" != "none" ]]; then
-	MESON_OPTIONS+=("-Dlibcxx-hardening=${LIBCXX_HARDENING}")
-fi
+MESON_OPTIONS+=("-Dlibcxx-hardening=${LIBCXX_HARDENING}")
 
 # Handle optional feature flags for Meson (must match Conan options)
 if [[ "${ENABLE_ONNX}" == "true" ]]; then
