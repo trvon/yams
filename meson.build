@@ -66,38 +66,17 @@ if host_machine.system() == 'windows'
 endif
 
 # --- libc++ hardening mode ---
-# Apply hardening defines when using libc++ (Darwin always uses libc++, Linux when explicitly set)
+# The counterpart of _GLIBCXX_ASSERTIONS below, for toolchains that use libc++ (Apple, Android,
+# clang -stdlib=libc++). Other standard libraries ignore the option. Meson sets `fast` itself, but
+# only while assertions are on, which leaves out release builds.
 libcxx_hardening = get_option('libcxx-hardening')
-
-if libcxx_hardening != 'none'
-  # Check if we're actually using libc++
-  using_libcxx = false
-  if host_machine.system() == 'darwin'
-    # macOS always uses libc++
-    using_libcxx = true
-  elif cpp.get_id() == 'clang' or cpp.get_id() == 'clang-cl'
-    # On non-Darwin, check if -stdlib=libc++ is in use
-    # This is a heuristic; proper detection would check link flags
-    has_libcxx = cpp.has_header('__config', prefix: '#include <ciso646>')
-    if has_libcxx
-      using_libcxx = true
-    endif
-  endif
-
-  if using_libcxx
-    hardening_mode_map = {
-      'fast': '_LIBCPP_HARDENING_MODE_FAST',
-      'extensive': '_LIBCPP_HARDENING_MODE_EXTENSIVE',
-      'debug': '_LIBCPP_HARDENING_MODE_DEBUG',
-    }
-    hardening_define = hardening_mode_map.get(libcxx_hardening)
-    if hardening_define != ''
-      add_project_arguments('-D' + hardening_define, language: 'cpp')
-      message('Enabling libc++ hardening mode: ' + libcxx_hardening + ' (' + hardening_define + ')')
-    endif
-  else
-    warning('libc++ hardening requested but not using libc++ (detected: ' + cpp.get_id() + '). Hardening mode ignored.')
-  endif
+if libcxx_hardening != 'none' and cpp.get_define('_LIBCPP_VERSION', prefix: '#include <cstddef>') != ''
+  add_project_arguments(
+    '-U_LIBCPP_HARDENING_MODE',
+    '-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_' + libcxx_hardening.to_upper(),
+    language: 'cpp',
+  )
+  message('libc++ hardening mode: ' + libcxx_hardening)
 endif
 
 # --- Sanitizers ---
@@ -314,6 +293,12 @@ else
   if get_option('optimization') not in ['0', 'g']
     hardening_cpp_args += ['-U_FORTIFY_SOURCE', '-D_FORTIFY_SOURCE=3']
     hardening_c_args += ['-U_FORTIFY_SOURCE', '-D_FORTIFY_SOURCE=3']
+
+    # Zero local variables that have no initialiser. Unoptimized builds, which run the tests,
+    # leave them alone so that the bug stays visible there.
+    _auto_init = cpp.get_supported_arguments('-ftrivial-auto-var-init=zero')
+    hardening_cpp_args += _auto_init
+    hardening_c_args += _auto_init
   endif
 endif
 
