@@ -166,22 +166,35 @@ Result<bool> FairWriter::enqueue_priority(std::uint64_t request_id, std::vector<
         return Error{ErrorCode::ResourceExhausted, "priority error queue full"};
     }
 
-    const auto sz = frame.size();
+    return push_priority_locked(
+        PriorityFrameItem{.request_id = request_id, .data = std::move(frame)}, fsm);
+}
+
+Result<bool> FairWriter::enqueue_final(std::uint64_t request_id, std::vector<std::uint8_t> frame,
+                                       ConnectionFsm* fsm) {
+    std::lock_guard<std::mutex> lock(rr_mutex_);
+    return push_priority_locked(
+        PriorityFrameItem{.request_id = request_id, .data = std::move(frame), .final = true}, fsm);
+}
+
+bool FairWriter::push_priority_locked(PriorityFrameItem item, ConnectionFsm* fsm) {
+    const auto request_id = item.request_id;
+    const auto sz = item.data.size();
     if (fsm) {
         fsm->on_write_queued(sz);
     }
-    priority_queue_.push_back(
-        PriorityFrameItem{.request_id = request_id, .data = std::move(frame)});
+    if (item.final) {
+        priority_queue_.push_front(std::move(item));
+    } else {
+        priority_queue_.push_back(std::move(item));
+    }
     total_queued_bytes_ += sz;
     MuxMetricsRegistry::instance().addQueuedBytes(static_cast<int64_t>(sz));
 
     const bool should_start = !writer_running_;
-    if (should_start) {
-        writer_running_ = true;
-        spdlog::debug("[ENQ_PRIO] req_id={} STARTING writer (was=false)", request_id);
-    } else {
-        spdlog::debug("[ENQ_PRIO] req_id={} SKIPPING writer (already running)", request_id);
-    }
+    writer_running_ = true;
+    spdlog::debug("[ENQ_PRIO] req_id={} {} writer", request_id,
+                  should_start ? "STARTING" : "SKIPPING (already running)");
     return should_start;
 }
 
@@ -265,6 +278,7 @@ FairWriter::drain(boost::asio::local::stream_protocol::socket& socket, Connectio
         frames_to_write.reserve(
             std::min<std::size_t>(config_.per_request_queue_cap, std::size_t{32}));
         size_t budget = 0;
+        bool final_frame = false;
 
         // Extract work under lock
         {
@@ -278,6 +292,7 @@ FairWriter::drain(boost::asio::local::stream_protocol::socket& socket, Connectio
                 total_queued_bytes_ -= sz;
                 MuxMetricsRegistry::instance().addQueuedBytes(-static_cast<int64_t>(sz));
                 rid = item.request_id;
+                final_frame = item.final;
                 frames_to_write.push_back(FrameItem{.data = std::move(item.data), .last = true});
             } else if (rr_active_.empty()) {
                 writer_running_ = false;
@@ -444,6 +459,13 @@ FairWriter::drain(boost::asio::local::stream_protocol::socket& socket, Connectio
                 on_frame_written_(frame_bytes);
             }
             spdlog::debug("[DRAIN] req_id={} wrote {} bytes successfully", rid, frame_bytes);
+        }
+
+        if (final_frame) {
+            connection_closing_.store(true, std::memory_order_release);
+            drop_all_queued(fsm);
+            running_guard.armed = false;
+            break;
         }
     }
 

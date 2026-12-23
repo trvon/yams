@@ -588,6 +588,10 @@ public:
                                     static_cast<int>(std::min<long long>(requested, INT_MAX)));
                 }();
 
+                if (maxConcurrent_ == 0) {
+                    YamsCLI::loadTuningSettings();
+                }
+
                 yams::cli::CliDaemonRequestOptions daemonOpts;
                 daemonOpts.accessPolicy = yams::cli::CliDaemonAccessPolicy::AllowInProcessFallback;
                 daemonOpts.readyTimeout =

@@ -499,7 +499,9 @@ TEST_CASE("Supervised tools/call isolates progressTokens across concurrent reque
                                {"method", "tools/call"},
                                {"params", {{"name", "search"}, {"arguments", {{"query", "b"}}}}}});
 
-    REQUIRE(wirePtr->waitForSentCount(4, 3000ms));
+    const bool allSent = wirePtr->waitForSentCount(4, 3000ms);
+    INFO("sent: " << json(wirePtr->sentSnapshot()).dump());
+    REQUIRE(allSent);
     server->stop();
     wirePtr->signalEof();
     srvThread.join();

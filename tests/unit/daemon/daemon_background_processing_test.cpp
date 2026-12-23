@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -35,12 +36,14 @@
 #include <yams/daemon/components/IngestService.h>
 #include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/PostIngestQueue.h>
+#include <yams/daemon/components/RequestDispatcher.h>
 #include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/components/ServiceManager.h>
 #include <yams/daemon/components/StateComponent.h>
 #include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/components/WorkCoordinator.h>
 #include <yams/daemon/daemon.h>
+#include <yams/daemon/daemon_lifecycle.h>
 #include <yams/extraction/content_extractor.h>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/metadata_repository.h>
@@ -826,6 +829,101 @@ TEST_CASE("IngestService preserves single and batched queued storage paths",
         CHECK(calls.batchCalls == 1);
         CHECK(calls.lastBatchSize == kDocuments);
     }
+}
+
+TEST_CASE("IngestService stores queued files before it stops",
+          "[daemon][background][ingest][shutdown]") {
+    SpdlogCaptureGuard logGuard(spdlog::level::err);
+    StoreDocumentChannelGuard channelGuard;
+    WorkCoordinatorThreadsGuard threadsGuard(1);
+    yams::test::TempDirGuard testDir("yams_ingest_service_drain_");
+
+    DaemonConfig config;
+    config.dataDir = testDir.path();
+    StateComponent state;
+    DaemonLifecycleFsm lifecycleFsm;
+    ServiceManager serviceManager(config, state, lifecycleFsm);
+    auto contentStore = std::make_shared<StubContentStore>();
+    serviceManager.__test_setContentStore(contentStore);
+
+    // Hold every worker so that stop() is requested before the poller first runs.
+    auto* coordinator = serviceManager.getWorkCoordinator();
+    std::promise<void> release;
+    const auto released = release.get_future().share();
+    for (std::size_t i = 0; i < coordinator->getWorkerCount(); ++i) {
+        boost::asio::post(coordinator->getExecutor(), [released] { released.wait(); });
+    }
+
+    constexpr std::size_t kFiles = 40;
+    auto channel =
+        InternalEventBus::instance().get_or_create_channel<InternalEventBus::StoreDocumentTask>(
+            "store_document_tasks", 64);
+    for (std::size_t i = 0; i < kFiles; ++i) {
+        InternalEventBus::StoreDocumentTask task;
+        task.request.name = "drain-" + std::to_string(i) + ".txt";
+        task.request.content = "drain content " + std::to_string(i);
+        REQUIRE(channel->try_push(std::move(task)));
+    }
+    InternalEventBus::StoreDocumentTask folder;
+    folder.request.path = testDir.path().string();
+    folder.request.recursive = true;
+    REQUIRE(channel->try_push(std::move(folder)));
+
+    IngestService ingestService(&serviceManager, coordinator);
+    ingestService.start();
+    auto stopped = std::async(std::launch::async, [&] { ingestService.stop(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    release.set_value();
+    stopped.get();
+
+    CHECK(contentStore->waitForStoredItems(kFiles, std::chrono::steady_clock::now()));
+    CHECK(channel->size_approx() == 0);
+    // The folder is not started during shutdown, but it is reported.
+    CAPTURE(logGuard.str());
+    CHECK(logGuard.str().find("not saved: " + testDir.path().string()) != std::string::npos);
+}
+
+TEST_CASE("Adds are refused, not queued, when the daemon failed or is stopping",
+          "[daemon][background][ingest][shutdown]") {
+    class FixedLifecycle final : public IDaemonLifecycle {
+    public:
+        LifecycleSnapshot snapshot;
+        LifecycleSnapshot getLifecycleSnapshot() const override { return snapshot; }
+        void setSubsystemDegraded(const std::string&, bool, const std::string&) override {}
+        void onDocumentRemoved(const std::string&) override {}
+        void requestShutdown(bool, bool) override {}
+    } lifecycle;
+
+    StoreDocumentChannelGuard channelGuard;
+    yams::test::TempDirGuard testDir("yams_add_refused_");
+    DaemonConfig config;
+    config.dataDir = testDir.path();
+    StateComponent state;
+    DaemonLifecycleFsm lifecycleFsm;
+    ServiceManager serviceManager(config, state, lifecycleFsm);
+    RequestDispatcher dispatcher(&lifecycle, &serviceManager, &state);
+    // Adds pass the readiness gate as soon as the content store is up.
+    state.readiness.contentStoreReady.store(true, std::memory_order_release);
+
+    const auto add = [&](LifecycleState lifecycleState) {
+        lifecycle.snapshot.state = lifecycleState;
+        lifecycle.snapshot.lastError = "migration failed";
+        AddDocumentRequest add;
+        add.name = "refused.txt";
+        add.content = "refused";
+        const Request request{std::move(add)}; // Outlives the coroutine, which holds a reference.
+        boost::asio::io_context io;
+        auto response =
+            boost::asio::co_spawn(io, dispatcher.dispatch(request), boost::asio::use_future);
+        io.run();
+        return response.get();
+    };
+
+    const auto failed = add(LifecycleState::Failed);
+    REQUIRE(std::holds_alternative<ErrorResponse>(failed));
+    CHECK(std::get<ErrorResponse>(failed).message.find("migration failed") != std::string::npos);
+    CHECK(std::holds_alternative<ErrorResponse>(add(LifecycleState::Stopping)));
+    CHECK(std::holds_alternative<AddDocumentResponse>(add(LifecycleState::Initializing)));
 }
 
 TEST_CASE("IngestService suspends instead of blocking its WorkCoordinator worker",

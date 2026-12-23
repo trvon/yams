@@ -34,7 +34,9 @@
 #include <optional>
 #include <span>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <yams/common/format.h>
 
@@ -284,6 +286,58 @@ std::atomic<uint64_t>& request_id_counter() {
 uint64_t next_request_id() {
     return request_id_counter().fetch_add(1, std::memory_order_relaxed);
 }
+
+// Owns one request's place on a connection. Every exit, including a cancellation thrown out of a
+// co_await, unregisters its handler and releases the connection. Callbacks wrapped by guard()
+// borrow the caller's frame: the destructor waits for a running one, and later ones do nothing.
+class InflightRequest {
+public:
+    InflightRequest(std::shared_ptr<AsioConnection> conn, uint64_t id)
+        : conn_(std::move(conn)), id_(id) {}
+    InflightRequest(const InflightRequest&) = delete;
+    InflightRequest& operator=(const InflightRequest&) = delete;
+    ~InflightRequest() {
+        {
+            std::lock_guard<std::mutex> lk(conn_->handlers_mutex);
+            if (conn_->handlers.erase(id_) > 0) {
+                // Unanswered: let the read loop recognize a late response.
+                if (conn_->timed_out_requests.size() >= 256) {
+                    conn_->timed_out_requests.clear();
+                }
+                conn_->timed_out_requests.insert(id_);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(gate_->mutex);
+            gate_->open = false;
+        }
+        releaseConnection();
+    }
+
+    void releaseConnection() {
+        if (!std::exchange(released_, true)) {
+            conn_->in_use.store(false, std::memory_order_release);
+        }
+    }
+
+    template <typename Callback> auto guard(Callback callback) const {
+        return [gate = gate_, callback = std::move(callback)](const auto&... args) {
+            using R = std::invoke_result_t<const Callback&, decltype(args)...>;
+            std::lock_guard<std::mutex> lk(gate->mutex);
+            return gate->open ? callback(args...) : R();
+        };
+    }
+
+private:
+    struct Gate {
+        std::mutex mutex;
+        bool open{true};
+    };
+    std::shared_ptr<AsioConnection> conn_;
+    uint64_t id_;
+    bool released_{false};
+    std::shared_ptr<Gate> gate_{std::make_shared<Gate>()};
+};
 } // namespace
 
 boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Request req) {
@@ -327,13 +381,13 @@ boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Requ
     msg.payload = std::move(ownedReq);
     msg.clientVersion = "yams-client-0.3.4";
     msg.expectsStreamingResponse = false;
+    InflightRequest inflight(conn, msg.requestId);
 
     MessageFramer framer;
     std::vector<uint8_t> frame;
     frame.reserve(MessageFramer::HEADER_SIZE + 4096);
     auto frame_res = framer.frame_message_into(msg, frame);
     if (!frame_res) {
-        conn->in_use.store(false, std::memory_order_release);
         co_return Error{ErrorCode::InvalidData, "Frame build failed"};
     }
 
@@ -344,7 +398,6 @@ boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Requ
     {
         std::lock_guard<std::mutex> lk(conn->handlers_mutex);
         if (conn->handlers.size() >= conn->opts.maxInflight) {
-            conn->in_use.store(false, std::memory_order_release);
             co_return Error{ErrorCode::ResourceExhausted, "Too many in-flight requests"};
         }
         AsioConnection::Handler h{};
@@ -374,12 +427,6 @@ boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Requ
 
     auto wres = co_await conn->async_write_frame(std::move(frame));
     if (!wres) {
-        {
-            std::lock_guard<std::mutex> lk(conn->handlers_mutex);
-            conn->handlers.erase(msg.requestId);
-        }
-        // Release connection before returning error
-        conn->in_use.store(false, std::memory_order_release);
         if (isExpectedDisconnectMessage(wres.error().message)) {
             spdlog::debug("AsioTransportAdapter::send_request peer disconnected req_id={}: {}",
                           msg.requestId, wres.error().message);
@@ -393,7 +440,7 @@ boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Requ
                   msg.requestId, static_cast<int>(req_type), frame_size);
 
     // Release connection after write so it can be reused while waiting for response
-    conn->in_use.store(false, std::memory_order_release);
+    inflight.releaseConnection();
 
     // Poll future with timeout (similar to ServiceManager pattern)
     using namespace std::chrono_literals;
@@ -405,17 +452,11 @@ boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Requ
         // Check cancellation at each iteration
         cs = co_await this_coro::cancellation_state;
         if (cs.cancelled() != boost::asio::cancellation_type::none) {
-            {
-                std::lock_guard<std::mutex> lk(conn->handlers_mutex);
-                conn->handlers.erase(msg.requestId);
-            }
-            conn->in_use.store(false, std::memory_order_release);
             co_return Error{ErrorCode::OperationCancelled, "Operation cancelled"};
         }
 
         if (response_future.wait_for(0ms) == std::future_status::ready) {
             auto result = response_future.get();
-            conn->in_use.store(false, std::memory_order_release);
             if (!opts_.poolEnabled) {
                 retire_connection(conn, "single-use request complete");
             }
@@ -435,16 +476,6 @@ boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Requ
         co_await timer.async_wait(use_awaitable);
     }
 
-    // Timeout - clean up handler
-    {
-        std::lock_guard<std::mutex> lk(conn->handlers_mutex);
-        conn->handlers.erase(msg.requestId);
-        conn->timed_out_requests.insert(msg.requestId);
-        if (conn->timed_out_requests.size() > 256) {
-            conn->timed_out_requests.clear();
-        }
-    }
-    conn->in_use.store(false, std::memory_order_release);
     if (!opts_.poolEnabled) {
         retire_connection(conn, "single-use request timeout");
     }
@@ -524,13 +555,13 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
         msg.payload = ownedReq;
         msg.clientVersion = "yams-client-0.3.4";
         msg.expectsStreamingResponse = true;
+        InflightRequest inflight(conn, msg.requestId);
 
         MessageFramer framer;
         std::vector<uint8_t> frame;
         frame.reserve(MessageFramer::HEADER_SIZE + 4096);
         auto frame_res = framer.frame_message_into(msg, frame);
         if (!frame_res) {
-            conn->in_use.store(false, std::memory_order_release);
             co_return Error{ErrorCode::InvalidData, "Frame build failed"};
         }
 
@@ -567,12 +598,12 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
         {
             std::lock_guard<std::mutex> lk(conn->handlers_mutex);
             if (conn->handlers.size() >= conn->opts.maxInflight) {
-                conn->in_use.store(false, std::memory_order_release);
                 co_return Error{ErrorCode::ResourceExhausted, "Too many in-flight requests"};
             }
             AsioConnection::Handler h;
-            h.streaming.emplace(onHeaderWithActivity, onChunkWithActivity, onAttemptError,
-                                onComplete);
+            h.streaming.emplace(inflight.guard(onHeaderWithActivity),
+                                inflight.guard(onChunkWithActivity), onAttemptError,
+                                inflight.guard(onComplete));
             h.streaming->done_promise = std::move(done_promise);
             conn->handlers.emplace(msg.requestId, std::move(h));
         }
@@ -593,11 +624,6 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
 
         auto wres = co_await conn->async_write_frame(std::move(frame));
         if (!wres) {
-            {
-                std::lock_guard<std::mutex> lk(conn->handlers_mutex);
-                conn->handlers.erase(msg.requestId);
-            }
-            conn->in_use.store(false, std::memory_order_release);
             if (pool) {
                 pool->retire_connection(conn, wres.error().message.c_str());
             } else {
@@ -607,7 +633,7 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
             co_return wres.error();
         }
 
-        conn->in_use.store(false, std::memory_order_release);
+        inflight.releaseConnection();
 
         using namespace std::chrono_literals;
         // Activity-based deadline: resets whenever the server sends any chunk
@@ -627,10 +653,6 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
             // Check cancellation at each iteration
             cs = co_await this_coro::cancellation_state;
             if (cs.cancelled() != boost::asio::cancellation_type::none) {
-                {
-                    std::lock_guard<std::mutex> lk(conn->handlers_mutex);
-                    conn->handlers.erase(msg.requestId);
-                }
                 forwardAttemptError();
                 co_return Error{ErrorCode::OperationCancelled, "Operation cancelled"};
             }
@@ -683,14 +705,6 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
         }
 
         if (is_timed_out()) {
-            {
-                std::lock_guard<std::mutex> lk(conn->handlers_mutex);
-                conn->handlers.erase(msg.requestId);
-                conn->timed_out_requests.insert(msg.requestId);
-                if (conn->timed_out_requests.size() > 256) {
-                    conn->timed_out_requests.clear();
-                }
-            }
             if (pool) {
                 pool->retire_connection(conn, "Streaming request timeout");
             } else {

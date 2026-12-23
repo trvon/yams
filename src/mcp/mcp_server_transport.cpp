@@ -1214,6 +1214,8 @@ Result<void> MCPServer::ensureDaemonClient() {
             return hookResult;
         }
     }
+    // Concurrent first tool calls must not each create, and overwrite, the shared client.
+    std::lock_guard<std::mutex> lock(daemonClientMutex_);
     if (daemon_client_ && daemon_client_shared_)
         return Result<void>();
     daemon_client_shared_ = std::make_shared<yams::daemon::DaemonClient>(daemon_client_config_);

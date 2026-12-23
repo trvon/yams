@@ -1091,23 +1091,43 @@ RequestHandler::stream_chunks(boost::asio::local::stream_protocol::socket& socke
     co_return Result<void>();
 }
 
-boost::asio::awaitable<Result<void>>
-RequestHandler::send_error(boost::asio::local::stream_protocol::socket& socket, ErrorCode code,
-                           const std::string& message, uint64_t request_id,
-                           std::optional<ErrorResponse::RetryInfo> retry, ConnectionFsm* fsm) {
+namespace {
+Message make_error_message(ErrorCode code, const std::string& message, uint64_t request_id,
+                           std::optional<ErrorResponse::RetryInfo> retry = std::nullopt) {
     ErrorResponse error;
     error.code = code;
     error.message = message;
     error.retry = std::move(retry);
 
-    // Create message envelope
     Message error_msg;
     error_msg.version = PROTOCOL_VERSION;
     error_msg.requestId = request_id;
     error_msg.timestamp = std::chrono::steady_clock::now();
-    error_msg.payload = Response{error};
+    error_msg.payload = Response{std::move(error)};
+    return error_msg;
+}
+} // namespace
 
-    co_return co_await write_message(socket, error_msg, fsm);
+boost::asio::awaitable<Result<void>>
+RequestHandler::send_final_error(boost::asio::local::stream_protocol::socket& socket,
+                                 ErrorCode code, const std::string& message, uint64_t request_id) {
+    if (connection_closing_.load(std::memory_order_acquire) || !socket.is_open()) {
+        co_return Error{ErrorCode::NetworkError, "Socket is closed"};
+    }
+    std::vector<uint8_t> frame;
+    if (auto framed =
+            framer_.frame_message_into(make_error_message(code, message, request_id), frame);
+        !framed) {
+        co_return framed.error();
+    }
+    auto enq = fair_writer_->enqueue_final(request_id, std::move(frame));
+    if (!enq) {
+        co_return enq.error();
+    }
+    if (enq.value()) {
+        co_return co_await fair_writer_->drain(socket);
+    }
+    co_return Result<void>{};
 }
 
 boost::asio::awaitable<Result<bool>> RequestHandler::maybe_write_canceled_stream_response(
@@ -1130,8 +1150,9 @@ boost::asio::awaitable<Result<bool>> RequestHandler::maybe_write_canceled_stream
 }
 
 boost::asio::awaitable<Result<void>> RequestHandler::send_error_response(
-    boost::asio::local::stream_protocol::socket& socket, ErrorCode code, const std::string& message,
-    uint64_t request_id, std::optional<ErrorResponse::RetryInfo> retry, ConnectionFsm* fsm) {
+    std::shared_ptr<boost::asio::local::stream_protocol::socket> socket, ErrorCode code,
+    const std::string& message, uint64_t request_id, std::optional<ErrorResponse::RetryInfo> retry,
+    ConnectionFsm* fsm) {
     if (fsm) {
         try {
             fsm_helpers::require_can_write(*fsm, "send_error_response");
@@ -1141,13 +1162,37 @@ boost::asio::awaitable<Result<void>> RequestHandler::send_error_response(
         }
     }
 
-    // In multiplexed mode, concurrent request coroutines run drain() with fsm=nullptr;
-    // do not attach handle_connection's stack-local FSM to a shared FairWriter queue.
-    ConnectionFsm* writer_fsm = config_.enable_multiplexing ? nullptr : fsm;
-    auto write_result =
-        co_await send_error(socket, code, message, request_id, std::move(retry), writer_fsm);
-    if (!write_result) {
-        co_return write_result.error();
+    const auto error_msg = make_error_message(code, message, request_id, std::move(retry));
+    if (!config_.enable_multiplexing) {
+        if (auto written = co_await write_message(*socket, error_msg, fsm); !written) {
+            co_return written.error();
+        }
+    } else {
+        if (connection_closing_.load(std::memory_order_acquire) || !socket->is_open()) {
+            co_return Error{ErrorCode::NetworkError, "Socket is closed"};
+        }
+        std::vector<uint8_t> frame;
+        if (auto framed = framer_.frame_message_into(error_msg, frame); !framed) {
+            co_return framed.error();
+        }
+        // No FSM: the queue is shared with requests that drain without handle_connection's
+        // stack-local one.
+        auto enq = enqueue_frame_sync(request_id, std::move(frame), /*last=*/true, nullptr);
+        if (!enq) {
+            spdlog::warn("[SEND_ERROR] req_id={} enqueue failed: {}", request_id,
+                         enq.error().message);
+            co_return enq.error();
+        }
+        if (enq.value()) {
+            // drain() also writes for every other request and returns once all queues are empty.
+            // Awaiting it here would stop the connection loop from reading until then.
+            boost::asio::co_spawn(
+                co_await boost::asio::this_coro::executor,
+                [self = shared_from_this(), socket]() -> boost::asio::awaitable<void> {
+                    (void)co_await self->fair_writer_->drain(*socket);
+                },
+                boost::asio::detached);
+        }
     }
 
     if (fsm) {
