@@ -4,12 +4,9 @@
 #include <optional>
 #include <utility>
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
-#include <boost/asio/detached.hpp>
-#include <boost/asio/post.hpp>
-#include <boost/asio/redirect_error.hpp>
-#include <boost/asio/steady_timer.hpp>
-#include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
 #include <yams/daemon/components/RequestDispatcher.h>
@@ -77,6 +74,17 @@ Response make_stream_header(const Request& request) {
     return SuccessResponse{"Streaming response"};
 }
 
+// Runs `work` on the host's executor and resumes the caller with its result. Cancelling the caller
+// does not reach the work: a signal may only be emitted on the executor that runs the coroutine,
+// and streaming callbacks may use caller state until the work ends.
+template <typename T, typename Work>
+boost::asio::awaitable<Result<T>> runOnHost(boost::asio::any_io_executor hostExecutor, Work work) {
+    co_return co_await boost::asio::co_spawn(
+        std::move(hostExecutor), std::move(work),
+        boost::asio::bind_cancellation_slot(boost::asio::cancellation_slot{},
+                                            boost::asio::use_awaitable));
+}
+
 } // namespace
 
 Result<std::shared_ptr<IClientTransport>>
@@ -103,32 +111,18 @@ boost::asio::awaitable<Result<Response>> InProcessTransport::send_request(Reques
         co_return Error{ErrorCode::NotInitialized, "Embedded request dispatcher unavailable"};
     }
 
-    auto callerExec = co_await boost::asio::this_coro::executor;
-    auto result = std::make_shared<Result<Response>>();
-    auto timer = std::make_shared<boost::asio::steady_timer>(
-        callerExec, boost::asio::steady_timer::time_point::max());
-
-    boost::asio::co_spawn(
+    co_return co_await runOnHost<Response>(
         host_->getExecutor(),
-        [dispatcher, request = std::move(ownedReq), result, timer,
-         callerExec]() mutable -> boost::asio::awaitable<void> {
+        [dispatcher,
+         request = std::move(ownedReq)]() mutable -> boost::asio::awaitable<Result<Response>> {
             try {
-                auto response = co_await dispatcher->dispatch(request);
-                *result = std::move(response);
+                co_return co_await dispatcher->dispatch(request);
             } catch (const std::exception& e) {
-                *result = Error{ErrorCode::InternalError, e.what()};
+                co_return Error{ErrorCode::InternalError, e.what()};
             } catch (...) {
-                *result = Error{ErrorCode::InternalError, "In-process request dispatch failed"};
+                co_return Error{ErrorCode::InternalError, "In-process request dispatch failed"};
             }
-            boost::asio::post(callerExec, [timer] { timer->cancel(); });
-            co_return;
-        },
-        boost::asio::detached);
-
-    boost::system::error_code ec;
-    co_await timer->async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, ec));
-
-    co_return std::move(*result);
+        });
 }
 
 boost::asio::awaitable<Result<void>> InProcessTransport::send_request_streaming(
@@ -143,15 +137,10 @@ boost::asio::awaitable<Result<void>> InProcessTransport::send_request_streaming(
         co_return Error{ErrorCode::NotInitialized, "Embedded request dispatcher unavailable"};
     }
 
-    auto callerExec = co_await boost::asio::this_coro::executor;
-    auto result = std::make_shared<Result<void>>();
-    auto timer = std::make_shared<boost::asio::steady_timer>(
-        callerExec, boost::asio::steady_timer::time_point::max());
-
-    boost::asio::co_spawn(
+    co_return co_await runOnHost<void>(
         host_->getExecutor(),
-        [dispatcher, request = std::move(request), onHeader, onChunk, onError, onComplete, result,
-         timer, callerExec]() mutable -> boost::asio::awaitable<void> {
+        [dispatcher, request = std::move(request), onHeader, onChunk, onError,
+         onComplete]() mutable -> boost::asio::awaitable<Result<void>> {
             try {
                 auto adapter = std::make_shared<DispatcherAdapter>(dispatcher);
                 RequestHandler::Config cfg;
@@ -168,9 +157,7 @@ boost::asio::awaitable<Result<void>> InProcessTransport::send_request_streaming(
                     if (onComplete) {
                         onComplete();
                     }
-                    *result = Result<void>();
-                    boost::asio::post(callerExec, [timer] { timer->cancel(); });
-                    co_return;
+                    co_return Result<void>();
                 }
 
                 if (onHeader) {
@@ -194,32 +181,21 @@ boost::asio::awaitable<Result<void>> InProcessTransport::send_request_streaming(
                 if (onComplete) {
                     onComplete();
                 }
-                *result = Result<void>();
+                co_return Result<void>();
             } catch (const std::exception& e) {
                 Error err{ErrorCode::InternalError, e.what()};
                 if (onError) {
                     onError(err);
                 }
-                *result = err;
+                co_return err;
             } catch (...) {
                 Error err{ErrorCode::InternalError, "In-process streaming dispatch failed"};
                 if (onError) {
                     onError(err);
                 }
-                *result = err;
+                co_return err;
             }
-            boost::asio::post(callerExec, [timer] { timer->cancel(); });
-            co_return;
-        },
-        boost::asio::detached);
-
-    boost::system::error_code ec;
-    co_await timer->async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, ec));
-
-    if (!*result) {
-        co_return result->error();
-    }
-    co_return Result<void>();
+        });
 }
 
 } // namespace yams::daemon
