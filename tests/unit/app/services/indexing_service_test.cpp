@@ -1,5 +1,6 @@
 #include <set>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <yams/api/content_store_builder.h>
 #include <yams/app/services/services.hpp>
 #include <yams/compat/unistd.h>
@@ -314,10 +315,13 @@ TEST_CASE("IndexingService defers content indexing when post-ingest is available
 TEST_CASE("IndexingService submits directory content through the batch boundary",
           "[indexing][service][batch]") {
     IndexingFixture fixture;
-    constexpr std::size_t kDocumentCount = 33;
-    for (std::size_t i = 0; i < kDocumentCount; ++i) {
+    // Both counts are one over a batch limit: 128 small files, or 32 files past 32 MiB.
+    const auto [documentCount, padding] =
+        GENERATE(std::pair<std::size_t, std::size_t>{129, 0},
+                 std::pair<std::size_t, std::size_t>{33, 1024 * 1024});
+    for (std::size_t i = 0; i < documentCount; ++i) {
         fixture.createFile("batched/file-" + std::to_string(i) + ".txt",
-                           "batched content " + std::to_string(i));
+                           "batched content " + std::to_string(i) + std::string(padding, 'x'));
     }
     yams::api::resetContentStorePhaseTimings();
 
@@ -325,7 +329,7 @@ TEST_CASE("IndexingService submits directory content through the batch boundary"
     auto result = fixture.indexingService_->addDirectory(request);
 
     REQUIRE(result.has_value());
-    CHECK(result.value().filesIndexed == kDocumentCount);
+    CHECK(result.value().filesIndexed == documentCount);
     CHECK(result.value().filesFailed == 0);
     const auto timings = yams::api::getContentStorePhaseTimingsSnapshot();
     REQUIRE(timings.contains("batch_ref_commit"));

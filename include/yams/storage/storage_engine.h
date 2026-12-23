@@ -31,7 +31,7 @@ struct StorageConfig {
     size_t mutexPoolSize = 1024;
     bool enableCompression = false;
     size_t maxConcurrentReaders = 1000;
-    size_t maxConcurrentWriters = 16;
+    size_t maxConcurrentWriters = 32;
     /// When true (default), sync the temp file before atomic rename() in
     /// store(). Guarantees write-before-rename crash consistency (no zero-byte
     /// or torn files after rename). Disable only when the caller accepts
