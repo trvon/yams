@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 
 using namespace yams;
 using namespace yams::metadata;
@@ -901,4 +902,64 @@ TEST_CASE("Migration v43 never follows a symlinked grammars directory or foreign
         REQUIRE(migrateDatabaseAt(dir / "scratch.db").has_value());
         CHECK(fs::exists(dir / "grammars" / "libtree-sitter-c.so"));
     }
+}
+
+TEST_CASE("Migrations survive another process creating the same store",
+          "[unit][metadata][migration][race]") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("yams_migration_race_" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    const auto path = (dir / "test.db").string();
+    {
+        Database slow;
+        Database fast;
+        REQUIRE(slow.open(path, ConnectionMode::Create));
+        REQUIRE(fast.open(path, ConnectionMode::Create));
+        MigrationManager slowManager(slow);
+        MigrationManager fastManager(fast);
+        REQUIRE(slowManager.initialize());
+        REQUIRE(fastManager.initialize());
+
+        SECTION("the other process finishes after this one read the version") {
+            slowManager.registerMigrations(YamsMetadataMigrations::getAllMigrations());
+            fastManager.registerMigrations(YamsMetadataMigrations::getAllMigrations());
+            bool raced = false;
+            slowManager.setProgressCallback([&](int, int, const std::string&) {
+                if (!std::exchange(raced, true)) {
+                    REQUIRE(fastManager.migrate());
+                }
+            });
+            const auto result = slowManager.migrate();
+            INFO((result ? std::string{} : result.error().message));
+            CHECK(result.has_value());
+            CHECK(raced);
+        }
+
+        SECTION("a failure does not replace the other process's success") {
+            Migration migration;
+            migration.version = 1;
+            migration.name = "race";
+            migration.wrapInTransaction = false;
+            migration.upFunc = [](Database&) -> Result<void> { return {}; };
+            fastManager.registerMigration(migration);
+            migration.upFunc = [&](Database&) -> Result<void> {
+                REQUIRE(fastManager.migrate());
+                return Error{ErrorCode::DatabaseError, "lost the race"};
+            };
+            slowManager.registerMigration(migration);
+            CHECK(slowManager.migrate().has_value());
+            const auto version = slowManager.getCurrentVersion();
+            REQUIRE(version.has_value());
+            CHECK(version.value() == 1);
+        }
+
+        const auto history = slowManager.getHistory();
+        REQUIRE(history.has_value());
+        for (const auto& entry : history.value()) {
+            CHECK(entry.success);
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }

@@ -292,7 +292,6 @@ public:
             if (backlog == 0) {
                 publishIngestMetrics(0, 0);
             } else {
-                constexpr std::size_t kMaxDirectoryBatchSize = 32;
                 publishIngestMetrics(backlog, 1);
                 std::size_t begin = 0;
                 while (begin < backlog) {
@@ -303,10 +302,8 @@ public:
                             req.directoryPath, begin, backlog);
                         return Error{ErrorCode::OperationCancelled, "Directory indexing cancelled"};
                     }
-                    const auto remaining = backlog - begin;
-                    const auto count = remaining == kMaxDirectoryBatchSize + 1
-                                           ? kMaxDirectoryBatchSize - 1
-                                           : std::min(kMaxDirectoryBatchSize, remaining);
+                    const auto count = directoryBatchCount(
+                        std::span<const std::filesystem::directory_entry>{entries}.subspan(begin));
                     const auto end = begin + count;
                     AddDirectoryResponse localResponse;
                     processDirectoryBatch(
@@ -710,6 +707,29 @@ private:
 
         return meta;
     }
+    // A batch is held in memory while it is stored, so batches over the usual size are limited to
+    // small files.
+    static std::size_t
+    directoryBatchCount(std::span<const std::filesystem::directory_entry> remaining) {
+        constexpr std::size_t kUsualFiles = 32;
+        constexpr std::size_t kMaxFiles = 128;
+        constexpr std::uintmax_t kMaxBytes = 32ULL * 1024 * 1024;
+
+        std::size_t count = 0;
+        std::uintmax_t bytes = 0;
+        while (count < std::min(kMaxFiles, remaining.size())) {
+            std::error_code ec;
+            const auto size = remaining[count].file_size(ec);
+            bytes += ec ? 0 : size;
+            if (count >= kUsualFiles && bytes > kMaxBytes) {
+                break;
+            }
+            ++count;
+        }
+        // Do not leave one file over: a single file takes the slower one-document path.
+        return remaining.size() == count + 1 && count > 1 ? count - 1 : count;
+    }
+
     void processDirectoryBatch(std::span<const std::filesystem::directory_entry> entries,
                                const AddDirectoryRequest& req, AddDirectoryResponse& response,
                                const std::string& snapshotId,

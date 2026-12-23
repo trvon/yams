@@ -12,8 +12,7 @@
 namespace yams::cli {
 
 // Run a Boost.Asio awaitable<Result<T>> synchronously with a timeout. A deadline requests
-// cancellation and drains the coroutine before returning, so the operation cannot outlive objects
-// owned by its caller.
+// cancellation and drains the coroutine, for up to kCancelDrainLimit, before returning.
 template <typename T, typename Rep, typename Period>
 inline yams::Result<T> run_sync(boost::asio::awaitable<yams::Result<T>> aw,
                                 const std::chrono::duration<Rep, Period>& timeout) {
