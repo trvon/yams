@@ -16,102 +16,44 @@ namespace yams::vector::detail {
 
 void trace_vector_db_lifetime(const char* event, const void* self, std::string_view path,
                               sqlite3* db, int rc, int liveStatements) {
-    if (!yams::config::db_lifetime_trace_enabled()) {
-        return;
-    }
-    std::fprintf(stderr, "[VectorDB:%s] this=%p sqlite=%p rc=%d stmts=%d path=%.*s\n", event, self,
-                 static_cast<void*>(db), rc, liveStatements, static_cast<int>(path.size()),
-                 path.data());
-    std::fflush(stderr);
+    yams::storage::sqlite_retry::traceDbLifetime(yams::config::db_lifetime_trace_enabled(),
+                                                 "VectorDB", event, self, path, db, rc,
+                                                 liveStatements);
 }
 
 int count_live_statements(sqlite3* db) {
-    if (!db) {
-        return 0;
-    }
-    int count = 0;
-    sqlite3_stmt* stmt = sqlite3_next_stmt(db, nullptr);
-    while (stmt) {
-        ++count;
-        stmt = sqlite3_next_stmt(db, stmt);
-    }
-    return count;
+    return yams::storage::sqlite_retry::countLiveStatements(db);
 }
 
 // ============================================================================
 // Libsql-aware database helpers
 // ============================================================================
 
-// Begin transaction with retry logic and backend-appropriate semantics
 bool beginTransactionWithRetry(sqlite3* db) {
-    const auto retryPolicy = yams::storage::sqlite_retry::vectorWritePolicy();
-    auto backoff = retryPolicy.initialBackoff;
-
-    for (int attempt = 0; attempt < retryPolicy.maxRetries; ++attempt) {
-#if YAMS_LIBSQL_BACKEND
-        // libsql MVCC: use regular BEGIN (deferred) for better concurrency
-        int rc = sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr);
-#else
-        // SQLite: use BEGIN IMMEDIATE to acquire write lock immediately
-        int rc = sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
-#endif
-        if (rc == SQLITE_OK) {
-            return true;
-        }
-        // Check for transient lock errors
-        if (yams::storage::sqlite_retry::canRetry(rc, attempt, retryPolicy)) {
-            yams::storage::sqlite_retry::sleepAndBackoff(backoff);
-            continue;
-        }
-        spdlog::warn("[VectorDB] beginTransaction failed: {} (attempt {}/{})", sqlite3_errstr(rc),
-                     attempt + 1, retryPolicy.maxRetries);
-        break;
-    }
-    metadata::reportDbLockError(); // Signal contention for adaptive scaling
-    return false;
+    return execWithRetry(db, yams::storage::sqlite_retry::beginTransactionSql());
 }
 
-// Execute SQL with retry logic for transient lock errors
 bool execWithRetry(sqlite3* db, const char* sql) {
-    const auto retryPolicy = yams::storage::sqlite_retry::vectorWritePolicy();
-    auto backoff = retryPolicy.initialBackoff;
-
-    for (int attempt = 0; attempt < retryPolicy.maxRetries; ++attempt) {
-        int rc = sqlite3_exec(db, sql, nullptr, nullptr, nullptr);
-        if (rc == SQLITE_OK) {
-            return true;
-        }
-        if (yams::storage::sqlite_retry::canRetry(rc, attempt, retryPolicy)) {
-            yams::storage::sqlite_retry::sleepAndBackoff(backoff);
-            continue;
-        }
-        spdlog::warn("[VectorDB] exec '{}' failed: {} (attempt {}/{})", sql, sqlite3_errstr(rc),
-                     attempt + 1, retryPolicy.maxRetries);
-        break;
+    const auto policy = yams::storage::sqlite_retry::vectorWritePolicy();
+    const auto outcome = yams::storage::sqlite_retry::retrySqliteExec(db, sql, policy);
+    if (outcome.rc == SQLITE_OK) {
+        return true;
     }
-    metadata::reportDbLockError(); // Signal contention for adaptive scaling
+    spdlog::warn("[VectorDB] exec '{}' failed: {} (attempt {}/{})", sql, sqlite3_errstr(outcome.rc),
+                 outcome.attempts, policy.maxRetries);
+    if (outcome.exhausted) {
+        metadata::reportDbLockError();
+    }
     return false;
 }
 
-// Step statement with retry logic (for statements expecting SQLITE_DONE)
 int stepWithRetry(sqlite3_stmt* stmt) {
-    const auto retryPolicy = yams::storage::sqlite_retry::vectorWritePolicy();
-    auto backoff = retryPolicy.initialBackoff;
-
-    for (int attempt = 0; attempt < retryPolicy.maxRetries; ++attempt) {
-        int rc = sqlite3_step(stmt);
-        if (rc == SQLITE_DONE || rc == SQLITE_ROW) {
-            return rc;
-        }
-        if (yams::storage::sqlite_retry::canRetry(rc, attempt, retryPolicy)) {
-            sqlite3_reset(stmt);
-            yams::storage::sqlite_retry::sleepAndBackoff(backoff);
-            continue;
-        }
-        return rc; // Non-retryable error
+    const auto outcome = yams::storage::sqlite_retry::retrySqliteStep(
+        stmt, yams::storage::sqlite_retry::vectorWritePolicy());
+    if (outcome.exhausted) {
+        metadata::reportDbLockError();
     }
-    metadata::reportDbLockError(); // Signal contention for adaptive scaling
-    return SQLITE_BUSY;            // Max retries exceeded
+    return outcome.rc;
 }
 
 // Helper: serialize metadata map to JSON

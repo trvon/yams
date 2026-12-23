@@ -15,11 +15,7 @@ namespace yams::metadata::repository {
 // - libsql (MVCC): Uses regular BEGIN since concurrent writers are supported.
 // - SQLite: Uses BEGIN IMMEDIATE to reserve the single-writer slot eagerly.
 inline Result<void> beginTransaction(Database& db) {
-#if YAMS_LIBSQL_BACKEND
-    return db.execute("BEGIN");
-#else
-    return db.execute("BEGIN IMMEDIATE");
-#endif
+    return db.execute(storage::sqlite_retry::beginTransactionSql());
 }
 
 // Transaction begin helper with backend-appropriate semantics.
