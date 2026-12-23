@@ -3,6 +3,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <yams/api/content_metadata.h>
 #include <yams/api/content_store.h>
@@ -2868,6 +2869,40 @@ TEST_CASE("ContentStore: removing multi-chunk file with shared chunks deletes it
         CHECK(gotV2.value() == v2);
         CHECK(store->verify().has_value());
     }
+}
+
+TEST_CASE("ContentStore: retrieveRaw rejects damaged objects", "[api][content-store][integrity]") {
+    ContentStoreFixture fixture;
+    const std::string text(GENERATE(std::size_t{64}, std::size_t{16384}), 'r');
+    const auto stored = fixture.store_->storeBytes(std::as_bytes(std::span(text)));
+    REQUIRE(stored.has_value());
+    const auto hash = stored.value().contentHash;
+    REQUIRE(fixture.store_->retrieveRaw(hash).has_value());
+
+    fs::path object;
+    for (const auto& entry : fs::recursive_directory_iterator(fixture.testDir_)) {
+        if (entry.is_regular_file() && entry.path().filename() == hash.substr(2)) {
+            object = entry.path();
+        }
+    }
+    REQUIRE_FALSE(object.empty());
+
+    SECTION("empty") {
+        fs::resize_file(object, 0);
+    }
+    SECTION("truncated") {
+        fs::resize_file(object, fs::file_size(object) - 1);
+    }
+    SECTION("same length, wrong bytes") {
+        std::fstream file(object, std::ios::in | std::ios::out | std::ios::binary);
+        file.seekg(-1, std::ios::end);
+        const int last = file.get();
+        file.seekp(-1, std::ios::end);
+        file.put(static_cast<char>(last ^ 1));
+        file.close();
+        REQUIRE(file.good());
+    }
+    CHECK_FALSE(fixture.store_->retrieveRaw(hash).has_value());
 }
 
 TEST_CASE("ContentStore storeBytes sanitizes metadata and coalesces small direct refs",

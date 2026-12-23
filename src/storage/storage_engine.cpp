@@ -94,6 +94,14 @@ parseExactCompressionHeader(std::span<const std::byte> data) {
     return std::optional<compression::CompressionHeader>{header};
 }
 
+#ifdef YAMS_TESTING
+std::atomic<size_t> gAtomicWriteFailureAfterBytes{std::numeric_limits<size_t>::max()};
+std::atomic<bool> gFileOpenFailure{false};
+std::atomic<bool> gRenameFailure{false};
+#endif
+
+} // namespace
+
 Result<std::vector<std::byte>> bytesForContentHash(std::span<const std::byte> storedBytes) {
     auto headerResult = parseExactCompressionHeader(storedBytes);
     if (!headerResult) {
@@ -227,14 +235,6 @@ Result<size_t> pruneEmptyDirectories(const std::filesystem::path& root) {
     return removedCount;
 }
 
-#ifdef YAMS_TESTING
-std::atomic<size_t> gAtomicWriteFailureAfterBytes{std::numeric_limits<size_t>::max()};
-std::atomic<bool> gFileOpenFailure{false};
-std::atomic<bool> gRenameFailure{false};
-#endif
-
-} // namespace
-
 // Constants
 constexpr size_t TEMP_NAME_LENGTH = 16;
 // Removed unused retry helpers; reintroduce if backoff is implemented
@@ -256,6 +256,12 @@ struct StorageEngine::Impl {
             }
         }
         if (!yams::common::ensureDirectories(dir, ec)) {
+            return false;
+        }
+        // Syncing a file's folder does not make the folder's own entry durable. Every caller that
+        // misses the cache syncs: another one may have created the folder and not synced it yet.
+        if (config.fsyncBeforeRename && !fsyncDirectory(dir.parent_path())) {
+            ec = std::make_error_code(std::errc::io_error);
             return false;
         }
         std::unique_lock<std::shared_mutex> lock(dirCacheMutex);
@@ -412,9 +418,27 @@ struct StorageEngine::Impl {
                 fmt::format("Failed to create storage directory: {}", ec.message()));
         }
 
-        if (!yams::common::ensureDirectories(config.basePath / "temp", ec)) {
+        if (!yams::common::ensureDirectories(config.basePath / "manifests", ec)) {
+            throw std::runtime_error(
+                fmt::format("Failed to create manifest directory: {}", ec.message()));
+        }
+
+        // Also syncs basePath, which covers the objects/ and manifests/ entries.
+        if (!ensureDirCached(config.basePath / "temp", ec)) {
             throw std::runtime_error(
                 fmt::format("Failed to create temp directory: {}", ec.message()));
+        }
+
+        // One sync per root covers all shard folders that already exist.
+        for (const auto* root : {"objects", "manifests"}) {
+            std::vector<std::filesystem::path::string_type> shards;
+            for (std::filesystem::directory_iterator it(config.basePath / root, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                shards.push_back(it->path().native());
+            }
+            if (!ec && (!config.fsyncBeforeRename || fsyncDirectory(config.basePath / root))) {
+                knownDirs.insert(shards.begin(), shards.end());
+            }
         }
     }
 };
@@ -723,8 +747,13 @@ Result<void> StorageEngine::atomicWrite(const std::filesystem::path& path,
         return Result<void>(ErrorCode::Unknown);
     }
 
-    if (pImpl->config.fsyncBeforeRename) {
-        (void)fsyncDirectory(path.parent_path());
+    if (pImpl->config.fsyncBeforeRename && !fsyncDirectory(path.parent_path())) {
+        spdlog::error("Failed to sync directory {}", path.parent_path().string());
+        if (treatExistingAsSuccess) {
+            // A retry must write the object again, not find this unsynced one and succeed.
+            std::filesystem::remove(path, ec);
+        }
+        return Error{ErrorCode::IOError, "Failed to sync object directory"};
     }
 
     YAMS_DCHECK(std::filesystem::exists(path),
@@ -1504,7 +1533,10 @@ auto AtomicFileWriter::writeImpl(const std::filesystem::path& path, std::span<co
         !res) {
         return res.error();
     }
-    (void)fsyncDirectory(path.parent_path());
+    if (!fsyncDirectory(path.parent_path())) {
+        return Error{ErrorCode::IOError,
+                     "Failed to sync directory: " + path.parent_path().string()};
+    }
     return {};
 }
 

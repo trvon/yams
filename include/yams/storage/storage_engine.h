@@ -148,6 +148,9 @@ public:
     virtual Result<std::vector<std::string>> list(std::string_view prefix = "") const = 0;
 };
 
+/// Logical bytes of a stored object: decompressed if it carries a compression header.
+Result<std::vector<std::byte>> bytesForContentHash(std::span<const std::byte> storedBytes);
+
 // Main storage engine implementation
 class StorageEngine : public IStorageEngine {
 public:
