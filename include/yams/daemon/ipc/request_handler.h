@@ -208,8 +208,8 @@ private:
     // Send a unary error response and complete the FSM response lifecycle so persistent
     // connections remain readable after protocol-level backpressure or validation failures.
     [[nodiscard]] boost::asio::awaitable<Result<void>>
-    send_error_response(boost::asio::local::stream_protocol::socket& socket, ErrorCode code,
-                        const std::string& message, uint64_t request_id,
+    send_error_response(std::shared_ptr<boost::asio::local::stream_protocol::socket> socket,
+                        ErrorCode code, const std::string& message, uint64_t request_id,
                         std::optional<ErrorResponse::RetryInfo> retry = std::nullopt,
                         ConnectionFsm* fsm = nullptr);
 
@@ -266,14 +266,12 @@ private:
     // Check if the processor can handle streaming for this request
     [[nodiscard]] bool can_stream_request(const Request& request) const;
 
-    // Send an error response. If request_id is provided, the error will be correlated
-    // with that request; otherwise 0 indicates an out-of-band error and callers should
-    // generally close the connection to avoid desynchronization in persistent mode.
+    // Send the error that ends the connection; the caller closes it afterwards. request_id
+    // correlates the error with a request, 0 is out of band. Requests that are still streaming
+    // are cut off.
     [[nodiscard]] boost::asio::awaitable<Result<void>>
-    send_error(boost::asio::local::stream_protocol::socket& socket, ErrorCode code,
-               const std::string& message, uint64_t request_id = 0,
-               std::optional<ErrorResponse::RetryInfo> retry = std::nullopt,
-               ConnectionFsm* fsm = nullptr);
+    send_final_error(boost::asio::local::stream_protocol::socket& socket, ErrorCode code,
+                     const std::string& message, uint64_t request_id = 0);
 
     [[nodiscard]] boost::asio::awaitable<Result<bool>>
     maybe_write_canceled_stream_response(boost::asio::local::stream_protocol::socket& socket,
