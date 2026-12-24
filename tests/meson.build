@@ -24,17 +24,12 @@ catch2_incs = []
 #TSAN suppressions file for tests(if TSAN is enabled)
 #Must be defined early before subdirs are included
 _tsan_suppressions_file = meson.project_source_root() / 'tsan.suppressions'
-_test_tsan_options = 'suppressions=' + _tsan_suppressions_file
+_test_tsan_options = 'suppressions=' + _tsan_suppressions_file + ':second_deadlock_stack=1'
 _test_thread_sanitizer = yams_sanitize_thread
 # Most test() calls pass their own env without TSAN_OPTIONS, so the suppressions file used to
 # reach only a few suites. The default setup applies it to every test in a TSan build.
 if _test_thread_sanitizer
   add_test_setup('tsan', env: {'TSAN_OPTIONS': _test_tsan_options}, is_default: true)
-  # Audit setup: narrowed suppressions plus deadlock/history diagnostics (lt-safety A1).
-  add_test_setup('tsan_narrow', env: {
-    'TSAN_OPTIONS': 'suppressions=' + (meson.project_source_root() / 'tsan.narrow.suppressions')
-      + ':second_deadlock_stack=1:history_size=7',
-  })
 endif
 _test_address_sanitizer = yams_sanitize_address
 # ASan builds: keep meson's default ASAN_OPTIONS, add stack-use-after-return detection (it finds

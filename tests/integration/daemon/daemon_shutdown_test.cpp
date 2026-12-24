@@ -15,6 +15,7 @@
 #include <boost/asio/post.hpp>
 #include <catch2/catch_session.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <yams/compat/thread_stop_compat.h>
 #include <yams/compat/unistd.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/components/IOCoordinator.h>
@@ -435,6 +436,72 @@ TEST_CASE("Daemon shutdown under load", "[daemon][shutdown][stress]") {
         }
 
         REQUIRE((successfulOps > 0));
+    }
+}
+
+// Meant for the TSan build: requests arrive from before the socket exists until after it is gone,
+// so startup and teardown run against live readers. The assertions only prove the load was real.
+TEST_CASE("Daemon start and stop under concurrent requests", "[daemon][shutdown][race]") {
+    SKIP_DAEMON_TEST_ON_WINDOWS();
+
+    constexpr int kCycles = 3;
+    for (int cycle = 0; cycle < kCycles; ++cycle) {
+        INFO("cycle " << cycle);
+        DaemonHarness harness;
+        std::atomic<bool> done{false};
+        std::atomic<int> statusOk{0};
+        std::atomic<int> searchOk{0};
+        std::atomic<int> addOk{0};
+
+        auto hammer = [&](std::atomic<int>& succeeded, auto request) {
+            return yams::compat::jthread([&, request] {
+                for (int i = 0; !done.load(); ++i) {
+                    auto client = createClient(harness.socketPath(), 500ms);
+                    if (yams::cli::run_sync(client.connect(), 1s).has_value() &&
+                        request(client, i)) {
+                        ++succeeded;
+                    }
+                    std::this_thread::sleep_for(5ms);
+                }
+            });
+        };
+
+        std::vector<yams::compat::jthread> load;
+        // Runs before the threads join, also when an assertion below throws.
+        struct StopLoad {
+            std::atomic<bool>& done;
+            ~StopLoad() { done = true; }
+        } stopLoad{done};
+        load.push_back(hammer(statusOk, [](DaemonClient& client, int i) {
+            return yams::cli::run_sync(client.status(i % 2 == 0), 5s).has_value();
+        }));
+        load.push_back(hammer(searchOk, [](DaemonClient& client, int) {
+            SearchRequest request;
+            request.query = "race";
+            return yams::cli::run_sync(client.search(request), 5s).has_value();
+        }));
+        load.push_back(hammer(addOk, [cycle](DaemonClient& client, int i) {
+            AddDocumentRequest request;
+            request.name = "race_" + std::to_string(cycle) + "_" + std::to_string(i) + ".txt";
+            request.content = "race content " + std::to_string(i);
+            return yams::cli::run_sync(client.streamingAddDocument(request), 5s).has_value();
+        }));
+
+        // The callback makes the harness use the real run loop, as the daemon binary does.
+        REQUIRE(harness.start(60s, [](YamsDaemon*) {}));
+
+        const auto deadline = std::chrono::steady_clock::now() + 60s;
+        while ((statusOk == 0 || searchOk == 0 || addOk == 0) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(10ms);
+        }
+        harness.stop();
+        done = true;
+        load.clear();
+
+        CHECK(statusOk > 0);
+        CHECK(searchOk > 0);
+        CHECK(addOk > 0);
     }
 }
 
