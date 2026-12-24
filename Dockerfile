@@ -69,7 +69,8 @@ ARG GIT_TAG=""
 ARG BUILD_TESTS=false
 ARG BUILD_BENCHMARKS=false
 ARG BUILD_DOCS=false
-ARG YAMS_CPPSTD=20
+# Empty: scripts/cppstd.sh chooses from the image's compiler.
+ARG YAMS_CPPSTD=
 ARG BUILD_JOBS=2
 
 COPY . .
@@ -101,7 +102,7 @@ RUN --mount=type=cache,target=/root/.conan2 \
   export YAMS_COMPILER=gcc; \
   export YAMS_CPPSTD=${YAMS_CPPSTD}; \
   export YAMS_EXTRA_MESON_FLAGS="-Drequire-sqlite-vec=false"; \
-  sed -i 's/\r$//' setup.sh && chmod +x setup.sh && \
+  sed -i 's/\r$//' setup.sh scripts/cppstd.sh && chmod +x setup.sh scripts/cppstd.sh && \
   for attempt in 1 2 3; do \
   echo "=== Build attempt $attempt ==="; \
   if [ "${BUILD_TESTS}" = "true" ]; then \

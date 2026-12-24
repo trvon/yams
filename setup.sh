@@ -32,7 +32,7 @@
 #   YAMS_ENABLE_MOBILE_BINDINGS - Build mobile C ABI shared library (true/false)
 #   YAMS_DISABLE_RE2         - Disable RE2 dependency and use std::regex fallback (true/false)
 #   YAMS_COMPILER            - Force compiler (clang or gcc)
-#   YAMS_CPPSTD              - C++ standard (17, 20, 23)
+#   YAMS_CPPSTD              - C++ standard (20, 23; default: scripts/cppstd.sh)
 #   YAMS_LIBCXX_HARDENING    - libc++ hardening mode (none, fast, extensive, debug)
 #   YAMS_INSTALL_PREFIX      - Installation prefix (default: /usr/local or Homebrew)
 #   YAMS_ONNX_GPU            - GPU provider for ONNX (auto|cuda|coreml|migraphx|none, default: auto)
@@ -201,52 +201,6 @@ if [[ "${ENABLE_COVERAGE}" == "true" ]] && [[ "${BUILD_TYPE}" != "Debug" ]]; the
 	exit 1
 fi
 
-# Select desired C++ standard.
-# Override with YAMS_CPPSTD=20/23.
-# macOS defaults to C++20 to stay aligned with the repo's supported Conan host
-# profiles and current CI dependency graph. Other platforms prefer C++23 when
-# the compiler supports constexpr containers.
-if [[ -z "${YAMS_CPPSTD:-}" ]]; then
-	if [[ "$(uname -s)" == "Darwin" ]]; then
-		CPPSTD_INPUT="20"
-		echo "macOS defaulting to C++20 for Conan/Meson compatibility"
-	else
-		# Test if compiler supports C++23 with constexpr containers
-		if echo '#include <vector>
-#if __cplusplus >= 202302L && defined(__cpp_lib_constexpr_vector) && __cpp_lib_constexpr_vector >= 201907L
-#define HAS_CPP23_CONTAINERS 1
-#else
-#define HAS_CPP23_CONTAINERS 0
-#endif
-#if !HAS_CPP23_CONTAINERS
-#error "No C++23 constexpr containers"
-#endif' | "${CXX:-c++}" -std=c++23 -fsyntax-only -x c++ - >/dev/null 2>&1; then
-			CPPSTD_INPUT="23"
-			echo "Auto-detected C++23 compiler support (constexpr containers available)"
-		else
-			CPPSTD_INPUT="20"
-			echo "C++23 not fully supported, using C++20"
-		fi
-	fi
-else
-	CPPSTD_INPUT="${YAMS_CPPSTD}"
-fi
-
-case "${CPPSTD_INPUT}" in
-17 | 20 | 23)
-	CPPSTD="${CPPSTD_INPUT}"
-	;;
-c++17 | c++20 | c++23)
-	CPPSTD="${CPPSTD_INPUT#c++}"
-	;;
-*)
-	echo "Unknown C++ standard: ${CPPSTD_INPUT}. Expected 17|20|23 or c++17|c++20|c++23." >&2
-	exit 1
-	;;
-esac
-# Value for Meson project option
-MESON_CPPSTD="c++${CPPSTD}"
-
 # libc++ hardening mode (only applies when using libc++)
 # Options: none, fast, extensive, debug
 # Override with YAMS_LIBCXX_HARDENING=fast|extensive|debug|none
@@ -319,6 +273,21 @@ COERCE_MAJOR() {
 }
 
 COMPILER_OVERRIDE=${YAMS_COMPILER:-}
+
+# Probe the compiler that will build, not whatever c++ happens to be.
+if [[ "${USE_PROFILE}" == "true" && "${CONAN_HOST_PROFILE}" == *apple-clang* && -x /usr/bin/clang++ ]]; then
+	CPPSTD_COMPILER="/usr/bin/clang++"
+elif [[ "${USE_PROFILE}" == "true" && -n "${CXX:-}" ]]; then
+	CPPSTD_COMPILER="${CXX}"
+elif [[ "${COMPILER_OVERRIDE:-clang}" == clang ]] && command -v clang++ >/dev/null 2>&1; then
+	CPPSTD_COMPILER="clang++"
+else
+	CPPSTD_COMPILER="g++"
+fi
+CPPSTD="$(./scripts/cppstd.sh "${CPPSTD_COMPILER}")"
+export YAMS_CPPSTD="${CPPSTD}" # read by conan/profiles
+MESON_CPPSTD="c++${CPPSTD}"
+echo "C++ standard: ${CPPSTD} (${CPPSTD_COMPILER})"
 
 # When using explicit profile, skip auto-detection of compiler settings
 if [[ "${USE_PROFILE}" == "true" ]]; then

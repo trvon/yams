@@ -12,7 +12,7 @@ compiler=msvc
 # Override locally or in CI with YAMS_CONAN_COMPILER_VERSION / YAMS_MSBUILD_VS_VERSION.
 compiler.version={{ compiler_version }}
 compiler.runtime=dynamic
-compiler.cppstd=20
+compiler.cppstd={{ os.getenv("YAMS_CPPSTD", "20") }}
 build_type=Release
 
 [options]
