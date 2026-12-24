@@ -1490,10 +1490,8 @@ if catch2_dep.found()
     # "clears startedFlag when an abandoned frame is destroyed", "stops cleanly with
     # WorkCoordinator::stop") and daemon_metrics_status_test.cpp ("stopPolling returns after the
     # WorkCoordinator cancelled the loop").
-    # red until ServiceManager resets writeCoordinator_ after the worker join (lt-safety A2.3).
-    # TSan-sensitive: its full shutdown intermittently trips the PostIngestQueue lifecycle-mutex
-    # race (B5 class, lt-safety A2.2/A2.4), an unrelated diagnostic for this case.
-    ['lt_red_write_coordinator_lifetime', 'providerNonnullBeforeWorkerRelease', true],
+    # lt_red_write_coordinator_lifetime went green when shutdown began to destroy the coordinator
+    # after the worker join; it is registered below.
   ]
   foreach _case : _lt_red_cases
     _case_suite = (_case[2] and _test_thread_sanitizer) ? _lt_red_tsan_sensitive_suite : _lt_red_suite
@@ -1512,6 +1510,13 @@ if catch2_dep.found()
       is_parallel: false,
     )
   endforeach
+  test('write_coordinator_lifetime', catch2_lt_safety_red_exe,
+    args: ['write coordinator outlives the worker pool'],
+    suite: ['catch2', 'unit', 'daemon'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 180,
+    is_parallel: false,
+  )
   # lt_red_abandoned_worker_uaf remains as a hidden manual/unvalidated historical reproducer.
   # It has no Meson registration and must not run in this ordinary harness lane.
 

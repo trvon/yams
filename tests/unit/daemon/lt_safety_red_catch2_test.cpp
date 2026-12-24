@@ -170,19 +170,10 @@ TEST_CASE("lt_red_abandoned_worker_uaf",
     SUCCEED("functional path complete; the sanitizer report is the failure");
 }
 
-// B1 — Phase 3.9.5 (ServiceManager.cpp:1188-1190) resets writeCoordinator_ while the
-// WorkCoordinator is still running (stop/join are Phase 4/5, :1216-1248) and before RepairService
-// stops (Phase 6.0.5, :1360-1363). AppContext::writeCoordinatorProvider (:3923) and
-// RepairService.cpp:1595,1710,1945,2065,2473,2523 read the raw pointer from other threads. A
-// coroutine still running on the worker pool must never observe the provider going null.
-// Fix: lt-safety A2.3.
-// This case drives a full ServiceManager::shutdown() with live PostIngestQueue pollers. Under
-// TSan it intermittently (2 of 24 runs) reports "unlock of an unlocked mutex" in
-// PostIngestQueue::notifyLifecycle() called from a poller's notifyLifecycleFn after the queue is
-// gone (B5 class, lt-safety A2.2/A2.4), which the strict wrapper rightly rejects. Until that fix
-// lands, a TSan build registers this case outside the lt-red and unit suites (tests/meson.build).
-TEST_CASE_METHOD(SmFixture, "lt_red_write_coordinator_lifetime",
-                 "[lt-red][service_manager][shutdown][write_coordinator]") {
+// Requests on the worker pool fetch the write coordinator while shutdown runs. It used to be freed
+// before the workers stopped, so a store that was still running could use freed memory.
+TEST_CASE_METHOD(SmFixture, "write coordinator outlives the worker pool",
+                 "[service_manager][shutdown][write_coordinator]") {
     auto sm = std::make_shared<ServiceManager>(config_, state_, lifecycleFsm_);
     REQUIRE(sm->initialize());
     auto gate = std::make_shared<ReleaseGate>();
@@ -221,7 +212,6 @@ TEST_CASE_METHOD(SmFixture, "lt_red_write_coordinator_lifetime",
         FAIL("setup failure: shutdown did not publish AppContext cancellation");
     }
 
-    // Phase 3.9.5 currently resets writeCoordinator_ before Phase 4 publishes cancellation.
     // The blocked worker proves the worker pool is still live at this observation point.
     const bool providerNonnullBeforeWorkerRelease = ctx.writeCoordinatorProvider() != nullptr;
     gate->release();
