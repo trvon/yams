@@ -391,6 +391,14 @@ if get_option('build-fuzzers') and not wasi_enabled
   message('Fuzzing engine: ' + yams_fuzz_engine)
 endif
 
+# Compile-time safety checks that must stay at zero findings. scripts/check_compile_safety.py
+# covers the ones that still have a baseline.
+if cpp.get_id() == 'clang'
+  add_project_arguments(cpp.get_supported_arguments(
+    '-Werror=dangling', '-Werror=return-stack-address', '-Wthread-safety', '-Werror=thread-safety',
+  ), language: 'cpp')
+endif
+
 if host_machine.system() == 'darwin' and cpp.get_id() == 'clang'
   # Apple clang + external fmt/spdlog can fail when fmt enables
   # consteval format-string checking inside spdlog headers.

@@ -1,0 +1,503 @@
+{
+  "compiler": "Apple clang 21",
+  "files": {
+    "include/yams/app/services/simd_newline_scanner.hpp": {
+      "-Wunsafe-buffer-usage": 6,
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "include/yams/app/services/verified_blob_cache.hpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "include/yams/chunking/streaming_chunker.h": {
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "include/yams/cli/output_controls.h": {
+      "-Wunsafe-buffer-usage": 4
+    },
+    "include/yams/cli/ui_helpers.hpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "include/yams/common/crc32.h": {
+      "-Wunsafe-buffer-usage": 5,
+      "-Wunsafe-buffer-usage-in-libc-call": 3
+    },
+    "include/yams/common/fs_utils.h": {
+      "-Wunsafe-buffer-usage": 3,
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "include/yams/common/pattern_utils.h": {
+      "-Wunsafe-buffer-usage": 13,
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "include/yams/common/string_utils.h": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "include/yams/common/utf8_utils.h": {
+      "-Wunsafe-buffer-usage": 4
+    },
+    "include/yams/compression/compression_stats.h": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "include/yams/config/detail/config_parse_utils.h": {
+      "-Wunsafe-buffer-usage": 2,
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "include/yams/core/assert.hpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 4
+    },
+    "include/yams/core/magic_numbers.hpp": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "include/yams/core/thread_name.h": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "include/yams/daemon/ipc/message_framing.h": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "include/yams/daemon/resource/gpu_info.h": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "include/yams/extraction/format_handlers/text_basic_handler.hpp": {
+      "-Wunsafe-buffer-usage": 4
+    },
+    "include/yams/memory_sync/content_blob_sync.h": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "include/yams/memory_sync/key_policy.h": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "include/yams/memory_sync/memory_sync_config.h": {
+      "-Wunsafe-buffer-usage": 10
+    },
+    "include/yams/memory_sync/memory_sync_service.h": {
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "include/yams/metadata/metadata_repository.h": {
+      "-Wunsafe-buffer-usage-in-libc-call": 2
+    },
+    "include/yams/metadata/metadata_sync_adapter.h": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "include/yams/metadata/topology_sync_adapter.h": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "include/yams/search/query_qualifiers.hpp": {
+      "-Wunsafe-buffer-usage": 13
+    },
+    "include/yams/storage/sqlite_retry.h": {
+      "-Wunsafe-buffer-usage-in-libc-call": 2
+    },
+    "include/yams/vector/vector_sync_adapter.h": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/api/content_metadata.cpp": {
+      "-Wunsafe-buffer-usage": 1,
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/api/content_store_builder.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/api/content_store_impl.cpp": {
+      "-Wunsafe-buffer-usage": 1,
+      "-Wunsafe-buffer-usage-in-container": 4
+    },
+    "src/app/services/document_service.cpp": {
+      "-Wunsafe-buffer-usage": 5,
+      "-Wunsafe-buffer-usage-in-container": 4,
+      "-Wunsafe-buffer-usage-in-libc-call": 4
+    },
+    "src/app/services/graph_context_service.cpp": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "src/app/services/grep_regex.cpp": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "src/app/services/grep_service.cpp": {
+      "-Wunsafe-buffer-usage": 11,
+      "-Wunsafe-buffer-usage-in-libc-call": 3
+    },
+    "src/app/services/literal_extractor.cpp": {
+      "-Wunsafe-buffer-usage": 4
+    },
+    "src/app/services/prune_planner.cpp": {
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "src/app/services/simd_memmem.cpp": {
+      "-Wunsafe-buffer-usage": 36,
+      "-Wunsafe-buffer-usage-in-libc-call": 6
+    },
+    "src/app/services/utils.cpp": {
+      "-Wunsafe-buffer-usage": 3,
+      "-Wunsafe-buffer-usage-in-libc-call": 2
+    },
+    "src/chunking/gear_cutter.cpp": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "src/cli/commands/config_command.cpp": {
+      "-Wunsafe-buffer-usage": 1,
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/cli/commands/daemon_command.cpp": {
+      "-Wunsafe-buffer-usage": 2,
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/cli/commands/daemon_status_render.cpp": {
+      "-Wunsafe-buffer-usage": 4
+    },
+    "src/cli/commands/doctor/checks/plugin_check.cpp": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "src/cli/commands/doctor/checks/storage_blob_check.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/cli/commands/doctor_command.cpp": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "src/cli/commands/get_command.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/cli/commands/grep_command.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/cli/commands/list_command.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/cli/commands/p2p_command.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/cli/commands/pipeline_stage_render.cpp": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "src/cli/commands/plugin_command.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/cli/commands/search_command.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/cli/commands/status_command_render.cpp": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "src/cli/p2p_pair_ux.cpp": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "src/cli/repo_files.cpp": {
+      "-Wunsafe-buffer-usage": 3
+    },
+    "src/cli/vector_db_util.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/cli/yams_cli.cpp": {
+      "-Wunsafe-buffer-usage": 45
+    },
+    "src/compression/compression_header.cpp": {
+      "-Wunsafe-buffer-usage": 11,
+      "-Wunsafe-buffer-usage-in-container": 1,
+      "-Wunsafe-buffer-usage-in-libc-call": 12
+    },
+    "src/compression/framed_payload.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 2
+    },
+    "src/config/config_helpers.cpp": {
+      "-Wunsafe-buffer-usage": 3
+    },
+    "src/config/config_migration.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/crypto/encoding.cpp": {
+      "-Wunsafe-buffer-usage": 5,
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "src/crypto/kdf.cpp": {
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "src/crypto/pq_noise.cpp": {
+      "-Wunsafe-buffer-usage": 31,
+      "-Wunsafe-buffer-usage-in-container": 2,
+      "-Wunsafe-buffer-usage-in-libc-call": 25
+    },
+    "src/crypto/primitives.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/crypto/sha256_hasher.cpp": {
+      "-Wunsafe-buffer-usage-in-container": 3
+    },
+    "src/daemon/client/asio_connection_pool.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/daemon/client/cli_daemon_helpers.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 5
+    },
+    "src/daemon/client/daemon_client.cpp": {
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "src/daemon/client/daemon_client_streaming_ops.cpp": {
+      "-Wunsafe-buffer-usage": 1,
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/daemon/client/daemon_start_plan.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/daemon/client/global_io_context.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 8
+    },
+    "src/daemon/client/process_discovery.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/daemon/client/sandbox_probe.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/daemon/components/ConfigResolver.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/daemon/components/EmbeddingLifecycleManager.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/daemon/components/EmbeddingService.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 2
+    },
+    "src/daemon/components/HostPressure.cpp": {
+      "-Wunsafe-buffer-usage": 1,
+      "-Wunsafe-buffer-usage-in-libc-call": 2
+    },
+    "src/daemon/components/LifecycleComponent.cpp": {
+      "-Wunsafe-buffer-usage": 3
+    },
+    "src/daemon/components/PluginManager.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 8
+    },
+    "src/daemon/components/RequestDispatcher.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/daemon/components/SessionWatcher.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/daemon/components/TuningManager.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/daemon/components/VectorSystemManager.cpp": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "src/daemon/components/db_integrity_stamp.cpp": {
+      "-Wunsafe-buffer-usage": 2,
+      "-Wunsafe-buffer-usage-in-libc-call": 2
+    },
+    "src/daemon/components/db_salvage.cpp": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "src/daemon/components/dispatch_utils.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 6
+    },
+    "src/daemon/components/dispatcher/request_dispatcher_prune.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 2
+    },
+    "src/daemon/components/gliner_query_extractor.cpp": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "src/daemon/components/service_manager/memory_sync.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/daemon/components/service_manager/p2p_integration.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/daemon/daemon.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 3
+    },
+    "src/daemon/daemon_main.cpp": {
+      "-Wunsafe-buffer-usage": 5,
+      "-Wunsafe-buffer-usage-in-libc-call": 2
+    },
+    "src/daemon/ipc/ipc_protocol.cpp": {
+      "-Wunsafe-buffer-usage": 3
+    },
+    "src/daemon/ipc/message_framing.cpp": {
+      "-Wunsafe-buffer-usage": 7,
+      "-Wunsafe-buffer-usage-in-libc-call": 6
+    },
+    "src/daemon/ipc/proto_serializer.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/daemon/ipc/request_handler.cpp": {
+      "-Wunsafe-buffer-usage": 1,
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/daemon/ipc/retrieval_session.cpp": {
+      "-Wunsafe-buffer-usage": 1,
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/daemon/p2p/p2p_delta.cpp": {
+      "-Wunsafe-buffer-usage": 1,
+      "-Wunsafe-buffer-usage-in-container": 2
+    },
+    "src/daemon/p2p/p2p_json.h": {
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "src/daemon/p2p/p2p_manager.cpp": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "src/daemon/p2p/p2p_transport.cpp": {
+      "-Wunsafe-buffer-usage-in-container": 2,
+      "-Wunsafe-buffer-usage-in-libc-call": 2
+    },
+    "src/daemon/p2p/p2p_wire_codec.h": {
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "src/daemon/resource/abi_model_provider_adapter.cpp": {
+      "-Wunsafe-buffer-usage": 6
+    },
+    "src/daemon/resource/external_entity_provider_adapter.cpp": {
+      "-Wunsafe-buffer-usage": 3
+    },
+    "src/daemon/resource/external_plugin_host.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 3
+    },
+    "src/daemon/resource/plugin_content_extractor_adapter.cpp": {
+      "-Wunsafe-buffer-usage": 7
+    },
+    "src/daemon/resource/plugin_host_services_shim.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/detection/file_type_detector.cpp": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "src/downloader/download_integrity_verifier.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/downloader/download_manager.cpp": {
+      "-Wunsafe-buffer-usage-in-container": 2
+    },
+    "src/downloader/http_adapter_curl.cpp": {
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "src/extraction/format_handlers/format_handler.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/extraction/jsonrpc_client.cpp": {
+      "-Wunsafe-buffer-usage-in-container": 2
+    },
+    "src/extraction/plain_text_extractor.cpp": {
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "src/extraction/plugin_process.cpp": {
+      "-Wunsafe-buffer-usage": 8,
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "src/manifest/manifest_manager.cpp": {
+      "-Wunsafe-buffer-usage": 2,
+      "-Wunsafe-buffer-usage-in-libc-call": 3
+    },
+    "src/memory_sync/memory_sync.cpp": {
+      "-Wunsafe-buffer-usage-in-container": 2,
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/memory_sync/pairing_uri.cpp": {
+      "-Wunsafe-buffer-usage": 4
+    },
+    "src/memory_sync/sweep_file.h": {
+      "-Wunsafe-buffer-usage-in-libc-call": 4
+    },
+    "src/memory_sync/sweep_store.h": {
+      "-Wunsafe-buffer-usage-in-container": 2
+    },
+    "src/metadata/connection_pool.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/metadata/database.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 2
+    },
+    "src/metadata/metadata_repository.cpp": {
+      "-Wunsafe-buffer-usage-in-unique-ptr-array-access": 3
+    },
+    "src/metadata/repository/document_paths.cpp": {
+      "-Wunsafe-buffer-usage": 1,
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "src/metadata/repository/document_status_ops.cpp": {
+      "-Wunsafe-buffer-usage": 1,
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "src/metadata/repository/path_tree_ops.cpp": {
+      "-Wunsafe-buffer-usage-in-container": 3,
+      "-Wunsafe-buffer-usage-in-libc-call": 3
+    },
+    "src/metadata/repository/search_ops.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/metadata/tree_builder.cpp": {
+      "-Wunsafe-buffer-usage": 6,
+      "-Wunsafe-buffer-usage-in-container": 3,
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/search/simeon_lexical_backend.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/search/topological_quality.cpp": {
+      "-Wunsafe-buffer-usage": 4
+    },
+    "src/storage/compressed_storage_engine.cpp": {
+      "-Wunsafe-buffer-usage": 66,
+      "-Wunsafe-buffer-usage-in-container": 7,
+      "-Wunsafe-buffer-usage-in-libc-call": 4
+    },
+    "src/storage/s3_signer.cpp": {
+      "-Wunsafe-buffer-usage-in-container": 2
+    },
+    "src/storage/storage_backend_factory.cpp": {
+      "-Wunsafe-buffer-usage-in-container": 2
+    },
+    "src/storage/storage_engine.cpp": {
+      "-Wunsafe-buffer-usage": 3,
+      "-Wunsafe-buffer-usage-in-container": 3
+    },
+    "src/storage/url_backend.cpp": {
+      "-Wunsafe-buffer-usage": 1,
+      "-Wunsafe-buffer-usage-in-container": 1,
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/topology/protected_relation_cover.cpp": {
+      "-Wunsafe-buffer-usage": 3
+    },
+    "src/topology/topology_codec.cpp": {
+      "-Wunsafe-buffer-usage": 2,
+      "-Wunsafe-buffer-usage-in-libc-call": 4
+    },
+    "src/topology/topology_input_extractor.cpp": {
+      "-Wunsafe-buffer-usage": 1
+    },
+    "src/topology/topology_route_fit.cpp": {
+      "-Wunsafe-buffer-usage": 23
+    },
+    "src/topology/topology_sgc.cpp": {
+      "-Wunsafe-buffer-usage": 8
+    },
+    "src/vector/binary_quantization.cpp": {
+      "-Wunsafe-buffer-usage": 2
+    },
+    "src/vector/embedding_service.cpp": {
+      "-Wunsafe-buffer-usage-in-container": 1
+    },
+    "src/vector/simeon_pq_persistence.h": {
+      "-Wunsafe-buffer-usage": 3,
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/vector/simeon_pq_store_codec.h": {
+      "-Wunsafe-buffer-usage": 4,
+      "-Wunsafe-buffer-usage-in-libc-call": 2
+    },
+    "src/vector/sqlite_vec_ann_index.cpp": {
+      "-Wunsafe-buffer-usage": 7,
+      "-Wunsafe-buffer-usage-in-container": 1,
+      "-Wunsafe-buffer-usage-in-libc-call": 4
+    },
+    "src/vector/sqlite_vec_backend_internal.h": {
+      "-Wunsafe-buffer-usage": 4,
+      "-Wunsafe-buffer-usage-in-container": 3,
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/vector/sqlite_vec_document_store.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    },
+    "src/vector/sqlite_vec_entity_store.cpp": {
+      "-Wunsafe-buffer-usage-in-libc-call": 1
+    }
+  }
+}

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <yams/core/cpp23_features.hpp>
+#include <yams/core/thread_annotations.h>
 
 #include <array>
 #include <atomic>
@@ -631,7 +632,8 @@ public:
     std::atomic<bool> sessionWatcherWaiting_{false}; // asleep between passes
     // The watcher's wait timer, so shutdown can cancel a wait in progress.
     std::mutex sessionWatcherTimerMutex_;
-    std::shared_ptr<boost::asio::steady_timer> sessionWatcherTimer_;
+    std::shared_ptr<boost::asio::steady_timer>
+        sessionWatcherTimer_ YAMS_GUARDED_BY(sessionWatcherTimerMutex_);
     void configureSessionWatcher(bool forDaemonLoop);
 
     // Grep trigram indexer: a background sweep that indexes documents' bytes (see
@@ -640,7 +642,8 @@ public:
     std::future<void> grepTrigramFuture_;
     std::atomic<bool> grepTrigramStopRequested_{false};
     std::mutex grepTrigramTimerMutex_;
-    std::shared_ptr<boost::asio::steady_timer> grepTrigramTimer_;
+    std::shared_ptr<boost::asio::steady_timer>
+        grepTrigramTimer_ YAMS_GUARDED_BY(grepTrigramTimerMutex_);
     void startGrepTrigramIndexerOn(const boost::asio::any_io_executor& executor);
     void stopGrepTrigramIndexerForShutdown();
     void stopMemorySyncForShutdown();
@@ -1041,7 +1044,7 @@ private:
     std::optional<boost::asio::strand<boost::asio::any_io_executor>> pluginStrand_;
     std::optional<boost::asio::strand<boost::asio::any_io_executor>> modelStrand_;
     mutable std::mutex resolvedDataDirMutex_;
-    std::filesystem::path resolvedDataDir_;
+    std::filesystem::path resolvedDataDir_ YAMS_GUARDED_BY(resolvedDataDirMutex_);
     yams::features::AtomicSharedPtr<PostIngestQueue> postIngest_;
     yams::features::AtomicSharedPtr<EmbeddingService> embeddingService_;
     // Owned by startup and shutdown. Other threads read publishedWriteCoordinator_.
@@ -1051,11 +1054,13 @@ private:
     RepairServiceHost repairServiceHost_;
     TopologyManager topologyManager_;
     mutable std::mutex contentExtractorsMutex_;
-    std::vector<std::shared_ptr<yams::extraction::IContentExtractor>> contentExtractors_;
+    std::vector<std::shared_ptr<yams::extraction::IContentExtractor>>
+        contentExtractors_ YAMS_GUARDED_BY(contentExtractorsMutex_);
     mutable std::mutex tuningConfigMutex_;
-    TuningConfig tuningConfig_{};
+    TuningConfig tuningConfig_ YAMS_GUARDED_BY(tuningConfigMutex_){};
     mutable std::mutex runtimeTuningStatusMutex_;
-    std::map<std::string, std::string> runtimeTuningStatus_;
+    std::map<std::string, std::string>
+        runtimeTuningStatus_ YAMS_GUARDED_BY(runtimeTuningStatusMutex_);
     // Independent advisory scalar; it does not publish or synchronize other tuning fields.
     std::atomic<uint32_t> ingestStoreBatchSize_{64};
 
@@ -1099,9 +1104,11 @@ private:
     std::shared_ptr<std::atomic<bool>> p2pCancelSignal_{std::make_shared<std::atomic<bool>>(false)};
     mutable std::mutex memorySyncDeleteOutboxMutex_;
     mutable std::mutex memorySyncDeleteOutboxObserverMutex_;
-    std::function<void(std::string_view)> memorySyncDeleteOutboxObserver_;
+    std::function<void(std::string_view)>
+        memorySyncDeleteOutboxObserver_ YAMS_GUARDED_BY(memorySyncDeleteOutboxObserverMutex_);
     mutable std::mutex memorySyncStageObserverMutex_;
-    std::function<void(std::string_view)> memorySyncStageObserver_;
+    std::function<void(std::string_view)>
+        memorySyncStageObserver_ YAMS_GUARDED_BY(memorySyncStageObserverMutex_);
     // Direct sessions may finish concurrently. Serialize the daemon adapter pipeline and its
     // vector rebuild state; backfill has a separate lock so focused maintenance calls are safe.
     mutable std::mutex memorySyncApplyMutex_;
@@ -1116,8 +1123,10 @@ private:
     // sweep. Lost on restart, when the sweep starts over anyway.
     static constexpr std::size_t kMemorySyncCommittedVectorDocumentsCap = 4096;
     mutable std::mutex memorySyncCommittedVectorsMutex_;
-    std::deque<std::string> memorySyncCommittedVectorDocuments_;
-    std::unordered_set<std::string> memorySyncCommittedVectorDocumentSet_;
+    std::deque<std::string>
+        memorySyncCommittedVectorDocuments_ YAMS_GUARDED_BY(memorySyncCommittedVectorsMutex_);
+    std::unordered_set<std::string>
+        memorySyncCommittedVectorDocumentSet_ YAMS_GUARDED_BY(memorySyncCommittedVectorsMutex_);
     std::optional<std::string> takeMemorySyncCommittedVectorDocument();
     struct MemorySyncBackfillState {
         // CommittedVectors publishes the vectors embedding jobs just committed; Vectors and

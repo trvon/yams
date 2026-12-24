@@ -268,6 +268,12 @@ test('cppstd_unit',
   suite: ['unit', 'ci'],
   timeout: 30,
 )
+test('compile_safety_unit',
+  python_exe,
+  args: files('scripts/test_check_compile_safety.py'),
+  suite: ['unit', 'policy'],
+  timeout: 30,
+)
 test('portability_policy_unit',
   python_exe,
   args: [portability_policy_tests],

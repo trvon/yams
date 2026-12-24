@@ -11,6 +11,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 
+#include <yams/core/thread_annotations.h>
 #include <yams/core/types.h>
 #include <yams/daemon/client/asio_connection.h>
 #include <yams/daemon/client/transport_options.h>
@@ -69,7 +70,8 @@ private:
     void widen_timeouts(const TransportOptions& opts);
     TransportOptions options();
 
-    TransportOptions opts_; // guarded by mutex_: a shared pool's timeouts change while in use
+    // A shared pool's timeouts change while in use.
+    TransportOptions opts_ YAMS_GUARDED_BY(mutex_);
     bool shared_{true};
     std::atomic<bool> shutdown_{false};
     std::atomic<int64_t> last_cleanup_ns_{0};

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <yams/core/thread_annotations.h>
 #include <yams/daemon/components/LifetimeCounters.h>
 #include <yams/daemon/components/polling_completion.h>
 
@@ -672,7 +673,7 @@ private:
     // request-time collection, hence the mutex.
     std::uint64_t cachedPssKb() const;
     mutable std::mutex pssMutex_;
-    mutable PssSampleState pssState_;
+    mutable PssSampleState pssState_ YAMS_GUARDED_BY(pssMutex_);
 };
 
 std::uint64_t computePhysicalWalkTtl(std::uint64_t lastDurationMs) noexcept;

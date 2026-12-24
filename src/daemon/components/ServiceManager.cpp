@@ -914,7 +914,7 @@ ServiceManager::initializeImpl(const std::function<void()>& beforePoolConfigure)
     // Cross-validate embedding backend + preferred model at startup.
     // Emits spdlog warnings for mismatches (e.g. ONNX model under simeon).
     auto resolvedEmbeddingConfig = std::make_shared<const ResolvedEmbeddingConfig>(
-        ConfigResolver::resolveEmbeddingConfig(config_, resolvedDataDir_));
+        ConfigResolver::resolveEmbeddingConfig(config_, getResolvedDataDir()));
     spdlog::info("Embedding policy resolved: identity={} config={} preload={} batch={} source={}",
                  resolvedEmbeddingConfig->policyIdentity,
                  resolvedEmbeddingConfig->effectiveConfigPath.empty()
@@ -929,7 +929,7 @@ ServiceManager::initializeImpl(const std::function<void()>& beforePoolConfigure)
 
     // Wire immutable embedding identity and adaptive tuner state before publishing the snapshot.
     searchEngineManager_.setEmbeddingBackend(resolvedEmbeddingConfig->backend);
-    searchEngineManager_.setTunerStatePath(resolvedDataDir_ / "tuner_state.json");
+    searchEngineManager_.setTunerStatePath(getResolvedDataDir() / "tuner_state.json");
     embeddingConfig_.store(std::move(resolvedEmbeddingConfig), std::memory_order_release);
 
     // File type detector init skipped to reduce compile-time deps; non-fatal fallback remains.
@@ -3776,7 +3776,7 @@ std::shared_ptr<const simeon::StaticEmbedding> ServiceManager::loadStaticEmbeddi
         if (policy.staticTable) {
             configured = std::filesystem::path(*policy.staticTable);
         }
-        if (auto path = yams::config::findStaticEmbeddingTable(configured, resolvedDataDir_)) {
+        if (auto path = yams::config::findStaticEmbeddingTable(configured, getResolvedDataDir())) {
             staticEmbeddingTable_ = vector::loadSharedStaticEmbeddingTable(*path);
         }
     });
@@ -4450,8 +4450,12 @@ void ServiceManager::enqueuePostIngestBatch(const std::vector<std::string>& hash
 Result<ServiceManager::TopologyRebuildStats>
 ServiceManager::rebuildTopologyArtifacts(const std::string& reason, bool dryRun,
                                          const std::vector<std::string>& documentHashes) {
-    return topologyManager_.rebuildArtifacts(reason, dryRun, documentHashes,
-                                             tuningConfig_.topologyAlgorithm);
+    std::string algorithm;
+    {
+        std::lock_guard lock(tuningConfigMutex_);
+        algorithm = tuningConfig_.topologyAlgorithm;
+    }
+    return topologyManager_.rebuildArtifacts(reason, dryRun, documentHashes, algorithm);
 }
 
 Result<std::size_t>
@@ -4693,7 +4697,7 @@ void ServiceManager::startRepairService(std::function<size_t()> activeConnFn) {
     }
     RepairServiceHost::Config rcfg;
     rcfg.enable = true;
-    rcfg.dataDir = resolvedDataDir_;
+    rcfg.dataDir = getResolvedDataDir();
     rcfg.maxBatch = static_cast<std::uint32_t>(config_.autoRepairBatchSize);
     rcfg.autoRebuildOnDimMismatch = config_.autoRebuildOnDimMismatch;
     rcfg.maxPendingRepairs = config_.maxPendingRepairs;
