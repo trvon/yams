@@ -1,82 +1,46 @@
-# ThreadSanitizer suppressions for YAMS
+# ThreadSanitizer suppressions, applied to every test in a TSan build.
+#
+# race: matches every frame of both stacks, argument types included. Use it only for a function
+# that never calls back into YAMS. "race:...conditionally_enabled_mutex" matched the arguments of
+# scheduler::do_run_one(), which is below every worker thread, and hid the races of all code there.
+# race_top: matches only the innermost frame. Use it for everything else.
+# Add an entry only for a documented cause outside this repository.
 
-# Boost.Asio experimental channel - known library limitation
-# The channel_service uses null_mutex even when channel_traits<std::mutex> is specified
-# This appears to be a boost library issue in versions < 1.85
-race:boost::asio::experimental::detail::channel_service
-race:channel_service.hpp
+# Boost.Asio experimental channel uses null_mutex even with channel_traits<std::mutex> (< 1.85).
+race_top:boost::asio::experimental::detail::channel_service
+race_top:channel_service.hpp
 
-# Boost.Asio thread_info_base - thread-local storage cleanup race
-# This is an internal boost::asio issue during thread destruction
+# Boost.Asio thread_info_base thread-local cleanup on thread exit.
 race:boost::asio::detail::thread_info_base::deallocate
 
-# Boost.Asio executor - internal race during coroutine dispatch
-# This appears to be a timing issue in boost::asio's any_executor
-race:boost::asio::execution::detail::any_executor_base::execute
-race:any_executor.hpp
+# kqueue reactor (macOS only; harmless on Linux).
+race_top:boost::asio::detail::conditionally_enabled_mutex
+race_top:boost::asio::detail::conditionally_enabled_mutex::scoped_lock
+race_top:conditionally_enabled_mutex.hpp
+race_top:kqueue_reactor.ipp
+race_top:kqueue_reactor.hpp
+race_top:boost::asio::detail::kqueue_reactor::descriptor_state
+race_top:boost::asio::detail::kqueue_reactor::allocate_descriptor_state
+race_top:boost::asio::detail::kqueue_reactor::register_descriptor
+race_top:boost::asio::detail::kqueue_reactor::run
+race_top:object_pool.hpp
 
-# Boost.Asio kqueue reactor descriptor mutex - upstream TSAN false positive when
-# conditionally_enabled_mutex is reinitialized out of line with the reactor run
-# loop (tracked upstream for Boost.Asio kqueue).
-race:boost::asio::detail::conditionally_enabled_mutex
-race:boost::asio::detail::conditionally_enabled_mutex::scoped_lock
-race:conditionally_enabled_mutex.hpp
-race:kqueue_reactor.ipp
-race:kqueue_reactor.hpp
-race:boost::asio::detail::kqueue_reactor::descriptor_state
-race:boost::asio::detail::kqueue_reactor::allocate_descriptor_state
-race:boost::asio::detail::kqueue_reactor::register_descriptor
-race:boost::asio::detail::kqueue_reactor::run
-race:object_pool.hpp
+# reactive socket service descriptor registration (upstream).
+race_top:boost::asio::detail::reactive_socket_service_base::construct
+race_top:boost::asio::detail::reactive_socket_service_base::do_assign
+race_top:reactive_socket_service_base.ipp
+race_top:reactive_socket_accept_op.hpp
 
-# Boost.Asio reactive socket service - race in socket descriptor registration
-# when sockets are constructed/moved across threads. The reactor's internal
-# fd_set_ tracking has a data race in reactive_socket_service_base::construct().
-# This is a known boost::asio internal issue.
-race:boost::asio::detail::reactive_socket_service_base::construct
-race:boost::asio::detail::reactive_socket_service_base::do_assign
-race:reactive_socket_service_base.ipp
-race:reactive_socket_accept_op.hpp
-
-# Boost.Asio strand destructor - mutex use-after-free during complex shutdown
-# When ServiceManager is destroyed, pending async operations may still hold
-# references to the strand's executor. This is a destruction order issue
-# in complex coroutine-based shutdown sequences.
-mutex:boost::asio::strand
-mutex:boost::asio::detail::posix_mutex
-mutex:boost::asio::detail::strand_executor_service
-
-race:TuningManager
-race:unique_ptr*TuningManager
-
-# tinyfsm uses CRTP static state per Fsm class, so concurrent construction
-# of multiple YamsDaemon instances in the same process (test-only scenario)
-# races on the static snapshot/entry storage. Production has one daemon
-# per process; the race cannot occur there.
-race:yams::daemon::detail::LifecycleMachine
-race:yams::daemon::detail::PluginHostMachine
-race:yams::daemon::detail::EmbeddingProviderMachine
-race:yams::daemon::detail::SearchEngineMachine
-race:yams::daemon::LifecycleSnapshot
-race:yams::daemon::ProviderSnapshot
-race:yams::daemon::PluginHostSnapshot
-race:yams::daemon::SearchEngineSnapshot
-race:yams::daemon::ServiceManagerSnapshot
-
-# gcc TSan does not model a standalone std::atomic_thread_fence. asio's executor refcount
-# drops with fetch_sub(release) and then fences acquire before the last delete, so gcc reports
-# the delete as racing the other thread's decrement. clang does not report it.
+# gcc TSan does not model std::atomic_thread_fence in asio's refcount drop.
 race:boost::asio::detail::ref_count_down
 
-# SQLite reads and writes the WAL-index header in the -shm mapping without locks: double copy,
-# memory barrier, checksum, retry. SQLite marks both functions SQLITE_NO_TSAN, which is defined
-# for clang only, so gcc reports races between separate connections on the same database.
+# SQLite WAL-index header (SQLITE_NO_TSAN is clang-only).
 race:walIndexTryHdr
 race:walIndexWriteHdr
 
-# OpenSSL 3.x internal hashtable (crypto/hashtable/hashtable.c, used by the provider name
-# map that EVP fetches consult). Readers are lock-free under RCU, so TSAN sees ossl_ht_get's
-# memcmp racing ossl_ht_insert's memcpy. libcrypto is not TSAN-instrumented; first seen with
-# OpenSSL 3.6.5 from concurrent SHA256Hasher construction in storage_engine tests.
+# OpenSSL 3.x reads its provider name map without locks under RCU (crypto/hashtable/hashtable.c);
+# libcrypto is not instrumented. First seen with 3.6.5 from concurrent SHA256Hasher construction.
 race:ossl_ht_get
 race:ossl_ht_insert
+# OpenSSL has no frame pointers, so a stack can skip both functions above.
+race:crypto/hashtable/hashtable.c
