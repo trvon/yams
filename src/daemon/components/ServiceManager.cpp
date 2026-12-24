@@ -855,12 +855,13 @@ ServiceManager::initializeImpl(const std::function<void()>& beforePoolConfigure)
     // Clear any stale shutdown marker from prior daemon lifecycles in this process.
     setOnnxShutdownMarker(false);
     shutdownCancellation_->store(false, std::memory_order_release);
-    if (!verifiedBlobCache_) {
+    if (!verifiedBlobCache_.load(std::memory_order_acquire)) {
         const std::size_t blobCacheBytes =
             TuneAdvisor::tuningProfile() == TuneAdvisor::Profile::Efficient
                 ? (8ULL * 1024ULL * 1024ULL)
                 : app::services::VerifiedBlobCache::kDefaultMaxTotalBytes;
-        verifiedBlobCache_ = std::make_shared<app::services::VerifiedBlobCache>(blobCacheBytes);
+        verifiedBlobCache_.store(std::make_shared<app::services::VerifiedBlobCache>(blobCacheBytes),
+                                 std::memory_order_release);
     }
 
     // Validate data directory synchronously to fail fast if unwritable
@@ -1297,8 +1298,8 @@ void ServiceManager::stopWorkCoordinatorForShutdown(
     // Cancel before interrupting SQL: a handler whose statement fails with SQLITE_INTERRUPT must
     // already observe the cancellation flag rather than retry or move on to the next query.
     shutdownCancellation_->store(true, std::memory_order_release);
-    if (verifiedBlobCache_) {
-        verifiedBlobCache_->clear();
+    if (auto blobCache = verifiedBlobCache_.load(std::memory_order_acquire)) {
+        blobCache->clear();
     }
     shutdownSignal_.emit(boost::asio::cancellation_type::terminal);
     if (databaseManager_) {
@@ -4155,12 +4156,12 @@ yams::app::services::AppContext ServiceManager::getAppContext() const {
                                 : (graphComponent ? graphComponent->getQueryService() : nullptr);
     ctx.contentExtractors = getContentExtractors();
     ctx.cancellationSignal = shutdownCancellation_;
-    if (verifiedBlobCache_) {
+    if (auto blobCache = verifiedBlobCache_.load(std::memory_order_acquire)) {
         const auto pressure = ResourceGovernor::instance().getPressureLevel();
         if (pressure >= ResourcePressureLevel::Critical) {
-            verifiedBlobCache_->clear();
+            blobCache->clear();
         } else {
-            ctx.verifiedBlobCache = verifiedBlobCache_;
+            ctx.verifiedBlobCache = std::move(blobCache);
         }
     }
 

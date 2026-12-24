@@ -1471,6 +1471,33 @@ TEST_CASE_METHOD(ServiceManagerFixture, "ServiceManager memory cleanup verificat
     SUCCEED();
 }
 
+// Metrics polling starts before initialize() and builds an AppContext on every poll. The failure is
+// a data race, reported by the TSan lane.
+TEST_CASE_METHOD(ServiceManagerFixture,
+                 "ServiceManager app context can be read while services initialize",
+                 "[daemon][service_manager][concurrency]") {
+    yams::test::SpdlogLevelGuard logGuard;
+    spdlog::set_level(spdlog::level::warn);
+    auto sm = std::make_shared<ServiceManager>(config_, state_, lifecycleFsm_);
+
+    std::atomic<bool> reading{false};
+    std::atomic<bool> done{false};
+    std::thread reader([&] {
+        do {
+            (void)sm->getAppContext();
+            reading.store(true, std::memory_order_relaxed);
+        } while (!done.load(std::memory_order_relaxed));
+    });
+    while (!reading.load(std::memory_order_relaxed)) {
+        std::this_thread::yield();
+    }
+    const auto initialized = sm->initialize();
+    done.store(true, std::memory_order_relaxed);
+    reader.join();
+    CHECK(initialized);
+    sm->shutdown();
+}
+
 TEST_CASE_METHOD(ServiceManagerFixture,
                  "ServiceManager restart creates fresh io_context (PBI-066-38)",
                  "[daemon][service_manager]") {
