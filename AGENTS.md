@@ -138,7 +138,8 @@ Keep physical-device claims separate and reproducible.
   `<yams/...>` include root. This validates installed-SDK layout and keeps includes
   stable when headers move. Use quoted relative includes only for private,
   non-installed implementation headers or explicit test/bootstrap exceptions.
-- Prefer `YAMS_HAS_*` gates from `include/yams/core/cpp23_features.hpp`.
+- C++20 is the minimum; Linux and macOS build as C++23. Gate C++23 features with
+  `YAMS_HAS_*` from `include/yams/core/cpp23_features.hpp`.
 
 ## Readability, Intent & Debloat
 
@@ -179,6 +180,28 @@ for human readers, and actively remove bloat rather than layering around it.
 5. Measure before optimizing: workload + KPI + baseline, change one thing,
    re-measure. `YAMS_*` profiling macros only with a clear question.
 
+## Memory & Thread Safety (C++)
+
+Commands and what each check blocks: `docs/BUILD.md` (Safety checks).
+
+- State which mutex guards a member with `YAMS_GUARDED_BY`, and a caller-held lock
+  with `YAMS_REQUIRES` (`include/yams/core/thread_annotations.h`), not a comment.
+  Take the lock with `std::lock_guard` or `std::scoped_lock`; Clang does not follow
+  `std::unique_lock` or `std::shared_lock`.
+- A `shared_ptr` that one thread replaces while others read it is an
+  `AtomicSharedPtr` or is guarded by a mutex. Its reference count does not
+  protect the pointer.
+- Publish an object to other threads only after it is fully built.
+- Code posted to an executor owns what it uses: capture a `shared_ptr` or a value,
+  not `this`, a raw pointer or a reference to a local.
+- Do not loop over part of a temporary (`for (auto& x : make().items())`). It is a
+  use-after-free in C++20.
+- Pass buffers as `std::span`. The unsafe-buffer baseline only goes down.
+- A race fix needs a test that TSan reports on the old code. Suppress a race only
+  when the cause is outside this repository, never by a YAMS name, and with
+  `race_top:`. `race:` matches any frame, argument types included.
+- Prove a new check with a planted fault before trusting a clean result.
+
 ## Build Setup
 
 - Configure/build through the repo script; it resolves Conan + Meson and prefers
@@ -201,7 +224,7 @@ for human readers, and actively remove bloat rather than layering around it.
   meson compiles (build-dir lock contention).
 - Run: `build/debug/tests/<target>` or `meson test -C build/debug <name>`.
 - Enable tracked hooks with `git config core.hooksPath .githooks`. The default
-  pre-push hook runs the blocking Linux+macOS CI gate, not coverage.
+  pre-push hook runs the host's blocking ASan+UBSan and TSan gate, not coverage.
   Run coverage explicitly with `YAMS_PREPUSH_COVERAGE=1 git push`; it dispatches
   `scripts/run-local-coverage.sh`, builds `build/coverage`, prefers ccache and
   a fast linker override when available, runs the unit-suite fast path by

@@ -32,22 +32,20 @@ The supported local development workflow is:
 
 - **Meson + Conan 2**
 - **Ninja**
-- **C++20**
+- **C++20** minimum, C++23 where the compiler supports it
 
 Quick debug loop:
 
 ```bash
-conan install . -of build/debug -s build_type=Debug -b missing
-meson setup build/debug \
-  --prefix /usr/local \
-  --native-file build/debug/build/Debug/generators/conan_meson_native.ini
+./setup.sh Debug --no-tsan
 meson compile -C build/debug
 meson test -C build/debug
 ```
 
 Additional references:
 
-- build and toolchain flow: `docs/BUILD.md`
+- build, C++ standard and safety checks: `docs/BUILD.md`
+- C++ memory and thread safety rules: `AGENTS.md`
 
 If you're making a small docs-only or narrow change, you do not need to run the entire project test matrix. Please run the smallest relevant check you can.
 
@@ -105,7 +103,7 @@ testing, and judgment.
 - Use a concise subject line.
 - Add a body when rationale or context would help reviewers.
 - Reference tickets when relevant.
-- DCO sign-off is encouraged: `Signed-off-by: Your Name <you@example.com>`
+- DCO sign-off is required (`git commit -s`): `Signed-off-by: Your Name <you@example.com>`
 
 ## Project process
 
