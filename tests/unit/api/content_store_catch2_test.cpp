@@ -1985,6 +1985,26 @@ TEST_CASE("ContentStore: Statistics", "[api][content-store][stats]") {
         CHECK(finalStats.totalBytes > initialStats.totalBytes);
         CHECK(finalStats.storeOperations > initialStats.storeOperations);
     }
+
+    SECTION("Sizes cover the whole store after a restart, not only new objects") {
+        auto big = fixture.createTestFile("big.txt", std::string(8192, 'b'));
+        REQUIRE(fixture.store_->store(big));
+        const auto before = fixture.store_->getStats();
+        REQUIRE(before.totalBytes > 0);
+
+        fixture.store_.reset();
+        auto reopened = ContentStoreBuilder::createDefault(fixture.testDir_);
+        REQUIRE(reopened);
+        fixture.store_ = std::move(reopened).value();
+        CHECK(fixture.store_->getStats().totalBytes == before.totalBytes);
+
+        auto small = fixture.createTestFile("small.txt", "small");
+        REQUIRE(fixture.store_->store(small));
+        const auto after = fixture.store_->getStats();
+        CHECK(after.totalBytes > before.totalBytes);
+        CHECK(after.totalUncompressedBytes > before.totalUncompressedBytes);
+        CHECK(after.compressionSaved() == before.compressionSaved());
+    }
 }
 
 // =============================================================================

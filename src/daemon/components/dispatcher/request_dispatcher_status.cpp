@@ -336,6 +336,19 @@ void populateStatusCountsFromSnapshot(StatusResponse& res, const MetricsSnapshot
            static_cast<size_t>(snap.topologyRebuildRunningAgeMs));
 
     if (includeExtendedStatus) {
+        if (snap.lifetimeTotals) {
+            const auto setTotal = [&](std::string_view key, LifetimeCounter counter) {
+                setVal(key,
+                       static_cast<size_t>((*snap.lifetimeTotals)[static_cast<size_t>(counter)]));
+            };
+            setTotal(metrics::kLifetimeRequests, LifetimeCounter::Requests);
+            setTotal(metrics::kLifetimeSearches, LifetimeCounter::Searches);
+            setTotal(metrics::kLifetimePostIngestProcessed, LifetimeCounter::PostIngestProcessed);
+            setTotal(metrics::kLifetimePostIngestFailed, LifetimeCounter::PostIngestFailed);
+            setTotal(metrics::kLifetimeRepairBatches, LifetimeCounter::RepairBatches);
+            setTotal(metrics::kLifetimeRepairEmbeddings, LifetimeCounter::RepairEmbeddings);
+            setTotal(metrics::kLifetimeDedupSavedBytes, LifetimeCounter::DedupSavedBytes);
+        }
         setVal(metrics::kPostIngestProcessed, snap.postIngestProcessed);
         setVal(metrics::kPostIngestFailed, snap.postIngestFailed);
         setVal(metrics::kPostIngestLatencyEma, static_cast<size_t>(snap.postIngestLatencyMsEma));
@@ -531,6 +544,8 @@ void populateStatusCountsFromSnapshot(StatusResponse& res, const MetricsSnapshot
             setVal(metrics::kLogsTmpPhysicalBytes, static_cast<size_t>(snap.logsTmpPhysicalBytes));
         if (snap.physicalTotalBytes > 0)
             setVal(metrics::kPhysicalTotalBytes, static_cast<size_t>(snap.physicalTotalBytes));
+        if (snap.physicalScanPending)
+            setVal(metrics::kPhysicalScanPending, 1);
     }
 
     setVal(metrics::kDbWritePoolWaitingRequests, snap.dbWritePoolWaitingRequests);

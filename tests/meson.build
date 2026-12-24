@@ -986,6 +986,7 @@ if catch2_dep.found()
     'name': 'daemon_component_vector_topology',
     'sources': files(
       'unit/daemon/plugin_manager_config_test.cpp',
+      'unit/daemon/components/lifetime_counters_catch2_test.cpp',
       'unit/daemon/components/topology_tuner_catch2_test.cpp',
       'unit/daemon/components/vector_system_manager_test.cpp',
       'unit/search/topological_quality_catch2_test.cpp',

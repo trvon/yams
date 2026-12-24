@@ -1272,6 +1272,11 @@ Result<void> YamsDaemon::stop() {
                 }
             }
 
+            // Requests have stopped and the services are still up: the last complete count.
+            if (metricsHandle) {
+                metricsHandle->saveLifetimeCounters();
+            }
+
             // Release metrics before ServiceManager teardown.
             // DaemonMetrics owns asio strand/executor state bound to WorkCoordinator's io_context.
             // If metrics is destroyed after ServiceManager::shutdown() tears down WorkCoordinator,

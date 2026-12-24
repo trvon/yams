@@ -1,5 +1,6 @@
 #pragma once
 
+#include <yams/daemon/components/LifetimeCounters.h>
 #include <yams/daemon/components/polling_completion.h>
 
 #include <atomic>
@@ -11,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <boost/asio/awaitable.hpp>
@@ -228,6 +230,10 @@ struct MetricsSnapshot {
     std::uint64_t casDedupSavedBytes{0};    // bytes avoided via dedup (duplicate chunks)
     std::uint64_t casCompressSavedBytes{0}; // bytes saved via compression (global monitor)
     std::uint64_t metadataPhysicalBytes{0}; // yams.db + WAL/SHM + refs.db
+    // No disk scan has finished yet, so the physical sizes are unknown rather than zero.
+    bool physicalScanPending{false};
+    // Totals across daemon restarts; unset until the saved totals are loaded.
+    std::optional<LifetimeTotals> lifetimeTotals;
     // WAL data-system optics (detailed snapshot; best-effort from WalMetricsProvider)
     std::uint64_t walActiveTransactions{0};
     std::uint64_t walPendingEntries{0};
@@ -475,6 +481,9 @@ public:
     void startPolling();
     // Stop background polling loop
     void stopPolling();
+    /// Counts everything up to now and saves the lifetime totals. For shutdown: call it once
+    /// requests have stopped and while the ServiceManager is still alive.
+    void saveLifetimeCounters();
     [[nodiscard]] bool isPollingActive() const noexcept {
         return pollingActive_.load(std::memory_order_acquire);
     }
@@ -601,6 +610,18 @@ private:
     mutable std::atomic<bool> physicalWalkInFlight_{false};
     mutable std::atomic<bool> detailedCollectInFlight_{false};
     mutable std::atomic<bool> storeStatsCollectInFlight_{false};
+
+    // Totals across restarts, saved in the data directory. Every snapshot observes the
+    // counters; the file is read and written off the polling strand. The mutex covers reading a
+    // counter together with observing it: a value observed late would look like a restart.
+    mutable std::mutex lifetimeObserveMutex_;
+    mutable LifetimeCounters lifetime_;
+    std::atomic<bool> lifetimeIoInFlight_{false};
+    std::chrono::steady_clock::time_point lastLifetimeIoAt_{}; // polling strand only
+    void observeLifetimeCounters() const;
+    void populateCumulativeCounts(MetricsSnapshot& snapshot) const;
+    void openOrSaveLifetimeCounters();
+    void dispatchLifetimeIo(std::chrono::steady_clock::time_point now);
     WorkCoordinator* coordinator_{nullptr};
 
     // Cached ContentStore::getStats() result. cs->getStats() triggers a
