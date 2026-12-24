@@ -21,6 +21,7 @@ namespace yams::daemon::p2p {
 struct PeerRegistryRecord {
     std::string nodeId;
     std::string spkiPin;
+    std::string publicKeyPem; ///< Empty until the peer connects; check it against `spkiPin`.
     std::string corpusId;
     std::uint64_t corpusEpoch{0};
     memory_sync::VersionVector lastSeenVersion;
@@ -63,6 +64,9 @@ public:
                                         std::uint64_t corpusEpoch,
                                         const memory_sync::VersionVector& lastSeenVersion,
                                         std::int64_t lastConnectedMs);
+    /// Keep a pinned peer's public key so its stored records verify after a restart. The pin is
+    /// only a hash. Rejects a key that does not match the pin.
+    Result<void> rememberPublicKey(std::string_view nodeId, std::string_view publicKeyPem);
     Result<std::vector<PeerRegistryRecord>> listPeers() const;
     Result<void> removePeer(std::string_view nodeId);
 

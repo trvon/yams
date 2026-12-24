@@ -118,6 +118,12 @@ struct P2pOutboundStats {
     std::uint64_t lastFailureUnixMs{0};
 };
 
+/// Trust the keys of already pinned peers again. Call before the first sync scan: records whose
+/// writer key is unknown are quarantined. Returns the number of peers restored.
+Result<std::size_t> restorePeerWriterKeys(const std::filesystem::path& databasePath,
+                                          std::size_t maxPeers,
+                                          memory_sync::MemorySyncService& service);
+
 class P2pManager {
 public:
     static Result<std::unique_ptr<P2pManager>> create(P2pManagerOptions options,

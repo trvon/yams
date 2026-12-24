@@ -106,6 +106,27 @@ struct MemorySyncConfig : yams::memory_sync::MemorySyncConfig {
                                               "manager-test-control-scope") {}
 };
 
+// Lists only the local writer, as a daemon that pairs by first contact does. Peers' keys must
+// come from the connection.
+yams::memory_sync::MemorySyncConfig selfTrustingConfig(const std::string& writerId) {
+    const auto* key = keyForWriter(writerId);
+    REQUIRE(key != nullptr);
+    yams::memory_sync::WriterAuthConfig auth;
+    auth.required = true;
+    auth.localWriterId = writerId;
+    auth.localKeyId = writerId + "-v1";
+    auth.localPrivateKeyPem = key->privateKeyPem;
+    auth.trustedKeys.push_back({writerId, writerId + "-v1", key->publicKeyPem, false});
+    auto authenticator =
+        yams::memory_sync::WriterAuthenticator::create(std::move(auth), "manager-corpus", 1);
+    REQUIRE(authenticator.has_value());
+    yams::memory_sync::MemorySyncConfig config{
+        writerId, 60'000, "manager-corpus",      1,
+        {},       false,  authenticator.value(), "manager-test-control-scope"};
+    config.exclusiveBackend = true; // the daemon's direct op store
+    return config;
+}
+
 std::unique_ptr<yams::storage::FilesystemBackend> backend(const std::filesystem::path& path) {
     yams::storage::BackendConfig config;
     config.type = "filesystem";
@@ -807,4 +828,80 @@ TEST_CASE("P2P manager inbound sync preserves persisted endpoint/remembered atom
 
     nodeA.value()->stop();
     nodeB.value()->stop();
+}
+
+TEST_CASE("P2P first-contact peer records survive a restart",
+          "[daemon][p2p][manager][network][sqlite][security]") {
+    TempDir clientDir{"first-contact-client"};
+    TempDir serverDir{"first-contact-server"};
+    const auto& keys = testWriterKeys();
+    MemorySyncService client{backend(clientDir.path / "ops"), selfTrustingConfig("client-node")};
+    REQUIRE(client.syncFully().has_value());
+    auto clientManager = P2pManager::create(
+        options("client-node", clientDir.path, keys.clientNode.privateKeyPem), client);
+    REQUIRE(clientManager.has_value());
+    REQUIRE(clientManager.value()->start().has_value());
+
+    const auto serverDb = serverDir.path / "yams.db";
+    const auto openServer = [&] {
+        return std::make_unique<MemorySyncService>(backend(serverDir.path / "ops"),
+                                                   selfTrustingConfig("server-node"));
+    };
+    const auto syncFromClient = [&](MemorySyncService& server) {
+        auto manager = P2pManager::create(
+            options("server-node", serverDir.path, keys.serverNode.privateKeyPem), server);
+        REQUIRE(manager.has_value());
+        REQUIRE(manager.value()->start().has_value());
+        auto synced = clientManager.value()->connect(
+            "127.0.0.1:" + std::to_string(manager.value()->boundPort()) + "?remember=false");
+        INFO((synced ? std::string{} : synced.error().message));
+        REQUIRE(synced.has_value());
+        manager.value()->stop();
+    };
+
+    REQUIRE(client.publish("user/note", bytes("first")).has_value());
+    {
+        auto server = openServer();
+        REQUIRE(server->syncFully().has_value());
+        syncFromClient(*server);
+        REQUIRE(server->readCached("user/note").has_value());
+    }
+
+    auto server = openServer();
+    SECTION("the saved key verifies them on the first scan") {
+        auto restored = yams::daemon::p2p::restorePeerWriterKeys(serverDb, 8, *server);
+        REQUIRE(restored.has_value());
+        CHECK(restored.value() == 1);
+        REQUIRE(server->syncFully().has_value());
+        CHECK(server->quarantinedRecordCount() == 0);
+        CHECK(server->authFailureCount() == 0);
+        CHECK(server->readCached("user/note").has_value());
+
+        REQUIRE(client.publish("user/later", bytes("second")).has_value());
+        syncFromClient(*server);
+        CHECK(server->readCached("user/later").has_value());
+    }
+    SECTION("a peer paired before keys were saved recovers when it reconnects") {
+        REQUIRE(server->syncFully().has_value());
+        CHECK(server->quarantinedRecordCount() == 1);
+        CHECK_FALSE(server->readCached("user/note").has_value());
+
+        syncFromClient(*server);
+        REQUIRE(server->syncFully().has_value());
+        CHECK(server->quarantinedRecordCount() == 0);
+        CHECK(server->readCached("user/note").has_value());
+    }
+    SECTION("a forgotten peer is not trusted again") {
+        {
+            auto registry = yams::daemon::p2p::PeerRegistry::open(serverDb, 8);
+            REQUIRE(registry.has_value());
+            REQUIRE(registry.value()->removePeer("client-node").has_value());
+        }
+        auto restored = yams::daemon::p2p::restorePeerWriterKeys(serverDb, 8, *server);
+        REQUIRE(restored.has_value());
+        CHECK(restored.value() == 0);
+        REQUIRE(server->syncFully().has_value());
+        CHECK(server->quarantinedRecordCount() == 1);
+    }
+    clientManager.value()->stop();
 }

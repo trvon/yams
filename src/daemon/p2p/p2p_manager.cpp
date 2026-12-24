@@ -127,6 +127,26 @@ Result<void> enforcePeerHistory(memory_sync::MemorySyncService& service, const s
     return Error{ErrorCode::InvalidData, "authenticated peer writer history commitment mismatch"};
 }
 
+/// Trust an authenticated peer's writer key now, and keep it for the next start.
+void trustPeerWriterKey(memory_sync::MemorySyncService& service, PeerRegistry& registry,
+                        const std::string& peerNodeId, const std::string& publicKeyPem) {
+    if (publicKeyPem.empty()) {
+        return;
+    }
+    if (auto enrolled =
+            service.enrollRuntimePeer(peerNodeId, publicKeyPem, memory_sync::SyncRole::Writer);
+        !enrolled) {
+        spdlog::warn("[p2p] failed to enroll runtime writer key for {}: {}", peerNodeId,
+                     enrolled.error().message);
+        return;
+    }
+    if (auto saved = registry.rememberPublicKey(peerNodeId, publicKeyPem); !saved) {
+        spdlog::warn("[p2p] failed to save writer key for {}; its records will be quarantined "
+                     "after a restart until it reconnects: {}",
+                     peerNodeId, saved.error().message);
+    }
+}
+
 detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames,
                                                      const detail::ChannelIdentity& identity,
                                                      memory_sync::MemorySyncService& service,
@@ -405,15 +425,7 @@ detail::InboundSessionOutcome detail::runInboundSession(FrameSource& frames,
     // The peer has passed mutual TLS + SPKI pinning / allow_first_contact trust admission.
     // Enroll its TLS-verified Ed25519 public key into runtime trust so direct deltas signed
     // with its key verify without requiring manual pre-listing in static writers.json.
-    if (!identity.peerPublicKeyPem.empty()) {
-        if (auto enrolled =
-                service.enrollRuntimePeer(handshake.value().peerNodeId, identity.peerPublicKeyPem,
-                                          memory_sync::SyncRole::Writer);
-            !enrolled) {
-            spdlog::warn("[p2p] failed to enroll runtime writer key for {}: {}",
-                         handshake.value().peerNodeId, enrolled.error().message);
-        }
-    }
+    trustPeerWriterKey(service, registry, handshake.value().peerNodeId, identity.peerPublicKeyPem);
     if (auto history = enforcePeerHistory(service, options.nodeId, handshake.value()); !history) {
         detail::sendDeltaError(frames, "peer_history", history.error(),
                                std::min(options.timeout, std::chrono::milliseconds(1000)));
@@ -434,6 +446,40 @@ detail::InboundSessionOutcome detail::runInboundSession(FrameSource& frames,
             .result = registry.updateInboundPeerState(handshake.value().peerNodeId,
                                                       options.corpusId, options.corpusEpoch,
                                                       service.currentVersion(), unixTimeMs())};
+}
+
+Result<std::size_t> restorePeerWriterKeys(const std::filesystem::path& databasePath,
+                                          std::size_t maxPeers,
+                                          memory_sync::MemorySyncService& service) {
+    auto registry = PeerRegistry::open(databasePath, maxPeers);
+    if (!registry) {
+        return registry.error();
+    }
+    auto peers = registry.value()->listPeers();
+    if (!peers) {
+        return peers.error();
+    }
+    std::size_t restored = 0;
+    for (const auto& peer : peers.value()) {
+        if (peer.publicKeyPem.empty()) {
+            continue; // Paired before keys were kept; saved at its next connection.
+        }
+        auto pin = computeSpkiPinFromPublicKeyPem(peer.publicKeyPem);
+        if (!pin || pin.value() != peer.spkiPin) {
+            spdlog::warn("[p2p] saved key of peer {} does not match its pin; not trusted",
+                         peer.nodeId);
+            continue;
+        }
+        if (auto enrolled = service.enrollRuntimePeer(peer.nodeId, peer.publicKeyPem,
+                                                      memory_sync::SyncRole::Writer);
+            !enrolled) {
+            spdlog::warn("[p2p] failed to restore writer key for {}: {}", peer.nodeId,
+                         enrolled.error().message);
+            continue;
+        }
+        ++restored;
+    }
+    return restored;
 }
 
 std::string P2pConnectionSpec::endpoint() const {
@@ -914,14 +960,8 @@ private:
         if (expectedNode && handshake.value().peerNodeId != *expectedNode) {
             return Error{ErrorCode::Unauthorized, "P2P endpoint identity changed"};
         }
-        if (const auto peerPubKey = connection.value().peerPublicKeyPem(); !peerPubKey.empty()) {
-            if (auto enrolled = service_.enrollRuntimePeer(handshake.value().peerNodeId, peerPubKey,
-                                                           memory_sync::SyncRole::Writer);
-                !enrolled) {
-                spdlog::warn("[p2p] failed to enroll outbound peer writer key for {}: {}",
-                             handshake.value().peerNodeId, enrolled.error().message);
-            }
-        }
+        trustPeerWriterKey(service_, *registry_, handshake.value().peerNodeId,
+                           connection.value().peerPublicKeyPem());
         if (auto history = enforcePeerHistory(handshake.value()); !history) {
             return history.error();
         }

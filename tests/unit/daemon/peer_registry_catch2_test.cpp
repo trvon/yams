@@ -5,7 +5,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <yams/compat/thread_stop_compat.h>
+#include <yams/daemon/p2p/p2p_transport.h>
 #include <yams/daemon/p2p/peer_registry.h>
+#include <yams/memory_sync/writer_auth.h>
 
 #include <atomic>
 #include <chrono>
@@ -71,6 +73,7 @@ CREATE TABLE p2p_peers (
     REQUIRE(peers.has_value());
     REQUIRE(peers.value().size() == 1);
     CHECK(peers.value().front().endpoint.empty());
+    CHECK(peers.value().front().publicKeyPem.empty());
     CHECK_FALSE(peers.value().front().remembered);
     CHECK_FALSE(peers.value().front().pinnedByOperator);
     auto legacyTrust = opened.value()->verifyOrPin("legacy-peer", std::string(64, 'a'), false);
@@ -259,4 +262,47 @@ TEST_CASE("P2P peer registry serializes concurrent first contact",
     auto peers = registry.listPeers();
     REQUIRE(peers.has_value());
     CHECK(peers.value().size() == 1);
+}
+
+TEST_CASE("P2P peer registry keeps a pinned peer's public key until the peer is removed",
+          "[daemon][p2p][registry][sqlite][security]") {
+    TempDatabase database{"public-key"};
+    auto key = yams::memory_sync::generateWriterKeyPair();
+    auto otherKey = yams::memory_sync::generateWriterKeyPair();
+    REQUIRE(key.has_value());
+    REQUIRE(otherKey.has_value());
+    const auto& publicKey = key.value().publicKeyPem;
+    auto pin = yams::daemon::p2p::computeSpkiPinFromPublicKeyPem(publicKey);
+    REQUIRE(pin.has_value());
+    {
+        auto opened = PeerRegistry::open(database.path, 8);
+        REQUIRE(opened.has_value());
+        auto& registry = *opened.value();
+
+        auto unpinned = registry.rememberPublicKey("peer-node", publicKey);
+        REQUIRE_FALSE(unpinned.has_value());
+        CHECK(unpinned.error().code == yams::ErrorCode::NotFound);
+
+        REQUIRE(registry.verifyOrPin("peer-node", pin.value(), true).has_value());
+        REQUIRE(registry.rememberPublicKey("peer-node", publicKey).has_value());
+        auto mismatched = registry.rememberPublicKey("peer-node", otherKey.value().publicKeyPem);
+        REQUIRE_FALSE(mismatched.has_value());
+        CHECK(mismatched.error().code == yams::ErrorCode::Unauthorized);
+        CHECK_FALSE(registry.rememberPublicKey("peer-node", "not a key").has_value());
+    }
+
+    auto reopened = PeerRegistry::open(database.path, 8);
+    REQUIRE(reopened.has_value());
+    auto& registry = *reopened.value();
+    auto peers = registry.listPeers();
+    REQUIRE(peers.has_value());
+    REQUIRE(peers.value().size() == 1);
+    CHECK(peers.value().front().publicKeyPem == publicKey);
+
+    REQUIRE(registry.removePeer("peer-node").has_value());
+    REQUIRE(registry.verifyOrPin("peer-node", pin.value(), true).has_value());
+    peers = registry.listPeers();
+    REQUIRE(peers.has_value());
+    REQUIRE(peers.value().size() == 1);
+    CHECK(peers.value().front().publicKeyPem.empty());
 }

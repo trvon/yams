@@ -1645,6 +1645,15 @@ Result<void> ServiceManager::configureMemorySyncApply() {
         return {};
     }
     memorySync_->setAfterSyncCallback([this] { applyMemorySyncWinners(); });
+    if (config_.memorySync.transport == "direct") {
+        if (auto restored = p2p::restorePeerWriterKeys(getResolvedDataDir() / "yams.db",
+                                                       config_.memorySync.maxPeers, *memorySync_);
+            !restored) {
+            spdlog::warn("[ServiceManager] could not restore P2P peer keys; peers' records stay "
+                         "quarantined until they reconnect: {}",
+                         restored.error().message);
+        }
+    }
     // Recover or revalidate durable local delete intents before the worker and direct-P2P
     // listener can expose a checkpoint whose exact tombstone index is still incomplete.
     (void)drainMemorySyncDocumentDeleteOutbox();

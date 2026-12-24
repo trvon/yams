@@ -2,6 +2,7 @@
 // Copyright 2026 YAMS Contributors
 
 // pi-lens-ignore: fatal error
+#include <yams/daemon/p2p/p2p_transport.h>
 #include <yams/daemon/p2p/peer_registry.h>
 
 // pi-lens-ignore: fatal error
@@ -25,7 +26,8 @@ CREATE TABLE IF NOT EXISTS p2p_peers (
     endpoint TEXT NOT NULL DEFAULT '',
     remembered INTEGER NOT NULL DEFAULT 0 CHECK(remembered IN (0, 1)),
     pinned_by_operator INTEGER NOT NULL DEFAULT 0 CHECK(pinned_by_operator IN (0, 1)),
-    operator_enrollment_generation INTEGER NOT NULL DEFAULT 0
+    operator_enrollment_generation INTEGER NOT NULL DEFAULT 0,
+    public_key_pem TEXT NOT NULL DEFAULT ''
 )
 )sql";
 
@@ -152,6 +154,17 @@ Result<void> PeerRegistry::initializeSchema() {
         if (auto migrated = database_->execute(
                 "ALTER TABLE p2p_peers ADD COLUMN operator_enrollment_generation INTEGER NOT "
                 "NULL DEFAULT 0");
+            !migrated) {
+            return migrated.error();
+        }
+    }
+    auto hasPublicKey = hasPeerColumn(*database_, "public_key_pem");
+    if (!hasPublicKey) {
+        return hasPublicKey.error();
+    }
+    if (!hasPublicKey.value()) {
+        if (auto migrated = database_->execute(
+                "ALTER TABLE p2p_peers ADD COLUMN public_key_pem TEXT NOT NULL DEFAULT ''");
             !migrated) {
             return migrated.error();
         }
@@ -391,12 +404,46 @@ WHERE node_id = ?
     return statement.execute();
 }
 
+Result<void> PeerRegistry::rememberPublicKey(std::string_view nodeId,
+                                             std::string_view publicKeyPem) {
+    auto pin = computeSpkiPinFromPublicKeyPem(publicKeyPem);
+    if (!pin) {
+        return pin.error();
+    }
+    auto normalized = normalizePeerSpkiPin(pin.value());
+    if (!normalized) {
+        return normalized.error();
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto existing = findPinLocked(nodeId);
+    if (!existing) {
+        return existing.error();
+    }
+    if (!existing.value()) {
+        return Error{ErrorCode::NotFound, "p2p peer is not pinned"};
+    }
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+    if (*existing.value() != normalized.value()) {
+        return Error{ErrorCode::Unauthorized, "P2P peer public key does not match its pin"};
+    }
+    auto prepared = database_->prepare(
+        "UPDATE p2p_peers SET public_key_pem = ?1 WHERE node_id = ?2 AND public_key_pem <> ?1");
+    if (!prepared) {
+        return prepared.error();
+    }
+    auto statement = std::move(prepared.value());
+    if (auto bound = statement.bindAll(publicKeyPem, nodeId); !bound) {
+        return bound.error();
+    }
+    return statement.execute();
+}
+
 Result<std::vector<PeerRegistryRecord>> PeerRegistry::listPeers() const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto prepared = database_->prepare(R"sql(
 SELECT node_id, spki_hash, corpus_id, corpus_epoch, last_seen_vv,
        last_connected_ms, endpoint, remembered, pinned_by_operator,
-       operator_enrollment_generation
+       operator_enrollment_generation, public_key_pem
 FROM p2p_peers
 ORDER BY node_id
 )sql");
@@ -423,6 +470,7 @@ ORDER BY node_id
         }
         peers.push_back(PeerRegistryRecord{.nodeId = statement.getString(0),
                                            .spkiPin = statement.getString(1),
+                                           .publicKeyPem = statement.getString(10),
                                            .corpusId = statement.getString(2),
                                            .corpusEpoch = static_cast<std::uint64_t>(epoch),
                                            .lastSeenVersion = std::move(version.value()),

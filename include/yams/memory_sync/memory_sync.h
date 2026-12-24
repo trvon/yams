@@ -197,7 +197,13 @@ public:
         if (runtimeTrust_->getPeer(peerId).has_value()) {
             return {};
         }
-        return runtimeTrust_->enrollPeer(peerId, std::string(publicKeyPem), role);
+        auto enrolled = runtimeTrust_->enrollPeer(peerId, std::string(publicKeyPem), role);
+        if (enrolled) {
+            // Records already quarantined for this writer can verify now, so the last scan
+            // must not be reused.
+            discardSweep();
+        }
+        return enrolled;
     }
 
     [[nodiscard]] SyncRole localRole() const noexcept { return localRole_; }
