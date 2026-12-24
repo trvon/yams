@@ -418,7 +418,7 @@ jobs:
           # (conan_cache_id): setup.sh passes them no lane-specific Conan options.
           # Release builds (release.yml, matrix-warm.yml) use their own conan2-<ver>-
           # keys, so a Release graph is never restored as an exact hit here.
-          key: conan2-v2-${{ env.CONAN_VERSION }}-${{ runner.os }}-${{ matrix.conan_cache_id || matrix.suffix }}-Debug-tests-${{ hashFiles('conanfile.py', 'conan/**') }}
+          key: conan2-v2-${{ env.CONAN_VERSION }}-${{ runner.os }}-${{ matrix.conan_cache_id || matrix.suffix }}-Debug-tests-${{ hashFiles('conanfile.py', 'conan/**', 'scripts/cppstd.sh') }}
           restore-keys: |
             conan2-v2-${{ env.CONAN_VERSION }}-${{ runner.os }}-${{ matrix.conan_cache_id || matrix.suffix }}-Debug-tests-
       - name: Conan cache diagnostics
@@ -804,7 +804,7 @@ jobs:
             ~/.conan2/recipes
             ~/.conan2/metadata
             ~/.conan2/s
-          key: conan2-v2-${{ env.CONAN_VERSION }}-${{ runner.os }}-${{ matrix.conan_cache_id || matrix.suffix }}-Debug-tests-${{ hashFiles('conanfile.py', 'conan/**') }}
+          key: conan2-v2-${{ env.CONAN_VERSION }}-${{ runner.os }}-${{ matrix.conan_cache_id || matrix.suffix }}-Debug-tests-${{ hashFiles('conanfile.py', 'conan/**', 'scripts/cppstd.sh') }}
 
       - name: Check mobile ABI surface
         if: matrix.mobile_bindings

@@ -5,7 +5,7 @@ project('yams', ['cpp', 'c'],
     'b_pie=true',
     'b_ndebug=if-release',
     'warning_level=3',
-    'cpp_std=c++20',
+    'cpp_std=c++20', # minimum; setup.sh passes the choice of scripts/cppstd.sh
     'c_std=c11',
   ],
 )

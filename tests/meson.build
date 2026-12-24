@@ -262,6 +262,12 @@ test('native_linux_lane_unit',
   suite: ['unit', 'ci'],
   timeout: 30,
 )
+test('cppstd_unit',
+  python_exe,
+  args: files('scripts/test_cppstd.py'),
+  suite: ['unit', 'ci'],
+  timeout: 30,
+)
 test('portability_policy_unit',
   python_exe,
   args: [portability_policy_tests],

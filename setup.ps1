@@ -228,7 +228,7 @@ if ($vsInstallVersion -and $vsInstallVersion -match '^(\d+)\.') {
 
 # Basic config (match setup.sh semantics as closely as practical)
 if (-not $env:YAMS_CPPSTD) {
-    # Default to C++20 for MSVC to ensure stability with Boost and other dependencies
+    # C++20 until C++23 passes with MSVC and the current Boost. YAMS_CPPSTD=23 opts in.
     $env:YAMS_CPPSTD = '20'
 }
 
@@ -242,10 +242,8 @@ if ([int]::TryParse($env:YAMS_CPPSTD, [ref]$cppStdValue)) {
     Write-Warning "Could not parse YAMS_CPPSTD='$($env:YAMS_CPPSTD)'. Proceeding with compiler detection."
 }
 
-# Safety check: C++23 with MSVC + Boost 1.86 is currently problematic on Windows
-if ($env:YAMS_CPPSTD -eq '23' -and $msvcVersion -ge 190) {
-    Write-Warning "C++23 with MSVC and Boost is currently unstable. Forcing downgrade to C++20 for this build."
-    $env:YAMS_CPPSTD = '20'
+if ($env:YAMS_CPPSTD -eq '23') {
+    Write-Warning "C++23 on Windows is untested. It was blocked for instability with MSVC and Boost; retest before making it the default."
 }
 
 # C++20 capability probe (non-modules)
