@@ -10,6 +10,7 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
+#include <yams/core/thread_annotations.h>
 #include <yams/daemon/components/test_hooks.h>
 
 namespace yams::daemon {
@@ -47,9 +48,10 @@ public:
 
 #if YAMS_DAEMON_TEST_HOOKS_ENABLED
     YAMS_DAEMON_TEST_HOOK static void testing_set_destroyed(bool destroyed) noexcept;
-    /// Hold the operation lock as reset() does, until testing_end_reset().
-    YAMS_DAEMON_TEST_HOOK static void testing_begin_reset();
-    YAMS_DAEMON_TEST_HOOK static void testing_end_reset() noexcept;
+    /// Hold the operation lock as reset() does, until testing_end_reset(). The lock crosses the two
+    /// calls on purpose, which the analysis cannot follow.
+    YAMS_DAEMON_TEST_HOOK static void testing_begin_reset() YAMS_NO_THREAD_SAFETY_ANALYSIS;
+    YAMS_DAEMON_TEST_HOOK static void testing_end_reset() noexcept YAMS_NO_THREAD_SAFETY_ANALYSIS;
     /// Announce a reset without taking the lock: the state a reader-preferring shared_mutex
     /// (glibc) leaves while reset() waits behind shared holders. Undo with
     /// testing_withdraw_reset().

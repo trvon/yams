@@ -27,6 +27,7 @@ template <typename... Args> inline void warn(const char*, Args&&...) {}
 template <typename... Args> inline void error(const char*, Args&&...) {}
 } // namespace spdlog
 #endif
+#include <yams/core/thread_annotations.h>
 #include <yams/daemon/components/knowledge_graph_completion.h>
 #include <yams/daemon/ipc/ipc_protocol_requests.h>
 
@@ -471,9 +472,9 @@ private:
     };
 
     /// Records a distinct (name, actual, requested) disagreement; true when newly recorded, so the
-    /// caller can log it after releasing the lock. Requires mu_ to be held.
+    /// caller can log it after releasing the lock.
     bool recordCapacityMismatchLocked(const std::string& name, std::size_t actual,
-                                      std::size_t requested) {
+                                      std::size_t requested) YAMS_REQUIRES(mu_) {
         for (const auto& m : capacityMismatches_) {
             if (m.name == name && m.actual == actual && m.requested == requested) {
                 return false;
@@ -484,9 +485,9 @@ private:
     }
 
     std::mutex mu_;
-    std::unordered_map<std::string, ChannelEntry> chans_;
-    // Distinct capacity disagreements, in first-seen order. Guarded by mu_.
-    std::vector<CapacityMismatch> capacityMismatches_;
+    std::unordered_map<std::string, ChannelEntry> chans_ YAMS_GUARDED_BY(mu_);
+    // Distinct capacity disagreements, in first-seen order.
+    std::vector<CapacityMismatch> capacityMismatches_ YAMS_GUARDED_BY(mu_);
     // Simple counters for doctor/status
     std::atomic<std::uint64_t> embedQueued_{0};
     std::atomic<std::uint64_t> embedDropped_{0};

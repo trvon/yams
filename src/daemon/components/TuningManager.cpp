@@ -21,6 +21,7 @@
 #include <boost/asio/use_future.hpp>
 #include <yams/api/content_store.h>
 #include <yams/core/cpp23_features.hpp>
+#include <yams/core/thread_annotations.h>
 #include <yams/daemon/components/InternalEventBus.h>
 
 #include <yams/daemon/components/ResourceGovernor.h>
@@ -49,7 +50,7 @@ std::atomic<uint8_t> gPostIngestScaleTestMode{
 // notifyWakeup() posts to the manager under this lock. Once stop() has cleared the pointer, no
 // thread can still reach the manager, and stop()'s own post drains the wakeups sent before it.
 std::mutex gActiveTuningManagerMutex;
-TuningManager* gActiveTuningManager{nullptr};
+TuningManager* gActiveTuningManager YAMS_GUARDED_BY(gActiveTuningManagerMutex){nullptr};
 
 // Coalesce repeated wakeup notifications while a timer cancel is already queued.
 std::atomic<bool> gWakeupPosted{false};
