@@ -382,7 +382,6 @@ void PostIngestQueue::start() {
         return;
     }
     stop_.store(false, std::memory_order_release);
-    initializeChannels();
     if (contentIndexWriter_) {
         // ContentIndexWriter is ready immediately after construction.
     }

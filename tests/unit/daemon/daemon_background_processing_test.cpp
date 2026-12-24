@@ -1090,6 +1090,41 @@ TEST_CASE("PostIngestQueue accounts deferred KG jobs when its scheduler is unava
     CHECK(InternalEventBus::instance().kgDropped() == droppedBefore + 1);
 }
 
+// The daemon publishes the queue before starting it, so the resource governor reads depths during
+// start(). The failure is a data race, reported by the TSan lane.
+TEST_CASE("PostIngestQueue depths can be read while the queue starts",
+          "[daemon][background][queue][concurrency]") {
+    WorkCoordinator coordinator;
+    coordinator.start(2);
+    auto queue = std::make_unique<PostIngestQueue>(
+        std::make_shared<StubContentStore>(), std::make_shared<StubMetadataRepository>(),
+        std::vector<std::shared_ptr<extraction::IContentExtractor>>{}, nullptr, nullptr,
+        &coordinator, nullptr, 32);
+
+    std::atomic<bool> reading{false};
+    std::atomic<bool> done{false};
+    std::thread reader([&] {
+        do {
+            (void)queue->size();
+            (void)queue->kgQueueDepth();
+            (void)queue->entityQueueDepth();
+            (void)queue->titleQueueDepth();
+            reading.store(true, std::memory_order_relaxed);
+        } while (!done.load(std::memory_order_relaxed));
+    });
+    while (!reading.load(std::memory_order_relaxed)) {
+        std::this_thread::yield();
+    }
+    queue->start();
+    done.store(true, std::memory_order_relaxed);
+    reader.join();
+    CHECK(queue->capacity() == 32);
+
+    stopAndResetQueue(queue);
+    coordinator.stop();
+    coordinator.join();
+}
+
 TEST_CASE("PostIngestQueue: Basic lifecycle and task processing", "[daemon][background][queue]") {
     BusToggleGuard busGuard(false); // Disable bus for direct queue testing
     drainPostIngestChannel();

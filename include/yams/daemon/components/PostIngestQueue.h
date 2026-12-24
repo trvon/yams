@@ -523,6 +523,8 @@ private:
     std::atomic<bool> pendingKgDrainScheduled_{false};
 
     // Cached EventBus channels (resolved once in constructor / start)
+    // Set once in the constructor. Metrics and tuning threads read these without a lock from the
+    // moment the queue is published, which is before start().
     std::shared_ptr<SpscQueue<InternalEventBus::PostIngestTask>> postIngestChannel_;
     std::shared_ptr<SpscQueue<InternalEventBus::PostIngestTask>> postIngestRpcChannel_;
     std::shared_ptr<SpscQueue<InternalEventBus::KgJob>> kgChannel_;
