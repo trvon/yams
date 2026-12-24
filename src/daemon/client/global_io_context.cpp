@@ -95,6 +95,9 @@ using WorkGuard = boost::asio::executor_work_guard<boost::asio::io_context::exec
 
 GlobalIOContextInitializer::GlobalIOContextInitializer() {
     if (g_nifty_counter.fetch_add(1, std::memory_order_acq_rel) == 0) {
+        // Statics die in reverse order of construction. The workers log until the destructor below
+        // joins them, so spdlog's registry has to exist before this object does.
+        (void)spdlog::default_logger_raw();
         g_global_io_context_ptr = new (g_global_io_context_storage) GlobalIOContext();
     }
 }

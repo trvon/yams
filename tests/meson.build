@@ -866,6 +866,18 @@ if catch2_dep.found()
     timeout: 30,
   )
 
+  # Not Catch2: it checks what happens after main() returns.
+  test('global_io_exit_logging',
+    executable('global_io_exit_logging',
+      files('unit/daemon/global_io_exit_logging_test.cpp'),
+      dependencies: test_deps,
+      build_rpath: ':'.join(_test_rpaths),
+      install: false,
+    ),
+    suite: ['unit', 'daemon', 'sdk'],
+    timeout: 30,
+  )
+
   catch2_test_table += [{
     'name': 'search_admission_controller',
     'sources': files('unit/daemon/search_admission_controller_catch2_test.cpp'),
