@@ -451,10 +451,11 @@ void RepairService::start() {
     if (state_) {
         state_->stats.repairRunning.store(true, std::memory_order_relaxed);
     }
-    tokens_.store(cfg_.maintenanceTokens);
     shutdownState_->finished.store(false, std::memory_order_relaxed);
     shutdownState_->running.store(true, std::memory_order_relaxed);
     shutdownState_->config = cfg_;
+    shutdownState_->config.maintenanceTokens = tokens_.load(std::memory_order_relaxed);
+    shutdownState_->config.maxBatch = maxBatch_.load(std::memory_order_relaxed);
 
     auto exec = RepairThreadPool::instance().get_executor();
     auto shutdownState = shutdownState_;
@@ -484,7 +485,8 @@ void RepairService::start() {
             shutdownState->cv.notify_all();
         });
 
-    spdlog::debug("RepairService started (enable={}, batch={})", cfg_.enable, cfg_.maxBatch);
+    spdlog::debug("RepairService started (enable={}, batch={})", cfg_.enable,
+                  shutdownState_->config.maxBatch);
 }
 
 void RepairService::stop() {
@@ -3847,7 +3849,7 @@ RepairOperationResult RepairService::rebuildFts5Index(const RepairRequest& req,
             ftsRowIds = std::move(ftsResult.value());
     }
 
-    const RepairBudget budget{std::max<std::size_t>(1, cfg_.maxBatch),
+    const RepairBudget budget{std::max<std::size_t>(1, maxBatch_.load()),
                               std::chrono::milliseconds(250)};
     std::int64_t cursorDocumentId = 0;
     std::size_t docsSeen = 0;
@@ -4208,7 +4210,7 @@ RepairService::generateMissingEmbeddingsAsync(const RepairRequest& req, const Pr
     const uint32_t embedCap = TuneAdvisor::embedJobChannelCapacity();
     auto embedQ = InternalEventBus::instance().get_or_create_channel<InternalEventBus::EmbedJob>(
         "embed_jobs", embedCap);
-    const std::size_t batchSize = std::max<std::size_t>(1u, cfg_.maxBatch);
+    const std::size_t batchSize = std::max<std::size_t>(1u, maxBatch_.load());
     boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
 
     for (std::size_t i = 0; i < hashes.size(); i += batchSize) {
@@ -4303,7 +4305,7 @@ RepairOperationResult RepairService::generateMissingEmbeddings(const RepairReque
     auto embedQ = InternalEventBus::instance().get_or_create_channel<InternalEventBus::EmbedJob>(
         "embed_jobs", embedCap);
 
-    const std::size_t batchSize = std::max<std::size_t>(1u, cfg_.maxBatch);
+    const std::size_t batchSize = std::max<std::size_t>(1u, maxBatch_.load());
     const std::size_t totalDocs = hashes.size();
     const std::size_t totalBatches = (hashes.size() + batchSize - 1) / batchSize;
     std::size_t completedDocs = 0;

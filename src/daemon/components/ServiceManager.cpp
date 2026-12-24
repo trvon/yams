@@ -1283,8 +1283,8 @@ void ServiceManager::quiesceServicesBeforeWorkerShutdown(
 
     spdlog::info("[ServiceManager] Phase 3.9.5: Stopping write coordinator");
     if (writeCoordinator_) {
+        // Requests on the worker threads may still hold it; destroyed after they have joined.
         writeCoordinator_->shutdown();
-        writeCoordinator_.reset();
     }
     auto metadataInsertWriter = metadataInsertWriter_.exchange({}, std::memory_order_acq_rel);
     if (metadataInsertWriter) {
@@ -1385,6 +1385,16 @@ void ServiceManager::stopWorkCoordinatorForShutdown(
                          "exit because WorkCoordinator workers did not quiesce");
         }
     }
+}
+
+void ServiceManager::destroyWriteCoordinatorForShutdown() {
+    if (requestExecutorRetained_.load(std::memory_order_acquire)) {
+        // Abandoned workers may still use it; keep it until process exit, as the executor above.
+        [[maybe_unused]] auto* leaked = writeCoordinator_.release();
+        return;
+    }
+    publishedWriteCoordinator_.store(nullptr, std::memory_order_release);
+    writeCoordinator_.reset();
 }
 
 void ServiceManager::clearCachedServiceState() {
@@ -1685,6 +1695,7 @@ void ServiceManager::shutdown() {
     quiesceServicesBeforeWorkerShutdown(checkpointManagerHold);
     stopWorkCoordinatorForShutdown(checkpointManagerHold);
     shutdownRuntimeServices();
+    destroyWriteCoordinatorForShutdown();
     releaseDatabaseBackedState();
     releaseRemainingServiceState();
     shutdownExtractedManagers();
@@ -2542,13 +2553,14 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
             writeCoordinator_ = std::make_unique<WriteCoordinator>(
                 *workCoordinator_->getIOContext(), kgStore, getMetadataRepo(), wcConfig);
             writeCoordinator_->start();
+            publishedWriteCoordinator_.store(writeCoordinator_.get(), std::memory_order_release);
 
             auto piq = postIngest_.load(std::memory_order_acquire);
             if (piq) {
                 piq->setWriteCoordinator(writeCoordinator_.get());
             }
             if (auto emb = embeddingService_.load(std::memory_order_acquire)) {
-                emb->setWriteCoordinatorGetter([this]() { return writeCoordinator_.get(); });
+                emb->setWriteCoordinatorGetter([this]() { return getWriteCoordinator(); });
             }
             spdlog::debug("[ServiceManager] WriteCoordinator started");
         }

@@ -67,8 +67,9 @@ private:
     boost::asio::awaitable<Result<std::shared_ptr<AsioConnection>>> create_connection();
     void cleanup_stale_connections();
     void widen_timeouts(const TransportOptions& opts);
+    TransportOptions options();
 
-    TransportOptions opts_;
+    TransportOptions opts_; // guarded by mutex_: a shared pool's timeouts change while in use
     bool shared_{true};
     std::atomic<bool> shutdown_{false};
     std::atomic<int64_t> last_cleanup_ns_{0};

@@ -8,12 +8,19 @@
 // TDD Red Phase: Tests assert that the tuning loop supports idle backoff and
 // event-driven wakeup. They FAIL against current code where statusTickMs() is constant.
 
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
+#include <memory>
+#include <thread>
+#include <vector>
 #include "../../common/env_compat.h"
 #include "../../common/test_helpers_catch2.h"
 #include <catch2/catch_test_macros.hpp>
+#include <yams/daemon/components/StateComponent.h>
 #include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/components/TuningManager.h>
+#include <yams/daemon/components/WorkCoordinator.h>
 
 using namespace yams::daemon;
 
@@ -77,19 +84,39 @@ TEST_CASE("Active tick cadence remains 5ms regardless of idle settings",
 }
 
 // =============================================================================
-// Test 4: Wakeup notification mechanism exists
+// Test 4: Wakeups race with shutdown
 // =============================================================================
 
-TEST_CASE("TuningManager has a wakeup notification mechanism",
-          "[daemon][tune][tick-cadence][wakeup][catch2]") {
-    // After fix: TuningManager should have a static or instance method to
-    // wake the tuning loop from idle sleep when work arrives.
-    // This test verifies the method exists and can be called without crashing.
+// The accept loop and the ingest queues send wakeups until after the daemon has destroyed the
+// tuning manager. One that had already read the pointer used the freed manager.
+TEST_CASE("Tuning wakeups are safe while the manager is destroyed",
+          "[daemon][tune][tick-cadence][wakeup][shutdown][catch2]") {
+    WorkCoordinator coordinator;
+    coordinator.start(2);
 
-    // BUG: No wakeup mechanism exists → compilation failure
-    // FIXED: testing_notifyWakeup() triggers the wakeup signal
-    TuningManager::testing_notifyWakeup();
+    std::atomic<bool> done{false};
+    std::atomic<std::uint64_t> sent{0};
+    std::vector<std::thread> notifiers;
+    for (int i = 0; i < 3; ++i) {
+        notifiers.emplace_back([&] {
+            while (!done.load(std::memory_order_relaxed)) {
+                TuningManager::testing_notifyWakeup();
+                sent.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
 
-    // If we get here without crash/compile error, the mechanism exists.
-    CHECK(true);
+    StateComponent state;
+    for (int i = 0; i < 50; ++i) {
+        auto manager = std::make_unique<TuningManager>(nullptr, &state, &coordinator);
+        manager->start();
+        manager->stop();
+    }
+    done.store(true, std::memory_order_relaxed);
+    for (auto& notifier : notifiers) {
+        notifier.join();
+    }
+    coordinator.stop();
+    coordinator.join();
+    CHECK(sent.load() > 0);
 }

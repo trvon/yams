@@ -433,7 +433,11 @@ public:
     }
 
     // Write Coordinator - unified single-writer entry point for all metadata writes
-    WriteCoordinator* getWriteCoordinator() const { return writeCoordinator_.get(); }
+    // Null until it has started. Stays valid until the worker threads have joined: after
+    // shutdown() begins it still answers, and rejects new work.
+    WriteCoordinator* getWriteCoordinator() const {
+        return publishedWriteCoordinator_.load(std::memory_order_acquire);
+    }
     // NOLINTBEGIN(bugprone-reserved-identifier): repo test-helper surface intentionally uses
     // historical __test_* names across many suites; rename is tracked separately.
     using SessionWatchTarget = SessionWatcher::Target;
@@ -445,6 +449,7 @@ public:
 #ifdef YAMS_TESTING
     template <typename CoordinatorT = WriteCoordinator>
     void __test_setWriteCoordinator(std::unique_ptr<CoordinatorT> coordinator) {
+        publishedWriteCoordinator_.store(coordinator.get(), std::memory_order_release);
         writeCoordinator_ = std::move(coordinator);
     }
     yams::memory_sync::MemorySyncService* testingMemorySyncService() const noexcept {
@@ -956,6 +961,7 @@ private:
     void
     quiesceServicesBeforeWorkerShutdown(std::unique_ptr<CheckpointManager>& checkpointManagerHold);
     void stopWorkCoordinatorForShutdown(std::unique_ptr<CheckpointManager>& checkpointManagerHold);
+    void destroyWriteCoordinatorForShutdown();
     void clearCachedServiceState();
     void configureTopologyRuntime();
     /// Embeds query texts with the active embedding model for the topology route fit. Fails
@@ -1038,7 +1044,9 @@ private:
     std::filesystem::path resolvedDataDir_;
     yams::features::AtomicSharedPtr<PostIngestQueue> postIngest_;
     yams::features::AtomicSharedPtr<EmbeddingService> embeddingService_;
+    // Owned by startup and shutdown. Other threads read publishedWriteCoordinator_.
     std::unique_ptr<WriteCoordinator> writeCoordinator_;
+    std::atomic<WriteCoordinator*> publishedWriteCoordinator_{nullptr};
     yams::features::AtomicSharedPtr<metadata::MetadataInsertWriter> metadataInsertWriter_;
     RepairServiceHost repairServiceHost_;
     TopologyManager topologyManager_;
