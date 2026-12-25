@@ -357,6 +357,11 @@ add_project_link_arguments(yams_size_ldflags, language: ['cpp', 'c'])
 
 if get_option('b_pch') and cpp.get_id() == 'clang'
   add_project_arguments(cpp.get_supported_arguments('-fpch-instantiate-templates'), language: 'cpp')
+  # Omit header mtimes from Clang PCH files so ccache hits remain valid across
+  # git checkout/pull when PCH header content is unchanged.
+  if cpp.has_multi_arguments('-Xclang', '-fno-pch-timestamp')
+    add_project_arguments('-Xclang', '-fno-pch-timestamp', language: 'cpp')
+  endif
 endif
 
 # --- Fuzzing engine selection ---
